@@ -44,6 +44,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.3.0" date="2026-12-04">
+      <description>
+        <p>Allowlist applications on Linux and improve recovery from state file errors.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-11-24">
       <description>
         <p>App blocking on Windows.</p>

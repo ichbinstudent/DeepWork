@@ -6,11 +6,20 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.3.0]
+
 ### Added
 
 - Blocks can block all apps except some (Linux): *Block all apps except these* in the block's
   Applications section, or `deepworkctl add Focus only:heptabase`. Every other app is closed while
   the block is on; the desktop, services and what the system starts at login keep running.
+- Daemon clients can read optional error codes for locked blocks, unsupported features,
+  invalid input, and missing blocks. Responses still include a human-readable message.
+
+### Fixed
+
+- The service reports filesystem read errors at startup instead of starting with empty state.
+  Failed state writes retry on the next service tick.
 
 ## [0.2.0]
 
@@ -133,7 +142,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/deepwork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/deepwork/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ichbinstudent/deepwork/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ichbinstudent/deepwork/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ichbinstudent/deepwork/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ichbinstudent/deepwork/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ichbinstudent/deepwork/releases/tag/v0.1.0
