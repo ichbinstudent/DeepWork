@@ -1,0 +1,7 @@
+post_install() {
+    /usr/lib/deepwork/postinst.sh
+}
+
+post_upgrade() {
+    /usr/lib/deepwork/postinst.sh
+}

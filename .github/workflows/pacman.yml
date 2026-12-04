@@ -1,0 +1,89 @@
+name: Pacman repository
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pacman-repository
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install packaging tools
+        run: pacman -Syu --noconfirm --needed base-devel git github-cli
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Download the latest stable Linux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$(gh release view --json tagName --jq .tagName)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tarball="deepwork-${tag#v}-linux-x86_64.tar.gz"
+          mkdir upstream
+          gh release download "$tag" --dir upstream --pattern "$tarball" --pattern SHA256SUMS
+          cd upstream
+          awk -v file="$tarball" '$2 == file' SHA256SUMS | sha256sum --strict --check -
+      - name: Build and test the Arch package
+        run: |
+          useradd --create-home builder
+          mkdir package
+          chown builder package
+          runuser -u builder -- .github/scripts/package-arch.sh upstream/*.tar.gz package
+          .github/scripts/linux-package-test.sh package/*.pkg.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arch-package
+          path: package/*.pkg.tar.zst
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: arch-package
+          path: package
+      - name: Sign the package and repository database
+        env:
+          DEEPWORK_PACMAN_SIGNING_KEY: ${{ secrets.DEEPWORK_PACMAN_SIGNING_KEY }}
+        run: |
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill gpg-agent; rm -rf -- "$GNUPGHOME"' EXIT
+          test -n "$DEEPWORK_PACMAN_SIGNING_KEY"
+          printf '%s\n' "$DEEPWORK_PACMAN_SIGNING_KEY" | gpg --batch --import
+          unset DEEPWORK_PACMAN_SIGNING_KEY
+          .github/scripts/sign-arch-repository.sh package/*.pkg.tar.zst packaging/arch/deepwork-pacman.asc site/pacman
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment

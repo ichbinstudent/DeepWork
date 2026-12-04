@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, use, update and remove a DeepWork .deb or .rpm in a container, as
+# Install, use, update and remove a DeepWork package in a container, as
 # root. Containers have no systemd, so the test runs the service itself.
 #   linux-package-test.sh PACKAGE
 set -euo pipefail
@@ -10,19 +10,27 @@ fail() {
 }
 ok() { echo "ok: $*"; }
 
-if command -v apt-get >/dev/null; then
+if [[ $pkg == *.pkg.tar.zst ]]; then
+    install() { pacman -U --noconfirm "$pkg"; }
+    reinstall() { install; }
+    remove() { pacman -R --noconfirm deepwork-bin; }
+    package_files() { pacman -Qlq deepwork-bin; }
+    purges=0
+elif command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q >/dev/null
     install() { apt-get install -y -q "$pkg"; }
     reinstall() { apt-get install -y -q --reinstall "$pkg"; }
     remove() { apt-get remove -y -q deepwork; }
     purge() { apt-get purge -y -q deepwork; }
+    package_files() { dpkg -L deepwork; }
     purges=1
 else
     install() { dnf install -y -q "$pkg"; }
     reinstall() { dnf reinstall -y -q "$pkg"; }
     remove() { dnf remove -y -q deepwork; }
     purge() { :; }
+    package_files() { rpm -ql deepwork; }
     purges=0
 fi
 
@@ -35,7 +43,7 @@ ok "installed, programs run (libraries found)"
 grep -q 'ExecStart=/usr/bin/deepwork-daemon' /usr/lib/systemd/system/deepwork.service || fail "service unit"
 test -f /usr/share/metainfo/io.github.ichbinstudent.DeepWork.metainfo.xml || fail "AppStream metadata"
 # Container images skip documentation when installing, so ask the package.
-files=$(if command -v dpkg >/dev/null; then dpkg -L deepwork; else rpm -ql deepwork; fi)
+files=$(package_files)
 for f in THIRD-PARTY-NOTICES.txt deepworkctl.1.gz deepwork-daemon.8.gz; do
     grep -q "/$f$" <<<"$files" || fail "$f in the package"
 done
@@ -96,7 +104,10 @@ stop_service
 test ! -e /usr/bin/deepwork-daemon || fail "programs removed"
 ! grep -q 'example\.' /etc/hosts || fail "hosts file cleaned"
 ok "removed, hosts file clean"
-if [[ $purges == 1 ]]; then
+if [[ $pkg == *.pkg.tar.zst ]]; then
+    test -d /var/lib/deepwork || fail "state directory kept after removal"
+    test -d /etc/deepwork || fail "configuration directory kept after removal"
+elif [[ $purges == 1 ]]; then
     test -d /var/lib/deepwork || fail "data kept after remove"
     purge || fail "purge"
     test ! -e /var/lib/deepwork -a ! -e /etc/deepwork || fail "purge deletes the data"

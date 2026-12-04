@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Remove
+Type = Package
+Target = deepwork-bin
+
+[Action]
+Description = Stopping DeepWork and removing its system rules
+When = PreTransaction
+Exec = /usr/lib/deepwork/pre-remove.sh
+AbortOnFail
