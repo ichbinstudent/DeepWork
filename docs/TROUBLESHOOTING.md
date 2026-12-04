@@ -76,10 +76,10 @@ Locks are meant to hold, but never forever:
 
 ## Corrupt or missing data
 
-If the state file can't be read, the service keeps it as `state.json.corrupt` and continues with
-the copy it made at its last start (`state.json.bak`). If the state was written by a newer
-DeepWork, the service refuses to start instead of overwriting it; install the newer version
-again.
+If the state file contains invalid data, the service tries to keep a copy as
+`state.json.corrupt` and recover from the last startup backup (`state.json.bak`).
+If the service reports a read error, check the file's permissions and storage.
+If a newer DeepWork wrote the state, reinstall that version.
 
 ## Reporting a bug
 

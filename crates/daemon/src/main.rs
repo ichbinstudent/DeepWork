@@ -494,25 +494,16 @@ fn run() {
 
         let kills = enforcer.apply(&plan);
 
-        let snapshot = {
+        {
             let mut d = daemon.lock().unwrap_or_else(|e| e.into_inner());
             if !kills.is_empty() {
                 d.record_kills(wall, kills);
             }
             d.net = enforcer.net_status();
             d.hardcore = enforcer.hardcore_status();
-            if d.dirty || last_save.elapsed() > Duration::from_secs(30) {
-                d.dirty = false;
-                serde_json::to_vec_pretty(&d.p).ok()
-            } else {
-                None
-            }
-        };
-        if let Some(data) = snapshot {
-            last_save = Instant::now();
-            if let Err(e) = write_atomic(&state_file, &data, 0o600) {
-                eprintln!("deepwork: cannot save state: {e}");
-            }
+        }
+        if let Err(e) = persist::save_if_needed(&state_file, &daemon, &mut last_save) {
+            eprintln!("deepwork: cannot save state: {e}");
         }
     }
 }
