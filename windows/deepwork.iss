@@ -52,8 +52,13 @@ OutputBaseFilename=deepwork-{#Version}-windows-{#Arch}-setup
 SetupIconFile=deepwork.ico
 UninstallDisplayIcon={app}\deepwork.ico
 UninstallDisplayName=DeepWork
+#ifdef Fast
+Compression=zip/1
+SolidCompression=no
+#else
 Compression=lzma2/max
 SolidCompression=yes
+#endif
 WizardStyle=modern
 SetupLogging=yes
 #ifdef Sign

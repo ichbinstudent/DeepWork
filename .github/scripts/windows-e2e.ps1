@@ -4,7 +4,11 @@
 # uninstall and downgrade, uninstall, and check that nothing is left behind.
 param(
     # The installer to test (package-windows.ps1).
-    [Parameter(Mandatory)][string]$Setup
+    [Parameter(Mandatory)][string]$Setup,
+    # Pre-built window helper (compiled natively in CI to skip .NET compile).
+    [string]$WindowedExe = '',
+    # Skip slow PR-only checks (Defender scan, informational FPS log).
+    [switch]$Fast
 )
 $ErrorActionPreference = 'Stop'
 
@@ -64,6 +68,14 @@ function Uninstall([string[]]$extra) {
     while (Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }
     $p.ExitCode
 }
+function Wait-Until([scriptblock]$cond, [int]$seconds = 15) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (& $cond) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    [bool](& $cond)
+}
 function ServiceUp {
     for ($i = 0; $i -lt 40; $i++) {
         $s = Get-Service DeepWork -ErrorAction SilentlyContinue
@@ -110,7 +122,9 @@ Check ($out -match 'No blocks yet') 'status answers'
 $out = Ctl add Test list:gambling example.com
 Check ($out -match 'deepworkctl start Test') 'add suggests the name'
 Ctl start Test 5 | Out-Null
-Start-Sleep -Seconds 8
+Wait-Until {
+    ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') -and ((Blocklist) -contains 'example.com')
+} 15 | Out-Null
 Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'hosts file blocks example.com'
 Check ((Blocklist) -contains 'example.com') 'Chrome blocklist has example.com'
 Check ((Get-ItemProperty $chrome).DnsOverHttpsMode -eq 'off') "Chrome's secure DNS is off"
@@ -131,8 +145,11 @@ function Start-Pinger([string]$name) {
 $asked = Join-Path $apps 'asked.txt'
 $shown = Join-Path $apps 'shown.txt'
 # Not a console program: closing its console would end it without asking.
-$source = Join-Path $apps 'windowed.cs'
-@"
+if ($WindowedExe -and (Test-Path $WindowedExe)) {
+    Copy-Item $WindowedExe "$apps\windowed.exe"
+} else {
+    $source = Join-Path $apps 'windowed.cs'
+    @"
 using System;
 using System.IO;
 using System.Windows.Forms;
@@ -146,13 +163,19 @@ static class Program {
     }
 }
 "@ | Set-Content $source
-& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Add-Type -Path '$source' -ReferencedAssemblies System.Windows.Forms -OutputAssembly '$apps\windowed.exe' -OutputType WindowsApplication"
+    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+    if (Test-Path $csc) {
+        & $csc /nologo /target:winexe /r:System.Windows.Forms.dll "/out:$apps\windowed.exe" $source
+    } else {
+        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Add-Type -Path '$source' -ReferencedAssemblies System.Windows.Forms -OutputAssembly '$apps\windowed.exe' -OutputType WindowsApplication"
+    }
+}
 Check (Test-Path "$apps\windowed.exe") 'the window program is built'
 function Start-Window {
     Remove-Item $shown, $asked -ErrorAction SilentlyContinue
     $p = Start-Process "$apps\windowed.exe" -ArgumentList "`"$shown`"", "`"$asked`"" -PassThru
-    for ($i = 0; $i -lt 60 -and -not (Test-Path $shown); $i++) { Start-Sleep -Seconds 1 }
-    Write-Host "window shown: $(Test-Path $shown), after $i s"
+    for ($i = 0; $i -lt 300 -and -not (Test-Path $shown); $i++) { Start-Sleep -Milliseconds 200 }
+    Write-Host "window shown: $(Test-Path $shown), after $([math]::Round($i * 0.2, 1)) s"
     $p
 }
 # The service's helper for asking, by itself.
@@ -180,24 +203,28 @@ Check ($again.WaitForExit(5000)) 'a blocked program is closed when it starts'
 Check (-not $keep.HasExited) 'another program keeps running'
 Ctl stop Apps | Out-Null
 $after = Start-Pinger 'blockme'
-Start-Sleep -Seconds 5
+Start-Sleep -Seconds 3
 Check (-not $after.HasExited) 'the program runs after the block'
 Stop-Process -Id $after.Id, $keep.Id -Force
 
 # Microsoft Defender, where the runner has it running: nothing of ours is
 # flagged, and it leaves the blocks in the hosts file alone.
-$defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
-if ($defender -and $defender.AntivirusEnabled -and $defender.RealTimeProtectionEnabled) {
-    Update-MpSignature -ErrorAction SilentlyContinue
-    Start-MpScan -ScanType CustomScan -ScanPath $dir
-    Start-MpScan -ScanType CustomScan -ScanPath $Setup
-    $found = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)
-    $found | Format-List | Out-String | Write-Host
-    Check ($found.Count -eq 0) 'Microsoft Defender finds nothing in DeepWork'
-    Start-Sleep -Seconds 5
-    Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'the hosts file still blocks after the scan'
+if ($Fast) {
+    Write-Host 'note: skipping Microsoft Defender scan in fast PR mode'
 } else {
-    Write-Host "note: Microsoft Defender isn't running on this runner"
+    $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
+    if ($defender -and $defender.AntivirusEnabled -and $defender.RealTimeProtectionEnabled) {
+        Update-MpSignature -ErrorAction SilentlyContinue
+        Start-MpScan -ScanType CustomScan -ScanPath $dir
+        Start-MpScan -ScanType CustomScan -ScanPath $Setup
+        $found = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)
+        $found | Format-List | Out-String | Write-Host
+        Check ($found.Count -eq 0) 'Microsoft Defender finds nothing in DeepWork'
+        Start-Sleep -Seconds 5
+        Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'the hosts file still blocks after the scan'
+    } else {
+        Write-Host "note: Microsoft Defender isn't running on this runner"
+    }
 }
 
 # The app, from the installed copy (MSYS2 isn't on the PATH here, so the
@@ -236,7 +263,7 @@ $env:DEEPWORK_DEBUG_OPEN = 'apps'
 $env:DEEPWORK_DEBUG_SHOT = Join-Path $shots 'apps.png'
 $log = Join-Path $shots 'apps.log'
 $notepad = Start-Process notepad.exe -PassThru
-Start-Sleep -Seconds 3
+Wait-Until { @(Get-Process -Name notepad -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }).Count -gt 0 } 4 | Out-Null
 $p = Start-Process (Join-Path $dir 'deepwork.exe') -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
 Check ($p.WaitForExit(60000)) 'the app picker opens'
 Get-Content $log
@@ -250,24 +277,28 @@ Remove-Item Env:DEEPWORK_DEBUG_OPEN, Env:DEEPWORK_DEBUG_SHOT
 
 # Frame rate with Windows' default timer and with the 1 ms timer the app asks
 # for (informational: the runners have no GPU and no real display).
-foreach ($mode in 'default', 'fine') {
-    $env:DEEPWORK_DEBUG_FPS = '1'
-    if ($mode -eq 'default') { $env:DEEPWORK_COARSE_TIMER = '1' } else { Remove-Item Env:DEEPWORK_COARSE_TIMER -ErrorAction SilentlyContinue }
-    $log = Join-Path $shots "fps-$mode.log"
-    $p = Start-Process (Join-Path $dir 'deepwork.exe') -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
-    if (-not $p.WaitForExit(60000)) { $p.Kill() }
-    Write-Host "frame rate, $mode timer: $((Get-Content $log -ErrorAction SilentlyContinue | Select-String '^fps:') -join ' ')"
+if (-not $Fast) {
+    foreach ($mode in 'default', 'fine') {
+        $env:DEEPWORK_DEBUG_FPS = '1'
+        if ($mode -eq 'default') { $env:DEEPWORK_COARSE_TIMER = '1' } else { Remove-Item Env:DEEPWORK_COARSE_TIMER -ErrorAction SilentlyContinue }
+        $log = Join-Path $shots "fps-$mode.log"
+        $p = Start-Process (Join-Path $dir 'deepwork.exe') -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+        if (-not $p.WaitForExit(60000)) { $p.Kill() }
+        Write-Host "frame rate, $mode timer: $((Get-Content $log -ErrorAction SilentlyContinue | Select-String '^fps:') -join ' ')"
+    }
+    Remove-Item Env:DEEPWORK_DEBUG_FPS, Env:DEEPWORK_COARSE_TIMER -ErrorAction SilentlyContinue
 }
-Remove-Item Env:DEEPWORK_DEBUG_FPS, Env:DEEPWORK_COARSE_TIMER -ErrorAction SilentlyContinue
 
 # A crashed (or killed) service comes back by itself.
 Stop-Process -Name deepwork-daemon -Force
-Start-Sleep -Seconds 3
+Start-Sleep -Milliseconds 1200
 Check (ServiceUp) 'the service restarts after being killed'
 Check (@(Get-Process deepwork-daemon).Count -eq 1) 'only one service process'
 
 Ctl stop Test | Out-Null
-Start-Sleep -Seconds 4
+Wait-Until {
+    -not ((Get-Content $hosts -Raw) -match 'example\.com') -and -not ((Blocklist) -contains 'example.com')
+} 10 | Out-Null
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.com')) 'hosts file is clean again'
 Check (-not ((Blocklist) -contains 'example.com')) 'Chrome blocklist is clean again'
 if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key is gone" }
@@ -275,13 +306,13 @@ if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key 
 # Updating keeps blocks and a running lock.
 Ctl add Locked --lock strict example.org | Out-Null
 Ctl start Locked 5 | Out-Null
-Start-Sleep -Seconds 4
+Wait-Until { (Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.org' } 10 | Out-Null
 Check ((Install $Setup 'update') -eq 0) 'installing again (update) succeeds'
 Check (ServiceUp) 'the service runs after the update'
 $ErrorActionPreference = 'Continue'; & $ctl locked; $locked = $LASTEXITCODE -eq 0; $ErrorActionPreference = 'Stop'
 Check $locked 'the block is still locked after the update'
 Check ((Ctl status) -match 'Test') 'blocks are kept'
-Start-Sleep -Seconds 4
+Wait-Until { (Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.org' } 10 | Out-Null
 Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.org') 'still blocking after the update'
 
 # Locked: no uninstall.
