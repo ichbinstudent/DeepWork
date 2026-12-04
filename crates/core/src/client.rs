@@ -5,14 +5,17 @@ use std::io::{BufRead, BufReader, Write};
 use serde::de::DeserializeOwned;
 
 use crate::model::BlockConfig;
-use crate::protocol::{Event, Request, Response, Stats, Status, socket_path};
+use crate::protocol::{ErrorCode, Event, Request, Response, Stats, Status, socket_path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
     /// The daemon isn't running or the socket isn't accessible.
     Unavailable(String),
     /// The daemon refused the request.
-    Refused(String),
+    Refused {
+        message: String,
+        code: Option<ErrorCode>,
+    },
     Protocol(String),
 }
 
@@ -20,7 +23,7 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClientError::Unavailable(e) => write!(f, "DeepWork service unavailable: {e}"),
-            ClientError::Refused(e) => f.write_str(e),
+            ClientError::Refused { message, .. } => f.write_str(message),
             ClientError::Protocol(e) => write!(f, "Protocol error: {e}"),
         }
     }
@@ -131,9 +134,10 @@ impl Client {
         if resp.ok {
             Ok(resp.data)
         } else {
-            Err(ClientError::Refused(
-                resp.error.unwrap_or_else(|| "request refused".into()),
-            ))
+            Err(ClientError::Refused {
+                message: resp.error.unwrap_or_else(|| "request refused".into()),
+                code: resp.error_code,
+            })
         }
     }
 

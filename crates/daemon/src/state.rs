@@ -12,8 +12,8 @@ use deepwork_core::model::{
     weakening_reasons, zones_differ,
 };
 use deepwork_core::protocol::{
-    BlockStatus, Capabilities, DayStats, Event, HardcoreStatus, NetStatus, Request, Response,
-    Stats, Status,
+    BlockStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request,
+    Response, Stats, Status,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,7 +110,34 @@ pub struct Daemon {
     pub caps: Capabilities,
 }
 
-type R<T> = Result<T, String>;
+#[derive(Debug)]
+struct RequestError {
+    code: ErrorCode,
+    message: String,
+}
+
+impl RequestError {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
+    }
+}
+
+impl From<&str> for RequestError {
+    fn from(message: &str) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
+    }
+}
+
+type R<T> = Result<T, RequestError>;
 
 impl Daemon {
     pub fn new(mut p: Persisted, boot_id: String, caps: Capabilities) -> Self {
@@ -156,7 +183,7 @@ impl Daemon {
             .blocks
             .iter_mut()
             .find(|b| b.id == id)
-            .ok_or_else(|| "No such block".to_string())
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))
     }
 
     // ------------------------------------------------------------------ tick
@@ -164,6 +191,15 @@ impl Daemon {
     /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
     /// the last tick according to the wall clock and the monotonic clock.
     pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Plan {
+        self.adjust_for_clock_jump(now, wall_dt, mono_dt);
+        self.follow_zone(now);
+        self.advance_blocks(now);
+        let plan = self.build_plan(now);
+        self.update_stats(now, mono_dt, plan.frozen);
+        plan
+    }
+
+    fn adjust_for_clock_jump(&mut self, now: f64, wall_dt: f64, mono_dt: f64) {
         // Clock tamper protection: if the wall clock jumped, shift every
         // timer so the remaining durations stay the same.
         let skew = wall_dt - mono_dt;
@@ -215,13 +251,11 @@ impl Daemon {
                 "Timers were adjusted so the clock change doesn't end any blocks early.".into(),
             );
         }
-        self.follow_zone(now);
+    }
 
-        let boot = self.boot_id.clone();
-        let mut plan = Plan::default();
-        let mut enforcing_now = HashSet::new();
-        let mut transitions = Vec::new();
-        let mut hardcore_wanted: f64 = 0.0;
+    fn advance_blocks(&mut self, now: f64) {
+        let boot = &self.boot_id;
+        let cutoff = today_key(now - 8.0 * DAY);
         for b in &mut self.p.blocks {
             if let Some((start, _)) = b.window(now) {
                 if b.rt.lock_boot_id.is_empty() {
@@ -255,9 +289,16 @@ impl Daemon {
                 b.rt.pause_until = 0.0;
                 self.dirty = true;
             }
-            let cutoff = today_key(now - 8.0 * DAY);
             b.rt.allowance_used.retain(|k, _| *k > cutoff);
+        }
+    }
 
+    fn build_plan(&mut self, now: f64) -> Plan {
+        let mut plan = Plan::default();
+        let mut enforcing_now = HashSet::new();
+        let mut transitions = Vec::new();
+        let mut hardcore_wanted: f64 = 0.0;
+        for b in &self.p.blocks {
             if let Some(until) = b.hardcore_until(now) {
                 hardcore_wanted = hardcore_wanted.max(until);
             }
@@ -303,7 +344,6 @@ impl Daemon {
                 );
             }
         }
-        let focusing = !enforcing_now.is_empty();
         self.was_enforcing = enforcing_now;
 
         self.order_locked_sites(now);
@@ -327,15 +367,17 @@ impl Daemon {
             );
         }
         self.was_frozen = plan.frozen;
+        plan
+    }
 
-        if focusing || plan.frozen {
+    fn update_stats(&mut self, now: f64, mono_dt: f64, frozen: bool) {
+        if !self.was_enforcing.is_empty() || frozen {
             self.day(now).focus_seconds += mono_dt.clamp(0.0, 5.0);
         }
         if self.p.stats.len() > 400 {
             let cutoff = today_key(now - 400.0 * DAY);
             self.p.stats.retain(|k, _| *k > cutoff);
         }
-        plan
     }
 
     pub fn record_kills(&mut self, now: f64, kills: Vec<(String, String)>) {
@@ -420,14 +462,16 @@ impl Daemon {
                 "Hardcore blocks have kept administrator rights away for 7 days in a row, so \
                  they are back for an hour. “{name}” can be hardcore again after {}.",
                 format_time(self.p.hardcore_last.max(limit) + HARDCORE_BREAK)
-            ));
+            )
+            .into());
         }
         Err(format!(
             "“{name}” is hardcore, so it can run for at most 7 days in one go (together with \
              hardcore blocks before it that ended less than an hour earlier), here until {}. \
              Administrator rights must come back now and then, e.g. for updates.",
             format_time(limit)
-        ))
+        )
+        .into())
     }
 
     /// Numbers the websites of locked blocks in the order they were first
@@ -578,7 +622,7 @@ impl Daemon {
         fn wrap<T: Serialize>(r: R<T>) -> Response {
             match r {
                 Ok(v) => Response::ok(v),
-                Err(e) => Response::err(e),
+                Err(e) => Response::refusal(e.code, e.message),
             }
         }
         match req {
@@ -629,31 +673,40 @@ impl Daemon {
         old_app_mode: Option<AppMode>,
     ) -> R<()> {
         if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
-            return Err(format!(
-                "The “{}” lock isn't available on {} yet",
-                cfg.lock.label(),
-                self.caps.os
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "The “{}” lock isn't available on {} yet",
+                    cfg.lock.label(),
+                    self.caps.os
+                ),
             ));
         }
         if cfg.app_mode == AppMode::Allow
             && !self.caps.app_allowlist
             && old_app_mode != Some(AppMode::Allow)
         {
-            return Err(format!(
-                "Blocking all applications but some isn't available on {} yet",
-                self.caps.os
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Blocking all applications but some isn't available on {} yet",
+                    self.caps.os
+                ),
             ));
         }
         if !cfg.apps.is_empty() && !self.caps.apps {
-            return Err(format!(
-                "Blocking applications isn't available on {} yet",
-                self.caps.os
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Blocking applications isn't available on {} yet",
+                    self.caps.os
+                ),
             ));
         }
         if !cfg.websites.is_empty() && !self.caps.websites {
-            return Err(format!(
-                "Blocking websites isn't available on {} yet",
-                self.caps.os
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Blocking websites isn't available on {} yet", self.caps.os),
             ));
         }
         Ok(())
@@ -686,7 +739,7 @@ impl Daemon {
 
     fn create(&mut self, config: BlockConfig, password: Option<String>, now: f64) -> R<String> {
         if self.p.blocks.len() >= MAX_BLOCKS {
-            return Err(format!("There can be at most {MAX_BLOCKS} blocks"));
+            return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
         let config = validate_config(config).map_err(|e| e.0)?;
         check_protection(&config, now)?;
@@ -753,10 +806,13 @@ impl Daemon {
                         "You can still add websites or schedule time, or remove allowed apps."
                     }
                 };
-                return Err(format!(
-                    "“{}” is locked, so you can't {}. {allowed_edits}",
-                    b.config.name,
-                    join_human(&reasons)
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked, so you can't {}. {allowed_edits}",
+                        b.config.name,
+                        join_human(&reasons)
+                    ),
                 ));
             }
         }
@@ -795,9 +851,12 @@ impl Daemon {
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.locked(now, &boot) {
-            return Err(format!(
-                "“{}” is locked and can't be deleted right now",
-                b.config.name
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked and can't be deleted right now",
+                    b.config.name
+                ),
             ));
         }
         self.p.blocks.retain(|b| b.id != id);
@@ -816,7 +875,7 @@ impl Daemon {
             .blocks
             .iter()
             .find(|b| b.id == id)
-            .ok_or("No such block")?;
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
         if b.config.lock == LockKind::Hardcore {
             let start = b.window(now).map_or(now, |w| w.0);
             let end = now + minutes as f64 * 60.0;
@@ -827,7 +886,8 @@ impl Daemon {
             return Err(format!(
                 "“{}” has nothing to block yet. Add a website or an app first.",
                 b.config.name
-            ));
+            )
+            .into());
         }
         if !b.in_window(now) {
             b.rt.cycle_start = now;
@@ -848,7 +908,10 @@ impl Daemon {
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.locked(now, &boot) {
-            return Err(format!("“{}” is locked. Unlock it first.", b.config.name));
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("“{}” is locked. Unlock it first.", b.config.name),
+            ));
         }
         if let Some((_, end)) = b.sched_window(now) {
             b.rt.skip_until = end.min(now + DAY);
@@ -872,19 +935,29 @@ impl Daemon {
             LockKind::Random => random_text(b.config.random_length as usize),
             LockKind::Password => String::new(),
             LockKind::Restart => {
-                return Err("This block unlocks after you restart your computer".into());
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "This block unlocks after you restart your computer",
+                ));
             }
             LockKind::Strict | LockKind::Hardcore if protected_only => {
-                return Err(format!(
-                    "This block is strict. Its settings stay protected until {until}."
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("This block is strict. Its settings stay protected until {until}."),
                 ));
             }
             LockKind::Strict | LockKind::Hardcore => {
-                return Err("This block is strict. It ends when the time is up.".into());
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "This block is strict. It ends when the time is up.",
+                ));
             }
             // Only possible for protections set before a lock was required.
             LockKind::None => {
-                return Err(format!("The settings are protected until {until}."));
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("The settings are protected until {until}."),
+                ));
             }
         };
         self.challenges.insert(id.to_string(), text.clone());
@@ -908,7 +981,12 @@ impl Daemon {
                 let hash = b.password_hash.clone();
                 self.check_password(id, response, &hash, now)?;
             }
-            _ => return Err("This block can't be unlocked".into()),
+            _ => {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "This block can't be unlocked",
+                ));
+            }
         }
         // Unlocked for the rest of the running window, and at least a few
         // minutes so a protected block that isn't running can be edited.
@@ -927,7 +1005,8 @@ impl Daemon {
             return Err(format!(
                 "Too many wrong passwords. Try again in {}.",
                 seconds_text(next - now)
-            ));
+            )
+            .into());
         }
         if verify_password(response, hash) {
             self.guesses.remove(id);
@@ -941,11 +1020,12 @@ impl Daemon {
             (FIRST_GUESS_WAIT * 2f64.powi(doublings)).min(MAX_GUESS_WAIT)
         };
         self.guesses.insert(id.to_string(), (wrong, now + wait));
-        Err(if wait > 0.0 {
+        let message = if wait > 0.0 {
             format!("Wrong password. Try again in {}.", seconds_text(wait))
         } else {
             "Wrong password".into()
-        })
+        };
+        Err(message.into())
     }
 
     fn take_break(&mut self, id: &str, minutes: u32, now: f64) -> R<f64> {
@@ -985,16 +1065,22 @@ impl Daemon {
         if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &boot)) {
             let reasons = settings_weakening(&self.p.settings, &settings);
             if !reasons.is_empty() {
-                return Err(format!(
-                    "“{}” is locked, so you can't {} right now.",
-                    b.config.name,
-                    join_human(&reasons)
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked, so you can't {} right now.",
+                        b.config.name,
+                        join_human(&reasons)
+                    ),
                 ));
             }
         }
         if self.p.frozen_until > now && !settings_weakening(&self.p.settings, &settings).is_empty()
         {
-            return Err("Settings can't be relaxed during a freeze".into());
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Settings can't be relaxed during a freeze",
+            ));
         }
         self.p.settings = settings;
         Ok(())
@@ -1002,7 +1088,10 @@ impl Daemon {
 
     fn freeze(&mut self, minutes: u32, now: f64) -> R<()> {
         if !self.caps.freeze {
-            return Err(format!("Freeze isn't available on {} yet", self.caps.os));
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
         }
         if minutes == 0 || minutes > MAX_FREEZE_MINUTES {
             return Err("Freeze for between 1 minute and 12 hours".into());
