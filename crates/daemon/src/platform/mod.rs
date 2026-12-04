@@ -81,6 +81,11 @@ pub trait System: Send {
 /// portable (see [`crate::procs`]).
 pub trait ProcessTable: Send {
     fn list(&self) -> Vec<Proc>;
+    /// Whether [`ProcessTable::list`] fills in [`Proc::app_unit`] and
+    /// [`Proc::ppid`], so blocks can close every app except some.
+    fn knows_apps(&self) -> bool {
+        false
+    }
     /// How long a process gets between being asked and being killed.
     fn grace(&self) -> Duration {
         Duration::from_secs(3)
@@ -157,6 +162,7 @@ impl Platform {
             websites: self.system.hosts_file().is_some(),
             browser_policies: self.browsers.is_some(),
             apps: self.processes.is_some(),
+            app_allowlist: self.processes.as_ref().is_some_and(|p| p.knows_apps()),
             encrypted_dns: net.doh,
             https_filter: net.filter,
             tunnels: net.tunnels,

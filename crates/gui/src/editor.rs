@@ -6,7 +6,9 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::MAX_WEBSITES;
-use deepwork_core::model::{BlockConfig, COLORS, LockKind, normalize_app, normalize_domain};
+use deepwork_core::model::{
+    AppMode, BlockConfig, COLORS, LockKind, normalize_app_rule, normalize_domain,
+};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gio, glib};
@@ -27,6 +29,10 @@ struct Editor {
     apps: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    add_app: adw::EntryRow,
+    choose_app: gtk::Button,
+    /// The list of the other app mode, kept while switching back and forth.
+    other_apps: RefCell<Vec<String>>,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
     installed: Vec<AppEntry>,
@@ -38,8 +44,15 @@ impl Editor {
         !self.locked || !self.orig.websites.iter().any(|w| w == s)
     }
 
+    /// Locked blocks can't lose apps they blocked, or allow more.
     fn removable_app(&self, a: &str) -> bool {
-        !self.locked || !self.orig.apps.iter().any(|x| x.eq_ignore_ascii_case(a))
+        !self.locked
+            || self.orig.app_mode == AppMode::Allow
+            || !self.orig.apps.iter().any(|x| x.eq_ignore_ascii_case(a))
+    }
+
+    fn can_add_apps(&self) -> bool {
+        !self.locked || self.orig.app_mode == AppMode::Block
     }
 }
 
@@ -233,12 +246,45 @@ fn import_sites(ed: &Rc<Editor>) {
 
 fn render_apps(ed: &Rc<Editor>) {
     clear_listbox(&ed.apps);
-    let list = ed.cfg.borrow().apps.clone();
+    let (list, mode) = {
+        let cfg = ed.cfg.borrow();
+        (cfg.apps.clone(), cfg.app_mode)
+    };
     ed.apps.set_visible(!list.is_empty());
+    let caps = ed.ctx.store.capabilities();
+    let (title, description, add) = match mode {
+        AppMode::Block => (
+            "Applications",
+            "Closed as soon as they start while the block is on.".to_string(),
+            "Add by process name, e.g. steam",
+        ),
+        AppMode::Allow if caps.app_allowlist => (
+            "Allowed applications",
+            "Every other app is closed while the block is on. Your desktop and system \
+             services keep running; apps of filter lists stay blocked."
+                .to_string(),
+            "Allow by process name, e.g. heptabase",
+        ),
+        AppMode::Allow => (
+            "Allowed applications",
+            format!(
+                "Blocking all apps except these isn't available on {} yet. \
+                 Apps of filter lists are still blocked.",
+                caps.os
+            ),
+            "Allow by process name, e.g. heptabase",
+        ),
+    };
+    if ed.apps_group.is_sensitive() {
+        ed.apps_group.set_description(Some(&description));
+    }
+    ed.add_app.set_title(add);
+    ed.add_app.set_sensitive(ed.can_add_apps());
+    ed.choose_app.set_sensitive(ed.can_add_apps());
     ed.apps_group.set_title(&if list.is_empty() {
-        "Applications".to_string()
+        title.to_string()
     } else {
-        format!("Applications ({})", list.len())
+        format!("{title} ({})", list.len())
     });
     for rule in list.iter().rev() {
         let (name, icon) = apps::describe_rule(rule, &ed.installed);
@@ -287,9 +333,10 @@ fn add_sites(ed: &Rc<Editor>, input: &str) -> Result<usize, String> {
 }
 
 fn add_apps(ed: &Rc<Editor>, rules: &[String]) -> Result<usize, String> {
+    let mode = ed.cfg.borrow().app_mode;
     let normalized = rules
         .iter()
-        .map(|r| normalize_app(r).map_err(|e| e.0))
+        .map(|r| normalize_app_rule(r, mode).map_err(|e| e.0))
         .collect::<Result<Vec<_>, _>>()?;
     let mut added = 0;
     let mut cfg = ed.cfg.borrow_mut();
@@ -346,10 +393,17 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             "Websites",
             "Blocked in every browser. Subdomains are included.",
         ),
-        apps_group: group(
-            "Applications",
-            "Closed as soon as they start while the block is on.",
-        ),
+        apps_group: group("Applications", ""),
+        add_app: adw::EntryRow::builder().show_apply_button(true).build(),
+        choose_app: gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .label("Choose app")
+                    .icon_name("view-app-grid-symbolic")
+                    .build(),
+            )
+            .build(),
+        other_apps: RefCell::new(vec![]),
         installed: apps::installed(),
     });
     // Features the service can't provide on this OS.
@@ -365,13 +419,18 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     }
 
     let page_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let locked_hint = match cfg.app_mode {
+        AppMode::Block => "You can add lists, websites, apps and times, but not remove anything.",
+        AppMode::Allow => {
+            "You can add lists, websites and times, or remove allowed apps, but not weaken the block."
+        }
+    };
     let banner = adw::Banner::new(&match existing {
         Some(b) if b.locked && !b.active && b.protected => format!(
-            "Protected until {}. You can add lists, websites, apps and times, but not remove anything.",
+            "Protected until {}. {locked_hint}",
             format_time(b.config.protect_until)
         ),
-        _ => "This block is locked. You can add lists, websites, apps and times, but not remove anything."
-            .to_string(),
+        _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);
     if let Some(b) = existing
@@ -534,14 +593,41 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     prefs.add(&ed.sites_group);
 
     // ------------------------------------------------------------- apps
-    let choose = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .label("Choose app")
-                .icon_name("view-app-grid-symbolic")
-                .build(),
-        )
+    let allow_only = adw::SwitchRow::builder()
+        .title("Block all apps except these")
+        .subtitle(if caps.app_allowlist {
+            "Only the apps on the list may run".to_string()
+        } else {
+            format!(
+                "Isn't available on {} yet — turn off to block specific apps instead",
+                caps.os
+            )
+        })
+        .active(cfg.app_mode == AppMode::Allow)
+        .sensitive(!locked && (caps.app_allowlist || cfg.app_mode == AppMode::Allow))
+        .visible(caps.app_allowlist || cfg.app_mode == AppMode::Allow)
         .build();
+    {
+        let ed = ed.clone();
+        allow_only.connect_active_notify(move |row| {
+            let mode = if row.is_active() {
+                AppMode::Allow
+            } else {
+                AppMode::Block
+            };
+            {
+                let mut cfg = ed.cfg.borrow_mut();
+                if cfg.app_mode == mode {
+                    return;
+                }
+                cfg.app_mode = mode;
+                std::mem::swap(&mut cfg.apps, &mut *ed.other_apps.borrow_mut());
+            }
+            render_apps(&ed);
+        });
+    }
+    ed.apps_group.add(&allow_only);
+    let choose = ed.choose_app.clone();
     choose.add_css_class("flat");
     {
         let ed = ed.clone();
@@ -554,10 +640,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         });
     }
     ed.apps_group.set_header_suffix(Some(&choose));
-    let add_app = adw::EntryRow::builder()
-        .title("Add by process name, e.g. steam")
-        .show_apply_button(true)
-        .build();
+    let add_app = ed.add_app.clone();
     let on_add_app = {
         let ed = ed.clone();
         move |row: &adw::EntryRow| {

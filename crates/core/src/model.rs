@@ -214,6 +214,18 @@ impl LockKind {
     }
 }
 
+/// What a block's own app rules mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    /// Close the apps on the list.
+    #[default]
+    Block,
+    /// Close every app except those on the list. Apps of included filter
+    /// lists stay blocked even if the list allows them.
+    Allow,
+}
+
 /// Filter list every hardcore block includes, so tunnels can't get around it.
 pub const HARDCORE_LIST: &str = "vpn";
 /// Longest time hardcore blocks may keep administrator rights away in one
@@ -232,7 +244,9 @@ pub struct BlockConfig {
     pub name: String,
     pub color: String,
     pub websites: Vec<String>,
+    /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
     pub apps: Vec<String>,
+    pub app_mode: AppMode,
     /// Ids of built-in filter lists (see [`crate::lists`]).
     pub lists: Vec<String>,
     /// `[start, end)` ranges in minutes of the week, Monday 00:00 = 0.
@@ -257,6 +271,7 @@ impl Default for BlockConfig {
             color: "blue".into(),
             websites: vec![],
             apps: vec![],
+            app_mode: AppMode::Block,
             lists: vec![],
             schedule: vec![],
             schedule_enabled: false,
@@ -280,17 +295,27 @@ impl BlockConfig {
         out
     }
 
-    /// Own app rules plus those of every included filter list (deduplicated,
-    /// ignoring case).
+    /// Rules of the apps this block closes by name: its own (unless they are
+    /// the allowed ones) plus those of every included filter list
+    /// (deduplicated, ignoring case).
     pub fn effective_apps(&self) -> Vec<String> {
         let mut seen = BTreeSet::new();
+        let own = match self.app_mode {
+            AppMode::Block => &self.apps[..],
+            AppMode::Allow => &[],
+        };
         let lists = self.effective_lists().into_iter();
-        self.apps
-            .iter()
+        own.iter()
             .cloned()
             .chain(lists.flat_map(|l| l.apps.iter().map(|a| a.to_string())))
             .filter(|a| seen.insert(a.to_lowercase()))
             .collect()
+    }
+
+    /// With [`AppMode::Allow`], the rules of the only apps that may run
+    /// (apps of [`BlockConfig::effective_apps`] are closed all the same).
+    pub fn allowed_apps(&self) -> Option<&[String]> {
+        (self.app_mode == AppMode::Allow).then_some(&self.apps[..])
     }
 
     /// Included filter lists, plus the VPN list for hardcore blocks.
@@ -303,7 +328,9 @@ impl BlockConfig {
     }
 
     pub fn blocks_nothing(&self) -> bool {
-        self.effective_websites().is_empty() && self.effective_apps().is_empty()
+        self.effective_websites().is_empty()
+            && self.effective_apps().is_empty()
+            && self.allowed_apps().is_none()
     }
 }
 
@@ -444,7 +471,14 @@ pub(crate) fn is_shell_package(family: &str) -> bool {
 /// e.g. `cmd:net.minecraft.client.main.Main` for a Java game.
 pub const CMD_PREFIX: &str = "cmd:";
 
+/// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
 pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
+    normalize_app_rule(raw, AppMode::Block)
+}
+
+/// A rule for an app to block or, with [`AppMode::Allow`], to allow (system
+/// processes may be allowed; they are never closed anyway).
+pub fn normalize_app_rule(raw: &str, mode: AppMode) -> Result<String, ValidationError> {
     let s = raw.trim();
     if let Some(needle) = s.strip_prefix(CMD_PREFIX) {
         let needle = needle.trim();
@@ -470,7 +504,7 @@ pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
         return invalid(format!("“{s}” is not a valid application name"));
     }
     let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
-    if is_protected_process(base) {
+    if mode == AppMode::Block && is_protected_process(base) {
         return invalid(format!("“{s}” is a system process and cannot be blocked"));
     }
     Ok(s.to_string())
@@ -521,7 +555,7 @@ pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationErro
         .apps
         .iter()
         .filter(|a| !a.trim().is_empty())
-        .map(|a| normalize_app(a))
+        .map(|a| normalize_app_rule(a, c.app_mode))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter(|a| seen.insert(a.to_lowercase()))
@@ -586,6 +620,19 @@ pub fn weakening_reasons(
         .any(|a| !new_apps.contains(&a.to_lowercase()))
     {
         reasons.push("remove applications");
+    }
+    match (old.allowed_apps(), new.allowed_apps()) {
+        (None, None) => {}
+        (Some(old_allowed), Some(new_allowed)) => {
+            let old_allowed: BTreeSet<_> = old_allowed.iter().map(|a| a.to_lowercase()).collect();
+            if new_allowed
+                .iter()
+                .any(|a| !old_allowed.contains(&a.to_lowercase()))
+            {
+                reasons.push("allow more applications");
+            }
+        }
+        _ => reasons.push("switch between blocking and allowing applications"),
     }
     if old.schedule_enabled {
         if !new.schedule_enabled {

@@ -25,6 +25,7 @@ and the service refuses it.
 | Cutting off sites that are already open | ✅ | ✅ |
 | Browser policies (URL blocklist, secure DNS off) | ✅ | ✅ |
 | App blocking | ✅ | ✅ |
+| Blocking all apps except some | ✅ | — |
 | Encrypted DNS blocking, HTTPS filter, VPN blocking | ✅ | — |
 | Freeze (lock the screen) | ✅ | — |
 | Locks: random text, password, strict, protected settings | ✅ | ✅ |
@@ -60,6 +61,11 @@ and the service refuses it.
   (block their website instead).
 
 **Linux:**
+- *Block all apps except these* closes the apps your desktop started as apps: those it runs in
+  their own systemd unit (`app-*`, as GNOME, KDE Plasma and Flatpak do, and snaps). The
+  desktop itself, services, and what the system starts at login (`/etc/xdg/autostart`: input
+  methods, applets) keep running. On desktops that don't start apps in units of their own (e.g. a
+  window manager started without systemd), it closes nothing but the filter lists' apps.
 - Hardcore mode removes administrator rights through sudo, doas, polkit and the root password.
   Other ways to become root (a root shell left open, `su` with another password, physical access)
   aren't covered.

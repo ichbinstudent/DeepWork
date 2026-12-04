@@ -2,7 +2,7 @@
 
 use deepwork_core::client::Client;
 use deepwork_core::lists;
-use deepwork_core::model::{BlockConfig, LockKind, normalize_app, normalize_domain};
+use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_duration, now};
 
@@ -15,8 +15,9 @@ const USAGE: &str = "usage: deepworkctl <command>
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if any block is locked or a freeze is running
   lists                  show the built-in filter lists
-  add <name> [--lock none|random|strict] <site|list:ID|app:NAME>...
-                         create a block, e.g. add Social list:social reddit.com app:steam
+  add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:NAME>...
+                         create a block, e.g. add Social list:social reddit.com app:steam;
+                         only:NAME blocks every app except the ones named so
   delete <block>         delete a block (if it isn't locked)
   --version              show the version
 
@@ -42,16 +43,24 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
                 return Err(format!("no filter list “{id}” (see: deepworkctl lists)"));
             }
             cfg.lists.push(id.to_string());
-        } else if let Some(app) = a.strip_prefix("app:") {
+        } else if let Some((mode, app)) = a
+            .strip_prefix("app:")
+            .map(|app| (AppMode::Block, app))
+            .or_else(|| a.strip_prefix("only:").map(|app| (AppMode::Allow, app)))
+        {
+            if !cfg.apps.is_empty() && cfg.app_mode != mode {
+                return Err("a block either blocks apps (app:) or allows only some (only:)".into());
+            }
+            cfg.app_mode = mode;
             cfg.apps
-                .push(normalize_app(app).map_err(|e| format!("{a}: {e}"))?);
+                .push(normalize_app_rule(app, mode).map_err(|e| format!("{a}: {e}"))?);
         } else {
             cfg.websites
                 .push(normalize_domain(a).map_err(|e| format!("{a}: {e}"))?);
         }
     }
     if cfg.websites.is_empty() && cfg.lists.is_empty() && cfg.apps.is_empty() {
-        return Err("name at least one website, list:ID or app:NAME".into());
+        return Err("name at least one website, list:ID, app:NAME or only:NAME".into());
     }
     Ok(cfg)
 }
@@ -95,13 +104,17 @@ fn main() {
                 } else {
                     "off".to_string()
                 };
+                let apps = match b.config.allowed_apps() {
+                    Some([]) => "all apps".to_string(),
+                    Some(allowed) => format!("all apps but {}", allowed.len()),
+                    None => format!("{} apps", b.config.effective_apps().len()),
+                };
                 println!(
-                    "{} {:<24} {:<26} {} sites, {} apps{}   [{}]",
+                    "{} {:<24} {:<26} {} sites, {apps}{}   [{}]",
                     if b.locked { "🔒" } else { "  " },
                     b.config.name,
                     state,
                     b.config.effective_websites().len(),
-                    b.config.effective_apps().len(),
                     if b.config.lists.is_empty() {
                         String::new()
                     } else {

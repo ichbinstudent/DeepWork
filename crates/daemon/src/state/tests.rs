@@ -58,7 +58,10 @@ fn start_tick_and_plan() {
     );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(plan.domains.contains("reddit.com"));
-    assert_eq!(plan.apps, vec![("steam".to_string(), "Social".to_string())]);
+    assert_eq!(
+        plan.apps.block,
+        vec![("steam".to_string(), "Social".to_string())]
+    );
     assert!(d.tick(T + 31.0 * 60.0, 1.0, 1.0).domains.is_empty());
     // session cleared after it ended
     assert_eq!(d.p.blocks[0].rt.session_until, 0.0);
@@ -77,7 +80,7 @@ fn filter_lists_are_enforced() {
     );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(plan.domains.contains("store.steampowered.com"));
-    assert!(plan.apps.iter().any(|(a, _)| a == "steam"));
+    assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
 }
 
 #[test]
@@ -157,7 +160,7 @@ fn hardcore_blocks() {
     // The VPN list comes with it, and the network protections are on
     // even though the settings say otherwise.
     assert!(plan.domains.contains("torproject.org"));
-    assert!(plan.apps.iter().any(|(a, _)| a == "openvpn"));
+    assert!(plan.apps.block.iter().any(|(a, _)| a == "openvpn"));
     assert!(plan.block_doh && plan.https_filter);
 
     // Strict: no stopping, no unlocking, no changing the lock.
@@ -1376,4 +1379,71 @@ fn guessing_passwords_gets_slow() {
     // After the wait the right password works, and the count starts over.
     assert_eq!(unlock(&mut d, &password, T + 315.0), "");
     assert!(d.guesses.is_empty());
+}
+
+#[test]
+fn allow_only_blocks() {
+    let cfg = BlockConfig {
+        name: "Heptabase only".into(),
+        apps: vec!["project-meta".into()],
+        app_mode: AppMode::Allow,
+        ..Default::default()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(Request::StartBlock { id, minutes: 10 }, T).ok,
+        "allowing some apps is enough to start"
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(plan.apps.block.is_empty());
+    assert_eq!(
+        plan.apps.allow_only,
+        vec![(
+            vec!["project-meta".to_string()],
+            "Heptabase only".to_string()
+        )]
+    );
+
+    // Where apps can't be told apart from the rest, it's refused.
+    let mut caps = Capabilities::all("test");
+    caps.app_allowlist = false;
+    let mut d = Daemon::new(Persisted::default(), "boot-1".into(), caps);
+    let r = d.handle(
+        Request::CreateBlock {
+            config: cfg.clone(),
+            password: None,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert!(r.error.unwrap().contains("isn't available"));
+
+    // Locked allow-only block refuses adding apps with an accurate hint.
+    let mut locked_cfg = cfg;
+    locked_cfg.lock = LockKind::Strict;
+    let (mut d, id) = daemon_with(locked_cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10
+            },
+            T
+        )
+        .ok
+    );
+    let mut more = locked_cfg;
+    more.apps.push("firefox".into());
+    let r = d.handle(
+        Request::UpdateBlock {
+            id,
+            config: more,
+            password: None,
+        },
+        T + 1.0,
+    );
+    assert!(!r.ok);
+    let err = r.error.unwrap();
+    assert!(err.contains("allow more applications"), "{err}");
+    assert!(err.contains("remove allowed apps"), "{err}");
 }

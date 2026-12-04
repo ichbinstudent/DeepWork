@@ -6,15 +6,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    Block, BlockConfig, DAY, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, Settings, TimeZone,
-    WEEK_MINUTES, hash_password, pin_zone, random_text, schedule_minutes, settings_weakening,
-    system_zone, today_key, validate_config, verify_password, weakening_reasons, zones_differ,
+    AppMode, Block, BlockConfig, DAY, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, Settings,
+    TimeZone, WEEK_MINUTES, hash_password, pin_zone, random_text, schedule_minutes,
+    settings_weakening, system_zone, today_key, validate_config, verify_password,
+    weakening_reasons, zones_differ,
 };
 use deepwork_core::protocol::{
     BlockStatus, Capabilities, DayStats, Event, HardcoreStatus, NetStatus, Request, Response,
     Stats, Status,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::procs::AppRules;
 
 const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 const MAX_FREEZE_MINUTES: u32 = 60 * 12;
@@ -74,8 +77,7 @@ pub struct Plan {
     /// win, so adding websites to a locked block, which is allowed, can't
     /// push out ones it already blocked.
     pub priority: Vec<String>,
-    /// (rule, block name)
-    pub apps: Vec<(String, String)>,
+    pub apps: AppRules,
     pub frozen: bool,
     /// Block encrypted DNS servers (only while websites are blocked).
     pub block_doh: bool,
@@ -266,12 +268,17 @@ impl Daemon {
                 }
                 enforcing_now.insert(b.id.clone());
                 plan.domains.extend(b.config.effective_websites());
-                plan.apps.extend(
+                plan.apps.block.extend(
                     b.config
                         .effective_apps()
                         .into_iter()
                         .map(|a| (a, b.config.name.clone())),
                 );
+                if let Some(allowed) = b.config.allowed_apps() {
+                    plan.apps
+                        .allow_only
+                        .push((allowed.to_vec(), b.config.name.clone()));
+                }
                 if !self.was_enforcing.contains(&b.id) {
                     transitions.push((true, b.config.name.clone()));
                 }
@@ -615,11 +622,25 @@ impl Daemon {
 
     /// Refuse what this OS can't enforce. A block keeps a lock it already
     /// had (e.g. state copied from another machine).
-    fn check_supported(&self, cfg: &BlockConfig, old_lock: Option<LockKind>) -> R<()> {
+    fn check_supported(
+        &self,
+        cfg: &BlockConfig,
+        old_lock: Option<LockKind>,
+        old_app_mode: Option<AppMode>,
+    ) -> R<()> {
         if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
             return Err(format!(
                 "The “{}” lock isn't available on {} yet",
                 cfg.lock.label(),
+                self.caps.os
+            ));
+        }
+        if cfg.app_mode == AppMode::Allow
+            && !self.caps.app_allowlist
+            && old_app_mode != Some(AppMode::Allow)
+        {
+            return Err(format!(
+                "Blocking all applications but some isn't available on {} yet",
                 self.caps.os
             ));
         }
@@ -669,7 +690,7 @@ impl Daemon {
         }
         let config = validate_config(config).map_err(|e| e.0)?;
         check_protection(&config, now)?;
-        self.check_supported(&config, None)?;
+        self.check_supported(&config, None, None)?;
         self.check_hardcore(None, &config)?;
         let mut b = Block::new(config);
         if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
@@ -703,13 +724,10 @@ impl Daemon {
         // Websites this adds to a locked block go behind the ones it has,
         // even before the next tick.
         self.order_locked_sites(now);
-        let old_lock = self
-            .p
-            .blocks
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| b.config.lock);
-        self.check_supported(&new, old_lock)?;
+        let old = self.p.blocks.iter().find(|b| b.id == id);
+        let old_lock = old.map(|b| b.config.lock);
+        let old_app_mode = old.map(|b| b.config.app_mode);
+        self.check_supported(&new, old_lock, old_app_mode)?;
         self.check_hardcore(Some(id), &new)?;
         // Turning a running block hardcore, or making its window longer,
         // must stay within the hardcore limit too.
@@ -729,8 +747,14 @@ impl Daemon {
         if b.locked(now, &boot) {
             let reasons = weakening_reasons(&b.config, &new, password.is_some());
             if !reasons.is_empty() {
+                let allowed_edits = match b.config.app_mode {
+                    AppMode::Block => "You can still add websites, apps or schedule time.",
+                    AppMode::Allow => {
+                        "You can still add websites or schedule time, or remove allowed apps."
+                    }
+                };
                 return Err(format!(
-                    "“{}” is locked, so you can't {}. You can still add websites, apps or schedule time.",
+                    "“{}” is locked, so you can't {}. {allowed_edits}",
                     b.config.name,
                     join_human(&reasons)
                 ));

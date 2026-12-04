@@ -413,3 +413,45 @@ fn a_pinned_zone_is_used_for_schedules() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn allow_only_apps() {
+    let old = validate_config(BlockConfig {
+        apps: vec!["project-meta".into(), "bash".into()],
+        app_mode: AppMode::Allow,
+        lists: vec!["games".into()],
+        lock: LockKind::Random,
+        ..Default::default()
+    })
+    .unwrap();
+    // System processes may be allowed (they are never closed anyway).
+    assert_eq!(old.allowed_apps().unwrap().len(), 2);
+    // The block's own apps are the allowed ones; the lists' stay blocked.
+    let blocked = old.effective_apps();
+    assert!(!blocked.iter().any(|a| a == "project-meta"));
+    assert!(blocked.iter().any(|a| a == "steam"));
+    assert!(
+        !BlockConfig {
+            app_mode: AppMode::Allow,
+            ..Default::default()
+        }
+        .blocks_nothing()
+    );
+
+    // Allowing fewer apps is stricter, allowing more is not.
+    let mut fewer = old.clone();
+    fewer.apps.pop();
+    assert!(weakening_reasons(&old, &fewer, false).is_empty());
+    let mut more = old.clone();
+    more.apps.push("firefox".into());
+    assert_eq!(
+        weakening_reasons(&old, &more, false),
+        vec!["allow more applications"]
+    );
+    let mut block = old.clone();
+    block.app_mode = AppMode::Block;
+    assert!(
+        weakening_reasons(&old, &block, false)
+            .contains(&"switch between blocking and allowing applications")
+    );
+}
