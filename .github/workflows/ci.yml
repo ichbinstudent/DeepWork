@@ -86,6 +86,8 @@ jobs:
             package: "*.deb"
           - image: fedora:42
             package: "*.rpm"
+          - image: archlinux:latest
+            package: "*.pkg.tar.zst"
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
     steps:
@@ -94,6 +96,15 @@ jobs:
         with:
           name: linux-packages
           path: dist
+      - name: Build the Arch package
+        if: matrix.image == 'archlinux:latest'
+        run: |
+          pacman -Syu --noconfirm --needed base-devel
+          useradd --create-home builder
+          mkdir dist/arch
+          chown builder dist/arch
+          runuser -u builder -- .github/scripts/package-arch.sh dist/*-linux-x86_64.tar.gz dist/arch
+          mv dist/arch/*.pkg.tar.zst dist/
       - name: Test the package
         run: .github/scripts/linux-package-test.sh dist/${{ matrix.package }}
       - name: rpmlint

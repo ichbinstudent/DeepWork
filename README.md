@@ -127,6 +127,10 @@ confirmation and warns if you're in a group such as `docker` that can still get 
 
 ### Linux, from a release
 
+**Arch and CachyOS:** Add the [DeepWork pacman repository](docs/ARCH.md) once, then
+install DeepWork and the system service together with pacman. Updates arrive
+alongside your regular system updates.
+
 The [releases](https://github.com/ichbinstudent/deepwork/releases) have packages for Debian and
 Ubuntu (`.deb`) and Fedora (`.rpm`), which pull in what DeepWork needs and set up the service:
 
