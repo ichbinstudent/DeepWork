@@ -54,9 +54,10 @@ pub fn platform(opts: &Options) -> Platform {
             chromium_store: None,
             firefox: Some((FIREFOX_POLICY, FIREFOX_MARKERS)),
         }),
-        processes: Some(Box::new(procs::ProcFs {
-            uid_min: opts.filter_uid_min,
-        })),
+        processes: Some(Box::new(procs::ProcFs::new(
+            opts.filter_uid_min,
+            opts.root.join("etc/xdg/autostart"),
+        ))),
         net,
         admin: Some(Box::new(hardcore::Hardcore::new(
             hardcore::Paths::new(&opts.root, &opts.state_dir),

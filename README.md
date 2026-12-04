@@ -55,6 +55,10 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
   already are asked to close first.
   `cmd:<text>` rules match the full command line, e.g. `cmd:net.minecraft.client.main.Main` catches
   Minecraft whichever launcher started it.
+- **Block all apps except some** (Linux): turn on *Block all apps except these* and the block's
+  apps become the only ones allowed to run; every other app is closed. What an allowed app starts
+  may run too (e.g. the programs in an allowed terminal). Your desktop and system services keep
+  running. While the block is locked you can allow fewer apps, but not more.
 - **Filter lists**: 15 ready-made lists of websites *and* apps:
   - Social media, Chat & messaging (Discord, Telegram, Signal, Slack…), Video & streaming
   - Music streaming, Games (Steam, Lutris, Heroic, plus Minecraft: Modrinth, Prism, CurseForge,

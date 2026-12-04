@@ -5,7 +5,7 @@ fn reads_own_process() {
     let me = read_proc(std::process::id(), 1000).unwrap();
     assert!(!me.comm.is_empty() && me.start_time > 0);
     assert!(
-        ProcFs { uid_min: 1000 }
+        ProcFs::new(1000, "/nonexistent".into())
             .list()
             .iter()
             .any(|p| p.pid == me.pid)

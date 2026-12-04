@@ -6,6 +6,12 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Added
+
+- Blocks can block all apps except some (Linux): *Block all apps except these* in the block's
+  Applications section, or `deepworkctl add Focus only:heptabase`. Every other app is closed while
+  the block is on; the desktop, services and what the system starts at login keep running.
+
 ## [0.2.0]
 
 ### Added

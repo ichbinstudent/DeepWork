@@ -68,6 +68,7 @@ impl Enforcer {
         let mut caps = self.platform.capabilities();
         caps.browser_policies = self.policies.is_some();
         caps.apps = self.killer.is_some();
+        caps.app_allowlist = self.killer.as_ref().is_some_and(Killer::knows_apps);
         caps
     }
 

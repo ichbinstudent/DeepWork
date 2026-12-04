@@ -157,6 +157,9 @@ pub struct Capabilities {
     pub browser_policies: bool,
     /// Close blocked applications.
     pub apps: bool,
+    /// Tell apps apart from the rest of the system, so a block can close
+    /// every app except some ([`crate::model::AppMode::Allow`]).
+    pub app_allowlist: bool,
     /// Block encrypted DNS servers.
     pub encrypted_dns: bool,
     /// Check the site name of every web connection.
@@ -179,6 +182,7 @@ impl Capabilities {
             websites: true,
             browser_policies: true,
             apps: true,
+            app_allowlist: true,
             encrypted_dns: true,
             https_filter: true,
             tunnels: true,

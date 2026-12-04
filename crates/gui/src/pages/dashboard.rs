@@ -354,7 +354,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     if !sites.is_empty() {
                         what.push(plural(sites.len(), "website", "websites"));
                     }
-                    if !apps.is_empty() {
+                    let mut allow_lists = enforcing.iter().filter_map(|b| b.config.allowed_apps());
+                    let allowed_count = allow_lists.next().map(|first| {
+                        let mut common: std::collections::BTreeSet<String> =
+                            first.iter().map(|a| a.to_lowercase()).collect();
+                        for list in allow_lists {
+                            let set: std::collections::BTreeSet<String> =
+                                list.iter().map(|a| a.to_lowercase()).collect();
+                            common.retain(|a| set.contains(a));
+                        }
+                        for blocked in &apps {
+                            common.remove(&blocked.to_lowercase());
+                        }
+                        common.len()
+                    });
+                    if let Some(n) = allowed_count {
+                        what.push(crate::util::all_apps_but(n));
+                    } else if !apps.is_empty() {
                         what.push(plural(apps.len(), "app", "apps"));
                     }
                     let locked = active.iter().any(|b| b.locked);

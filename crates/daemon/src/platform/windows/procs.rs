@@ -231,6 +231,9 @@ fn describe(process: &OwnedHandle, pid: u32, name: String, start: u64) -> Proc {
         argv0: first_argument(&cmdline).to_string(),
         cmdline,
         app_id: package,
+        // Apps aren't told apart from the rest yet (no allow-only blocks).
+        app_unit: None,
+        ppid: 0,
         start_time: start,
         exe,
     }

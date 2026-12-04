@@ -75,6 +75,14 @@ pub fn list_summary(l: &deepwork_core::lists::FilterList) -> String {
     parts.join(" · ")
 }
 
+/// "all apps but 2" for a block that allows only some apps.
+pub fn all_apps_but(allowed: usize) -> String {
+    match allowed {
+        0 => "all apps".into(),
+        n => format!("all apps but {n}"),
+    }
+}
+
 /// "2 lists · 46 websites · 22 apps · Weekdays 09:00–17:00"
 pub fn block_summary(cfg: &BlockConfig) -> String {
     let mut parts = vec![];
@@ -85,8 +93,10 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
     if sites > 0 {
         parts.push(plural(sites, "website", "websites"));
     }
-    if apps > 0 {
-        parts.push(plural(apps, "app", "apps"));
+    match cfg.allowed_apps() {
+        Some(allowed) => parts.push(all_apps_but(allowed.len())),
+        None if apps > 0 => parts.push(plural(apps, "app", "apps")),
+        None => {}
     }
     if parts.is_empty() {
         parts.push("Empty".into());

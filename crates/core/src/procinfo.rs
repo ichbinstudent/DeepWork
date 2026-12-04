@@ -26,29 +26,80 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// Extract the launching app's desktop id from a cgroup path, e.g.
-/// `app-flatpak-com.discordapp.Discord-1234.scope`,
-/// `app-gnome-google\x2dchrome-5678.scope`, `app-org.kde.dolphin@abc.service`.
-pub fn app_id_from_cgroup(cgroup: &str) -> Option<String> {
-    let unit = cgroup
+fn is_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+/// Strip the trailing instance suffix (`-<digits>`, `-<hex>`, or `-<uuid>`)
+/// that desktops and snapd append to `.scope` unit names.
+fn strip_scope_suffix(s: &str) -> &str {
+    if s.len() > 37 {
+        let split = s.len() - 37;
+        if s.as_bytes()[split] == b'-' && is_uuid(&s[split + 1..]) {
+            return &s[..split];
+        }
+    }
+    match s.rsplit_once('-') {
+        Some((head, tail))
+            if !tail.is_empty()
+                && (tail.chars().all(|c| c.is_ascii_digit())
+                    || (tail.len() >= 4
+                        && tail.chars().all(|c| c.is_ascii_hexdigit())
+                        && (tail.len() >= 8 || tail.chars().any(|c| c.is_ascii_digit())))) =>
+        {
+            head
+        }
+        _ => s,
+    }
+}
+
+fn strip_launcher(s: &str) -> &str {
+    s.strip_prefix("flatpak-")
+        .or_else(|| s.strip_prefix("gnome-"))
+        .or_else(|| s.strip_prefix("kde-"))
+        .unwrap_or(s)
+}
+
+/// The systemd unit a desktop started an app in, from a cgroup path:
+/// `app-*` units (GNOME, KDE, Flatpak, systemd's autostart) and snaps'
+/// `snap.*.scope`.
+pub fn app_unit_from_cgroup(cgroup: &str) -> Option<&str> {
+    cgroup
         .lines()
         .filter_map(|l| l.rsplit('/').next())
-        .find(|u| u.starts_with("app-"))?;
+        .find(|u| {
+            let app = u.starts_with("app-") && (u.ends_with(".scope") || u.ends_with(".service"));
+            app || (u.starts_with("snap.") && u.ends_with(".scope"))
+        })
+}
+
+/// Extract the launching app's desktop id from a cgroup path, e.g.
+/// `app-flatpak-com.discordapp.Discord-1234.scope`,
+/// `app-gnome-google\x2dchrome-5678.scope`, `app-org.kde.dolphin@abc.service`,
+/// `snap.firefox.firefox-1f2e.scope`.
+pub fn app_id_from_cgroup(cgroup: &str) -> Option<String> {
+    let unit = app_unit_from_cgroup(cgroup)?;
+    if let Some(snap) = unit
+        .strip_prefix("snap.")
+        .and_then(|u| u.strip_suffix(".scope"))
+    {
+        let (pkg, rest) = snap.split_once('.')?;
+        let app = strip_scope_suffix(rest.split('.').next()?);
+        let id = unescape(&format!("{pkg}_{app}"));
+        return (!pkg.is_empty() && !app.is_empty()).then_some(id);
+    }
     let unit = unit.strip_prefix("app-")?;
     let id = if let Some(stem) = unit.strip_suffix(".scope") {
-        let stem = stem
-            .strip_prefix("flatpak-")
-            .or_else(|| stem.strip_prefix("gnome-"))
-            .or_else(|| stem.strip_prefix("kde-"))
-            .unwrap_or(stem);
-        // drop trailing "-<digits>"
-        match stem.rsplit_once('-') {
-            Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) => head,
-            _ => stem,
-        }
+        strip_scope_suffix(strip_launcher(stem))
     } else {
         let stem = unit.strip_suffix(".service")?;
-        stem.split('@').next()?
+        strip_launcher(stem.split('@').next()?)
     };
     let id = unescape(id);
     (!id.is_empty()).then_some(id)
