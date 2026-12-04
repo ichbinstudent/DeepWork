@@ -1,5 +1,6 @@
 use super::*;
 use deepwork_core::model::LockKind;
+use deepwork_core::protocol::Capabilities;
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dw-persist-{}-{name}", std::process::id()));
@@ -45,7 +46,52 @@ fn corrupt_state_falls_back_to_the_backup() {
 #[test]
 fn refuses_state_from_a_newer_release() {
     let path = temp("newer");
+    let known_good = br#"{"frozen_until":5.0}"#;
+    fs::write(backup(&path), known_good).unwrap();
     fs::write(&path, format!(r#"{{"format": {}}}"#, STATE_FORMAT + 1)).unwrap();
     assert!(load(&path).unwrap_err().contains("newer version"));
+    assert_eq!(fs::read(backup(&path)).unwrap(), known_good);
     assert!(load(&temp("missing")).unwrap().blocks.is_empty());
+}
+
+#[test]
+fn read_errors_do_not_start_with_empty_state() {
+    let path = temp("read-error");
+    fs::create_dir(&path).unwrap();
+    assert!(load(&path).unwrap_err().contains("cannot read"));
+
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, "{ broken").unwrap();
+    fs::create_dir(backup(&path)).unwrap();
+    assert!(load(&path).unwrap_err().contains("state.json.bak"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken");
+}
+
+#[test]
+fn failed_save_stays_pending_and_retries_with_latest_state() {
+    let parent = temp("save-retry").with_file_name("missing");
+    let path = parent.join("state.json");
+    let mut daemon = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    daemon.p.frozen_until = 5.0;
+    daemon.dirty = true;
+    let daemon = Mutex::new(daemon);
+    let mut last_save = Instant::now();
+    let before = last_save;
+
+    assert!(save_if_needed(&path, &daemon, &mut last_save).is_err());
+    assert_eq!(last_save, before);
+    {
+        let mut state = daemon.lock().unwrap();
+        assert!(state.dirty);
+        state.p.frozen_until = 10.0;
+    }
+
+    fs::create_dir(&parent).unwrap();
+    save_if_needed(&path, &daemon, &mut last_save).unwrap();
+    assert!(!daemon.lock().unwrap().dirty);
+    assert_eq!(load(&path).unwrap().frozen_until, 10.0);
 }
