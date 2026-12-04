@@ -1447,3 +1447,48 @@ fn allow_only_blocks() {
     assert!(err.contains("allow more applications"), "{err}");
     assert!(err.contains("remove allowed apps"), "{err}");
 }
+
+#[test]
+fn refusals_report_machine_readable_codes() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Focus".into(),
+            websites: vec!["example.com".into()],
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    let invalid = d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 0,
+        },
+        T,
+    );
+    assert_eq!(invalid.error_code, Some(ErrorCode::InvalidInput));
+
+    let started = d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 10,
+        },
+        T,
+    );
+    assert!(started.ok);
+    assert_eq!(started.error_code, None);
+    let locked = d.handle(Request::StopBlock { id }, T);
+    assert_eq!(locked.error_code, Some(ErrorCode::Locked));
+
+    d.caps.freeze = false;
+    let unsupported = d.handle(Request::Freeze { minutes: 10 }, T);
+    assert_eq!(unsupported.error_code, Some(ErrorCode::Unsupported));
+
+    let missing = d.handle(
+        Request::DeleteBlock {
+            id: "missing".into(),
+        },
+        T,
+    );
+    assert_eq!(missing.error_code, Some(ErrorCode::NotFound));
+}

@@ -3,6 +3,7 @@
 //! One JSON object per line over a local socket (a Unix socket on Linux and
 //! macOS, a named pipe on Windows). Each request gets exactly one response
 //! line: `{"ok": true, "data": ...}` or `{"ok": false, "error": "..."}`.
+//! Refusals may also carry an `error_code` for clients.
 
 use std::collections::BTreeMap;
 
@@ -75,11 +76,24 @@ pub enum Request {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Locked,
+    Unsupported,
+    InvalidInput,
+    NotFound,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
     #[serde(default)]
     pub data: serde_json::Value,
 }
@@ -89,13 +103,19 @@ impl Response {
         Self {
             ok: true,
             error: None,
+            error_code: None,
             data: serde_json::to_value(data).unwrap_or_default(),
         }
     }
     pub fn err(msg: impl Into<String>) -> Self {
+        Self::refusal(None, msg)
+    }
+
+    pub fn refusal(code: impl Into<Option<ErrorCode>>, msg: impl Into<String>) -> Self {
         Self {
             ok: false,
             error: Some(msg.into()),
+            error_code: code.into(),
             data: serde_json::Value::Null,
         }
     }

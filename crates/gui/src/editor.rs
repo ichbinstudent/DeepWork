@@ -5,106 +5,42 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::MAX_WEBSITES;
-use deepwork_core::model::{
-    AppMode, BlockConfig, COLORS, LockKind, normalize_app_rule, normalize_domain,
-};
+use deepwork_core::model::{AppMode, COLORS, LockKind};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
-use gtk::{gio, glib};
+use gtk::glib;
 
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
-use crate::util::{clear_listbox, dot, icon_button, list_summary, plural};
+use crate::util::{clear_listbox, dot, icon_button, list_summary};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
+
+mod blocking_rules;
+mod draft;
+
+use blocking_rules::{build_app_group, build_website_group};
+use draft::BlockDraft;
 
 struct Editor {
     ctx: Rc<Ctx>,
     id: Option<String>,
-    orig: BlockConfig,
-    cfg: RefCell<BlockConfig>,
-    locked: bool,
+    draft: RefCell<BlockDraft>,
     sites: gtk::ListBox,
     apps: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
     add_app: adw::EntryRow,
     choose_app: gtk::Button,
-    /// The list of the other app mode, kept while switching back and forth.
-    other_apps: RefCell<Vec<String>>,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
     installed: Vec<AppEntry>,
 }
 
-impl Editor {
-    /// Locked blocks can't lose items they already had.
-    fn removable_site(&self, s: &str) -> bool {
-        !self.locked || !self.orig.websites.iter().any(|w| w == s)
-    }
-
-    /// Locked blocks can't lose apps they blocked, or allow more.
-    fn removable_app(&self, a: &str) -> bool {
-        !self.locked
-            || self.orig.app_mode == AppMode::Allow
-            || !self.orig.apps.iter().any(|x| x.eq_ignore_ascii_case(a))
-    }
-
-    fn can_add_apps(&self) -> bool {
-        !self.locked || self.orig.app_mode == AppMode::Block
-    }
-}
-
-fn render_sites(ed: &Rc<Editor>) {
-    const MAX_ROWS: usize = 100;
-    clear_listbox(&ed.sites);
-    let sites = ed.cfg.borrow().websites.clone();
-    ed.sites.set_visible(!sites.is_empty());
-    ed.sites_group.set_title(&if sites.is_empty() {
-        "Websites".to_string()
-    } else {
-        format!("Websites ({})", sites.len())
-    });
-    for site in sites.iter().rev().take(MAX_ROWS) {
-        let row = adw::ActionRow::builder().title(site.as_str()).build();
-        row.add_prefix(&gtk::Image::from_icon_name("dw-globe-symbolic"));
-        let rm = icon_button("user-trash-symbolic", "Remove");
-        rm.set_sensitive(ed.removable_site(site));
-        let (ed2, site) = (ed.clone(), site.clone());
-        rm.connect_clicked(move |_| {
-            ed2.cfg.borrow_mut().websites.retain(|w| *w != site);
-            render_sites(&ed2);
-        });
-        row.add_suffix(&rm);
-        ed.sites.append(&row);
-    }
-    if sites.len() > MAX_ROWS {
-        let more = adw::ActionRow::builder()
-            .title(format!("…and {} more", sites.len() - MAX_ROWS))
-            .build();
-        more.add_css_class("dim-label");
-        ed.sites.append(&more);
-    }
-    if sites.len() > 10 && !ed.locked {
-        let clear = adw::ButtonRow::builder()
-            .title("Remove All Websites")
-            .start_icon_name("edit-clear-all-symbolic")
-            .build();
-        clear.add_css_class("destructive-action");
-        let ed2 = ed.clone();
-        clear.connect_activated(move |_| {
-            ed2.cfg.borrow_mut().websites.clear();
-            render_sites(&ed2);
-        });
-        ed.sites.append(&clear);
-    }
-}
-
 /// Hardcore takes administrator rights away, so make sure that's wanted.
 /// Cancelling switches the lock row back to the `previous` position.
 fn confirm_hardcore(ed: &Rc<Editor>, row: &adw::ComboRow, previous: u32) {
-    let name = ed.cfg.borrow().name.clone();
+    let name = ed.draft.borrow().config.name.clone();
     let mut body = format!(
         "While “{name}” runs, nobody on this computer gets administrator rights:\n\n\
          • sudo, su, pkexec and run0 are refused, and admin passwords stop working\n\
@@ -139,7 +75,7 @@ fn confirm_hardcore(ed: &Rc<Editor>, row: &adw::ComboRow, previous: u32) {
 
 fn render_lists(ed: &Rc<Editor>) {
     clear_listbox(&ed.lists);
-    let ids = ed.cfg.borrow().lists.clone();
+    let ids = ed.draft.borrow().config.lists.clone();
     ed.lists_group.set_title(&if ids.is_empty() {
         "Filter lists".to_string()
     } else {
@@ -153,10 +89,12 @@ fn render_lists(ed: &Rc<Editor>) {
             .build();
         row.add_prefix(&gtk::Image::from_icon_name(l.icon));
         let rm = icon_button("user-trash-symbolic", "Remove list");
-        rm.set_sensitive(!ed.locked || !ed.orig.lists.contains(id));
+        rm.set_sensitive(
+            !ed.draft.borrow().locked || !ed.draft.borrow().original.lists.contains(id),
+        );
         let (ed2, id2) = (ed.clone(), id.clone());
         rm.connect_clicked(move |_| {
-            ed2.cfg.borrow_mut().lists.retain(|x| *x != id2);
+            ed2.draft.borrow_mut().config.lists.retain(|x| *x != id2);
             render_lists(&ed2);
         });
         row.add_suffix(&rm);
@@ -185,168 +123,6 @@ fn render_lists(ed: &Rc<Editor>) {
         }
         ed.lists.append(&row);
     }
-}
-
-fn import_sites(ed: &Rc<Editor>) {
-    let lists_filter = gtk::FileFilter::new();
-    lists_filter.set_name(Some("Domain lists"));
-    lists_filter.add_mime_type("text/plain");
-    lists_filter.add_pattern("hosts*");
-    lists_filter.add_pattern("*.txt");
-    lists_filter.add_pattern("*.list");
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All files"));
-    all.add_pattern("*");
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&lists_filter);
-    filters.append(&all);
-    let dialog = gtk::FileDialog::builder()
-        .title("Import Websites")
-        .modal(true)
-        .filters(&filters)
-        .build();
-    let ed = ed.clone();
-    dialog.open(
-        Some(&ed.ctx.window.clone()),
-        gio::Cancellable::NONE,
-        move |res| {
-            let Ok(file) = res else { return };
-            let bytes = match file.load_contents(gio::Cancellable::NONE) {
-                Ok((bytes, _)) => bytes,
-                Err(e) => return ed.ctx.toast(&format!("Couldn't read the file: {e}")),
-            };
-            let (domains, skipped) = lists::parse_domain_list(&String::from_utf8_lossy(&bytes));
-            let added = {
-                let mut cfg = ed.cfg.borrow_mut();
-                let mut have: std::collections::HashSet<String> =
-                    cfg.websites.iter().cloned().collect();
-                let room = MAX_WEBSITES.saturating_sub(cfg.websites.len());
-                let new: Vec<String> = domains
-                    .into_iter()
-                    .filter(|d| have.insert(d.clone()))
-                    .collect();
-                let take = new.len().min(room);
-                let dropped = new.len() - take;
-                cfg.websites.extend(new.into_iter().take(take));
-                (take, dropped)
-            };
-            render_sites(&ed);
-            let mut msg = format!("Imported {}", plural(added.0, "website", "websites"));
-            if added.1 > 0 {
-                msg.push_str(&format!(", {} over the limit of {MAX_WEBSITES}", added.1));
-            }
-            if skipped > 0 {
-                msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
-            }
-            msg.push_str(". Save to apply.");
-            ed.ctx.toast(&msg);
-        },
-    );
-}
-
-fn render_apps(ed: &Rc<Editor>) {
-    clear_listbox(&ed.apps);
-    let (list, mode) = {
-        let cfg = ed.cfg.borrow();
-        (cfg.apps.clone(), cfg.app_mode)
-    };
-    ed.apps.set_visible(!list.is_empty());
-    let caps = ed.ctx.store.capabilities();
-    let (title, description, add) = match mode {
-        AppMode::Block => (
-            "Applications",
-            "Closed as soon as they start while the block is on.".to_string(),
-            "Add by process name, e.g. steam",
-        ),
-        AppMode::Allow if caps.app_allowlist => (
-            "Allowed applications",
-            "Every other app is closed while the block is on. Your desktop and system \
-             services keep running; apps of filter lists stay blocked."
-                .to_string(),
-            "Allow by process name, e.g. heptabase",
-        ),
-        AppMode::Allow => (
-            "Allowed applications",
-            format!(
-                "Blocking all apps except these isn't available on {} yet. \
-                 Apps of filter lists are still blocked.",
-                caps.os
-            ),
-            "Allow by process name, e.g. heptabase",
-        ),
-    };
-    if ed.apps_group.is_sensitive() {
-        ed.apps_group.set_description(Some(&description));
-    }
-    ed.add_app.set_title(add);
-    ed.add_app.set_sensitive(ed.can_add_apps());
-    ed.choose_app.set_sensitive(ed.can_add_apps());
-    ed.apps_group.set_title(&if list.is_empty() {
-        title.to_string()
-    } else {
-        format!("{title} ({})", list.len())
-    });
-    for rule in list.iter().rev() {
-        let (name, icon) = apps::describe_rule(rule, &ed.installed);
-        let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&name).as_str())
-            .build();
-        if name != *rule {
-            row.set_subtitle(&glib::markup_escape_text(rule));
-        }
-        let img = match icon {
-            Some(i) => gtk::Image::from_gicon(&i),
-            None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-        };
-        img.set_pixel_size(24);
-        row.add_prefix(&img);
-        let rm = icon_button("user-trash-symbolic", "Remove");
-        rm.set_sensitive(ed.removable_app(rule));
-        let (ed2, rule) = (ed.clone(), rule.clone());
-        rm.connect_clicked(move |_| {
-            ed2.cfg.borrow_mut().apps.retain(|a| *a != rule);
-            render_apps(&ed2);
-        });
-        row.add_suffix(&rm);
-        ed.apps.append(&row);
-    }
-}
-
-fn add_sites(ed: &Rc<Editor>, input: &str) -> Result<usize, String> {
-    let mut added = 0;
-    let parts: Vec<&str> = input
-        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let normalized = parts
-        .iter()
-        .map(|p| normalize_domain(p).map_err(|e| e.0))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut cfg = ed.cfg.borrow_mut();
-    for d in normalized {
-        if !cfg.websites.contains(&d) {
-            cfg.websites.push(d);
-            added += 1;
-        }
-    }
-    Ok(added)
-}
-
-fn add_apps(ed: &Rc<Editor>, rules: &[String]) -> Result<usize, String> {
-    let mode = ed.cfg.borrow().app_mode;
-    let normalized = rules
-        .iter()
-        .map(|r| normalize_app_rule(r, mode).map_err(|e| e.0))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut added = 0;
-    let mut cfg = ed.cfg.borrow_mut();
-    for r in normalized {
-        if !cfg.apps.iter().any(|a| a.eq_ignore_ascii_case(&r)) {
-            cfg.apps.push(r);
-            added += 1;
-        }
-    }
-    Ok(added)
 }
 
 fn group(title: &str, description: &str) -> adw::PreferencesGroup {
@@ -379,9 +155,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let ed = Rc::new(Editor {
         ctx: ctx.clone(),
         id: existing.map(|b| b.id.clone()),
-        orig: cfg.clone(),
-        cfg: RefCell::new(cfg.clone()),
-        locked,
+        draft: RefCell::new(BlockDraft::new(cfg.clone(), locked)),
         sites: boxed_list(),
         apps: boxed_list(),
         lists: boxed_list(),
@@ -403,7 +177,6 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                     .build(),
             )
             .build(),
-        other_apps: RefCell::new(vec![]),
         installed: apps::installed(),
     });
     // Features the service can't provide on this OS.
@@ -464,7 +237,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .build();
     {
         let ed = ed.clone();
-        name.connect_changed(move |e| ed.cfg.borrow_mut().name = e.text().to_string());
+        name.connect_changed(move |e| ed.draft.borrow_mut().config.name = e.text().to_string());
     }
     general.add(&name);
     let color_row = adw::ActionRow::builder().title("Color").build();
@@ -488,7 +261,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         let (ed, c) = (ed.clone(), c.to_string());
         b.connect_toggled(move |b| {
             if b.is_active() {
-                ed.cfg.borrow_mut().color = c.clone();
+                ed.draft.borrow_mut().config.color = c.clone();
             }
         });
         colors.append(&b);
@@ -510,18 +283,18 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     {
         let ed = ed.clone();
         add_lists.connect_clicked(move |_| {
-            let fixed = if ed.locked {
-                ed.orig.lists.clone()
+            let fixed = if ed.draft.borrow().locked {
+                ed.draft.borrow().original.lists.clone()
             } else {
                 vec![]
             };
             let ed2 = ed.clone();
             dialogs::choose_lists(
                 &ed.ctx,
-                ed.cfg.borrow().lists.clone(),
+                ed.draft.borrow().config.lists.clone(),
                 fixed,
                 move |chosen| {
-                    ed2.cfg.borrow_mut().lists = chosen;
+                    ed2.draft.borrow_mut().config.lists = chosen;
                     render_lists(&ed2);
                 },
             );
@@ -543,131 +316,9 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     ed.lists_group.add(&ed.lists);
     prefs.add(&ed.lists_group);
 
-    // ------------------------------------------------------------- websites
-    let add_site = adw::EntryRow::builder()
-        .title("Add website, e.g. reddit.com")
-        .show_apply_button(true)
-        .build();
-    let import = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .label("Import…")
-                .icon_name("document-open-symbolic")
-                .build(),
-        )
-        .tooltip_text("Import websites from a text, hosts or adblock list")
-        .build();
-    import.add_css_class("flat");
-    {
-        let ed = ed.clone();
-        import.connect_clicked(move |_| import_sites(&ed));
-    }
-    ed.sites_group.set_header_suffix(Some(&import));
-    let on_add_site = {
-        let ed = ed.clone();
-        move |row: &adw::EntryRow| {
-            let text = row.text().to_string();
-            if text.trim().is_empty() {
-                return;
-            }
-            match add_sites(&ed, &text) {
-                Ok(_) => {
-                    row.set_text("");
-                    row.remove_css_class("error");
-                    render_sites(&ed);
-                }
-                Err(e) => {
-                    row.add_css_class("error");
-                    ed.ctx.toast(&e);
-                }
-            }
-        }
-    };
-    {
-        let f = on_add_site.clone();
-        add_site.connect_apply(move |r| f(r));
-    }
-    add_site.connect_entry_activated(move |r| on_add_site(r));
-    ed.sites_group.add(&add_site);
-    ed.sites_group.add(&ed.sites);
+    build_website_group(&ed);
     prefs.add(&ed.sites_group);
-
-    // ------------------------------------------------------------- apps
-    let allow_only = adw::SwitchRow::builder()
-        .title("Block all apps except these")
-        .subtitle(if caps.app_allowlist {
-            "Only the apps on the list may run".to_string()
-        } else {
-            format!(
-                "Isn't available on {} yet — turn off to block specific apps instead",
-                caps.os
-            )
-        })
-        .active(cfg.app_mode == AppMode::Allow)
-        .sensitive(!locked && (caps.app_allowlist || cfg.app_mode == AppMode::Allow))
-        .visible(caps.app_allowlist || cfg.app_mode == AppMode::Allow)
-        .build();
-    {
-        let ed = ed.clone();
-        allow_only.connect_active_notify(move |row| {
-            let mode = if row.is_active() {
-                AppMode::Allow
-            } else {
-                AppMode::Block
-            };
-            {
-                let mut cfg = ed.cfg.borrow_mut();
-                if cfg.app_mode == mode {
-                    return;
-                }
-                cfg.app_mode = mode;
-                std::mem::swap(&mut cfg.apps, &mut *ed.other_apps.borrow_mut());
-            }
-            render_apps(&ed);
-        });
-    }
-    ed.apps_group.add(&allow_only);
-    let choose = ed.choose_app.clone();
-    choose.add_css_class("flat");
-    {
-        let ed = ed.clone();
-        choose.connect_clicked(move |_| {
-            let ed2 = ed.clone();
-            dialogs::choose_app(&ed.ctx, move |entry| match add_apps(&ed2, &entry.rules) {
-                Ok(_) => render_apps(&ed2),
-                Err(e) => ed2.ctx.toast(&e),
-            });
-        });
-    }
-    ed.apps_group.set_header_suffix(Some(&choose));
-    let add_app = ed.add_app.clone();
-    let on_add_app = {
-        let ed = ed.clone();
-        move |row: &adw::EntryRow| {
-            let text = row.text().trim().to_string();
-            if text.is_empty() {
-                return;
-            }
-            match add_apps(&ed, &[text]) {
-                Ok(_) => {
-                    row.set_text("");
-                    row.remove_css_class("error");
-                    render_apps(&ed);
-                }
-                Err(e) => {
-                    row.add_css_class("error");
-                    ed.ctx.toast(&e);
-                }
-            }
-        }
-    };
-    {
-        let f = on_add_app.clone();
-        add_app.connect_apply(move |r| f(r));
-    }
-    add_app.connect_entry_activated(move |r| on_add_app(r));
-    ed.apps_group.add(&add_app);
-    ed.apps_group.add(&ed.apps);
+    build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
 
     // ------------------------------------------------------------- schedule
@@ -728,7 +379,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         let sub = sched_switch.clone();
         grid.connect_changed(move |ranges| {
             sub.set_subtitle(&describe_schedule(&ranges));
-            ed.cfg.borrow_mut().schedule = ranges;
+            ed.draft.borrow_mut().config.schedule = ranges;
         });
     }
     for (label, ranges) in schedule_presets {
@@ -739,21 +390,22 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             let mut merged = if label == "Clear" {
                 vec![]
             } else {
-                ed.cfg.borrow().schedule.clone()
+                ed.draft.borrow().config.schedule.clone()
             };
             merged.extend(ranges.iter().copied());
             let merged = deepwork_core::model::normalize_schedule(&merged);
-            let merged = if ed.locked && ed.orig.schedule_enabled {
+            let merged = if ed.draft.borrow().locked && ed.draft.borrow().original.schedule_enabled
+            {
                 // Can't clear locked time; keep the original ranges.
                 let mut m = merged;
-                m.extend(ed.orig.schedule.iter().copied());
+                m.extend(ed.draft.borrow().original.schedule.iter().copied());
                 deepwork_core::model::normalize_schedule(&m)
             } else {
                 merged
             };
             grid.set_ranges(&merged);
             sub.set_subtitle(&describe_schedule(&merged));
-            ed.cfg.borrow_mut().schedule = merged;
+            ed.draft.borrow_mut().config.schedule = merged;
         });
         preset_row.append(&b);
     }
@@ -765,9 +417,9 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         card.set_sensitive(cfg.schedule_enabled);
         let hint = sched_hint.clone();
         sched_switch.connect_active_notify(move |s| {
-            ed.cfg.borrow_mut().schedule_enabled = s.is_active();
+            ed.draft.borrow_mut().config.schedule_enabled = s.is_active();
             card.set_sensitive(s.is_active());
-            hint.set_visible(s.is_active() && ed.cfg.borrow().lock == LockKind::None);
+            hint.set_visible(s.is_active() && ed.draft.borrow().config.lock == LockKind::None);
         });
     }
     prefs.add(&sched_group);
@@ -838,7 +490,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let set_protect_subtitle = {
         let (row, ed) = (protect_row.clone(), ed.clone());
         move |ts: f64| {
-            let lock = ed.cfg.borrow().lock;
+            let lock = ed.draft.borrow().config.lock;
             let how = match lock {
                 LockKind::Random => "Typing the random text lifts it early.",
                 LockKind::Password => "The password lifts it early.",
@@ -885,11 +537,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                 ed.ctx.toast("Pick a date in the future");
                 return;
             }
-            if ed.cfg.borrow().lock == LockKind::None {
+            if ed.draft.borrow().config.lock == LockKind::None {
                 ed.ctx.toast("Choose a lock type first");
                 return;
             }
-            ed.cfg.borrow_mut().protect_until = ts;
+            ed.draft.borrow_mut().config.protect_until = ts;
             set_sub(ts);
             pop.popdown();
         });
@@ -897,7 +549,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     {
         let (ed, set_sub) = (ed.clone(), set_protect_subtitle.clone());
         clear.connect_clicked(move |_| {
-            ed.cfg.borrow_mut().protect_until = 0.0;
+            ed.draft.borrow_mut().config.protect_until = 0.0;
             set_sub(0.0);
             pop.popdown();
         });
@@ -915,22 +567,23 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                 confirm_hardcore(&ed, row, old);
             }
             row.set_subtitle(k.description());
-            ed.cfg.borrow_mut().lock = k;
+            ed.draft.borrow_mut().config.lock = k;
             sync_lock_rows(k);
-            hint.set_visible(ed.cfg.borrow().schedule_enabled && k == LockKind::None);
+            hint.set_visible(ed.draft.borrow().config.schedule_enabled && k == LockKind::None);
             // A protection date follows the lock type, so it needs one.
             if k == LockKind::None {
-                ed.cfg.borrow_mut().protect_until = 0.0;
+                ed.draft.borrow_mut().config.protect_until = 0.0;
             }
             date_btn.set_sensitive(k != LockKind::None);
-            let ts = ed.cfg.borrow().protect_until;
+            let ts = ed.draft.borrow().config.protect_until;
             protect_sub(ts);
         });
     }
     {
         let ed = ed.clone();
-        random_len
-            .connect_value_notify(move |r| ed.cfg.borrow_mut().random_length = r.value() as u32);
+        random_len.connect_value_notify(move |r| {
+            ed.draft.borrow_mut().config.random_length = r.value() as u32
+        });
     }
     if locked {
         // Mirror the daemon's rules so the form only offers allowed changes.
@@ -955,7 +608,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     {
         let ed = ed.clone();
         allowance.connect_value_notify(move |r| {
-            ed.cfg.borrow_mut().allowance_minutes = r.value() as u32
+            ed.draft.borrow_mut().config.allowance_minutes = r.value() as u32
         });
     }
     breaks.add(&allowance);
@@ -984,7 +637,8 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let sync_pomo = {
         let (ed, pomo, every, length) = (ed.clone(), pomo.clone(), every.clone(), length.clone());
         move || {
-            let mut c = ed.cfg.borrow_mut();
+            let mut draft = ed.draft.borrow_mut();
+            let c = &mut draft.config;
             if pomo.enables_expansion() {
                 c.break_every = every.value() as u32;
                 c.break_length = length.value() as u32;
@@ -1027,7 +681,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                 Some("Delete this block?"),
                 Some(&format!(
                     "“{}” and its settings will be removed.",
-                    ed.orig.name
+                    ed.draft.borrow().original.name
                 )),
             );
             d.add_response("cancel", "Cancel");
@@ -1050,8 +704,6 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     }
 
     render_lists(&ed);
-    render_sites(&ed);
-    render_apps(&ed);
 
     // ------------------------------------------------------------- header + save
     let save = gtk::Button::builder()
@@ -1075,7 +727,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     {
         let ed = ed.clone();
         save.connect_clicked(move |_| {
-            let cfg = ed.cfg.borrow().clone();
+            let cfg = ed.draft.borrow().config.clone();
             if cfg.lock == LockKind::Password && password.text().is_empty() && !has_password {
                 ed.ctx.toast("Enter a password for the password lock");
                 password.grab_focus();

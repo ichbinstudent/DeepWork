@@ -44,3 +44,28 @@ fn durations() {
     assert_eq!(format_clock(3725.0), "1:02:05");
     assert_eq!(format_clock(65.0), "01:05");
 }
+
+#[test]
+fn response_codes_are_optional_and_forward_compatible() {
+    use crate::protocol::{ErrorCode, Response};
+
+    let old: Response = serde_json::from_str(r#"{"ok":false,"error":"Already locked"}"#).unwrap();
+    assert_eq!(old.error_code, None);
+    assert_eq!(old.error.as_deref(), Some("Already locked"));
+    assert!(
+        serde_json::to_value(&old)
+            .unwrap()
+            .get("error_code")
+            .is_none()
+    );
+
+    let new = Response::refusal(ErrorCode::Locked, "Already locked");
+    let value = serde_json::to_value(&new).unwrap();
+    assert_eq!(value["error_code"], "locked");
+    assert_eq!(value["error"], "Already locked");
+
+    let future: Response =
+        serde_json::from_str(r#"{"ok":false,"error":"Try later","error_code":"busy"}"#).unwrap();
+    assert_eq!(future.error_code, Some(ErrorCode::Unknown));
+    assert_eq!(future.error.as_deref(), Some("Try later"));
+}

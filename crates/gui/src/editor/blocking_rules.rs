@@ -1,0 +1,304 @@
+//! Website and application controls for the block editor.
+
+use std::rc::Rc;
+
+use adw::prelude::*;
+use deepwork_core::lists;
+use deepwork_core::model::{AppMode, MAX_WEBSITES};
+use deepwork_core::protocol::Capabilities;
+use gtk::{gio, glib};
+
+use super::Editor;
+use crate::apps;
+use crate::dialogs;
+use crate::util::{clear_listbox, icon_button, plural};
+
+fn render_sites(ed: &Rc<Editor>) {
+    const MAX_ROWS: usize = 100;
+    clear_listbox(&ed.sites);
+    let sites = ed.draft.borrow().config.websites.clone();
+    ed.sites.set_visible(!sites.is_empty());
+    ed.sites_group.set_title(&if sites.is_empty() {
+        "Websites".to_string()
+    } else {
+        format!("Websites ({})", sites.len())
+    });
+    for site in sites.iter().rev().take(MAX_ROWS) {
+        let row = adw::ActionRow::builder().title(site.as_str()).build();
+        row.add_prefix(&gtk::Image::from_icon_name("dw-globe-symbolic"));
+        let rm = icon_button("user-trash-symbolic", "Remove");
+        rm.set_sensitive(ed.draft.borrow().removable_site(site));
+        let (ed2, site) = (ed.clone(), site.clone());
+        rm.connect_clicked(move |_| {
+            ed2.draft.borrow_mut().remove_site(&site);
+            render_sites(&ed2);
+        });
+        row.add_suffix(&rm);
+        ed.sites.append(&row);
+    }
+    if sites.len() > MAX_ROWS {
+        let more = adw::ActionRow::builder()
+            .title(format!("…and {} more", sites.len() - MAX_ROWS))
+            .build();
+        more.add_css_class("dim-label");
+        ed.sites.append(&more);
+    }
+    if sites.len() > 10 && !ed.draft.borrow().locked {
+        let clear = adw::ButtonRow::builder()
+            .title("Remove All Websites")
+            .start_icon_name("edit-clear-all-symbolic")
+            .build();
+        clear.add_css_class("destructive-action");
+        let ed2 = ed.clone();
+        clear.connect_activated(move |_| {
+            ed2.draft.borrow_mut().clear_sites();
+            render_sites(&ed2);
+        });
+        ed.sites.append(&clear);
+    }
+}
+
+fn import_sites(ed: &Rc<Editor>) {
+    let lists_filter = gtk::FileFilter::new();
+    lists_filter.set_name(Some("Domain lists"));
+    lists_filter.add_mime_type("text/plain");
+    lists_filter.add_pattern("hosts*");
+    lists_filter.add_pattern("*.txt");
+    lists_filter.add_pattern("*.list");
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&lists_filter);
+    filters.append(&all);
+    let dialog = gtk::FileDialog::builder()
+        .title("Import Websites")
+        .modal(true)
+        .filters(&filters)
+        .build();
+    let ed = ed.clone();
+    dialog.open(
+        Some(&ed.ctx.window.clone()),
+        gio::Cancellable::NONE,
+        move |res| {
+            let Ok(file) = res else { return };
+            let bytes = match file.load_contents(gio::Cancellable::NONE) {
+                Ok((bytes, _)) => bytes,
+                Err(e) => return ed.ctx.toast(&format!("Couldn't read the file: {e}")),
+            };
+            let (domains, skipped) = lists::parse_domain_list(&String::from_utf8_lossy(&bytes));
+            let added = ed.draft.borrow_mut().import_sites(domains);
+            render_sites(&ed);
+            let mut msg = format!("Imported {}", plural(added.0, "website", "websites"));
+            if added.1 > 0 {
+                msg.push_str(&format!(", {} over the limit of {MAX_WEBSITES}", added.1));
+            }
+            if skipped > 0 {
+                msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
+            }
+            msg.push_str(". Save to apply.");
+            ed.ctx.toast(&msg);
+        },
+    );
+}
+
+fn render_apps(ed: &Rc<Editor>) {
+    clear_listbox(&ed.apps);
+    let (list, mode) = {
+        let draft = ed.draft.borrow();
+        (draft.config.apps.clone(), draft.config.app_mode)
+    };
+    ed.apps.set_visible(!list.is_empty());
+    let caps = ed.ctx.store.capabilities();
+    let (title, description, add) = match mode {
+        AppMode::Block => (
+            "Applications",
+            "Closed as soon as they start while the block is on.".to_string(),
+            "Add by process name, e.g. steam",
+        ),
+        AppMode::Allow if caps.app_allowlist => (
+            "Allowed applications",
+            "Every other app is closed while the block is on. Your desktop and system \
+             services keep running; apps of filter lists stay blocked."
+                .to_string(),
+            "Allow by process name, e.g. heptabase",
+        ),
+        AppMode::Allow => (
+            "Allowed applications",
+            format!(
+                "Blocking all apps except these isn't available on {} yet. \
+                 Apps of filter lists are still blocked.",
+                caps.os
+            ),
+            "Allow by process name, e.g. heptabase",
+        ),
+    };
+    if ed.apps_group.is_sensitive() {
+        ed.apps_group.set_description(Some(&description));
+    }
+    ed.add_app.set_title(add);
+    ed.add_app.set_sensitive(ed.draft.borrow().can_add_apps());
+    ed.choose_app
+        .set_sensitive(ed.draft.borrow().can_add_apps());
+    ed.apps_group.set_title(&if list.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} ({})", list.len())
+    });
+    for rule in list.iter().rev() {
+        let (name, icon) = apps::describe_rule(rule, &ed.installed);
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&name).as_str())
+            .build();
+        if name != *rule {
+            row.set_subtitle(&glib::markup_escape_text(rule));
+        }
+        let img = match icon {
+            Some(i) => gtk::Image::from_gicon(&i),
+            None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
+        };
+        img.set_pixel_size(24);
+        row.add_prefix(&img);
+        let rm = icon_button("user-trash-symbolic", "Remove");
+        rm.set_sensitive(ed.draft.borrow().removable_app(rule));
+        let (ed2, rule) = (ed.clone(), rule.clone());
+        rm.connect_clicked(move |_| {
+            ed2.draft.borrow_mut().remove_app(&rule);
+            render_apps(&ed2);
+        });
+        row.add_suffix(&rm);
+        ed.apps.append(&row);
+    }
+}
+
+pub(super) fn build_website_group(ed: &Rc<Editor>) {
+    let add_site = adw::EntryRow::builder()
+        .title("Add website, e.g. reddit.com")
+        .show_apply_button(true)
+        .build();
+    let import = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .label("Import…")
+                .icon_name("document-open-symbolic")
+                .build(),
+        )
+        .tooltip_text("Import websites from a text, hosts or adblock list")
+        .build();
+    import.add_css_class("flat");
+    {
+        let ed = ed.clone();
+        import.connect_clicked(move |_| import_sites(&ed));
+    }
+    ed.sites_group.set_header_suffix(Some(&import));
+    let on_add_site = {
+        let ed = ed.clone();
+        move |row: &adw::EntryRow| {
+            let text = row.text().to_string();
+            if text.trim().is_empty() {
+                return;
+            }
+            let result = ed.draft.borrow_mut().add_sites(&text);
+            match result {
+                Ok(_) => {
+                    row.set_text("");
+                    row.remove_css_class("error");
+                    render_sites(&ed);
+                }
+                Err(e) => {
+                    row.add_css_class("error");
+                    ed.ctx.toast(&e);
+                }
+            }
+        }
+    };
+    {
+        let f = on_add_site.clone();
+        add_site.connect_apply(move |r| f(r));
+    }
+    add_site.connect_entry_activated(move |r| on_add_site(r));
+    ed.sites_group.add(&add_site);
+    ed.sites_group.add(&ed.sites);
+    render_sites(ed);
+}
+
+pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
+    let (mode, locked) = {
+        let draft = ed.draft.borrow();
+        (draft.config.app_mode, draft.locked)
+    };
+    let allow_only = adw::SwitchRow::builder()
+        .title("Block all apps except these")
+        .subtitle(if caps.app_allowlist {
+            "Only the apps on the list may run".to_string()
+        } else {
+            format!(
+                "Isn't available on {} yet — turn off to block specific apps instead",
+                caps.os
+            )
+        })
+        .active(mode == AppMode::Allow)
+        .sensitive(!locked && (caps.app_allowlist || mode == AppMode::Allow))
+        .visible(caps.app_allowlist || mode == AppMode::Allow)
+        .build();
+    {
+        let ed = ed.clone();
+        allow_only.connect_active_notify(move |row| {
+            let mode = if row.is_active() {
+                AppMode::Allow
+            } else {
+                AppMode::Block
+            };
+            if ed.draft.borrow_mut().set_app_mode(mode) {
+                render_apps(&ed);
+            }
+        });
+    }
+    ed.apps_group.add(&allow_only);
+    let choose = ed.choose_app.clone();
+    choose.add_css_class("flat");
+    {
+        let ed = ed.clone();
+        choose.connect_clicked(move |_| {
+            let ed2 = ed.clone();
+            dialogs::choose_app(&ed.ctx, move |entry| {
+                let result = ed2.draft.borrow_mut().add_apps(&entry.rules);
+                match result {
+                    Ok(_) => render_apps(&ed2),
+                    Err(e) => ed2.ctx.toast(&e),
+                }
+            });
+        });
+    }
+    ed.apps_group.set_header_suffix(Some(&choose));
+    let add_app = ed.add_app.clone();
+    let on_add_app = {
+        let ed = ed.clone();
+        move |row: &adw::EntryRow| {
+            let text = row.text().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let result = ed.draft.borrow_mut().add_apps(&[text]);
+            match result {
+                Ok(_) => {
+                    row.set_text("");
+                    row.remove_css_class("error");
+                    render_apps(&ed);
+                }
+                Err(e) => {
+                    row.add_css_class("error");
+                    ed.ctx.toast(&e);
+                }
+            }
+        }
+    };
+    {
+        let f = on_add_app.clone();
+        add_app.connect_apply(move |r| f(r));
+    }
+    add_app.connect_entry_activated(move |r| on_add_app(r));
+    ed.apps_group.add(&add_app);
+    ed.apps_group.add(&ed.apps);
+    render_apps(ed);
+}
