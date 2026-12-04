@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory)][string]$Bin,
     # The app bundle (bundle-windows-app.sh).
     [Parameter(Mandatory)][string]$App,
-    [string]$Out = 'dist'
+    [string]$Out = 'dist',
+    # Use fast compression (for CI; releases keep lzma2/max).
+    [switch]$Fast
 )
 $ErrorActionPreference = 'Stop'
 
@@ -92,6 +94,7 @@ if ($LASTEXITCODE -ne 0) { throw 'third_party_notices.py failed' }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $outDir = (Resolve-Path $Out).Path
 $isccArgs = @('/Q', "/DVersion=$version", "/DArch=$Arch", "/DSource=$stage", "/DOutput=$outDir")
+if ($Fast) { $isccArgs += '/DFast' }
 if ($sign) {
     # ISCC runs this for the installer and the uninstaller ($f is the file).
     # A wrapper in a path without spaces, so the command needs no quoting.
