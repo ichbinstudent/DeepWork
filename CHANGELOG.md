@@ -6,6 +6,12 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, sleep or suspend no longer counts as a clock change. Before, a scheduled block that
+  was on when the computer went to sleep ran on after waking for as long as the computer had
+  slept (for example until 3:00 instead of 17:00), and a strict lock kept it from being stopped.
+
 ## [0.3.0]
 
 ### Added

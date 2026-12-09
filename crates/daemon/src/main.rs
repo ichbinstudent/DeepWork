@@ -477,13 +477,13 @@ fn run() {
     );
 
     let mut last_wall = deepwork_core::now();
-    let mut last_mono = Instant::now();
+    let mut last_mono = steady_seconds();
     let mut last_save = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(1000));
         let wall = deepwork_core::now();
-        let mono = Instant::now();
-        let mono_dt = mono.duration_since(last_mono).as_secs_f64();
+        let mono = steady_seconds();
+        let mono_dt = mono - last_mono;
         let plan =
             daemon
                 .lock()
@@ -506,6 +506,34 @@ fn run() {
             eprintln!("deepwork: cannot save state: {e}");
         }
     }
+}
+
+/// Seconds on a clock that nobody can set but that keeps counting while the
+/// computer sleeps. The tick loop compares it with the wall clock to notice
+/// the clock being moved; a clock that stopped during sleep (like `Instant`
+/// on Linux) would make every suspend look like the clock jumping forward,
+/// and a scheduled block would then run on for as long as the computer slept.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn steady_seconds() -> f64 {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    // On macOS CLOCK_MONOTONIC counts sleep (CLOCK_UPTIME_RAW doesn't).
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write to; the clock always exists.
+    unsafe { libc::clock_gettime(CLOCK, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+
+/// On Windows `Instant` (QueryPerformanceCounter) already counts sleep.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn steady_seconds() -> f64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 #[cfg(test)]
