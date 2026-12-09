@@ -44,6 +44,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.3.1" date="2026-12-10">
+      <description>
+        <p>Scheduled blocks end on time after the computer wakes from sleep on Linux.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-04">
       <description>
         <p>Allowlist applications on Linux and improve recovery from state file errors.</p>
