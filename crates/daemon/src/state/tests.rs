@@ -667,6 +667,25 @@ fn clock_jump_does_not_end_a_scheduled_window() {
     assert!(d.tick(jumped + 3700.0, 1.0, 1.0).domains.is_empty());
 }
 
+/// Sleeping through the end of a scheduled window ends it: the steady clock
+/// counts the sleep too, so this isn't a clock change.
+#[test]
+fn sleeping_past_a_scheduled_window_ends_it() {
+    let cfg = BlockConfig {
+        schedule: window_around_t(),
+        schedule_enabled: true,
+        lock: LockKind::Strict,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, None);
+    assert!(!d.tick(T, 1.0, 1.0).domains.is_empty());
+    let woke = T + 1.0 + 10.0 * 3600.0;
+    let slept = 10.0 * 3600.0 + 1.0;
+    assert!(d.tick(woke, slept, slept).domains.is_empty());
+    assert!(d.handle(Request::StopBlock { id }, woke).ok);
+    assert!(!d.events.iter().any(|e| e.kind == "clock"));
+}
+
 /// Moving the system to another time zone (any Windows user may) doesn't
 /// end a running scheduled block early.
 #[test]
