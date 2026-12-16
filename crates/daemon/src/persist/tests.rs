@@ -78,20 +78,94 @@ fn failed_save_stays_pending_and_retries_with_latest_state() {
     );
     daemon.p.frozen_until = 5.0;
     daemon.dirty = true;
-    let daemon = Mutex::new(daemon);
+    let daemon = RwLock::new(daemon);
     let mut last_save = Instant::now();
     let before = last_save;
 
     assert!(save_if_needed(&path, &daemon, &mut last_save).is_err());
     assert_eq!(last_save, before);
     {
-        let mut state = daemon.lock().unwrap();
+        let mut state = daemon.write().unwrap();
         assert!(state.dirty);
         state.p.frozen_until = 10.0;
     }
 
     fs::create_dir(&parent).unwrap();
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(!daemon.lock().unwrap().dirty);
+    assert!(!daemon.read().unwrap().dirty);
     assert_eq!(load(&path).unwrap().frozen_until, 10.0);
+}
+
+#[test]
+fn clean_state_skips_writes_after_30_seconds() {
+    let path = temp("clean-skip");
+    let daemon = RwLock::new(Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    ));
+    let mut last_save = Instant::now() - Duration::from_secs(60);
+    let before = last_save;
+
+    save_if_needed(&path, &daemon, &mut last_save).unwrap();
+    assert!(!path.exists(), "clean daemon must not write state.json");
+    assert_eq!(last_save, before);
+}
+
+#[test]
+fn stats_dirty_saves_only_after_30_seconds() {
+    let path = temp("stats-dirty");
+    let mut d = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    d.stats_dirty = true;
+    let daemon = RwLock::new(d);
+
+    let mut last_save = Instant::now();
+    save_if_needed(&path, &daemon, &mut last_save).unwrap();
+    assert!(!path.exists(), "stats_dirty should wait 30s");
+    assert!(daemon.read().unwrap().stats_dirty);
+
+    last_save = Instant::now() - Duration::from_secs(31);
+    save_if_needed(&path, &daemon, &mut last_save).unwrap();
+    assert!(path.exists(), "stats_dirty should save after 30s");
+    assert!(!daemon.read().unwrap().stats_dirty);
+}
+
+#[test]
+fn background_saver_persists_retries_and_flushes() {
+    let parent = temp("bg-saver").with_file_name("missing-bg");
+    let path = parent.join("state.json");
+    let mut d = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    d.p.frozen_until = 42.0;
+    d.dirty = true;
+    let daemon = Arc::new(RwLock::new(d));
+
+    let mut saver = Saver::new(path.clone(), daemon.clone());
+    // First attempt fails because parent dir does not exist; worker re-marks dirty.
+    saver.save_if_needed(&daemon);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !daemon.read().unwrap().dirty && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(daemon.read().unwrap().dirty);
+
+    // Create parent dir, update state, and flush cleanly.
+    fs::create_dir(&parent).unwrap();
+    {
+        let mut st = daemon.write().unwrap();
+        st.dirty = false;
+        st.stats_dirty = true;
+        st.p.frozen_until = 99.0;
+    }
+    saver.flush(&daemon);
+    assert!(!daemon.read().unwrap().dirty);
+    assert!(!daemon.read().unwrap().stats_dirty);
+    assert_eq!(load(&path).unwrap().frozen_until, 99.0);
 }

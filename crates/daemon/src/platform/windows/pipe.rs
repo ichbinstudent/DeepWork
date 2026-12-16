@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -71,8 +71,8 @@ impl Drop for Refusal {
 
 /// Answer one client, then wait until it has read everything (for a client
 /// that never reads, as long as the process lives) and disconnect.
-fn serve_one(pipe: File, daemon: Arc<Mutex<Daemon>>, permitted: bool) {
-    handle_conn(&pipe, &pipe, daemon, permitted);
+fn serve_one(pipe: File, daemon: Arc<RwLock<Daemon>>, caller: Option<Caller>, permitted: bool) {
+    handle_conn(&pipe, &pipe, daemon, caller, permitted);
     let h = pipe.as_raw_handle() as HANDLE;
     // SAFETY: `pipe` still owns the handle.
     unsafe {
@@ -84,7 +84,7 @@ fn serve_one(pipe: File, daemon: Arc<Mutex<Daemon>>, permitted: bool) {
 /// Serve clients on the pipe at `path` until the process ends.
 pub fn serve(
     path: &Path,
-    daemon: Arc<Mutex<Daemon>>,
+    daemon: Arc<RwLock<Daemon>>,
     allowed: Option<Vec<UserId>>,
 ) -> io::Result<()> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -174,7 +174,7 @@ pub fn serve(
             };
             std::thread::spawn(move || {
                 let _slot = slot;
-                serve_one(pipe, daemon, true);
+                serve_one(pipe, daemon, Some(caller), true);
             });
         } else {
             let Some(refusal) = Refusal::take() else {
@@ -184,7 +184,7 @@ pub fn serve(
             };
             std::thread::spawn(move || {
                 let _refusal = refusal;
-                serve_one(pipe, daemon, false);
+                serve_one(pipe, daemon, None, false);
             });
         }
     }
