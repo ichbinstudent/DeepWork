@@ -360,10 +360,16 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
     };
     match kind {
         Kind::Tls => {
-            let (head, host) = read_client_hello(&mut hello)?;
-            // Without a site name the filter can't tell which site this is.
+            let (head, info) = read_client_hello(&mut hello)?;
+            // Without a site name — or with Encrypted Client Hello hiding the
+            // real one while blocking is active — the filter can't tell which
+            // site this is.
             let blocked = shared.blocked();
-            let Some(host) = host.filter(|h| !is_blocked(h, &blocked)) else {
+            if info.has_ech && !blocked.is_empty() {
+                refuse(&client, shared, None);
+                return Ok(());
+            }
+            let Some(host) = info.sni.filter(|h| !is_blocked(h, &blocked)) else {
                 refuse(&client, shared, None);
                 return Ok(());
             };
