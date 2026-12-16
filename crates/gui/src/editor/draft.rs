@@ -3,8 +3,49 @@
 use std::collections::HashSet;
 
 use deepwork_core::model::{
-    AppMode, BlockConfig, MAX_WEBSITES, normalize_app_rule, normalize_domain,
+    AppMode, BlockConfig, MAX_WEBSITES, normalize_app_rule, normalize_domain, normalize_schedule,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RangeLockState {
+    Unlocked,
+    PartiallyLocked,
+    Locked,
+}
+
+/// Split normalized weekly minute ranges into per-day `(day, start_min, end_min)` entries.
+pub(super) fn per_day_schedule_ranges(ranges: &[[u32; 2]]) -> Vec<(usize, u32, u32)> {
+    let mut out = Vec::new();
+    for r in normalize_schedule(ranges) {
+        let mut a = r[0];
+        while a < r[1] {
+            let day = (a / 1440) as usize;
+            let day_start = day as u32 * 1440;
+            let end = r[1].min(day_start + 1440);
+            out.push((day, a - day_start, end - day_start));
+            a = end;
+        }
+    }
+    out
+}
+
+/// Subtract `remove` from `ranges` and return the normalized result.
+pub(super) fn subtract_range(ranges: &[[u32; 2]], remove: [u32; 2]) -> Vec<[u32; 2]> {
+    let mut out = Vec::new();
+    for r in normalize_schedule(ranges) {
+        if r[1] <= remove[0] || r[0] >= remove[1] {
+            out.push(r);
+        } else {
+            if r[0] < remove[0] {
+                out.push([r[0], remove[0]]);
+            }
+            if r[1] > remove[1] {
+                out.push([remove[1], r[1]]);
+            }
+        }
+    }
+    normalize_schedule(&out)
+}
 
 pub(super) struct BlockDraft {
     pub(super) original: BlockConfig,
@@ -20,6 +61,69 @@ impl BlockDraft {
             config,
             locked,
             other_apps: Vec::new(),
+        }
+    }
+
+    pub(super) fn schedule_locked(&self) -> bool {
+        self.locked && self.original.schedule_enabled
+    }
+
+    pub(super) fn set_schedule(&mut self, mut ranges: Vec<[u32; 2]>) -> Vec<[u32; 2]> {
+        if self.schedule_locked() {
+            ranges.extend(self.original.schedule.iter().copied());
+        }
+        let normalized = normalize_schedule(&ranges);
+        self.config.schedule = normalized.clone();
+        normalized
+    }
+
+    pub(super) fn add_schedule_ranges(
+        &mut self,
+        days: &[usize],
+        start_min: u32,
+        end_min: u32,
+    ) -> Result<Vec<[u32; 2]>, String> {
+        if days.is_empty() {
+            return Err("Select at least one day".into());
+        }
+        if end_min <= start_min || end_min > 1440 {
+            return Err("End time must be after start time".into());
+        }
+        let mut merged = self.config.schedule.clone();
+        for &d in days {
+            if d < 7 {
+                let base = d as u32 * 1440;
+                merged.push([base + start_min, base + end_min]);
+            }
+        }
+        Ok(self.set_schedule(merged))
+    }
+
+    pub(super) fn remove_schedule_range(&mut self, range: [u32; 2]) -> Vec<[u32; 2]> {
+        let reduced = subtract_range(&self.config.schedule, range);
+        self.set_schedule(reduced)
+    }
+
+    pub(super) fn range_lock_state(&self, range: [u32; 2]) -> RangeLockState {
+        if !self.schedule_locked() || range[1] <= range[0] {
+            return RangeLockState::Unlocked;
+        }
+        let fixed = normalize_schedule(&self.original.schedule);
+        let mut covered = 0u32;
+        for f in &fixed {
+            let lo = range[0].max(f[0]);
+            let hi = range[1].min(f[1]);
+            if hi > lo {
+                covered += hi - lo;
+            }
+        }
+        let len = range[1] - range[0];
+        if covered == 0 {
+            RangeLockState::Unlocked
+        } else if covered >= len {
+            RangeLockState::Locked
+        } else {
+            RangeLockState::PartiallyLocked
         }
     }
 
