@@ -52,21 +52,61 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .build();
     content.append(&empty);
 
-    let sig = Rc::new(RefCell::new(String::new()));
+    struct BlocksRowKey {
+        id: String,
+        badge: (&'static str, &'static str),
+    }
+    #[derive(Default)]
+    struct BlocksSig {
+        initialized: bool,
+        config_version: u64,
+        blocks: Vec<BlocksRowKey>,
+        legacy_config_sig: String,
+    }
+    let sig = Rc::new(RefCell::new(BlocksSig::default()));
     let update = {
         let ctx = ctx.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
-            let new_sig = signature(
-                &s.blocks
-                    .iter()
-                    .map(|b| (&b.id, &b.config, badge(b)))
-                    .collect::<Vec<_>>(),
-            );
-            if *sig.borrow() == new_sig {
+            let legacy_sig = (s.config_version == 0).then(|| {
+                signature(
+                    &s.blocks
+                        .iter()
+                        .map(|b| (&b.id, &b.config))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let unchanged = {
+                let prev = sig.borrow();
+                prev.initialized
+                    && prev.config_version == s.config_version
+                    && legacy_sig
+                        .as_deref()
+                        .is_none_or(|ls| prev.legacy_config_sig == ls)
+                    && prev.blocks.len() == s.blocks.len()
+                    && prev
+                        .blocks
+                        .iter()
+                        .zip(&s.blocks)
+                        .all(|(k, b)| k.id == b.id && k.badge == badge(b))
+            };
+            if unchanged {
                 return;
             }
-            *sig.borrow_mut() = new_sig;
+            {
+                let mut prev = sig.borrow_mut();
+                prev.initialized = true;
+                prev.config_version = s.config_version;
+                prev.legacy_config_sig = legacy_sig.unwrap_or_default();
+                prev.blocks = s
+                    .blocks
+                    .iter()
+                    .map(|b| BlocksRowKey {
+                        id: b.id.clone(),
+                        badge: badge(b),
+                    })
+                    .collect();
+            }
             clear_listbox(&list);
             for b in &s.blocks {
                 let row = adw::ActionRow::builder()
@@ -97,7 +137,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
 
     let shell = crate::pages::page_shell(&content, &header);
     let root = adw::NavigationPage::builder()

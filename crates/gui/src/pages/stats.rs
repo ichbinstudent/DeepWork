@@ -175,7 +175,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe(update.clone());
+    ctx.store.subscribe_ui(update.clone());
     {
         let ctx = ctx.clone();
         refresh.connect_clicked(move |_| {

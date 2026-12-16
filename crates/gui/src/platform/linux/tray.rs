@@ -474,7 +474,7 @@ impl Tray {
     pub fn update(&self, store: &Store) {
         let status = store.status();
         let (look, items) = compute(
-            status.as_ref(),
+            status.as_deref(),
             deepwork_core::now(),
             Some(self.show_timer.get()),
         );

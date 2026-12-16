@@ -151,17 +151,20 @@ pub fn handle_conn(
         if text.trim().is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<Request>(text) {
+        let out = match serde_json::from_str::<Request>(text) {
             Ok(req) => {
                 let now = deepwork_core::now();
-                daemon
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .handle(req, now)
+                let mut guard = daemon.lock().unwrap_or_else(|e| e.into_inner());
+                guard.handle_to_wire(req, now)
             }
-            Err(e) => Response::err(format!("Bad request: {e}")),
+            Err(e) => {
+                let mut out = serde_json::to_vec(&Response::err(format!("Bad request: {e}")))
+                    .unwrap_or_default();
+                out.push(b'\n');
+                out
+            }
         };
-        if !send(&mut writer, &resp) {
+        if writer.write_all(&out).is_err() {
             break;
         }
     }

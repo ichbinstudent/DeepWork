@@ -11,9 +11,10 @@ use deepwork_core::model::{
     settings_weakening, system_zone, today_key, validate_config, verify_password,
     weakening_reasons, zones_differ,
 };
+#[cfg(test)]
+use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    BlockStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request,
-    Response, Stats, Status,
+    Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request, Response, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +109,10 @@ pub struct Daemon {
     pub hardcore: HardcoreStatus,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
+    /// Monotonic version bumped whenever block configs or settings change.
+    pub config_version: u64,
+    /// Precomputed `(effective_website_count, effective_app_count)` per block id.
+    block_counts: HashMap<String, (usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -142,6 +147,19 @@ type R<T> = Result<T, RequestError>;
 impl Daemon {
     pub fn new(mut p: Persisted, boot_id: String, caps: Capabilities) -> Self {
         p.format = STATE_FORMAT;
+        let block_counts = p
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.id.clone(),
+                    (
+                        b.config.effective_websites().len(),
+                        b.config.effective_apps().len(),
+                    ),
+                )
+            })
+            .collect();
         Self {
             p,
             boot_id,
@@ -157,7 +175,22 @@ impl Daemon {
             net: NetStatus::default(),
             hardcore: HardcoreStatus::default(),
             caps,
+            config_version: 1,
+            block_counts,
         }
+    }
+
+    fn bump_config_version(&mut self) {
+        self.config_version = self.config_version.wrapping_add(1).max(1);
+    }
+
+    fn block_counts_for(&self, b: &Block) -> (usize, usize) {
+        self.block_counts.get(&b.id).copied().unwrap_or_else(|| {
+            (
+                b.config.effective_websites().len(),
+                b.config.effective_apps().len(),
+            )
+        })
     }
 
     pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
@@ -244,6 +277,7 @@ impl Daemon {
                 }
             }
             self.dirty = true;
+            self.bump_config_version();
             self.push_event(
                 now,
                 "clock",
@@ -553,10 +587,12 @@ impl Daemon {
 
     // ------------------------------------------------------------------ status
 
+    #[cfg(test)]
     pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
         let window = b.window(now);
         let locked = b.locked(now, &self.boot_id);
         let protected = b.protection_active(now, &self.boot_id);
+        let (effective_website_count, effective_app_count) = self.block_counts_for(b);
         BlockStatus {
             id: b.id.clone(),
             config: b.config.clone(),
@@ -578,9 +614,12 @@ impl Daemon {
             allowance_left: b.allowance_left(now),
             lock_reason: locked.then_some(b.config.lock),
             protected,
+            effective_website_count,
+            effective_app_count,
         }
     }
 
+    #[cfg(test)]
     pub fn status(&self, now: f64) -> Status {
         Status {
             version: deepwork_core::VERSION.into(),
@@ -600,50 +639,124 @@ impl Daemon {
             net: self.net.clone(),
             hardcore: self.hardcore.clone(),
             capabilities: self.caps.clone(),
+            config_version: self.config_version,
+            configs_omitted: false,
+        }
+    }
+
+    fn status_wire(&self, now: f64, known_config_version: Option<u64>) -> StatusWire<'_> {
+        let omit_configs = known_config_version == Some(self.config_version);
+        StatusWire {
+            version: deepwork_core::VERSION,
+            now,
+            frozen_until: if self.p.frozen_until > now {
+                self.p.frozen_until
+            } else {
+                0.0
+            },
+            blocks: self
+                .p
+                .blocks
+                .iter()
+                .map(|b| {
+                    let window = b.window(now);
+                    let locked = b.locked(now, &self.boot_id);
+                    let protected = b.protection_active(now, &self.boot_id);
+                    let (effective_website_count, effective_app_count) = self.block_counts_for(b);
+                    BlockStatusWire {
+                        id: &b.id,
+                        config: (!omit_configs).then_some(&b.config),
+                        has_password: !b.password_hash.is_empty(),
+                        active: window.is_some(),
+                        enforcing: b.enforcing(now),
+                        locked,
+                        on_break: b.on_break(now),
+                        paused: b.paused(now),
+                        session_until: if b.session_active(now) {
+                            b.rt.session_until
+                        } else {
+                            0.0
+                        },
+                        window_start: window.map(|w| w.0),
+                        window_end: window.map(|w| w.1),
+                        pause_until: if b.paused(now) { b.rt.pause_until } else { 0.0 },
+                        pomodoro: b.pomodoro(now),
+                        allowance_left: b.allowance_left(now),
+                        lock_reason: locked.then_some(b.config.lock),
+                        protected,
+                        effective_website_count,
+                        effective_app_count,
+                    }
+                })
+                .collect(),
+            settings: self.p.settings,
+            net: &self.net,
+            hardcore: &self.hardcore,
+            capabilities: &self.caps,
+            config_version: self.config_version,
+            configs_omitted: omit_configs,
         }
     }
 
     // ------------------------------------------------------------------ requests
 
-    pub fn handle(&mut self, req: Request, now: f64) -> Response {
+    /// Handle a request and serialize the response directly to newline-delimited
+    /// JSON bytes without building an intermediate `serde_json::Value`.
+    pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         self.follow_zone(now);
         let mutating = !matches!(
             req,
-            Request::Ping | Request::Status | Request::Events { .. } | Request::Stats { .. }
+            Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
         );
-        let res = self.dispatch(req, now);
-        if mutating && res.ok {
+        let (ok, mut wire) = self.dispatch_wire(req, now);
+        if mutating && ok {
             self.dirty = true;
         }
-        res
+        wire.push(b'\n');
+        wire
     }
 
-    fn dispatch(&mut self, req: Request, now: f64) -> Response {
-        fn wrap<T: Serialize>(r: R<T>) -> Response {
+    #[cfg(test)]
+    pub fn handle(&mut self, req: Request, now: f64) -> Response {
+        let wire = self.handle_to_wire(req, now);
+        serde_json::from_slice(&wire).unwrap_or_else(|e| Response::err(e.to_string()))
+    }
+
+    fn dispatch_wire(&mut self, req: Request, now: f64) -> (bool, Vec<u8>) {
+        fn encode_ok<T: Serialize>(v: T) -> (bool, Vec<u8>) {
+            (
+                true,
+                serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default(),
+            )
+        }
+        fn wrap<T: Serialize>(r: R<T>) -> (bool, Vec<u8>) {
             match r {
-                Ok(v) => Response::ok(v),
-                Err(e) => Response::refusal(e.code, e.message),
+                Ok(v) => encode_ok(v),
+                Err(e) => (
+                    false,
+                    serde_json::to_vec(&Response::refusal(e.code, e.message)).unwrap_or_default(),
+                ),
             }
         }
         match req {
-            Request::Ping => Response::ok(deepwork_core::VERSION),
-            Request::Status => Response::ok(self.status(now)),
-            Request::Events { since } => Response::ok(
+            Request::Ping => encode_ok(deepwork_core::VERSION),
+            Request::Status {
+                known_config_version,
+            } => encode_ok(self.status_wire(now, known_config_version)),
+            Request::Events { since } => encode_ok(
                 self.events
                     .iter()
                     .filter(|e| e.seq > since)
-                    .cloned()
                     .collect::<Vec<_>>(),
             ),
             Request::Stats { days } => {
                 let cutoff = today_key(now - days.min(400) as f64 * DAY);
-                Response::ok(
+                encode_ok(
                     self.p
                         .stats
                         .iter()
                         .filter(|(k, _)| **k > cutoff)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<Stats>(),
+                        .collect::<BTreeMap<_, _>>(),
                 )
             }
             Request::CreateBlock { config, password } => wrap(self.create(config, password, now)),
@@ -760,7 +873,13 @@ impl Daemon {
             None => {}
         }
         let id = b.id.clone();
+        let counts = (
+            b.config.effective_websites().len(),
+            b.config.effective_apps().len(),
+        );
         self.p.blocks.push(b);
+        self.block_counts.insert(id.clone(), counts);
+        self.bump_config_version();
         Ok(id)
     }
 
@@ -843,7 +962,10 @@ impl Daemon {
                 start
             };
         }
+        let counts = (new.effective_websites().len(), new.effective_apps().len());
         b.config = new;
+        self.block_counts.insert(id.to_string(), counts);
+        self.bump_config_version();
         Ok(())
     }
 
@@ -860,8 +982,10 @@ impl Daemon {
             ));
         }
         self.p.blocks.retain(|b| b.id != id);
+        self.block_counts.remove(id);
         self.challenges.remove(id);
         self.guesses.remove(id);
+        self.bump_config_version();
         Ok(())
     }
 
@@ -1083,6 +1207,7 @@ impl Daemon {
             ));
         }
         self.p.settings = settings;
+        self.bump_config_version();
         Ok(())
     }
 
@@ -1126,6 +1251,44 @@ fn join_human(items: &[&str]) -> String {
         [a] => a.to_string(),
         [rest @ .., last] => format!("{} or {}", rest.join(", "), last),
     }
+}
+
+#[derive(Serialize)]
+struct BlockStatusWire<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<&'a BlockConfig>,
+    has_password: bool,
+    active: bool,
+    enforcing: bool,
+    locked: bool,
+    on_break: bool,
+    paused: bool,
+    session_until: f64,
+    window_start: Option<f64>,
+    window_end: Option<f64>,
+    pause_until: f64,
+    pomodoro: Option<(bool, f64)>,
+    allowance_left: f64,
+    lock_reason: Option<LockKind>,
+    protected: bool,
+    effective_website_count: usize,
+    effective_app_count: usize,
+}
+
+#[derive(Serialize)]
+struct StatusWire<'a> {
+    version: &'static str,
+    now: f64,
+    frozen_until: f64,
+    blocks: Vec<BlockStatusWire<'a>>,
+    settings: Settings,
+    net: &'a NetStatus,
+    hardcore: &'a HardcoreStatus,
+    capabilities: &'a Capabilities,
+    config_version: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    configs_omitted: bool,
 }
 
 #[cfg(test)]
