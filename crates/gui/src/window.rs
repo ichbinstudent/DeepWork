@@ -9,6 +9,7 @@ use gtk::gio;
 
 use crate::pages;
 use crate::store::Store;
+use crate::util::{decorative_icon, set_accessible_name};
 
 type GoTo = Box<dyn Fn(&str)>;
 
@@ -94,7 +95,7 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
         .margin_top(2)
         .margin_bottom(2)
         .build();
-    b.append(&gtk::Image::from_icon_name(item.icon));
+    b.append(&decorative_icon(item.icon));
     b.append(&gtk::Label::builder().label(item.title).xalign(0.0).build());
     gtk::ListBoxRow::builder().child(&b).name(item.name).build()
 }
@@ -214,9 +215,11 @@ pub fn build(
     menu.append(Some("Quit"), Some("app.quit"));
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
+        .tooltip_text("Main menu")
         .menu_model(&menu)
         .primary(true)
         .build();
+    set_accessible_name(&menu_btn, "Main menu");
     let side_header = adw::HeaderBar::new();
     side_header.pack_end(&menu_btn);
     let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);

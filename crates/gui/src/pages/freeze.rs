@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::{format_clock, format_duration, format_time};
 
+use crate::util::set_accessible_name;
 use crate::window::Ctx;
 
 const CHOICES: &[(u32, &str)] = &[
@@ -26,6 +27,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let toggles = adw::ToggleGroup::builder()
         .halign(gtk::Align::Center)
         .build();
+    set_accessible_name(&toggles, "Freeze duration presets");
     toggles.add_css_class("round");
     for (m, label) in CHOICES {
         toggles.add(

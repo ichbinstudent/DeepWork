@@ -7,15 +7,15 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
 use crate::editor;
-use crate::util::{badge, block_summary, clear_listbox, dot, pill, signature};
+use crate::util::{
+    badge, block_summary, clear_listbox, decorative_icon, dot, icon_button, pill,
+    set_accessible_description, signature, status_icon,
+};
 use crate::window::Ctx;
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let new_btn = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("New block")
-        .build();
+    let new_btn = icon_button("list-add-symbolic", "New block");
     {
         let ctx = ctx.clone();
         new_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -69,21 +69,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             *sig.borrow_mut() = new_sig;
             clear_listbox(&list);
             for b in &s.blocks {
+                let summary = block_summary(&b.config);
                 let row = adw::ActionRow::builder()
                     .title(gtk::glib::markup_escape_text(&b.config.name).as_str())
-                    .subtitle(gtk::glib::markup_escape_text(&block_summary(&b.config)).as_str())
+                    .subtitle(gtk::glib::markup_escape_text(&summary).as_str())
                     .activatable(true)
                     .build();
                 row.add_prefix(&dot(&b.config.color));
                 if b.config.lock != LockKind::None {
-                    let img = gtk::Image::from_icon_name("changes-prevent-symbolic");
-                    img.set_tooltip_text(Some(&format!("Lock: {}", b.config.lock.label())));
+                    let lock_label = format!("Lock: {}", b.config.lock.label());
+                    let img = status_icon("changes-prevent-symbolic", &lock_label);
                     img.add_css_class("dim-label");
                     row.add_suffix(&img);
+                    set_accessible_description(&row, &format!("{summary} · {lock_label}"));
                 }
                 let (text, class) = badge(b);
                 row.add_suffix(&pill(text, class));
-                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                row.add_suffix(&decorative_icon("go-next-symbolic"));
                 let (ctx, id) = (ctx.clone(), b.id.clone());
                 row.connect_activated(move |_| {
                     if let Some(b) = ctx.store.block(&id) {
