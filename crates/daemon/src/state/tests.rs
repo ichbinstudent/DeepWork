@@ -1511,3 +1511,138 @@ fn refusals_report_machine_readable_codes() {
     );
     assert_eq!(missing.error_code, Some(ErrorCode::NotFound));
 }
+
+/// Shifting the system time zone across midnight (forward, backward, or
+/// repeatedly back and forth) carries over today's break allowance usage so it
+/// can't reset early, while a normal local-midnight rollover still resets it.
+#[test]
+fn time_zone_change_carries_over_break_allowance() {
+    use deepwork_core::model::{fixed_zone, pin_zone, today_key_in};
+
+    // 11:00 UTC spans three calendar dates across UTC-12, UTC, and UTC+14.
+    let t = T - (T % DAY) + 11.0 * 3600.0;
+    let west = fixed_zone(-12 * 3600);
+    let utc = fixed_zone(0);
+    let east = fixed_zone(14 * 3600);
+    assert_ne!(today_key_in(t, &west), today_key_in(t, &utc));
+    assert_ne!(today_key_in(t, &utc), today_key_in(t, &east));
+    assert_ne!(today_key_in(t, &west), today_key_in(t, &east));
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+
+    pin_zone(utc.clone());
+    d.zone = Some(utc.clone());
+    d.p.blocks[0].rt.session_start = t;
+    d.p.blocks[0].rt.session_until = t + 2.0 * DAY;
+    assert!(d.take_break(&id, 10, t).is_ok());
+    assert_eq!(d.p.blocks[0].allowance_left(t), 0.0);
+
+    // Jump forward across midnight into tomorrow (UTC -> UTC+14).
+    d.dirty = false;
+    pin_zone(east.clone());
+    d.zone_changed(&utc, t + 601.0);
+    assert!(d.dirty, "carrying over allowance marks state dirty");
+    assert_eq!(d.p.blocks[0].allowance_left(t + 601.0), 0.0);
+    assert!(d.take_break(&id, 1, t + 601.0).is_err());
+
+    // Jump backward across two dates (UTC+14 -> UTC-12).
+    d.dirty = false;
+    pin_zone(west.clone());
+    d.zone_changed(&east, t + 602.0);
+    assert!(d.dirty);
+    assert_eq!(d.p.blocks[0].allowance_left(t + 602.0), 0.0);
+    assert!(d.take_break(&id, 1, t + 602.0).is_err());
+
+    // Jump back to UTC (UTC-12 -> UTC): still exhausted.
+    pin_zone(utc.clone());
+    d.zone_changed(&west, t + 603.0);
+    assert_eq!(d.p.blocks[0].allowance_left(t + 603.0), 0.0);
+
+    // Without a zone change, crossing local midnight resets the allowance.
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    let late = T - (T % DAY) + 23.0 * 3600.0 + 55.0 * 60.0;
+    d2.zone = Some(utc);
+    d2.p.blocks[0].rt.session_start = late;
+    d2.p.blocks[0].rt.session_until = late + 3600.0;
+    assert!(d2.take_break(&id2, 10, late).is_ok());
+    assert_eq!(d2.p.blocks[0].allowance_left(late), 0.0);
+    let after_midnight = late + 15.0 * 60.0;
+    assert_eq!(d2.p.blocks[0].allowance_left(after_midnight), 600.0);
+    assert!(d2.take_break(&id2, 5, after_midnight).is_ok());
+
+    pin_zone(system_zone());
+}
+
+/// Ending a break after a time zone shift refunds against the date key where
+/// the break was debited (capped to the grant) and cannot inflate the new
+/// day's allowance.
+#[test]
+fn end_break_after_time_zone_change_does_not_inflate_allowance() {
+    use deepwork_core::model::{fixed_zone, pin_zone, today_key_in, utc_offset};
+
+    let sys = system_zone();
+    // Pick a timestamp at local noon in the system zone so shifting by ±14h
+    // lands on a different calendar date regardless of the host time zone.
+    let sys_off = utc_offset(&sys, T);
+    let t = T - ((T + sys_off as f64).rem_euclid(DAY)) + 12.0 * 3600.0;
+    let prev = fixed_zone(if sys_off >= 0 {
+        sys_off - 14 * 3600
+    } else {
+        sys_off + 14 * 3600
+    });
+    let prev_key = today_key_in(t, &prev);
+    let sys_key = today_key_in(t, &sys);
+    assert_ne!(prev_key, sys_key);
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+
+    // Take a 10-minute break while in `prev`.
+    pin_zone(prev.clone());
+    d.zone = Some(prev);
+    d.p.blocks[0].rt.session_start = t;
+    d.p.blocks[0].rt.session_until = t + 3600.0;
+    assert!(d.take_break(&id, 10, t).is_ok());
+    assert_eq!(d.p.blocks[0].rt.allowance_used[&prev_key], 600.0);
+
+    // System zone is now `sys`: `handle(EndBreak)` notices the zone shift,
+    // carries over the 600s usage to `sys_key`, and refunds `prev_key` only.
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, t + 60.0).ok);
+    assert!((d.p.blocks[0].rt.allowance_used[&prev_key] - 60.0).abs() < 1e-6);
+    assert_eq!(d.p.blocks[0].rt.allowance_used[&sys_key], 600.0);
+    assert_eq!(d.p.blocks[0].allowance_left(t + 60.0), 0.0);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            t + 61.0,
+        )
+        .ok,
+        "cannot take another break after mid-break zone shift"
+    );
+
+    // Normal midnight rollover in `sys` still restores the full allowance.
+    assert_eq!(d.p.blocks[0].allowance_left(t + DAY), 600.0);
+}
