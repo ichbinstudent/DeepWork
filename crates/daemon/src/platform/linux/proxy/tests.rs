@@ -260,3 +260,96 @@ fn listens_on_free_ports() {
     let port = taken.local_addr().unwrap().port();
     assert!(Proxy::start(port, 0).is_err());
 }
+
+#[test]
+fn relay_shares_sockets_without_duplicating_descriptors() {
+    let shared = shared();
+    let (browser, client) = pair();
+    let (upstream, server) = pair();
+    let client_fd = client.as_raw_fd();
+    let upstream_fd = upstream.as_raw_fd();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || {
+        relay(
+            client,
+            upstream,
+            None,
+            LOCAL,
+            vec!["news.example".into()],
+            &s,
+        )
+    });
+
+    // Wait until both directions are active by passing data both ways.
+    (&browser).write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    (&server).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping");
+    (&server).write_all(b"pong").unwrap();
+    (&browser).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"pong");
+
+    {
+        let relays = shared.relays();
+        assert_eq!(relays.len(), 1);
+        let relayed = relays.values().next().unwrap();
+        assert_eq!(relayed.sockets[0].as_raw_fd(), client_fd);
+        assert_eq!(relayed.sockets[1].as_raw_fd(), upstream_fd);
+        // Forward pump, reverse pump, and Relayed.sockets share the same Arcs.
+        assert_eq!(Arc::strong_count(&relayed.sockets[0]), 3);
+        assert_eq!(Arc::strong_count(&relayed.sockets[1]), 3);
+    }
+
+    let proxy = Proxy {
+        shared: shared.clone(),
+        ports: FilterPorts {
+            v4: (0, 0),
+            v6: None,
+        },
+    };
+    proxy.set_blocked(["news.example".into()].into());
+    done.join().unwrap();
+    assert!(drain(&browser).is_empty());
+    assert!(drain(&server).is_empty());
+    assert!(shared.relays().is_empty());
+}
+
+#[test]
+fn max_connections_respects_rlimit_nofile() {
+    // Normal limits reserve 256 descriptors and budget 2 per connection.
+    assert_eq!(max_connections_for(320), 32);
+    assert_eq!(max_connections_for(512), 128);
+    assert_eq!(max_connections_for(1024), 384);
+    assert_eq!(max_connections_for(4096), 1920);
+    // Upper bound is capped at 4096.
+    assert_eq!(max_connections_for(10_000), 4096);
+    assert_eq!(max_connections_for(usize::MAX), 4096);
+    // Small limits never exceed RLIMIT_NOFILE.
+    for files in [0, 1, 2, 10, 32, 63, 64, 128, 256, 319] {
+        let max = max_connections_for(files);
+        assert!(
+            max * 2 <= files,
+            "max_connections_for({files}) = {max} exceeds {files} descriptors"
+        );
+    }
+    for files in [320, 512, 1024, 4096, 65536] {
+        let max = max_connections_for(files);
+        assert!(
+            max * 2 + 256 <= files,
+            "max_connections_for({files}) = {max} leaves less than 256 headroom"
+        );
+    }
+
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
+    let files = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+    let max = max_connections();
+    assert!(max <= 4096);
+    assert!(max * 2 <= files);
+}
