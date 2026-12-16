@@ -471,6 +471,61 @@ pub(crate) fn is_shell_package(family: &str) -> bool {
 /// e.g. `cmd:net.minecraft.client.main.Main` for a Java game.
 pub const CMD_PREFIX: &str = "cmd:";
 
+/// Whether `path` is a canonical absolute Unix path (starts with `/`, has no
+/// empty segments, and has no `.` or `..` segments).
+pub fn is_canonical_linux_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !path.contains('\0')
+        && !path.contains('\n')
+        && rest
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Verify that a Linux allow-only rule refers to an existing, canonical,
+/// root-owned executable file on disk.
+#[cfg(target_os = "linux")]
+pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    if !is_canonical_linux_path(path) {
+        return invalid(format!(
+            "“{path}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox)"
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| {
+        ValidationError(format!(
+            "“{path}” does not exist or cannot be resolved; allow-only rules on Linux require a canonical root-owned executable path"
+        ))
+    })?;
+    if canonical != Path::new(path) {
+        return invalid(format!(
+            "“{path}” is not a canonical path (resolves to “{}”); use the canonical path instead",
+            canonical.display()
+        ));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|_| {
+        ValidationError(format!(
+            "“{path}” cannot be inspected; allow-only rules on Linux require a canonical root-owned executable path"
+        ))
+    })?;
+    if !meta.is_file() {
+        return invalid(format!(
+            "“{path}” is not a regular executable file; allow-only rules on Linux require a canonical root-owned executable path"
+        ));
+    }
+    if meta.uid() != 0 {
+        return invalid(format!(
+            "“{path}” is not owned by root; allow-only rules on Linux require a canonical root-owned executable path"
+        ));
+    }
+    Ok(())
+}
+
 /// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
 pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
     normalize_app_rule(raw, AppMode::Block)
@@ -480,6 +535,18 @@ pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
 /// processes may be allowed; they are never closed anyway).
 pub fn normalize_app_rule(raw: &str, mode: AppMode) -> Result<String, ValidationError> {
     let s = raw.trim();
+    #[cfg(target_os = "linux")]
+    if mode == AppMode::Allow {
+        if s.is_empty() || s.len() > 4096 || s.contains('\0') || s.contains('\n') {
+            return invalid(format!("“{s}” is not a valid application"));
+        }
+        if !is_canonical_linux_path(s) {
+            return invalid(format!(
+                "“{s}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox)"
+            ));
+        }
+        return Ok(s.to_string());
+    }
     if let Some(needle) = s.strip_prefix(CMD_PREFIX) {
         let needle = needle.trim();
         // Short substrings would match far too much.

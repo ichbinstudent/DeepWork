@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use deepwork_core::model::is_canonical_linux_path;
 use deepwork_core::model::{CMD_PREFIX, is_protected_process};
 
 use crate::platform::ProcessTable;
@@ -88,7 +90,17 @@ pub fn matches(rule: &str, p: &Proc) -> bool {
 
 /// Like [`matches`], but for sparing an app in an allow-only block: ignores
 /// self-modifiable `comm` and `argv0` so another program can't borrow an
+/// allowed app's name. On Linux, requires a root-owned executable whose
+/// canonical `/proc/<pid>/exe` path exactly matches the rule.
+#[cfg(target_os = "linux")]
+fn matches_allowed(rule: &str, p: &Proc) -> bool {
+    p.system_exe && is_canonical_linux_path(rule) && p.exe == rule
+}
+
+/// Like [`matches`], but for sparing an app in an allow-only block: ignores
+/// self-modifiable `comm` and `argv0` so another program can't borrow an
 /// allowed app's name.
+#[cfg(not(target_os = "linux"))]
 fn matches_allowed(rule: &str, p: &Proc) -> bool {
     if let Some(needle) = rule.strip_prefix(CMD_PREFIX) {
         return !needle.is_empty() && p.cmdline.to_lowercase().contains(&needle.to_lowercase());

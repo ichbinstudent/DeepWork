@@ -76,6 +76,20 @@ pub fn is_user_account(uid: u32, uid_min: u32) -> bool {
     uid != 0 && uid >= uid_min && !SYSTEM_RANGES.iter().any(|r| r.contains(&uid))
 }
 
+/// Clear `app_unit` for root-owned system autostart processes so allow-only
+/// blocks do not close desktop agents/applets started from `/etc/xdg/autostart`.
+/// Unprivileged binaries cannot clear their `app_unit` by forging an autostart
+/// `app_id`.
+fn clear_autostart_unit(p: &mut Proc, system: &HashSet<String>) {
+    if p.system_exe
+        && p.app_id
+            .as_ref()
+            .is_some_and(|id| system.contains(&id.to_lowercase()))
+    {
+        p.app_unit = None;
+    }
+}
+
 impl ProcessTable for ProcFs {
     fn list(&self) -> Vec<Proc> {
         let Ok(dir) = fs::read_dir("/proc") else {
@@ -85,12 +99,7 @@ impl ProcessTable for ProcFs {
         dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
             .filter_map(|pid| read_proc(pid, self.uid_min))
             .map(|mut p| {
-                if p.app_id
-                    .as_ref()
-                    .is_some_and(|id| system.contains(&id.to_lowercase()))
-                {
-                    p.app_unit = None;
-                }
+                clear_autostart_unit(&mut p, &system);
                 p
             })
             .collect()
