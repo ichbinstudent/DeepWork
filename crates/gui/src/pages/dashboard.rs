@@ -30,8 +30,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
     if b.paused {
         let btn = text_button("End Break", &["flat"]);
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |_| {
-            ctx.act(ctx.store.client.end_break(&id));
+        btn.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let (b, id) = (b.clone(), id.clone());
+            ctx.act(move |c| c.end_break(&id), move |_| b.set_sensitive(true));
         });
         row.add_suffix(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
@@ -84,8 +86,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
     } else {
         let stop = text_button("Stop", &["flat", "error"]);
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |_| {
-            ctx.act(ctx.store.client.stop_block(&id));
+        stop.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let (b, id) = (b.clone(), id.clone());
+            ctx.act(move |c| c.stop_block(&id), move |_| b.set_sensitive(true));
         });
         row.add_suffix(&stop);
     }
