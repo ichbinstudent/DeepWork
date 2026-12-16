@@ -81,7 +81,7 @@ try {
         $pfx = Join-Path $env:RUNNER_TEMP 'deepwork-sign.pfx'
         [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX))
         $sign = @('sign', '/f', $pfx, '/p', $env:WINDOWS_SIGN_PASSWORD, '/fd', 'sha256',
-            '/tr', 'https://timestamp.digicert.com', '/td', 'sha256', '/d', 'DeepWork')
+            '/tr', 'http://timestamp.digicert.com', '/td', 'sha256', '/d', 'DeepWork')
         foreach ($p in $programs) {
             & $signtool @sign (Join-Path $stage $p.File)
             if ($LASTEXITCODE -ne 0) { throw "signing $($p.File) failed" }
