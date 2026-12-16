@@ -1,6 +1,6 @@
 //! Main window: sidebar navigation, pages, toasts and the offline screen.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -112,7 +112,7 @@ const OFFLINE_HELP: &str = "Blocking is done by a small background service that 
     administrator rights. If DeepWork was installed, start the <b>DeepWork</b> service in \
     <i>Services</i>, or from an administrator terminal with:";
 
-fn offline_page(store: &Rc<Store>) -> gtk::Widget {
+fn offline_page(store: &Rc<Store>) -> (gtk::Widget, gtk::Button) {
     let retry = gtk::Button::builder()
         .label("Try again")
         .halign(gtk::Align::Center)
@@ -145,7 +145,7 @@ fn offline_page(store: &Rc<Store>) -> gtk::Widget {
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     tv.set_content(Some(&status));
-    tv.upcast()
+    (tv.upcast(), retry)
 }
 
 /// Build the main window. When `keep_running` is true, closing the window only
@@ -275,8 +275,9 @@ pub fn build(
     let top = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
+    let (offline, retry_btn) = offline_page(&store);
     top.add_named(&split, Some("main"));
-    top.add_named(&offline_page(&store), Some("offline"));
+    top.add_named(&offline, Some("offline"));
     // App and service from different versions (e.g. the app was open during
     // an update): it works, but newer features may be missing.
     let mismatch = adw::Banner::builder().button_label("Quit").build();
@@ -295,14 +296,25 @@ pub fn build(
     toasts.set_child(Some(&column));
     window.set_content(Some(&toasts));
 
+    let was_online = Cell::new(None::<bool>);
     let update = {
         let store = store.clone();
         let top = top.clone();
         let list = list.clone();
         let mismatch = mismatch.clone();
+        let offline = offline.clone();
+        let retry_btn = retry_btn.clone();
         move || {
             let online = store.online();
+            let prev = was_online.replace(Some(online));
+            let focus_in_offline =
+                prev == Some(false) && online && crate::util::has_focus_within(&offline);
             top.set_visible_child_name(if online { "main" } else { "offline" });
+            if !online && prev != Some(false) {
+                retry_btn.grab_focus();
+            } else if focus_in_offline && let Some(row) = list.selected_row() {
+                row.grab_focus();
+            }
             if online {
                 // Pages for features this OS doesn't have stay out of the way.
                 let caps = store.capabilities();

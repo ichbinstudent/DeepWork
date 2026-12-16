@@ -9,7 +9,7 @@ use deepwork_core::DAY_NAMES;
 use deepwork_core::model::{DAY, today_key};
 use deepwork_core::protocol::Stats;
 
-use crate::util::{clear_listbox, pill, short_duration, signature};
+use crate::util::{pill, rebuild_listbox, set_row_key, short_duration, signature};
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
 
@@ -102,6 +102,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let sig = Rc::new(RefCell::new(String::new()));
     let update = {
         let ctx = ctx.clone();
+        let refresh = refresh.clone();
         move || {
             let stats: Stats = ctx.store.stats();
             let s = signature(&stats);
@@ -163,15 +164,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let mut apps: Vec<_> = apps.into_iter().collect();
             apps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-            clear_listbox(&top_list);
-            for (app, n) in apps.iter().take(8) {
-                let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(app).as_str())
-                    .build();
-                row.add_suffix(&pill(&n.to_string(), ""));
-                top_list.append(&row);
-            }
-            top.set_visible(!apps.is_empty());
+            rebuild_listbox(&top_list, &[refresh.upcast_ref()], |list| {
+                for (app, n) in apps.iter().take(8) {
+                    let row = adw::ActionRow::builder()
+                        .title(gtk::glib::markup_escape_text(app).as_str())
+                        .build();
+                    set_row_key(&row, app);
+                    row.add_suffix(&pill(&n.to_string(), ""));
+                    list.append(&row);
+                }
+                top.set_visible(!apps.is_empty());
+            });
         }
     };
     update();

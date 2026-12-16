@@ -57,9 +57,192 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-pub fn clear_listbox(list: &gtk::ListBox) {
+const ROW_KEY_PREFIX: &str = "dw-key:";
+const CONTROL_NAME_PREFIX: &str = "dw-ctrl:";
+
+/// Returns true if `widget` or any of its descendants currently holds root keyboard focus.
+pub fn has_focus_within(widget: &impl IsA<gtk::Widget>) -> bool {
+    let target = widget.upcast_ref::<gtk::Widget>();
+    let Some(focused) = target.root().and_then(|r| r.focus()) else {
+        return false;
+    };
+    focused == *target || focused.is_ancestor(target)
+}
+
+/// Tag a `gtk::ListBoxRow` with a stable key used to restore focus across rebuilds.
+pub fn set_row_key(row: &impl IsA<gtk::ListBoxRow>, key: &str) {
+    row.upcast_ref::<gtk::ListBoxRow>()
+        .set_widget_name(&format!("{ROW_KEY_PREFIX}{key}"));
+}
+
+/// Tag an interactive descendant inside a `gtk::ListBoxRow` with a stable control name.
+pub fn set_control_name(widget: &impl IsA<gtk::Widget>, name: &str) {
+    widget.set_widget_name(&format!("{CONTROL_NAME_PREFIX}{name}"));
+}
+
+fn row_key(row: &gtk::ListBoxRow) -> Option<String> {
+    row.widget_name()
+        .as_str()
+        .strip_prefix(ROW_KEY_PREFIX)
+        .map(str::to_string)
+}
+
+fn direct_row(list: &gtk::ListBox, widget: &gtk::Widget) -> Option<gtk::ListBoxRow> {
+    let list_widget = list.upcast_ref::<gtk::Widget>();
+    let mut cur = widget.clone();
+    loop {
+        let parent = cur.parent()?;
+        if parent == *list_widget {
+            return cur.downcast::<gtk::ListBoxRow>().ok();
+        }
+        cur = parent;
+    }
+}
+
+fn saved_control_name(row: &gtk::ListBoxRow, focused: &gtk::Widget) -> Option<String> {
+    let row_widget = row.upcast_ref::<gtk::Widget>();
+    let mut cur = focused.clone();
+    while cur != *row_widget {
+        if let Some(name) = cur.widget_name().as_str().strip_prefix(CONTROL_NAME_PREFIX) {
+            return Some(name.to_string());
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn find_control(root: &gtk::Widget, ctrl_widget_name: &str) -> Option<gtk::Widget> {
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if c.widget_name().as_str() == ctrl_widget_name {
+            return Some(c);
+        }
+        if let Some(found) = find_control(&c, ctrl_widget_name) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn focus_widget(w: &gtk::Widget) -> bool {
+    w.is_visible() && w.is_sensitive() && w.grab_focus()
+}
+
+fn focus_control(row: &gtk::ListBoxRow, control_name: &str) -> bool {
+    let target_name = format!("{CONTROL_NAME_PREFIX}{control_name}");
+    find_control(row.upcast_ref(), &target_name).is_some_and(|w| focus_widget(&w))
+}
+
+fn focus_row_default(row: &gtk::ListBoxRow) -> bool {
+    if !row.is_visible() || !row.is_sensitive() {
+        return false;
+    }
+    if row.grab_focus() {
+        return true;
+    }
+    row.child_focus(gtk::DirectionType::TabForward)
+}
+
+struct SavedListFocus {
+    row_key: Option<String>,
+    row_index: i32,
+    control_name: Option<String>,
+}
+
+fn capture_list_focus(list: &gtk::ListBox) -> Option<SavedListFocus> {
+    let list_widget = list.upcast_ref::<gtk::Widget>();
+    let focused = list_widget.root().and_then(|r| r.focus())?;
+    if focused == *list_widget {
+        return Some(SavedListFocus {
+            row_key: None,
+            row_index: 0,
+            control_name: None,
+        });
+    }
+    let row = direct_row(list, &focused)?;
+    Some(SavedListFocus {
+        row_key: row_key(&row),
+        row_index: row.index(),
+        control_name: saved_control_name(&row, &focused),
+    })
+}
+
+fn restore_list_focus(list: &gtk::ListBox, saved: SavedListFocus, fallbacks: &[&gtk::Widget]) {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while let Some(row) = list.row_at_index(i) {
+        rows.push(row);
+        i += 1;
+    }
+
+    if list.is_visible() && !rows.is_empty() {
+        if let Some(key) = &saved.row_key
+            && let Some(row) = rows
+                .iter()
+                .find(|r| row_key(r).as_deref() == Some(key.as_str()))
+        {
+            if let Some(ctrl) = &saved.control_name
+                && focus_control(row, ctrl)
+            {
+                return;
+            }
+            if focus_row_default(row) {
+                return;
+            }
+        }
+
+        let n = rows.len();
+        let start = saved.row_index.max(0).min((n - 1) as i32) as usize;
+        let mut order = Vec::with_capacity(n);
+        order.push(start);
+        for d in 1..n {
+            if start + d < n {
+                order.push(start + d);
+            }
+            if start >= d {
+                order.push(start - d);
+            }
+        }
+
+        if let Some(ctrl) = &saved.control_name {
+            for &idx in &order {
+                if focus_control(&rows[idx], ctrl) {
+                    return;
+                }
+            }
+        }
+        for &idx in &order {
+            if focus_row_default(&rows[idx]) {
+                return;
+            }
+        }
+    }
+
+    for fb in fallbacks {
+        if focus_widget(fb) {
+            return;
+        }
+    }
+}
+
+/// Rebuild a `gtk::ListBox` while preserving keyboard focus when it lies inside the list.
+///
+/// Before clearing rows, captures the focused row's stable key (or index) and any named
+/// descendant control. After `build` appends new rows and updates visibility, restores focus
+/// to the matching row/control, the closest surviving row, or the first focusable fallback.
+pub fn rebuild_listbox(
+    list: &gtk::ListBox,
+    fallbacks: &[&gtk::Widget],
+    build: impl FnOnce(&gtk::ListBox),
+) {
+    let saved = capture_list_focus(list);
     while let Some(child) = list.first_child() {
         list.remove(&child);
+    }
+    build(list);
+    if let Some(saved) = saved {
+        restore_list_focus(list, saved, fallbacks);
     }
 }
 
@@ -203,4 +386,226 @@ pub fn root_equivalent_groups() -> Vec<String> {
             member.then(|| f[0].to_string())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn pump_events() {
+        let ctx = gtk::glib::MainContext::default();
+        while ctx.iteration(false) {}
+    }
+
+    fn make_site_row(site: &str) -> (adw::ActionRow, gtk::Button) {
+        let row = adw::ActionRow::builder().title(site).build();
+        set_row_key(&row, site);
+        let rm = icon_button("user-trash-symbolic", "Remove");
+        set_control_name(&rm, "remove");
+        row.add_suffix(&rm);
+        (row, rm)
+    }
+
+    /// Exercises GTK4/libadwaita focus preservation under a live display (e.g. Xvfb).
+    /// Skips cleanly in headless environments without a display server.
+    #[test]
+    fn focus_preservation_and_transitions_gtk() {
+        if adw::init().is_err() {
+            return;
+        }
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+
+        let win = adw::Window::builder()
+            .default_width(500)
+            .default_height(400)
+            .build();
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let outside_btn = gtk::Button::with_label("Outside");
+        let add_site = adw::EntryRow::builder().title("Add website").build();
+        let entry_list = gtk::ListBox::new();
+        entry_list.append(&add_site);
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        root_box.append(&outside_btn);
+        root_box.append(&entry_list);
+        root_box.append(&list);
+        win.set_content(Some(&root_box));
+        win.present();
+        pump_events();
+
+        // 1. Focus stays on the same row key and control name across reorders/updates.
+        let (r1, _rm1) = make_site_row("a.com");
+        let (r2, rm2) = make_site_row("b.com");
+        let (r3, _rm3) = make_site_row("c.com");
+        list.append(&r1);
+        list.append(&r2);
+        list.append(&r3);
+        pump_events();
+
+        assert!(rm2.grab_focus());
+        pump_events();
+        assert!(has_focus_within(&list));
+        assert!(!has_focus_within(&outside_btn));
+
+        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+            for site in ["c.com", "a.com", "b.com"] {
+                let (row, _) = make_site_row(site);
+                l.append(&row);
+            }
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should remain set after reorder");
+        assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
+        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        assert_eq!(row_key(&focused_row).as_deref(), Some("b.com"));
+
+        // 2. Deleting a middle row moves focus to the next row's remove button.
+        let r_mid = list.row_at_index(1).unwrap();
+        assert!(focus_control(&r_mid, "remove")); // "a.com" at index 1
+        pump_events();
+
+        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+            for site in ["c.com", "b.com"] {
+                let (row, _) = make_site_row(site);
+                l.append(&row);
+            }
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should move to next row");
+        assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
+        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        assert_eq!(row_key(&focused_row).as_deref(), Some("b.com"));
+
+        // 3. Deleting the last row moves focus to the previous row's remove button.
+        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+            let (row, _) = make_site_row("c.com");
+            l.append(&row);
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should move to previous row");
+        assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
+        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        assert_eq!(row_key(&focused_row).as_deref(), Some("c.com"));
+
+        // 4. Deleting the final remaining row falls back to add_site EntryRow.
+        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+            l.set_visible(false);
+        });
+        pump_events();
+        assert!(
+            has_focus_within(&add_site),
+            "focus should fall back to add_site when list becomes empty"
+        );
+
+        // 5. Rebuilding while focus is outside the list does NOT steal focus.
+        assert!(outside_btn.grab_focus());
+        pump_events();
+        rebuild_listbox(&list, &[add_site.upcast_ref()], |l| {
+            l.set_visible(true);
+            let (row, _) = make_site_row("x.com");
+            l.append(&row);
+        });
+        pump_events();
+        assert!(
+            has_focus_within(&outside_btn),
+            "rebuild_listbox must not steal focus from outside"
+        );
+
+        // 6. Nested ExpanderRow focus is tracked by outer ExpanderRow key.
+        rebuild_listbox(&list, &[outside_btn.upcast_ref()], |l| {
+            for id in ["social", "news"] {
+                let exp = adw::ExpanderRow::builder().title(id).build();
+                set_row_key(&exp, id);
+                let rm = icon_button("user-trash-symbolic", "Remove list");
+                set_control_name(&rm, "remove");
+                exp.add_suffix(&rm);
+                let inner = adw::ActionRow::builder().title("Websites").build();
+                exp.add_row(&inner);
+                l.append(&exp);
+            }
+        });
+        pump_events();
+        let social_row = list.row_at_index(0).unwrap();
+        assert!(focus_control(&social_row, "remove"));
+        pump_events();
+        rebuild_listbox(&list, &[outside_btn.upcast_ref()], |l| {
+            let exp = adw::ExpanderRow::builder().title("news").build();
+            set_row_key(&exp, "news");
+            let rm = icon_button("user-trash-symbolic", "Remove list");
+            set_control_name(&rm, "remove");
+            exp.add_suffix(&rm);
+            l.append(&exp);
+        });
+        pump_events();
+        let focused = RootExt::focus(&win).expect("focus should survive expander deletion");
+        assert_eq!(focused.widget_name().as_str(), "dw-ctrl:remove");
+        let focused_row = direct_row(&list, &focused).expect("focus should stay in list");
+        assert_eq!(row_key(&focused_row).as_deref(), Some("news"));
+
+        // 7. AdwDialog with set_default_widget + set_focus focuses SpinRow and activates default once.
+        let spin = adw::SpinRow::with_range(1.0, 60.0, 1.0);
+        spin.set_title("Minutes");
+        let go = gtk::Button::with_label("Start");
+        let clicks = Rc::new(Cell::new(0u32));
+        {
+            let clicks = clicks.clone();
+            go.connect_clicked(move |_| clicks.set(clicks.get() + 1));
+        }
+        fn bind_spin_activate(w: &gtk::Widget, btn: &gtk::Button) {
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                if let Ok(t) = ch.clone().downcast::<gtk::Text>() {
+                    let btn = btn.clone();
+                    t.connect_activate(move |_| {
+                        if btn.is_sensitive() {
+                            btn.emit_clicked();
+                        }
+                    });
+                } else {
+                    bind_spin_activate(&ch, btn);
+                }
+                c = ch.next_sibling();
+            }
+        }
+        bind_spin_activate(spin.upcast_ref(), &go);
+        let dbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let dgroup = adw::PreferencesGroup::new();
+        dgroup.add(&spin);
+        dbox.append(&dgroup);
+        dbox.append(&go);
+        let tv = adw::ToolbarView::new();
+        tv.add_top_bar(&adw::HeaderBar::new());
+        tv.set_content(Some(&dbox));
+        let dialog = adw::Dialog::builder().title("Test").child(&tv).build();
+        dialog.set_default_widget(Some(&go));
+        dialog.set_focus(Some(&spin));
+        dialog.present(Some(&win));
+        spin.grab_focus();
+        pump_events();
+
+        assert!(
+            has_focus_within(&spin),
+            "dialog should focus SpinRow instead of HeaderBar close button"
+        );
+        let focused = RootExt::focus(&win).expect("dialog should have focused widget");
+        assert!(focused.is::<gtk::Text>());
+        focused.emit_by_name::<()>("activate", &[]);
+        pump_events();
+        assert_eq!(
+            clicks.get(),
+            1,
+            "pressing Enter in SpinRow should activate default button exactly once"
+        );
+
+        dialog.force_close();
+        win.destroy();
+    }
 }

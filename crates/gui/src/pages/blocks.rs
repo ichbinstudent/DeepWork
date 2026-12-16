@@ -7,7 +7,7 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
 use crate::editor;
-use crate::util::{badge, block_summary, clear_listbox, dot, pill, signature};
+use crate::util::{badge, block_summary, dot, pill, rebuild_listbox, set_row_key, signature};
 use crate::window::Ctx;
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -67,33 +67,41 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 return;
             }
             *sig.borrow_mut() = new_sig;
-            clear_listbox(&list);
-            for b in &s.blocks {
-                let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(&b.config.name).as_str())
-                    .subtitle(gtk::glib::markup_escape_text(&block_summary(&b.config)).as_str())
-                    .activatable(true)
-                    .build();
-                row.add_prefix(&dot(&b.config.color));
-                if b.config.lock != LockKind::None {
-                    let img = gtk::Image::from_icon_name("changes-prevent-symbolic");
-                    img.set_tooltip_text(Some(&format!("Lock: {}", b.config.lock.label())));
-                    img.add_css_class("dim-label");
-                    row.add_suffix(&img);
-                }
-                let (text, class) = badge(b);
-                row.add_suffix(&pill(text, class));
-                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-                let (ctx, id) = (ctx.clone(), b.id.clone());
-                row.connect_activated(move |_| {
-                    if let Some(b) = ctx.store.block(&id) {
-                        editor::open(&ctx, Some(&b));
+            rebuild_listbox(
+                &list,
+                &[empty_btn.upcast_ref(), new_btn.upcast_ref()],
+                |list| {
+                    for b in &s.blocks {
+                        let row = adw::ActionRow::builder()
+                            .title(gtk::glib::markup_escape_text(&b.config.name).as_str())
+                            .subtitle(
+                                gtk::glib::markup_escape_text(&block_summary(&b.config)).as_str(),
+                            )
+                            .activatable(true)
+                            .build();
+                        set_row_key(&row, &b.id);
+                        row.add_prefix(&dot(&b.config.color));
+                        if b.config.lock != LockKind::None {
+                            let img = gtk::Image::from_icon_name("changes-prevent-symbolic");
+                            img.set_tooltip_text(Some(&format!("Lock: {}", b.config.lock.label())));
+                            img.add_css_class("dim-label");
+                            row.add_suffix(&img);
+                        }
+                        let (text, class) = badge(b);
+                        row.add_suffix(&pill(text, class));
+                        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                        let (ctx, id) = (ctx.clone(), b.id.clone());
+                        row.connect_activated(move |_| {
+                            if let Some(b) = ctx.store.block(&id) {
+                                editor::open(&ctx, Some(&b));
+                            }
+                        });
+                        list.append(&row);
                     }
-                });
-                list.append(&row);
-            }
-            group.set_visible(!s.blocks.is_empty());
-            empty.set_visible(s.blocks.is_empty());
+                    group.set_visible(!s.blocks.is_empty());
+                    empty.set_visible(s.blocks.is_empty());
+                },
+            );
         }
     };
     update();

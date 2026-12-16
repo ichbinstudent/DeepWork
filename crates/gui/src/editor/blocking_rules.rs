@@ -11,51 +11,56 @@ use gtk::{gio, glib};
 use super::Editor;
 use crate::apps;
 use crate::dialogs;
-use crate::util::{clear_listbox, icon_button, plural};
+use crate::util::{icon_button, plural, rebuild_listbox, set_control_name, set_row_key};
 
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
-    clear_listbox(&ed.sites);
     let sites = ed.draft.borrow().config.websites.clone();
-    ed.sites.set_visible(!sites.is_empty());
     ed.sites_group.set_title(&if sites.is_empty() {
         "Websites".to_string()
     } else {
         format!("Websites ({})", sites.len())
     });
-    for site in sites.iter().rev().take(MAX_ROWS) {
-        let row = adw::ActionRow::builder().title(site.as_str()).build();
-        row.add_prefix(&gtk::Image::from_icon_name("dw-globe-symbolic"));
-        let rm = icon_button("user-trash-symbolic", "Remove");
-        rm.set_sensitive(ed.draft.borrow().removable_site(site));
-        let (ed2, site) = (ed.clone(), site.clone());
-        rm.connect_clicked(move |_| {
-            ed2.draft.borrow_mut().remove_site(&site);
-            render_sites(&ed2);
-        });
-        row.add_suffix(&rm);
-        ed.sites.append(&row);
-    }
-    if sites.len() > MAX_ROWS {
-        let more = adw::ActionRow::builder()
-            .title(format!("…and {} more", sites.len() - MAX_ROWS))
-            .build();
-        more.add_css_class("dim-label");
-        ed.sites.append(&more);
-    }
-    if sites.len() > 10 && !ed.draft.borrow().locked {
-        let clear = adw::ButtonRow::builder()
-            .title("Remove All Websites")
-            .start_icon_name("edit-clear-all-symbolic")
-            .build();
-        clear.add_css_class("destructive-action");
-        let ed2 = ed.clone();
-        clear.connect_activated(move |_| {
-            ed2.draft.borrow_mut().clear_sites();
-            render_sites(&ed2);
-        });
-        ed.sites.append(&clear);
-    }
+    rebuild_listbox(&ed.sites, &[ed.add_site.upcast_ref()], |sites_box| {
+        sites_box.set_visible(!sites.is_empty());
+        for site in sites.iter().rev().take(MAX_ROWS) {
+            let row = adw::ActionRow::builder().title(site.as_str()).build();
+            set_row_key(&row, site);
+            row.add_prefix(&gtk::Image::from_icon_name("dw-globe-symbolic"));
+            let rm = icon_button("user-trash-symbolic", "Remove");
+            set_control_name(&rm, "remove");
+            rm.set_sensitive(ed.draft.borrow().removable_site(site));
+            let (ed2, site) = (ed.clone(), site.clone());
+            rm.connect_clicked(move |_| {
+                ed2.draft.borrow_mut().remove_site(&site);
+                render_sites(&ed2);
+            });
+            row.add_suffix(&rm);
+            sites_box.append(&row);
+        }
+        if sites.len() > MAX_ROWS {
+            let more = adw::ActionRow::builder()
+                .title(format!("…and {} more", sites.len() - MAX_ROWS))
+                .build();
+            set_row_key(&more, "__more__");
+            more.add_css_class("dim-label");
+            sites_box.append(&more);
+        }
+        if sites.len() > 10 && !ed.draft.borrow().locked {
+            let clear = adw::ButtonRow::builder()
+                .title("Remove All Websites")
+                .start_icon_name("edit-clear-all-symbolic")
+                .build();
+            set_row_key(&clear, "__clear__");
+            clear.add_css_class("destructive-action");
+            let ed2 = ed.clone();
+            clear.connect_activated(move |_| {
+                ed2.draft.borrow_mut().clear_sites();
+                render_sites(&ed2);
+            });
+            sites_box.append(&clear);
+        }
+    });
 }
 
 fn import_sites(ed: &Rc<Editor>) {
@@ -103,12 +108,10 @@ fn import_sites(ed: &Rc<Editor>) {
 }
 
 fn render_apps(ed: &Rc<Editor>) {
-    clear_listbox(&ed.apps);
     let (list, mode) = {
         let draft = ed.draft.borrow();
         (draft.config.apps.clone(), draft.config.app_mode)
     };
-    ed.apps.set_visible(!list.is_empty());
     let caps = ed.ctx.store.capabilities();
     let (title, description, add) = match mode {
         AppMode::Block => (
@@ -145,37 +148,43 @@ fn render_apps(ed: &Rc<Editor>) {
     } else {
         format!("{title} ({})", list.len())
     });
-    for rule in list.iter().rev() {
-        let (name, icon) = apps::describe_rule(rule, &ed.installed);
-        let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&name).as_str())
-            .build();
-        if name != *rule {
-            row.set_subtitle(&glib::markup_escape_text(rule));
-        }
-        let img = match icon {
-            Some(i) => gtk::Image::from_gicon(&i),
-            None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-        };
-        img.set_pixel_size(24);
-        row.add_prefix(&img);
-        let rm = icon_button("user-trash-symbolic", "Remove");
-        rm.set_sensitive(ed.draft.borrow().removable_app(rule));
-        let (ed2, rule) = (ed.clone(), rule.clone());
-        rm.connect_clicked(move |_| {
-            ed2.draft.borrow_mut().remove_app(&rule);
-            render_apps(&ed2);
-        });
-        row.add_suffix(&rm);
-        ed.apps.append(&row);
-    }
+    rebuild_listbox(
+        &ed.apps,
+        &[ed.add_app.upcast_ref(), ed.choose_app.upcast_ref()],
+        |apps_box| {
+            apps_box.set_visible(!list.is_empty());
+            for rule in list.iter().rev() {
+                let (name, icon) = apps::describe_rule(rule, &ed.installed);
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&name).as_str())
+                    .build();
+                set_row_key(&row, rule);
+                if name != *rule {
+                    row.set_subtitle(&glib::markup_escape_text(rule));
+                }
+                let img = match icon {
+                    Some(i) => gtk::Image::from_gicon(&i),
+                    None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
+                };
+                img.set_pixel_size(24);
+                row.add_prefix(&img);
+                let rm = icon_button("user-trash-symbolic", "Remove");
+                set_control_name(&rm, "remove");
+                rm.set_sensitive(ed.draft.borrow().removable_app(rule));
+                let (ed2, rule) = (ed.clone(), rule.clone());
+                rm.connect_clicked(move |_| {
+                    ed2.draft.borrow_mut().remove_app(&rule);
+                    render_apps(&ed2);
+                });
+                row.add_suffix(&rm);
+                apps_box.append(&row);
+            }
+        },
+    );
 }
 
 pub(super) fn build_website_group(ed: &Rc<Editor>) {
-    let add_site = adw::EntryRow::builder()
-        .title("Add website, e.g. reddit.com")
-        .show_apply_button(true)
-        .build();
+    let add_site = ed.add_site.clone();
     let import = gtk::Button::builder()
         .child(
             &adw::ButtonContent::builder()

@@ -33,6 +33,26 @@ fn vbox(spacing: i32) -> gtk::Box {
         .build()
 }
 
+fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button) {
+    fn walk(w: &gtk::Widget, btn: &gtk::Button) {
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Ok(text) = c.clone().downcast::<gtk::Text>() {
+                let btn = btn.clone();
+                text.connect_activate(move |_| {
+                    if btn.is_sensitive() {
+                        btn.emit_clicked();
+                    }
+                });
+            } else {
+                walk(&c, btn);
+            }
+            child = c.next_sibling();
+        }
+    }
+    walk(spin.upcast_ref(), default_btn);
+}
+
 fn big_button(label: &str, class: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .label(label)
@@ -245,7 +265,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
         });
     }
+    bind_spin_activate(&hours, &go);
+    bind_spin_activate(&minutes, &go);
+    dialog.set_default_widget(Some(&go));
+    dialog.set_focus(Some(&hours));
     dialog.present(Some(&ctx.window));
+    hours.grab_focus();
 }
 
 // --------------------------------------------------------------------------- unlock
@@ -543,16 +568,20 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let go = big_button("Start Break", "suggested-action");
     content.append(&go);
     let dialog = dialog_shell("Take a break", 420, &content);
-    let (ctx2, d2, id) = (ctx.clone(), dialog.clone(), block.id.clone());
+    bind_spin_activate(&mins, &go);
+    dialog.set_default_widget(Some(&go));
+    dialog.set_focus(Some(&mins));
+    let (ctx2, d2, id, mins2) = (ctx.clone(), dialog.clone(), block.id.clone(), mins.clone());
     go.connect_clicked(move |_| {
         if ctx2
-            .act(ctx2.store.client.take_break(&id, mins.value() as u32))
+            .act(ctx2.store.client.take_break(&id, mins2.value() as u32))
             .is_some()
         {
             d2.close();
         }
     });
     dialog.present(Some(&ctx.window));
+    mins.grab_focus();
 }
 
 // --------------------------------------------------------------------------- app chooser
