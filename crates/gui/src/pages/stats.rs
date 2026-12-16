@@ -25,6 +25,7 @@ fn tile(label: &str) -> (gtk::Box, Tile) {
     b.add_css_class("stat-tile");
     let value = gtk::Label::builder()
         .xalign(0.0)
+        .wrap(true)
         .css_classes(["stat-value"])
         .build();
     let l = gtk::Label::builder()

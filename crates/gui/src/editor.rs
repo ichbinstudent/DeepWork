@@ -241,9 +241,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     }
     general.add(&name);
     let color_row = adw::ActionRow::builder().title("Color").build();
-    let colors = gtk::Box::builder()
-        .spacing(4)
+    let colors = adw::WrapBox::builder()
+        .child_spacing(4)
+        .line_spacing(4)
         .valign(gtk::Align::Center)
+        .align(1.0)
         .build();
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
@@ -363,9 +365,10 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .build();
     grid_card.add_css_class("schedule-card");
     grid_card.append(&grid.widget);
-    let preset_row = gtk::Box::builder()
-        .spacing(6)
-        .halign(gtk::Align::Center)
+    let preset_row = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .align(0.5)
         .build();
     let day = |d: u32, a: u32, b: u32| [d * 1440 + a, d * 1440 + b];
     let schedule_presets: Vec<(&str, Vec<[u32; 2]>)> = vec![

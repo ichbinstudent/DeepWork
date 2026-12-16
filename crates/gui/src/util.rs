@@ -169,6 +169,73 @@ pub fn text_button(label: &str, classes: &[&str]) -> gtk::Button {
     b
 }
 
+/// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
+#[derive(Clone)]
+pub struct WrapToggleGroup {
+    pub widget: adw::WrapBox,
+    buttons: Vec<(u32, gtk::ToggleButton)>,
+    syncing: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl WrapToggleGroup {
+    pub fn new(choices: &[(u32, &str)]) -> Self {
+        let widget = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(6)
+            .align(0.5)
+            .build();
+        let mut buttons = Vec::with_capacity(choices.len());
+        let mut first: Option<gtk::ToggleButton> = None;
+        for &(val, label) in choices {
+            let b = gtk::ToggleButton::builder().label(label).build();
+            b.add_css_class("pill");
+            if let Some(f) = &first {
+                b.set_group(Some(f));
+            } else {
+                first = Some(b.clone());
+            }
+            widget.append(&b);
+            buttons.push((val, b));
+        }
+        Self {
+            widget,
+            buttons,
+            syncing: std::rc::Rc::new(std::cell::Cell::new(false)),
+        }
+    }
+
+    pub fn set_active(&self, value: Option<u32>) {
+        self.syncing.set(true);
+        let mut matched = false;
+        for (val, b) in &self.buttons {
+            if value == Some(*val) {
+                b.set_active(true);
+                matched = true;
+            }
+        }
+        if !matched {
+            for (_, b) in &self.buttons {
+                if b.is_active() {
+                    b.set_active(false);
+                }
+            }
+        }
+        self.syncing.set(false);
+    }
+
+    pub fn connect_changed(&self, f: impl Fn(u32) + 'static) {
+        let f = std::rc::Rc::new(f);
+        for (val, b) in &self.buttons {
+            let (val, f, syncing) = (*val, f.clone(), self.syncing.clone());
+            b.connect_toggled(move |btn| {
+                if !syncing.get() && btn.is_active() {
+                    f(val);
+                }
+            });
+        }
+    }
+}
+
 /// Signature used to decide whether a list needs rebuilding.
 pub fn signature<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_default()

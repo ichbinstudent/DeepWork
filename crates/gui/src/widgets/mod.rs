@@ -25,8 +25,37 @@ pub fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64)
     cr.close_path();
 }
 
-/// Draw text with the widget's font. `align`: 0 = left, 0.5 = centre, 1 = right
-/// relative to `x`; `y` is the top edge.
+/// Build a Pango layout using the widget's Pango context font scaled by `scale`.
+fn scaled_layout(widget: &impl IsA<gtk::Widget>, s: &str, scale: f64, bold: bool) -> pango::Layout {
+    let layout = widget.create_pango_layout(Some(s));
+    let mut fd = layout.context().font_description().unwrap_or_default();
+    let base = if fd.size() > 0 {
+        fd.size() as f64
+    } else {
+        11.0 * pango::SCALE as f64
+    };
+    let size = (base * scale).round().max(1.0) as i32;
+    if fd.is_size_absolute() {
+        fd.set_absolute_size(size as f64);
+    } else {
+        fd.set_size(size);
+    }
+    if bold {
+        fd.set_weight(pango::Weight::Bold);
+    }
+    layout.set_font_description(Some(&fd));
+    layout
+}
+
+/// Measure pixel extents `(width, height)` of `s` using the widget's font
+/// scaled by `scale`.
+pub fn measure_text(widget: &impl IsA<gtk::Widget>, s: &str, scale: f64, bold: bool) -> (f64, f64) {
+    let (w, h) = scaled_layout(widget, s, scale, bold).pixel_size();
+    (w as f64, h as f64)
+}
+
+/// Draw text with the widget's font scaled by `scale`. `align`: 0 = left,
+/// 0.5 = centre, 1 = right relative to `x`; `y` is the top edge.
 #[allow(clippy::too_many_arguments)]
 pub fn text(
     widget: &impl IsA<gtk::Widget>,
@@ -35,20 +64,37 @@ pub fn text(
     x: f64,
     y: f64,
     align: f64,
-    size_pt: f64,
+    scale: f64,
     bold: bool,
 ) -> (f64, f64) {
-    let layout = widget.create_pango_layout(Some(s));
-    let mut fd = layout.context().font_description().unwrap_or_default();
-    fd.set_size((size_pt * pango::SCALE as f64) as i32);
-    if bold {
-        fd.set_weight(pango::Weight::Bold);
-    }
-    layout.set_font_description(Some(&fd));
+    let layout = scaled_layout(widget, s, scale, bold);
     let (w, h) = layout.pixel_size();
     cr.move_to(x - w as f64 * align, y);
     pangocairo::functions::show_layout(cr, &layout);
     (w as f64, h as f64)
+}
+
+/// Invoke `f` whenever the widget is realized or system font / DPI settings change,
+/// automatically disconnecting the settings handlers when `widget` is destroyed.
+pub fn on_font_change(widget: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
+    let f = std::rc::Rc::new(f);
+    {
+        let f = f.clone();
+        widget.connect_realize(move |_| f());
+    }
+    if let Some(settings) = gtk::Settings::default() {
+        let f1 = f.clone();
+        let h1 = settings.connect_notify_local(Some("gtk-xft-dpi"), move |_, _| f1());
+        let f2 = f.clone();
+        let h2 = settings.connect_notify_local(Some("gtk-font-name"), move |_, _| f2());
+        let ids = std::rc::Rc::new(std::cell::RefCell::new(Some((h1, h2))));
+        widget.connect_destroy(move |_| {
+            if let Some((h1, h2)) = ids.borrow_mut().take() {
+                settings.disconnect(h1);
+                settings.disconnect(h2);
+            }
+        });
+    }
 }
 
 pub fn accent() -> gdk::RGBA {

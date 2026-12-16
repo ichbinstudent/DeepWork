@@ -5,7 +5,10 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
-use super::{accent, rounded_rect, set_source, text};
+use super::{accent, measure_text, on_font_change, rounded_rect, set_source, text};
+
+const LABEL_SCALE: f64 = 7.5 / 11.0;
+const MIN_PLOT_HEIGHT: f64 = 188.0;
 
 #[derive(Clone, Default)]
 pub struct Bar {
@@ -29,6 +32,64 @@ fn nice_max(v: f64) -> f64 {
     v.ceil()
 }
 
+fn format_y_label(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.0}h")
+    } else {
+        format!("{v:.1}h")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChartMetrics {
+    left: f64,
+    top: f64,
+    bottom: f64,
+    y_label_h: f64,
+    max_x_w: f64,
+    content_height: i32,
+}
+
+impl ChartMetrics {
+    fn measure(area: &gtk::DrawingArea, bars: &[Bar]) -> Self {
+        let max = nice_max(bars.iter().map(|b| b.value).fold(0.0, f64::max).max(0.5));
+        let mut max_y_w = 0.0_f64;
+        let mut max_y_h = 0.0_f64;
+        for i in 0..=4 {
+            let label = format_y_label(max * i as f64 / 4.0);
+            let (w, h) = measure_text(area, &label, LABEL_SCALE, false);
+            max_y_w = max_y_w.max(w);
+            max_y_h = max_y_h.max(h);
+        }
+        let mut max_x_w = 0.0_f64;
+        let mut max_x_h = 0.0_f64;
+        if bars.is_empty() {
+            let (w, h) = measure_text(area, "Today", LABEL_SCALE, true);
+            max_x_w = w;
+            max_x_h = h;
+        } else {
+            for b in bars {
+                let (w, h) = measure_text(area, &b.label, LABEL_SCALE, b.highlight);
+                max_x_w = max_x_w.max(w);
+                max_x_h = max_x_h.max(h);
+            }
+        }
+        let left = (max_y_w + 10.0).ceil().max(36.0);
+        let top = (max_y_h / 2.0 + 2.0).ceil().max(8.0);
+        let bottom = (max_x_h + 10.0).ceil().max(24.0);
+        let plot_h = MIN_PLOT_HEIGHT.max((max_y_h * 7.5).ceil());
+        let content_height = (top + plot_h + bottom).ceil() as i32;
+        Self {
+            left,
+            top,
+            bottom,
+            y_label_h: max_y_h,
+            max_x_w,
+            content_height,
+        }
+    }
+}
+
 impl BarChart {
     pub fn new() -> Self {
         let area = gtk::DrawingArea::builder()
@@ -45,8 +106,9 @@ impl BarChart {
             let fg = area.color();
             let acc = accent();
             let (w, h) = (w as f64, h as f64);
-            let (left, bottom, top) = (36.0, 24.0, 8.0);
-            let plot_h = h - bottom - top;
+            let m = ChartMetrics::measure(area, &bars);
+            let (left, bottom, top) = (m.left, m.bottom, m.top);
+            let plot_h = (h - bottom - top).max(1.0);
             let max = nice_max(bars.iter().map(|b| b.value).fold(0.0, f64::max).max(0.5));
 
             // grid lines + y labels
@@ -59,16 +121,23 @@ impl BarChart {
                 cr.line_to(w, y.round() + 0.5);
                 let _ = cr.stroke();
                 set_source(cr, &fg, 0.5);
-                let label = if v.fract() == 0.0 {
-                    format!("{v:.0}h")
-                } else {
-                    format!("{v:.1}h")
-                };
-                text(area, cr, &label, left - 8.0, y - 7.0, 1.0, 7.5, false);
+                let label = format_y_label(v);
+                text(
+                    area,
+                    cr,
+                    &label,
+                    left - 8.0,
+                    y - m.y_label_h / 2.0,
+                    1.0,
+                    LABEL_SCALE,
+                    false,
+                );
             }
 
-            let slot = (w - left) / bars.len() as f64;
+            let slot = ((w - left) / bars.len() as f64).max(1.0);
             let bar_w = (slot * 0.56).min(36.0);
+            let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
+            let last_idx = bars.len() - 1;
             for (i, b) in bars.iter().enumerate() {
                 let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
                 let bh = (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
@@ -84,24 +153,42 @@ impl BarChart {
                     );
                     let _ = cr.fill();
                 }
-                set_source(cr, &fg, if b.highlight { 0.9 } else { 0.5 });
-                text(
-                    area,
-                    cr,
-                    &b.label,
-                    x + bar_w / 2.0,
-                    top + plot_h + 6.0,
-                    0.5,
-                    7.5,
-                    b.highlight,
-                );
+                if (last_idx - i).is_multiple_of(step) {
+                    set_source(cr, &fg, if b.highlight { 0.9 } else { 0.5 });
+                    let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, b.highlight);
+                    let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
+                    text(
+                        area,
+                        cr,
+                        &b.label,
+                        cx,
+                        top + plot_h + 6.0,
+                        0.5,
+                        LABEL_SCALE,
+                        b.highlight,
+                    );
+                }
             }
         });
-        Self { area, data }
+        let chart = Self { area, data };
+        {
+            let c = chart.clone();
+            on_font_change(&chart.area, move || c.update_height());
+        }
+        chart
+    }
+
+    fn update_height(&self) {
+        let bars = self.data.borrow();
+        let m = ChartMetrics::measure(&self.area, &bars);
+        if self.area.content_height() != m.content_height {
+            self.area.set_content_height(m.content_height);
+        }
+        self.area.queue_draw();
     }
 
     pub fn set(&self, bars: Vec<Bar>) {
         *self.data.borrow_mut() = bars;
-        self.area.queue_draw();
+        self.update_height();
     }
 }

@@ -7,29 +7,42 @@ use std::rc::Rc;
 use gtk::gdk;
 use gtk::prelude::*;
 
-use super::set_source;
+use super::{on_font_change, set_source};
+
+const STROKE_WIDTH: f64 = 12.0;
+const INNER_PADDING: f64 = 14.0;
 
 #[derive(Clone)]
 pub struct Ring {
     pub widget: gtk::Overlay,
     area: gtk::DrawingArea,
+    center: gtk::Box,
+    min_size: i32,
     state: Rc<RefCell<(f64, gdk::RGBA)>>,
     pub time: gtk::Label,
     pub caption: gtk::Label,
 }
 
+fn ring_diameter(center: &gtk::Box, min_size: i32) -> i32 {
+    let (_, nat_w, _, _) = center.measure(gtk::Orientation::Horizontal, -1);
+    let (_, nat_h, _, _) = center.measure(gtk::Orientation::Vertical, -1);
+    let diagonal = (nat_w as f64).hypot(nat_h as f64);
+    let needed = (diagonal + 2.0 * (STROKE_WIDTH + INNER_PADDING)).ceil() as i32;
+    needed.max(min_size)
+}
+
 impl Ring {
-    pub fn new(size: i32) -> Self {
+    pub fn new(min_size: i32) -> Self {
         let area = gtk::DrawingArea::builder()
-            .content_width(size)
-            .content_height(size)
+            .content_width(min_size)
+            .content_height(min_size)
             .build();
         let state = Rc::new(RefCell::new((0.0, super::accent())));
         let st = state.clone();
         area.set_draw_func(move |area, cr, w, h| {
             let (frac, color): (f64, gdk::RGBA) = *st.borrow();
             let fg = area.color();
-            let line = 12.0;
+            let line = STROKE_WIDTH;
             let r = (w.min(h) as f64 - line) / 2.0;
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             cr.set_line_width(line);
@@ -59,12 +72,27 @@ impl Ring {
             .valign(gtk::Align::Center)
             .build();
         widget.add_overlay(&center);
-        Self {
+        let ring = Self {
             widget,
             area,
+            center,
+            min_size,
             state,
             time,
             caption,
+        };
+        {
+            let r = ring.clone();
+            on_font_change(&ring.area, move || r.update_size());
+        }
+        ring
+    }
+
+    pub fn update_size(&self) {
+        let size = ring_diameter(&self.center, self.min_size);
+        if self.area.content_width() != size || self.area.content_height() != size {
+            self.area.set_content_width(size);
+            self.area.set_content_height(size);
         }
     }
 
@@ -79,5 +107,6 @@ impl Ring {
         }
         self.time.set_label(time);
         self.caption.set_label(caption);
+        self.update_size();
     }
 }

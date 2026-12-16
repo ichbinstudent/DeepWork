@@ -10,16 +10,88 @@ use deepwork_core::DAY_NAMES;
 use deepwork_core::model::minute_of_week;
 use gtk::prelude::*;
 
-use super::{accent, rounded_rect, set_source, text};
+use super::{accent, measure_text, on_font_change, rounded_rect, set_source, text};
 
 pub const SLOT_MIN: u32 = 30;
 pub const SLOTS_PER_DAY: usize = (24 * 60 / SLOT_MIN) as usize;
 pub const SLOTS: usize = 7 * SLOTS_PER_DAY;
 
-const LEFT: f64 = 40.0;
-const TOP: f64 = 20.0;
-const ROW_H: f64 = 26.0;
+const HOUR_SCALE: f64 = 7.5 / 11.0;
+const DAY_SCALE: f64 = 8.5 / 11.0;
+const MIN_LEFT: f64 = 40.0;
+const MIN_TOP: f64 = 20.0;
+const MIN_ROW_H: f64 = 26.0;
 const GAP: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GridMetrics {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) row_h: f64,
+    pub(crate) gap: f64,
+    pub(crate) day_h: f64,
+    pub(crate) min_width: f64,
+}
+
+impl GridMetrics {
+    pub(crate) fn from_label_extents(
+        max_day_w: f64,
+        max_day_h: f64,
+        max_hour_w: f64,
+        max_hour_h: f64,
+    ) -> Self {
+        let left = (max_day_w + 8.0).ceil().max(MIN_LEFT);
+        let top = (max_hour_h + 6.0).ceil().max(MIN_TOP);
+        let row_h = (max_day_h + 10.0).ceil().max(MIN_ROW_H);
+        let min_cell_w = ((max_hour_w + 6.0) / 6.0).max(8.0);
+        let min_width = (left + min_cell_w * SLOTS_PER_DAY as f64).ceil();
+        Self {
+            left,
+            top,
+            row_h,
+            gap: GAP,
+            day_h: max_day_h,
+            min_width,
+        }
+    }
+
+    fn measure(widget: &impl IsA<gtk::Widget>) -> Self {
+        let mut max_day_w = 0.0_f64;
+        let mut max_day_h = 0.0_f64;
+        for name in DAY_NAMES {
+            let (w, h) = measure_text(widget, name, DAY_SCALE, true);
+            max_day_w = max_day_w.max(w);
+            max_day_h = max_day_h.max(h);
+        }
+        let mut max_hour_w = 0.0_f64;
+        let mut max_hour_h = 0.0_f64;
+        for h in (0..24).step_by(3) {
+            let (w, hh) = measure_text(widget, &format!("{h:02}"), HOUR_SCALE, false);
+            max_hour_w = max_hour_w.max(w);
+            max_hour_h = max_hour_h.max(hh);
+        }
+        Self::from_label_extents(max_day_w, max_day_h, max_hour_w, max_hour_h)
+    }
+
+    pub(crate) fn content_height(&self) -> i32 {
+        (self.top + 7.0 * (self.row_h + self.gap)).ceil() as i32
+    }
+
+    pub(crate) fn cell_width(&self, total_w: f64) -> f64 {
+        (total_w - self.left).max(1.0) / SLOTS_PER_DAY as f64
+    }
+
+    pub(crate) fn cell_at(&self, total_w: f64, x: f64, y: f64) -> (usize, usize) {
+        let cw = self.cell_width(total_w);
+        let col = ((x - self.left) / cw)
+            .floor()
+            .clamp(0.0, SLOTS_PER_DAY as f64 - 1.0) as usize;
+        let row = ((y - self.top) / (self.row_h + self.gap))
+            .floor()
+            .clamp(0.0, 6.0) as usize;
+        (row, col)
+    }
+}
 
 pub type Slots = [bool; SLOTS];
 
@@ -62,21 +134,14 @@ type ChangeFn = Box<dyn Fn(Vec<[u32; 2]>)>;
 
 #[derive(Clone)]
 pub struct ScheduleGrid {
-    pub widget: gtk::DrawingArea,
+    pub widget: gtk::ScrolledWindow,
+    area: gtk::DrawingArea,
+    metrics: Rc<Cell<GridMetrics>>,
     slots: Rc<RefCell<Slots>>,
     /// Slots that can't be removed (block is locked).
     fixed: Rc<RefCell<Slots>>,
     drag: Rc<Cell<Option<Drag>>>,
     on_change: Rc<RefCell<Option<ChangeFn>>>,
-}
-
-fn cell_at(w: f64, x: f64, y: f64) -> (usize, usize) {
-    let cw = (w - LEFT) / SLOTS_PER_DAY as f64;
-    let col = ((x - LEFT) / cw)
-        .floor()
-        .clamp(0.0, SLOTS_PER_DAY as f64 - 1.0) as usize;
-    let row = ((y - TOP) / (ROW_H + GAP)).floor().clamp(0.0, 6.0) as usize;
-    (row, col)
 }
 
 fn in_rect(d: &Drag, row: usize, col: usize) -> bool {
@@ -87,26 +152,56 @@ fn in_rect(d: &Drag, row: usize, col: usize) -> bool {
 
 impl ScheduleGrid {
     pub fn new() -> Self {
-        let widget = gtk::DrawingArea::builder()
-            .content_height((TOP + 7.0 * (ROW_H + GAP)) as i32)
+        let initial = GridMetrics::from_label_extents(0.0, 0.0, 0.0, 0.0);
+        let area = gtk::DrawingArea::builder()
+            .content_width(initial.min_width as i32)
+            .content_height(initial.content_height())
             .hexpand(true)
             .cursor(&gtk::gdk::Cursor::from_name("crosshair", None).unwrap())
             .build();
+        let widget = gtk::ScrolledWindow::builder()
+            .child(&area)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .hexpand(true)
+            .build();
         let grid = Self {
             widget,
+            area,
+            metrics: Rc::new(Cell::new(initial)),
             slots: Rc::new(RefCell::new([false; SLOTS])),
             fixed: Rc::new(RefCell::new([false; SLOTS])),
             drag: Rc::new(Cell::new(None)),
             on_change: Rc::default(),
         };
+        grid.update_metrics();
         grid.setup_draw();
         grid.setup_drag();
+        {
+            let g = grid.clone();
+            on_font_change(&grid.area, move || g.update_metrics());
+        }
         grid
+    }
+
+    fn update_metrics(&self) {
+        let m = GridMetrics::measure(&self.area);
+        self.metrics.set(m);
+        let min_w = m.min_width as i32;
+        let h = m.content_height();
+        if self.area.content_width() != min_w {
+            self.area.set_content_width(min_w);
+        }
+        if self.area.content_height() != h {
+            self.area.set_content_height(h);
+        }
+        self.area.queue_draw();
     }
 
     pub fn set_ranges(&self, ranges: &[[u32; 2]]) {
         *self.slots.borrow_mut() = slots_from_ranges(ranges);
-        self.widget.queue_draw();
+        self.area.queue_draw();
     }
 
     pub fn set_fixed(&self, ranges: &[[u32; 2]]) {
@@ -120,11 +215,14 @@ impl ScheduleGrid {
     fn setup_draw(&self) {
         let slots = self.slots.clone();
         let drag = self.drag.clone();
-        self.widget.set_draw_func(move |area, cr, w, _h| {
+        let metrics = self.metrics.clone();
+        self.area.set_draw_func(move |area, cr, w, _h| {
+            let m = GridMetrics::measure(area);
+            metrics.set(m);
             let w = w as f64;
             let fg = area.color();
             let acc = accent();
-            let cw = (w - LEFT) / SLOTS_PER_DAY as f64;
+            let cw = m.cell_width(w);
             let slots = slots.borrow();
             let drag = drag.get();
             let now_mow = minute_of_week(deepwork_core::now());
@@ -132,21 +230,21 @@ impl ScheduleGrid {
 
             // hour labels
             for h in (0..24).step_by(3) {
-                let x = LEFT + (h * 2) as f64 * cw;
+                let x = m.left + (h * 2) as f64 * cw;
                 set_source(cr, &fg, 0.5);
-                text(area, cr, &format!("{h:02}"), x, 0.0, 0.0, 7.5, false);
+                text(area, cr, &format!("{h:02}"), x, 0.0, 0.0, HOUR_SCALE, false);
             }
             for (d, name) in DAY_NAMES.iter().enumerate() {
-                let y = TOP + d as f64 * (ROW_H + GAP);
+                let y = m.top + d as f64 * (m.row_h + m.gap);
                 set_source(cr, &fg, if d == today { 0.95 } else { 0.55 });
                 text(
                     area,
                     cr,
                     name,
                     0.0,
-                    y + ROW_H / 2.0 - 8.0,
+                    y + (m.row_h - m.day_h) / 2.0,
                     0.0,
-                    8.5,
+                    DAY_SCALE,
                     d == today,
                 );
                 for c in 0..SLOTS_PER_DAY {
@@ -157,24 +255,24 @@ impl ScheduleGrid {
                         on = dr.paint;
                     }
                     // extra gap between hours for readability
-                    let x = LEFT + c as f64 * cw + if c % 2 == 0 { 1.0 } else { 0.0 };
+                    let x = m.left + c as f64 * cw + if c % 2 == 0 { 1.0 } else { 0.0 };
                     let cell_w = cw - 1.5;
                     if on {
                         set_source(cr, &acc, if preview { 0.6 } else { 0.9 });
                     } else {
                         set_source(cr, &fg, if preview { 0.14 } else { 0.06 });
                     }
-                    rounded_rect(cr, x, y, cell_w.max(1.0), ROW_H, 3.0);
+                    rounded_rect(cr, x, y, cell_w.max(1.0), m.row_h, 3.0);
                     let _ = cr.fill();
                 }
             }
             // "now" marker
-            let y = TOP + today as f64 * (ROW_H + GAP);
-            let x = LEFT + (now_mow % 1440.0) / SLOT_MIN as f64 * cw;
+            let y = m.top + today as f64 * (m.row_h + m.gap);
+            let x = m.left + (now_mow % 1440.0) / SLOT_MIN as f64 * cw;
             cr.set_source_rgba(0.88, 0.11, 0.14, 0.9);
             cr.set_line_width(2.0);
             cr.move_to(x, y - 2.0);
-            cr.line_to(x, y + ROW_H + 2.0);
+            cr.line_to(x, y + m.row_h + 2.0);
             let _ = cr.stroke();
         });
     }
@@ -183,15 +281,16 @@ impl ScheduleGrid {
         let gesture = gtk::GestureDrag::new();
         let origin = Rc::new(Cell::new((0.0, 0.0)));
         {
-            let (slots, drag, origin, area) = (
+            let (slots, drag, origin, area, metrics) = (
                 self.slots.clone(),
                 self.drag.clone(),
                 origin.clone(),
-                self.widget.clone(),
+                self.area.clone(),
+                self.metrics.clone(),
             );
             gesture.connect_drag_begin(move |_, x, y| {
                 origin.set((x, y));
-                let cell = cell_at(area.width() as f64, x, y);
+                let cell = metrics.get().cell_at(area.width() as f64, x, y);
                 let paint = !slots.borrow()[cell.0 * SLOTS_PER_DAY + cell.1];
                 drag.set(Some(Drag {
                     start: cell,
@@ -202,11 +301,16 @@ impl ScheduleGrid {
             });
         }
         {
-            let (drag, origin, area) = (self.drag.clone(), origin.clone(), self.widget.clone());
+            let (drag, origin, area, metrics) = (
+                self.drag.clone(),
+                origin.clone(),
+                self.area.clone(),
+                self.metrics.clone(),
+            );
             gesture.connect_drag_update(move |_, dx, dy| {
                 if let Some(mut d) = drag.get() {
                     let (x, y) = origin.get();
-                    d.current = cell_at(area.width() as f64, x + dx, y + dy);
+                    d.current = metrics.get().cell_at(area.width() as f64, x + dx, y + dy);
                     drag.set(Some(d));
                     area.queue_draw();
                 }
@@ -217,7 +321,7 @@ impl ScheduleGrid {
                 self.slots.clone(),
                 self.fixed.clone(),
                 self.drag.clone(),
-                self.widget.clone(),
+                self.area.clone(),
                 self.on_change.clone(),
             );
             gesture.connect_drag_end(move |_, _, _| {
@@ -241,7 +345,7 @@ impl ScheduleGrid {
                 }
             });
         }
-        self.widget.add_controller(gesture);
+        self.area.add_controller(gesture);
     }
 }
 
