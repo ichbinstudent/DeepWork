@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::Settings;
 
+use crate::util::FormError;
 use crate::window::Ctx;
 
 /// What DeepWork can't stop on this OS.
@@ -82,9 +83,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     status.add_css_class("property");
     let status_icon = gtk::Image::new();
     status.add_prefix(&status_icon);
+    let settings_error = FormError::unbound();
     group.add(&doh);
     group.add(&filter);
     group.add(&status);
+    group.add(settings_error.widget());
     content.append(&group);
 
     // Only shown while a hardcore block runs.
@@ -118,32 +121,45 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     // Programmatic updates must not be sent back to the daemon.
     let syncing = Rc::new(Cell::new(false));
     let send = {
-        let (ctx, doh, filter, syncing) =
-            (ctx.clone(), doh.clone(), filter.clone(), syncing.clone());
-        move || {
+        let (ctx, doh, filter, syncing, settings_error) = (
+            ctx.clone(),
+            doh.clone(),
+            filter.clone(),
+            syncing.clone(),
+            settings_error.clone(),
+        );
+        move |target: &adw::SwitchRow| {
             if syncing.get() {
                 return;
             }
+            settings_error.clear();
             let settings = Settings {
                 block_doh: doh.is_active(),
                 https_filter: filter.is_active(),
             };
-            if ctx.act(ctx.store.client.set_settings(settings)).is_none() {
-                // Refused (e.g. a block is locked): show the real state again.
-                if let Some(s) = ctx.store.status() {
-                    syncing.set(true);
-                    doh.set_active(s.settings.block_doh);
-                    filter.set_active(s.settings.https_filter);
-                    syncing.set(false);
+            match ctx.store.client.set_settings(settings) {
+                Ok(_) => {
+                    ctx.store.refresh();
+                }
+                Err(e) => {
+                    ctx.store.refresh();
+                    // Refused (e.g. a block is locked): show the real state again.
+                    if let Some(s) = ctx.store.status() {
+                        syncing.set(true);
+                        doh.set_active(s.settings.block_doh);
+                        filter.set_active(s.settings.https_filter);
+                        syncing.set(false);
+                    }
+                    settings_error.set_for(target, &e.to_string());
                 }
             }
         }
     };
     {
         let send = send.clone();
-        doh.connect_active_notify(move |_| send());
+        doh.connect_active_notify(move |row| send(row));
     }
-    filter.connect_active_notify(move |_| send());
+    filter.connect_active_notify(move |row| send(row));
 
     let update = {
         let ctx = ctx.clone();

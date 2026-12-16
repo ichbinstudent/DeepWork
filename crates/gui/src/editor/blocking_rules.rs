@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 use super::Editor;
 use crate::apps;
 use crate::dialogs;
-use crate::util::{clear_listbox, icon_button, plural};
+use crate::util::{FormError, clear_listbox, icon_button, plural};
 
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
@@ -176,6 +176,8 @@ pub(super) fn build_website_group(ed: &Rc<Editor>) {
         .title("Add website, e.g. reddit.com")
         .show_apply_button(true)
         .build();
+    let site_error = FormError::new(&add_site);
+    site_error.clear_on_changed(&add_site);
     let import = gtk::Button::builder()
         .child(
             &adw::ButtonContent::builder()
@@ -192,7 +194,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>) {
     }
     ed.sites_group.set_header_suffix(Some(&import));
     let on_add_site = {
-        let ed = ed.clone();
+        let (ed, site_error) = (ed.clone(), site_error.clone());
         move |row: &adw::EntryRow| {
             let text = row.text().to_string();
             if text.trim().is_empty() {
@@ -202,12 +204,11 @@ pub(super) fn build_website_group(ed: &Rc<Editor>) {
             match result {
                 Ok(_) => {
                     row.set_text("");
-                    row.remove_css_class("error");
+                    site_error.clear();
                     render_sites(&ed);
                 }
                 Err(e) => {
-                    row.add_css_class("error");
-                    ed.ctx.toast(&e);
+                    site_error.set(&e);
                 }
             }
         }
@@ -218,6 +219,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>) {
     }
     add_site.connect_entry_activated(move |r| on_add_site(r));
     ed.sites_group.add(&add_site);
+    ed.sites_group.add(site_error.widget());
     ed.sites_group.add(&ed.sites);
     render_sites(ed);
 }
@@ -255,25 +257,30 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         });
     }
     ed.apps_group.add(&allow_only);
+    let add_app = ed.add_app.clone();
+    let app_error = FormError::new(&add_app);
+    app_error.clear_on_changed(&add_app);
     let choose = ed.choose_app.clone();
     choose.add_css_class("flat");
     {
-        let ed = ed.clone();
+        let (ed, app_error) = (ed.clone(), app_error.clone());
         choose.connect_clicked(move |_| {
-            let ed2 = ed.clone();
+            let (ed2, app_error) = (ed.clone(), app_error.clone());
             dialogs::choose_app(&ed.ctx, move |entry| {
                 let result = ed2.draft.borrow_mut().add_apps(&entry.rules);
                 match result {
-                    Ok(_) => render_apps(&ed2),
-                    Err(e) => ed2.ctx.toast(&e),
+                    Ok(_) => {
+                        app_error.clear();
+                        render_apps(&ed2);
+                    }
+                    Err(e) => app_error.set(&e),
                 }
             });
         });
     }
     ed.apps_group.set_header_suffix(Some(&choose));
-    let add_app = ed.add_app.clone();
     let on_add_app = {
-        let ed = ed.clone();
+        let (ed, app_error) = (ed.clone(), app_error.clone());
         move |row: &adw::EntryRow| {
             let text = row.text().trim().to_string();
             if text.is_empty() {
@@ -283,12 +290,11 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             match result {
                 Ok(_) => {
                     row.set_text("");
-                    row.remove_css_class("error");
+                    app_error.clear();
                     render_apps(&ed);
                 }
                 Err(e) => {
-                    row.add_css_class("error");
-                    ed.ctx.toast(&e);
+                    app_error.set(&e);
                 }
             }
         }
@@ -299,6 +305,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     }
     add_app.connect_entry_activated(move |r| on_add_app(r));
     ed.apps_group.add(&add_app);
+    ed.apps_group.add(app_error.widget());
     ed.apps_group.add(&ed.apps);
     render_apps(ed);
 }

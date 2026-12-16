@@ -1,10 +1,148 @@
 //! Small widget helpers.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use adw::prelude::*;
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_clock, format_time};
 use gtk::gdk;
+
+/// Persistent inline form validation error bound to a GTK4 widget.
+///
+/// Manages `.error` styling, `AccessibleState::Invalid`,
+/// `AccessibleRelation::ErrorMessage`, GTK 4.14 `Accessible::announce`, and a
+/// visible inline message with a `dialog-error-symbolic` icon so errors never
+/// rely on color alone or auto-dismissing toasts.
+#[derive(Clone)]
+pub struct FormError {
+    target: Rc<RefCell<Option<gtk::Widget>>>,
+    container: gtk::Box,
+    label: gtk::Label,
+}
+
+impl FormError {
+    /// Create an inline error bound to `target`.
+    pub fn new(target: &impl IsA<gtk::Widget>) -> Self {
+        let error = Self::unbound();
+        *error.target.borrow_mut() = Some(target.clone().upcast());
+        error
+    }
+
+    /// Create an inline error whose target widget is chosen when `set_for` is called.
+    pub fn unbound() -> Self {
+        let icon = gtk::Image::builder()
+            .icon_name("dialog-error-symbolic")
+            .valign(gtk::Align::Start)
+            .margin_top(2)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let label = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .hexpand(true)
+            .max_width_chars(36)
+            .css_classes(["caption"])
+            .build();
+        let container = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .visible(false)
+            .css_classes(["form-error"])
+            .build();
+        container.append(&icon);
+        container.append(&label);
+        Self {
+            target: Rc::new(RefCell::new(None)),
+            container,
+            label,
+        }
+    }
+
+    /// The inline error container to pack below the field or preferences group.
+    pub fn widget(&self) -> &gtk::Box {
+        &self.container
+    }
+
+    /// Returns true if the error is currently visible with the exact same message.
+    pub fn is_showing(&self, message: &str) -> bool {
+        self.container.is_visible() && self.label.label() == message
+    }
+
+    /// Show `message`, mark the bound target invalid, link `ErrorMessage`, and announce it.
+    pub fn set(&self, message: &str) {
+        self.label.set_label(message);
+        self.container.set_visible(true);
+        if let Some(target) = self.target.borrow().as_ref() {
+            target.add_css_class("error");
+            let a11y_targets = accessibility_targets(target);
+            for widget in &a11y_targets {
+                widget.update_state(&[gtk::accessible::State::Invalid(
+                    gtk::AccessibleInvalidState::True,
+                )]);
+                widget.update_relation(&[gtk::accessible::Relation::ErrorMessage(&[self
+                    .label
+                    .upcast_ref()])]);
+            }
+            // Announce once on the primary focusable control (delegate if present).
+            let announcer = a11y_targets.last().unwrap_or(target);
+            announcer.announce(message, gtk::AccessibleAnnouncementPriority::High);
+        }
+    }
+
+    /// Bind `target` (clearing any previously bound target) and show `message`.
+    pub fn set_for(&self, target: &impl IsA<gtk::Widget>, message: &str) {
+        let next: gtk::Widget = target.clone().upcast();
+        let changed = self.target.borrow().as_ref() != Some(&next);
+        if changed {
+            self.clear();
+            *self.target.borrow_mut() = Some(next);
+        }
+        self.set(message);
+    }
+
+    /// Hide the inline error and reset `.error`, `Invalid` state, and `ErrorMessage` relation.
+    pub fn clear(&self) {
+        if let Some(target) = self.target.borrow().as_ref() {
+            target.remove_css_class("error");
+            for widget in accessibility_targets(target) {
+                widget.reset_state(gtk::AccessibleState::Invalid);
+                widget.reset_relation(gtk::AccessibleRelation::ErrorMessage);
+            }
+        }
+        self.label.set_label("");
+        self.container.set_visible(false);
+    }
+
+    /// Automatically clear the error whenever `editable`'s text changes.
+    pub fn clear_on_changed(&self, editable: &impl IsA<gtk::Editable>) {
+        let error = self.clone();
+        editable.connect_changed(move |_| error.clear());
+    }
+}
+
+/// Resolve the outer widget plus any internal focusable delegate exposed to
+/// AT-SPI / Windows UI Automation (e.g. `GtkText` inside `adw::EntryRow` /
+/// `adw::PasswordEntryRow` / `gtk::Entry`, or `GtkSwitch` inside `adw::SwitchRow`).
+fn accessibility_targets(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+    let mut targets = vec![widget.clone()];
+    if let Some(editable) = widget.downcast_ref::<gtk::Editable>()
+        && let Some(delegate) = editable.delegate()
+    {
+        let delegate_widget = delegate.upcast::<gtk::Widget>();
+        if !targets.contains(&delegate_widget) {
+            targets.push(delegate_widget);
+        }
+    }
+    if let Some(row) = widget.downcast_ref::<adw::ActionRow>()
+        && let Some(activatable) = row.activatable_widget()
+        && !targets.contains(&activatable)
+    {
+        targets.push(activatable);
+    }
+    targets
+}
 
 pub fn color_rgba(name: &str) -> gdk::RGBA {
     let hex = match name {
@@ -204,3 +342,6 @@ pub fn root_equivalent_groups() -> Vec<String> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

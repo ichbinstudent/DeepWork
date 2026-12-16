@@ -9,6 +9,7 @@ use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_duration, format_time};
 
 use crate::apps::{self, AppEntry};
+use crate::util::FormError;
 use crate::window::Ctx;
 
 fn dialog_shell(title: &str, width: i32, content: &impl IsA<gtk::Widget>) -> adw::Dialog {
@@ -288,13 +289,17 @@ fn after_unlock(ctx: &Rc<Ctx>, id: &str, name: &str) {
 }
 
 /// Find the `GtkText` inside an entry so we can intercept pastes.
-fn block_paste(entry: &impl IsA<gtk::Widget>) {
+fn block_paste(entry: &impl IsA<gtk::Widget>, on_paste: Rc<dyn Fn()>) {
     let mut child = entry.first_child();
     while let Some(c) = child {
         if let Ok(text) = c.clone().downcast::<gtk::Text>() {
-            text.connect_paste_clipboard(|t| t.stop_signal_emission_by_name("paste-clipboard"));
+            let on_paste = on_paste.clone();
+            text.connect_paste_clipboard(move |t| {
+                t.stop_signal_emission_by_name("paste-clipboard");
+                on_paste();
+            });
         } else {
-            block_paste(&c);
+            block_paste(&c, on_paste.clone());
         }
         child = c.next_sibling();
     }
@@ -375,8 +380,21 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     content.append(&shown);
     let entry = gtk::Entry::builder().placeholder_text("Type here…").build();
     entry.add_css_class("monospace");
-    block_paste(&entry);
+    let entry_error = FormError::new(&entry);
+    const PASTE_DISABLED_MSG: &str = "Pasting is disabled. Type one character at a time.";
+    {
+        let entry_ref = entry.clone();
+        let entry_error = entry_error.clone();
+        block_paste(
+            &entry,
+            Rc::new(move || {
+                entry_ref.error_bell();
+                entry_error.set(PASTE_DISABLED_MSG);
+            }),
+        );
+    }
     content.append(&entry);
+    content.append(entry_error.widget());
     let progress = gtk::Label::builder()
         .xalign(1.0)
         .css_classes(["dim-label", "numeric", "caption"])
@@ -391,12 +409,13 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     let last = Rc::new(RefCell::new(String::new()));
     let guard = Rc::new(Cell::new(false));
     {
-        let (challenge, go, progress, last, guard) = (
+        let (challenge, go, progress, last, guard, entry_error) = (
             challenge.clone(),
             go.clone(),
             progress.clone(),
             last.clone(),
             guard.clone(),
+            entry_error.clone(),
         );
         entry.connect_changed(move |e| {
             if guard.get() {
@@ -410,6 +429,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 e.set_position(-1);
                 guard.set(false);
                 e.error_bell();
+                entry_error.set(PASTE_DISABLED_MSG);
                 return;
             }
             *last.borrow_mut() = text.clone();
@@ -422,30 +442,40 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 "{correct} / {} correct",
                 challenge.chars().count()
             ));
-            if text.len() > correct {
-                e.add_css_class("error");
+            if text.chars().count() > correct {
+                let msg = format!(
+                    "Character {} doesn't match the challenge text.",
+                    correct + 1
+                );
+                if !entry_error.is_showing(&msg) {
+                    entry_error.set(&msg);
+                }
             } else {
-                e.remove_css_class("error");
+                entry_error.clear();
             }
             go.set_sensitive(text == challenge);
         });
     }
     let submit = {
-        let (ctx, dialog, entry, id, name) = (
+        let (ctx, dialog, entry, entry_error, id, name) = (
             ctx.clone(),
             dialog.clone(),
             entry.clone(),
+            entry_error.clone(),
             block.id.clone(),
             block.config.name.clone(),
         );
-        move || {
-            if ctx
-                .act(ctx.store.client.unlock(&id, &entry.text()))
-                .is_some()
-            {
+        move || match ctx.store.client.unlock(&id, &entry.text()) {
+            Ok(_) => {
+                ctx.store.refresh();
+                entry_error.clear();
                 dialog.close();
                 then();
                 after_unlock(&ctx, &id, &name);
+            }
+            Err(e) => {
+                ctx.store.refresh();
+                entry_error.set(&e.to_string());
             }
         }
     };
@@ -478,27 +508,35 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
             .build(),
     );
     let pw = adw::PasswordEntryRow::builder().title("Password").build();
+    let pw_error = FormError::new(&pw);
+    pw_error.clear_on_changed(&pw);
     let group = adw::PreferencesGroup::new();
     group.add(&pw);
+    group.add(pw_error.widget());
     content.append(&group);
     let go = big_button("Unlock", "destructive-action");
     content.append(&go);
     let dialog = dialog_shell("Unlock", 420, &content);
     let submit = {
-        let (ctx, dialog, pw, id, name) = (
+        let (ctx, dialog, pw, pw_error, id, name) = (
             ctx.clone(),
             dialog.clone(),
             pw.clone(),
+            pw_error.clone(),
             block.id.clone(),
             block.config.name.clone(),
         );
-        move || {
-            if ctx.act(ctx.store.client.unlock(&id, &pw.text())).is_some() {
+        move || match ctx.store.client.unlock(&id, &pw.text()) {
+            Ok(_) => {
+                ctx.store.refresh();
+                pw_error.clear();
                 dialog.close();
                 then();
                 after_unlock(&ctx, &id, &name);
-            } else {
-                pw.add_css_class("error");
+            }
+            Err(e) => {
+                ctx.store.refresh();
+                pw_error.set(&e.to_string());
             }
         }
     };

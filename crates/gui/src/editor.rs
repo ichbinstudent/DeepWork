@@ -12,7 +12,7 @@ use gtk::glib;
 
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
-use crate::util::{clear_listbox, dot, icon_button, list_summary};
+use crate::util::{FormError, clear_listbox, dot, icon_button, list_summary};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
@@ -456,11 +456,17 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             "Password"
         })
         .build();
+    let password_error = FormError::new(&password);
+    password_error.clear_on_changed(&password);
     let sync_lock_rows = {
-        let (random_len, password) = (random_len.clone(), password.clone());
+        let (random_len, password, password_error) =
+            (random_len.clone(), password.clone(), password_error.clone());
         move |k: LockKind| {
             random_len.set_visible(k == LockKind::Random);
             password.set_visible(k == LockKind::Password);
+            if k != LockKind::Password {
+                password_error.clear();
+            }
         }
     };
     let hardcore_row = adw::ActionRow::builder()
@@ -511,6 +517,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     };
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
+    let protect_error = FormError::new(&cal);
     let clear = gtk::Button::builder().label("Turn Off").build();
     clear.add_css_class("flat");
     clear.set_sensitive(!locked);
@@ -519,8 +526,13 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .spacing(6)
         .build();
     pop_box.append(&cal);
+    pop_box.append(protect_error.widget());
     pop_box.append(&clear);
     let pop = gtk::Popover::builder().child(&pop_box).build();
+    {
+        let protect_error = protect_error.clone();
+        pop.connect_closed(move |_| protect_error.clear());
+    }
     let date_btn = gtk::MenuButton::builder()
         .icon_name("x-office-calendar-symbolic")
         .popover(&pop)
@@ -530,25 +542,36 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);
     {
-        let (ed, set_sub, pop) = (ed.clone(), set_protect_subtitle.clone(), pop.clone());
+        let (ed, set_sub, pop, protect_error) = (
+            ed.clone(),
+            set_protect_subtitle.clone(),
+            pop.clone(),
+            protect_error.clone(),
+        );
         cal.connect_day_selected(move |c| {
             let ts = end_of_day(&c.date());
             if ts <= deepwork_core::now() {
-                ed.ctx.toast("Pick a date in the future");
+                protect_error.set("Pick a date in the future");
                 return;
             }
             if ed.draft.borrow().config.lock == LockKind::None {
-                ed.ctx.toast("Choose a lock type first");
+                protect_error.set("Choose a lock type first");
                 return;
             }
+            protect_error.clear();
             ed.draft.borrow_mut().config.protect_until = ts;
             set_sub(ts);
             pop.popdown();
         });
     }
     {
-        let (ed, set_sub) = (ed.clone(), set_protect_subtitle.clone());
+        let (ed, set_sub, protect_error) = (
+            ed.clone(),
+            set_protect_subtitle.clone(),
+            protect_error.clone(),
+        );
         clear.connect_clicked(move |_| {
+            protect_error.clear();
             ed.draft.borrow_mut().config.protect_until = 0.0;
             set_sub(0.0);
             pop.popdown();
@@ -597,6 +620,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     lock_group.add(&password);
 
     lock_group.add(&protect_row);
+    lock_group.add(password_error.widget());
     prefs.add(&lock_group);
 
     // ------------------------------------------------------------- breaks
@@ -725,14 +749,15 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .child(&tv)
         .build();
     {
-        let ed = ed.clone();
+        let (ed, password_error) = (ed.clone(), password_error.clone());
         save.connect_clicked(move |_| {
             let cfg = ed.draft.borrow().config.clone();
             if cfg.lock == LockKind::Password && password.text().is_empty() && !has_password {
-                ed.ctx.toast("Enter a password for the password lock");
+                password_error.set("Enter a password for the password lock");
                 password.grab_focus();
                 return;
             }
+            password_error.clear();
             let pw = Some(password.text().to_string()).filter(|p| !p.is_empty());
             let client = &ed.ctx.store.client;
             let res = match &ed.id {
