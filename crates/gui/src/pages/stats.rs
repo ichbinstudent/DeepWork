@@ -181,6 +181,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         refresh.connect_clicked(move |_| {
             ctx.store.refresh_stats();
             update();
+            ctx.announce(
+                "Statistics refreshed.",
+                gtk::AccessibleAnnouncementPriority::Medium,
+            );
         });
     }
 

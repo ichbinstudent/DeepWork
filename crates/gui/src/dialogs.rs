@@ -2,14 +2,20 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_duration, format_time};
 
+use crate::announce::{
+    count_search_matches, format_duration_announcement, format_search_announcement,
+};
 use crate::apps::{self, AppEntry};
 use crate::window::Ctx;
+
+const DEBOUNCE: Duration = Duration::from_millis(300);
 
 fn dialog_shell(title: &str, width: i32, content: &impl IsA<gtk::Widget>) -> adw::Dialog {
     let tv = adw::ToolbarView::new();
@@ -151,24 +157,49 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     let total = Rc::new(Cell::new(60u32));
     let updating = Rc::new(Cell::new(false));
+    let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
     let refresh = {
-        let (big, ends, total, go, block) = (
+        let (ctx, big, ends, total, go, block, debounce) = (
+            ctx.clone(),
             big.clone(),
             ends.clone(),
             total.clone(),
             go.clone(),
             block.clone(),
+            debounce.clone(),
         );
-        move || {
+        move |announce: bool| {
             let m = total.get();
-            big.set_label(&format_duration(m as f64 * 60.0));
+            let duration = format_duration(m as f64 * 60.0);
+            big.set_label(&duration);
             // The block may stay on longer anyway because of its schedule.
             let end = (deepwork_core::now() + effective_minutes(&block, m) as f64 * 60.0)
                 .max(block.window_end.unwrap_or(0.0));
-            ends.set_label(&format!("until {}", format_time(end)));
+            let ends_text = format!("until {}", format_time(end));
+            ends.set_label(&ends_text);
             go.set_sensitive(m > 0);
+            if announce {
+                if let Some(id) = debounce.borrow_mut().take() {
+                    id.remove();
+                }
+                let msg = format_duration_announcement(&duration, &ends_text);
+                let (ctx, debounce_cb) = (ctx.clone(), debounce.clone());
+                let id = gtk::glib::timeout_add_local_once(DEBOUNCE, move || {
+                    debounce_cb.borrow_mut().take();
+                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                });
+                *debounce.borrow_mut() = Some(id);
+            }
         }
     };
+    {
+        let debounce = debounce.clone();
+        dialog.connect_closed(move |_| {
+            if let Some(id) = debounce.borrow_mut().take() {
+                id.remove();
+            }
+        });
+    }
     let set_total = {
         let (hours, minutes, toggles, total, updating, refresh) = (
             hours.clone(),
@@ -178,7 +209,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             updating.clone(),
             refresh.clone(),
         );
-        move |m: u32, from_toggle: bool| {
+        move |m: u32, from_toggle: bool, announce: bool| {
             total.set(m);
             updating.set(true);
             hours.set_value((m / 60) as f64);
@@ -190,14 +221,16 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 }
             }
             updating.set(false);
-            refresh();
+            refresh(announce);
         }
     };
     {
-        let set_total = set_total.clone();
+        let (updating, set_total) = (updating.clone(), set_total.clone());
         toggles.connect_active_name_notify(move |t| {
-            if let Some(m) = t.active_name().and_then(|n| n.parse().ok()) {
-                set_total(m, true);
+            if !updating.get()
+                && let Some(m) = t.active_name().and_then(|n| n.parse().ok())
+            {
+                set_total(m, true, true);
             }
         });
     }
@@ -210,11 +243,15 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
         );
         row.connect_value_notify(move |_| {
             if !updating.get() {
-                set_total(hours.value() as u32 * 60 + minutes.value() as u32, false);
+                set_total(
+                    hours.value() as u32 * 60 + minutes.value() as u32,
+                    false,
+                    true,
+                );
             }
         });
     }
-    set_total(60, false);
+    set_total(60, false, false);
 
     {
         let (ctx, dialog, id, name, total) = (
@@ -557,8 +594,18 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
 // --------------------------------------------------------------------------- app chooser
 
+fn app_haystacks(entries: &[AppEntry]) -> Rc<Vec<String>> {
+    Rc::new(
+        entries
+            .iter()
+            .map(|e| format!("{} {}", e.name, e.detail).to_lowercase())
+            .collect(),
+    )
+}
+
 fn app_list(
     entries: &[AppEntry],
+    names: Rc<Vec<String>>,
     on_pick: Rc<dyn Fn(&AppEntry)>,
     search: &gtk::SearchEntry,
 ) -> gtk::Widget {
@@ -567,12 +614,6 @@ fn app_list(
         .valign(gtk::Align::Start)
         .build();
     list.add_css_class("boxed-list");
-    let names: Rc<Vec<String>> = Rc::new(
-        entries
-            .iter()
-            .map(|e| format!("{} {}", e.name, e.detail).to_lowercase())
-            .collect(),
-    );
     for e in entries {
         let row = adw::ActionRow::builder()
             .title(glib_escape(&e.name))
@@ -657,18 +698,77 @@ pub fn choose_app(ctx: &Rc<Ctx>, on_pick: impl Fn(&AppEntry) + 'static) {
     };
     let installed = apps::installed();
     let running = apps::running();
+    let installed_names = app_haystacks(&installed);
+    let running_names = app_haystacks(&running);
     stack.add_titled_with_icon(
-        &app_list(&installed, pick.clone(), &search),
+        &app_list(&installed, installed_names.clone(), pick.clone(), &search),
         Some("installed"),
         "Installed",
         "view-app-grid-symbolic",
     );
     stack.add_titled_with_icon(
-        &app_list(&running, pick, &search),
+        &app_list(&running, running_names.clone(), pick, &search),
         Some("running"),
         "Running",
         "media-playback-start-symbolic",
     );
+
+    let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
+    let schedule_announce = {
+        let (ctx, search, stack, installed_names, running_names, debounce) = (
+            ctx.clone(),
+            search.clone(),
+            stack.clone(),
+            installed_names,
+            running_names,
+            debounce.clone(),
+        );
+        move || {
+            if let Some(id) = debounce.borrow_mut().take() {
+                id.remove();
+            }
+            let (ctx, search, stack, installed_names, running_names, debounce_cb) = (
+                ctx.clone(),
+                search.clone(),
+                stack.clone(),
+                installed_names.clone(),
+                running_names.clone(),
+                debounce.clone(),
+            );
+            let id = gtk::glib::timeout_add_local_once(DEBOUNCE, move || {
+                debounce_cb.borrow_mut().take();
+                let query = search.text();
+                let (haystacks, tab_label) = match stack.visible_child_name().as_deref() {
+                    Some("running") => (&running_names, "running"),
+                    _ => (&installed_names, "installed"),
+                };
+                let count = count_search_matches(haystacks, query.as_str());
+                let msg = format_search_announcement(count, tab_label);
+                ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+            });
+            *debounce.borrow_mut() = Some(id);
+        }
+    };
+    {
+        let schedule_announce = schedule_announce.clone();
+        search.connect_search_changed(move |_| schedule_announce());
+    }
+    {
+        let (search, schedule_announce) = (search.clone(), schedule_announce);
+        stack.connect_visible_child_name_notify(move |_| {
+            if !search.text().is_empty() {
+                schedule_announce();
+            }
+        });
+    }
+    {
+        let debounce = debounce.clone();
+        dialog.connect_closed(move |_| {
+            if let Some(id) = debounce.borrow_mut().take() {
+                id.remove();
+            }
+        });
+    }
 
     let switcher = adw::ViewSwitcher::builder()
         .stack(&stack)

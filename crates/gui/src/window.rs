@@ -7,6 +7,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 use gtk::gio;
 
+use crate::announce::Announcer;
 use crate::pages;
 use crate::store::Store;
 
@@ -22,6 +23,7 @@ pub struct Ctx {
     /// Fires when the window gets narrow, so pages can adapt.
     pub narrow: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
+    announcer: RefCell<Announcer>,
 }
 
 impl Ctx {
@@ -29,6 +31,62 @@ impl Ctx {
         let t = adw::Toast::new(msg);
         t.set_timeout(4);
         self.toasts.add_toast(t);
+    }
+
+    /// Announce a status message immediately to assistive technologies without
+    /// moving keyboard focus.
+    pub fn announce(&self, message: &str, priority: gtk::AccessibleAnnouncementPriority) {
+        if !message.trim().is_empty() {
+            self.window
+                .upcast_ref::<gtk::Widget>()
+                .announce(message, priority);
+        }
+    }
+
+    /// Announce a polled state transition for `key` when `state` changes.
+    ///
+    /// The first observation of `key` is recorded silently to avoid startup
+    /// bursts. Returns true if an announcement was emitted.
+    pub fn announce_change(
+        &self,
+        key: &'static str,
+        state: &str,
+        message: Option<&str>,
+        priority: gtk::AccessibleAnnouncementPriority,
+    ) -> bool {
+        if self.announcer.borrow_mut().check_change(key, state, false)
+            && let Some(msg) = message
+            && !msg.trim().is_empty()
+        {
+            self.announce(msg, priority);
+            return true;
+        }
+        false
+    }
+
+    /// Announce an urgent alert for `key` when `state` changes, including on
+    /// the first observation (e.g. service offline or version mismatch at
+    /// startup). Returns true if an announcement was emitted.
+    pub fn announce_alert(
+        &self,
+        key: &'static str,
+        state: &str,
+        message: Option<&str>,
+        priority: gtk::AccessibleAnnouncementPriority,
+    ) -> bool {
+        if self.announcer.borrow_mut().check_change(key, state, true)
+            && let Some(msg) = message
+            && !msg.trim().is_empty()
+        {
+            self.announce(msg, priority);
+            return true;
+        }
+        false
+    }
+
+    /// Update the recorded state for `key` without speaking an announcement.
+    pub fn record_announcement_state(&self, key: &'static str, state: &str) {
+        self.announcer.borrow_mut().record(key, state);
     }
 
     /// Show an error as a toast; refresh state on success.
@@ -176,6 +234,7 @@ pub fn build(
         blocks_nav: adw::NavigationView::new(),
         narrow: narrow.clone(),
         go_to: RefCell::new(None),
+        announcer: RefCell::new(Announcer::new()),
     });
 
     // ---------------------------------------------------------------- content
@@ -296,6 +355,7 @@ pub fn build(
     window.set_content(Some(&toasts));
 
     let update = {
+        let ctx = ctx.clone();
         let store = store.clone();
         let top = top.clone();
         let list = list.clone();
@@ -304,6 +364,12 @@ pub fn build(
             let online = store.online();
             top.set_visible_child_name(if online { "main" } else { "offline" });
             if online {
+                ctx.announce_change(
+                    "service",
+                    "online",
+                    Some("The DeepWork service is running."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
                 // Pages for features this OS doesn't have stay out of the way.
                 let caps = store.capabilities();
                 let mut i = 0;
@@ -316,12 +382,21 @@ pub fn build(
                 let s = store.status().unwrap();
                 let differs = !s.version.is_empty() && s.version != deepwork_core::VERSION;
                 if differs {
-                    mismatch.set_title(&format!(
+                    let msg = format!(
                         "This app is version {}, the DeepWork service {}. Quit and reopen the app \
                          after updating.",
                         deepwork_core::VERSION,
                         s.version
-                    ));
+                    );
+                    mismatch.set_title(&msg);
+                    ctx.announce_alert(
+                        "mismatch",
+                        &format!("mismatch:{}", s.version),
+                        Some(&msg),
+                        gtk::AccessibleAnnouncementPriority::High,
+                    );
+                } else {
+                    ctx.record_announcement_state("mismatch", "ok");
                 }
                 mismatch.set_revealed(differs);
                 let now = deepwork_core::now();
@@ -340,6 +415,12 @@ pub fn build(
             } else {
                 service_dot.add_css_class("offline");
                 service_label.set_label("Service offline");
+                ctx.announce_alert(
+                    "service",
+                    "offline",
+                    Some("The DeepWork service isn't running."),
+                    gtk::AccessibleAnnouncementPriority::High,
+                );
             }
         }
     };

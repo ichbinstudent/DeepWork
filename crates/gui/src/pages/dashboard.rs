@@ -300,22 +300,30 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let enforcing: Vec<&&BlockStatus> = active.iter().filter(|b| b.enforcing).collect();
             if frozen {
+                let until = format_time(s.frozen_until);
                 title.set_label("Frozen");
-                subtitle.set_label(&format!(
-                    "Your computer stays locked until {}.",
-                    format_time(s.frozen_until)
-                ));
+                subtitle.set_label(&format!("Your computer stays locked until {until}."));
                 ring.set(
                     1.0,
                     gtk::gdk::RGBA::parse("#3584e4").unwrap(),
                     &format_clock(s.frozen_until - now),
                     "FROZEN",
                 );
+                ctx.announce_change(
+                    "freeze_state",
+                    &format!("frozen:{until}"),
+                    Some(&format!(
+                        "Frozen until {until}. Your computer stays locked."
+                    )),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+                ctx.record_announcement_state("hero_state", "frozen");
             } else if let Some(primary) = active.iter().max_by(|a, b| {
                 a.window_end
                     .unwrap_or(0.0)
                     .total_cmp(&b.window_end.unwrap_or(0.0))
             }) {
+                ctx.record_announcement_state("freeze_state", "not_frozen");
                 let sites: std::collections::BTreeSet<String> = enforcing
                     .iter()
                     .flat_map(|b| b.config.effective_websites())
@@ -338,15 +346,22 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             }
                         })
                         .fold(f64::MAX, f64::min);
-                    subtitle.set_label(&format!(
-                        "Everything is unblocked until {}. Enjoy it.",
-                        format_time(back)
-                    ));
+                    let until = format_time(back);
+                    subtitle
+                        .set_label(&format!("Everything is unblocked until {until}. Enjoy it."));
                     ring.set(
                         ((back - now) / 300.0).clamp(0.0, 1.0),
                         color_rgba("green"),
                         &format_clock(back - now),
                         "BREAK",
+                    );
+                    ctx.announce_change(
+                        "hero_state",
+                        "break",
+                        Some(&format!(
+                            "On a break. Everything is unblocked until {until}."
+                        )),
+                        gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 } else {
                     title.set_label("Focus mode is on");
@@ -374,24 +389,35 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         what.push(plural(apps.len(), "app", "apps"));
                     }
                     let locked = active.iter().any(|b| b.locked);
-                    subtitle.set_label(&format!(
-                        "Blocking {} until {}{}",
-                        what.join(" and "),
-                        format_time(end),
-                        if s.hardcore.until > now {
-                            " · hardcore"
-                        } else if locked {
-                            " · locked"
-                        } else {
-                            ""
-                        }
-                    ));
+                    let until = format_time(end);
+                    let (ui_suffix, spoken_suffix, lock_tag) = if s.hardcore.until > now {
+                        (" · hardcore", ", hardcore", "hardcore")
+                    } else if locked {
+                        (" · locked", ", locked", "locked")
+                    } else {
+                        ("", "", "unlocked")
+                    };
+                    let what_text = what.join(" and ");
+                    subtitle.set_label(&format!("Blocking {what_text} until {until}{ui_suffix}"));
                     let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
                     ring.set(
                         frac,
                         color_rgba(&primary.config.color),
                         &format_clock(end - now),
                         "REMAINING",
+                    );
+                    let spoken = if what_text.is_empty() {
+                        format!("Focus mode is on until {until}{spoken_suffix}.")
+                    } else {
+                        format!(
+                            "Focus mode is on. Blocking {what_text} until {until}{spoken_suffix}."
+                        )
+                    };
+                    ctx.announce_change(
+                        "hero_state",
+                        &format!("focus:{what_text}:{until}:{lock_tag}"),
+                        Some(&spoken),
+                        gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 }
             } else {
@@ -417,6 +443,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     &short_duration(today),
                     "FOCUSED TODAY",
                 );
+                let freeze_ended = ctx.announce_change(
+                    "freeze_state",
+                    "not_frozen",
+                    Some("Freeze ended."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+                if freeze_ended {
+                    ctx.record_announcement_state("hero_state", "idle");
+                } else {
+                    ctx.announce_change(
+                        "hero_state",
+                        "idle",
+                        Some(if s.blocks.is_empty() {
+                            "No blocks running."
+                        } else {
+                            "Focus mode ended. Ready to focus."
+                        }),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
             }
         }
     };
