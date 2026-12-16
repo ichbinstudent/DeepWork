@@ -1,4 +1,6 @@
 use std::ffi::CString;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -21,18 +23,45 @@ impl Drop for Child {
     }
 }
 
-/// Returns `(child_uid, uid_min)` where `is_user_account(child_uid, uid_min)` is true.
-/// When tests run as root (e.g. in CI containers), children drop to UID 1000.
-fn test_user_uid() -> (u32, u32) {
+/// Returns a `uid_min` such that `is_user_account(getuid(), uid_min)` is true
+/// for any non-root user (falling back to `1000` when invoked as root).
+fn test_uid_min() -> u32 {
     // SAFETY: plain system call.
     let me = unsafe { libc::getuid() };
-    if is_user_account(me, 1000) {
-        (me, 1000)
-    } else if me == 0 {
-        (1000, 1000)
+    if me == 0 || is_user_account(me, 1000) {
+        1000
     } else {
-        (me, me)
+        me
     }
+}
+
+/// Runs `f` directly when already non-root, or re-execs this exact test as
+/// UID/GID 1000 when running as root (e.g. in CI containers where
+/// `CAP_SYS_PTRACE` is dropped, so a root parent cannot read `/proc/<pid>/exe`
+/// of a non-root child). Re-execing is thread-safe in the parallel test runner
+/// and ensures the reader and its forked child share UID 1000 and are dumpable.
+fn run_as_user(test_name: &str, f: impl FnOnce()) {
+    // SAFETY: plain system call.
+    if unsafe { libc::getuid() } != 0 {
+        f();
+        return;
+    }
+    let prefix = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+    let full_name = format!("{prefix}::{test_name}");
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .uid(1000)
+        .gid(1000)
+        .args(["--exact", &full_name, "--nocapture", "--test-threads=1"])
+        .output()
+        .expect("re-exec test as uid 1000");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child test {full_name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
 }
 
 fn wait_for_comm(pid: u32, expected: &str) {
@@ -44,33 +73,18 @@ fn wait_for_comm(pid: u32, expected: &str) {
     }
 }
 
-fn spawn_paused_user_child(target_uid: u32) -> Child {
-    // SAFETY: plain system call.
-    let me = unsafe { libc::getuid() };
+fn spawn_paused_user_child() -> Child {
     // SAFETY: child only executes async-signal-safe syscalls.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
         unsafe {
-            if me == 0 {
-                libc::setuid(target_uid);
-            }
             loop {
                 libc::pause();
             }
         }
     }
-    let child = Child(pid);
-    let base = format!("/proc/{}", child.pid());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fs::metadata(&base).ok().map(|m| m.uid()) != Some(target_uid) {
-        assert!(
-            Instant::now() < deadline,
-            "child never reached uid {target_uid}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child
+    Child(pid)
 }
 
 #[test]
@@ -120,250 +134,235 @@ fn skips_privileged_uids_early() {
 
 #[test]
 fn caches_reuses_refreshes_ppid_and_evicts_on_exit() {
-    let (uid, uid_min) = test_user_uid();
-    let child = spawn_paused_user_child(uid);
-    let cpid = child.pid();
+    run_as_user("caches_reuses_refreshes_ppid_and_evicts_on_exit", || {
+        let uid_min = test_uid_min();
+        let child = spawn_paused_user_child();
+        let cpid = child.pid();
 
-    let procfs = ProcFs::new(uid_min, "/nonexistent".into());
-    let first = procfs.list();
-    assert!(first.iter().any(|p| p.pid == cpid));
+        let procfs = ProcFs::new(uid_min, "/nonexistent".into());
+        let first = procfs.list();
+        assert!(first.iter().any(|p| p.pid == cpid));
 
-    // Mutate cached metadata to verify the next tick reuses the cache entry
-    // while still refreshing `ppid` from `/proc/<pid>/stat`.
-    {
-        let mut known = procfs.known.lock().unwrap();
-        let entry = known.get_mut(&cpid).expect("child cached");
-        entry.exe = "cached-sentinel".to_string();
-        entry.ppid = 999_999;
-    }
+        // Mutate cached metadata to verify the next tick reuses the cache entry
+        // while still refreshing `ppid` from `/proc/<pid>/stat`.
+        {
+            let mut known = procfs.known.lock().unwrap();
+            let entry = known.get_mut(&cpid).expect("child cached");
+            entry.exe = "cached-sentinel".to_string();
+            entry.ppid = 999_999;
+        }
 
-    let second = procfs.list();
-    let p = second.iter().find(|p| p.pid == cpid).expect("child listed");
-    assert_eq!(p.exe, "cached-sentinel");
-    assert_eq!(p.ppid, std::process::id());
+        let second = procfs.list();
+        let p = second.iter().find(|p| p.pid == cpid).expect("child listed");
+        assert_eq!(p.exe, "cached-sentinel");
+        assert_eq!(p.ppid, std::process::id());
 
-    drop(child);
+        drop(child);
 
-    let third = procfs.list();
-    assert!(!third.iter().any(|p| p.pid == cpid));
-    assert!(!procfs.known.lock().unwrap().contains_key(&cpid));
+        let third = procfs.list();
+        assert!(!third.iter().any(|p| p.pid == cpid));
+        assert!(!procfs.known.lock().unwrap().contains_key(&cpid));
+    });
 }
 
 #[test]
 fn refreshes_cache_on_comm_change() {
-    let (uid, uid_min) = test_user_uid();
-    // SAFETY: plain system call.
-    let me = unsafe { libc::getuid() };
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: valid 2-element array.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let new_name = CString::new("dw-renamed").unwrap();
+    run_as_user("refreshes_cache_on_comm_change", || {
+        let uid_min = test_uid_min();
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: valid 2-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let new_name = CString::new("dw-renamed").unwrap();
 
-    // SAFETY: child only calls async-signal-safe syscalls.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0);
-    if pid == 0 {
-        unsafe {
-            libc::close(fds[1]);
-            if me == 0 {
-                libc::setuid(uid);
-            }
-            let mut buf = [0u8; 1];
-            libc::read(fds[0], buf.as_mut_ptr().cast(), 1);
-            libc::close(fds[0]);
-            libc::prctl(libc::PR_SET_NAME, new_name.as_ptr(), 0, 0, 0);
-            loop {
-                libc::pause();
+        // SAFETY: child only calls async-signal-safe syscalls.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(fds[1]);
+                let mut buf = [0u8; 1];
+                libc::read(fds[0], buf.as_mut_ptr().cast(), 1);
+                libc::close(fds[0]);
+                libc::prctl(libc::PR_SET_NAME, new_name.as_ptr(), 0, 0, 0);
+                loop {
+                    libc::pause();
+                }
             }
         }
-    }
-    // SAFETY: closing unused read end in parent.
-    unsafe { libc::close(fds[0]) };
-    let child = Child(pid);
-    let cpid = child.pid();
+        // SAFETY: closing unused read end in parent.
+        unsafe { libc::close(fds[0]) };
+        let child = Child(pid);
+        let cpid = child.pid();
 
-    let base = format!("/proc/{cpid}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fs::metadata(&base).ok().map(|m| m.uid()) != Some(uid) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        let procfs = ProcFs::new(uid_min, "/nonexistent".into());
+        assert!(procfs.list().iter().any(|p| p.pid == cpid));
+        procfs.known.lock().unwrap().get_mut(&cpid).unwrap().exe = "cached-sentinel".to_string();
 
-    let procfs = ProcFs::new(uid_min, "/nonexistent".into());
-    assert!(procfs.list().iter().any(|p| p.pid == cpid));
-    procfs.known.lock().unwrap().get_mut(&cpid).unwrap().exe = "cached-sentinel".to_string();
+        // Trigger `prctl(PR_SET_NAME)` in the child.
+        // SAFETY: valid write end of pipe.
+        unsafe {
+            let byte = 1u8;
+            libc::write(fds[1], (&raw const byte).cast(), 1);
+            libc::close(fds[1]);
+        }
+        wait_for_comm(cpid, "dw-renamed");
 
-    // Trigger `prctl(PR_SET_NAME)` in the child.
-    // SAFETY: valid write end of pipe.
-    unsafe {
-        let byte = 1u8;
-        libc::write(fds[1], (&raw const byte).cast(), 1);
-        libc::close(fds[1]);
-    }
-    wait_for_comm(cpid, "dw-renamed");
-
-    let refreshed = procfs.list();
-    let p = refreshed
-        .iter()
-        .find(|p| p.pid == cpid)
-        .expect("child listed");
-    assert_eq!(p.comm, "dw-renamed");
-    assert_ne!(p.exe, "cached-sentinel");
+        let refreshed = procfs.list();
+        let p = refreshed
+            .iter()
+            .find(|p| p.pid == cpid)
+            .expect("child listed");
+        assert_eq!(p.comm, "dw-renamed");
+        assert_ne!(p.exe, "cached-sentinel");
+    });
 }
 
 #[test]
 fn refreshes_cache_on_execve() {
-    let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .expect("sleep binary available");
-    let (uid, uid_min) = test_user_uid();
-    // SAFETY: plain system call.
-    let me = unsafe { libc::getuid() };
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: valid 2-element array.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let prog = CString::new(sleep_bin).unwrap();
-    let arg = CString::new("60").unwrap();
+    run_as_user("refreshes_cache_on_execve", || {
+        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("sleep binary available");
+        let uid_min = test_uid_min();
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: valid 2-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let prog = CString::new(sleep_bin).unwrap();
+        let arg = CString::new("60").unwrap();
 
-    // SAFETY: child only calls async-signal-safe syscalls before execv.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0);
-    if pid == 0 {
-        unsafe {
-            libc::close(fds[1]);
-            if me == 0 {
-                libc::setuid(uid);
+        // SAFETY: child only calls async-signal-safe syscalls before execv.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(fds[1]);
+                let mut buf = [0u8; 1];
+                libc::read(fds[0], buf.as_mut_ptr().cast(), 1);
+                libc::close(fds[0]);
+                let argv = [prog.as_ptr(), arg.as_ptr(), std::ptr::null()];
+                libc::execv(prog.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
             }
-            let mut buf = [0u8; 1];
-            libc::read(fds[0], buf.as_mut_ptr().cast(), 1);
-            libc::close(fds[0]);
-            let argv = [prog.as_ptr(), arg.as_ptr(), std::ptr::null()];
-            libc::execv(prog.as_ptr(), argv.as_ptr());
-            libc::_exit(127);
         }
-    }
-    // SAFETY: closing unused read end in parent.
-    unsafe { libc::close(fds[0]) };
-    let child = Child(pid);
-    let cpid = child.pid();
+        // SAFETY: closing unused read end in parent.
+        unsafe { libc::close(fds[0]) };
+        let child = Child(pid);
+        let cpid = child.pid();
 
-    let base = format!("/proc/{cpid}");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fs::metadata(&base).ok().map(|m| m.uid()) != Some(uid) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        let procfs = ProcFs::new(uid_min, "/nonexistent".into());
+        assert!(procfs.list().iter().any(|p| p.pid == cpid));
+        procfs.known.lock().unwrap().get_mut(&cpid).unwrap().exe = "cached-sentinel".to_string();
 
-    let procfs = ProcFs::new(uid_min, "/nonexistent".into());
-    assert!(procfs.list().iter().any(|p| p.pid == cpid));
-    procfs.known.lock().unwrap().get_mut(&cpid).unwrap().exe = "cached-sentinel".to_string();
+        // Trigger `execv` in the child.
+        // SAFETY: valid write end of pipe.
+        unsafe {
+            let byte = 1u8;
+            libc::write(fds[1], (&raw const byte).cast(), 1);
+            libc::close(fds[1]);
+        }
+        wait_for_comm(cpid, "sleep");
 
-    // Trigger `execv` in the child.
-    // SAFETY: valid write end of pipe.
-    unsafe {
-        let byte = 1u8;
-        libc::write(fds[1], (&raw const byte).cast(), 1);
-        libc::close(fds[1]);
-    }
-    wait_for_comm(cpid, "sleep");
-
-    let refreshed = procfs.list();
-    let p = refreshed
-        .iter()
-        .find(|p| p.pid == cpid)
-        .expect("child listed");
-    assert_eq!(p.comm, "sleep");
-    assert_ne!(p.exe, "cached-sentinel");
-    assert!(
-        p.cmdline.contains("60"),
-        "unexpected cmdline: {}",
-        p.cmdline
-    );
+        let refreshed = procfs.list();
+        let p = refreshed
+            .iter()
+            .find(|p| p.pid == cpid)
+            .expect("child listed");
+        assert_eq!(p.comm, "sleep");
+        assert_ne!(p.exe, "cached-sentinel");
+        assert!(
+            p.cmdline.contains("60"),
+            "unexpected cmdline: {}",
+            p.cmdline
+        );
+    });
 }
 
 #[test]
 fn applies_autostart_masking_without_mutating_cache() {
-    let (uid, uid_min) = test_user_uid();
-    let child = spawn_paused_user_child(uid);
-    let cpid = child.pid();
+    run_as_user("applies_autostart_masking_without_mutating_cache", || {
+        let uid_min = test_uid_min();
+        let child = spawn_paused_user_child();
+        let cpid = child.pid();
 
-    let dir = std::env::temp_dir().join(format!("deepwork-autostart-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("deepwork-autostart-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
-    let procfs = ProcFs::new(uid_min, dir.clone());
-    assert!(procfs.list().iter().any(|p| p.pid == cpid));
-    {
-        let mut known = procfs.known.lock().unwrap();
-        let entry = known.get_mut(&cpid).unwrap();
-        entry.app_id = Some("org.example.Demo".to_string());
-        entry.app_unit = Some("app-org.example.Demo-1.scope".to_string());
-    }
+        let procfs = ProcFs::new(uid_min, dir.clone());
+        assert!(procfs.list().iter().any(|p| p.pid == cpid));
+        {
+            let mut known = procfs.known.lock().unwrap();
+            let entry = known.get_mut(&cpid).unwrap();
+            entry.app_id = Some("org.example.Demo".to_string());
+            entry.app_unit = Some("app-org.example.Demo-1.scope".to_string());
+        }
 
-    let before = procfs.list();
-    assert_eq!(
-        before
-            .iter()
-            .find(|p| p.pid == cpid)
-            .unwrap()
-            .app_unit
-            .as_deref(),
-        Some("app-org.example.Demo-1.scope")
-    );
+        let before = procfs.list();
+        assert_eq!(
+            before
+                .iter()
+                .find(|p| p.pid == cpid)
+                .unwrap()
+                .app_unit
+                .as_deref(),
+            Some("app-org.example.Demo-1.scope")
+        );
 
-    let desktop = dir.join("org.example.Demo.desktop");
-    let prev_mtime = fs::metadata(&dir).unwrap().modified().ok();
-    std::thread::sleep(Duration::from_millis(15));
-    fs::write(&desktop, "[Desktop Entry]\n").unwrap();
-    if fs::metadata(&dir).unwrap().modified().ok() == prev_mtime {
-        *procfs.autostart_cache.lock().unwrap() = None;
-    }
+        let desktop = dir.join("org.example.Demo.desktop");
+        let prev_mtime = fs::metadata(&dir).unwrap().modified().ok();
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        if fs::metadata(&dir).unwrap().modified().ok() == prev_mtime {
+            *procfs.autostart_cache.lock().unwrap() = None;
+        }
 
-    let masked = procfs.list();
-    assert_eq!(
-        masked.iter().find(|p| p.pid == cpid).unwrap().app_unit,
-        None
-    );
-    // Raw cached entry remains unmasked.
-    assert_eq!(
-        procfs
-            .known
-            .lock()
-            .unwrap()
-            .get(&cpid)
-            .unwrap()
-            .app_unit
-            .as_deref(),
-        Some("app-org.example.Demo-1.scope")
-    );
+        let masked = procfs.list();
+        assert_eq!(
+            masked.iter().find(|p| p.pid == cpid).unwrap().app_unit,
+            None
+        );
+        // Raw cached entry remains unmasked.
+        assert_eq!(
+            procfs
+                .known
+                .lock()
+                .unwrap()
+                .get(&cpid)
+                .unwrap()
+                .app_unit
+                .as_deref(),
+            Some("app-org.example.Demo-1.scope")
+        );
 
-    let prev_mtime = fs::metadata(&dir).unwrap().modified().ok();
-    std::thread::sleep(Duration::from_millis(15));
-    fs::remove_file(&desktop).unwrap();
-    if fs::metadata(&dir).unwrap().modified().ok() == prev_mtime {
-        *procfs.autostart_cache.lock().unwrap() = None;
-    }
+        let prev_mtime = fs::metadata(&dir).unwrap().modified().ok();
+        std::thread::sleep(Duration::from_millis(15));
+        fs::remove_file(&desktop).unwrap();
+        if fs::metadata(&dir).unwrap().modified().ok() == prev_mtime {
+            *procfs.autostart_cache.lock().unwrap() = None;
+        }
 
-    let unmasked = procfs.list();
-    assert_eq!(
-        unmasked
-            .iter()
-            .find(|p| p.pid == cpid)
-            .unwrap()
-            .app_unit
-            .as_deref(),
-        Some("app-org.example.Demo-1.scope")
-    );
+        let unmasked = procfs.list();
+        assert_eq!(
+            unmasked
+                .iter()
+                .find(|p| p.pid == cpid)
+                .unwrap()
+                .app_unit
+                .as_deref(),
+            Some("app-org.example.Demo-1.scope")
+        );
 
-    let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    });
 }
 
 #[test]
 #[ignore = "benchmark"]
 fn bench_list_ticks() {
     const TICKS: usize = 50;
-    let (_, uid_min) = test_user_uid();
+    let uid_min = test_uid_min();
 
     let start_uncached = Instant::now();
     let mut uncached_count = 0usize;
