@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
-use super::{accent, rounded_rect, set_source, text};
+use crate::util::{plural, short_duration};
+
+use super::{a11y, accent, rounded_rect, set_source, text};
 
 #[derive(Clone, Default)]
 pub struct Bar {
@@ -20,6 +22,59 @@ pub struct BarChart {
     data: Rc<RefCell<Vec<Bar>>>,
 }
 
+/// Build a concise screen-reader summary of the chart's bars, including total
+/// focus time, peak day, and a pointer to the adjacent collapsible data table.
+pub fn summarize_bars(bars: &[Bar]) -> String {
+    if bars.is_empty() {
+        return "No focus data available. Expand the daily focus table below for daily values."
+            .into();
+    }
+    let days = plural(bars.len(), "day", "days");
+    let total_hours: f64 = bars
+        .iter()
+        .map(|b| {
+            if b.value.is_finite() {
+                b.value.max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let total_secs = total_hours * 3600.0;
+    if total_secs < 60.0 {
+        return format!(
+            "0m total across {days}. Expand the daily focus table below for daily values."
+        );
+    }
+    let peak = bars
+        .iter()
+        .max_by(|a, b| {
+            let av = if a.value.is_finite() {
+                a.value.max(0.0)
+            } else {
+                0.0
+            };
+            let bv = if b.value.is_finite() {
+                b.value.max(0.0)
+            } else {
+                0.0
+            };
+            av.total_cmp(&bv)
+        })
+        .expect("bars is non-empty");
+    let peak_secs = if peak.value.is_finite() {
+        peak.value.max(0.0) * 3600.0
+    } else {
+        0.0
+    };
+    format!(
+        "{} total across {days}. Peak: {} on {}. Expand the daily focus table below for daily values.",
+        short_duration(total_secs),
+        short_duration(peak_secs),
+        peak.label,
+    )
+}
+
 fn nice_max(v: f64) -> f64 {
     for step in [0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0] {
         if v <= step {
@@ -31,10 +86,10 @@ fn nice_max(v: f64) -> f64 {
 
 impl BarChart {
     pub fn new() -> Self {
-        let area = gtk::DrawingArea::builder()
-            .content_height(220)
-            .hexpand(true)
-            .build();
+        let area = a11y::drawing_area(gtk::AccessibleRole::Img);
+        area.set_content_height(220);
+        area.set_hexpand(true);
+        a11y::set_description(&area, &summarize_bars(&[]));
         let data: Rc<RefCell<Vec<Bar>>> = Rc::default();
         let d = data.clone();
         area.set_draw_func(move |area, cr, w, h| {
@@ -101,7 +156,68 @@ impl BarChart {
     }
 
     pub fn set(&self, bars: Vec<Bar>) {
+        let summary = summarize_bars(&bars);
+        a11y::set_description(&self.area, &summary);
         *self.data.borrow_mut() = bars;
         self.area.queue_draw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar(label: &str, value: f64) -> Bar {
+        Bar {
+            label: label.into(),
+            value,
+            highlight: label == "Today",
+        }
+    }
+
+    #[test]
+    fn summarize_empty_bars() {
+        let s = summarize_bars(&[]);
+        assert!(s.contains("No focus data available"));
+        assert!(s.contains("daily focus table"));
+    }
+
+    #[test]
+    fn summarize_all_zero_bars() {
+        let bars: Vec<Bar> = (0..14)
+            .map(|i| bar(if i == 13 { "Today" } else { "Mon" }, 0.0))
+            .collect();
+        let s = summarize_bars(&bars);
+        assert_eq!(
+            s,
+            "0m total across 14 days. Expand the daily focus table below for daily values."
+        );
+    }
+
+    #[test]
+    fn summarize_partial_bars() {
+        let bars = vec![bar("Mon", 0.0), bar("Tue", 1.5), bar("Today", 0.5)];
+        let s = summarize_bars(&bars);
+        assert_eq!(
+            s,
+            "2h 00m total across 3 days. Peak: 1h 30m on Tue. Expand the daily focus table below for daily values."
+        );
+    }
+
+    #[test]
+    fn summarize_full_14_day_dataset() {
+        let labels = [
+            "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri",
+            "Sat", "Today",
+        ];
+        let hours = [
+            1.0, 2.0, 0.5, 3.25, 1.5, 0.0, 0.0, 2.0, 1.0, 2.5, 1.0, 0.75, 0.5, 1.0,
+        ];
+        let bars: Vec<Bar> = labels.iter().zip(hours).map(|(l, h)| bar(l, h)).collect();
+        let s = summarize_bars(&bars);
+        assert_eq!(
+            s,
+            "17h 00m total across 14 days. Peak: 3h 15m on Thu. Expand the daily focus table below for daily values."
+        );
     }
 }
