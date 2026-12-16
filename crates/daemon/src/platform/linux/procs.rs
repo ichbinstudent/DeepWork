@@ -1,6 +1,6 @@
 //! Reading processes from `/proc`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -27,6 +27,9 @@ pub struct ProcFs {
     /// (input methods, applets, agents), not an app to close.
     autostart: PathBuf,
     autostart_cache: Mutex<Option<AutostartCache>>,
+    /// User processes seen on the previous tick (pid to raw [`Proc`]), so
+    /// unchanged processes only need `metadata` and `stat` on later ticks.
+    known: Mutex<HashMap<u32, Proc>>,
 }
 
 impl ProcFs {
@@ -35,6 +38,7 @@ impl ProcFs {
             uid_min,
             autostart,
             autostart_cache: Mutex::new(None),
+            known: Mutex::new(HashMap::new()),
         }
     }
 
@@ -82,8 +86,46 @@ impl ProcessTable for ProcFs {
             return vec![];
         };
         let system = self.system_autostart();
-        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
-            .filter_map(|pid| read_proc(pid, self.uid_min))
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = HashMap::new();
+        for pid in dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()) {
+            let base = format!("/proc/{pid}");
+            // The folder belongs to the process's effective user even when the
+            // program made itself non-dumpable (only the files in it turn root's
+            // then), so a program can't make itself look like a service.
+            let Ok(meta) = fs::metadata(&base) else {
+                continue;
+            };
+            let uid = meta.uid();
+            if !is_user_account(uid, self.uid_min) {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(format!("{base}/stat")) else {
+                continue;
+            };
+            let Some((comm, ppid, start_time)) = parse_stat(&stat) else {
+                continue;
+            };
+            let p = match known.remove(&pid) {
+                Some(mut cached) if cached.start_time == start_time && cached.comm == comm => {
+                    cached.ppid = ppid;
+                    cached
+                }
+                _ => {
+                    let Some(p) =
+                        read_proc_details(pid, &base, uid, self.uid_min, comm, ppid, start_time)
+                    else {
+                        continue;
+                    };
+                    p
+                }
+            };
+            now.insert(pid, p);
+        }
+        *known = now;
+        known
+            .values()
+            .cloned()
             .map(|mut p| {
                 if p.app_id
                     .as_ref()
@@ -109,12 +151,30 @@ impl ProcessTable for ProcFs {
     }
 }
 
-pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
-    let base = format!("/proc/{pid}");
-    // The folder belongs to the process's effective user even when the
-    // program made itself non-dumpable (only the files in it turn root's
-    // then), so a program can't make itself look like a service.
-    let uid = fs::metadata(&base).ok()?.uid();
+/// Extracts `(comm, ppid, start_time)` from `/proc/<pid>/stat`.
+fn parse_stat(stat: &str) -> Option<(String, u32, u64)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].trim_end().to_string();
+    let mut fields = stat[close + 1..].split_whitespace();
+    // Field 0 after ')' is state, field 1 is ppid, field 19 is starttime.
+    let ppid = fields.nth(1)?.parse::<u32>().ok()?;
+    let start_time = fields.nth(17)?.parse::<u64>().ok()?;
+    Some((comm, ppid, start_time))
+}
+
+fn read_proc_details(
+    pid: u32,
+    base: &str,
+    uid: u32,
+    uid_min: u32,
+    comm: String,
+    ppid: u32,
+    start_time: u64,
+) -> Option<Proc> {
     let exe = fs::read_link(format!("{base}/exe"))
         .ok()?
         .to_string_lossy()
@@ -123,22 +183,10 @@ pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
     // The kernel's link to the running file, so a rename or a replaced file
     // can't lie about who owns it.
     let system_exe = fs::metadata(format!("{base}/exe")).is_ok_and(|m| m.uid() == 0);
-    let comm = fs::read_to_string(format!("{base}/comm"))
-        .ok()?
-        .trim_end()
-        .to_string();
     let cmdline = fs::read(format!("{base}/cmdline")).unwrap_or_default();
     let argv0 =
         String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).to_string();
     let cgroup = fs::read_to_string(format!("{base}/cgroup")).unwrap_or_default();
-    let stat = fs::read_to_string(format!("{base}/stat")).unwrap_or_default();
-    let fields: Vec<&str> = stat
-        .rsplit_once(')')
-        .map(|(_, rest)| rest.split_whitespace().collect())
-        .unwrap_or_default();
-    let field = |i: usize| fields.get(i).and_then(|s| s.parse::<u64>().ok());
-    let ppid = field(1).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
-    let start_time = field(19).unwrap_or(0);
     Some(Proc {
         pid,
         ppid,
@@ -156,6 +204,15 @@ pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
         app_unit: app_unit_from_cgroup(&cgroup).map(str::to_string),
         start_time,
     })
+}
+
+#[cfg(test)]
+pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
+    let base = format!("/proc/{pid}");
+    let uid = fs::metadata(&base).ok()?.uid();
+    let stat = fs::read_to_string(format!("{base}/stat")).ok()?;
+    let (comm, ppid, start_time) = parse_stat(&stat)?;
+    read_proc_details(pid, &base, uid, uid_min, comm, ppid, start_time)
 }
 
 #[cfg(test)]
