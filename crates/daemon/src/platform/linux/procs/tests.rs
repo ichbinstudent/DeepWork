@@ -110,6 +110,20 @@ impl Sleeper {
         child
     }
 
+    fn proc(&self) -> Proc {
+        let pid = self.pid as u32;
+        let (uid, ppid, start_time) =
+            read_proc_identity(pid).expect("child process identity should be readable from /proc");
+        assert_eq!(uid, self.uid);
+        assert!(start_time > 0);
+        Proc {
+            pid,
+            ppid,
+            start_time,
+            ..Default::default()
+        }
+    }
+
     fn wait_exit(&self, timeout: std::time::Duration) -> Option<libc::c_int> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -130,7 +144,7 @@ impl Sleeper {
 #[test]
 fn terminate_kills_matching_process() {
     let child = Sleeper::spawn();
-    let proc = read_proc(child.pid as u32, child.uid).unwrap();
+    let proc = child.proc();
     let table = ProcFs::new(child.uid, "/nonexistent".into());
 
     table.terminate(&[proc], false);
@@ -145,7 +159,7 @@ fn terminate_kills_matching_process() {
 #[test]
 fn terminate_skips_mismatched_start_time() {
     let child = Sleeper::spawn();
-    let mut proc = read_proc(child.pid as u32, child.uid).unwrap();
+    let mut proc = child.proc();
     let table = ProcFs::new(child.uid, "/nonexistent".into());
 
     proc.start_time = proc.start_time.wrapping_add(1);
@@ -165,7 +179,7 @@ fn terminate_skips_mismatched_start_time() {
 #[test]
 fn terminate_skips_non_user_uid() {
     let child = Sleeper::spawn();
-    let proc = read_proc(child.pid as u32, child.uid).unwrap();
+    let proc = child.proc();
     let table = ProcFs::new(child.uid.saturating_add(1), "/nonexistent".into());
 
     table.terminate(&[proc], true);
