@@ -59,3 +59,20 @@ fn keeps_every_byte() {
         );
     }
 }
+
+#[test]
+fn render_caps_domains_and_keeps_exact_hosts() {
+    let mut domains = vec!["reddit.com".to_string()];
+    domains.extend((0..MAX_HOSTS_DOMAINS + 5).map(|i| format!("a{i}.example")));
+    let exact = BTreeSet::from(["dns.google".to_string()]);
+    let rendered = render(BASE, &domains, &exact);
+
+    assert!(rendered.contains("0.0.0.0 reddit.com\n"));
+    assert!(rendered.contains("0.0.0.0 old.reddit.com\n"));
+    let last_included = format!("a{}.example", MAX_HOSTS_DOMAINS - 2);
+    let first_truncated = format!("a{}.example", MAX_HOSTS_DOMAINS - 1);
+    assert!(rendered.contains(&format!("0.0.0.0 {last_included}\n")));
+    assert!(!rendered.contains(&format!("0.0.0.0 {first_truncated}\n")));
+    assert!(rendered.contains("0.0.0.0 dns.google\n"));
+    assert!(rendered.contains(":: dns.google\n"));
+}
