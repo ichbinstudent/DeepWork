@@ -101,6 +101,18 @@ impl TestHarness {
         }
     }
 
+    /// Harness with an immediate no-op DNS lookup and zero deferral deadline,
+    /// suitable for synchronous hosts-caching tests.
+    fn immediate(name: &str) -> Self {
+        Self::new(
+            name,
+            Arc::new(|_| vec![]),
+            1,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+    }
+
     fn hosts_text(&self) -> String {
         fs::read_to_string(&self.hosts).unwrap_or_default()
     }
@@ -127,6 +139,131 @@ fn plan_with_domains(domains: &[String]) -> Plan {
         priority: domains.to_vec(),
         ..Plan::default()
     }
+}
+
+fn plan_for(domains: &[&str], block_doh: bool) -> Plan {
+    let priority: Vec<String> = domains.iter().map(|d| (*d).to_string()).collect();
+    let set: BTreeSet<String> = priority.iter().cloned().collect();
+    Plan {
+        domains: set,
+        priority,
+        block_doh,
+        ..Plan::default()
+    }
+}
+
+#[test]
+fn steady_state_skips_unchanged_hosts_reads() {
+    let mut h = TestHarness::immediate("steady-state");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    let plan = plan_for(&["example.com"], true);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    assert!(h.enforcer.cached_section.is_some());
+    assert!(h.enforcer.last_hosts_stat.is_some());
+    let written = h.hosts_text();
+    assert!(written.contains("0.0.0.0 example.com\n"));
+    assert!(written.contains("0.0.0.0 dns.google\n"));
+
+    // On Unix, removing read permission leaves (len, mtime, ino) unchanged;
+    // succeeding proves sync_hosts(false) skipped fs::read via the stat check.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    assert!(!h.enforcer.sync_hosts(false).unwrap());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn external_edit_and_deletion_are_recovered() {
+    let mut h = TestHarness::immediate("external-edit");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    let plan = plan_for(&["example.com"], false);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+
+    // Externally strip our section from the hosts file.
+    fs::write(&h.hosts, "127.0.0.1 localhost\n10.0.0.1 nas\n").unwrap();
+    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
+    let restored = h.hosts_text();
+    assert!(restored.contains("10.0.0.1 nas\n"));
+    assert!(restored.contains("0.0.0.0 example.com\n"));
+
+    // Externally delete the hosts file; stat miss falls back to full sync.
+    fs::remove_file(&h.hosts).unwrap();
+    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 3);
+    assert!(h.hosts_text().contains("0.0.0.0 example.com\n"));
+}
+
+#[test]
+fn plan_change_rebuilds_cache_and_updates_hosts() {
+    let mut h = TestHarness::immediate("plan-change");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    h.enforcer.apply(&plan_for(&["a.com"], false));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    let content = h.hosts_text();
+    assert!(content.contains("0.0.0.0 a.com\n"));
+    assert!(!content.contains("0.0.0.0 dns.google\n"));
+
+    h.enforcer.apply(&plan_for(&["b.com"], true));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
+    let content = h.hosts_text();
+    assert!(!content.contains("0.0.0.0 a.com\n"));
+    assert!(content.contains("0.0.0.0 b.com\n"));
+    assert!(content.contains("0.0.0.0 dns.google\n"));
+}
+
+#[test]
+fn cleanup_clears_cache_and_strips_section() {
+    let mut h = TestHarness::immediate("cleanup");
+    let base = "127.0.0.1 localhost\n";
+    fs::write(&h.hosts, base).unwrap();
+
+    let plan = plan_for(&["example.com"], true);
+    h.enforcer.apply(&plan);
+    assert!(hosts::has_section(&h.hosts_text()));
+    assert!(h.enforcer.cached_section.is_some());
+    assert!(h.enforcer.last_hosts_stat.is_some());
+
+    h.enforcer.cleanup().unwrap();
+    assert!(h.enforcer.cached_section.is_none());
+    assert!(h.enforcer.last_hosts_stat.is_none());
+    assert_eq!(h.hosts_text(), base);
+
+    // Re-applying the same plan after cleanup rebuilds and rewrites immediately.
+    h.enforcer.apply(&plan);
+    assert!(hosts::has_section(&h.hosts_text()));
+}
+
+#[test]
+fn idle_plan_preserves_non_utf8_hosts_and_caches_stat() {
+    let mut h = TestHarness::immediate("idle");
+    let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9 # Latin-1\n";
+    fs::write(&h.hosts, original).unwrap();
+
+    h.enforcer.apply(&Plan::default());
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&h.hosts).unwrap(), original);
+    assert!(h.enforcer.last_hosts_stat.is_some());
+    assert!(!h.enforcer.sync_hosts(false).unwrap());
 }
 
 /// Simple latch to hold mock DNS lookups until a test releases them.
