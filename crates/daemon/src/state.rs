@@ -3,6 +3,7 @@
 //! No I/O happens here; `tick` returns a [`Plan`] that the enforcer applies.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use deepwork_core::format_time;
 use deepwork_core::model::{
@@ -25,6 +26,9 @@ const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 const MAX_EVENTS: usize = 200;
 /// More blocks than anyone needs; keeps the state file bounded.
 const MAX_BLOCKS: usize = 500;
+/// Upper limit on websites across all blocks combined; keeps the state file
+/// and generated `/etc/hosts` bounded.
+pub(crate) const MAX_TOTAL_WEBSITES: usize = 50_000;
 /// How long an unlock lasts for a block that isn't running (protected only).
 const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 /// Wrong passwords for a block in a row before the service makes everyone
@@ -74,7 +78,7 @@ pub struct Plan {
     pub domains: BTreeSet<String>,
     /// `domains`, most important first: websites of locked blocks in the
     /// order they were locked, then the rest. Where only some fit (subdomains
-    /// in the hosts file, Chromium's 1000-entry blocklist) the first ones
+    /// in the hosts file, browser 1000-entry blocklists) the first ones
     /// win, so adding websites to a locked block, which is allowed, can't
     /// push out ones it already blocked.
     pub priority: Vec<String>,
@@ -100,8 +104,13 @@ pub struct Daemon {
     events: VecDeque<Event>,
     next_seq: u64,
     was_enforcing: HashSet<String>,
+    was_locked: HashSet<String>,
     was_frozen: bool,
     was_hardcore: bool,
+    cached_plan: Option<Arc<Plan>>,
+    plan_dirty: bool,
+    #[allow(dead_code)]
+    plan_generation: u64,
     /// The time zone of the last tick; schedules follow the system's.
     zone: Option<TimeZone>,
     /// Reported by the enforcer after each tick.
@@ -169,8 +178,12 @@ impl Daemon {
             events: VecDeque::new(),
             next_seq: 1,
             was_enforcing: HashSet::new(),
+            was_locked: HashSet::new(),
             was_frozen: false,
             was_hardcore: false,
+            cached_plan: None,
+            plan_dirty: true,
+            plan_generation: 0,
             zone: None,
             net: NetStatus::default(),
             hardcore: HardcoreStatus::default(),
@@ -223,7 +236,7 @@ impl Daemon {
 
     /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
     /// the last tick according to the wall clock and the monotonic clock.
-    pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Plan {
+    pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
         self.adjust_for_clock_jump(now, wall_dt, mono_dt);
         self.follow_zone(now);
         self.advance_blocks(now);
@@ -278,6 +291,7 @@ impl Daemon {
             }
             self.dirty = true;
             self.bump_config_version();
+            self.plan_dirty = true;
             self.push_event(
                 now,
                 "clock",
@@ -327,33 +341,20 @@ impl Daemon {
         }
     }
 
-    fn build_plan(&mut self, now: f64) -> Plan {
-        let mut plan = Plan::default();
+    fn build_plan(&mut self, now: f64) -> Arc<Plan> {
         let mut enforcing_now = HashSet::new();
+        let mut locked_now = HashSet::new();
         let mut transitions = Vec::new();
         let mut hardcore_wanted: f64 = 0.0;
         for b in &self.p.blocks {
             if let Some(until) = b.hardcore_until(now) {
                 hardcore_wanted = hardcore_wanted.max(until);
             }
-            let enforcing = b.enforcing(now);
-            if enforcing {
-                if b.config.lock == LockKind::Hardcore {
-                    plan.block_tunnels = true;
-                }
+            if b.locked(now, &self.boot_id) {
+                locked_now.insert(b.id.clone());
+            }
+            if b.enforcing(now) {
                 enforcing_now.insert(b.id.clone());
-                plan.domains.extend(b.config.effective_websites());
-                plan.apps.block.extend(
-                    b.config
-                        .effective_apps()
-                        .into_iter()
-                        .map(|a| (a, b.config.name.clone())),
-                );
-                if let Some(allowed) = b.config.allowed_apps() {
-                    plan.apps
-                        .allow_only
-                        .push((allowed.to_vec(), b.config.name.clone()));
-                }
                 if !self.was_enforcing.contains(&b.id) {
                     transitions.push((true, b.config.name.clone()));
                 }
@@ -378,21 +379,10 @@ impl Daemon {
                 );
             }
         }
-        self.was_enforcing = enforcing_now;
 
-        self.order_locked_sites(now);
-        plan.priority = plan.domains.iter().cloned().collect();
-        // Stable: the rest stays in alphabetical order.
-        plan.priority
-            .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
-        plan.hardcore_until = self.hardcore_cap(now, hardcore_wanted);
-
-        plan.frozen = self.p.frozen_until > now;
-        // Hardcore blocks always get the network protections.
-        let websites = !plan.domains.is_empty();
-        plan.block_doh = (self.p.settings.block_doh || plan.block_tunnels) && websites;
-        plan.https_filter = (self.p.settings.https_filter || plan.block_tunnels) && websites;
-        if self.was_frozen && !plan.frozen {
+        let hardcore_until = self.hardcore_cap(now, hardcore_wanted);
+        let frozen = self.p.frozen_until > now;
+        if self.was_frozen && !frozen {
             self.push_event(
                 now,
                 "thawed",
@@ -400,7 +390,102 @@ impl Daemon {
                 "Your computer is unlocked again.".into(),
             );
         }
-        self.was_frozen = plan.frozen;
+
+        let needs_rebuild = self.plan_dirty
+            || enforcing_now != self.was_enforcing
+            || locked_now != self.was_locked
+            || frozen != self.was_frozen
+            || self
+                .cached_plan
+                .as_ref()
+                .is_none_or(|p| p.hardcore_until != hardcore_until);
+
+        self.was_enforcing = enforcing_now;
+        self.was_locked = locked_now;
+        self.was_frozen = frozen;
+
+        if !needs_rebuild && let Some(cached) = &self.cached_plan {
+            return Arc::clone(cached);
+        }
+
+        let mut plan = Plan::default();
+        {
+            let Persisted {
+                blocks,
+                lock_order,
+                next_lock_order,
+                ..
+            } = &mut self.p;
+            let mut locked_sites: HashSet<&str> = HashSet::new();
+            let mut new_locked: Vec<&str> = Vec::new();
+            for b in blocks.iter() {
+                let enforcing = self.was_enforcing.contains(&b.id);
+                let locked = self.was_locked.contains(&b.id);
+                if enforcing {
+                    if b.config.lock == LockKind::Hardcore {
+                        plan.block_tunnels = true;
+                    }
+                    plan.apps.block.extend(
+                        b.config
+                            .effective_apps()
+                            .into_iter()
+                            .map(|a| (a, b.config.name.clone())),
+                    );
+                    if let Some(allowed) = b.config.allowed_apps() {
+                        plan.apps
+                            .allow_only
+                            .push((allowed.to_vec(), b.config.name.clone()));
+                    }
+                }
+                if enforcing || locked {
+                    new_locked.clear();
+                    visit_effective_websites(&b.config, |site| {
+                        if enforcing && !plan.domains.contains(site) {
+                            plan.domains.insert(site.to_string());
+                        }
+                        if locked {
+                            if !lock_order.contains_key(site) {
+                                new_locked.push(site);
+                            }
+                            locked_sites.insert(site);
+                        }
+                    });
+                    if !new_locked.is_empty() {
+                        new_locked.sort_unstable();
+                        new_locked.dedup();
+                        for site in &new_locked {
+                            lock_order.insert((*site).to_string(), *next_lock_order);
+                            *next_lock_order += 1;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+            let before = lock_order.len();
+            lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
+            if lock_order.len() != before {
+                self.dirty = true;
+            }
+            if lock_order.is_empty() {
+                *next_lock_order = 0;
+            }
+        }
+
+        plan.priority = plan.domains.iter().cloned().collect();
+        // Stable: the rest stays in alphabetical order.
+        plan.priority
+            .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+        plan.hardcore_until = hardcore_until;
+        plan.frozen = frozen;
+        // Hardcore blocks always get the network protections.
+        let websites = !plan.domains.is_empty();
+        plan.block_doh = (self.p.settings.block_doh || plan.block_tunnels) && websites;
+        plan.https_filter = (self.p.settings.https_filter || plan.block_tunnels) && websites;
+
+        let plan = Arc::new(plan);
+        self.cached_plan = Some(Arc::clone(&plan));
+        self.plan_dirty = false;
+        self.plan_generation += 1;
         plan
     }
 
@@ -514,31 +599,42 @@ impl Daemon {
     /// isn't running too: websites added to it then must still go behind
     /// the ones it had.
     fn order_locked_sites(&mut self, now: f64) {
-        let mut locked_sites = BTreeSet::new();
-        for b in &self.p.blocks {
+        let Persisted {
+            blocks,
+            lock_order,
+            next_lock_order,
+            ..
+        } = &mut self.p;
+        let mut locked_sites: HashSet<&str> = HashSet::new();
+        let mut new_locked: Vec<&str> = Vec::new();
+        for b in blocks.iter() {
             if !b.locked(now, &self.boot_id) {
                 continue;
             }
-            for site in b.config.effective_websites() {
-                if !self.p.lock_order.contains_key(&site) {
-                    self.p
-                        .lock_order
-                        .insert(site.clone(), self.p.next_lock_order);
-                    self.p.next_lock_order += 1;
-                    self.dirty = true;
+            new_locked.clear();
+            visit_effective_websites(&b.config, |site| {
+                if !lock_order.contains_key(site) {
+                    new_locked.push(site);
                 }
                 locked_sites.insert(site);
+            });
+            if !new_locked.is_empty() {
+                new_locked.sort_unstable();
+                new_locked.dedup();
+                for site in &new_locked {
+                    lock_order.insert((*site).to_string(), *next_lock_order);
+                    *next_lock_order += 1;
+                    self.dirty = true;
+                }
             }
         }
-        let before = self.p.lock_order.len();
-        self.p
-            .lock_order
-            .retain(|site, _| locked_sites.contains(site));
-        if self.p.lock_order.len() != before {
+        let before = lock_order.len();
+        lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
+        if lock_order.len() != before {
             self.dirty = true;
         }
-        if self.p.lock_order.is_empty() {
-            self.p.next_lock_order = 0;
+        if lock_order.is_empty() {
+            *next_lock_order = 0;
         }
     }
 
@@ -574,6 +670,7 @@ impl Daemon {
                 kept = true;
             }
         }
+        self.plan_dirty = true;
         if kept {
             self.dirty = true;
             self.push_event(
@@ -850,11 +947,43 @@ impl Daemon {
         Ok(())
     }
 
+    fn check_total_websites(&self, id: Option<&str>, new_count: usize) -> R<()> {
+        if let Some(id) = id {
+            let Some(old) = self.p.blocks.iter().find(|b| b.id == id) else {
+                return Ok(());
+            };
+            // Never block updates that keep or reduce a block's website count,
+            // e.g. on an existing state file that already exceeds the cap.
+            if new_count <= old.config.websites.len() {
+                return Ok(());
+            }
+        } else if new_count == 0 {
+            return Ok(());
+        }
+        let other: usize = self
+            .p
+            .blocks
+            .iter()
+            .filter(|b| Some(b.id.as_str()) != id)
+            .map(|b| b.config.websites.len())
+            .sum();
+        let total = other.saturating_add(new_count);
+        if total > MAX_TOTAL_WEBSITES {
+            return Err(format!(
+                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                 (this would bring the total to {total})"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn create(&mut self, config: BlockConfig, password: Option<String>, now: f64) -> R<String> {
         if self.p.blocks.len() >= MAX_BLOCKS {
             return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
         let config = validate_config(config).map_err(|e| e.0)?;
+        self.check_total_websites(None, config.websites.len())?;
         check_protection(&config, now)?;
         self.check_supported(&config, None, None)?;
         self.check_hardcore(None, &config)?;
@@ -880,6 +1009,7 @@ impl Daemon {
         self.p.blocks.push(b);
         self.block_counts.insert(id.clone(), counts);
         self.bump_config_version();
+        self.plan_dirty = true;
         Ok(id)
     }
 
@@ -892,6 +1022,7 @@ impl Daemon {
     ) -> R<()> {
         let boot = self.boot_id.clone();
         let new = validate_config(config).map_err(|e| e.0)?;
+        self.check_total_websites(Some(id), new.websites.len())?;
         check_protection(&new, now)?;
         // Websites this adds to a locked block go behind the ones it has,
         // even before the next tick.
@@ -966,6 +1097,7 @@ impl Daemon {
         b.config = new;
         self.block_counts.insert(id.to_string(), counts);
         self.bump_config_version();
+        self.plan_dirty = true;
         Ok(())
     }
 
@@ -986,6 +1118,7 @@ impl Daemon {
         self.challenges.remove(id);
         self.guesses.remove(id);
         self.bump_config_version();
+        self.plan_dirty = true;
         Ok(())
     }
 
@@ -1208,6 +1341,7 @@ impl Daemon {
         }
         self.p.settings = settings;
         self.bump_config_version();
+        self.plan_dirty = true;
         Ok(())
     }
 
@@ -1222,6 +1356,7 @@ impl Daemon {
             return Err("Freeze for between 1 minute and 12 hours".into());
         }
         self.p.frozen_until = self.p.frozen_until.max(now + minutes as f64 * 60.0);
+        self.plan_dirty = true;
         self.push_event(
             now,
             "frozen",
@@ -1229,6 +1364,19 @@ impl Daemon {
             "Your computer will stay locked until the timer ends.".into(),
         );
         Ok(())
+    }
+}
+
+/// Iterate a block's own websites and those of its effective filter lists
+/// without allocating an intermediate `BTreeSet<String>`.
+fn visit_effective_websites<'a>(cfg: &'a BlockConfig, mut f: impl FnMut(&'a str)) {
+    for w in &cfg.websites {
+        f(w.as_str());
+    }
+    for l in cfg.effective_lists() {
+        for &w in l.websites {
+            f(w);
+        }
     }
 }
 

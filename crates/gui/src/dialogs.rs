@@ -8,6 +8,7 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_duration, format_time};
 
+use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::window::Ctx;
 
@@ -71,15 +72,13 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let title = if extending { "Add time" } else { "Start block" };
     let content = vbox(18);
 
-    let heading = gtk::Label::builder()
-        .label(if extending {
-            format!("Keep “{}” on for longer", block.config.name)
-        } else {
-            format!("How long should “{}” run?", block.config.name)
-        })
-        .wrap(true)
-        .css_classes(["title-4"])
-        .build();
+    let prompt = if extending {
+        format!("Keep “{}” on for longer", block.config.name)
+    } else {
+        format!("How long should “{}” run?", block.config.name)
+    };
+    let heading = a11y::heading_label(&prompt, 2, "title-4");
+    heading.set_wrap(true);
     content.append(&heading);
 
     let big = gtk::Label::builder().css_classes(["duration-big"]).build();
@@ -741,7 +740,7 @@ fn app_list(
                 .build(),
         ));
     }
-    let query = Rc::new(RefCell::new(String::new()));
+    let query = Rc::new(RefCell::new(search.text().to_lowercase()));
     {
         let (q, names) = (query.clone(), names.clone());
         list.set_filter_func(move |row| {
@@ -774,11 +773,32 @@ fn app_list(
         .upcast()
 }
 
+fn loading_view(label: &str) -> gtk::Widget {
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .vexpand(true)
+        .build();
+    let spinner = adw::Spinner::new();
+    spinner.set_width_request(32);
+    spinner.set_height_request(32);
+    content.append(&spinner);
+    content.append(
+        &gtk::Label::builder()
+            .label(label)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    content.upcast()
+}
+
 fn glib_escape(s: &str) -> String {
     gtk::glib::markup_escape_text(s).to_string()
 }
 
-pub fn choose_app(ctx: &Rc<Ctx>, on_pick: impl Fn(&AppEntry) + 'static) {
+pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEntry) + 'static) {
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search apps")
         .hexpand(true)
@@ -796,20 +816,97 @@ pub fn choose_app(ctx: &Rc<Ctx>, on_pick: impl Fn(&AppEntry) + 'static) {
             dialog.close();
         })
     };
-    let installed = apps::installed();
-    let running = apps::running();
-    stack.add_titled_with_icon(
-        &app_list(&installed, pick.clone(), &search),
-        Some("installed"),
-        "Installed",
-        "view-app-grid-symbolic",
-    );
-    stack.add_titled_with_icon(
-        &app_list(&running, pick, &search),
-        Some("running"),
-        "Running",
-        "media-playback-start-symbolic",
-    );
+
+    let running_bin = adw::Bin::builder()
+        .vexpand(true)
+        .child(&loading_view("Loading running apps…"))
+        .build();
+
+    if !installed.is_empty() || apps::is_installed_cached() {
+        stack.add_titled_with_icon(
+            &app_list(installed, pick.clone(), &search),
+            Some("installed"),
+            "Installed",
+            "view-app-grid-symbolic",
+        );
+        stack.add_titled_with_icon(
+            &running_bin,
+            Some("running"),
+            "Running",
+            "media-playback-start-symbolic",
+        );
+
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(apps::scan_running());
+        });
+        let installed_owned = installed.to_vec();
+        let dialog_weak = dialog.downgrade();
+        let running_weak = running_bin.downgrade();
+        let search_weak = search.downgrade();
+        gtk::glib::spawn_future_local(async move {
+            let Ok(scanned) = rx.recv().await else {
+                return;
+            };
+            if dialog_weak.upgrade().is_none() {
+                return;
+            }
+            let (Some(running_bin), Some(search)) = (running_weak.upgrade(), search_weak.upgrade())
+            else {
+                return;
+            };
+            let running = apps::resolve_running(scanned, &installed_owned);
+            running_bin.set_child(Some(&app_list(&running, pick, &search)));
+        });
+    } else {
+        // Picker opened before startup preloading finished: load both off the UI thread.
+        let installed_bin = adw::Bin::builder()
+            .vexpand(true)
+            .child(&loading_view("Loading installed apps…"))
+            .build();
+        stack.add_titled_with_icon(
+            &installed_bin,
+            Some("installed"),
+            "Installed",
+            "view-app-grid-symbolic",
+        );
+        stack.add_titled_with_icon(
+            &running_bin,
+            Some("running"),
+            "Running",
+            "media-playback-start-symbolic",
+        );
+
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let installed = apps::scan_installed();
+            let running = apps::scan_running();
+            let _ = tx.send_blocking((installed, running));
+        });
+        let dialog_weak = dialog.downgrade();
+        let installed_weak = installed_bin.downgrade();
+        let running_weak = running_bin.downgrade();
+        let search_weak = search.downgrade();
+        gtk::glib::spawn_future_local(async move {
+            let Ok((scanned_installed, scanned_running)) = rx.recv().await else {
+                return;
+            };
+            if dialog_weak.upgrade().is_none() {
+                return;
+            }
+            let (Some(installed_bin), Some(running_bin), Some(search)) = (
+                installed_weak.upgrade(),
+                running_weak.upgrade(),
+                search_weak.upgrade(),
+            ) else {
+                return;
+            };
+            let resolved_installed = apps::resolve_installed(scanned_installed);
+            installed_bin.set_child(Some(&app_list(&resolved_installed, pick.clone(), &search)));
+            let resolved_running = apps::resolve_running(scanned_running, &resolved_installed);
+            running_bin.set_child(Some(&app_list(&resolved_running, pick, &search)));
+        });
+    }
 
     let switcher = adw::ViewSwitcher::builder()
         .stack(&stack)
