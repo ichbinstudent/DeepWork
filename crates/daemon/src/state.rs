@@ -1335,9 +1335,7 @@ impl Daemon {
         b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
         b.rt.unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
-        if b.rt.lock_boot_id.is_empty() {
-            b.rt.lock_boot_id = boot;
-        }
+        b.rt.lock_boot_id = boot;
         Ok(())
     }
 
