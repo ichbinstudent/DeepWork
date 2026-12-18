@@ -31,19 +31,21 @@ impl Ctx {
         self.toasts.add_toast(t);
     }
 
-    /// Show an error as a toast; refresh state on success.
-    pub fn act<T>(&self, r: client::Result<T>) -> Option<T> {
-        match r {
-            Ok(v) => {
-                self.store.refresh();
-                Some(v)
-            }
+    /// Run a daemon request on the background worker, refresh state, show any
+    /// error as a toast, and run `on_done` on the GTK main thread.
+    pub fn act<T: Send + 'static>(
+        self: &Rc<Self>,
+        op: impl FnOnce(&client::Client) -> client::Result<T> + Send + 'static,
+        on_done: impl FnOnce(Option<T>) + 'static,
+    ) {
+        let ctx = self.clone();
+        self.store.run_and_refresh(op, move |r| match r {
+            Ok(v) => on_done(Some(v)),
             Err(e) => {
-                self.toast(&e.to_string());
-                self.store.refresh();
-                None
+                ctx.toast(&e.to_string());
+                on_done(None);
             }
-        }
+        });
     }
 
     /// Switch to a sidebar page by name.
@@ -141,10 +143,39 @@ fn offline_page(store: &Rc<Store>) -> gtk::Widget {
         .vexpand(true)
         .build();
     let s = store.clone();
-    retry.connect_clicked(move |_| s.refresh());
+    retry.connect_clicked(move |btn| {
+        btn.set_sensitive(false);
+        let btn = btn.clone();
+        s.refresh_then(move || btn.set_sensitive(true));
+    });
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     tv.set_content(Some(&status));
+    tv.upcast()
+}
+
+fn loading_page() -> gtk::Widget {
+    let spinner = adw::Spinner::builder()
+        .width_request(32)
+        .height_request(32)
+        .halign(gtk::Align::Center)
+        .build();
+    let label = gtk::Label::builder()
+        .label("Connecting to DeepWork service…")
+        .css_classes(["dim-label"])
+        .build();
+    let inner = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .vexpand(true)
+        .build();
+    inner.append(&spinner);
+    inner.append(&label);
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&adw::HeaderBar::new());
+    tv.set_content(Some(&inner));
     tv.upcast()
 }
 
@@ -275,6 +306,7 @@ pub fn build(
     let top = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
+    top.add_named(&loading_page(), Some("loading"));
     top.add_named(&split, Some("main"));
     top.add_named(&offline_page(&store), Some("offline"));
     // App and service from different versions (e.g. the app was open during
@@ -301,6 +333,12 @@ pub fn build(
         let list = list.clone();
         let mismatch = mismatch.clone();
         move || {
+            if !store.loaded() {
+                top.set_visible_child_name("loading");
+                service_dot.remove_css_class("offline");
+                service_label.set_label("Connecting…");
+                return;
+            }
             let online = store.online();
             top.set_visible_child_name(if online { "main" } else { "offline" });
             if online {
@@ -387,17 +425,16 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
             (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b),
             (Ok("unlock"), Some(b)) => crate::dialogs::unlock(&ctx2, &b),
             (Ok("apps"), _) => {
-                for (kind, apps) in [
-                    ("installed", crate::apps::installed()),
-                    ("running", crate::apps::running()),
-                ] {
+                let installed = crate::apps::installed();
+                let running = crate::apps::running(&installed);
+                for (kind, apps) in [("installed", &installed), ("running", &running)] {
                     let list: Vec<String> = apps
                         .iter()
                         .map(|a| format!("{} [{}]", a.name, a.detail))
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
-                crate::dialogs::choose_app(&ctx2, |_| {});
+                crate::dialogs::choose_app(&ctx2, &installed, |_| {});
             }
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})

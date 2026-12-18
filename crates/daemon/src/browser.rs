@@ -42,6 +42,11 @@ pub struct Layout {
 /// Chromium reads at most this many entries of `URLBlocklist`.
 pub const CHROMIUM_MAX_ENTRIES: usize = 1000;
 
+/// Maximum number of domains written to Firefox's `WebsiteFilter.Block`
+/// (each domain adds two wildcard rules). Matches [`CHROMIUM_MAX_ENTRIES`];
+/// the hosts file still covers the rest.
+pub const FIREFOX_MAX_ENTRIES: usize = CHROMIUM_MAX_ENTRIES;
+
 /// The policy for `domains`, which come most important first: Chromium
 /// ignores entries beyond [`CHROMIUM_MAX_ENTRIES`], so domains added later
 /// can't push out those that were blocked already. The hosts file still
@@ -85,7 +90,11 @@ pub fn firefox_policy(current: &Value, original: &Value, domains: &[String]) -> 
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for d in domains.iter().collect::<BTreeSet<_>>() {
+        for d in domains
+            .iter()
+            .take(FIREFOX_MAX_ENTRIES)
+            .collect::<BTreeSet<_>>()
+        {
             block.push(json!(format!("*://{d}/*")));
             block.push(json!(format!("*://*.{d}/*")));
         }
