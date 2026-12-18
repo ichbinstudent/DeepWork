@@ -155,6 +155,9 @@ pub struct BlockStatus {
     pub window_start: Option<f64>,
     pub window_end: Option<f64>,
     pub pause_until: f64,
+    /// Cooldown deadline before another break may start (0 = none).
+    #[serde(default)]
+    pub break_cooldown_until: f64,
     /// `(on_break, seconds_until_switch)` for pomodoro blocks.
     pub pomodoro: Option<(bool, f64)>,
     pub allowance_left: f64,
