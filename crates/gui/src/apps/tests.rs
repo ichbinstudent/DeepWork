@@ -1,10 +1,15 @@
 use super::*;
 
 fn sample(name: &str, rule: &str) -> AppEntry {
+    sample_with_allow(name, rule, None)
+}
+
+fn sample_with_allow(name: &str, rule: &str, allow_path: Option<&str>) -> AppEntry {
     AppEntry {
         name: name.to_string(),
         icon: gio::Icon::for_string("application-x-executable").ok(),
         rules: vec![rule.to_string()],
+        allow_path: allow_path.map(str::to_string),
         detail: rule.to_string(),
     }
 }
@@ -19,18 +24,21 @@ fn resolve_installed_sorts_case_insensitively() {
                 name: "zed".into(),
                 icon: None,
                 rules: vec!["dev.zed.Zed".into()],
+                allow_path: None,
                 detail: "dev.zed.Zed".into(),
             },
             CachedApp {
                 name: "Alacritty".into(),
                 icon: Some("utilities-terminal".into()),
                 rules: vec!["Alacritty".into()],
+                allow_path: Some("/usr/bin/alacritty".into()),
                 detail: "Alacritty".into(),
             },
             CachedApp {
                 name: "firefox".into(),
                 icon: None,
                 rules: vec!["firefox".into()],
+                allow_path: Some("/usr/lib/firefox/firefox".into()),
                 detail: "firefox".into(),
             },
         ];
@@ -38,6 +46,8 @@ fn resolve_installed_sorts_case_insensitively() {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["Alacritty", "firefox", "zed"]);
         assert!(entries[0].icon.is_some());
+        assert_eq!(entries[0].allow_path.as_deref(), Some("/usr/bin/alacritty"));
+        assert_eq!(entries[2].allow_path, None);
     }
 }
 
@@ -53,4 +63,25 @@ fn describe_rule_matches_installed_case_insensitively() {
     let (name, icon) = describe_rule("ORG.MOZILLA.FIREFOX", &installed);
     assert_eq!(name, "Firefox");
     assert!(icon.is_some());
+}
+
+#[test]
+fn describe_rule_matches_allow_path_when_set() {
+    let installed = vec![
+        sample_with_allow(
+            "Firefox",
+            "org.mozilla.firefox",
+            Some("/usr/lib/firefox/firefox"),
+        ),
+        sample_with_allow("Flatpak App", "com.example.flatpak", None),
+    ];
+
+    let (name, icon) = describe_rule("/usr/lib/firefox/firefox", &installed);
+    assert_eq!(name, "Firefox");
+    assert!(icon.is_some());
+
+    // Unmatched canonical path falls back to the raw rule without an icon.
+    let (fallback_name, fallback_icon) = describe_rule("/usr/bin/other", &installed);
+    assert_eq!(fallback_name, "/usr/bin/other");
+    assert!(fallback_icon.is_none());
 }
