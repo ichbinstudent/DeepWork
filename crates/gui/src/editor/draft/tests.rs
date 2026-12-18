@@ -78,6 +78,61 @@ fn locked_website_drafts_keep_original_sites_and_reject_invalid_batches() {
 }
 
 #[test]
+fn schedule_range_editor_validates_and_normalizes_ranges() {
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
+    assert!(draft.add_schedule_ranges(&[], 540, 1020).is_err());
+    assert!(draft.add_schedule_ranges(&[0], 1020, 1020).is_err());
+    assert!(draft.add_schedule_ranges(&[0], 1080, 1020).is_err());
+
+    let merged = draft.add_schedule_ranges(&[0, 1], 540, 720).unwrap();
+    assert_eq!(merged, vec![[540, 720], [1440 + 540, 1440 + 720]]);
+    // Overlapping range merges cleanly.
+    let merged = draft.add_schedule_ranges(&[0], 660, 1020).unwrap();
+    assert_eq!(merged, vec![[540, 1020], [1440 + 540, 1440 + 720]]);
+
+    let reduced = draft.remove_schedule_range([540, 1020]);
+    assert_eq!(reduced, vec![[1440 + 540, 1440 + 720]]);
+}
+
+#[test]
+fn locked_schedule_preserves_original_ranges_on_removal() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            schedule_enabled: true,
+            schedule: vec![[540, 720]], // Mon 09:00–12:00
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(draft.range_lock_state([540, 720]), RangeLockState::Locked);
+    assert_eq!(
+        draft.range_lock_state([720, 1020]),
+        RangeLockState::Unlocked
+    );
+
+    // Extending Mon 09:00–12:00 to 09:00–17:00 makes the combined range partially locked.
+    let merged = draft.add_schedule_ranges(&[0], 720, 1020).unwrap();
+    assert_eq!(merged, vec![[540, 1020]]);
+    assert_eq!(
+        draft.range_lock_state([540, 1020]),
+        RangeLockState::PartiallyLocked
+    );
+
+    // Removing the combined range trims back to the locked original range.
+    let reduced = draft.remove_schedule_range([540, 1020]);
+    assert_eq!(reduced, vec![[540, 720]]);
+
+    // Clearing via set_schedule still preserves locked original range.
+    assert_eq!(draft.set_schedule(vec![]), vec![[540, 720]]);
+}
+
+#[test]
+fn per_day_schedule_ranges_splits_midnight_spanning_ranges() {
+    let split = per_day_schedule_ranges(&[[1200, 1440 + 120]]);
+    assert_eq!(split, vec![(0, 1200, 1440), (1, 0, 120)]);
+}
+
+#[test]
 fn add_sites_deduplicates_preserves_order_and_rejects_invalid_atomically() {
     let mut draft = BlockDraft::new(
         BlockConfig {

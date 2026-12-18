@@ -1,13 +1,16 @@
 //! Request handling for one client connection. The transport (Unix socket,
 //! named pipe) comes from the platform, see [`crate::platform::serve`].
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
+use deepwork_core::model::{hash_password, pin_zone, system_zone, verify_password};
 use deepwork_core::protocol::{Request, Response};
 use serde::Deserialize;
 
-use crate::state::Daemon;
+use crate::state::{Daemon, UnlockStep};
 
 /// An entry of `allowed_users` in config.json: a Unix user id, or on
 /// Windows a full SID ("S-1-5-21-...").
@@ -20,7 +23,7 @@ pub enum UserId {
 
 /// Who is connecting, as the operating system reports it (never taken from
 /// anything the client sends).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Caller {
     /// root, SYSTEM or an elevated administrator.
     Admin,
@@ -114,13 +117,232 @@ fn send(writer: &mut impl Write, resp: &Response) -> bool {
     writer.write_all(&out).is_ok()
 }
 
+/// How many password-hashing requests one caller may burst before throttling.
+const HASH_BURST: u32 = 5;
+/// Refill interval per password-hashing token for a caller.
+const HASH_REFILL_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum tracked caller buckets before pruning idle full entries.
+const MAX_HASH_BUCKETS: usize = 256;
+
+struct HashBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// Per-caller token bucket limiting how fast a single caller can trigger
+/// expensive PBKDF2 password hashing on `CreateBlock` / `UpdateBlock`.
+pub struct HashRateLimiter {
+    burst: f64,
+    refill_per_sec: f64,
+    buckets: Mutex<HashMap<Caller, HashBucket>>,
+}
+
+impl HashRateLimiter {
+    pub fn new(burst: u32, refill_interval: Duration) -> Self {
+        Self {
+            burst: burst as f64,
+            refill_per_sec: 1.0 / refill_interval.as_secs_f64(),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn check(&self, caller: &Caller) -> bool {
+        self.check_at(caller, Instant::now())
+    }
+
+    pub fn check_at(&self, caller: &Caller, now: Instant) -> bool {
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if buckets.len() >= MAX_HASH_BUCKETS {
+            let burst = self.burst;
+            let rate = self.refill_per_sec;
+            buckets.retain(|_, b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                (b.tokens + elapsed * rate) < burst
+            });
+        }
+        let bucket = buckets.entry(caller.clone()).or_insert(HashBucket {
+            tokens: self.burst,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
+        bucket.last = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn hash_limiter() -> &'static HashRateLimiter {
+    static LIMITER: OnceLock<HashRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL))
+}
+
+struct VerifyGuard<'a> {
+    daemon: &'a RwLock<Daemon>,
+    id: String,
+    active: bool,
+}
+
+impl<'a> VerifyGuard<'a> {
+    fn new(daemon: &'a RwLock<Daemon>, id: String) -> Self {
+        Self {
+            daemon,
+            id,
+            active: true,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for VerifyGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.daemon
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel_password_unlock(&self.id);
+        }
+    }
+}
+
+fn dispatch_request(
+    req: Request,
+    daemon: &RwLock<Daemon>,
+    caller: Option<&Caller>,
+    limiter: &HashRateLimiter,
+) -> Response {
+    if matches!(req, Request::Ping) {
+        return Response::ok(deepwork_core::VERSION);
+    }
+
+    let now = deepwork_core::now();
+
+    if matches!(
+        req,
+        Request::Status | Request::Events { .. } | Request::Stats { .. }
+    ) {
+        let zone = system_zone();
+        pin_zone(zone.clone());
+        {
+            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+            if !d.needs_zone_update(&zone, now) {
+                return d
+                    .handle_read(&req, now)
+                    .expect("read-only request handled under read lock");
+            }
+        }
+        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+        d.follow_zone_with(zone, now);
+        return d
+            .handle_read(&req, now)
+            .expect("read-only request handled under write lock");
+    }
+
+    match req {
+        Request::CreateBlock { config, password } => {
+            let prehashed = match password.filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    if let Some(c) = caller
+                        && !limiter.check(c)
+                    {
+                        return Response::err("Too many password changes. Try again in a moment.");
+                    }
+                    Some(hash_password(&p))
+                }
+                None => None,
+            };
+            daemon
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle_prehashed(
+                    Request::CreateBlock {
+                        config,
+                        password: None,
+                    },
+                    prehashed,
+                    now,
+                )
+        }
+        Request::UpdateBlock {
+            id,
+            config,
+            password,
+        } => {
+            let prehashed = match password.filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    if let Some(c) = caller
+                        && !limiter.check(c)
+                    {
+                        return Response::err("Too many password changes. Try again in a moment.");
+                    }
+                    Some(hash_password(&p))
+                }
+                None => None,
+            };
+            daemon
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle_prehashed(
+                    Request::UpdateBlock {
+                        id,
+                        config,
+                        password: None,
+                    },
+                    prehashed,
+                    now,
+                )
+        }
+        Request::Unlock { id, response } => {
+            let step = daemon
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .begin_unlock(&id, &response, now);
+            match step {
+                UnlockStep::Done(resp) => resp,
+                UnlockStep::VerifyPassword { hash } => {
+                    let mut guard = VerifyGuard::new(daemon, id.clone());
+                    let matched = verify_password(&response, &hash);
+                    guard.defuse();
+                    daemon
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_password_unlock(&id, &hash, matched, deepwork_core::now())
+                }
+            }
+        }
+        other => daemon
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle_prehashed(other, None, now),
+    }
+}
+
 /// Answer newline-delimited JSON requests until the client disconnects.
 /// Callers that aren't permitted get one refusal and are disconnected.
 pub fn handle_conn(
     reader: impl Read,
-    mut writer: impl Write,
-    daemon: Arc<Mutex<Daemon>>,
+    writer: impl Write,
+    daemon: Arc<RwLock<Daemon>>,
+    caller: Option<Caller>,
     permitted: bool,
+) {
+    handle_conn_with_limiter(reader, writer, daemon, caller, permitted, hash_limiter());
+}
+
+fn handle_conn_with_limiter(
+    reader: impl Read,
+    mut writer: impl Write,
+    daemon: Arc<RwLock<Daemon>>,
+    caller: Option<Caller>,
+    permitted: bool,
+    limiter: &HashRateLimiter,
 ) {
     if !permitted {
         send(
@@ -152,13 +374,7 @@ pub fn handle_conn(
             continue;
         }
         let resp = match serde_json::from_str::<Request>(text) {
-            Ok(req) => {
-                let now = deepwork_core::now();
-                daemon
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .handle(req, now)
-            }
+            Ok(req) => dispatch_request(req, &daemon, caller.as_ref(), limiter),
             Err(e) => Response::err(format!("Bad request: {e}")),
         };
         if !send(&mut writer, &resp) {

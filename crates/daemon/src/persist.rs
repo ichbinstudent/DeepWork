@@ -4,10 +4,16 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::state::{Daemon, Persisted, STATE_FORMAT};
+
+/// Minimum interval between periodic saves when only `stats_dirty` is set.
+const STATS_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Bounded capacity for snapshots queued to the background persistence thread.
+const SAVE_CHANNEL_BOUND: usize = 2;
 
 /// The copy of the last state that loaded fine, taken at every start.
 fn backup(path: &Path) -> PathBuf {
@@ -72,27 +78,127 @@ fn check_format(path: &Path, state: Persisted) -> Result<Persisted, String> {
     Ok(state)
 }
 
+fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Option<Persisted> {
+    {
+        let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+        let due = if force {
+            d.dirty || d.stats_dirty
+        } else {
+            d.dirty || (d.stats_dirty && last_save.elapsed() > STATS_SAVE_INTERVAL)
+        };
+        if !due {
+            return None;
+        }
+    }
+    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+    let due = if force {
+        d.dirty || d.stats_dirty
+    } else {
+        d.dirty || (d.stats_dirty && last_save.elapsed() > STATS_SAVE_INTERVAL)
+    };
+    if !due {
+        return None;
+    }
+    let snapshot = d.p.clone();
+    // Requests can change state during the write. Leave their dirty flags alone.
+    d.dirty = false;
+    d.stats_dirty = false;
+    Some(snapshot)
+}
+
+fn write_snapshot(path: &Path, snapshot: &Persisted) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(snapshot)?;
+    crate::write_atomic(path, &bytes, 0o600)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_if_needed(
     path: &Path,
-    daemon: &Mutex<Daemon>,
+    daemon: &RwLock<Daemon>,
     last_save: &mut Instant,
 ) -> io::Result<()> {
-    let bytes = {
-        let mut daemon = daemon.lock().unwrap_or_else(|e| e.into_inner());
-        if !daemon.dirty && last_save.elapsed() <= Duration::from_secs(30) {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec_pretty(&daemon.p)?;
-        // Requests can change state during the write. Leave their dirty flag alone.
-        daemon.dirty = false;
-        bytes
+    let Some(snapshot) = take_snapshot(daemon, *last_save, false) else {
+        return Ok(());
     };
-    if let Err(e) = crate::write_atomic(path, &bytes, 0o600) {
-        daemon.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+    if let Err(e) = write_snapshot(path, &snapshot) {
+        daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
         return Err(e);
     }
     *last_save = Instant::now();
     Ok(())
+}
+
+/// Background persistence worker that serializes and atomically writes
+/// `Persisted` snapshots off the main enforcement loop and outside the daemon lock.
+pub struct Saver {
+    tx: Option<mpsc::SyncSender<Persisted>>,
+    handle: Option<thread::JoinHandle<()>>,
+    last_save: Instant,
+}
+
+impl Saver {
+    pub fn new(path: PathBuf, daemon: Arc<RwLock<Daemon>>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Persisted>(SAVE_CHANNEL_BOUND);
+        let handle = thread::Builder::new()
+            .name("deepwork-persist".into())
+            .spawn(move || {
+                while let Ok(mut snapshot) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        snapshot = newer;
+                    }
+                    if let Err(e) = write_snapshot(&path, &snapshot) {
+                        eprintln!("deepwork: cannot save state: {e}");
+                        daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
+                    }
+                }
+            })
+            .expect("spawn persistence thread");
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            last_save: Instant::now(),
+        }
+    }
+
+    pub fn save_if_needed(&mut self, daemon: &RwLock<Daemon>) {
+        let Some(snapshot) = take_snapshot(daemon, self.last_save, false) else {
+            return;
+        };
+        let sent = self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(snapshot).is_ok());
+        if sent {
+            self.last_save = Instant::now();
+        } else {
+            // Channel full (write in progress) or worker stopped: retry on next tick.
+            daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        }
+    }
+
+    /// Flush any pending dirty or stats-dirty state and wait for the background
+    /// persistence thread to finish writing before process exit.
+    pub fn flush(&mut self, daemon: &RwLock<Daemon>) {
+        if let Some(snapshot) = take_snapshot(daemon, self.last_save, true)
+            && let Some(tx) = &self.tx
+            && tx.send(snapshot).is_ok()
+        {
+            self.last_save = Instant::now();
+        }
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(test)]
