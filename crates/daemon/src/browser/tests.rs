@@ -30,16 +30,16 @@ fn firefox_merge_preserves_existing() {
 fn firefox_policies_are_restored_when_idle() {
     let root = std::env::temp_dir().join(format!("dw-firefox-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    let p = Policies {
-        layout: Layout {
+    let p = Policies::new(
+        Layout {
             chromium: &[],
             chromium_store: None,
             firefox: Some(("/etc/firefox/policies/policies.json", &[])),
         },
-        root: root.clone(),
-        state_dir: root.join("state"),
-        sandbox: true,
-    };
+        root.clone(),
+        root.join("state"),
+        true,
+    );
     fs::create_dir_all(&p.state_dir).unwrap();
     let file = root.join("etc/firefox/policies/policies.json");
     p.apply(&[]).unwrap();
@@ -123,16 +123,16 @@ fn chromium_keeps_the_first_domains() {
 
 #[test]
 fn sandbox_paths_stay_inside() {
-    let p = Policies {
-        layout: Layout {
+    let p = Policies::new(
+        Layout {
             chromium: &[],
             chromium_store: None,
             firefox: None,
         },
-        root: "/sb".into(),
-        state_dir: "/sb/state".into(),
-        sandbox: true,
-    };
+        "/sb".into(),
+        "/sb/state".into(),
+        true,
+    );
     assert_eq!(
         p.path("/etc/firefox/p.json"),
         PathBuf::from("/sb/etc/firefox/p.json")
@@ -148,4 +148,111 @@ fn firefox_from_nothing() {
     let merged = firefox_policy(&Value::Null, &Value::Null, &[]);
     assert!(merged.pointer("/policies/WebsiteFilter").is_none());
     assert!(merged.pointer("/policies/DNSOverHTTPS").is_none());
+}
+
+const TEST_CHROMIUM: &[ChromiumFlavor] = &[
+    ChromiumFlavor {
+        dir: "/etc/opt/chrome/policies/managed",
+        markers: &[],
+    },
+    ChromiumFlavor {
+        dir: "/etc/chromium/policies/managed",
+        markers: &[],
+    },
+];
+
+fn stamp(path: &Path) -> FileStamp {
+    file_stamp(path).expect("file should exist")
+}
+
+#[test]
+fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
+    let root = std::env::temp_dir().join(format!("dw-browser-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let p = Policies::new(
+        Layout {
+            chromium: TEST_CHROMIUM,
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir.clone(),
+        true,
+    );
+
+    let chrome_file = root
+        .join("etc/opt/chrome/policies/managed")
+        .join(POLICY_FILE);
+    let chromium_file = root.join("etc/chromium/policies/managed").join(POLICY_FILE);
+    let firefox_file = root.join("etc/firefox/policies/policies.json");
+
+    let mut domains: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 5)
+        .map(|i| format!("site{i:04}.example"))
+        .collect();
+    p.apply(&domains).unwrap();
+
+    let chrome_stamp = stamp(&chrome_file);
+    let chromium_stamp = stamp(&chromium_file);
+    let firefox_stamp = stamp(&firefox_file);
+
+    // No-op apply must not rewrite any Chromium or Firefox file.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.apply(&domains).unwrap();
+    assert_eq!(stamp(&chrome_file), chrome_stamp);
+    assert_eq!(stamp(&chromium_file), chromium_stamp);
+    assert_eq!(stamp(&firefox_file), firefox_stamp);
+
+    // Changing only domains beyond CHROMIUM_MAX_ENTRIES skips Chromium rewrites
+    // while updating Firefox.
+    domains[CHROMIUM_MAX_ENTRIES + 4] = "extra-new.example".into();
+    p.apply(&domains).unwrap();
+    assert_eq!(stamp(&chrome_file), chrome_stamp);
+    assert_eq!(stamp(&chromium_file), chromium_stamp);
+    let ff_after = fs::read_to_string(&firefox_file).unwrap();
+    assert!(ff_after.contains("extra-new.example"));
+
+    // Cold cache with identical Chromium bytes still skips write_atomic.
+    let p_cold = Policies::new(
+        Layout {
+            chromium: TEST_CHROMIUM,
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir.clone(),
+        true,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p_cold.apply(&domains).unwrap();
+    assert_eq!(stamp(&chrome_file), chrome_stamp);
+    assert_eq!(stamp(&chromium_file), chromium_stamp);
+
+    // External administrator edit to Firefox policies.json is detected even when
+    // domains do not change, preserving third-party keys and re-enforcing ours.
+    let mut external: Value =
+        serde_json::from_str(&fs::read_to_string(&firefox_file).unwrap()).unwrap();
+    external["policies"]["BlockAboutConfig"] = json!(true);
+    external["policies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("DNSOverHTTPS");
+    fs::write(&firefox_file, external.to_string()).unwrap();
+
+    p.apply(&domains).unwrap();
+    let merged: Value = serde_json::from_str(&fs::read_to_string(&firefox_file).unwrap()).unwrap();
+    assert_eq!(merged["policies"]["BlockAboutConfig"], json!(true));
+    assert_eq!(merged["policies"]["DNSOverHTTPS"]["Enabled"], json!(false));
+
+    // Restore preserves the third-party setting and removes ours.
+    p.apply(&[]).unwrap();
+    let restored: Value =
+        serde_json::from_str(&fs::read_to_string(&firefox_file).unwrap()).unwrap();
+    assert_eq!(restored, json!({"policies": {"BlockAboutConfig": true}}));
+    assert!(!chrome_file.exists());
+    assert!(!chromium_file.exists());
+
+    let _ = fs::remove_dir_all(&root);
 }

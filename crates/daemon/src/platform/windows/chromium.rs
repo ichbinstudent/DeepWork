@@ -9,11 +9,12 @@
 //! websites are blocked any more; existing blocklist entries are kept, and
 //! keys DeepWork created are only removed when nothing else was put in them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,11 +52,26 @@ impl Hive {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WrittenValue {
+    Sz(String),
+    Dword(u32),
+    List(Vec<String>),
+}
+
+#[derive(Debug, Default)]
+struct RegistryCache {
+    backup: Option<Backup>,
+    /// Key path → policy name → last value written by DeepWork.
+    written: BTreeMap<String, BTreeMap<String, WrittenValue>>,
+}
+
 pub struct RegistryPolicies {
     pub hive: Hive,
     pub keys: Vec<String>,
     /// Where the values from before DeepWork are kept.
     pub backup: PathBuf,
+    cache: Mutex<RegistryCache>,
 }
 
 /// A registry value as it was before DeepWork changed it.
@@ -77,11 +93,11 @@ struct Backup {
 
 impl PolicyStore for RegistryPolicies {
     fn apply(&self, domains: &[String]) -> io::Result<()> {
-        let result = self.write(domains);
-        if let Hive::Machine = self.hive {
+        let changed = self.write(domains)?;
+        if changed && matches!(self.hive, Hive::Machine) {
             announce_policy_change();
         }
-        result
+        Ok(())
     }
 }
 
@@ -94,47 +110,111 @@ fn announce_policy_change() {
     });
 }
 
+/// Combine existing blocklist entries with newly blocked domains in O(M) time,
+/// preserving existing entries and insertion order up to `max_entries`.
+fn merge_blocklist<'a>(
+    existing: &'a [String],
+    additions: impl IntoIterator<Item = &'a str>,
+    max_entries: usize,
+) -> Vec<String> {
+    let mut list: Vec<&'a str> = Vec::with_capacity(existing.len().min(max_entries));
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(existing.len().min(max_entries));
+    for s in existing {
+        if list.len() >= max_entries {
+            break;
+        }
+        seen.insert(s.as_str());
+        list.push(s.as_str());
+    }
+    for s in additions {
+        if list.len() >= max_entries {
+            break;
+        }
+        if seen.insert(s) {
+            list.push(s);
+        }
+    }
+    list.into_iter().map(str::to_string).collect()
+}
+
 impl RegistryPolicies {
-    fn write(&self, domains: &[String]) -> io::Result<()> {
+    pub fn new(hive: Hive, keys: Vec<String>, backup: PathBuf) -> Self {
+        Self {
+            hive,
+            keys,
+            backup,
+            cache: Mutex::new(RegistryCache::default()),
+        }
+    }
+
+    fn write(&self, domains: &[String]) -> io::Result<bool> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if domains.is_empty() {
-            return self.restore();
+            return self.restore_locked(&mut cache);
         }
         let policy = chromium_policy(domains);
         let Some(policy) = policy.as_object() else {
-            return Ok(());
+            return Ok(false);
         };
-        let backup = match self.read_backup() {
-            Some(b) => b,
-            None => {
-                let b = self.snapshot(policy);
-                crate::write_atomic(&self.backup, &serde_json::to_vec_pretty(&b)?, 0o600)?;
-                b
-            }
-        };
-        for path in &self.keys {
-            let key = Key::create(self.hive.hkey(), path)?;
-            for (name, value) in policy {
-                match value {
-                    Value::String(s) => key.set_sz(name, s)?,
-                    Value::Bool(b) => key.set_dword(name, u32::from(*b))?,
-                    Value::Array(items) => {
-                        let mut list = match backup.values.get(path).and_then(|m| m.get(name)) {
-                            Some(Saved::List(l)) => l.clone(),
-                            _ => vec![],
-                        };
-                        for s in items.iter().filter_map(Value::as_str) {
-                            if !list.iter().any(|x| x == s) {
-                                list.push(s.to_string());
-                            }
-                        }
-                        list.truncate(crate::browser::CHROMIUM_MAX_ENTRIES);
-                        key.write_list(name, &list)?;
-                    }
-                    _ => {}
+        if cache.backup.is_none() {
+            let b = match self.read_backup() {
+                Some(b) => b,
+                None => {
+                    let b = self.snapshot(policy);
+                    crate::write_atomic(&self.backup, &serde_json::to_vec_pretty(&b)?, 0o600)?;
+                    b
                 }
+            };
+            cache.backup = Some(b);
+        }
+
+        let mut any_changed = false;
+        for path in &self.keys {
+            let mut desired = BTreeMap::new();
+            for (name, value) in policy {
+                let target = match value {
+                    Value::String(s) => WrittenValue::Sz(s.clone()),
+                    Value::Bool(b) => WrittenValue::Dword(u32::from(*b)),
+                    Value::Array(items) => {
+                        let existing = match cache
+                            .backup
+                            .as_ref()
+                            .and_then(|b| b.values.get(path))
+                            .and_then(|m| m.get(name))
+                        {
+                            Some(Saved::List(l)) => l.as_slice(),
+                            _ => &[],
+                        };
+                        let list = merge_blocklist(
+                            existing,
+                            items.iter().filter_map(Value::as_str),
+                            crate::browser::CHROMIUM_MAX_ENTRIES,
+                        );
+                        WrittenValue::List(list)
+                    }
+                    _ => continue,
+                };
+                desired.insert(name.clone(), target);
+            }
+            if cache.written.get(path) == Some(&desired) {
+                continue;
+            }
+            let key = Key::create(self.hive.hkey(), path)?;
+            let prev = cache.written.entry(path.clone()).or_default();
+            for (name, target) in desired {
+                if prev.get(&name) == Some(&target) {
+                    continue;
+                }
+                match &target {
+                    WrittenValue::Sz(s) => key.set_sz(&name, s)?,
+                    WrittenValue::Dword(d) => key.set_dword(&name, *d)?,
+                    WrittenValue::List(l) => key.write_list(&name, l)?,
+                }
+                prev.insert(name, target);
+                any_changed = true;
             }
         }
-        Ok(())
+        Ok(any_changed)
     }
 
     fn read_backup(&self) -> Option<Backup> {
@@ -171,11 +251,18 @@ impl RegistryPolicies {
     }
 
     /// Put back what was there before DeepWork.
-    fn restore(&self) -> io::Result<()> {
-        let Some(b) = self.read_backup() else {
-            return Ok(());
+    fn restore_locked(&self, cache: &mut RegistryCache) -> io::Result<bool> {
+        let backup = match cache.backup.as_ref() {
+            Some(b) => b,
+            None => match self.read_backup() {
+                Some(b) => cache.backup.insert(b),
+                None => {
+                    cache.written.clear();
+                    return Ok(false);
+                }
+            },
         };
-        for (path, saved) in &b.values {
+        for (path, saved) in &backup.values {
             let Some(key) = Key::open(self.hive.hkey(), path, true) else {
                 continue;
             };
@@ -193,14 +280,21 @@ impl RegistryPolicies {
         }
         // Children first. A key that something else (an administrator, other
         // software) has put values or keys into since stays, with them.
-        for p in b.created.iter().rev() {
+        for p in backup.created.iter().rev() {
             let empty = Key::open(self.hive.hkey(), p, false).is_some_and(|k| k.is_empty());
             if empty {
                 // SAFETY: valid NUL-terminated path.
                 unsafe { RegDeleteKeyExW(self.hive.hkey(), wide(p).as_ptr(), KEY_WOW64_64KEY, 0) };
             }
         }
-        fs::remove_file(&self.backup)
+        match fs::remove_file(&self.backup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        cache.backup = None;
+        cache.written.clear();
+        Ok(true)
     }
 }
 

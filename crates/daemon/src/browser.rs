@@ -8,9 +8,11 @@
 //! The policy contents are the same everywhere; the platform supplies the
 //! file locations as a [`Layout`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 
@@ -101,6 +103,60 @@ pub fn firefox_policy(current: &Value, original: &Value, domains: &[String]) -> 
     Value::Object(root)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn is_untrusted_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && !path.parent().is_some_and(crate::admin_only)
+}
+
+struct ChromiumCache {
+    top_domains: Vec<String>,
+    serialized: Vec<u8>,
+    flavor_stamps: HashMap<PathBuf, FileStamp>,
+}
+
+struct CachedBackup {
+    stamp: FileStamp,
+    text: String,
+    value: Value,
+}
+
+#[derive(Default)]
+struct FirefoxCache {
+    backup: Option<CachedBackup>,
+    last_domains: Option<Vec<String>>,
+    last_policy_path: Option<PathBuf>,
+    last_policy_stamp: Option<FileStamp>,
+}
+
+#[derive(Default)]
+struct PolicyCache {
+    chromium: Option<ChromiumCache>,
+    firefox: FirefoxCache,
+}
+
 /// Writes policy files, under `root` in the sandbox.
 pub struct Policies {
     pub layout: Layout,
@@ -108,9 +164,20 @@ pub struct Policies {
     pub state_dir: PathBuf,
     /// Sandbox: files go under `root` and every browser counts as installed.
     pub sandbox: bool,
+    cache: Mutex<PolicyCache>,
 }
 
 impl Policies {
+    pub fn new(layout: Layout, root: PathBuf, state_dir: PathBuf, sandbox: bool) -> Self {
+        Self {
+            layout,
+            root,
+            state_dir,
+            sandbox,
+            cache: Mutex::new(PolicyCache::default()),
+        }
+    }
+
     fn path(&self, abs: &str) -> PathBuf {
         if !self.sandbox {
             return PathBuf::from(abs);
@@ -129,24 +196,20 @@ impl Policies {
 
     /// Block `domains` (most important first); none takes our policies out.
     pub fn apply(&self, domains: &[String]) -> std::io::Result<()> {
-        for flavor in self.layout.chromium {
-            let dir = self.path(flavor.dir);
-            let file = dir.join(POLICY_FILE);
-            if domains.is_empty() {
+        if domains.is_empty() {
+            for flavor in self.layout.chromium {
+                let dir = self.path(flavor.dir);
+                let file = dir.join(POLICY_FILE);
                 if file.exists() {
                     fs::remove_file(&file)?;
                 }
-                continue;
             }
-            if !self.installed(flavor.markers) && !dir.exists() {
-                continue;
-            }
-            fs::create_dir_all(&dir)?;
-            crate::write_atomic(
-                &file,
-                serde_json::to_string_pretty(&chromium_policy(domains))?.as_bytes(),
-                0o644,
-            )?;
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .chromium = None;
+        } else if !self.layout.chromium.is_empty() {
+            self.apply_chromium(domains)?;
         }
         if let Some((policy, markers)) = self.layout.firefox {
             if domains.is_empty() {
@@ -158,6 +221,74 @@ impl Policies {
         if let Some(store) = &self.layout.chromium_store {
             store.apply(domains)?;
         }
+        Ok(())
+    }
+
+    fn apply_chromium(&self, domains: &[String]) -> std::io::Result<()> {
+        let top = &domains[..domains.len().min(CHROMIUM_MAX_ENTRIES)];
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let same_top = guard
+            .chromium
+            .as_ref()
+            .is_some_and(|c| c.top_domains.as_slice() == top);
+
+        if same_top {
+            let cache = guard.chromium.as_mut().unwrap();
+            for flavor in self.layout.chromium {
+                let dir = self.path(flavor.dir);
+                let file = dir.join(POLICY_FILE);
+                if !self.installed(flavor.markers) && !dir.exists() {
+                    continue;
+                }
+                if !is_untrusted_symlink(&file) {
+                    if let Some(stamp) = file_stamp(&file)
+                        && cache.flavor_stamps.get(&file) == Some(&stamp)
+                    {
+                        continue;
+                    }
+                    if fs::read(&file).ok().as_deref() == Some(cache.serialized.as_slice()) {
+                        if let Some(stamp) = file_stamp(&file) {
+                            cache.flavor_stamps.insert(file, stamp);
+                        }
+                        continue;
+                    }
+                }
+                fs::create_dir_all(&dir)?;
+                crate::write_atomic(&file, &cache.serialized, 0o644)?;
+                if let Some(stamp) = file_stamp(&file) {
+                    cache.flavor_stamps.insert(file, stamp);
+                }
+            }
+            return Ok(());
+        }
+
+        let bytes = serde_json::to_string_pretty(&chromium_policy(domains))?.into_bytes();
+        let mut flavor_stamps = HashMap::new();
+        for flavor in self.layout.chromium {
+            let dir = self.path(flavor.dir);
+            let file = dir.join(POLICY_FILE);
+            if !self.installed(flavor.markers) && !dir.exists() {
+                continue;
+            }
+            if !is_untrusted_symlink(&file)
+                && fs::read(&file).ok().as_deref() == Some(bytes.as_slice())
+            {
+                if let Some(stamp) = file_stamp(&file) {
+                    flavor_stamps.insert(file, stamp);
+                }
+                continue;
+            }
+            fs::create_dir_all(&dir)?;
+            crate::write_atomic(&file, &bytes, 0o644)?;
+            if let Some(stamp) = file_stamp(&file) {
+                flavor_stamps.insert(file, stamp);
+            }
+        }
+        guard.chromium = Some(ChromiumCache {
+            top_domains: top.to_vec(),
+            serialized: bytes,
+            flavor_stamps,
+        });
         Ok(())
     }
 
@@ -179,24 +310,57 @@ impl Policies {
             );
             return Ok(());
         }
-        let current = read_policies(&file)?;
         let backup = self.firefox_backup();
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let ff = &mut guard.firefox;
+
+        if ff.last_domains.as_deref() == Some(domains)
+            && ff.last_policy_path.as_deref() == Some(file.as_path())
+            && !is_untrusted_symlink(&file)
+            && let Some(policy_stamp) = file_stamp(&file)
+            && ff.last_policy_stamp.as_ref() == Some(&policy_stamp)
+            && let Some(cached_backup) = ff.backup.as_ref()
+            && file_stamp(&backup).as_ref() == Some(&cached_backup.stamp)
+        {
+            return Ok(());
+        }
+
+        let current = read_policies(&file)?;
         if !backup.exists() {
             // Remember what was there before (or that nothing was).
-            let original = match &current {
-                Some((text, _)) => text.clone(),
-                None => "null".into(),
+            let (orig_text, orig_val) = match &current {
+                Some((text, val)) => (text.clone(), val.clone()),
+                None => ("null".into(), Value::Null),
             };
-            crate::write_atomic(&backup, original.as_bytes(), 0o600)?;
+            crate::write_atomic(&backup, orig_text.as_bytes(), 0o600)?;
+            ff.backup = file_stamp(&backup).map(|stamp| CachedBackup {
+                stamp,
+                text: orig_text,
+                value: orig_val,
+            });
         }
-        let original: Value =
-            serde_json::from_str(&fs::read_to_string(&backup)?).unwrap_or(Value::Null);
+        let original = match ff.backup.as_ref() {
+            Some(b) if file_stamp(&backup).as_ref() == Some(&b.stamp) => b.value.clone(),
+            _ => {
+                let text = fs::read_to_string(&backup)?;
+                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                ff.backup = file_stamp(&backup).map(|stamp| CachedBackup {
+                    stamp,
+                    text,
+                    value: value.clone(),
+                });
+                value
+            }
+        };
         let current = current.map_or(Value::Null, |(_, v)| v);
         let new = firefox_policy(&current, &original, domains);
         if new != current {
             fs::create_dir_all(dir)?;
             crate::write_atomic(&file, serde_json::to_string_pretty(&new)?.as_bytes(), 0o644)?;
         }
+        ff.last_domains = Some(domains.to_vec());
+        ff.last_policy_path = Some(file.clone());
+        ff.last_policy_stamp = file_stamp(&file);
         Ok(())
     }
 
@@ -205,10 +369,25 @@ impl Policies {
     /// blocked. What others changed in the meantime stays.
     fn restore_firefox(&self, policy: &str) -> std::io::Result<()> {
         let backup = self.firefox_backup();
-        let Ok(orig) = fs::read_to_string(&backup) else {
-            return Ok(());
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let ff = &mut guard.firefox;
+        ff.last_domains = None;
+        ff.last_policy_path = None;
+        ff.last_policy_stamp = None;
+
+        let (orig, original) = match ff.backup.as_ref() {
+            Some(b) if file_stamp(&backup).as_ref() == Some(&b.stamp) => {
+                (b.text.clone(), b.value.clone())
+            }
+            _ => {
+                let Ok(orig) = fs::read_to_string(&backup) else {
+                    ff.backup = None;
+                    return Ok(());
+                };
+                let original: Value = serde_json::from_str(&orig).unwrap_or(Value::Null);
+                (orig, original)
+            }
         };
-        let original: Value = serde_json::from_str(&orig).unwrap_or(Value::Null);
         let file = self.path(policy);
         let current = match read_policies(&file) {
             // Someone is editing it: try again next time.
@@ -233,7 +412,9 @@ impl Policies {
                 )?;
             }
         }
-        fs::remove_file(backup)
+        fs::remove_file(backup)?;
+        ff.backup = None;
+        Ok(())
     }
 
     /// Undo everything (used on uninstall).
@@ -241,6 +422,10 @@ impl Policies {
         for flavor in self.layout.chromium {
             let _ = fs::remove_file(self.path(flavor.dir).join(POLICY_FILE));
         }
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chromium = None;
         if let Some(store) = &self.layout.chromium_store {
             store.apply(&[])?;
         }
