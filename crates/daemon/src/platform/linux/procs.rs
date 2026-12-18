@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -67,6 +69,15 @@ impl ProcFs {
         });
         ids
     }
+    fn matches_live_proc(&self, p: &Proc) -> bool {
+        if p.start_time == 0 {
+            return false;
+        }
+        let Some((uid, _, start_time)) = read_proc_identity(p.pid) else {
+            return false;
+        };
+        start_time == p.start_time && is_user_account(uid, self.uid_min)
+    }
 }
 
 /// Whether `uid` belongs to a person rather than to root or a service.
@@ -87,6 +98,37 @@ fn clear_autostart_unit(p: &mut Proc, system: &HashSet<String>) {
             .is_some_and(|id| system.contains(&id.to_lowercase()))
     {
         p.app_unit = None;
+    }
+}
+
+/// Opens a Linux process file descriptor for `pid` (`O_CLOEXEC` is set by the kernel).
+fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    // SAFETY: plain syscall; a non-negative return value is a newly opened fd owned by us.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let raw = RawFd::try_from(fd).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `raw` is a valid, newly opened file descriptor returned by `pidfd_open`.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Sends `sig` to the process pinned by `fd`.
+fn pidfd_send_signal(fd: &OwnedFd, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open pidfd and `info` is null as permitted by `pidfd_send_signal(2)`.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0 as libc::c_uint,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -112,18 +154,55 @@ impl ProcessTable for ProcFs {
     fn terminate(&self, processes: &[Proc], force: bool) {
         let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
         for p in processes {
-            // SAFETY: plain system call.
-            unsafe { libc::kill(p.pid as libc::pid_t, sig) };
+            if p.start_time == 0 {
+                continue;
+            }
+            let Ok(pid) = libc::pid_t::try_from(p.pid) else {
+                continue;
+            };
+            if pid <= 0 {
+                continue;
+            }
+            match pidfd_open(pid) {
+                Ok(fd) => {
+                    if self.matches_live_proc(p) {
+                        let _ = pidfd_send_signal(&fd, sig);
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                    if self.matches_live_proc(p) {
+                        // SAFETY: `pid > 0` and the kernel does not support `pidfd_open`.
+                        unsafe { libc::kill(pid, sig) };
+                    }
+                }
+                Err(_) => {}
+            }
         }
     }
 }
 
+/// Reads `(uid, ppid, start_time)` for `pid` from `/proc/{pid}` and `/proc/{pid}/stat`.
+///
+/// The `/proc/{pid}` folder belongs to the process's effective user even when the
+/// program made itself non-dumpable (only the files in it turn root's then), so a
+/// program can't make itself look like a service.
+fn read_proc_identity(pid: u32) -> Option<(u32, u32, u64)> {
+    let base = format!("/proc/{pid}");
+    let uid = fs::metadata(&base).ok()?.uid();
+    let stat = fs::read_to_string(format!("{base}/stat")).ok()?;
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().collect())
+        .unwrap_or_default();
+    let field = |i: usize| fields.get(i).and_then(|s| s.parse::<u64>().ok());
+    let ppid = field(1).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
+    let start_time = field(19).unwrap_or(0);
+    Some((uid, ppid, start_time))
+}
+
 pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
     let base = format!("/proc/{pid}");
-    // The folder belongs to the process's effective user even when the
-    // program made itself non-dumpable (only the files in it turn root's
-    // then), so a program can't make itself look like a service.
-    let uid = fs::metadata(&base).ok()?.uid();
+    let (uid, ppid, start_time) = read_proc_identity(pid)?;
     let exe = fs::read_link(format!("{base}/exe"))
         .ok()?
         .to_string_lossy()
@@ -140,14 +219,6 @@ pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
     let argv0 =
         String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).to_string();
     let cgroup = fs::read_to_string(format!("{base}/cgroup")).unwrap_or_default();
-    let stat = fs::read_to_string(format!("{base}/stat")).unwrap_or_default();
-    let fields: Vec<&str> = stat
-        .rsplit_once(')')
-        .map(|(_, rest)| rest.split_whitespace().collect())
-        .unwrap_or_default();
-    let field = |i: usize| fields.get(i).and_then(|s| s.parse::<u64>().ok());
-    let ppid = field(1).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
-    let start_time = field(19).unwrap_or(0);
     Some(Proc {
         pid,
         ppid,
