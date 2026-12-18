@@ -192,3 +192,92 @@ fn startup_enforcement_runs_immediately_without_waiting() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cleanup_enforces_locks_and_recovery_policy() {
+    use deepwork_core::model::{Block, BlockConfig, LockKind};
+
+    let dir = std::env::temp_dir().join(format!("dw-cleanup-policy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("state.json");
+    let now = 1_000.0;
+
+    // Missing state file: allowed.
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_ok());
+
+    // Unlocked block: allowed.
+    let mut unlocked = Block::new(BlockConfig::default());
+    unlocked.rt.session_until = now + 600.0;
+    let p_unlocked = state::Persisted {
+        blocks: vec![unlocked],
+        ..state::Persisted::default()
+    };
+    fs::write(&state_file, serde_json::to_vec(&p_unlocked).unwrap()).unwrap();
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_ok());
+
+    // Active locked block: refused normally and refused with --force-recovery outside rescue.
+    let mut locked = Block::new(BlockConfig {
+        name: "Focus".into(),
+        lock: LockKind::Strict,
+        ..BlockConfig::default()
+    });
+    locked.rt.session_until = now + 600.0;
+    let p_locked = state::Persisted {
+        blocks: vec![locked],
+        ..state::Persisted::default()
+    };
+    fs::write(&state_file, serde_json::to_vec(&p_locked).unwrap()).unwrap();
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
+    // Allowed with --force-recovery in rescue environment, or after expiry.
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, true).is_ok());
+    assert!(check_cleanup_allowed(&state_file, now + 700.0, "boot-1", false, false).is_ok());
+
+    // Active freeze: refused normally and with --force-recovery outside rescue; allowed in rescue.
+    let p_frozen = state::Persisted {
+        frozen_until: now + 300.0,
+        ..state::Persisted::default()
+    };
+    fs::write(&state_file, serde_json::to_vec(&p_frozen).unwrap()).unwrap();
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, true).is_ok());
+
+    // Corrupt state.json without usable backup: fails closed unless --force-recovery in rescue.
+    fs::write(&state_file, "{ corrupt").unwrap();
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, true).is_ok());
+
+    // Corrupt state.json with a locked backup: still fails closed.
+    fs::write(
+        state_file.with_extension("json.bak"),
+        serde_json::to_vec(&p_locked).unwrap(),
+    )
+    .unwrap();
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
+    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rescue_cmdline_detection() {
+    assert!(!is_rescue_cmdline(
+        "BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro quiet splash"
+    ));
+    assert!(!is_rescue_cmdline("root=/dev/nvme0n1p1 loglevel=3"));
+    assert!(is_rescue_cmdline(
+        "BOOT_IMAGE=/vmlinuz root=/dev/sda1 systemd.unit=rescue.target"
+    ));
+    assert!(is_rescue_cmdline(
+        "BOOT_IMAGE=/vmlinuz systemd.unit=emergency.target"
+    ));
+    assert!(is_rescue_cmdline("root=/dev/sda1 single"));
+    assert!(is_rescue_cmdline("root=/dev/sda1 rescue"));
+    assert!(is_rescue_cmdline("root=/dev/sda1 emergency"));
+    assert!(is_rescue_cmdline("root=/dev/sda1 init=/bin/sh"));
+    assert!(is_rescue_cmdline("root=/dev/sda1 1"));
+    assert!(!is_rescue_cmdline("root=/dev/sda1 rescue_mode=0"));
+}
