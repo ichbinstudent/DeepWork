@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::{format_clock, format_duration, format_time};
 
+use crate::util::WrapToggleGroup;
 use crate::window::Ctx;
 
 const CHOICES: &[(u32, &str)] = &[
@@ -23,19 +24,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let minutes = Rc::new(Cell::new(30u32));
 
-    let toggles = adw::ToggleGroup::builder()
-        .halign(gtk::Align::Center)
-        .build();
-    toggles.add_css_class("round");
-    for (m, label) in CHOICES {
-        toggles.add(
-            adw::Toggle::builder()
-                .label(*label)
-                .name(m.to_string())
-                .build(),
-        );
-    }
-    toggles.set_active_name(Some("30"));
+    let toggles = WrapToggleGroup::new(CHOICES);
+    toggles.set_active(Some(30));
     let custom = adw::SpinRow::with_range(1.0, 720.0, 5.0);
     custom.set_title("Minutes");
     custom.set_value(30.0);
@@ -53,7 +43,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .orientation(gtk::Orientation::Vertical)
         .spacing(18)
         .build();
-    controls.append(&toggles);
+    controls.append(&toggles.widget);
     controls.append(&group);
     controls.append(&go);
 
@@ -89,11 +79,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     };
     {
         let (set_minutes, custom) = (set_minutes.clone(), custom.clone());
-        toggles.connect_active_name_notify(move |t| {
-            if let Some(m) = t.active_name().and_then(|n| n.parse::<u32>().ok()) {
-                custom.set_value(m as f64);
-                set_minutes(m);
-            }
+        toggles.connect_changed(move |m| {
+            custom.set_value(m as f64);
+            set_minutes(m);
         });
     }
     {
@@ -101,10 +89,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         custom.connect_value_notify(move |c| {
             let m = c.value() as u32;
             set_minutes(m);
-            match CHOICES.iter().find(|(x, _)| *x == m) {
-                Some((x, _)) => toggles.set_active_name(Some(&x.to_string())),
-                None => toggles.set_active(gtk::INVALID_LIST_POSITION),
-            }
+            let matched = CHOICES.iter().find(|(x, _)| *x == m).map(|(x, _)| *x);
+            toggles.set_active(matched);
         });
     }
     {

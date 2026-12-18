@@ -206,6 +206,8 @@ fn offline_page(store: &Rc<Store>) -> (gtk::Widget, gtk::Button) {
     let cmd = gtk::Label::builder()
         .label(START_SERVICE)
         .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["monospace", "card"])
         .margin_bottom(12)
         .build();
@@ -273,7 +275,7 @@ pub fn build(
         .title("DeepWork")
         .default_width(1060)
         .default_height(760)
-        .width_request(360)
+        .width_request(320)
         .height_request(480)
         .build();
     let toasts = adw::ToastOverlay::new();
