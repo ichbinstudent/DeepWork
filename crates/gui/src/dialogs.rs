@@ -151,13 +151,15 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     let total = Rc::new(Cell::new(60u32));
     let updating = Rc::new(Cell::new(false));
+    let in_flight = Rc::new(Cell::new(false));
     let refresh = {
-        let (big, ends, total, go, block) = (
+        let (big, ends, total, go, block, in_flight) = (
             big.clone(),
             ends.clone(),
             total.clone(),
             go.clone(),
             block.clone(),
+            in_flight.clone(),
         );
         move || {
             let m = total.get();
@@ -166,7 +168,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let end = (deepwork_core::now() + effective_minutes(&block, m) as f64 * 60.0)
                 .max(block.window_end.unwrap_or(0.0));
             ends.set_label(&format!("until {}", format_time(end)));
-            go.set_sensitive(m > 0);
+            go.set_sensitive(!in_flight.get() && m > 0);
         }
     };
     let set_total = {
@@ -217,32 +219,53 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     set_total(60, false);
 
     {
-        let (ctx, dialog, id, name, total) = (
+        let (ctx, dialog, id, name, total, in_flight) = (
             ctx.clone(),
             dialog.clone(),
             block.id.clone(),
             block.config.name.clone(),
             total.clone(),
+            in_flight.clone(),
         );
-        go.connect_clicked(move |_| {
+        go.connect_clicked(move |btn| {
+            if in_flight.get() {
+                return;
+            }
+            in_flight.set(true);
+            btn.set_sensitive(false);
             let minutes = ctx
                 .store
                 .block(&id)
                 .map(|b| effective_minutes(&b, total.get()))
                 .unwrap_or(total.get());
-            if ctx
-                .act(ctx.store.client.start_block(&id, minutes))
-                .is_some()
-            {
-                dialog.close();
-                let until = ctx
-                    .store
-                    .block(&id)
-                    .and_then(|b| b.window_end)
-                    .map(format_time)
-                    .unwrap_or_default();
-                ctx.toast(&format!("“{name}” is on until {until}"));
-            }
+            let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
+                ctx.clone(),
+                dialog.clone(),
+                id.clone(),
+                id.clone(),
+                name.clone(),
+                total.clone(),
+                in_flight.clone(),
+                btn.clone(),
+            );
+            ctx.act(
+                move |c| c.start_block(&id_rpc, minutes),
+                move |res| {
+                    in_flight.set(false);
+                    if res.is_some() {
+                        dialog.close();
+                        let until = ctx2
+                            .store
+                            .block(&id_done)
+                            .and_then(|b| b.window_end)
+                            .map(format_time)
+                            .unwrap_or_default();
+                        ctx2.toast(&format!("“{name}” is on until {until}"));
+                    } else {
+                        btn.set_sensitive(total.get() > 0);
+                    }
+                },
+            );
         });
     }
     dialog.present(Some(&ctx.window));
@@ -281,7 +304,8 @@ fn after_unlock(ctx: &Rc<Ctx>, id: &str, name: &str) {
     let (ctx2, id) = (ctx.clone(), id.to_string());
     d.connect_response(None, move |_, resp| {
         if resp == "stop" {
-            ctx2.act(ctx2.store.client.stop_block(&id));
+            let id = id.clone();
+            ctx2.act(move |c| c.stop_block(&id), |_| {});
         }
     });
     d.present(Some(&ctx.window));
@@ -349,9 +373,29 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
 }
 
 fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
-    let Some(challenge) = ctx.act(ctx.store.client.unlock_challenge(&block.id)) else {
-        return;
-    };
+    let stack = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
+
+    let loading_box = vbox(12);
+    loading_box.set_halign(gtk::Align::Center);
+    loading_box.set_valign(gtk::Align::Center);
+    loading_box.append(
+        &adw::Spinner::builder()
+            .width_request(28)
+            .height_request(28)
+            .halign(gtk::Align::Center)
+            .build(),
+    );
+    loading_box.append(
+        &gtk::Label::builder()
+            .label("Loading challenge…")
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    stack.add_named(&loading_box, Some("loading"));
+
     let content = vbox(14);
     content.append(
         &gtk::Label::builder()
@@ -361,7 +405,6 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
             .build(),
     );
     let shown = gtk::Label::builder()
-        .label(&challenge)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::Char)
         .selectable(false)
@@ -385,84 +428,143 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     let go = big_button("Unlock", "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
-    let dialog = dialog_shell("Unlock", 520, &content);
+    stack.add_named(&content, Some("challenge"));
+    stack.set_visible_child_name("loading");
 
-    progress.set_label(&format!("0 / {} correct", challenge.chars().count()));
-    let last = Rc::new(RefCell::new(String::new()));
-    let guard = Rc::new(Cell::new(false));
-    {
-        let (challenge, go, progress, last, guard) = (
-            challenge.clone(),
-            go.clone(),
-            progress.clone(),
-            last.clone(),
-            guard.clone(),
-        );
-        entry.connect_changed(move |e| {
-            if guard.get() {
-                return;
-            }
-            let text = e.text().to_string();
-            // Typing adds one character at a time; anything bigger is a paste or drop.
-            if text.chars().count() > last.borrow().chars().count() + 1 {
-                guard.set(true);
-                e.set_text(&last.borrow());
-                e.set_position(-1);
-                guard.set(false);
-                e.error_bell();
-                return;
-            }
-            *last.borrow_mut() = text.clone();
-            let correct = challenge
-                .chars()
-                .zip(text.chars())
-                .take_while(|(a, b)| a == b)
-                .count();
-            progress.set_label(&format!(
-                "{correct} / {} correct",
-                challenge.chars().count()
-            ));
-            if text.len() > correct {
-                e.add_css_class("error");
-            } else {
-                e.remove_css_class("error");
-            }
-            go.set_sensitive(text == challenge);
-        });
-    }
-    let submit = {
-        let (ctx, dialog, entry, id, name) = (
-            ctx.clone(),
-            dialog.clone(),
-            entry.clone(),
-            block.id.clone(),
-            block.config.name.clone(),
-        );
-        move || {
-            if ctx
-                .act(ctx.store.client.unlock(&id, &entry.text()))
-                .is_some()
-            {
-                dialog.close();
-                then();
-                after_unlock(&ctx, &id, &name);
-            }
-        }
-    };
-    {
-        let submit = submit.clone();
-        go.connect_clicked(move |_| submit());
-    }
-    {
-        let go = go.clone();
-        entry.connect_activate(move |_| {
-            if go.is_sensitive() {
-                submit();
-            }
-        });
-    }
+    let dialog = dialog_shell("Unlock", 520, &stack);
     dialog.present(Some(&ctx.window));
-    entry.grab_focus();
+
+    let id_rpc = block.id.clone();
+    let id = block.id.clone();
+    let name = block.config.name.clone();
+    let ctx2 = ctx.clone();
+    ctx.act(
+        move |c| c.unlock_challenge(&id_rpc),
+        move |res| {
+            let Some(challenge) = res else {
+                dialog.close();
+                return;
+            };
+            shown.set_label(&challenge);
+            progress.set_label(&format!("0 / {} correct", challenge.chars().count()));
+            let last = Rc::new(RefCell::new(String::new()));
+            let guard = Rc::new(Cell::new(false));
+            let in_flight = Rc::new(Cell::new(false));
+            {
+                let (challenge, go, progress, last, guard, in_flight) = (
+                    challenge.clone(),
+                    go.clone(),
+                    progress.clone(),
+                    last.clone(),
+                    guard.clone(),
+                    in_flight.clone(),
+                );
+                entry.connect_changed(move |e| {
+                    if guard.get() {
+                        return;
+                    }
+                    let text = e.text().to_string();
+                    // Typing adds one character at a time; anything bigger is a paste or drop.
+                    if text.chars().count() > last.borrow().chars().count() + 1 {
+                        guard.set(true);
+                        e.set_text(&last.borrow());
+                        e.set_position(-1);
+                        guard.set(false);
+                        e.error_bell();
+                        return;
+                    }
+                    *last.borrow_mut() = text.clone();
+                    let correct = challenge
+                        .chars()
+                        .zip(text.chars())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    progress.set_label(&format!(
+                        "{correct} / {} correct",
+                        challenge.chars().count()
+                    ));
+                    if text.len() > correct {
+                        e.add_css_class("error");
+                    } else {
+                        e.remove_css_class("error");
+                    }
+                    go.set_sensitive(!in_flight.get() && text == challenge);
+                });
+            }
+            let submit = {
+                let (ctx, dialog, entry, go, id, name, challenge, in_flight) = (
+                    ctx2.clone(),
+                    dialog.clone(),
+                    entry.clone(),
+                    go.clone(),
+                    id.clone(),
+                    name.clone(),
+                    challenge.clone(),
+                    in_flight.clone(),
+                );
+                move || {
+                    if in_flight.get() {
+                        return;
+                    }
+                    in_flight.set(true);
+                    go.set_sensitive(false);
+                    entry.set_sensitive(false);
+                    let response = entry.text().to_string();
+                    let (
+                        ctx2,
+                        dialog,
+                        entry,
+                        go,
+                        id_rpc,
+                        id_done,
+                        name,
+                        challenge,
+                        in_flight,
+                        then,
+                    ) = (
+                        ctx.clone(),
+                        dialog.clone(),
+                        entry.clone(),
+                        go.clone(),
+                        id.clone(),
+                        id.clone(),
+                        name.clone(),
+                        challenge.clone(),
+                        in_flight.clone(),
+                        then.clone(),
+                    );
+                    ctx.act(
+                        move |c| c.unlock(&id_rpc, &response),
+                        move |res| {
+                            in_flight.set(false);
+                            if res.is_some() {
+                                dialog.close();
+                                then();
+                                after_unlock(&ctx2, &id_done, &name);
+                            } else {
+                                entry.set_sensitive(true);
+                                go.set_sensitive(entry.text().as_str() == challenge.as_str());
+                            }
+                        },
+                    );
+                }
+            };
+            {
+                let submit = submit.clone();
+                go.connect_clicked(move |_| submit());
+            }
+            {
+                let go = go.clone();
+                entry.connect_activate(move |_| {
+                    if go.is_sensitive() {
+                        submit();
+                    }
+                });
+            }
+            stack.set_visible_child_name("challenge");
+            entry.grab_focus();
+        },
+    );
 }
 
 fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
@@ -484,22 +586,52 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     let go = big_button("Unlock", "destructive-action");
     content.append(&go);
     let dialog = dialog_shell("Unlock", 420, &content);
+    let in_flight = Rc::new(Cell::new(false));
     let submit = {
-        let (ctx, dialog, pw, id, name) = (
+        let (ctx, dialog, pw, go, id, name, in_flight) = (
             ctx.clone(),
             dialog.clone(),
             pw.clone(),
+            go.clone(),
             block.id.clone(),
             block.config.name.clone(),
+            in_flight.clone(),
         );
         move || {
-            if ctx.act(ctx.store.client.unlock(&id, &pw.text())).is_some() {
-                dialog.close();
-                then();
-                after_unlock(&ctx, &id, &name);
-            } else {
-                pw.add_css_class("error");
+            if in_flight.get() {
+                return;
             }
+            in_flight.set(true);
+            go.set_sensitive(false);
+            pw.set_sensitive(false);
+            let text = pw.text().to_string();
+            let (ctx2, dialog, pw, go, id_rpc, id_done, name, in_flight, then) = (
+                ctx.clone(),
+                dialog.clone(),
+                pw.clone(),
+                go.clone(),
+                id.clone(),
+                id.clone(),
+                name.clone(),
+                in_flight.clone(),
+                then.clone(),
+            );
+            ctx.act(
+                move |c| c.unlock(&id_rpc, &text),
+                move |res| {
+                    in_flight.set(false);
+                    if res.is_some() {
+                        dialog.close();
+                        then();
+                        after_unlock(&ctx2, &id_done, &name);
+                    } else {
+                        pw.set_sensitive(true);
+                        go.set_sensitive(true);
+                        pw.add_css_class("error");
+                        pw.grab_focus();
+                    }
+                },
+            );
         }
     };
     {
@@ -544,13 +676,22 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&go);
     let dialog = dialog_shell("Take a break", 420, &content);
     let (ctx2, d2, id) = (ctx.clone(), dialog.clone(), block.id.clone());
-    go.connect_clicked(move |_| {
-        if ctx2
-            .act(ctx2.store.client.take_break(&id, mins.value() as u32))
-            .is_some()
-        {
-            d2.close();
-        }
+    go.connect_clicked(move |btn| {
+        btn.set_sensitive(false);
+        mins.set_sensitive(false);
+        let m = mins.value() as u32;
+        let (btn, mins, d2, id) = (btn.clone(), mins.clone(), d2.clone(), id.clone());
+        ctx2.act(
+            move |c| c.take_break(&id, m),
+            move |res| {
+                if res.is_some() {
+                    d2.close();
+                } else {
+                    btn.set_sensitive(true);
+                    mins.set_sensitive(true);
+                }
+            },
+        );
     });
     dialog.present(Some(&ctx.window));
 }
