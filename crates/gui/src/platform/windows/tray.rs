@@ -148,7 +148,7 @@ impl Tray {
 
     /// Recompute icon, tooltip and menu from the latest status.
     pub fn update(&self, store: &Store) {
-        let (look, items) = compute(store.status().as_ref(), deepwork_core::now(), None);
+        let (look, items) = compute(store.status().as_deref(), deepwork_core::now(), None);
         *self.items.borrow_mut() = items;
         if *self.look.borrow() != look {
             *self.look.borrow_mut() = look;

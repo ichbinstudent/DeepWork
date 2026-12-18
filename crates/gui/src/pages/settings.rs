@@ -326,7 +326,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
 
     crate::pages::page_shell(&content, &header).upcast()
 }

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_clock, format_duration, format_time, model::today_key};
 
 use crate::a11y;
@@ -18,15 +18,45 @@ use crate::util::{
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
-fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
-    let row = adw::ActionRow::builder()
-        .title(glib_escape(&b.config.name))
+fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
+    let title = gtk::Label::builder()
+        .label(&b.config.name)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .css_classes(["title"])
         .build();
-    row.set_subtitle(&live_line(b, deepwork_core::now()));
-    row.add_prefix(&dot(&b.config.color));
+    let subtitle = gtk::Label::builder()
+        .label(live_line(b, deepwork_core::now()))
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["subtitle", "dim-label", "caption"])
+        .build();
+    let text_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    text_box.append(&title);
+    text_box.append(&subtitle);
+
+    let header_box = gtk::Box::builder()
+        .spacing(12)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    header_box.append(&dot(&b.config.color));
+    header_box.append(&text_box);
+
+    let actions = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
 
     let (text, class) = badge(b);
-    row.add_suffix(&pill(text, class));
+    actions.append(&pill(text, class));
 
     if b.paused {
         let btn = text_button("End Break", &["flat"]);
@@ -36,7 +66,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
             let (b, id) = (b.clone(), id.clone());
             ctx.act(move |c| c.end_break(&id), move |_| b.set_sensitive(true));
         });
-        row.add_suffix(&btn);
+        actions.append(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
         let btn = gtk::Button::builder()
             .icon_name("dw-coffee-symbolic")
@@ -49,7 +79,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
         btn.add_css_class("flat");
         let (ctx, b2) = (ctx.clone(), b.clone());
         btn.connect_clicked(move |_| dialogs::take_break(&ctx, &b2));
-        row.add_suffix(&btn);
+        actions.append(&btn);
     }
 
     let more = gtk::Button::builder()
@@ -66,7 +96,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
             }
         });
     }
-    row.add_suffix(&more);
+    actions.append(&more);
 
     if b.locked {
         let unlockable =
@@ -83,7 +113,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
                 dialogs::unlock(&ctx, &b);
             }
         });
-        row.add_suffix(&btn);
+        actions.append(&btn);
     } else {
         let stop = text_button("Stop", &["flat", "error"]);
         let (ctx, id) = (ctx.clone(), b.id.clone());
@@ -92,9 +122,25 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
             let (b, id) = (b.clone(), id.clone());
             ctx.act(move |c| c.stop_block(&id), move |_| b.set_sensitive(true));
         });
-        row.add_suffix(&stop);
+        actions.append(&stop);
     }
-    (row, b.clone())
+
+    let outer = adw::WrapBox::builder()
+        .child_spacing(12)
+        .line_spacing(8)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    outer.append(&header_box);
+    outer.append(&actions);
+
+    let row = gtk::ListBoxRow::builder()
+        .activatable(false)
+        .child(&outer)
+        .build();
+    (row, subtitle, b.clone())
 }
 
 fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
@@ -158,7 +204,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     info.append(&title);
     info.append(&subtitle);
 
-    let quick = gtk::Box::builder().spacing(8).margin_top(14).build();
+    let quick = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .margin_top(14)
+        .build();
     let choices = gtk::StringList::new(&[]);
     let dropdown = gtk::DropDown::builder()
         .model(&choices)
@@ -215,12 +265,38 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&others);
 
     // ---------------------------------------------------------------- updates
-    let sig = Rc::new(RefCell::new(String::new()));
-    let live_rows: Rc<RefCell<Vec<(adw::ActionRow, String)>>> = Rc::default();
+    struct DashboardBlockKey {
+        id: String,
+        active: bool,
+        locked: bool,
+        on_break: bool,
+        paused: bool,
+        can_break: bool,
+        protected: bool,
+    }
+    #[derive(Default)]
+    struct DashboardSig {
+        initialized: bool,
+        config_version: u64,
+        blocks: Vec<DashboardBlockKey>,
+        legacy_config_sig: String,
+    }
+    #[derive(Default)]
+    struct EnforcingCountsCache {
+        valid: bool,
+        config_version: u64,
+        enforcing_ids: Vec<String>,
+        site_count: usize,
+        app_count: usize,
+        allowed_count: Option<usize>,
+    }
+    let sig = Rc::new(RefCell::new(DashboardSig::default()));
+    let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));
+    let live_rows: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::default();
     let update = {
         let ctx = ctx.clone();
         move || {
-            let Some(s): Option<Status> = ctx.store.status() else {
+            let Some(s) = ctx.store.status() else {
                 return;
             };
             let now = deepwork_core::now();
@@ -228,32 +304,59 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
 
             // Rebuild lists only when something structural changed.
-            let new_sig = signature(
-                &s.blocks
-                    .iter()
-                    .map(|b| {
-                        (
-                            &b.id,
-                            &b.config,
-                            b.active,
-                            b.locked,
-                            b.on_break,
-                            b.paused,
-                            b.allowance_left >= 60.0,
-                            b.protected,
-                        )
+            let legacy_sig = (s.config_version == 0).then(|| {
+                signature(
+                    &s.blocks
+                        .iter()
+                        .map(|b| (&b.id, &b.config))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let unchanged = {
+                let prev = sig.borrow();
+                prev.initialized
+                    && prev.config_version == s.config_version
+                    && legacy_sig
+                        .as_deref()
+                        .is_none_or(|ls| prev.legacy_config_sig == ls)
+                    && prev.blocks.len() == s.blocks.len()
+                    && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
+                        k.id == b.id
+                            && k.active == b.active
+                            && k.locked == b.locked
+                            && k.on_break == b.on_break
+                            && k.paused == b.paused
+                            && k.can_break == (b.allowance_left >= 60.0)
+                            && k.protected == b.protected
                     })
-                    .collect::<Vec<_>>(),
-            );
-            if *sig.borrow() != new_sig {
-                *sig.borrow_mut() = new_sig;
+            };
+            if !unchanged {
+                {
+                    let mut prev = sig.borrow_mut();
+                    prev.initialized = true;
+                    prev.config_version = s.config_version;
+                    prev.legacy_config_sig = legacy_sig.unwrap_or_default();
+                    prev.blocks = s
+                        .blocks
+                        .iter()
+                        .map(|b| DashboardBlockKey {
+                            id: b.id.clone(),
+                            active: b.active,
+                            locked: b.locked,
+                            on_break: b.on_break,
+                            paused: b.paused,
+                            can_break: b.allowance_left >= 60.0,
+                            protected: b.protected,
+                        })
+                        .collect();
+                }
                 clear_listbox(&running_list);
                 clear_listbox(&others_list);
                 live_rows.borrow_mut().clear();
                 for b in &active {
-                    let (row, b) = active_row(&ctx, b);
+                    let (row, subtitle, b) = active_row(&ctx, b);
                     running_list.append(&row);
-                    live_rows.borrow_mut().push((row, b.id));
+                    live_rows.borrow_mut().push((subtitle, b.id));
                 }
                 for b in &idle {
                     others_list.append(&idle_row(&ctx, b));
@@ -276,9 +379,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 start_btn.set_visible(!idle.is_empty());
                 create_btn.set_visible(s.blocks.is_empty());
             }
-            for (row, id) in live_rows.borrow().iter() {
+            for (subtitle, id) in live_rows.borrow().iter() {
                 if let Some(b) = s.blocks.iter().find(|b| b.id == *id) {
-                    row.set_subtitle(&live_line(b, now));
+                    subtitle.set_label(&live_line(b, now));
                 }
             }
 
@@ -325,14 +428,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .total_cmp(&b.window_end.unwrap_or(0.0))
             }) {
                 ctx.record_announcement_state("freeze_state", "not_frozen");
-                let sites: std::collections::BTreeSet<String> = enforcing
-                    .iter()
-                    .flat_map(|b| b.config.effective_websites())
-                    .collect();
-                let apps: std::collections::BTreeSet<String> = enforcing
-                    .iter()
-                    .flat_map(|b| b.config.effective_apps())
-                    .collect();
                 let end = primary.window_end.unwrap_or(now);
                 let start = primary.window_start.unwrap_or(now);
                 if enforcing.is_empty() {
@@ -367,28 +462,75 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     );
                 } else {
                     title.set_label("Focus mode is on");
+                    let (site_count, app_count, allowed_count) = {
+                        let cache_hit = {
+                            let c = counts_cache.borrow();
+                            s.config_version != 0
+                                && c.valid
+                                && c.config_version == s.config_version
+                                && c.enforcing_ids.len() == enforcing.len()
+                                && c.enforcing_ids
+                                    .iter()
+                                    .zip(&enforcing)
+                                    .all(|(id, b)| id == &b.id)
+                        };
+                        if cache_hit {
+                            let c = counts_cache.borrow();
+                            (c.site_count, c.app_count, c.allowed_count)
+                        } else {
+                            let (site_count, app_count, allowed_count) = if enforcing.len() == 1
+                                && s.config_version != 0
+                                && enforcing[0].config.allowed_apps().is_none()
+                            {
+                                (
+                                    enforcing[0].effective_website_count,
+                                    enforcing[0].effective_app_count,
+                                    None,
+                                )
+                            } else {
+                                let sites: std::collections::BTreeSet<String> = enforcing
+                                    .iter()
+                                    .flat_map(|b| b.config.effective_websites())
+                                    .collect();
+                                let apps: std::collections::BTreeSet<String> = enforcing
+                                    .iter()
+                                    .flat_map(|b| b.config.effective_apps())
+                                    .collect();
+                                let mut allow_lists =
+                                    enforcing.iter().filter_map(|b| b.config.allowed_apps());
+                                let allowed_count = allow_lists.next().map(|first| {
+                                    let mut common: std::collections::BTreeSet<String> =
+                                        first.iter().map(|a| a.to_lowercase()).collect();
+                                    for list in allow_lists {
+                                        let set: std::collections::BTreeSet<String> =
+                                            list.iter().map(|a| a.to_lowercase()).collect();
+                                        common.retain(|a| set.contains(a));
+                                    }
+                                    for blocked in &apps {
+                                        common.remove(&blocked.to_lowercase());
+                                    }
+                                    common.len()
+                                });
+                                (sites.len(), apps.len(), allowed_count)
+                            };
+                            let mut c = counts_cache.borrow_mut();
+                            c.valid = s.config_version != 0;
+                            c.config_version = s.config_version;
+                            c.enforcing_ids = enforcing.iter().map(|b| b.id.clone()).collect();
+                            c.site_count = site_count;
+                            c.app_count = app_count;
+                            c.allowed_count = allowed_count;
+                            (site_count, app_count, allowed_count)
+                        }
+                    };
                     let mut what = vec![];
-                    if !sites.is_empty() {
-                        what.push(plural(sites.len(), "website", "websites"));
+                    if site_count > 0 {
+                        what.push(plural(site_count, "website", "websites"));
                     }
-                    let mut allow_lists = enforcing.iter().filter_map(|b| b.config.allowed_apps());
-                    let allowed_count = allow_lists.next().map(|first| {
-                        let mut common: std::collections::BTreeSet<String> =
-                            first.iter().map(|a| a.to_lowercase()).collect();
-                        for list in allow_lists {
-                            let set: std::collections::BTreeSet<String> =
-                                list.iter().map(|a| a.to_lowercase()).collect();
-                            common.retain(|a| set.contains(a));
-                        }
-                        for blocked in &apps {
-                            common.remove(&blocked.to_lowercase());
-                        }
-                        common.len()
-                    });
                     if let Some(n) = allowed_count {
                         what.push(crate::util::all_apps_but(n));
-                    } else if !apps.is_empty() {
-                        what.push(plural(apps.len(), "app", "apps"));
+                    } else if app_count > 0 {
+                        what.push(plural(app_count, "app", "apps"));
                     }
                     let locked = active.iter().any(|b| b.locked);
                     let until = format_time(end);
@@ -471,7 +613,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
 
     crate::pages::page_shell(&content, &header).upcast()
 }

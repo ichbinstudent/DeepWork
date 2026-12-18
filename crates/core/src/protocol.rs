@@ -28,7 +28,10 @@ pub fn socket_path() -> String {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
-    Status,
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_config_version: Option<u64>,
+    },
     Events {
         since: u64,
     },
@@ -88,14 +91,26 @@ pub enum ErrorCode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Response {
+pub struct Response<T = serde_json::Value> {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
     #[serde(default)]
-    pub data: serde_json::Value,
+    pub data: T,
+}
+
+impl<T> Response<T> {
+    /// Construct a typed success response without an intermediate `serde_json::Value`.
+    pub fn typed_ok(data: T) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            error_code: None,
+            data,
+        }
+    }
 }
 
 impl Response {
@@ -146,9 +161,13 @@ pub struct BlockStatus {
     /// Why the lock is held, e.g. "random" or "protected".
     pub lock_reason: Option<LockKind>,
     pub protected: bool,
+    /// Precomputed count of effective websites (own + filter lists).
+    pub effective_website_count: usize,
+    /// Precomputed count of effective blocked apps (own + filter lists).
+    pub effective_app_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub version: String,
     pub now: f64,
@@ -162,6 +181,10 @@ pub struct Status {
     pub hardcore: HardcoreStatus,
     #[serde(default)]
     pub capabilities: Capabilities,
+    #[serde(default)]
+    pub config_version: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configs_omitted: bool,
 }
 
 /// What the service can do on this operating system. Features that are

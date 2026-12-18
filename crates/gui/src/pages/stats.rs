@@ -222,7 +222,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
     {
         let ctx = ctx.clone();
         refresh.connect_clicked(move |btn| {

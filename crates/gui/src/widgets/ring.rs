@@ -10,7 +10,10 @@ use gtk::prelude::*;
 use crate::theme::RING_TRACK_ALPHA;
 use crate::util::color_rgba;
 
-use super::{a11y, connect_theme_redraw, set_source_alpha, set_source_opaque};
+use super::{a11y, connect_theme_redraw, on_font_change, set_source_alpha, set_source_opaque};
+
+const STROKE_WIDTH: f64 = 12.0;
+const INNER_PADDING: f64 = 14.0;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum RingColor {
@@ -92,17 +95,27 @@ fn update_a11y_cache(cache: &mut Option<RingA11y>, next: &RingA11y) -> bool {
 pub struct Ring {
     pub widget: gtk::Overlay,
     area: gtk::DrawingArea,
+    center: gtk::Box,
+    min_size: i32,
     state: Rc<RefCell<(f64, RingColor)>>,
     last_a11y: Rc<RefCell<Option<RingA11y>>>,
     pub time: gtk::Label,
     pub caption: gtk::Label,
 }
 
+fn ring_diameter(center: &gtk::Box, min_size: i32) -> i32 {
+    let (_, nat_w, _, _) = center.measure(gtk::Orientation::Horizontal, -1);
+    let (_, nat_h, _, _) = center.measure(gtk::Orientation::Vertical, -1);
+    let diagonal = (nat_w as f64).hypot(nat_h as f64);
+    let needed = (diagonal + 2.0 * (STROKE_WIDTH + INNER_PADDING)).ceil() as i32;
+    needed.max(min_size)
+}
+
 impl Ring {
-    pub fn new(size: i32) -> Self {
+    pub fn new(min_size: i32) -> Self {
         let area = a11y::drawing_area(gtk::AccessibleRole::ProgressBar);
-        area.set_content_width(size);
-        area.set_content_height(size);
+        area.set_content_width(min_size);
+        area.set_content_height(min_size);
         connect_theme_redraw(&area);
         a11y::set_progress_range(&area, 0.0, 100.0);
         let state = Rc::new(RefCell::new((0.0, RingColor::Accent)));
@@ -113,7 +126,7 @@ impl Ring {
                 (s.0, s.1.resolve())
             };
             let fg = area.color();
-            let line = 12.0;
+            let line = STROKE_WIDTH;
             let r = (w.min(h) as f64 - line) / 2.0;
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             cr.set_line_width(line);
@@ -153,13 +166,28 @@ impl Ring {
             .valign(gtk::Align::Center)
             .build();
         widget.add_overlay(&center);
-        Self {
+        let ring = Self {
             widget,
             area,
+            center,
+            min_size,
             state,
             last_a11y: Rc::default(),
             time,
             caption,
+        };
+        {
+            let r = ring.clone();
+            on_font_change(&ring.area, move || r.update_size());
+        }
+        ring
+    }
+
+    pub fn update_size(&self) {
+        let size = ring_diameter(&self.center, self.min_size);
+        if self.area.content_width() != size || self.area.content_height() != size {
+            self.area.set_content_width(size);
+            self.area.set_content_height(size);
         }
     }
 
@@ -174,6 +202,7 @@ impl Ring {
         }
         self.time.set_label(time);
         self.caption.set_label(caption);
+        self.update_size();
 
         let next = format_ring_a11y(mode, fraction, time);
         if update_a11y_cache(&mut self.last_a11y.borrow_mut(), &next) {

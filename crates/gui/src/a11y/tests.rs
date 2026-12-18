@@ -14,6 +14,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(tile.accessible_role(), gtk::AccessibleRole::Group);
         assert!(tile.has_css_class("stat-tile"));
         assert!(value.has_css_class("stat-value"));
+        assert!(value.wraps());
         let first = tile
             .first_child()
             .and_downcast::<gtk::Label>()
@@ -45,8 +46,15 @@ fn semantic_widget_helpers_expose_expected_roles() {
         // radio_group (with adw::ActionRow) and radio_toggle
         let color_row = adw::ActionRow::builder().title("Color").build();
         let group = radio_group(4, &color_row);
-        assert_eq!(group.accessible_role(), gtk::AccessibleRole::RadioGroup);
-        assert_eq!(group.spacing(), 4);
+        assert_eq!(
+            group
+                .upcast_ref::<gtk::Widget>()
+                .upcast_ref::<gtk::Accessible>()
+                .accessible_role(),
+            gtk::AccessibleRole::RadioGroup
+        );
+        assert_eq!(group.child_spacing(), 4);
+        assert_eq!(group.line_spacing(), 4);
 
         let swatch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let radio = radio_toggle(&swatch, "blue");
