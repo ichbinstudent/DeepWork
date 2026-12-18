@@ -482,7 +482,14 @@ pub fn build(
         }
     };
     update();
-    store.subscribe(update);
+    store.subscribe_ui(update);
+
+    {
+        let store = store.clone();
+        window.connect_visible_notify(move |w| {
+            store.set_ui_visible(w.is_visible());
+        });
+    }
 
     debug_hooks(&ctx);
 

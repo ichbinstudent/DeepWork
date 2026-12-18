@@ -176,7 +176,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
 
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
