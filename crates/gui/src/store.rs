@@ -391,6 +391,22 @@ impl Store {
         self.refresh_stats_then(|| {});
     }
 
+    pub fn fetch_stats(
+        self: &Rc<Self>,
+        days: u32,
+        on_done: impl FnOnce(Result<Stats, ClientError>) + 'static,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.worker.send_blocking(Box::new(move |client| {
+            let _ = tx.send_blocking(client.stats(days));
+        }));
+        glib::spawn_future_local(async move {
+            if let Ok(stats) = rx.recv().await {
+                on_done(stats);
+            }
+        });
+    }
+
     pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce() + 'static) {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {

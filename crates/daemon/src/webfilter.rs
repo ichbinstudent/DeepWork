@@ -11,19 +11,23 @@ use std::io::{self, Read};
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 
-/// `example.com` blocks `example.com` and every subdomain.
-pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
+/// Return the configured blocklist domain matching `host` (either `host`
+/// itself or a parent domain), after normalizing case and trailing dots.
+pub fn matched_domain<'a>(host: &str, blocked: &'a HashSet<String>) -> Option<&'a str> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut s = host.as_str();
     loop {
-        if blocked.contains(s) {
-            return true;
+        if let Some(domain) = blocked.get(s) {
+            return Some(domain.as_str());
         }
-        match s.find('.') {
-            Some(i) => s = &s[i + 1..],
-            None => return false,
-        }
+        let i = s.find('.')?;
+        s = &s[i + 1..];
     }
+}
+
+/// `example.com` blocks `example.com` and every subdomain.
+pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
+    matched_domain(host, blocked).is_some()
 }
 
 // ----------------------------------------------------------------------------- TLS
