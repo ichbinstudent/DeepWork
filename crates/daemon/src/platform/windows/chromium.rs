@@ -148,9 +148,10 @@ impl RegistryPolicies {
     }
 
     fn write(&self, domains: &[String], allowed: Option<&[String]>) -> io::Result<bool> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = &mut *guard;
         if domains.is_empty() && allowed.is_none() {
-            return self.restore_locked(&mut cache);
+            return self.restore_locked(cache);
         }
         let policy = chromium_policy(domains, allowed);
         let Some(policy) = policy.as_object() else {
