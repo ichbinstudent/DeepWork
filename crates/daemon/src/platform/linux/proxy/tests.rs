@@ -386,6 +386,73 @@ fn listens_on_free_ports() {
 }
 
 #[test]
+fn tls_refuses_ech_when_blocking_and_allows_non_ech() {
+    use crate::webfilter::tests::{client_hello, client_hello_with_ech};
+
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dst = upstream_listener.local_addr().unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+
+    // ECH handshakes (whether 0xfe0d comes before or after server_name) are
+    // refused while blocking is active, even when the outer SNI is allowed.
+    for ech_before_sni in [true, false] {
+        let shared = shared();
+        shared.names.has_with("example.org", LOCAL, |_| vec![LOCAL]);
+        let (browser, client) = pair();
+        let s = shared.clone();
+        let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+        let hello = client_hello_with_ech("example.org", ech_before_sni);
+        (&browser).write_all(&hello).unwrap();
+        assert!(drain(&browser).is_empty());
+        done.join().unwrap().unwrap();
+        assert_eq!(
+            shared.refused.load(Ordering::Relaxed),
+            1,
+            "ech_before_sni={ech_before_sni}"
+        );
+        assert_eq!(
+            upstream_listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    // Non-ECH handshakes for an allowed site still succeed and reach upstream.
+    upstream_listener.set_nonblocking(false).unwrap();
+    let shared = shared();
+    shared.names.has_with("example.org", LOCAL, |_| vec![LOCAL]);
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+    let hello = client_hello("example.org");
+    (&browser).write_all(&hello).unwrap();
+    let (server, _) = upstream_listener.accept().unwrap();
+    let mut got = vec![0u8; hello.len()];
+    (&server).read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
+    assert_eq!(shared.refused.load(Ordering::Relaxed), 0);
+    let _ = browser.shutdown(Shutdown::Both);
+    let _ = server.shutdown(Shutdown::Both);
+    done.join().unwrap().unwrap();
+
+    // ECH handshakes are allowed when the blocklist is empty.
+    let shared = Arc::new(Shared::new(vec![], 4));
+    shared.names.has_with("example.org", LOCAL, |_| vec![LOCAL]);
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+    let hello = client_hello_with_ech("example.org", false);
+    (&browser).write_all(&hello).unwrap();
+    let (server, _) = upstream_listener.accept().unwrap();
+    let mut got = vec![0u8; hello.len()];
+    (&server).read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
+    assert_eq!(shared.refused.load(Ordering::Relaxed), 0);
+    let _ = browser.shutdown(Shutdown::Both);
+    let _ = server.shutdown(Shutdown::Both);
+    done.join().unwrap().unwrap();
+}
+
+#[test]
 fn relay_shares_sockets_without_duplicating_descriptors() {
     let shared = shared();
     let (browser, client) = pair();
