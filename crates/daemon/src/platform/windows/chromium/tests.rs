@@ -1,11 +1,11 @@
 use super::*;
 
 fn store(root: &str, dir: &std::path::Path) -> RegistryPolicies {
-    RegistryPolicies {
-        hive: Hive::User,
-        keys: vec![format!(r"{root}\Google\Chrome")],
-        backup: dir.join("chromium-registry.orig.json"),
-    }
+    RegistryPolicies::new(
+        Hive::User,
+        vec![format!(r"{root}\Google\Chrome")],
+        dir.join("chromium-registry.orig.json"),
+    )
 }
 
 fn domains(d: &[&str]) -> Vec<String> {
@@ -76,6 +76,88 @@ fn registry_policies_round_trip() {
     // SAFETY: valid path.
     unsafe { RegDeleteTreeW(hkcu, wide(&root2).as_ptr()) };
     unsafe { RegDeleteKeyExW(hkcu, wide(&root2).as_ptr(), KEY_WOW64_64KEY, 0) };
+
+    // SAFETY: valid path.
+    unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn merge_blocklist_preserves_order_dedups_and_caps() {
+    let existing = domains(&["first.example", "second.example"]);
+    let merged = merge_blocklist(
+        &existing,
+        [
+            "second.example",
+            "third.example",
+            "first.example",
+            "fourth.example",
+            "third.example",
+        ],
+        4,
+    );
+    assert_eq!(
+        merged,
+        domains(&[
+            "first.example",
+            "second.example",
+            "third.example",
+            "fourth.example"
+        ])
+    );
+
+    // Large input exercises linear deduplication and enforces the cap.
+    let many: Vec<String> = (0..5_000).map(|i| format!("d{i:04}.example")).collect();
+    let capped = merge_blocklist(
+        &existing,
+        many.iter().map(String::as_str),
+        crate::browser::CHROMIUM_MAX_ENTRIES,
+    );
+    assert_eq!(capped.len(), crate::browser::CHROMIUM_MAX_ENTRIES);
+    assert_eq!(capped[0], "first.example");
+    assert_eq!(capped[1], "second.example");
+    assert_eq!(capped[2], "d0000.example");
+}
+
+#[test]
+fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
+    let root = format!(r"Software\DeepWorkCacheTest{}", std::process::id());
+    let dir = std::env::temp_dir().join(format!("deepwork-reg-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let hkcu = Hive::User.hkey();
+    let chrome = format!(r"{root}\Google\Chrome");
+
+    let s = store(&root, &dir);
+
+    // Restoring when nothing was written is a no-op.
+    assert!(!s.write(&[]).unwrap());
+
+    // First write populates registry and returns true.
+    assert!(s.write(&domains(&["reddit.com"])).unwrap());
+    // Repeated write with identical domains is skipped and returns false.
+    let key = Key::open(hkcu, &chrome, true).unwrap();
+    key.write_list("URLBlocklist", &["sentinel.example".into()])
+        .unwrap();
+    assert!(!s.write(&domains(&["reddit.com"])).unwrap());
+    // Sentinel remains untouched because cached values matched and write was skipped.
+    assert_eq!(key.read_list("URLBlocklist").unwrap(), ["sentinel.example"]);
+
+    // Changing domains writes the updated list and returns true.
+    assert!(s.write(&domains(&["youtube.com"])).unwrap());
+    assert_eq!(key.read_list("URLBlocklist").unwrap(), ["youtube.com"]);
+    drop(key);
+
+    // Restore returns true, cleans up keys and backup, and resets cache.
+    assert!(s.write(&[]).unwrap());
+    assert!(!s.backup.exists());
+    assert!(Key::open(hkcu, &root, false).is_none());
+    assert!(!s.write(&[]).unwrap());
+
+    // Re-applying after restore writes again cleanly.
+    assert!(s.write(&domains(&["reddit.com"])).unwrap());
+    assert!(s.write(&[]).unwrap());
 
     // SAFETY: valid path.
     unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };

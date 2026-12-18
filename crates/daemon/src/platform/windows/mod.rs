@@ -62,14 +62,14 @@ pub fn platform(opts: &Options) -> Platform {
         browsers: Some(Layout {
             chromium: &[],
             chromium_store: (!opts.sandbox).then(|| {
-                Box::new(chromium::RegistryPolicies {
-                    hive: chromium::Hive::Machine,
-                    keys: chromium::BROWSER_KEYS
+                Box::new(chromium::RegistryPolicies::new(
+                    chromium::Hive::Machine,
+                    chromium::BROWSER_KEYS
                         .iter()
                         .map(|k| k.to_string())
                         .collect(),
-                    backup: opts.state_dir.join("chromium-registry.orig.json"),
-                }) as Box<dyn PolicyStore>
+                    opts.state_dir.join("chromium-registry.orig.json"),
+                )) as Box<dyn PolicyStore>
             }),
             firefox: Some((
                 r"C:\Program Files\Mozilla Firefox\distribution\policies.json",
