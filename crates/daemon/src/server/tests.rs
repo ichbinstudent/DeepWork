@@ -830,3 +830,199 @@ fn password_create_update_and_unlock_over_ipc() {
         .ok
     );
 }
+
+#[test]
+fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
+    use deepwork_core::model::{BlockConfig, LockKind, fixed_zone};
+    use deepwork_core::protocol::{Capabilities, Status};
+
+    let utc = fixed_zone(0);
+    let t0 = 1_800_000_000.0;
+    let mono0 = 10_000.0;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-ipc".into(),
+        Capabilities::all("test"),
+    )));
+    let limiter = HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL);
+
+    let dispatch = |req: Request, wall: f64, mono: f64| -> Response {
+        let z = utc.clone();
+        let wire =
+            dispatch_request_with_clock(req, &daemon, Some(&Caller::Admin), &limiter, || {
+                (wall, mono, z.clone())
+            });
+        serde_json::from_slice(&wire).unwrap()
+    };
+
+    // Initialize baselines and create a strict block + a password-locked block.
+    daemon
+        .write()
+        .unwrap()
+        .sync_clock_and_zone(t0, mono0, utc.clone());
+
+    let strict_cfg = BlockConfig {
+        name: "Strict".into(),
+        websites: vec!["reddit.com".into()],
+        lock: LockKind::Strict,
+        ..Default::default()
+    };
+    let strict_id: String = serde_json::from_value(
+        dispatch(
+            Request::CreateBlock {
+                config: strict_cfg.clone(),
+                password: None,
+            },
+            t0,
+            mono0,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        dispatch(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 10,
+            },
+            t0,
+            mono0,
+        )
+        .ok
+    );
+
+    let pw_cfg = BlockConfig {
+        name: "Pw".into(),
+        websites: vec!["news.ycombinator.com".into()],
+        lock: LockKind::Password,
+        ..Default::default()
+    };
+    let pw_id: String = serde_json::from_value(
+        dispatch(
+            Request::CreateBlock {
+                config: pw_cfg,
+                password: Some("correct-pass".into()),
+            },
+            t0,
+            mono0,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        dispatch(
+            Request::StartBlock {
+                id: pw_id.clone(),
+                minutes: 10,
+            },
+            t0,
+            mono0,
+        )
+        .ok
+    );
+
+    // Exhaust free guesses so password backoff (5s) is active.
+    for _ in 0..5 {
+        let r = dispatch(
+            Request::Unlock {
+                id: pw_id.clone(),
+                response: "wrong".into(),
+            },
+            t0,
+            mono0,
+        );
+        assert!(!r.ok);
+    }
+
+    // Confirm read-only Status needs no clock sync when clock advances normally.
+    assert!(
+        !daemon
+            .read()
+            .unwrap()
+            .needs_clock_sync(t0 + 0.5, mono0 + 0.5)
+    );
+
+    // Jump wall clock forward by +20 minutes (past both the 10-min session and 5s backoff)
+    // while monotonic time only advances 0.5s — BEFORE any tick runs!
+    let jumped_wall = t0 + 1200.5;
+    let jumped_mono = mono0 + 0.5;
+
+    assert!(
+        daemon
+            .read()
+            .unwrap()
+            .needs_clock_sync(jumped_wall, jumped_mono)
+    );
+
+    // StopBlock must be refused because the session deadline was shifted before evaluation.
+    let stop_res = dispatch(
+        Request::StopBlock {
+            id: strict_id.clone(),
+        },
+        jumped_wall,
+        jumped_mono,
+    );
+    assert!(!stop_res.ok, "StopBlock must be refused after clock jump");
+
+    // DeleteBlock must be refused.
+    let del_res = dispatch(
+        Request::DeleteBlock {
+            id: strict_id.clone(),
+        },
+        jumped_wall + 0.1,
+        jumped_mono + 0.1,
+    );
+    assert!(!del_res.ok, "DeleteBlock must be refused after clock jump");
+
+    // UpdateBlock (weakening by removing websites) must be refused.
+    let mut weakened = strict_cfg;
+    weakened.websites.clear();
+    let upd_res = dispatch(
+        Request::UpdateBlock {
+            id: strict_id,
+            config: weakened,
+            password: None,
+        },
+        jumped_wall + 0.2,
+        jumped_mono + 0.2,
+    );
+    assert!(!upd_res.ok, "UpdateBlock must be refused after clock jump");
+
+    // Unlock must still be blocked by the shifted password backoff even with the right password.
+    let unlock_res = dispatch(
+        Request::Unlock {
+            id: pw_id,
+            response: "correct-pass".into(),
+        },
+        jumped_wall + 0.3,
+        jumped_mono + 0.3,
+    );
+    assert!(
+        !unlock_res.ok,
+        "Unlock must still enforce shifted password backoff"
+    );
+    assert!(
+        unlock_res
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Too many wrong passwords"),
+        "expected backoff error, got: {:?}",
+        unlock_res.error
+    );
+
+    // Status reflects the shifted session_until.
+    let status_wire = dispatch_request_with_clock(
+        Request::Status {
+            known_config_version: None,
+        },
+        &daemon,
+        Some(&Caller::Admin),
+        &limiter,
+        || (jumped_wall + 0.4, jumped_mono + 0.4, utc.clone()),
+    );
+    let status: Response<Status> = serde_json::from_slice(&status_wire).unwrap();
+    assert!(status.ok);
+    assert!(status.data.blocks.iter().all(|b| b.locked && b.active));
+}

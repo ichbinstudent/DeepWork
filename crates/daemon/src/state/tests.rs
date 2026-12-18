@@ -2396,3 +2396,231 @@ fn status_omits_configs_only_when_known_version_matches() {
     assert_eq!(slim_resp.data.blocks[0].effective_app_count, 1);
     assert!(slim_resp.data.blocks[0].config.websites.is_empty());
 }
+
+#[test]
+fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let session_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    lock: LockKind::Strict,
+                    ..sites()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    let hardcore_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Hardcore".into(),
+                    websites: vec!["x.com".into()],
+                    lock: LockKind::Hardcore,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: session_id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: hardcore_id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Freeze { minutes: 10 }, T).ok);
+    let initial = d.tick(T, 1.0, 1.0);
+    assert!(initial.frozen);
+    assert!(initial.hardcore_until > T);
+
+    // Twenty consecutive +25-second wall-clock steps at 1-second monotonic intervals
+    // (total +500s wall skew, +20s real monotonic time).
+    let mut wall = T;
+    let mut last_plan = initial;
+    for _ in 0..20 {
+        wall += 26.0;
+        last_plan = d.tick(wall, 26.0, 1.0);
+    }
+
+    let expected_session_rem = 3600.0 - 20.0;
+    let expected_freeze_rem = 600.0 - 20.0;
+
+    let session_block = d.p.blocks.iter().find(|b| b.id == session_id).unwrap();
+    let hardcore_block = d.p.blocks.iter().find(|b| b.id == hardcore_id).unwrap();
+
+    assert!(
+        ((session_block.rt.session_until - wall) - expected_session_rem).abs() < 1e-6,
+        "session remaining should be preserved: got {}",
+        session_block.rt.session_until - wall
+    );
+    assert!(
+        ((hardcore_block.rt.session_until - wall) - expected_session_rem).abs() < 1e-6,
+        "hardcore session remaining should be preserved: got {}",
+        hardcore_block.rt.session_until - wall
+    );
+    assert!(
+        ((last_plan.hardcore_until - wall) - expected_session_rem).abs() < 1e-6,
+        "hardcore plan deadline should be preserved: got {}",
+        last_plan.hardcore_until - wall
+    );
+    assert!(last_plan.frozen);
+    assert!(
+        ((d.p.frozen_until - wall) - expected_freeze_rem).abs() < 1e-6,
+        "freeze remaining should be preserved: got {}",
+        d.p.frozen_until - wall
+    );
+}
+
+#[test]
+fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    d.tick(T, 1.0, 1.0);
+
+    // 100 ticks of normal 400 ppm NTP slew should never emit a clock event.
+    let mut wall = T;
+    for _ in 0..100 {
+        wall += 1.0004;
+        d.tick(wall, 1.0004, 1.0);
+    }
+    assert!(
+        !d.events.iter().any(|e| e.kind == "clock"),
+        "normal NTP slew must not trigger clock-change events"
+    );
+
+    // Ten consecutive +2s skew steps (each below the 3s threshold) accumulate and compensate.
+    let rem_before = d.p.blocks[0].rt.session_until - wall;
+    for _ in 0..10 {
+        wall += 3.0;
+        d.tick(wall, 3.0, 1.0);
+    }
+    let rem_after = d.p.blocks[0].rt.session_until - wall;
+    assert!(
+        d.events.iter().any(|e| e.kind == "clock"),
+        "cumulative +2s steps should trigger compensation"
+    );
+    // 10s monotonic elapsed, at most <3s uncompensated residual skew.
+    assert!(
+        (rem_before - rem_after - 10.0).abs() < CLOCK_SKEW_THRESHOLD,
+        "remaining duration should only drop by ~10s monotonic time: before={rem_before}, after={rem_after}"
+    );
+}
+
+#[test]
+fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight() {
+    use deepwork_core::model::{fixed_zone, pin_zone};
+
+    let utc = fixed_zone(0);
+    pin_zone(utc.clone());
+    // 23:50 UTC so a +20 minute clock jump crosses midnight into the next day.
+    let late = T - (T % DAY) + 23.0 * 3600.0 + 50.0 * 60.0;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        Some("secret"),
+    );
+    d.zone = Some(utc.clone());
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            late
+        )
+        .ok
+    );
+
+    // Exhaust today's break allowance.
+    assert!(d.take_break(&id, 10, late).is_ok());
+    assert_eq!(d.p.blocks[0].allowance_left(late), 0.0);
+
+    // Trigger password backoff (FREE_GUESSES wrong passwords => 5s wait).
+    for _ in 0..FREE_GUESSES {
+        let r = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: "wrong".into(),
+            },
+            late,
+        );
+        assert!(!r.ok);
+    }
+    let (_, next_before) = d.guesses[&id];
+    assert!((next_before - (late + FIRST_GUESS_WAIT)).abs() < 1e-6);
+
+    // Jump wall clock forward by +20 minutes (crossing midnight) while only 1s monotonic passes.
+    let jumped = late + 1201.0;
+    d.adjust_for_clock_jump(jumped, 1201.0, 1.0);
+
+    // Password backoff deadline shifted so remaining wait is still ~4s.
+    let (_, next_after) = d.guesses[&id];
+    assert!(
+        ((next_after - jumped) - (FIRST_GUESS_WAIT - 1.0)).abs() < 1e-6,
+        "backoff remaining should be ~4s, got {}",
+        next_after - jumped
+    );
+    let locked_out = d.begin_unlock(&id, "secret", jumped);
+    match locked_out {
+        UnlockStep::Done(resp) => {
+            assert!(!resp.ok);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Too many wrong passwords"),
+                "unexpected error: {:?}",
+                resp.error
+            );
+        }
+        UnlockStep::VerifyPassword { .. } => panic!("backoff should still block verification"),
+    }
+
+    // Daily break allowance carried over to the new calendar day.
+    assert_eq!(d.p.blocks[0].allowance_left(jumped), 0.0);
+    assert!(d.take_break(&id, 1, jumped).is_err());
+
+    // Jumping backward across midnight also carries over allowance_used.
+    let back = jumped - 2.0 * DAY;
+    d.adjust_for_clock_jump(back, -2.0 * DAY + 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].allowance_left(back), 0.0);
+
+    pin_zone(system_zone());
+}

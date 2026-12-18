@@ -468,11 +468,13 @@ fn run() {
     };
 
     let caps = enforcer.capabilities();
-    let daemon = Arc::new(RwLock::new(Daemon::new(
-        persisted,
-        enforcer.boot_id(),
-        caps.clone(),
-    )));
+    let mut daemon_state = Daemon::new(persisted, enforcer.boot_id(), caps.clone());
+    daemon_state.sync_clock_and_zone(
+        deepwork_core::now(),
+        steady_seconds(),
+        deepwork_core::model::system_zone(),
+    );
+    let daemon = Arc::new(RwLock::new(daemon_state));
     let mut saver = persist::Saver::new(state_file, daemon.clone());
     #[cfg(unix)]
     install_shutdown_handlers();
@@ -511,8 +513,6 @@ fn run() {
         }
     );
 
-    let mut last_wall = deepwork_core::now();
-    let mut last_mono = steady_seconds();
     while !shutting_down() {
         for _ in 0..10 {
             if shutting_down() {
@@ -525,14 +525,10 @@ fn run() {
         }
         let wall = deepwork_core::now();
         let mono = steady_seconds();
-        let mono_dt = mono - last_mono;
-        let plan =
-            daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .tick(wall, wall - last_wall, mono_dt);
-        last_wall = wall;
-        last_mono = mono;
+        let plan = daemon
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .tick_clock(wall, mono);
 
         let kills = enforcer.apply(&plan);
 
@@ -549,13 +545,19 @@ fn run() {
     saver.flush(&daemon);
 }
 
+/// Whether [`steady_seconds`] measures time since OS boot (persisting across
+/// daemon restarts on the same boot) rather than process-local uptime.
+pub(crate) const STEADY_IS_BOOT_TIME: bool =
+    cfg!(any(target_os = "linux", target_os = "macos", windows));
+
 /// Seconds on a clock that nobody can set but that keeps counting while the
-/// computer sleeps. The tick loop compares it with the wall clock to notice
-/// the clock being moved; a clock that stopped during sleep (like `Instant`
-/// on Linux) would make every suspend look like the clock jumping forward,
-/// and a scheduled block would then run on for as long as the computer slept.
+/// computer sleeps. The tick loop and IPC handlers compare it with the wall
+/// clock to notice the clock being moved; a clock that stopped during sleep
+/// (like `Instant` on Linux) would make every suspend look like the clock
+/// jumping forward, and a scheduled block would then run on for as long as the
+/// computer slept.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn steady_seconds() -> f64 {
+pub(crate) fn steady_seconds() -> f64 {
     #[cfg(target_os = "linux")]
     const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
     // On macOS CLOCK_MONOTONIC counts sleep (CLOCK_UPTIME_RAW doesn't).
@@ -570,9 +572,17 @@ fn steady_seconds() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
 }
 
-/// On Windows `Instant` (QueryPerformanceCounter) already counts sleep.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn steady_seconds() -> f64 {
+/// On Windows `GetTickCount64` counts sleep and persists across daemon restarts
+/// on the same boot.
+#[cfg(windows)]
+pub(crate) fn steady_seconds() -> f64 {
+    // SAFETY: `GetTickCount64` takes no parameters and has no failure mode.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() as f64 / 1000.0 }
+}
+
+/// Fallback for other platforms: process-local monotonic clock.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn steady_seconds() -> f64 {
     use std::time::Instant;
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
