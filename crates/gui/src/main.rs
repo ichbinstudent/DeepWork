@@ -28,6 +28,9 @@ use crate::store::Store;
 use crate::window::Ctx;
 
 pub const APP_ID: &str = "io.github.ichbinstudent.DeepWork";
+pub const REPO_URL: &str = "https://github.com/ichbinstudent/deepwork";
+pub const TROUBLESHOOTING_URL: &str =
+    "https://github.com/ichbinstudent/deepwork/blob/main/docs/TROUBLESHOOTING.md";
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
 fn load_style() {
@@ -223,7 +226,7 @@ fn main() -> glib::ExitCode {
                             deepwork_core::VERSION.to_string()
                         })
                         .developer_name("DeepWork contributors")
-                        .website("https://github.com/ichbinstudent/deepwork")
+                        .website(REPO_URL)
                         .issue_url("https://github.com/ichbinstudent/deepwork/issues")
                         .license_type(gtk::License::Gpl30)
                         .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
