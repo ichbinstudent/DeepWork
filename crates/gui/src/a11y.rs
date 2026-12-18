@@ -36,6 +36,7 @@ pub fn stat_tile(label: &str) -> (gtk::Box, gtk::Label) {
         .build();
     let value = gtk::Label::builder()
         .xalign(0.0)
+        .wrap(true)
         .css_classes(["stat-value"])
         .build();
 
@@ -93,10 +94,11 @@ pub fn status_region(spacing: i32, label: &str) -> gtk::Box {
     region
 }
 
-/// Build a `RadioGroup` container labelled by `labelled_by`.
-pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> gtk::Box {
-    let group = gtk::Box::builder()
-        .spacing(spacing)
+/// Build a wrapping `RadioGroup` container labelled by `labelled_by`.
+pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> adw::WrapBox {
+    let group = adw::WrapBox::builder()
+        .child_spacing(spacing)
+        .line_spacing(spacing)
         .accessible_role(gtk::AccessibleRole::RadioGroup)
         .build();
     crate::util::set_labelled_by(&group, &[labelled_by]);

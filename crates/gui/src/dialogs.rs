@@ -14,7 +14,7 @@ use crate::announce::{
     count_search_matches, format_duration_announcement, format_search_announcement,
 };
 use crate::apps::{self, AppEntry};
-use crate::util::{decorative_icon, set_accessible_name, set_described_by};
+use crate::util::{WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by};
 use crate::window::Ctx;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -97,20 +97,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     big_box.append(&ends);
     content.append(&big_box);
 
-    let toggles = adw::ToggleGroup::builder()
-        .halign(gtk::Align::Center)
-        .build();
-    set_accessible_name(&toggles, "Duration presets");
-    toggles.add_css_class("round");
-    for (m, label) in PRESETS {
-        toggles.add(
-            adw::Toggle::builder()
-                .label(*label)
-                .name(m.to_string())
-                .build(),
-        );
-    }
-    content.append(&toggles);
+    let toggles = WrapToggleGroup::new(PRESETS);
+    set_accessible_name(&toggles.widget, "Duration presets");
+    content.append(&toggles.widget);
 
     let hours = adw::SpinRow::with_range(0.0, 24.0 * 30.0, 1.0);
     hours.set_title("Hours");
@@ -218,10 +207,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             hours.set_value((m / 60) as f64);
             minutes.set_value((m % 60) as f64);
             if !from_toggle {
-                match PRESETS.iter().find(|(p, _)| *p == m) {
-                    Some((p, _)) => toggles.set_active_name(Some(&p.to_string())),
-                    None => toggles.set_active(gtk::INVALID_LIST_POSITION),
-                }
+                let matched = PRESETS.iter().find(|(p, _)| *p == m).map(|(p, _)| *p);
+                toggles.set_active(matched);
             }
             updating.set(false);
             refresh(announce);
@@ -229,10 +216,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     };
     {
         let (updating, set_total) = (updating.clone(), set_total.clone());
-        toggles.connect_active_name_notify(move |t| {
-            if !updating.get()
-                && let Some(m) = t.active_name().and_then(|n| n.parse().ok())
-            {
+        toggles.connect_changed(move |m| {
+            if !updating.get() {
                 set_total(m, true, true);
             }
         });

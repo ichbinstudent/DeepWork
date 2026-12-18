@@ -19,15 +19,45 @@ use crate::util::{
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
-fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
-    let row = adw::ActionRow::builder()
-        .title(glib_escape(&b.config.name))
+fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
+    let title = gtk::Label::builder()
+        .label(&b.config.name)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .css_classes(["title"])
         .build();
-    row.set_subtitle(&live_line(b, deepwork_core::now()));
-    row.add_prefix(&dot(&b.config.color));
+    let subtitle = gtk::Label::builder()
+        .label(live_line(b, deepwork_core::now()))
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["subtitle", "dim-label", "caption"])
+        .build();
+    let text_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    text_box.append(&title);
+    text_box.append(&subtitle);
+
+    let header_box = gtk::Box::builder()
+        .spacing(12)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    header_box.append(&dot(&b.config.color));
+    header_box.append(&text_box);
+
+    let actions = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
 
     let (text, class) = badge(b);
-    row.add_suffix(&pill(text, class));
+    actions.append(&pill(text, class));
 
     if b.paused {
         let btn = text_button("End Break", &["flat"]);
@@ -37,7 +67,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
             let (b, id) = (b.clone(), id.clone());
             ctx.act(move |c| c.end_break(&id), move |_| b.set_sensitive(true));
         });
-        row.add_suffix(&btn);
+        actions.append(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
         let btn = icon_button_labeled(
             "dw-coffee-symbolic",
@@ -49,7 +79,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
         );
         let (ctx, b2) = (ctx.clone(), b.clone());
         btn.connect_clicked(move |_| dialogs::take_break(&ctx, &b2));
-        row.add_suffix(&btn);
+        actions.append(&btn);
     }
 
     let more = icon_button_labeled(
@@ -65,7 +95,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
             }
         });
     }
-    row.add_suffix(&more);
+    actions.append(&more);
 
     if b.locked {
         let unlockable =
@@ -86,7 +116,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
                 dialogs::unlock(&ctx, &b);
             }
         });
-        row.add_suffix(&btn);
+        actions.append(&btn);
     } else {
         let stop = text_button("Stop", &["flat", "error"]);
         let (ctx, id) = (ctx.clone(), b.id.clone());
@@ -95,9 +125,25 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
             let (b, id) = (b.clone(), id.clone());
             ctx.act(move |c| c.stop_block(&id), move |_| b.set_sensitive(true));
         });
-        row.add_suffix(&stop);
+        actions.append(&stop);
     }
-    (row, b.clone())
+
+    let outer = adw::WrapBox::builder()
+        .child_spacing(12)
+        .line_spacing(8)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    outer.append(&header_box);
+    outer.append(&actions);
+
+    let row = gtk::ListBoxRow::builder()
+        .activatable(false)
+        .child(&outer)
+        .build();
+    (row, subtitle, b.clone())
 }
 
 fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
@@ -159,7 +205,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     info.append(&title);
     info.append(&subtitle);
 
-    let quick = gtk::Box::builder().spacing(8).margin_top(14).build();
+    let quick = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .margin_top(14)
+        .build();
     let choices = gtk::StringList::new(&[]);
     let dropdown = gtk::DropDown::builder()
         .model(&choices)
@@ -244,7 +294,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     let sig = Rc::new(RefCell::new(DashboardSig::default()));
     let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));
-    let live_rows: Rc<RefCell<Vec<(adw::ActionRow, String)>>> = Rc::default();
+    let live_rows: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::default();
     let update = {
         let ctx = ctx.clone();
         move || {
@@ -306,9 +356,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 clear_listbox(&others_list);
                 live_rows.borrow_mut().clear();
                 for b in &active {
-                    let (row, b) = active_row(&ctx, b);
+                    let (row, subtitle, b) = active_row(&ctx, b);
                     running_list.append(&row);
-                    live_rows.borrow_mut().push((row, b.id));
+                    live_rows.borrow_mut().push((subtitle, b.id));
                 }
                 for b in &idle {
                     others_list.append(&idle_row(&ctx, b));
@@ -331,9 +381,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 start_btn.set_visible(!idle.is_empty());
                 create_btn.set_visible(s.blocks.is_empty());
             }
-            for (row, id) in live_rows.borrow().iter() {
+            for (subtitle, id) in live_rows.borrow().iter() {
                 if let Some(b) = s.blocks.iter().find(|b| b.id == *id) {
-                    row.set_subtitle(&live_line(b, now));
+                    subtitle.set_label(&live_line(b, now));
                 }
             }
 
