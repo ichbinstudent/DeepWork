@@ -513,14 +513,18 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 dialog.close();
                 return;
             };
-            shown.set_label(&challenge);
-            progress.set_label(&format!("0 / {} correct", challenge.chars().count()));
+            let current_challenge = Rc::new(RefCell::new(challenge));
+            shown.set_label(&current_challenge.borrow());
+            progress.set_label(&format!(
+                "0 / {} correct",
+                current_challenge.borrow().chars().count()
+            ));
             let last = Rc::new(RefCell::new(String::new()));
             let guard = Rc::new(Cell::new(false));
             let in_flight = Rc::new(Cell::new(false));
             {
-                let (challenge, go, progress, last, guard, in_flight, entry_error) = (
-                    challenge.clone(),
+                let (current_challenge, go, progress, last, guard, in_flight, entry_error) = (
+                    current_challenge.clone(),
                     go.clone(),
                     progress.clone(),
                     last.clone(),
@@ -544,6 +548,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         return;
                     }
                     *last.borrow_mut() = text.clone();
+                    let challenge = current_challenge.borrow();
                     let correct = challenge
                         .chars()
                         .zip(text.chars())
@@ -564,19 +569,37 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                     } else {
                         entry_error.clear();
                     }
-                    go.set_sensitive(!in_flight.get() && text == challenge);
+                    go.set_sensitive(!in_flight.get() && text.as_str() == challenge.as_str());
                 });
             }
             let submit = {
-                let (ctx, dialog, entry, entry_error, go, id, name, challenge, in_flight) = (
+                let (
+                    ctx,
+                    dialog,
+                    shown,
+                    entry,
+                    entry_error,
+                    progress,
+                    go,
+                    id,
+                    name,
+                    current_challenge,
+                    last,
+                    guard,
+                    in_flight,
+                ) = (
                     ctx2.clone(),
                     dialog.clone(),
+                    shown.clone(),
                     entry.clone(),
                     entry_error.clone(),
+                    progress.clone(),
                     go.clone(),
                     id.clone(),
                     name.clone(),
-                    challenge.clone(),
+                    current_challenge.clone(),
+                    last.clone(),
+                    guard.clone(),
                     in_flight.clone(),
                 );
                 move || {
@@ -590,44 +613,78 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                     let (
                         ctx2,
                         dialog,
+                        shown,
                         entry,
                         entry_error,
+                        progress,
                         go,
                         id_rpc,
                         id_done,
                         name,
-                        challenge,
+                        current_challenge,
+                        last,
+                        guard,
                         in_flight,
                         then,
                     ) = (
                         ctx.clone(),
                         dialog.clone(),
+                        shown.clone(),
                         entry.clone(),
                         entry_error.clone(),
+                        progress.clone(),
                         go.clone(),
                         id.clone(),
                         id.clone(),
                         name.clone(),
-                        challenge.clone(),
+                        current_challenge.clone(),
+                        last.clone(),
+                        guard.clone(),
                         in_flight.clone(),
                         then.clone(),
                     );
                     ctx.store.run_and_refresh(
                         move |c| c.unlock(&id_rpc, &response),
-                        move |res| {
-                            in_flight.set(false);
-                            match res {
-                                Ok(_) => {
-                                    entry_error.clear();
-                                    dialog.close();
-                                    then();
-                                    after_unlock(&ctx2, &id_done, &name);
-                                }
-                                Err(e) => {
-                                    entry.set_sensitive(true);
-                                    go.set_sensitive(entry.text().as_str() == challenge.as_str());
-                                    entry_error.set(&e.to_string());
-                                }
+                        move |res| match res {
+                            Ok(_) => {
+                                in_flight.set(false);
+                                entry_error.clear();
+                                dialog.close();
+                                then();
+                                after_unlock(&ctx2, &id_done, &name);
+                            }
+                            Err(e) => {
+                                let err_msg = e.to_string();
+                                entry_error.set(&err_msg);
+                                let id_refresh = id_done.clone();
+                                ctx2.store.run_and_refresh(
+                                    move |c| c.unlock_challenge(&id_refresh),
+                                    move |refresh_res| {
+                                        in_flight.set(false);
+                                        if let Ok(next_challenge) = refresh_res {
+                                            *current_challenge.borrow_mut() =
+                                                next_challenge.clone();
+                                            shown.set_label(&next_challenge);
+                                            guard.set(true);
+                                            last.borrow_mut().clear();
+                                            entry.set_text("");
+                                            guard.set(false);
+                                            progress.set_label(&format!(
+                                                "0 / {} correct",
+                                                next_challenge.chars().count()
+                                            ));
+                                            go.set_sensitive(false);
+                                        } else {
+                                            go.set_sensitive(
+                                                entry.text().as_str()
+                                                    == current_challenge.borrow().as_str(),
+                                            );
+                                        }
+                                        entry.set_sensitive(true);
+                                        entry_error.set(&err_msg);
+                                        entry.grab_focus();
+                                    },
+                                );
                             }
                         },
                     );
