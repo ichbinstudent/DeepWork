@@ -11,24 +11,34 @@ pub(super) struct BlockDraft {
     pub(super) config: BlockConfig,
     pub(super) locked: bool,
     other_apps: Vec<String>,
+    site_set: HashSet<String>,
+    original_site_set: HashSet<String>,
 }
 
 impl BlockDraft {
     pub(super) fn new(config: BlockConfig, locked: bool) -> Self {
+        let site_set: HashSet<String> = config.websites.iter().cloned().collect();
+        let original_site_set = if locked {
+            site_set.clone()
+        } else {
+            HashSet::new()
+        };
         Self {
             original: config.clone(),
             config,
             locked,
             other_apps: Vec::new(),
+            site_set,
+            original_site_set,
         }
     }
 
     pub(super) fn removable_site(&self, site: &str) -> bool {
-        !self.locked || !self.original.websites.iter().any(|w| w == site)
+        !self.locked || !self.original_site_set.contains(site)
     }
 
     pub(super) fn remove_site(&mut self, site: &str) {
-        if self.removable_site(site) {
+        if self.removable_site(site) && self.site_set.remove(site) {
             self.config.websites.retain(|w| w != site);
         }
     }
@@ -36,6 +46,7 @@ impl BlockDraft {
     pub(super) fn clear_sites(&mut self) {
         if !self.locked {
             self.config.websites.clear();
+            self.site_set.clear();
         }
     }
 
@@ -46,7 +57,7 @@ impl BlockDraft {
             .map(|site| normalize_domain(site).map_err(|e| e.0))
             .collect::<Result<Vec<_>, _>>()?;
         for site in domains {
-            if !self.config.websites.contains(&site) {
+            if self.site_set.insert(site.clone()) {
                 self.config.websites.push(site);
             }
         }
@@ -54,15 +65,23 @@ impl BlockDraft {
     }
 
     pub(super) fn import_sites(&mut self, domains: Vec<String>) -> (usize, usize) {
-        let mut have: HashSet<_> = self.config.websites.iter().cloned().collect();
-        let room = MAX_WEBSITES.saturating_sub(self.config.websites.len());
-        let new: Vec<_> = domains
-            .into_iter()
-            .filter(|d| have.insert(d.clone()))
-            .collect();
-        let added = new.len().min(room);
-        let dropped = new.len() - added;
-        self.config.websites.extend(new.into_iter().take(added));
+        let mut room = MAX_WEBSITES.saturating_sub(self.config.websites.len());
+        let mut added = 0;
+        let mut dropped = 0;
+        let mut overflow_seen = HashSet::new();
+        for domain in domains {
+            if self.site_set.contains(&domain) {
+                continue;
+            }
+            if room > 0 {
+                self.site_set.insert(domain.clone());
+                self.config.websites.push(domain);
+                room -= 1;
+                added += 1;
+            } else if overflow_seen.insert(domain) {
+                dropped += 1;
+            }
+        }
         (added, dropped)
     }
 

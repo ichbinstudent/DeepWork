@@ -1,0 +1,127 @@
+//! Shared GTK4 accessibility widget helpers (WCAG 2.2 SC 1.3.1).
+
+use adw::prelude::*;
+
+use crate::util::pill;
+
+/// Build a `gtk::Label` exposed as a heading at the given `level` (1..=6).
+pub fn heading_label(text: &str, level: i32, css_class: &str) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(text)
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .build();
+    if !css_class.is_empty() {
+        label.add_css_class(css_class);
+    }
+    label.update_property(&[gtk::accessible::Property::Level(level)]);
+    label
+}
+
+/// Build a statistics summary tile (`.stat-tile`) with `AccessibleRole::Group`
+/// and `LabelledBy` relations linking both the tile container and its live
+/// value label to the metric label.
+pub fn stat_tile(label: &str) -> (gtk::Box, gtk::Label) {
+    let container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
+    container.add_css_class("stat-tile");
+
+    let label_widget = gtk::Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["stat-label"])
+        .build();
+    let value = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["stat-value"])
+        .build();
+
+    container.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        label_widget.upcast_ref()
+    ])]);
+    value.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        label_widget.upcast_ref()
+    ])]);
+
+    container.append(&label_widget);
+    container.append(&value);
+    (container, value)
+}
+
+/// Set an accessible `role` on `container` and link it to `heading` via
+/// `AccessibleRelation::LabelledBy`.
+pub fn label_container(
+    container: &impl IsA<gtk::Accessible>,
+    role: gtk::AccessibleRole,
+    heading: &impl IsA<gtk::Accessible>,
+) {
+    container.set_property("accessible-role", role);
+    container.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        heading.upcast_ref()
+    ])]);
+}
+
+/// Build a status pill with a descriptive accessible label (e.g. including units).
+pub fn labeled_pill(text: &str, class: &str, a11y_label: &str) -> gtk::Label {
+    let label = pill(text, class);
+    label.update_property(&[gtk::accessible::Property::Label(a11y_label)]);
+    label
+}
+
+/// Wrap `child` in a `Navigation` landmark container so an inner `gtk::ListBox`
+/// preserves its native `List` and `ListItem` semantics.
+pub fn navigation_landmark(child: &impl IsA<gtk::Widget>, label: &str) -> gtk::Box {
+    let landmark = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .accessible_role(gtk::AccessibleRole::Navigation)
+        .build();
+    landmark.update_property(&[gtk::accessible::Property::Label(label)]);
+    landmark.append(child);
+    landmark
+}
+
+/// Build a `Status` region container with the given `spacing` and accessible `label`.
+pub fn status_region(spacing: i32, label: &str) -> gtk::Box {
+    let region = gtk::Box::builder()
+        .spacing(spacing)
+        .accessible_role(gtk::AccessibleRole::Status)
+        .build();
+    region.update_property(&[gtk::accessible::Property::Label(label)]);
+    region
+}
+
+/// Build a wrapping `RadioGroup` container labelled by `labelled_by`.
+pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> adw::WrapBox {
+    let group = adw::WrapBox::builder()
+        .child_spacing(spacing)
+        .line_spacing(spacing)
+        .accessible_role(gtk::AccessibleRole::RadioGroup)
+        .build();
+    let accessible = labelled_by
+        .upcast_ref::<gtk::Widget>()
+        .upcast_ref::<gtk::Accessible>();
+    group
+        .upcast_ref::<gtk::Widget>()
+        .upcast_ref::<gtk::Accessible>()
+        .update_relation(&[gtk::accessible::Relation::LabelledBy(&[accessible])]);
+    group
+}
+
+/// Build a toggle button exposed as a `Radio` button with an accessible `label`
+/// and matching tooltip text.
+pub fn radio_toggle(child: &impl IsA<gtk::Widget>, label: &str) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::builder()
+        .child(child)
+        .tooltip_text(label)
+        .accessible_role(gtk::AccessibleRole::Radio)
+        .build();
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button
+}
+
+#[cfg(test)]
+mod tests;

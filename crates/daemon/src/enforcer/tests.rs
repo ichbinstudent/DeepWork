@@ -1,0 +1,628 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::platform::{Options, Platform, System};
+use crate::state::Plan;
+
+use super::*;
+
+struct FakeSystem {
+    hosts: PathBuf,
+    cuts: Arc<Mutex<Vec<Vec<IpAddr>>>>,
+    flushes: Arc<AtomicUsize>,
+    locks: Arc<AtomicUsize>,
+}
+
+impl System for FakeSystem {
+    fn hosts_file(&self) -> Option<PathBuf> {
+        Some(self.hosts.clone())
+    }
+
+    fn flush_dns(&self) {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn cut_connections(&self, ips: &[IpAddr]) {
+        self.cuts.lock().unwrap().push(ips.to_vec());
+    }
+
+    fn can_lock_screen(&self) -> bool {
+        true
+    }
+
+    fn lock_screen(&self) {
+        self.locks.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct TestHarness {
+    dir: PathBuf,
+    hosts: PathBuf,
+    cuts: Arc<Mutex<Vec<Vec<IpAddr>>>>,
+    flushes: Arc<AtomicUsize>,
+    locks: Arc<AtomicUsize>,
+    enforcer: Enforcer,
+}
+
+impl TestHarness {
+    fn new(
+        name: &str,
+        lookup: LookupFn,
+        max_workers: usize,
+        batch_deadline: Duration,
+        hosts_defer_deadline: Duration,
+    ) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "dw-enforcer-{name}-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts");
+        let cuts = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let locks = Arc::new(AtomicUsize::new(0));
+        let platform = Platform {
+            os: "test",
+            system: Box::new(FakeSystem {
+                hosts: hosts.clone(),
+                cuts: Arc::clone(&cuts),
+                flushes: Arc::clone(&flushes),
+                locks: Arc::clone(&locks),
+            }),
+            browsers: None,
+            processes: None,
+            net: None,
+            admin: None,
+        };
+        let opts = Options {
+            root: dir.clone(),
+            state_dir: dir.join("state"),
+            sandbox: true,
+            force_net: false,
+            filter_uid_min: 1000,
+            filter_ports: (0, 0),
+        };
+        let resolver = Resolver::new(lookup, max_workers, batch_deadline);
+        let enforcer = Enforcer::with_resolver(platform, &opts, resolver, hosts_defer_deadline);
+        Self {
+            dir,
+            hosts,
+            cuts,
+            flushes,
+            locks,
+            enforcer,
+        }
+    }
+
+    /// Harness with an immediate no-op DNS lookup and zero deferral deadline,
+    /// suitable for synchronous hosts-caching tests.
+    fn immediate(name: &str) -> Self {
+        Self::new(
+            name,
+            Arc::new(|_| vec![]),
+            1,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+    }
+
+    fn hosts_text(&self) -> String {
+        fs::read_to_string(&self.hosts).unwrap_or_default()
+    }
+
+    fn all_cut_ips(&self) -> BTreeSet<IpAddr> {
+        self.cuts
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.iter().copied())
+            .collect()
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn plan_with_domains(domains: &[String]) -> Plan {
+    Plan {
+        domains: domains.iter().cloned().collect(),
+        priority: domains.to_vec(),
+        ..Plan::default()
+    }
+}
+
+fn plan_for(domains: &[&str], block_doh: bool) -> Plan {
+    let priority: Vec<String> = domains.iter().map(|d| (*d).to_string()).collect();
+    let set: BTreeSet<String> = priority.iter().cloned().collect();
+    Plan {
+        domains: set,
+        priority,
+        block_doh,
+        ..Plan::default()
+    }
+}
+
+#[test]
+fn steady_state_skips_unchanged_hosts_reads() {
+    let mut h = TestHarness::immediate("steady-state");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    let plan = plan_for(&["example.com"], true);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    assert!(h.enforcer.cached_section.is_some());
+    assert!(h.enforcer.last_hosts_stat.is_some());
+    let written = h.hosts_text();
+    assert!(written.contains("0.0.0.0 example.com\n"));
+    assert!(written.contains("0.0.0.0 dns.google\n"));
+
+    // On Unix, removing read permission leaves (len, mtime, ino) unchanged;
+    // succeeding proves sync_hosts(false) skipped fs::read via the stat check.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    assert!(!h.enforcer.sync_hosts(false).unwrap());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn external_edit_and_deletion_are_recovered() {
+    let mut h = TestHarness::immediate("external-edit");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    let plan = plan_for(&["example.com"], false);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+
+    // Externally strip our section from the hosts file.
+    fs::write(&h.hosts, "127.0.0.1 localhost\n10.0.0.1 nas\n").unwrap();
+    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
+    let restored = h.hosts_text();
+    assert!(restored.contains("10.0.0.1 nas\n"));
+    assert!(restored.contains("0.0.0.0 example.com\n"));
+
+    // Externally delete the hosts file; stat miss falls back to full sync.
+    fs::remove_file(&h.hosts).unwrap();
+    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.apply(&plan);
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 3);
+    assert!(h.hosts_text().contains("0.0.0.0 example.com\n"));
+}
+
+#[test]
+fn plan_change_rebuilds_cache_and_updates_hosts() {
+    let mut h = TestHarness::immediate("plan-change");
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    h.enforcer.apply(&plan_for(&["a.com"], false));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    let content = h.hosts_text();
+    assert!(content.contains("0.0.0.0 a.com\n"));
+    assert!(!content.contains("0.0.0.0 dns.google\n"));
+
+    h.enforcer.apply(&plan_for(&["b.com"], true));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
+    let content = h.hosts_text();
+    assert!(!content.contains("0.0.0.0 a.com\n"));
+    assert!(content.contains("0.0.0.0 b.com\n"));
+    assert!(content.contains("0.0.0.0 dns.google\n"));
+}
+
+#[test]
+fn cleanup_clears_cache_and_strips_section() {
+    let mut h = TestHarness::immediate("cleanup");
+    let base = "127.0.0.1 localhost\n";
+    fs::write(&h.hosts, base).unwrap();
+
+    let plan = plan_for(&["example.com"], true);
+    h.enforcer.apply(&plan);
+    assert!(hosts::has_section(&h.hosts_text()));
+    assert!(h.enforcer.cached_section.is_some());
+    assert!(h.enforcer.last_hosts_stat.is_some());
+
+    h.enforcer.cleanup().unwrap();
+    assert!(h.enforcer.cached_section.is_none());
+    assert!(h.enforcer.last_hosts_stat.is_none());
+    assert_eq!(h.hosts_text(), base);
+
+    // Re-applying the same plan after cleanup rebuilds and rewrites immediately.
+    h.enforcer.apply(&plan);
+    assert!(hosts::has_section(&h.hosts_text()));
+}
+
+#[test]
+fn idle_plan_preserves_non_utf8_hosts_and_caches_stat() {
+    let mut h = TestHarness::immediate("idle");
+    let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9 # Latin-1\n";
+    fs::write(&h.hosts, original).unwrap();
+
+    h.enforcer.apply(&Plan::default());
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&h.hosts).unwrap(), original);
+    assert!(h.enforcer.last_hosts_stat.is_some());
+    assert!(!h.enforcer.sync_hosts(false).unwrap());
+}
+
+/// Simple latch to hold mock DNS lookups until a test releases them.
+struct Gate {
+    open: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cvar.wait(open).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cvar.notify_all();
+    }
+}
+
+#[test]
+fn apply_does_not_block_on_slow_dns() {
+    let gate = Gate::new();
+    let lookup_gate = Arc::clone(&gate);
+    let lookup: LookupFn = Arc::new(move |_| {
+        lookup_gate.wait();
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+    });
+
+    let mut h = TestHarness::new(
+        "nonblocking",
+        lookup,
+        RESOLVER_WORKERS,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    let mut plan = plan_with_domains(&["example.com".into()]);
+    plan.frozen = true;
+
+    let started = Instant::now();
+    h.enforcer.apply(&plan);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "Enforcer::apply blocked on DNS for {elapsed:?}"
+    );
+    // Freeze screen lock must run immediately even while DNS is in-flight.
+    assert_eq!(h.locks.load(Ordering::SeqCst), 1);
+
+    gate.release();
+}
+
+#[test]
+fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let looked_up = Arc::new(Mutex::new(HashSet::new()));
+
+    let lookup_in_flight = Arc::clone(&in_flight);
+    let lookup_peak = Arc::clone(&peak_in_flight);
+    let lookup_seen = Arc::clone(&looked_up);
+    let lookup: LookupFn = Arc::new(move |host| {
+        let cur = lookup_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        lookup_peak.fetch_max(cur, Ordering::SeqCst);
+        lookup_seen.lock().unwrap().insert(host.to_string());
+        std::thread::sleep(Duration::from_millis(20));
+        lookup_in_flight.fetch_sub(1, Ordering::SeqCst);
+        let idx = host
+            .trim_start_matches("www.")
+            .trim_start_matches('d')
+            .trim_end_matches(".example")
+            .parse::<u8>()
+            .unwrap_or(1);
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, idx.max(1)))]
+    });
+
+    let mut h = TestHarness::new(
+        "benchmark-200",
+        lookup,
+        RESOLVER_WORKERS,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+
+    let domains: Vec<String> = (0..200).map(|i| format!("d{i:03}.example")).collect();
+    let plan = plan_with_domains(&domains);
+
+    let started = Instant::now();
+    h.enforcer.apply(&plan);
+    let first_tick = started.elapsed();
+
+    assert!(
+        first_tick < Duration::from_millis(100),
+        "200-domain apply tick took {first_tick:?} (expected < 100ms)"
+    );
+    assert_eq!(h.enforcer.resolver.spawned_workers, RESOLVER_WORKERS);
+
+    // Domains beyond MAX_RESOLVE_DOMAINS are not deferred and must be written
+    // to `/etc/hosts` immediately on the first tick.
+    let initial_hosts = h.hosts_text();
+    assert!(
+        !initial_hosts.contains("0.0.0.0 d000.example"),
+        "in-flight domain should be deferred on tick 1"
+    );
+    assert!(
+        initial_hosts.contains(&format!("0.0.0.0 d{:03}.example", MAX_RESOLVE_DOMAINS)),
+        "domains beyond MAX_RESOLVE_DOMAINS should be written immediately"
+    );
+
+    // Drive ticks until background resolution finishes.
+    let poll_start = Instant::now();
+    while h.enforcer.deferred_hosts.is_some() {
+        assert!(
+            poll_start.elapsed() < Duration::from_secs(5),
+            "background resolution did not complete in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        let tick_start = Instant::now();
+        h.enforcer.apply(&plan);
+        assert!(
+            tick_start.elapsed() < Duration::from_millis(100),
+            "follow-up apply tick blocked"
+        );
+    }
+
+    assert!(
+        peak_in_flight.load(Ordering::SeqCst) <= RESOLVER_WORKERS,
+        "peak concurrency exceeded RESOLVER_WORKERS"
+    );
+
+    // Only the first MAX_RESOLVE_DOMAINS in priority order (x2 for www.) were queried.
+    let seen = looked_up.lock().unwrap();
+    assert_eq!(seen.len(), MAX_RESOLVE_DOMAINS * 2);
+    assert!(seen.contains("d000.example"));
+    assert!(seen.contains("www.d000.example"));
+    assert!(!seen.contains(&format!("d{:03}.example", MAX_RESOLVE_DOMAINS)));
+
+    // Once finished, deferred domains are flushed to `/etc/hosts` and IPs were cut.
+    let final_hosts = h.hosts_text();
+    assert!(final_hosts.contains("0.0.0.0 d000.example"));
+    assert!(h.flushes.load(Ordering::SeqCst) >= 2);
+    assert!(!h.all_cut_ips().is_empty());
+}
+
+#[test]
+fn incremental_partial_draining_and_ip_filtering() {
+    let wave2_gate = Gate::new();
+    let gate_clone = Arc::clone(&wave2_gate);
+    let lookup: LookupFn = Arc::new(move |host| match host {
+        "fast.example" => vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+        ],
+        "slow.example" => {
+            gate_clone.wait();
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))]
+        }
+        _ => vec![],
+    });
+
+    let mut h = TestHarness::new(
+        "incremental",
+        lookup,
+        4,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let plan = plan_with_domains(&["fast.example".into(), "slow.example".into()]);
+
+    h.enforcer.apply(&plan);
+
+    // Wait for wave 1 (`fast.example`) to arrive while `slow.example` is still blocked.
+    let fast_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+    let slow_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.all_cut_ips().contains(&fast_ip) {
+        assert!(Instant::now() < deadline, "wave 1 IP was not drained");
+        std::thread::sleep(Duration::from_millis(10));
+        h.enforcer.apply(&plan);
+    }
+
+    // Loopback and unspecified addresses must be filtered out.
+    let cut_after_wave1 = h.all_cut_ips();
+    assert_eq!(cut_after_wave1, BTreeSet::from([fast_ip]));
+    assert!(
+        h.enforcer.deferred_hosts.is_some(),
+        "hosts deferral should remain active while slow.example is in-flight"
+    );
+
+    // Release wave 2 and verify it is drained incrementally and flushes hosts.
+    wave2_gate.release();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.enforcer.deferred_hosts.is_some() || !h.all_cut_ips().contains(&slow_ip) {
+        assert!(Instant::now() < deadline, "wave 2 IP was not drained");
+        std::thread::sleep(Duration::from_millis(10));
+        h.enforcer.apply(&plan);
+    }
+
+    assert_eq!(h.all_cut_ips(), BTreeSet::from([fast_ip, slow_ip]));
+    assert!(h.hosts_text().contains("0.0.0.0 fast.example"));
+    assert!(h.hosts_text().contains("0.0.0.0 slow.example"));
+}
+
+#[test]
+fn unblock_and_cleanup_cancel_in_flight_resolution() {
+    let gate = Gate::new();
+    let gate_clone = Arc::clone(&gate);
+    let lookup: LookupFn = Arc::new(move |_| {
+        gate_clone.wait();
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]
+    });
+
+    let mut h = TestHarness::new(
+        "cancel-unblock",
+        lookup,
+        2,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let blocked = plan_with_domains(&["blocked.example".into()]);
+    let empty = Plan::default();
+
+    // Start blocking, then immediately unblock before lookup completes.
+    h.enforcer.apply(&blocked);
+    h.enforcer.apply(&empty);
+
+    // Release the slow lookup and tick again; stale IPs must be discarded.
+    gate.release();
+    std::thread::sleep(Duration::from_millis(30));
+    h.enforcer.apply(&empty);
+
+    assert!(
+        h.all_cut_ips().is_empty(),
+        "unblocked domain's stale IP must never be cut"
+    );
+
+    // Also verify cleanup() cancels in-flight resolution.
+    let gate2 = Gate::new();
+    let gate2_clone = Arc::clone(&gate2);
+    let lookup2: LookupFn = Arc::new(move |_| {
+        gate2_clone.wait();
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]
+    });
+    let mut h2 = TestHarness::new(
+        "cancel-cleanup",
+        lookup2,
+        2,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    h2.enforcer.apply(&blocked);
+    h2.enforcer.cleanup().unwrap();
+    gate2.release();
+    std::thread::sleep(Duration::from_millis(30));
+    h2.enforcer.apply(&empty);
+    assert!(h2.all_cut_ips().is_empty());
+}
+
+#[test]
+fn hosts_deferral_deadline_flushes_stalled_domains() {
+    let gate = Gate::new();
+    let gate_clone = Arc::clone(&gate);
+    let lookup: LookupFn = Arc::new(move |_| {
+        gate_clone.wait();
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))]
+    });
+
+    let mut h = TestHarness::new(
+        "defer-deadline",
+        lookup,
+        2,
+        Duration::from_millis(80),
+        Duration::from_millis(80),
+    );
+    let plan = plan_with_domains(&["stalled.example".into()]);
+
+    h.enforcer.apply(&plan);
+    assert!(
+        !h.hosts_text().contains("0.0.0.0 stalled.example"),
+        "domain should be deferred initially"
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+    h.enforcer.apply(&plan);
+    assert!(
+        h.hosts_text().contains("0.0.0.0 stalled.example"),
+        "deferred domain must be flushed once hosts deferral deadline expires"
+    );
+
+    gate.release();
+}
+
+#[test]
+fn repeated_submissions_supersede_without_spawning_extra_threads() {
+    let lookup: LookupFn = Arc::new(|host| {
+        std::thread::sleep(Duration::from_millis(15));
+        if host.contains("latest") {
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200))]
+        } else {
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))]
+        }
+    });
+
+    let mut h = TestHarness::new(
+        "supersede",
+        lookup,
+        RESOLVER_WORKERS,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+
+    // Submit 15 successive domain additions; worker count must stay <= RESOLVER_WORKERS.
+    let mut domains = Vec::new();
+    for i in 0..15 {
+        domains.push(format!("batch{i}.example"));
+        let plan = plan_with_domains(&domains);
+        h.enforcer.apply(&plan);
+        assert!(h.enforcer.resolver.spawned_workers <= RESOLVER_WORKERS);
+    }
+
+    domains.push("latest.example".into());
+    let final_plan = plan_with_domains(&domains);
+    h.enforcer.apply(&final_plan);
+    assert!(h.enforcer.resolver.spawned_workers <= RESOLVER_WORKERS);
+
+    let latest_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.all_cut_ips().contains(&latest_ip) || h.enforcer.deferred_hosts.is_some() {
+        assert!(Instant::now() < deadline, "latest batch did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+        h.enforcer.apply(&final_plan);
+    }
+
+    assert!(h.hosts_text().contains("0.0.0.0 latest.example"));
+    assert!(h.enforcer.resolver.spawned_workers <= RESOLVER_WORKERS);
+
+    let live_workers = Arc::clone(&h.enforcer.resolver.live_workers);
+    assert!(live_workers.load(Ordering::SeqCst) > 0);
+    drop(h);
+
+    let shutdown_deadline = Instant::now() + Duration::from_secs(1);
+    while live_workers.load(Ordering::SeqCst) > 0 {
+        assert!(
+            Instant::now() < shutdown_deadline,
+            "resolver worker threads did not exit cleanly after Enforcer drop"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
