@@ -12,7 +12,14 @@ use deepwork_core::{DAY_NAMES, describe_schedule};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use super::{accent, rounded_rect, set_source, text};
+use crate::theme::{
+    CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, ERASE_BORDER_ALPHA,
+    PREVIEW_BORDER_ALPHA, now_marker_colors,
+};
+
+use super::{
+    accent, connect_theme_redraw, is_dark, rounded_rect, set_source_alpha, set_source_opaque, text,
+};
 
 pub const SLOT_MIN: u32 = 30;
 pub const SLOTS_PER_DAY: usize = (24 * 60 / SLOT_MIN) as usize;
@@ -223,6 +230,7 @@ impl ScheduleGrid {
             on_change: Rc::default(),
         };
         update_accessible_label(&grid.widget, &[]);
+        connect_theme_redraw(&grid.widget);
         grid.setup_draw();
         grid.setup_drag();
         grid.setup_keyboard();
@@ -264,12 +272,20 @@ impl ScheduleGrid {
             // hour labels
             for h in (0..24).step_by(3) {
                 let x = LEFT + (h * 2) as f64 * cw;
-                set_source(cr, &fg, 0.5);
+                set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
                 text(area, cr, &format!("{h:02}"), x, 0.0, 0.0, 7.5, false);
             }
             for (d, name) in DAY_NAMES.iter().enumerate() {
                 let y = TOP + d as f64 * (ROW_H + GAP);
-                set_source(cr, &fg, if d == today { 0.95 } else { 0.55 });
+                set_source_alpha(
+                    cr,
+                    &fg,
+                    if d == today {
+                        CAIRO_LABEL_HIGHLIGHT_ALPHA
+                    } else {
+                        CAIRO_LABEL_ALPHA
+                    },
+                );
                 text(
                     area,
                     cr,
@@ -294,65 +310,88 @@ impl ScheduleGrid {
                     let x = LEFT + c as f64 * cw + if c % 2 == 0 { 1.0 } else { 0.0 };
                     let cell_w = (cw - 1.5).max(1.0);
                     if on {
-                        set_source(cr, &acc, if preview { 0.6 } else { 0.9 });
-                    } else {
-                        set_source(cr, &fg, if preview { 0.14 } else { 0.06 });
-                    }
-                    rounded_rect(cr, x, y, cell_w, ROW_H, 3.0);
-                    let _ = cr.fill();
-
-                    // Diagonal hatching distinguishes locked slots without relying on color alone.
-                    if is_fixed {
-                        let _ = cr.save();
+                        set_source_opaque(cr, &acc);
                         rounded_rect(cr, x, y, cell_w, ROW_H, 3.0);
-                        cr.clip();
-                        set_source(cr, &fg, 0.45);
-                        cr.set_line_width(1.25);
-                        let step = 5.0;
-                        let mut offset = -ROW_H;
-                        while offset < cell_w + ROW_H {
-                            cr.move_to(x + offset, y + ROW_H);
-                            cr.line_to(x + offset + ROW_H, y);
-                            offset += step;
-                        }
-                        let _ = cr.stroke();
-                        let _ = cr.restore();
-                    }
+                        let _ = cr.fill();
 
-                    // Distinct border for active cells and dashed outline for drag previews.
-                    if preview {
-                        cr.set_line_width(1.25);
+                        // Diagonal hatching distinguishes locked slots without relying on color alone.
+                        if is_fixed {
+                            let _ = cr.save();
+                            rounded_rect(cr, x, y, cell_w, ROW_H, 3.0);
+                            cr.clip();
+                            set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
+                            cr.set_line_width(1.25);
+                            let step = 5.0;
+                            let mut offset = -ROW_H;
+                            while offset < cell_w + ROW_H {
+                                cr.move_to(x + offset, y + ROW_H);
+                                cr.line_to(x + offset + ROW_H, y);
+                                offset += step;
+                            }
+                            let _ = cr.stroke();
+                            let _ = cr.restore();
+                        }
+
+                        if preview && cell_w > 2.0 {
+                            set_source_alpha(cr, &fg, PREVIEW_BORDER_ALPHA);
+                            cr.set_dash(&[3.0, 2.0], 0.0);
+                            cr.set_line_width(1.5);
+                            rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, ROW_H - 1.5, 2.5);
+                            let _ = cr.stroke();
+                            cr.set_dash(&[], 0.0);
+                        } else if cell_w > 1.5 {
+                            set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
+                            cr.set_line_width(1.25);
+                            rounded_rect(
+                                cr,
+                                x + 0.5,
+                                y + 0.5,
+                                (cell_w - 1.0).max(0.5),
+                                ROW_H - 1.0,
+                                2.5,
+                            );
+                            let _ = cr.stroke();
+                        }
+                    } else if preview {
+                        set_source_alpha(cr, &fg, ERASE_BORDER_ALPHA);
                         cr.set_dash(&[3.0, 2.0], 0.0);
-                        set_source(cr, &fg, 0.75);
+                        cr.set_line_width(1.5);
                         rounded_rect(
                             cr,
-                            x + 0.5,
-                            y + 0.5,
-                            (cell_w - 1.0).max(0.5),
-                            ROW_H - 1.0,
+                            x + 0.75,
+                            y + 0.75,
+                            (cell_w - 1.5).max(1.0),
+                            ROW_H - 1.5,
                             2.5,
                         );
                         let _ = cr.stroke();
                         cr.set_dash(&[], 0.0);
-                    } else if on {
-                        cr.set_line_width(1.25);
-                        set_source(cr, &fg, 0.45);
+                    } else {
+                        set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
+                        cr.set_line_width(1.0);
                         rounded_rect(
                             cr,
                             x + 0.5,
                             y + 0.5,
-                            (cell_w - 1.0).max(0.5),
+                            (cell_w - 1.0).max(1.0),
                             ROW_H - 1.0,
-                            2.5,
+                            3.0,
                         );
                         let _ = cr.stroke();
                     }
                 }
             }
-            // "now" marker
+            // halo-cased "now" marker
             let y = TOP + today as f64 * (ROW_H + GAP);
             let x = LEFT + (now_mow % 1440.0) / SLOT_MIN as f64 * cw;
-            cr.set_source_rgba(0.88, 0.11, 0.14, 0.9);
+            let ((hr, hg, hb), (cr_r, cr_g, cr_b)) = now_marker_colors(is_dark());
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_source_rgb(hr, hg, hb);
+            cr.set_line_width(5.0);
+            cr.move_to(x, y - 2.0);
+            cr.line_to(x, y + ROW_H + 2.0);
+            let _ = cr.stroke();
+            cr.set_source_rgb(cr_r, cr_g, cr_b);
             cr.set_line_width(2.0);
             cr.move_to(x, y - 2.0);
             cr.line_to(x, y + ROW_H + 2.0);
@@ -365,7 +404,7 @@ impl ScheduleGrid {
                 let fy = TOP + fr as f64 * (ROW_H + GAP);
                 let fw = (cw - 1.5).max(1.0);
                 cr.set_line_width(2.0);
-                set_source(cr, &fg, 0.95);
+                set_source_alpha(cr, &fg, 0.95);
                 rounded_rect(cr, fx - 1.0, fy - 1.0, fw + 2.0, ROW_H + 2.0, 4.0);
                 let _ = cr.stroke();
             }

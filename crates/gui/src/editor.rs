@@ -384,7 +384,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             .margin_bottom(18)
             .margin_start(12)
             .margin_end(12)
-            .css_classes(["dim-label"])
+            .css_classes(["muted-text"])
             .build(),
     ));
     ed.lists.set_margin_top(0);
@@ -459,7 +459,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             .margin_bottom(14)
             .margin_start(12)
             .margin_end(12)
-            .css_classes(["dim-label"])
+            .css_classes(["muted-text"])
             .build(),
     ));
 

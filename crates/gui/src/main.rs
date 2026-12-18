@@ -9,6 +9,7 @@ mod editor;
 mod pages;
 mod platform;
 mod store;
+mod theme;
 mod util;
 mod widgets;
 mod window;
