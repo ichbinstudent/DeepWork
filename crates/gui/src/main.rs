@@ -103,7 +103,12 @@ impl App {
         let app = self.app.clone();
         self.store.run_and_refresh(op, move |r| {
             if let Err(e) = r {
-                send(&app, "deepwork-error", "DeepWork", &e.to_string());
+                send(
+                    &app,
+                    "deepwork-error",
+                    "DeepWork",
+                    &crate::util::log_and_format_client_error(&e),
+                );
             }
         });
     }
