@@ -270,6 +270,14 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
 }
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
+    open_with_return(ctx, existing, Some(ctx.current_page()));
+}
+
+pub(crate) fn open_with_return(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    return_page: Option<String>,
+) {
     let cfg = existing.map(|b| b.config.clone()).unwrap_or_default();
     let locked = existing.is_some_and(|b| b.locked);
     let has_password = existing.is_some_and(|b| b.has_password);
@@ -347,11 +355,17 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         banner.connect_button_clicked(move |_| {
             let ctx2 = ctx.clone();
             let id = b.id.clone();
-            // Reopen the editor so it reflects the unlocked state.
+            // Reopen the editor so it reflects the unlocked state while keeping
+            // the original return page.
             let reopen: Rc<dyn Fn()> = Rc::new(move || {
+                let return_page = ctx2.take_editor_return_page();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
-                    open(&ctx2, Some(&fresh));
+                    open_with_return(&ctx2, Some(&fresh), return_page);
+                } else if let Some(target) = return_page
+                    && target != ctx2.current_page()
+                {
+                    ctx2.go(&target);
                 }
             });
             dialogs::unlock_then(&ctx, &b, reopen);
@@ -1155,6 +1169,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             );
         });
     }
+    ctx.set_editor_return_page(return_page);
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
 }

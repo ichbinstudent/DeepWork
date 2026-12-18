@@ -25,6 +25,8 @@ pub struct Ctx {
     /// Fires when the window gets narrow, so pages can adapt.
     pub narrow: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
+    current_page: RefCell<String>,
+    editor_return_page: RefCell<Option<String>>,
     announcer: RefCell<Announcer>,
 }
 
@@ -114,6 +116,21 @@ impl Ctx {
             f(page);
         }
     }
+
+    /// Name of the currently active sidebar page.
+    pub fn current_page(&self) -> String {
+        self.current_page.borrow().clone()
+    }
+
+    /// Record the sidebar page to return to when the block editor closes.
+    pub fn set_editor_return_page(&self, page: Option<String>) {
+        *self.editor_return_page.borrow_mut() = page;
+    }
+
+    /// Take and clear the recorded editor return page.
+    pub fn take_editor_return_page(&self) -> Option<String> {
+        self.editor_return_page.borrow_mut().take()
+    }
 }
 
 struct NavItem {
@@ -166,11 +183,13 @@ fn navigate_to(
     stack: &gtk::Stack,
     content: &adw::NavigationPage,
     split: &adw::NavigationSplitView,
+    current_page: &RefCell<String>,
     name: &str,
 ) {
     let Some(item) = NAV.iter().find(|i| i.name == name) else {
         return;
     };
+    *current_page.borrow_mut() = item.name.to_string();
     let mut i = 0;
     while let Some(row) = list.row_at_index(i) {
         if row.widget_name() == item.name {
@@ -292,8 +311,22 @@ pub fn build(
         blocks_nav: adw::NavigationView::new(),
         narrow: narrow.clone(),
         go_to: RefCell::new(None),
+        current_page: RefCell::new(NAV[0].name.to_string()),
+        editor_return_page: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
     });
+
+    {
+        let ctx_pop = ctx.clone();
+        ctx.blocks_nav.connect_popped(move |nav, _| {
+            if nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list")
+                && let Some(target) = ctx_pop.take_editor_return_page()
+                && target != ctx_pop.current_page()
+            {
+                ctx_pop.go(&target);
+            }
+        });
+    }
 
     // ---------------------------------------------------------------- content
     // Not homogeneous: the window's minimum size follows the visible page only.
@@ -367,8 +400,16 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
+        let ctx = ctx.clone();
         list.connect_row_activated(move |list, row| {
-            navigate_to(list, &stack, &content, &split, row.widget_name().as_str());
+            navigate_to(
+                list,
+                &stack,
+                &content,
+                &split,
+                &ctx.current_page,
+                row.widget_name().as_str(),
+            );
         });
     }
     {
@@ -376,11 +417,19 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
+        let ctx_nav = ctx.clone();
         *ctx.go_to.borrow_mut() = Some(Box::new(move |name: &str| {
-            navigate_to(&list, &stack, &content, &split, name);
+            navigate_to(&list, &stack, &content, &split, &ctx_nav.current_page, name);
         }));
     }
-    navigate_to(&list, &stack, &content, &split, NAV[0].name);
+    navigate_to(
+        &list,
+        &stack,
+        &content,
+        &split,
+        &ctx.current_page,
+        NAV[0].name,
+    );
 
     // ---------------------------------------------------------------- online / offline
     let top = gtk::Stack::builder()
@@ -663,3 +712,6 @@ fn measure_frames(window: &adw::ApplicationWindow) {
         gtk::glib::ControlFlow::Continue
     });
 }
+
+#[cfg(test)]
+mod tests;
