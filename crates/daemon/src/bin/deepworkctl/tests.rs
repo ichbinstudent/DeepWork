@@ -46,3 +46,63 @@ fn add_arguments() {
         assert!(parse_add("Games", &["app:steam", "app:cmd:net.minecraft.client"]).is_ok());
     }
 }
+
+#[test]
+fn freeze_arguments() {
+    assert_eq!(parse_freeze(&["15"]), Ok((15, false)));
+    assert_eq!(parse_freeze(&["15", "--yes"]), Ok((15, true)));
+    assert_eq!(parse_freeze(&["--yes", "15"]), Ok((15, true)));
+    assert!(parse_freeze(&[]).is_err());
+    assert!(parse_freeze(&["--yes"]).is_err());
+    assert!(parse_freeze(&["abc"]).is_err());
+    assert!(parse_freeze(&["15", "20"]).is_err());
+    assert!(parse_freeze(&["--force", "15"]).is_err());
+    assert!(USAGE.contains("freeze [--yes] <min>"));
+}
+
+#[test]
+fn freeze_confirmation() {
+    // --yes skips confirmation even without a TTY.
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"";
+    assert_eq!(
+        confirm_freeze(30, true, false, &mut input, &mut out),
+        Ok(true)
+    );
+    assert!(out.is_empty());
+
+    // Non-TTY without --yes is rejected.
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"y\n";
+    let err = confirm_freeze(30, false, false, &mut input, &mut out).unwrap_err();
+    assert!(err.contains("--yes"), "unexpected error: {err}");
+
+    // Interactive TTY prompt shows formatted duration and accepts y/yes.
+    for reply in [
+        b"y\n".as_slice(),
+        b"YES\r\n".as_slice(),
+        b"  yes \n".as_slice(),
+    ] {
+        let mut out = Vec::new();
+        let mut reader = reply;
+        assert_eq!(
+            confirm_freeze(90, false, true, &mut reader, &mut out),
+            Ok(true)
+        );
+        let prompt = String::from_utf8(out).unwrap();
+        assert!(
+            prompt.contains(&format_duration(90.0 * 60.0)),
+            "prompt missing formatted duration: {prompt}"
+        );
+    }
+
+    // Declining or empty input returns Ok(false).
+    for reply in [b"n\n".as_slice(), b"\n".as_slice(), b"nope\n".as_slice()] {
+        let mut out = Vec::new();
+        let mut reader = reply;
+        assert_eq!(
+            confirm_freeze(15, false, true, &mut reader, &mut out),
+            Ok(false)
+        );
+    }
+}

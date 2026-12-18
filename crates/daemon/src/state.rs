@@ -1192,6 +1192,16 @@ impl Daemon {
         Ok(id)
     }
 
+    fn check_not_frozen(&self, now: f64) -> R<()> {
+        if self.p.frozen_until > now {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Blocks can't be changed during a freeze",
+            ));
+        }
+        Ok(())
+    }
+
     fn update(
         &mut self,
         id: &str,
@@ -1199,6 +1209,7 @@ impl Daemon {
         password_hash: Option<String>,
         now: f64,
     ) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let new = validate_config(config).map_err(|e| e.0)?;
         self.check_total_websites(Some(id), new.websites.len())?;
@@ -1281,6 +1292,7 @@ impl Daemon {
     }
 
     fn delete(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.locked(now, &boot) {
@@ -1342,6 +1354,7 @@ impl Daemon {
     }
 
     fn stop(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.locked(now, &boot) {
@@ -1363,6 +1376,7 @@ impl Daemon {
     }
 
     fn challenge(&mut self, id: &str, now: f64) -> R<String> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked(now, &boot) {
@@ -1408,6 +1422,9 @@ impl Daemon {
     /// hash so PBKDF2 verification can run without holding the daemon lock.
     pub fn begin_unlock(&mut self, id: &str, response: &str, now: f64) -> UnlockStep {
         self.follow_zone(now);
+        if let Err(e) = self.check_not_frozen(now) {
+            return UnlockStep::Done(wrap::<()>(Err(e)));
+        }
         let boot = self.boot_id.clone();
         let challenge = self.challenges.get(id).cloned();
         let b = match self.block_mut(id) {
@@ -1486,6 +1503,7 @@ impl Daemon {
         matched: bool,
         now: f64,
     ) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked(now, &boot) {
@@ -1528,6 +1546,7 @@ impl Daemon {
     }
 
     fn take_break(&mut self, id: &str, minutes: u32, now: f64) -> R<f64> {
+        self.check_not_frozen(now)?;
         let b = self.block_mut(id)?;
         if b.config.allowance_minutes == 0 {
             return Err("This block has no break allowance".into());

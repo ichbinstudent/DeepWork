@@ -1,5 +1,7 @@
 //! Command-line control for DeepWork.
 
+use std::io::{BufRead, IsTerminal, Write};
+
 use deepwork_core::client::Client;
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
@@ -12,7 +14,7 @@ const USAGE: &str = "usage: deepworkctl <command>
   start <block> <min>    start a block for <min> minutes
   stop <block>           stop a block (if it isn't locked)
   unlock <block>         unlock a block with a random-text lock
-  freeze <min>           lock the whole computer for <min> minutes
+  freeze [--yes] <min>   lock the whole computer for <min> minutes
   locked                 exit 0 if any block is locked or a freeze is running
   lists                  show the built-in filter lists
   add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:PATH>...
@@ -64,6 +66,55 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
         return Err("name at least one website, list:ID, app:NAME or only:NAME".into());
     }
     Ok(cfg)
+}
+
+/// Parse arguments for `freeze [--yes] <min>`.
+fn parse_freeze(args: &[&str]) -> Result<(u32, bool), String> {
+    let mut minutes: Option<u32> = None;
+    let mut yes = false;
+    for &a in args {
+        if a == "--yes" {
+            yes = true;
+        } else if a.starts_with('-') {
+            return Err(format!("unknown flag “{a}” (expected --yes)"));
+        } else if minutes.is_some() {
+            return Err("usage: deepworkctl freeze [--yes] <min>".into());
+        } else {
+            minutes = Some(
+                a.parse()
+                    .map_err(|_| "minutes must be a number".to_string())?,
+            );
+        }
+    }
+    let m = minutes.ok_or_else(|| "usage: deepworkctl freeze [--yes] <min>".to_string())?;
+    Ok((m, yes))
+}
+
+/// Prompt for confirmation before starting a freeze, unless `--yes` was passed.
+fn confirm_freeze(
+    minutes: u32,
+    yes: bool,
+    is_tty: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !is_tty {
+        return Err("refusing to freeze without a terminal; pass --yes to confirm".into());
+    }
+    let duration = format_duration(minutes as f64 * 60.0);
+    write!(
+        writer,
+        "Freeze this computer for {duration}? It will stay locked until the timer ends. [y/N] "
+    )
+    .map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    reader.read_line(&mut answer).map_err(|e| e.to_string())?;
+    let trimmed = answer.trim();
+    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
 }
 
 fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Option<&'a BlockStatus> {
@@ -199,10 +250,20 @@ fn main() {
             client.delete_block(&b.id).unwrap_or_else(|e| fail(&e));
             println!("Deleted “{}”", b.config.name);
         }
-        ["freeze", mins] => {
-            let m: u32 = mins
-                .parse()
-                .unwrap_or_else(|_| fail(&"minutes must be a number"));
+        ["freeze", rest @ ..] => {
+            let (m, yes) = parse_freeze(rest).unwrap_or_else(|e| fail(&e));
+            let confirmed = confirm_freeze(
+                m,
+                yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            )
+            .unwrap_or_else(|e| fail(&e));
+            if !confirmed {
+                println!("Cancelled.");
+                return;
+            }
             client.freeze(m).unwrap_or_else(|e| fail(&e));
             println!("Freezing for {}", format_duration(m as f64 * 60.0));
         }

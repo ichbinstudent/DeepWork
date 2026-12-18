@@ -30,3 +30,92 @@ garbage
         ]
     );
 }
+
+#[test]
+fn parses_loginctl_session_listing_and_properties() {
+    let listing = "\
+  1  1000 alice seat0 tty2
+  2  1000 alice -     pts/0
+
+  c1 1001 bob   seat0
+";
+    assert_eq!(parse_session_ids(listing), ["1", "2", "c1"]);
+    assert!(parse_session_ids("   \n\n").is_empty());
+
+    let wayland = SessionInfo::parse("Type=wayland\nState=active\nLockedHint=yes\n");
+    assert_eq!(
+        wayland,
+        SessionInfo {
+            session_type: "wayland".into(),
+            state: "active".into(),
+            locked_hint: true,
+        }
+    );
+    assert!(wayland.is_active_graphical());
+
+    let x11_inactive = SessionInfo::parse("Type=x11\nState=online\nLockedHint=no\n");
+    assert!(!x11_inactive.is_active_graphical());
+
+    let ssh = SessionInfo::parse("Type=tty\nState=active\nLockedHint=no\n");
+    assert!(!ssh.is_active_graphical());
+}
+
+#[test]
+fn verifies_active_graphical_sessions_locked() {
+    // Zero sessions (headless) succeeds cleanly.
+    assert!(verify_sessions_locked(&[]).is_ok());
+
+    // Only non-graphical SSH/TTY sessions succeeds cleanly.
+    let headless = vec![(
+        "2".into(),
+        SessionInfo::parse("Type=tty\nState=active\nLockedHint=no\n"),
+    )];
+    assert!(verify_sessions_locked(&headless).is_ok());
+
+    // Locked active graphical session succeeds.
+    let locked = vec![(
+        "1".into(),
+        SessionInfo::parse("Type=wayland\nState=active\nLockedHint=yes\n"),
+    )];
+    assert!(verify_sessions_locked(&locked).is_ok());
+
+    // Unlocked active graphical session returns an error naming the session.
+    let mixed = vec![
+        (
+            "1".into(),
+            SessionInfo::parse("Type=x11\nState=active\nLockedHint=yes\n"),
+        ),
+        (
+            "3".into(),
+            SessionInfo::parse("Type=wayland\nState=active\nLockedHint=no\n"),
+        ),
+        (
+            "4".into(),
+            SessionInfo::parse("Type=tty\nState=active\nLockedHint=no\n"),
+        ),
+    ];
+    let err = verify_sessions_locked(&mixed).unwrap_err();
+    assert!(
+        err.contains("3"),
+        "error should mention unlocked session: {err}"
+    );
+    assert!(
+        !err.contains("1"),
+        "error should not mention locked session: {err}"
+    );
+    assert!(
+        !err.contains("4"),
+        "error should not mention tty session: {err}"
+    );
+}
+
+#[test]
+fn sandbox_linux_system_reports_can_lock_and_succeeds() {
+    let sys = LinuxSystem {
+        hosts: PathBuf::from("/nonexistent/etc/hosts"),
+        run: false,
+        uid_min: 1000,
+    };
+    assert!(sys.can_lock_screen());
+    assert!(sys.lock_screen().is_ok());
+}
