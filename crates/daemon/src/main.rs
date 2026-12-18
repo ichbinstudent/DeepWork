@@ -643,16 +643,23 @@ fn run() {
         }
     );
 
-    while !shutting_down() {
-        for _ in 0..10 {
-            if shutting_down() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if shutting_down() {
-            break;
-        }
+    run_enforcement_loop(
+        &daemon,
+        &mut enforcer,
+        &mut saver,
+        shutting_down,
+        Duration::from_millis(100),
+    );
+}
+
+fn run_enforcement_loop(
+    daemon: &Arc<RwLock<Daemon>>,
+    enforcer: &mut Enforcer,
+    saver: &mut persist::Saver,
+    should_stop: impl Fn() -> bool,
+    sleep_step: Duration,
+) {
+    while !should_stop() {
         let wall = deepwork_core::now();
         let mono = steady_seconds();
         let plan = daemon
@@ -670,9 +677,16 @@ fn run() {
             d.net = enforcer.net_status();
             d.hardcore = enforcer.hardcore_status();
         }
-        saver.save_if_needed(&daemon);
+        saver.save_if_needed(daemon);
+
+        for _ in 0..10 {
+            if should_stop() {
+                break;
+            }
+            std::thread::sleep(sleep_step);
+        }
     }
-    saver.flush(&daemon);
+    saver.flush(daemon);
 }
 
 /// Whether [`steady_seconds`] measures time since OS boot (persisting across
