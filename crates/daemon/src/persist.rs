@@ -372,8 +372,8 @@ impl Saver {
     pub fn flush(&self, daemon: &RwLock<Daemon>) {
         let last_save = *self.last_save.lock().unwrap_or_else(|e| e.into_inner());
         let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((seq, snapshot)) = take_snapshot(daemon, last_save, true)
-            && let Some(tx) = tx
+        if let Some(tx) = tx
+            && let Some((seq, snapshot)) = take_snapshot(daemon, last_save, true)
             && tx.send(SaveMsg::Async { seq, snapshot }).is_ok()
         {
             *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();

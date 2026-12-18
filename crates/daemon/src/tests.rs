@@ -114,6 +114,86 @@ fn replacements_keep_labels() {
 }
 
 #[test]
+fn startup_enforcement_runs_immediately_without_waiting() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    use deepwork_core::model::{Block, BlockConfig};
+
+    struct StopOnApply(Arc<AtomicBool>);
+
+    impl browser::PolicyStore for StopOnApply {
+        fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("dw-startup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("state")).unwrap();
+
+    let opts = Options {
+        root: root.clone(),
+        state_dir: root.join("state"),
+        sandbox: true,
+        force_net: false,
+        filter_uid_min: 1000,
+        filter_ports: (0, 0),
+    };
+    let applied = Arc::new(AtomicBool::new(false));
+    let mut plat = platform::unsupported(&opts);
+    plat.browsers = Some(browser::Layout {
+        chromium: &[],
+        chromium_store: Some(Box::new(StopOnApply(Arc::clone(&applied)))),
+        firefox: None,
+    });
+    let mut enforcer = Enforcer::new(plat, &opts);
+
+    let now = deepwork_core::now();
+    let mut block = Block::new(BlockConfig {
+        name: "Focus".into(),
+        websites: vec!["example.com".into()],
+        ..BlockConfig::default()
+    });
+    block.rt.session_start = now - 5.0;
+    block.rt.session_until = now + 300.0;
+
+    let persisted = state::Persisted {
+        blocks: vec![block],
+        ..state::Persisted::default()
+    };
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        persisted,
+        enforcer.boot_id(),
+        enforcer.capabilities(),
+    )));
+    let saver = persist::Saver::new(opts.state_dir.join("state.json"), Arc::clone(&daemon));
+
+    let started = Instant::now();
+    run_enforcement_loop(
+        &daemon,
+        &mut enforcer,
+        &saver,
+        || applied.load(Ordering::SeqCst),
+        Duration::from_millis(100),
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        applied.load(Ordering::SeqCst),
+        "first apply should have run"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "first enforcement tick waited too long: {elapsed:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn cleanup_enforces_locks_and_recovery_policy() {
     use deepwork_core::model::{Block, BlockConfig, LockKind};
 
@@ -127,7 +207,10 @@ fn cleanup_enforces_locks_and_recovery_policy() {
     assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_ok());
 
     // Unlocked block: allowed.
-    let mut unlocked = Block::new(BlockConfig::default());
+    let mut unlocked = Block::new(BlockConfig {
+        lock: LockKind::None,
+        ..BlockConfig::default()
+    });
     unlocked.rt.session_until = now + 600.0;
     let p_unlocked = state::Persisted {
         blocks: vec![unlocked],
