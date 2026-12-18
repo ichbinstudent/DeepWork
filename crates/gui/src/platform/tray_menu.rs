@@ -5,7 +5,6 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
 use gtk::{gio, glib};
-use std::path::PathBuf;
 
 use crate::platform::Action;
 
@@ -90,28 +89,14 @@ pub struct Look {
     pub accessible_desc: String,
 }
 
-fn settings_path() -> PathBuf {
-    glib::user_config_dir()
-        .join("deepwork")
-        .join("settings.json")
-}
-
 #[cfg_attr(windows, allow(dead_code))] // no timer next to the icon there
 pub fn load_show_timer() -> bool {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("show_timer").and_then(|b| b.as_bool()))
-        .unwrap_or(true)
+    crate::prefs::load_show_timer()
 }
 
 #[cfg_attr(windows, allow(dead_code))]
 pub fn save_show_timer(on: bool) {
-    let p = settings_path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(p, serde_json::json!({ "show_timer": on }).to_string());
+    crate::prefs::save_show_timer(on);
 }
 
 pub fn icon_svg(name: &str) -> Option<glib::Bytes> {

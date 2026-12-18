@@ -385,11 +385,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 let selected = choice_ids
                     .borrow()
                     .get(dropdown.selected() as usize)
-                    .cloned();
+                    .cloned()
+                    .or_else(crate::prefs::last_block_id);
                 let ids: Vec<String> = idle.iter().map(|b| b.id.clone()).collect();
                 let names: Vec<&str> = idle.iter().map(|b| b.config.name.as_str()).collect();
                 choices.splice(0, choices.n_items(), &names);
-                if let Some(pos) = selected.and_then(|id| ids.iter().position(|i| *i == id)) {
+                if !ids.is_empty() {
+                    let pos = selected
+                        .and_then(|id| ids.iter().position(|i| *i == id))
+                        .unwrap_or(0);
                     dropdown.set_selected(pos as u32);
                 }
                 *choice_ids.borrow_mut() = ids;
