@@ -2396,3 +2396,185 @@ fn status_omits_configs_only_when_known_version_matches() {
     assert_eq!(slim_resp.data.blocks[0].effective_app_count, 1);
     assert!(slim_resp.data.blocks[0].config.websites.is_empty());
 }
+
+#[test]
+fn freeze_blocks_mutations_and_allows_safe_requests() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        allowance_minutes: 10,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60
+            },
+            T
+        )
+        .ok
+    );
+    // Start a break before the freeze so we can verify EndBreak is still allowed during freeze.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5
+            },
+            T + 1.0
+        )
+        .ok
+    );
+
+    // Freeze for 10 minutes.
+    assert!(d.handle(Request::Freeze { minutes: 10 }, T + 2.0).ok);
+
+    let now = T + 3.0;
+    // All mutating block commands must be rejected with ErrorCode::Locked during a freeze.
+    let upd = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: BlockConfig {
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                ..cfg.clone()
+            },
+            password: None,
+        },
+        now,
+    );
+    assert!(!upd.ok);
+    assert_eq!(upd.error_code, Some(ErrorCode::Locked));
+
+    let del = d.handle(Request::DeleteBlock { id: id.clone() }, now);
+    assert!(!del.ok);
+    assert_eq!(del.error_code, Some(ErrorCode::Locked));
+
+    let stop = d.handle(Request::StopBlock { id: id.clone() }, now);
+    assert!(!stop.ok);
+    assert_eq!(stop.error_code, Some(ErrorCode::Locked));
+
+    let chal = d.handle(Request::UnlockChallenge { id: id.clone() }, now);
+    assert!(!chal.ok);
+    assert_eq!(chal.error_code, Some(ErrorCode::Locked));
+
+    let unlock = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: "anything".into(),
+        },
+        now,
+    );
+    assert!(!unlock.ok);
+    assert_eq!(unlock.error_code, Some(ErrorCode::Locked));
+
+    // Safe / read-only / tightening requests continue to work during a freeze.
+    assert!(d.handle(Request::Ping, now).ok);
+    assert!(
+        d.handle(
+            Request::Status {
+                known_config_version: None
+            },
+            now
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Events { since: 0 }, now).ok);
+    assert!(d.handle(Request::Stats { days: 7 }, now).ok);
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, now).ok);
+
+    // TakeBreak must still be rejected while frozen (now that the block is no longer paused).
+    let brk = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 2,
+        },
+        now + 1.0,
+    );
+    assert!(!brk.ok);
+    assert_eq!(brk.error_code, Some(ErrorCode::Locked));
+
+    // CreateBlock, StartBlock, and extending Freeze remain allowed.
+    let created = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Extra".into(),
+                websites: vec!["example.com".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        now + 1.0,
+    );
+    assert!(created.ok);
+    let extra_id = created.data.as_str().unwrap().to_string();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: extra_id.clone(),
+                minutes: 5
+            },
+            now + 1.0
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Freeze { minutes: 15 }, now + 1.0).ok);
+
+    // Once the freeze expires, mutations succeed again.
+    let after = now + 1.0 + 16.0 * 60.0;
+    assert!(
+        d.handle(
+            Request::StopBlock {
+                id: extra_id.clone()
+            },
+            after
+        )
+        .ok
+    );
+    assert!(d.handle(Request::DeleteBlock { id: extra_id }, after).ok);
+}
+
+#[test]
+fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
+    let (pw, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&pw));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30
+            },
+            T
+        )
+        .ok
+    );
+
+    // Phase 1 begins before the freeze.
+    let hash = match d.begin_unlock(&id, &pw, T + 1.0) {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+
+    // A freeze starts while off-lock PBKDF2 verification is running.
+    assert!(d.handle(Request::Freeze { minutes: 5 }, T + 2.0).ok);
+
+    // Phase 3 must reject the unlock with ErrorCode::Locked and clear `verifying`.
+    let resp = d.finish_password_unlock(&id, &hash, true, T + 3.0);
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+    assert!(!d.verifying.contains(&id));
+    assert!(d.p.blocks[0].locked(T + 3.0, "boot-1"));
+
+    // A fresh begin_unlock during the freeze is also rejected immediately.
+    match d.begin_unlock(&id, &pw, T + 4.0) {
+        UnlockStep::Done(r) => {
+            assert!(!r.ok);
+            assert_eq!(r.error_code, Some(ErrorCode::Locked));
+        }
+        UnlockStep::VerifyPassword { .. } => panic!("begin_unlock should reject during freeze"),
+    }
+}
