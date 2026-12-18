@@ -16,14 +16,26 @@ use crate::util::{clear_listbox, decorative_icon, icon_button_labeled, plural};
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
     clear_listbox(&ed.sites);
-    let sites = ed.draft.borrow().config.websites.clone();
-    ed.sites.set_visible(!sites.is_empty());
-    ed.sites_group.set_title(&if sites.is_empty() {
+    let (total, locked, visible) = {
+        let draft = ed.draft.borrow();
+        let total = draft.config.websites.len();
+        let visible: Vec<_> = draft
+            .config
+            .websites
+            .iter()
+            .rev()
+            .take(MAX_ROWS)
+            .map(|site| (site.clone(), draft.removable_site(site)))
+            .collect();
+        (total, draft.locked, visible)
+    };
+    ed.sites.set_visible(total > 0);
+    ed.sites_group.set_title(&if total == 0 {
         "Websites".to_string()
     } else {
-        format!("Websites ({})", sites.len())
+        format!("Websites ({total})")
     });
-    for site in sites.iter().rev().take(MAX_ROWS) {
+    for (site, removable) in visible {
         let row = adw::ActionRow::builder().title(site.as_str()).build();
         row.add_prefix(&decorative_icon("dw-globe-symbolic"));
         let rm = icon_button_labeled(
@@ -31,8 +43,8 @@ fn render_sites(ed: &Rc<Editor>) {
             "Remove",
             &format!("Remove website {site}"),
         );
-        rm.set_sensitive(ed.draft.borrow().removable_site(site));
-        let (ed2, site) = (ed.clone(), site.clone());
+        rm.set_sensitive(removable);
+        let ed2 = ed.clone();
         rm.connect_clicked(move |_| {
             ed2.draft.borrow_mut().remove_site(&site);
             render_sites(&ed2);
@@ -40,14 +52,14 @@ fn render_sites(ed: &Rc<Editor>) {
         row.add_suffix(&rm);
         ed.sites.append(&row);
     }
-    if sites.len() > MAX_ROWS {
+    if total > MAX_ROWS {
         let more = adw::ActionRow::builder()
-            .title(format!("…and {} more", sites.len() - MAX_ROWS))
+            .title(format!("…and {} more", total - MAX_ROWS))
             .build();
         more.add_css_class("muted-text");
         ed.sites.append(&more);
     }
-    if sites.len() > 10 && !ed.draft.borrow().locked {
+    if total > 10 && !locked {
         let clear = adw::ButtonRow::builder()
             .title("Remove All Websites")
             .start_icon_name("edit-clear-all-symbolic")
@@ -269,7 +281,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
             let ed2 = ed.clone();
-            dialogs::choose_app(&ed.ctx, move |entry| {
+            dialogs::choose_app(&ed.ctx, &ed.installed, move |entry| {
                 let result = ed2.draft.borrow_mut().add_apps(&entry.rules);
                 match result {
                     Ok(_) => render_apps(&ed2),

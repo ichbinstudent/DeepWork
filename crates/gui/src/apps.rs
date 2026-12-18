@@ -5,6 +5,12 @@ use gtk::gio;
 
 use crate::platform;
 
+#[cfg(test)]
+mod tests;
+
+pub type InstalledSnapshot = platform::apps::InstalledSnapshot;
+pub type RunningSnapshot = platform::apps::RunningSnapshot;
+
 #[derive(Clone)]
 pub struct AppEntry {
     pub name: String,
@@ -14,6 +20,23 @@ pub struct AppEntry {
     pub detail: String,
 }
 
+/// Whether the platform's installed-apps cache is already populated.
+pub fn is_installed_cached() -> bool {
+    platform::apps::is_cached()
+}
+
+/// Scan installed applications off the UI thread.
+pub fn scan_installed() -> InstalledSnapshot {
+    platform::apps::scan_installed()
+}
+
+/// Turn a background installed-apps scan into sorted `AppEntry` items on the UI thread.
+pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {
+    let mut v = platform::apps::resolve_installed(scanned);
+    v.sort_by_key(|a| a.name.to_lowercase());
+    v
+}
+
 /// The installed applications, by name.
 pub fn installed() -> Vec<AppEntry> {
     let mut v = platform::apps::installed();
@@ -21,9 +44,19 @@ pub fn installed() -> Vec<AppEntry> {
     v
 }
 
+/// Scan running graphical apps off the UI thread.
+pub fn scan_running() -> RunningSnapshot {
+    platform::apps::scan_running()
+}
+
+/// Turn a background running-apps scan into `AppEntry` items on the UI thread.
+pub fn resolve_running(scanned: RunningSnapshot, installed: &[AppEntry]) -> Vec<AppEntry> {
+    platform::apps::resolve_running(scanned, installed)
+}
+
 /// Graphical apps the current user is running right now.
-pub fn running() -> Vec<AppEntry> {
-    platform::apps::running(&installed())
+pub fn running(installed: &[AppEntry]) -> Vec<AppEntry> {
+    platform::apps::running(installed)
 }
 
 /// Friendly name and icon for a rule stored in a block.

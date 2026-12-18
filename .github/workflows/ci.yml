@@ -46,7 +46,16 @@ jobs:
           apt-get install -y --no-install-recommends build-essential pkg-config \
             libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin curl ca-certificates git python3 \
             lintian desktop-file-utils appstream
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          rustup_version=1.29.3
+          rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+          rustup_tmp=$(mktemp -d)
+          trap 'rm -rf "$rustup_tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 -sSf \
+            -o "$rustup_tmp/rustup-init" \
+            "https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-unknown-linux-gnu/rustup-init"
+          echo "$rustup_sha256  $rustup_tmp/rustup-init" | sha256sum --strict --check -
+          chmod +x "$rustup_tmp/rustup-init"
+          "$rustup_tmp/rustup-init" -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install the toolchain
@@ -279,9 +288,25 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $rustupVersion = '1.29.3'
+            $rustupChecksums = @{
+              x86_64  = '38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db'
+              aarch64 = '407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9'
+            }
             $arch = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64' } else { 'x86_64' }
-            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$arch-pc-windows-msvc/rustup-init.exe" -OutFile rustup-init.exe
-            ./rustup-init.exe -y --profile minimal --default-toolchain none
+            $url = "https://static.rust-lang.org/rustup/archive/$rustupVersion/$arch-pc-windows-msvc/rustup-init.exe"
+            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            try {
+              Invoke-WebRequest $url -OutFile $installer
+              $hash = (Get-FileHash $installer -Algorithm SHA256).Hash
+              if ($hash -ne $rustupChecksums[$arch]) {
+                throw "$url has the wrong checksum: $hash"
+              }
+              & $installer -y --profile minimal --default-toolchain none
+              if ($LASTEXITCODE -ne 0) { throw "rustup-init.exe failed ($LASTEXITCODE)" }
+            } finally {
+              Remove-Item -Force $installer -ErrorAction SilentlyContinue
+            }
             $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
             "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
           }

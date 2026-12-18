@@ -8,13 +8,14 @@ use deepwork_core::lists;
 use deepwork_core::model::{AppMode, COLORS, LockKind};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
-use gtk::glib;
+use gtk::{gdk, glib};
 
+use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
     clear_listbox, decorative_icon, dot, icon_button_labeled, list_summary, set_accessible_name,
-    set_labelled_by,
+    text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
@@ -155,6 +156,26 @@ fn end_of_day(date: &glib::DateTime) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn validate_protect_date(ts: f64, now: f64, lock: LockKind) -> Result<(), &'static str> {
+    if ts <= now {
+        return Err("Pick a date in the future");
+    }
+    if lock == LockKind::None {
+        return Err("Choose a lock type first");
+    }
+    Ok(())
+}
+
+fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> {
+    if protect_until > now {
+        glib::DateTime::from_unix_local(protect_until as i64).ok()
+    } else {
+        glib::DateTime::now_local()
+            .ok()
+            .and_then(|d| d.add_days(1).ok())
+    }
+}
+
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let cfg = existing.map(|b| b.config.clone()).unwrap_or_default();
     let locked = existing.is_some_and(|b| b.locked);
@@ -248,19 +269,12 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     }
     general.add(&name);
     let color_row = adw::ActionRow::builder().title("Color").build();
-    let colors = gtk::Box::builder()
-        .spacing(4)
-        .valign(gtk::Align::Center)
-        .accessible_role(gtk::AccessibleRole::Group)
-        .build();
+    let colors = a11y::radio_group(4, &color_row);
+    colors.set_valign(gtk::Align::Center);
     set_accessible_name(&colors, "Color");
-    set_labelled_by(&colors, &[&color_row]);
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
-        let b = gtk::ToggleButton::builder()
-            .child(&dot(c))
-            .tooltip_text(*c)
-            .build();
+        let b = a11y::radio_toggle(&dot(c), c);
         set_accessible_name(&b, &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
@@ -523,16 +537,32 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
     set_accessible_name(&cal, "Protect until date");
-    let clear = gtk::Button::builder().label("Turn Off").build();
-    clear.add_css_class("flat");
+    let cal_status = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let clear = text_button("Turn Off", &["flat"]);
     clear.set_sensitive(!locked);
+    clear.set_hexpand(true);
+    clear.set_halign(gtk::Align::Start);
+    let apply = text_button("Apply", &["suggested-action"]);
+    apply.set_halign(gtk::Align::End);
+    let actions = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    actions.append(&clear);
+    actions.append(&apply);
     let pop_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
         .build();
     pop_box.append(&cal);
-    pop_box.append(&clear);
+    pop_box.append(&cal_status);
+    pop_box.append(&actions);
     let pop = gtk::Popover::builder().child(&pop_box).build();
+    pop.set_default_widget(Some(&apply));
     let date_btn = gtk::MenuButton::builder()
         .icon_name("x-office-calendar-symbolic")
         .tooltip_text("Choose protect-until date")
@@ -543,21 +573,99 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     date_btn.add_css_class("flat");
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);
-    {
-        let (ed, set_sub, pop) = (ed.clone(), set_protect_subtitle.clone(), pop.clone());
-        cal.connect_day_selected(move |c| {
-            let ts = end_of_day(&c.date());
-            if ts <= deepwork_core::now() {
-                ed.ctx.toast("Pick a date in the future");
-                return;
+    let sync_calendar_status = {
+        let (ed, cal, cal_status, apply) =
+            (ed.clone(), cal.clone(), cal_status.clone(), apply.clone());
+        move || {
+            let ts = end_of_day(&cal.date());
+            let lock = ed.draft.borrow().config.lock;
+            match validate_protect_date(ts, deepwork_core::now(), lock) {
+                Ok(()) => {
+                    cal_status.set_label(&format!("Protect until {}", format_time(ts)));
+                    cal_status.remove_css_class("error");
+                    cal_status.add_css_class("dim-label");
+                    apply.set_sensitive(true);
+                }
+                Err(msg) => {
+                    cal_status.set_label(msg);
+                    cal_status.remove_css_class("dim-label");
+                    cal_status.add_css_class("error");
+                    apply.set_sensitive(false);
+                }
             }
-            if ed.draft.borrow().config.lock == LockKind::None {
-                ed.ctx.toast("Choose a lock type first");
+        }
+    };
+    let commit_protect_date = {
+        let (ed, cal, set_sub, pop, sync_status) = (
+            ed.clone(),
+            cal.clone(),
+            set_protect_subtitle.clone(),
+            pop.clone(),
+            sync_calendar_status.clone(),
+        );
+        move || {
+            let ts = end_of_day(&cal.date());
+            let lock = ed.draft.borrow().config.lock;
+            if validate_protect_date(ts, deepwork_core::now(), lock).is_err() {
+                sync_status();
                 return;
             }
             ed.draft.borrow_mut().config.protect_until = ts;
             set_sub(ts);
             pop.popdown();
+        }
+    };
+    {
+        let sync_status = sync_calendar_status.clone();
+        cal.connect_day_selected(move |_| sync_status());
+    }
+    {
+        let sync_status = sync_calendar_status.clone();
+        cal.connect_prev_month(move |_| sync_status());
+    }
+    {
+        let sync_status = sync_calendar_status.clone();
+        cal.connect_next_month(move |_| sync_status());
+    }
+    {
+        let sync_status = sync_calendar_status.clone();
+        cal.connect_prev_year(move |_| sync_status());
+    }
+    {
+        let sync_status = sync_calendar_status.clone();
+        cal.connect_next_year(move |_| sync_status());
+    }
+    {
+        let commit = commit_protect_date.clone();
+        apply.connect_clicked(move |_| commit());
+    }
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let commit = commit_protect_date.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let blocked_mods = gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK;
+            if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                && !mods.intersects(blocked_mods)
+            {
+                commit();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        cal.add_controller(key_ctrl);
+    }
+    {
+        let (ed, cal, sync_status) = (ed.clone(), cal.clone(), sync_calendar_status.clone());
+        pop.connect_show(move |_| {
+            let ts = ed.draft.borrow().config.protect_until;
+            if let Some(dt) = initial_protect_date(ts, deepwork_core::now()) {
+                cal.select_day(&dt);
+            }
+            sync_status();
+            cal.grab_focus();
         });
     }
     {
@@ -690,7 +798,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         del.add_css_class("destructive-action");
         del.set_sensitive(!locked);
         let ed = ed.clone();
-        del.connect_activated(move |_| {
+        del.connect_activated(move |del_btn| {
             let d = adw::AlertDialog::new(
                 Some("Delete this block?"),
                 Some(&format!(
@@ -701,14 +809,24 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             d.add_response("cancel", "Cancel");
             d.add_response("delete", "Delete");
             d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-            let ed2 = ed.clone();
+            let (ed2, del_btn) = (ed.clone(), del_btn.clone());
             d.connect_response(None, move |_, r| {
                 if r == "delete"
-                    && let Some(id) = &ed2.id
-                    && ed2.ctx.act(ed2.ctx.store.client.delete_block(id)).is_some()
+                    && let Some(id) = ed2.id.clone()
                 {
-                    ed2.ctx.blocks_nav.pop();
-                    ed2.ctx.toast("Block deleted");
+                    del_btn.set_sensitive(false);
+                    let (ed3, del_btn) = (ed2.clone(), del_btn.clone());
+                    ed2.ctx.act(
+                        move |c| c.delete_block(&id),
+                        move |res| {
+                            if res.is_some() {
+                                ed3.ctx.blocks_nav.pop();
+                                ed3.ctx.toast("Block deleted");
+                            } else {
+                                del_btn.set_sensitive(true);
+                            }
+                        },
+                    );
                 }
             });
             d.present(Some(&ed.ctx.window));
@@ -740,7 +858,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .build();
     {
         let ed = ed.clone();
-        save.connect_clicked(move |_| {
+        save.connect_clicked(move |btn| {
             let cfg = ed.draft.borrow().config.clone();
             if cfg.lock == LockKind::Password && password.text().is_empty() && !has_password {
                 ed.ctx.toast("Enter a password for the password lock");
@@ -748,21 +866,79 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                 return;
             }
             let pw = Some(password.text().to_string()).filter(|p| !p.is_empty());
-            let client = &ed.ctx.store.client;
-            let res = match &ed.id {
-                Some(id) => client.update_block(id, cfg, pw).map(|_| ()),
-                None => client.create_block(cfg, pw).map(|_| ()),
-            };
-            if ed.ctx.act(res).is_some() {
-                ed.ctx.blocks_nav.pop();
-                ed.ctx.toast(if ed.id.is_some() {
-                    "Saved"
-                } else {
-                    "Block created"
-                });
-            }
+            let id_opt = ed.id.clone();
+            let is_edit = id_opt.is_some();
+            btn.set_sensitive(false);
+            let (ed2, btn) = (ed.clone(), btn.clone());
+            ed.ctx.act(
+                move |c| match &id_opt {
+                    Some(id) => c.update_block(id, cfg, pw),
+                    None => c.create_block(cfg, pw).map(|_| ()),
+                },
+                move |res| {
+                    btn.set_sensitive(true);
+                    if res.is_some() {
+                        ed2.ctx.blocks_nav.pop();
+                        ed2.ctx
+                            .toast(if is_edit { "Saved" } else { "Block created" });
+                    }
+                },
+            );
         });
     }
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_protect_date_rejects_past_and_unlocked() {
+        let now = 1_700_000_000.0;
+        assert_eq!(
+            validate_protect_date(now - 1.0, now, LockKind::Strict),
+            Err("Pick a date in the future")
+        );
+        assert_eq!(
+            validate_protect_date(now, now, LockKind::Strict),
+            Err("Pick a date in the future")
+        );
+        assert_eq!(
+            validate_protect_date(now + 3600.0, now, LockKind::None),
+            Err("Choose a lock type first")
+        );
+        assert_eq!(
+            validate_protect_date(now + 3600.0, now, LockKind::Strict),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn initial_protect_date_prefers_future_timestamp_or_tomorrow() {
+        let now = deepwork_core::now();
+        let future = now + 10.0 * 86_400.0;
+        let expected_future = glib::DateTime::from_unix_local(future as i64).unwrap();
+        let resolved = initial_protect_date(future, now).unwrap();
+        assert_eq!(
+            (resolved.year(), resolved.month(), resolved.day_of_month()),
+            (
+                expected_future.year(),
+                expected_future.month(),
+                expected_future.day_of_month()
+            )
+        );
+
+        let expected_tomorrow = glib::DateTime::now_local().unwrap().add_days(1).unwrap();
+        let fallback = initial_protect_date(0.0, now).unwrap();
+        assert_eq!(
+            (fallback.year(), fallback.month(), fallback.day_of_month()),
+            (
+                expected_tomorrow.year(),
+                expected_tomorrow.month(),
+                expected_tomorrow.day_of_month()
+            )
+        );
+    }
 }
