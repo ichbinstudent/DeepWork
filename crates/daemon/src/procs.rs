@@ -45,59 +45,285 @@ fn basename(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
 
-/// Process names compare without case and without a Windows `.exe`.
-fn same_name(a: &str, b: &str) -> bool {
-    let strip = |s: &str| {
-        let s = s.to_lowercase();
-        s.strip_suffix(".exe").map(str::to_string).unwrap_or(s)
-    };
-    strip(a) == strip(b)
+fn strip_exe(lower: &str) -> &str {
+    lower.strip_suffix(".exe").unwrap_or(lower)
 }
 
-/// Windows paths (`C:\...`) and macOS's don't care about case.
-fn same_path(a: &str, b: &str) -> bool {
-    if b.starts_with('/') && !cfg!(target_os = "macos") {
-        a == b
-    } else {
-        a.to_lowercase() == b.to_lowercase()
-    }
+/// Process names compare without case and without a Windows `.exe`.
+fn normalize_name(s: &str) -> String {
+    let lower = s.to_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .map(str::to_string)
+        .unwrap_or(lower)
 }
 
 fn is_path(rule: &str) -> bool {
     rule.starts_with('/') || rule.get(1..3) == Some(":\\")
 }
 
+/// Windows paths (`C:\...`) and macOS's don't care about case.
+fn is_case_sensitive_path(rule: &str) -> bool {
+    rule.starts_with('/') && !cfg!(target_os = "macos")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn matches(rule: &str, p: &Proc) -> bool {
     if let Some(needle) = rule.strip_prefix(CMD_PREFIX) {
         return !needle.is_empty() && p.cmdline.to_lowercase().contains(&needle.to_lowercase());
     }
     if is_path(rule) {
-        return [&p.exe, &p.argv0].iter().any(|path| same_path(path, rule));
+        if is_case_sensitive_path(rule) {
+            return p.exe == rule || p.argv0 == rule;
+        }
+        let rule_lower = rule.to_lowercase();
+        return p.exe.to_lowercase() == rule_lower || p.argv0.to_lowercase() == rule_lower;
     }
     let r = rule.to_lowercase();
+    let r_name = strip_exe(&r);
     let comm = p.comm.to_lowercase();
     // Linux truncates command names to 15 characters.
-    if same_name(&comm, &r) || (comm.len() == 15 && r.len() > 15 && r.starts_with(&comm)) {
+    if strip_exe(&comm) == r_name || (comm.len() == 15 && r.len() > 15 && r.starts_with(&comm)) {
         return true;
     }
     [basename(&p.exe), basename(&p.argv0)]
         .iter()
-        .any(|n| same_name(n, &r))
+        .any(|n| strip_exe(&n.to_lowercase()) == r_name)
         || p.app_id.as_deref().is_some_and(|id| id.to_lowercase() == r)
 }
 
-/// Like [`matches`], but for sparing an app in an allow-only block: ignores
-/// self-modifiable `comm` and `argv0` so another program can't borrow an
-/// allowed app's name.
-fn matches_allowed(rule: &str, p: &Proc) -> bool {
-    if let Some(needle) = rule.strip_prefix(CMD_PREFIX) {
-        return !needle.is_empty() && p.cmdline.to_lowercase().contains(&needle.to_lowercase());
+/// Per-tick normalized fields for a [`Proc`], computed once instead of once
+/// per `(proc, rule)` pair.
+struct NormalizedProc {
+    comm_lower: String,
+    exe_name: String,
+    argv0_name: String,
+    app_id_lower: Option<String>,
+    exe_lower: Option<String>,
+    argv0_lower: Option<String>,
+    cmdline_lower: Option<String>,
+}
+
+impl NormalizedProc {
+    fn new(p: &Proc, needs_ci_paths: bool, needs_cmdline: bool) -> Self {
+        Self {
+            comm_lower: p.comm.to_lowercase(),
+            exe_name: normalize_name(basename(&p.exe)),
+            argv0_name: normalize_name(basename(&p.argv0)),
+            app_id_lower: p.app_id.as_deref().map(str::to_lowercase),
+            exe_lower: needs_ci_paths.then(|| p.exe.to_lowercase()),
+            argv0_lower: needs_ci_paths.then(|| p.argv0.to_lowercase()),
+            cmdline_lower: needs_cmdline.then(|| p.cmdline.to_lowercase()),
+        }
     }
-    if is_path(rule) {
-        return same_path(&p.exe, rule);
+
+    fn comm_name(&self) -> &str {
+        strip_exe(&self.comm_lower)
     }
-    let r = rule.to_lowercase();
-    same_name(basename(&p.exe), &r) || p.app_id.as_deref().is_some_and(|id| id.to_lowercase() == r)
+}
+
+/// Pre-compiled block rules indexed for O(1) lookup while preserving
+/// first-match precedence from [`AppRules::block`].
+#[derive(Default)]
+struct CompiledBlockRules {
+    /// Lowercased name (without `.exe`) -> earliest rule index.
+    names: HashMap<String, usize>,
+    /// Lowercased `app_id` (without stripping `.exe`) -> earliest rule index.
+    app_ids: HashMap<String, usize>,
+    /// 15-byte UTF-8 prefix of lowercased rules longer than 15 bytes -> earliest rule index.
+    truncated_comm: HashMap<String, usize>,
+    /// Case-sensitive path rules -> earliest rule index.
+    paths_exact: HashMap<String, usize>,
+    /// Case-insensitive lowercased path rules -> earliest rule index.
+    paths_ci: HashMap<String, usize>,
+    /// Non-empty lowercased `cmd:` needles in rule order -> `(needle, rule index)`.
+    cmd_needles: Vec<(String, usize)>,
+}
+
+impl CompiledBlockRules {
+    fn compile(block: &[(String, String)]) -> Self {
+        let mut compiled = Self::default();
+        for (idx, (rule, _)) in block.iter().enumerate() {
+            if let Some(needle) = rule.strip_prefix(CMD_PREFIX) {
+                if !needle.is_empty() {
+                    compiled.cmd_needles.push((needle.to_lowercase(), idx));
+                }
+                continue;
+            }
+            if is_path(rule) {
+                if is_case_sensitive_path(rule) {
+                    compiled.paths_exact.entry(rule.clone()).or_insert(idx);
+                } else {
+                    compiled.paths_ci.entry(rule.to_lowercase()).or_insert(idx);
+                }
+                continue;
+            }
+            let lower = rule.to_lowercase();
+            let name = strip_exe(&lower);
+            compiled.names.entry(name.to_string()).or_insert(idx);
+            if lower.len() > 15 && lower.is_char_boundary(15) {
+                compiled
+                    .truncated_comm
+                    .entry(lower[..15].to_string())
+                    .or_insert(idx);
+            }
+            compiled.app_ids.entry(lower).or_insert(idx);
+        }
+        compiled
+    }
+
+    fn is_empty(&self) -> bool {
+        self.names.is_empty()
+            && self.app_ids.is_empty()
+            && self.truncated_comm.is_empty()
+            && self.paths_exact.is_empty()
+            && self.paths_ci.is_empty()
+            && self.cmd_needles.is_empty()
+    }
+
+    fn find_match(&self, p: &Proc, norm: &NormalizedProc) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut consider = |idx: Option<&usize>| {
+            if let Some(&i) = idx {
+                best = Some(best.map_or(i, |b| b.min(i)));
+            }
+        };
+
+        if !self.names.is_empty() {
+            consider(self.names.get(norm.comm_name()));
+            consider(self.names.get(&norm.exe_name));
+            consider(self.names.get(&norm.argv0_name));
+        }
+        if !self.truncated_comm.is_empty() && norm.comm_lower.len() == 15 {
+            consider(self.truncated_comm.get(&norm.comm_lower));
+        }
+        if !self.app_ids.is_empty()
+            && let Some(id) = norm.app_id_lower.as_deref()
+        {
+            consider(self.app_ids.get(id));
+        }
+        if !self.paths_exact.is_empty() {
+            consider(self.paths_exact.get(&p.exe));
+            consider(self.paths_exact.get(&p.argv0));
+        }
+        if !self.paths_ci.is_empty() {
+            if let Some(exe) = norm.exe_lower.as_deref() {
+                consider(self.paths_ci.get(exe));
+            }
+            if let Some(argv0) = norm.argv0_lower.as_deref() {
+                consider(self.paths_ci.get(argv0));
+            }
+        }
+        if !self.cmd_needles.is_empty()
+            && let Some(cmdline) = norm.cmdline_lower.as_deref()
+        {
+            for (needle, idx) in &self.cmd_needles {
+                if best.is_some_and(|b| *idx >= b) {
+                    break;
+                }
+                if cmdline.contains(needle.as_str()) {
+                    best = Some(*idx);
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Pre-compiled allow-only rules. Ignores self-modifiable `comm` and `argv0`
+/// so another program can't borrow an allowed app's name.
+#[derive(Default)]
+struct CompiledAllowRules {
+    names: HashSet<String>,
+    app_ids: HashSet<String>,
+    paths_exact: HashSet<String>,
+    paths_ci: HashSet<String>,
+    cmd_needles: Vec<String>,
+}
+
+impl CompiledAllowRules {
+    fn compile(rules: &[String]) -> Self {
+        let mut compiled = Self::default();
+        for rule in rules {
+            if let Some(needle) = rule.strip_prefix(CMD_PREFIX) {
+                if !needle.is_empty() {
+                    compiled.cmd_needles.push(needle.to_lowercase());
+                }
+                continue;
+            }
+            if is_path(rule) {
+                if is_case_sensitive_path(rule) {
+                    compiled.paths_exact.insert(rule.clone());
+                } else {
+                    compiled.paths_ci.insert(rule.to_lowercase());
+                }
+                continue;
+            }
+            let lower = rule.to_lowercase();
+            compiled.names.insert(strip_exe(&lower).to_string());
+            compiled.app_ids.insert(lower);
+        }
+        compiled
+    }
+
+    fn matches(&self, p: &Proc, norm: &NormalizedProc) -> bool {
+        if !self.names.is_empty() && self.names.contains(&norm.exe_name) {
+            return true;
+        }
+        if !self.app_ids.is_empty()
+            && norm
+                .app_id_lower
+                .as_deref()
+                .is_some_and(|id| self.app_ids.contains(id))
+        {
+            return true;
+        }
+        if !self.paths_exact.is_empty() && self.paths_exact.contains(&p.exe) {
+            return true;
+        }
+        if !self.paths_ci.is_empty()
+            && norm
+                .exe_lower
+                .as_deref()
+                .is_some_and(|exe| self.paths_ci.contains(exe))
+        {
+            return true;
+        }
+        !self.cmd_needles.is_empty()
+            && norm
+                .cmdline_lower
+                .as_deref()
+                .is_some_and(|cmd| self.cmd_needles.iter().any(|n| cmd.contains(n.as_str())))
+    }
+}
+
+struct CompiledAppRules {
+    block: CompiledBlockRules,
+    allow_only: Vec<CompiledAllowRules>,
+    needs_ci_paths: bool,
+    needs_cmdline: bool,
+}
+
+impl CompiledAppRules {
+    fn compile(rules: &AppRules) -> Self {
+        let block = CompiledBlockRules::compile(&rules.block);
+        let allow_only: Vec<CompiledAllowRules> = rules
+            .allow_only
+            .iter()
+            .map(|(r, _)| CompiledAllowRules::compile(r))
+            .collect();
+        let needs_ci_paths =
+            !block.paths_ci.is_empty() || allow_only.iter().any(|a| !a.paths_ci.is_empty());
+        let needs_cmdline =
+            !block.cmd_needles.is_empty() || allow_only.iter().any(|a| !a.cmd_needles.is_empty());
+        Self {
+            block,
+            allow_only,
+            needs_ci_paths,
+            needs_cmdline,
+        }
+    }
 }
 
 /// What enforcing blocks want closed.
@@ -126,11 +352,20 @@ struct Allowed<'a> {
 }
 
 impl<'a> Allowed<'a> {
-    fn new(rules: &'a [String], by_pid: &'a HashMap<u32, &'a Proc>) -> Self {
-        let units = by_pid
-            .values()
-            .filter(|p| rules.iter().any(|r| matches_allowed(r, p)))
-            .filter_map(|p| p.app_unit.as_deref())
+    fn new(
+        rules: &CompiledAllowRules,
+        procs: &'a [Proc],
+        normalized: &[Option<NormalizedProc>],
+        by_pid: &'a HashMap<u32, &'a Proc>,
+    ) -> Self {
+        let units = procs
+            .iter()
+            .zip(normalized)
+            .filter_map(|(p, norm)| {
+                let unit = p.app_unit.as_deref()?;
+                let norm = norm.as_ref()?;
+                rules.matches(p, norm).then_some(unit)
+            })
             .collect();
         Self {
             by_pid,
@@ -193,6 +428,7 @@ pub struct Killer {
     own_pid: u32,
     pending: HashMap<u32, (Instant, u64)>,
     last_report: HashMap<String, Instant>,
+    cached_rules: Option<(AppRules, CompiledAppRules)>,
 }
 
 impl Killer {
@@ -202,6 +438,7 @@ impl Killer {
             own_pid: std::process::id(),
             pending: HashMap::new(),
             last_report: HashMap::new(),
+            cached_rules: None,
         }
     }
 
@@ -213,19 +450,46 @@ impl Killer {
     pub fn enforce(&mut self, rules: &AppRules) -> Vec<(String, String)> {
         if rules.is_empty() {
             self.pending.clear();
+            self.cached_rules = None;
             return vec![];
         }
+        if !matches!(&self.cached_rules, Some((cached, _)) if cached == rules) {
+            self.cached_rules = Some((rules.clone(), CompiledAppRules::compile(rules)));
+        }
+        let compiled = &self.cached_rules.as_ref().unwrap().1;
+
         let mut seen = HashSet::new();
         let mut report = Vec::new();
         let (mut quit, mut kill) = (vec![], vec![]);
         let all = self.table.list();
-        let by_pid: HashMap<u32, &Proc> = all.iter().map(|p| (p.pid, p)).collect();
-        let mut allowed: Vec<(Allowed, &str)> = rules
+        let by_pid: HashMap<u32, &Proc> = if compiled.allow_only.is_empty() {
+            HashMap::new()
+        } else {
+            all.iter().map(|p| (p.pid, p)).collect()
+        };
+        let normalized: Vec<Option<NormalizedProc>> = if compiled.allow_only.is_empty() {
+            Vec::new()
+        } else {
+            all.iter()
+                .map(|p| {
+                    p.app_unit.is_some().then(|| {
+                        NormalizedProc::new(p, compiled.needs_ci_paths, compiled.needs_cmdline)
+                    })
+                })
+                .collect()
+        };
+        let mut allowed: Vec<(Allowed, &str)> = compiled
             .allow_only
             .iter()
-            .map(|(r, block)| (Allowed::new(r, &by_pid), block.as_str()))
+            .zip(&rules.allow_only)
+            .map(|(compiled_allow, (_, block))| {
+                (
+                    Allowed::new(compiled_allow, &all, &normalized, &by_pid),
+                    block.as_str(),
+                )
+            })
             .collect();
-        for p in &all {
+        for (idx, p) in all.iter().enumerate() {
             if p.pid <= 1 || p.pid == self.own_pid || p.privileged {
                 continue;
             }
@@ -241,11 +505,26 @@ impl Killer {
             {
                 continue;
             }
-            let blocked = rules
-                .block
-                .iter()
-                .find(|(r, _)| matches(r, p))
-                .map(|(rule, block)| (rule.to_lowercase(), display_name(rule, p), block.as_str()));
+            let blocked = if compiled.block.is_empty() {
+                None
+            } else {
+                let owned_norm;
+                let norm = match normalized.get(idx).and_then(|n| n.as_ref()) {
+                    Some(n) => n,
+                    None => {
+                        owned_norm = NormalizedProc::new(
+                            p,
+                            !compiled.block.paths_ci.is_empty(),
+                            !compiled.block.cmd_needles.is_empty(),
+                        );
+                        &owned_norm
+                    }
+                };
+                compiled.block.find_match(p, norm).map(|rule_idx| {
+                    let (rule, block) = &rules.block[rule_idx];
+                    (rule.to_lowercase(), display_name(rule, p), block.as_str())
+                })
+            };
             let blocked = blocked.or_else(|| {
                 p.app_unit.as_ref()?;
                 let block = allowed
