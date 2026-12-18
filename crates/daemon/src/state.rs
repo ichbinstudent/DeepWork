@@ -12,9 +12,10 @@ use deepwork_core::model::{
     settings_weakening, system_zone, today_key, today_key_in, validate_config, verify_password,
     weakening_reasons, zones_differ,
 };
+#[cfg(test)]
+use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    BlockStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request,
-    Response, Stats, Status,
+    Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request, Response, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +121,10 @@ pub struct Daemon {
     pub hardcore: HardcoreStatus,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
+    /// Monotonic version bumped whenever block configs or settings change.
+    pub config_version: u64,
+    /// Precomputed `(effective_website_count, effective_app_count)` per block id.
+    block_counts: HashMap<String, (usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -170,6 +175,19 @@ fn wrap<T: Serialize>(r: R<T>) -> Response {
 impl Daemon {
     pub fn new(mut p: Persisted, boot_id: String, caps: Capabilities) -> Self {
         p.format = STATE_FORMAT;
+        let block_counts = p
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.id.clone(),
+                    (
+                        b.config.effective_websites().len(),
+                        b.config.effective_apps().len(),
+                    ),
+                )
+            })
+            .collect();
         Self {
             p,
             boot_id,
@@ -191,7 +209,22 @@ impl Daemon {
             net: NetStatus::default(),
             hardcore: HardcoreStatus::default(),
             caps,
+            config_version: 1,
+            block_counts,
         }
+    }
+
+    fn bump_config_version(&mut self) {
+        self.config_version = self.config_version.wrapping_add(1).max(1);
+    }
+
+    fn block_counts_for(&self, b: &Block) -> (usize, usize) {
+        self.block_counts.get(&b.id).copied().unwrap_or_else(|| {
+            (
+                b.config.effective_websites().len(),
+                b.config.effective_apps().len(),
+            )
+        })
     }
 
     pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
@@ -278,6 +311,7 @@ impl Daemon {
                 }
             }
             self.dirty = true;
+            self.bump_config_version();
             self.plan_dirty = true;
             self.push_event(
                 now,
@@ -708,10 +742,12 @@ impl Daemon {
 
     // ------------------------------------------------------------------ status
 
+    #[cfg(test)]
     pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
         let window = b.window(now);
         let locked = b.locked(now, &self.boot_id);
         let protected = b.protection_active(now, &self.boot_id);
+        let (effective_website_count, effective_app_count) = self.block_counts_for(b);
         BlockStatus {
             id: b.id.clone(),
             config: b.config.clone(),
@@ -733,9 +769,12 @@ impl Daemon {
             allowance_left: b.allowance_left(now),
             lock_reason: locked.then_some(b.config.lock),
             protected,
+            effective_website_count,
+            effective_app_count,
         }
     }
 
+    #[cfg(test)]
     pub fn status(&self, now: f64) -> Status {
         Status {
             version: deepwork_core::VERSION.into(),
@@ -755,53 +794,115 @@ impl Daemon {
             net: self.net.clone(),
             hardcore: self.hardcore.clone(),
             capabilities: self.caps.clone(),
+            config_version: self.config_version,
+            configs_omitted: false,
         }
     }
 
-    pub fn events(&self, since: u64) -> Vec<Event> {
-        self.events
-            .iter()
-            .filter(|e| e.seq > since)
-            .cloned()
-            .collect()
+    fn status_wire(&self, now: f64, known_config_version: Option<u64>) -> StatusWire<'_> {
+        let omit_configs = known_config_version == Some(self.config_version);
+        StatusWire {
+            version: deepwork_core::VERSION,
+            now,
+            frozen_until: if self.p.frozen_until > now {
+                self.p.frozen_until
+            } else {
+                0.0
+            },
+            blocks: self
+                .p
+                .blocks
+                .iter()
+                .map(|b| {
+                    let window = b.window(now);
+                    let locked = b.locked(now, &self.boot_id);
+                    let protected = b.protection_active(now, &self.boot_id);
+                    let (effective_website_count, effective_app_count) = self.block_counts_for(b);
+                    BlockStatusWire {
+                        id: &b.id,
+                        config: (!omit_configs).then_some(&b.config),
+                        has_password: !b.password_hash.is_empty(),
+                        active: window.is_some(),
+                        enforcing: b.enforcing(now),
+                        locked,
+                        on_break: b.on_break(now),
+                        paused: b.paused(now),
+                        session_until: if b.session_active(now) {
+                            b.rt.session_until
+                        } else {
+                            0.0
+                        },
+                        window_start: window.map(|w| w.0),
+                        window_end: window.map(|w| w.1),
+                        pause_until: if b.paused(now) { b.rt.pause_until } else { 0.0 },
+                        pomodoro: b.pomodoro(now),
+                        allowance_left: b.allowance_left(now),
+                        lock_reason: locked.then_some(b.config.lock),
+                        protected,
+                        effective_website_count,
+                        effective_app_count,
+                    }
+                })
+                .collect(),
+            settings: self.p.settings,
+            net: &self.net,
+            hardcore: &self.hardcore,
+            capabilities: &self.caps,
+            config_version: self.config_version,
+            configs_omitted: omit_configs,
+        }
     }
 
-    pub fn stats(&self, days: u32, now: f64) -> Stats {
-        let cutoff = today_key(now - days.min(400) as f64 * DAY);
-        self.p
-            .stats
-            .iter()
-            .filter(|(k, _)| **k > cutoff)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    }
-
-    /// Answer read-only requests under a shared read lock. Caller must ensure
-    /// the current time zone has been pinned and checked with [`Self::needs_zone_update`].
-    pub fn handle_read(&self, req: &Request, now: f64) -> Option<Response> {
+    /// Answer read-only requests under a shared read lock and serialize the
+    /// response directly to newline-delimited JSON bytes without building an
+    /// intermediate `serde_json::Value`. Caller must ensure the current time
+    /// zone has been pinned and checked with [`Self::needs_zone_update`].
+    pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
+        fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+            let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+            out.push(b'\n');
+            out
+        }
         match req {
-            Request::Ping => Some(Response::ok(deepwork_core::VERSION)),
-            Request::Status => Some(Response::ok(self.status(now))),
-            Request::Events { since } => Some(Response::ok(self.events(*since))),
-            Request::Stats { days } => Some(Response::ok(self.stats(*days, now))),
+            Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
+            Request::Status {
+                known_config_version,
+            } => Some(encode_ok_wire(self.status_wire(now, *known_config_version))),
+            Request::Events { since } => Some(encode_ok_wire(
+                self.events
+                    .iter()
+                    .filter(|e| e.seq > *since)
+                    .collect::<Vec<_>>(),
+            )),
+            Request::Stats { days } => {
+                let cutoff = today_key(now - (*days).min(400) as f64 * DAY);
+                Some(encode_ok_wire(
+                    self.p
+                        .stats
+                        .iter()
+                        .filter(|(k, _)| **k > cutoff)
+                        .collect::<BTreeMap<_, _>>(),
+                ))
+            }
             _ => None,
         }
     }
 
     // ------------------------------------------------------------------ requests
 
-    /// Direct request handler for unit tests (hashes/verifies inline without
-    /// holding an external lock). IPC connections must use [`Self::handle_read`],
-    /// [`Self::handle_prehashed`], and [`Self::begin_unlock`] /
-    /// [`Self::finish_password_unlock`] so PBKDF2 never runs under the lock.
+    /// Direct wire-level request handler for unit tests (hashes/verifies inline
+    /// without holding an external lock). IPC connections must use
+    /// [`Self::handle_read_to_wire`], [`Self::handle_prehashed_to_wire`], and
+    /// [`Self::begin_unlock`] / [`Self::finish_password_unlock`] so PBKDF2 never
+    /// runs under the lock.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn handle(&mut self, req: Request, now: f64) -> Response {
+    pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         match req {
             Request::CreateBlock { config, password } => {
                 let hash = password
                     .filter(|p| !p.is_empty())
                     .map(|p| hash_password(&p));
-                self.handle_prehashed(
+                self.handle_prehashed_to_wire(
                     Request::CreateBlock {
                         config,
                         password: None,
@@ -818,7 +919,7 @@ impl Daemon {
                 let hash = password
                     .filter(|p| !p.is_empty())
                     .map(|p| hash_password(&p));
-                self.handle_prehashed(
+                self.handle_prehashed_to_wire(
                     Request::UpdateBlock {
                         id,
                         config,
@@ -828,48 +929,97 @@ impl Daemon {
                     now,
                 )
             }
-            Request::Unlock { id, response } => match self.begin_unlock(&id, &response, now) {
-                UnlockStep::Done(resp) => resp,
-                UnlockStep::VerifyPassword { hash } => {
-                    let matched = verify_password(&response, &hash);
-                    self.finish_password_unlock(&id, &hash, matched, now)
+            Request::Unlock { id, response } => {
+                self.follow_zone(now);
+                let resp = match self.begin_unlock(&id, &response, now) {
+                    UnlockStep::Done(resp) => resp,
+                    UnlockStep::VerifyPassword { hash } => {
+                        let matched = verify_password(&response, &hash);
+                        self.finish_password_unlock(&id, &hash, matched, now)
+                    }
+                };
+                if resp.ok {
+                    self.dirty = true;
                 }
-            },
-            other => self.handle_prehashed(other, None, now),
+                let mut wire = serde_json::to_vec(&resp).unwrap_or_default();
+                wire.push(b'\n');
+                wire
+            }
+            other => self.handle_prehashed_to_wire(other, None, now),
         }
+    }
+
+    /// Direct request handler for unit tests (delegates to [`Self::handle_to_wire`]).
+    #[cfg(test)]
+    pub fn handle(&mut self, req: Request, now: f64) -> Response {
+        let wire = self.handle_to_wire(req, now);
+        serde_json::from_slice(&wire).unwrap_or_else(|e| Response::err(e.to_string()))
     }
 
     /// Dispatch a request whose password (if any) was already hashed outside the
-    /// daemon lock. Never invokes PBKDF2.
-    pub fn handle_prehashed(
+    /// daemon lock, serializing the response directly to newline-delimited JSON
+    /// bytes without building an intermediate `serde_json::Value`. Never invokes PBKDF2.
+    pub fn handle_prehashed_to_wire(
         &mut self,
         req: Request,
         password_hash: Option<String>,
         now: f64,
-    ) -> Response {
+    ) -> Vec<u8> {
         self.follow_zone(now);
         let mutating = !matches!(
             req,
-            Request::Ping | Request::Status | Request::Events { .. } | Request::Stats { .. }
+            Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
         );
-        let res = self.dispatch_prehashed(req, password_hash, now);
-        if mutating && res.ok {
+        let (ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
+        if mutating && ok {
             self.dirty = true;
         }
-        res
+        wire.push(b'\n');
+        wire
     }
 
-    fn dispatch_prehashed(
+    fn dispatch_prehashed_wire(
         &mut self,
         req: Request,
         password_hash: Option<String>,
         now: f64,
-    ) -> Response {
+    ) -> (bool, Vec<u8>) {
+        fn encode_ok<T: Serialize>(v: T) -> (bool, Vec<u8>) {
+            (
+                true,
+                serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default(),
+            )
+        }
+        fn wrap<T: Serialize>(r: R<T>) -> (bool, Vec<u8>) {
+            match r {
+                Ok(v) => encode_ok(v),
+                Err(e) => (
+                    false,
+                    serde_json::to_vec(&Response::refusal(e.code, e.message)).unwrap_or_default(),
+                ),
+            }
+        }
         match req {
-            Request::Ping => Response::ok(deepwork_core::VERSION),
-            Request::Status => Response::ok(self.status(now)),
-            Request::Events { since } => Response::ok(self.events(since)),
-            Request::Stats { days } => Response::ok(self.stats(days, now)),
+            Request::Ping => encode_ok(deepwork_core::VERSION),
+            Request::Status {
+                known_config_version,
+            } => encode_ok(self.status_wire(now, known_config_version)),
+            Request::Events { since } => encode_ok(
+                self.events
+                    .iter()
+                    .filter(|e| e.seq > since)
+                    .collect::<Vec<_>>(),
+            ),
+            Request::Stats { days } => {
+                let cutoff = today_key(now - days.min(400) as f64 * DAY);
+                encode_ok(
+                    self.p
+                        .stats
+                        .iter()
+                        .filter(|(k, _)| **k > cutoff)
+                        .collect::<BTreeMap<_, _>>(),
+                )
+            }
             Request::CreateBlock { config, .. } => wrap(self.create(config, password_hash, now)),
             Request::UpdateBlock { id, config, .. } => {
                 wrap(self.update(&id, config, password_hash, now))
@@ -879,10 +1029,16 @@ impl Daemon {
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
             Request::UnlockChallenge { id } => wrap(self.challenge(&id, now)),
             Request::Unlock { id, response } => match self.begin_unlock(&id, &response, now) {
-                UnlockStep::Done(resp) => resp,
+                UnlockStep::Done(resp) => (resp.ok, serde_json::to_vec(&resp).unwrap_or_default()),
                 UnlockStep::VerifyPassword { .. } => {
                     self.verifying.remove(&id);
-                    Response::err("Password unlock must be verified outside the daemon lock")
+                    (
+                        false,
+                        serde_json::to_vec(&Response::err(
+                            "Password unlock must be verified outside the daemon lock",
+                        ))
+                        .unwrap_or_default(),
+                    )
                 }
             },
             Request::TakeBreak { id, minutes } => wrap(self.take_break(&id, minutes, now)),
@@ -1025,7 +1181,13 @@ impl Daemon {
             None => {}
         }
         let id = b.id.clone();
+        let counts = (
+            b.config.effective_websites().len(),
+            b.config.effective_apps().len(),
+        );
         self.p.blocks.push(b);
+        self.block_counts.insert(id.clone(), counts);
+        self.bump_config_version();
         self.plan_dirty = true;
         Ok(id)
     }
@@ -1110,7 +1272,10 @@ impl Daemon {
                 start
             };
         }
+        let counts = (new.effective_websites().len(), new.effective_apps().len());
         b.config = new;
+        self.block_counts.insert(id.to_string(), counts);
+        self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
     }
@@ -1128,9 +1293,11 @@ impl Daemon {
             ));
         }
         self.p.blocks.retain(|b| b.id != id);
+        self.block_counts.remove(id);
         self.challenges.remove(id);
         self.guesses.remove(id);
         self.verifying.remove(id);
+        self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
     }
@@ -1430,6 +1597,7 @@ impl Daemon {
             ));
         }
         self.p.settings = settings;
+        self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
     }
@@ -1488,6 +1656,44 @@ fn join_human(items: &[&str]) -> String {
         [a] => a.to_string(),
         [rest @ .., last] => format!("{} or {}", rest.join(", "), last),
     }
+}
+
+#[derive(Serialize)]
+struct BlockStatusWire<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<&'a BlockConfig>,
+    has_password: bool,
+    active: bool,
+    enforcing: bool,
+    locked: bool,
+    on_break: bool,
+    paused: bool,
+    session_until: f64,
+    window_start: Option<f64>,
+    window_end: Option<f64>,
+    pause_until: f64,
+    pomodoro: Option<(bool, f64)>,
+    allowance_left: f64,
+    lock_reason: Option<LockKind>,
+    protected: bool,
+    effective_website_count: usize,
+    effective_app_count: usize,
+}
+
+#[derive(Serialize)]
+struct StatusWire<'a> {
+    version: &'static str,
+    now: f64,
+    frozen_until: f64,
+    blocks: Vec<BlockStatusWire<'a>>,
+    settings: Settings,
+    net: &'a NetStatus,
+    hardcore: &'a HardcoreStatus,
+    capabilities: &'a Capabilities,
+    config_version: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    configs_omitted: bool,
 }
 
 #[cfg(test)]
