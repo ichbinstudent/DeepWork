@@ -12,8 +12,8 @@ use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, dot, live_line, pill, plural, short_duration, signature,
-    text_button,
+    badge, block_summary, clear_listbox, decorative_lock_icon, dot, live_line, pill, plural,
+    short_duration, signature, text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -105,10 +105,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
         .build();
     row.add_prefix(&dot(&b.config.color));
     if b.config.lock != LockKind::None {
-        let img = gtk::Image::from_icon_name("changes-prevent-symbolic");
-        img.set_tooltip_text(Some(b.config.lock.label()));
-        img.add_css_class("dim-label");
-        row.add_suffix(&img);
+        row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
     let start = text_button("Start", &[]);
     {
