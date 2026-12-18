@@ -1,11 +1,12 @@
 //! Applies a [`Plan`] to the system through the [`Platform`]. Features the
 //! platform doesn't have are skipped.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use deepwork_core::doh::DOH_HOSTS;
@@ -16,6 +17,21 @@ use crate::hosts;
 use crate::platform::{NetWant, Options, Platform};
 use crate::procs::Killer;
 use crate::state::Plan;
+
+/// Maximum number of newly blocked domains resolved per cut cycle (selected in
+/// [`Plan::priority`] order) so large imported blocklists cannot queue tens of
+/// thousands of DNS lookups.
+const MAX_RESOLVE_DOMAINS: usize = 100;
+
+/// Upper bound on reusable DNS resolver worker threads.
+const RESOLVER_WORKERS: usize = 8;
+
+/// Maximum time newly added in-flight domains are deferred from `/etc/hosts`
+/// while waiting for their real addresses to resolve for connection cutting.
+const HOSTS_DEFER_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Maximum time workers continue pulling hostnames from a single resolve batch.
+const RESOLVE_BATCH_DEADLINE: Duration = Duration::from_secs(2);
 
 pub struct Enforcer {
     platform: Platform,
@@ -31,6 +47,14 @@ pub struct Enforcer {
     /// Addresses of newly blocked sites whose connections are being cut,
     /// since when, and how many of [`CUT_AT`] are done.
     cutting: Option<(BTreeSet<IpAddr>, Instant, usize)>,
+    resolver: Resolver,
+    /// Generation of the active background lookup batch whose results are still
+    /// accepted into `cutting`.
+    active_resolve_gen: Option<u64>,
+    /// Newly added domains temporarily withheld from `/etc/hosts` until the
+    /// active lookup batch finishes or the deadline expires.
+    deferred_hosts: Option<(HashSet<String>, Instant)>,
+    hosts_defer_deadline: Duration,
 }
 
 /// When open connections to newly blocked sites are cut (seconds after the
@@ -40,7 +64,25 @@ pub struct Enforcer {
 const CUT_AT: [u64; 6] = [0, 2, 5, 15, 30, 60];
 
 impl Enforcer {
-    pub fn new(mut platform: Platform, opts: &Options) -> Self {
+    pub fn new(platform: Platform, opts: &Options) -> Self {
+        Self::with_resolver(
+            platform,
+            opts,
+            Resolver::new(
+                Arc::new(system_lookup),
+                RESOLVER_WORKERS,
+                RESOLVE_BATCH_DEADLINE,
+            ),
+            HOSTS_DEFER_DEADLINE,
+        )
+    }
+
+    fn with_resolver(
+        mut platform: Platform,
+        opts: &Options,
+        resolver: Resolver,
+        hosts_defer_deadline: Duration,
+    ) -> Self {
         let policies = platform.browsers.take().map(|layout| Policies {
             layout,
             root: opts.root.clone(),
@@ -60,6 +102,10 @@ impl Enforcer {
             last_lock: None,
             hardcore_until: 0.0,
             cutting: None,
+            resolver,
+            active_resolve_gen: None,
+            deferred_hosts: None,
+            hosts_defer_deadline,
         }
     }
 
@@ -87,20 +133,95 @@ impl Enforcer {
         } else {
             BTreeSet::new()
         };
-        if changed || self.last_hosts_check.elapsed() > Duration::from_secs(5) {
+
+        let unblocked = changed
+            && self
+                .last_domains
+                .as_ref()
+                .is_some_and(|old| !old.is_subset(&plan.domains));
+
+        let mut resolved_ips = Vec::new();
+        let mut resolve_done = false;
+
+        if unblocked {
+            // Stop cutting and cancel in-flight lookups once any site is unblocked.
+            self.cutting = None;
+            self.resolver.cancel();
+            self.active_resolve_gen = None;
+            self.deferred_hosts = None;
+        } else {
+            // Drain any results that arrived since the previous tick before
+            // starting a new lookup batch that would supersede the current one.
+            resolve_done = self.drain_resolver(&mut resolved_ips);
+        }
+
+        if changed {
+            let added: Vec<String> = plan
+                .priority
+                .iter()
+                .filter(|d| {
+                    self.last_domains
+                        .as_ref()
+                        .is_none_or(|old| !old.contains(*d))
+                })
+                .take(MAX_RESOLVE_DOMAINS)
+                .cloned()
+                .collect();
+            if !added.is_empty() {
+                // Start resolving before `/etc/hosts` hides the real addresses,
+                // without blocking the enforcement loop.
+                let generation = self.resolver.submit(&added);
+                self.active_resolve_gen = Some(generation);
+                self.deferred_hosts = Some((
+                    added.into_iter().collect(),
+                    Instant::now() + self.hosts_defer_deadline,
+                ));
+                resolve_done = self.drain_resolver(&mut resolved_ips);
+            }
+        }
+
+        if !resolved_ips.is_empty() {
+            match &mut self.cutting {
+                Some((set, since, done)) => {
+                    let prev_len = set.len();
+                    set.extend(resolved_ips);
+                    if set.len() > prev_len {
+                        *since = Instant::now();
+                        *done = 0;
+                    }
+                }
+                None => {
+                    let set: BTreeSet<IpAddr> = resolved_ips.into_iter().collect();
+                    self.cutting = Some((set, Instant::now(), 0));
+                }
+            }
+        }
+
+        let mut hosts_deferral_ended = false;
+        if let Some((_, deadline)) = &self.deferred_hosts
+            && (resolve_done || Instant::now() >= *deadline)
+        {
+            self.deferred_hosts = None;
+            hosts_deferral_ended = true;
+        }
+
+        if changed
+            || hosts_deferral_ended
+            || self.last_hosts_check.elapsed() > Duration::from_secs(5)
+        {
             self.last_hosts_check = Instant::now();
-            let added: BTreeSet<String> = match &self.last_domains {
-                Some(old) => plan.domains.difference(old).cloned().collect(),
-                None => plan.domains.clone(),
-            };
-            // Resolve before the hosts file hides the real addresses, so open
-            // connections to those sites can be cut afterwards.
-            let ips = if changed && !added.is_empty() {
-                resolve(&added)
+            let sync_result = if let Some((deferred, _)) = &self.deferred_hosts {
+                let hosts_domains: Vec<String> = plan
+                    .priority
+                    .iter()
+                    .filter(|d| !deferred.contains(*d))
+                    .cloned()
+                    .collect();
+                self.sync_hosts(&hosts_domains, &exact)
             } else {
-                vec![]
+                self.sync_hosts(&plan.priority, &exact)
             };
-            match self.sync_hosts(&plan.priority, &exact) {
+            match sync_result {
                 Ok(true) => self.platform.system.flush_dns(),
                 Ok(false) => {}
                 Err(e) => eprintln!("deepwork: cannot update the hosts file: {e}"),
@@ -110,19 +231,6 @@ impl Enforcer {
                     && let Err(e) = p.apply(&plan.priority)
                 {
                     eprintln!("deepwork: cannot update browser policies: {e}");
-                }
-                // Stop cutting once a site is unblocked again.
-                if self
-                    .last_domains
-                    .as_ref()
-                    .is_some_and(|old| !old.is_subset(&plan.domains))
-                {
-                    self.cutting = None;
-                }
-                if !ips.is_empty() {
-                    let mut set = self.cutting.take().map(|c| c.0).unwrap_or_default();
-                    set.extend(ips);
-                    self.cutting = Some((set, Instant::now(), 0));
                 }
                 self.last_domains = Some(plan.domains.clone());
                 self.last_priority = Some(plan.priority.clone());
@@ -171,6 +279,25 @@ impl Enforcer {
         }
     }
 
+    fn drain_resolver(&mut self, out: &mut Vec<IpAddr>) -> bool {
+        let mut finished = false;
+        while let Ok(msg) = self.resolver.try_recv() {
+            match msg {
+                ResolveMsg::Ips { generation, ips }
+                    if Some(generation) == self.active_resolve_gen =>
+                {
+                    out.extend(ips);
+                }
+                ResolveMsg::Done { generation } if Some(generation) == self.active_resolve_gen => {
+                    self.active_resolve_gen = None;
+                    finished = true;
+                }
+                ResolveMsg::Ips { .. } | ResolveMsg::Done { .. } => {}
+            }
+        }
+        finished
+    }
+
     pub fn net_status(&self) -> NetStatus {
         self.platform
             .net
@@ -216,6 +343,10 @@ impl Enforcer {
 
     /// Undo everything (service uninstall).
     pub fn cleanup(&mut self) -> std::io::Result<()> {
+        self.resolver.cancel();
+        self.active_resolve_gen = None;
+        self.deferred_hosts = None;
+        self.cutting = None;
         if let Some(admin) = self.platform.admin.as_mut() {
             admin.release();
         }
@@ -230,24 +361,205 @@ impl Enforcer {
     }
 }
 
-fn resolve(domains: &BTreeSet<String>) -> Vec<IpAddr> {
-    let (tx, rx) = mpsc::channel();
-    let hosts: Vec<String> = domains
-        .iter()
-        .flat_map(|d| [d.clone(), format!("www.{d}")])
-        .collect();
-    std::thread::spawn(move || {
-        let mut ips = BTreeSet::new();
-        for h in hosts {
-            if let Ok(addrs) = (h.as_str(), 443).to_socket_addrs() {
-                ips.extend(
-                    addrs
-                        .map(|a| a.ip())
-                        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified()),
-                );
+type LookupFn = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+
+fn system_lookup(host: &str) -> Vec<IpAddr> {
+    (host, 443)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default()
+}
+
+struct ResolverState {
+    queue: VecDeque<String>,
+    generation: u64,
+    deadline: Instant,
+    remaining: usize,
+    shutdown: bool,
+}
+
+enum ResolveMsg {
+    Ips { generation: u64, ips: Vec<IpAddr> },
+    Done { generation: u64 },
+}
+
+struct Resolver {
+    shared: Arc<(Mutex<ResolverState>, Condvar)>,
+    generation: Arc<AtomicU64>,
+    tx: mpsc::Sender<ResolveMsg>,
+    rx: mpsc::Receiver<ResolveMsg>,
+    lookup: LookupFn,
+    max_workers: usize,
+    spawned_workers: usize,
+    batch_deadline: Duration,
+    #[cfg(test)]
+    live_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Resolver {
+    fn new(lookup: LookupFn, max_workers: usize, batch_deadline: Duration) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let state = ResolverState {
+            queue: VecDeque::new(),
+            generation: 0,
+            deadline: Instant::now(),
+            remaining: 0,
+            shutdown: false,
+        };
+        Self {
+            shared: Arc::new((Mutex::new(state), Condvar::new())),
+            generation: Arc::new(AtomicU64::new(0)),
+            tx,
+            rx,
+            lookup,
+            max_workers: max_workers.max(1),
+            spawned_workers: 0,
+            batch_deadline,
+            #[cfg(test)]
+            live_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn submit(&mut self, domains: &[String]) -> u64 {
+        let hosts: VecDeque<String> = domains
+            .iter()
+            .flat_map(|d| [d.clone(), format!("www.{d}")])
+            .collect();
+        let needed = hosts.len().min(self.max_workers);
+        while self.spawned_workers < needed {
+            self.spawn_worker();
+            self.spawned_workers += 1;
+        }
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        state.generation = generation;
+        state.deadline = Instant::now() + self.batch_deadline;
+        state.remaining = hosts.len();
+        state.queue = hosts;
+        if state.remaining == 0 {
+            let _ = self.tx.send(ResolveMsg::Done { generation });
+        }
+        drop(state);
+        self.shared.1.notify_all();
+        generation
+    }
+
+    fn cancel(&mut self) -> u64 {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        state.generation = generation;
+        state.queue.clear();
+        state.remaining = 0;
+        drop(state);
+        while self.rx.try_recv().is_ok() {}
+        generation
+    }
+
+    fn try_recv(&self) -> Result<ResolveMsg, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    fn spawn_worker(&self) {
+        let shared = Arc::clone(&self.shared);
+        let generation = Arc::clone(&self.generation);
+        let tx = self.tx.clone();
+        let lookup = Arc::clone(&self.lookup);
+        #[cfg(test)]
+        let live_workers = Arc::clone(&self.live_workers);
+        #[cfg(test)]
+        live_workers.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for LiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _guard = LiveGuard(live_workers);
+            worker_loop(shared, generation, tx, lookup);
+        });
+    }
+}
+
+impl Drop for Resolver {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        state.shutdown = true;
+        state.queue.clear();
+        state.remaining = 0;
+        drop(state);
+        self.shared.1.notify_all();
+    }
+}
+
+fn worker_loop(
+    shared: Arc<(Mutex<ResolverState>, Condvar)>,
+    generation: Arc<AtomicU64>,
+    tx: mpsc::Sender<ResolveMsg>,
+    lookup: LookupFn,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let (host, job_gen) = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if let Some(host) = state.queue.pop_front() {
+                    if Instant::now() >= state.deadline {
+                        let job_gen = state.generation;
+                        let dropped = state.queue.len() + 1;
+                        state.queue.clear();
+                        state.remaining = state.remaining.saturating_sub(dropped);
+                        if state.remaining == 0 {
+                            let _ = tx.send(ResolveMsg::Done {
+                                generation: job_gen,
+                            });
+                        }
+                        continue;
+                    }
+                    break (host, state.generation);
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        if generation.load(Ordering::Acquire) != job_gen {
+            continue;
+        }
+
+        let ips: Vec<IpAddr> = lookup(&host)
+            .into_iter()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            .collect();
+
+        if generation.load(Ordering::Acquire) != job_gen {
+            continue;
+        }
+
+        if !ips.is_empty() {
+            let _ = tx.send(ResolveMsg::Ips {
+                generation: job_gen,
+                ips,
+            });
+        }
+
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == job_gen {
+            state.remaining = state.remaining.saturating_sub(1);
+            if state.remaining == 0 {
+                let _ = tx.send(ResolveMsg::Done {
+                    generation: job_gen,
+                });
             }
         }
-        let _ = tx.send(ips.into_iter().collect());
-    });
-    rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default()
+    }
 }
+
+#[cfg(test)]
+mod tests;

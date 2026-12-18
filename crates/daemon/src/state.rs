@@ -25,6 +25,9 @@ const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 const MAX_EVENTS: usize = 200;
 /// More blocks than anyone needs; keeps the state file bounded.
 const MAX_BLOCKS: usize = 500;
+/// Upper limit on websites across all blocks combined; keeps the state file
+/// and generated `/etc/hosts` bounded.
+pub(crate) const MAX_TOTAL_WEBSITES: usize = 50_000;
 /// How long an unlock lasts for a block that isn't running (protected only).
 const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 /// Wrong passwords for a block in a row before the service makes everyone
@@ -74,7 +77,7 @@ pub struct Plan {
     pub domains: BTreeSet<String>,
     /// `domains`, most important first: websites of locked blocks in the
     /// order they were locked, then the rest. Where only some fit (subdomains
-    /// in the hosts file, Chromium's 1000-entry blocklist) the first ones
+    /// in the hosts file, browser 1000-entry blocklists) the first ones
     /// win, so adding websites to a locked block, which is allowed, can't
     /// push out ones it already blocked.
     pub priority: Vec<String>,
@@ -831,11 +834,43 @@ impl Daemon {
         Ok(())
     }
 
+    fn check_total_websites(&self, id: Option<&str>, new_count: usize) -> R<()> {
+        if let Some(id) = id {
+            let Some(old) = self.p.blocks.iter().find(|b| b.id == id) else {
+                return Ok(());
+            };
+            // Never block updates that keep or reduce a block's website count,
+            // e.g. on an existing state file that already exceeds the cap.
+            if new_count <= old.config.websites.len() {
+                return Ok(());
+            }
+        } else if new_count == 0 {
+            return Ok(());
+        }
+        let other: usize = self
+            .p
+            .blocks
+            .iter()
+            .filter(|b| Some(b.id.as_str()) != id)
+            .map(|b| b.config.websites.len())
+            .sum();
+        let total = other.saturating_add(new_count);
+        if total > MAX_TOTAL_WEBSITES {
+            return Err(format!(
+                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                 (this would bring the total to {total})"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn create(&mut self, config: BlockConfig, password: Option<String>, now: f64) -> R<String> {
         if self.p.blocks.len() >= MAX_BLOCKS {
             return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
         let config = validate_config(config).map_err(|e| e.0)?;
+        self.check_total_websites(None, config.websites.len())?;
         check_protection(&config, now)?;
         self.check_supported(&config, None, None)?;
         self.check_hardcore(None, &config)?;
@@ -868,6 +903,7 @@ impl Daemon {
     ) -> R<()> {
         let boot = self.boot_id.clone();
         let new = validate_config(config).map_err(|e| e.0)?;
+        self.check_total_websites(Some(id), new.websites.len())?;
         check_protection(&new, now)?;
         // Websites this adds to a locked block go behind the ones it has,
         // even before the next tick.
