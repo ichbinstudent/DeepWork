@@ -314,7 +314,7 @@ impl BlockConfig {
         let lists = self.effective_lists().into_iter();
         own.iter()
             .cloned()
-            .chain(lists.flat_map(|l| l.apps.iter().map(|a| a.to_string())))
+            .chain(lists.flat_map(|l| l.apps.iter().map(|a| a.rule.to_string())))
             .filter(|a| seen.insert(a.to_lowercase()))
             .collect()
     }

@@ -497,7 +497,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     refresh2();
                 }
                 Err(e) => {
-                    ctx2.toast(&e.to_string());
+                    ctx2.toast(&crate::util::log_and_format_client_error(&e));
                     dialog2.close();
                 }
             },
@@ -568,7 +568,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             refresh2();
                         }
                         Err(e) => {
-                            ctx2.toast(&e.to_string());
+                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
                             refresh2();
                         }
                     }
@@ -866,7 +866,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                                 Err(e) => {
                                     entry.set_sensitive(true);
                                     go.set_sensitive(entry.text().as_str() == challenge.as_str());
-                                    entry_error.set(&e.to_string());
+                                    entry_error.set(&crate::util::log_and_format_client_error(&e));
                                 }
                             }
                         },
@@ -959,7 +959,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         Err(e) => {
                             pw.set_sensitive(true);
                             go.set_sensitive(true);
-                            pw_error.set(&e.to_string());
+                            pw_error.set(&crate::util::log_and_format_client_error(&e));
                             pw.grab_focus();
                         }
                     }
