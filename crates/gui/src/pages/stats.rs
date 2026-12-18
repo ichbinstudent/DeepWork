@@ -228,8 +228,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         refresh.connect_clicked(move |btn| {
             btn.set_sensitive(false);
             let btn = btn.clone();
-            ctx.store
-                .refresh_stats_then(move || btn.set_sensitive(true));
+            let ctx2 = ctx.clone();
+            ctx.store.refresh_stats_then(move || {
+                btn.set_sensitive(true);
+                ctx2.announce(
+                    "Statistics refreshed.",
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            });
         });
     }
 
