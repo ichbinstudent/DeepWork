@@ -44,6 +44,11 @@ pub struct Layout {
 /// Chromium reads at most this many entries of `URLBlocklist`.
 pub const CHROMIUM_MAX_ENTRIES: usize = 1000;
 
+/// Maximum number of domains written to Firefox's `WebsiteFilter.Block`
+/// (each domain adds two wildcard rules). Matches [`CHROMIUM_MAX_ENTRIES`];
+/// the hosts file still covers the rest.
+pub const FIREFOX_MAX_ENTRIES: usize = CHROMIUM_MAX_ENTRIES;
+
 /// The policy for `domains`, which come most important first: Chromium
 /// ignores entries beyond [`CHROMIUM_MAX_ENTRIES`], so domains added later
 /// can't push out those that were blocked already. The hosts file still
@@ -87,7 +92,11 @@ pub fn firefox_policy(current: &Value, original: &Value, domains: &[String]) -> 
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for d in domains.iter().collect::<BTreeSet<_>>() {
+        for d in domains
+            .iter()
+            .take(FIREFOX_MAX_ENTRIES)
+            .collect::<BTreeSet<_>>()
+        {
             block.push(json!(format!("*://{d}/*")));
             block.push(json!(format!("*://*.{d}/*")));
         }
@@ -314,7 +323,8 @@ impl Policies {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let ff = &mut guard.firefox;
 
-        if ff.last_domains.as_deref() == Some(domains)
+        let top = &domains[..domains.len().min(FIREFOX_MAX_ENTRIES)];
+        if ff.last_domains.as_deref() == Some(top)
             && ff.last_policy_path.as_deref() == Some(file.as_path())
             && !is_untrusted_symlink(&file)
             && let Some(policy_stamp) = file_stamp(&file)
@@ -358,7 +368,7 @@ impl Policies {
             fs::create_dir_all(dir)?;
             crate::write_atomic(&file, serde_json::to_string_pretty(&new)?.as_bytes(), 0o644)?;
         }
-        ff.last_domains = Some(domains.to_vec());
+        ff.last_domains = Some(top.to_vec());
         ff.last_policy_path = Some(file.clone());
         ff.last_policy_stamp = file_stamp(&file);
         Ok(())

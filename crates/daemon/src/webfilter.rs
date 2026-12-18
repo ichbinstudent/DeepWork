@@ -28,9 +28,19 @@ pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
 
 // ----------------------------------------------------------------------------- TLS
 
+const EXT_SERVER_NAME: usize = 0x0000;
+const EXT_ECH: usize = 0xfe0d;
+
+/// Metadata extracted from a TLS ClientHello handshake message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClientHelloInfo {
+    pub sni: Option<String>,
+    pub has_ech: bool,
+}
+
 /// Read the complete ClientHello (possibly spread over several records).
-/// Returns everything read plus the SNI host name, if any.
-pub fn read_client_hello(r: &mut impl Read) -> io::Result<(Vec<u8>, Option<String>)> {
+/// Returns everything read plus the parsed ClientHello metadata.
+pub fn read_client_hello(r: &mut impl Read) -> io::Result<(Vec<u8>, ClientHelloInfo)> {
     let mut raw = Vec::new();
     let mut hs = Vec::new();
     loop {
@@ -38,7 +48,7 @@ pub fn read_client_hello(r: &mut impl Read) -> io::Result<(Vec<u8>, Option<Strin
         r.read_exact(&mut header)?;
         raw.extend_from_slice(&header);
         if header[0] != 0x16 {
-            return Ok((raw, None)); // not a TLS handshake record
+            return Ok((raw, ClientHelloInfo::default())); // not a TLS handshake record
         }
         let len = u16::from_be_bytes([header[3], header[4]]) as usize;
         let start = raw.len();
@@ -47,15 +57,15 @@ pub fn read_client_hello(r: &mut impl Read) -> io::Result<(Vec<u8>, Option<Strin
         hs.extend_from_slice(&raw[start..]);
         if hs.len() >= 4 {
             if hs[0] != 1 {
-                return Ok((raw, None)); // not a ClientHello
+                return Ok((raw, ClientHelloInfo::default())); // not a ClientHello
             }
             let need = 4 + (u32::from_be_bytes([0, hs[1], hs[2], hs[3]]) as usize);
             if hs.len() >= need {
-                return Ok((raw, parse_sni(&hs[..need])));
+                return Ok((raw, parse_client_hello(&hs[..need])));
             }
         }
         if raw.len() > MAX_HELLO {
-            return Ok((raw, None));
+            return Ok((raw, ClientHelloInfo::default()));
         }
     }
 }
@@ -64,38 +74,74 @@ fn u16_at(b: &[u8], i: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize)
 }
 
-/// Extract the server_name extension from a ClientHello handshake message.
-pub fn parse_sni(hs: &[u8]) -> Option<String> {
-    let mut p = 4 + 2 + 32; // handshake header, version, random
-    p += 1 + *hs.get(p)? as usize; // session id
-    p += 2 + u16_at(hs, p)?; // cipher suites
-    p += 1 + *hs.get(p)? as usize; // compression methods
+/// Extract the `server_name` and `encrypted_client_hello` (`0xfe0d`) presence
+/// from a ClientHello handshake message. Fails closed (returns an empty
+/// [`ClientHelloInfo`]) if the message or any extension is truncated or
+/// malformed.
+pub fn parse_client_hello(hs: &[u8]) -> ClientHelloInfo {
+    parse_client_hello_inner(hs).unwrap_or_default()
+}
+
+fn parse_client_hello_inner(hs: &[u8]) -> Option<ClientHelloInfo> {
+    let mut p: usize = 4 + 2 + 32; // handshake header, version, random
+    p = p.checked_add(1 + *hs.get(p)? as usize)?; // session id
+    p = p.checked_add(2 + u16_at(hs, p)?)?; // cipher suites
+    p = p.checked_add(1 + *hs.get(p)? as usize)?; // compression methods
     let ext_len = u16_at(hs, p)?;
-    p += 2;
-    let end = (p + ext_len).min(hs.len());
-    while p + 4 <= end {
-        let typ = u16_at(hs, p)?;
-        let len = u16_at(hs, p + 2)?;
-        if typ == 0 {
-            // server_name: list length (2), then entries of type (1) + length (2) + name
-            let list_end = (p + 4 + len).min(end);
-            let mut q = p + 6;
-            while q + 3 <= list_end {
-                let name_type = hs[q];
-                let nl = u16_at(hs, q + 1)?;
-                let name = hs.get(q + 3..q + 3 + nl)?;
-                if name_type == 0 {
-                    return std::str::from_utf8(name)
-                        .ok()
-                        .map(|s| s.to_ascii_lowercase());
-                }
-                q += 3 + nl;
-            }
+    p = p.checked_add(2)?;
+    let end = p.checked_add(ext_len)?;
+    if end > hs.len() {
+        return None;
+    }
+    let mut info = ClientHelloInfo::default();
+    while p < end {
+        if end - p < 4 {
             return None;
         }
-        p += 4 + len;
+        let typ = u16_at(hs, p)?;
+        let len = u16_at(hs, p + 2)?;
+        let next = p.checked_add(4)?.checked_add(len)?;
+        if next > end {
+            return None;
+        }
+        let data = &hs[p + 4..next];
+        match typ {
+            EXT_SERVER_NAME => {
+                // server_name: list length (2), then entries of type (1) + length (2) + name
+                let list_len = u16_at(data, 0)?;
+                let list_end = 2usize.checked_add(list_len)?;
+                if list_end != data.len() {
+                    return None;
+                }
+                let mut q = 2;
+                while q < list_end {
+                    if list_end - q < 3 {
+                        return None;
+                    }
+                    let name_type = data[q];
+                    let nl = u16_at(data, q + 1)?;
+                    let entry_end = q.checked_add(3)?.checked_add(nl)?;
+                    if entry_end > list_end {
+                        return None;
+                    }
+                    if name_type == 0 {
+                        if info.sni.is_some() {
+                            return None;
+                        }
+                        let name = std::str::from_utf8(&data[q + 3..entry_end]).ok()?;
+                        info.sni = Some(name.to_ascii_lowercase());
+                    }
+                    q = entry_end;
+                }
+            }
+            EXT_ECH => {
+                info.has_ech = true;
+            }
+            _ => {}
+        }
+        p = next;
     }
-    None
+    Some(info)
 }
 
 /// What a filter checks a connection's site names against.
@@ -494,4 +540,4 @@ pub fn block_page(host: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

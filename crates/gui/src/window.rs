@@ -7,6 +7,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 use gtk::gio;
 
+use crate::a11y;
 use crate::pages;
 use crate::store::Store;
 
@@ -31,19 +32,21 @@ impl Ctx {
         self.toasts.add_toast(t);
     }
 
-    /// Show an error as a toast; refresh state on success.
-    pub fn act<T>(&self, r: client::Result<T>) -> Option<T> {
-        match r {
-            Ok(v) => {
-                self.store.refresh();
-                Some(v)
-            }
+    /// Run a daemon request on the background worker, refresh state, show any
+    /// error as a toast, and run `on_done` on the GTK main thread.
+    pub fn act<T: Send + 'static>(
+        self: &Rc<Self>,
+        op: impl FnOnce(&client::Client) -> client::Result<T> + Send + 'static,
+        on_done: impl FnOnce(Option<T>) + 'static,
+    ) {
+        let ctx = self.clone();
+        self.store.run_and_refresh(op, move |r| match r {
+            Ok(v) => on_done(Some(v)),
             Err(e) => {
-                self.toast(&e.to_string());
-                self.store.refresh();
-                None
+                ctx.toast(&e.to_string());
+                on_done(None);
             }
-        }
+        });
     }
 
     /// Switch to a sidebar page by name.
@@ -99,6 +102,29 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&b).name(item.name).build()
 }
 
+fn navigate_to(
+    list: &gtk::ListBox,
+    stack: &gtk::Stack,
+    content: &adw::NavigationPage,
+    split: &adw::NavigationSplitView,
+    name: &str,
+) {
+    let Some(item) = NAV.iter().find(|i| i.name == name) else {
+        return;
+    };
+    let mut i = 0;
+    while let Some(row) = list.row_at_index(i) {
+        if row.widget_name() == item.name {
+            list.select_row(Some(&row));
+            break;
+        }
+        i += 1;
+    }
+    stack.set_visible_child_name(item.name);
+    content.set_title(item.title);
+    split.set_show_content(true);
+}
+
 #[cfg(not(windows))]
 const START_SERVICE: &str = "sudo systemctl enable --now deepwork";
 #[cfg(not(windows))]
@@ -141,10 +167,39 @@ fn offline_page(store: &Rc<Store>) -> gtk::Widget {
         .vexpand(true)
         .build();
     let s = store.clone();
-    retry.connect_clicked(move |_| s.refresh());
+    retry.connect_clicked(move |btn| {
+        btn.set_sensitive(false);
+        let btn = btn.clone();
+        s.refresh_then(move || btn.set_sensitive(true));
+    });
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     tv.set_content(Some(&status));
+    tv.upcast()
+}
+
+fn loading_page() -> gtk::Widget {
+    let spinner = adw::Spinner::builder()
+        .width_request(32)
+        .height_request(32)
+        .halign(gtk::Align::Center)
+        .build();
+    let label = gtk::Label::builder()
+        .label("Connecting to DeepWork service…")
+        .css_classes(["dim-label"])
+        .build();
+    let inner = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .vexpand(true)
+        .build();
+    inner.append(&spinner);
+    inner.append(&label);
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&adw::HeaderBar::new());
+    tv.set_content(Some(&inner));
     tv.upcast()
 }
 
@@ -197,6 +252,7 @@ pub fn build(
 
     // ---------------------------------------------------------------- sidebar
     let list = gtk::ListBox::new();
+    list.set_activate_on_single_click(true);
     list.add_css_class("navigation-sidebar");
     for item in NAV {
         list.append(&sidebar_row(item));
@@ -204,7 +260,7 @@ pub fn build(
     let service_dot = gtk::Box::builder().valign(gtk::Align::Center).build();
     service_dot.add_css_class("status-dot");
     let service_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
-    let service = gtk::Box::builder().spacing(10).build();
+    let service = a11y::status_region(10, "Service status");
     service.add_css_class("service-status");
     service.append(&service_dot);
     service.append(&service_label);
@@ -225,7 +281,7 @@ pub fn build(
         .child(&list)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    side_box.append(&scroller);
+    side_box.append(&a11y::navigation_landmark(&scroller, "Primary navigation"));
     side_box.append(&service);
     let side_tv = adw::ToolbarView::new();
     side_tv.add_top_bar(&side_header);
@@ -247,34 +303,26 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
-        list.connect_row_selected(move |_, row| {
-            let Some(row) = row else { return };
-            let name = row.widget_name();
-            if let Some(item) = NAV.iter().find(|i| i.name == name.as_str()) {
-                stack.set_visible_child_name(item.name);
-                content.set_title(item.title);
-                split.set_show_content(true);
-            }
+        list.connect_row_activated(move |list, row| {
+            navigate_to(list, &stack, &content, &split, row.widget_name().as_str());
         });
     }
     {
         let list = list.clone();
+        let stack = stack.clone();
+        let content = content.clone();
+        let split = split.clone();
         *ctx.go_to.borrow_mut() = Some(Box::new(move |name: &str| {
-            let mut i = 0;
-            while let Some(row) = list.row_at_index(i) {
-                if row.widget_name() == name {
-                    list.select_row(Some(&row));
-                }
-                i += 1;
-            }
+            navigate_to(&list, &stack, &content, &split, name);
         }));
     }
-    list.select_row(list.row_at_index(0).as_ref());
+    navigate_to(&list, &stack, &content, &split, NAV[0].name);
 
     // ---------------------------------------------------------------- online / offline
     let top = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
+    top.add_named(&loading_page(), Some("loading"));
     top.add_named(&split, Some("main"));
     top.add_named(&offline_page(&store), Some("offline"));
     // App and service from different versions (e.g. the app was open during
@@ -301,6 +349,12 @@ pub fn build(
         let list = list.clone();
         let mismatch = mismatch.clone();
         move || {
+            if !store.loaded() {
+                top.set_visible_child_name("loading");
+                service_dot.remove_css_class("offline");
+                service_label.set_label("Connecting…");
+                return;
+            }
             let online = store.online();
             top.set_visible_child_name(if online { "main" } else { "offline" });
             if online {
@@ -387,17 +441,16 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
             (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b),
             (Ok("unlock"), Some(b)) => crate::dialogs::unlock(&ctx2, &b),
             (Ok("apps"), _) => {
-                for (kind, apps) in [
-                    ("installed", crate::apps::installed()),
-                    ("running", crate::apps::running()),
-                ] {
+                let installed = crate::apps::installed();
+                let running = crate::apps::running(&installed);
+                for (kind, apps) in [("installed", &installed), ("running", &running)] {
                     let list: Vec<String> = apps
                         .iter()
                         .map(|a| format!("{} [{}]", a.name, a.detail))
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
-                crate::dialogs::choose_app(&ctx2, |_| {});
+                crate::dialogs::choose_app(&ctx2, &installed, |_| {});
             }
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})

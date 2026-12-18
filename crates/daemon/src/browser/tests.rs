@@ -205,14 +205,13 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
     assert_eq!(stamp(&chromium_file), chromium_stamp);
     assert_eq!(stamp(&firefox_file), firefox_stamp);
 
-    // Changing only domains beyond CHROMIUM_MAX_ENTRIES skips Chromium rewrites
-    // while updating Firefox.
+    // Changing only domains beyond CHROMIUM_MAX_ENTRIES / FIREFOX_MAX_ENTRIES
+    // skips both Chromium and Firefox rewrites.
     domains[CHROMIUM_MAX_ENTRIES + 4] = "extra-new.example".into();
     p.apply(&domains).unwrap();
     assert_eq!(stamp(&chrome_file), chrome_stamp);
     assert_eq!(stamp(&chromium_file), chromium_stamp);
-    let ff_after = fs::read_to_string(&firefox_file).unwrap();
-    assert!(ff_after.contains("extra-new.example"));
+    assert_eq!(stamp(&firefox_file), firefox_stamp);
 
     // Cold cache with identical Chromium bytes still skips write_atomic.
     let p_cold = Policies::new(
@@ -255,4 +254,23 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
     assert!(!chromium_file.exists());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn firefox_keeps_the_first_domains() {
+    let orig = json!({"policies": {"WebsiteFilter": {"Block": ["*://existing.example/*"]}}});
+    let mut d = vec!["reddit.com".to_string()];
+    d.extend((0..FIREFOX_MAX_ENTRIES).map(|i| format!("a{i:04}.example")));
+    let merged = firefox_policy(&orig, &orig, &d);
+    let block = merged
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(block.len(), 1 + 2 * FIREFOX_MAX_ENTRIES);
+    assert!(block.contains(&json!("*://existing.example/*")));
+    assert!(block.contains(&json!("*://reddit.com/*")));
+    assert!(block.contains(&json!("*://*.reddit.com/*")));
+    assert!(!block.contains(&json!("*://a0999.example/*")));
+    assert!(!block.contains(&json!("*://*.a0999.example/*")));
 }
