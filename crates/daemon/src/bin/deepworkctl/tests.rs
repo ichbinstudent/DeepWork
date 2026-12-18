@@ -137,6 +137,7 @@ fn locked_exit_code_three_state_contract() {
         window_start: Some(0.0),
         window_end: Some(200.0),
         pause_until: 0.0,
+        break_cooldown_until: 0.0,
         pomodoro: None,
         allowance_left: 0.0,
         lock_reason: Some(LockKind::Strict),

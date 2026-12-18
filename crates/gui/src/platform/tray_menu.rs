@@ -275,13 +275,20 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             if b.paused {
                 sub.push(Item::new("End break", Action::EndBreak(b.id.clone())));
             } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
-                sub.push(Item::new(
-                    format!(
-                        "Take a break… ({} left today)",
-                        format_duration(b.allowance_left)
-                    ),
-                    Action::Break(b.id.clone()),
-                ));
+                if b.break_cooldown_until > now {
+                    sub.push(Item::info(format!(
+                        "Break cooldown ({} left)",
+                        format_duration(b.break_cooldown_until - now)
+                    )));
+                } else {
+                    sub.push(Item::new(
+                        format!(
+                            "Take a break… ({} left today)",
+                            format_duration(b.allowance_left)
+                        ),
+                        Action::Break(b.id.clone()),
+                    ));
+                }
             }
             sub.push(Item::separator());
             if b.undo_grace_until > now {

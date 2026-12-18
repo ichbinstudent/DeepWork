@@ -70,17 +70,30 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         });
         actions.append(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
-        let btn = icon_button_labeled(
-            "dw-coffee-symbolic",
-            &format!(
-                "Take a break ({} left today)",
-                format_duration(b.allowance_left)
-            ),
-            &format!("Take a break from {}", b.config.name),
-        );
+        let now = deepwork_core::now();
+        let cooldown = (b.break_cooldown_until - now).max(0.0);
+        let (tooltip, accessible) = if cooldown > 0.0 {
+            (
+                format!("Break cooldown ({} left)", format_duration(cooldown)),
+                format!("Break cooldown for {}", b.config.name),
+            )
+        } else {
+            (
+                format!(
+                    "Take a break ({} left today)",
+                    format_duration(b.allowance_left)
+                ),
+                format!("Take a break from {}", b.config.name),
+            )
+        };
+        let btn = icon_button_labeled("dw-coffee-symbolic", &tooltip, &accessible);
         set_control_name(&btn, "break");
-        let (ctx, b2) = (ctx.clone(), b.clone());
-        btn.connect_clicked(move |_| dialogs::take_break(&ctx, &b2));
+        let (ctx, id) = (ctx.clone(), b.id.clone());
+        btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::take_break(&ctx, &b);
+            }
+        });
         actions.append(&btn);
     }
 
@@ -311,6 +324,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         on_break: bool,
         paused: bool,
         can_break: bool,
+        on_cooldown: bool,
         protected: bool,
     }
     let cooldown_phase = |b: &BlockStatus, now: f64| -> u8 {
@@ -377,6 +391,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             && k.on_break == b.on_break
                             && k.paused == b.paused
                             && k.can_break == (b.allowance_left >= 60.0)
+                            && k.on_cooldown == (b.break_cooldown_until > now)
                             && k.protected == b.protected
                     })
             };
@@ -398,6 +413,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             on_break: b.on_break,
                             paused: b.paused,
                             can_break: b.allowance_left >= 60.0,
+                            on_cooldown: b.break_cooldown_until > now,
                             protected: b.protected,
                         })
                         .collect();
