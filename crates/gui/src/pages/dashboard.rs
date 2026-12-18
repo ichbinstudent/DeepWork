@@ -11,10 +11,10 @@ use deepwork_core::{format_clock, format_duration, format_time, model::today_key
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, color_rgba, dot, live_line, pill, plural, short_duration,
-    signature, text_button,
+    badge, block_summary, clear_listbox, dot, live_line, pill, plural, short_duration, signature,
+    text_button,
 };
-use crate::widgets::ring::Ring;
+use crate::widgets::ring::{Ring, RingColor};
 use crate::window::Ctx;
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
@@ -30,8 +30,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
     if b.paused {
         let btn = text_button("End Break", &["flat"]);
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |_| {
-            ctx.act(ctx.store.client.end_break(&id));
+        btn.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let (b, id) = (b.clone(), id.clone());
+            ctx.act(move |c| c.end_break(&id), move |_| b.set_sensitive(true));
         });
         row.add_suffix(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
@@ -84,8 +86,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
     } else {
         let stop = text_button("Stop", &["flat", "error"]);
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |_| {
-            ctx.act(ctx.store.client.stop_block(&id));
+        stop.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let (b, id) = (b.clone(), id.clone());
+            ctx.act(move |c| c.stop_block(&id), move |_| b.set_sensitive(true));
         });
         row.add_suffix(&stop);
     }
@@ -307,7 +311,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 ));
                 ring.set(
                     1.0,
-                    gtk::gdk::RGBA::parse("#3584e4").unwrap(),
+                    RingColor::Named("blue".into()),
                     &format_clock(s.frozen_until - now),
                     "FROZEN",
                 );
@@ -344,7 +348,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     ));
                     ring.set(
                         ((back - now) / 300.0).clamp(0.0, 1.0),
-                        color_rgba("green"),
+                        RingColor::Named("green".into()),
                         &format_clock(back - now),
                         "BREAK",
                     );
@@ -389,7 +393,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
                     ring.set(
                         frac,
-                        color_rgba(&primary.config.color),
+                        RingColor::Named(primary.config.color.clone()),
                         &format_clock(end - now),
                         "REMAINING",
                     );
@@ -413,7 +417,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .unwrap_or(0.0);
                 ring.set(
                     0.0,
-                    crate::widgets::accent(),
+                    RingColor::Accent,
                     &short_duration(today),
                     "FOCUSED TODAY",
                 );
