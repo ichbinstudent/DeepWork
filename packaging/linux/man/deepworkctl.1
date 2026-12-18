@@ -23,7 +23,8 @@ Unlock a block with a random-text lock (type the text shown).
 Lock the whole computer.
 .TP
 .B locked
-Exit with status 0 if a block is locked or a freeze is running.
+Exit with status 0 if a block is locked or a freeze is running, 1 if not, or 2 if the service
+cannot be reached or returns an error.
 .TP
 .B lists
 Show the built-in filter lists.
