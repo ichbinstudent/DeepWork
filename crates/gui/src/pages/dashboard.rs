@@ -138,10 +138,16 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         let stop = text_button("Stop", &["flat", "error"]);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |b| {
-            b.set_sensitive(false);
-            let (b, id) = (b.clone(), id.clone());
-            ctx.act(move |c| c.stop_block(&id), move |_| b.set_sensitive(true));
+        stop.connect_clicked(move |btn| {
+            if let Some(b) = ctx.store.block(&id) {
+                if b.config.lock == LockKind::None {
+                    dialogs::confirm_stop(&ctx, &b);
+                } else {
+                    btn.set_sensitive(false);
+                    let (btn, id) = (btn.clone(), id.clone());
+                    ctx.act(move |c| c.stop_block(&id), move |_| btn.set_sensitive(true));
+                }
+            }
         });
         actions.append(&stop);
     }

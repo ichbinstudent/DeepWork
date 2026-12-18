@@ -5,8 +5,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
+use deepwork_core::client::ClientError;
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
@@ -359,6 +360,245 @@ fn after_unlock(ctx: &Rc<Ctx>, id: &str, name: &str) {
         }
     });
     d.present(Some(&ctx.window));
+}
+
+/// Confirm stopping an active unlocked (`LockKind::None`) block after the
+/// daemon-enforced exit cooldown expires, allowing the user to cancel and
+/// keep the focus session running.
+pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
+    let id = block.id.clone();
+    let name = block.config.name.clone();
+    let content = vbox(18);
+
+    let heading = a11y::heading_label(&format!("Stop “{name}”?"), 2, "title-4");
+    heading.set_wrap(true);
+    content.append(&heading);
+
+    let desc = gtk::Label::builder()
+        .label(
+            "Stopping an active block requires a short cooldown to help you stick with your \
+             focus session. You can cancel at any time to keep it running.",
+        )
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    content.append(&desc);
+
+    let countdown = gtk::Label::builder()
+        .label("Starting cooldown…")
+        .css_classes(["duration-big"])
+        .build();
+    let detail = gtk::Label::builder()
+        .label("Waiting for the service…")
+        .wrap(true)
+        .css_classes(["muted-text"])
+        .build();
+    let timer_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .halign(gtk::Align::Center)
+        .build();
+    timer_box.append(&countdown);
+    timer_box.append(&detail);
+    content.append(&timer_box);
+
+    let buttons = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .margin_top(6)
+        .build();
+    let keep = gtk::Button::builder().label("Keep Running").build();
+    keep.add_css_class("pill");
+    keep.add_css_class("suggested-action");
+    let stop = gtk::Button::builder()
+        .label("Stop Block")
+        .sensitive(false)
+        .build();
+    stop.add_css_class("pill");
+    stop.add_css_class("destructive-action");
+    buttons.append(&keep);
+    buttons.append(&stop);
+    content.append(&buttons);
+
+    let dialog = dialog_shell("Stop block", 420, &content);
+    let stopped = Rc::new(Cell::new(false));
+    let canceled = Rc::new(Cell::new(false));
+    let in_flight = Rc::new(Cell::new(false));
+
+    let refresh_ui: Rc<dyn Fn()> = {
+        let (ctx, id, dialog, countdown, detail, stop, in_flight) = (
+            ctx.clone(),
+            id.clone(),
+            dialog.clone(),
+            countdown.clone(),
+            detail.clone(),
+            stop.clone(),
+            in_flight.clone(),
+        );
+        Rc::new(move || {
+            let Some(b) = ctx.store.block(&id) else {
+                dialog.close();
+                return;
+            };
+            if !b.active {
+                dialog.close();
+                return;
+            }
+            let now = deepwork_core::now();
+            if b.exit_cooldown_until > now {
+                let left = (b.exit_cooldown_until - now).ceil().max(1.0) as u64;
+                countdown.set_label(&format!("{left}s"));
+                detail.set_label(&format!(
+                    "Wait {} before confirming",
+                    if left == 1 {
+                        "1 second".to_string()
+                    } else {
+                        format!("{left} seconds")
+                    }
+                ));
+                stop.set_sensitive(false);
+            } else if b.exit_cooldown_until > 0.0 {
+                countdown.set_label("Ready");
+                detail.set_label("You can now stop the block, or keep it running.");
+                stop.set_sensitive(!in_flight.get());
+            } else {
+                countdown.set_label("Starting…");
+                detail.set_label("Starting exit cooldown…");
+                stop.set_sensitive(false);
+            }
+        })
+    };
+
+    refresh_ui();
+
+    // Initiate the daemon cooldown if one is not already active.
+    if block.exit_cooldown_until <= 0.0 {
+        let (ctx2, id_rpc, name2, dialog2, stopped2, refresh2) = (
+            ctx.clone(),
+            id.clone(),
+            name.clone(),
+            dialog.clone(),
+            stopped.clone(),
+            refresh_ui.clone(),
+        );
+        ctx.store.run_and_refresh(
+            move |c| c.stop_block(&id_rpc),
+            move |res| match res {
+                Ok(()) => {
+                    stopped2.set(true);
+                    dialog2.close();
+                    ctx2.toast(&format!("Stopped “{name2}”"));
+                }
+                Err(ClientError::Refused {
+                    code: Some(ErrorCode::Cooldown),
+                    ..
+                }) => {
+                    refresh2();
+                }
+                Err(e) => {
+                    ctx2.toast(&e.to_string());
+                    dialog2.close();
+                }
+            },
+        );
+    }
+
+    let timer_id: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
+    {
+        let refresh = refresh_ui.clone();
+        let source = gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
+            refresh();
+            gtk::glib::ControlFlow::Continue
+        });
+        *timer_id.borrow_mut() = Some(source);
+    }
+
+    {
+        let (ctx, id, dialog, canceled) =
+            (ctx.clone(), id.clone(), dialog.clone(), canceled.clone());
+        keep.connect_clicked(move |_| {
+            canceled.set(true);
+            let id = id.clone();
+            ctx.store
+                .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
+            dialog.close();
+        });
+    }
+
+    {
+        let (ctx, id, name, dialog, stopped, in_flight, refresh_ui) = (
+            ctx.clone(),
+            id.clone(),
+            name.clone(),
+            dialog.clone(),
+            stopped.clone(),
+            in_flight.clone(),
+            refresh_ui.clone(),
+        );
+        stop.connect_clicked(move |btn| {
+            if in_flight.get() {
+                return;
+            }
+            in_flight.set(true);
+            btn.set_sensitive(false);
+            let (ctx2, id_rpc, name2, dialog2, stopped2, in_flight2, refresh2) = (
+                ctx.clone(),
+                id.clone(),
+                name.clone(),
+                dialog.clone(),
+                stopped.clone(),
+                in_flight.clone(),
+                refresh_ui.clone(),
+            );
+            ctx.store.run_and_refresh(
+                move |c| c.stop_block(&id_rpc),
+                move |res| {
+                    in_flight2.set(false);
+                    match res {
+                        Ok(()) => {
+                            stopped2.set(true);
+                            dialog2.close();
+                            ctx2.toast(&format!("Stopped “{name2}”"));
+                        }
+                        Err(ClientError::Refused {
+                            code: Some(ErrorCode::Cooldown),
+                            ..
+                        }) => {
+                            refresh2();
+                        }
+                        Err(e) => {
+                            ctx2.toast(&e.to_string());
+                            refresh2();
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    {
+        let (ctx, id, timer_id, stopped, canceled) = (
+            ctx.clone(),
+            id.clone(),
+            timer_id.clone(),
+            stopped.clone(),
+            canceled.clone(),
+        );
+        dialog.connect_closed(move |_| {
+            if let Some(src) = timer_id.borrow_mut().take() {
+                src.remove();
+            }
+            if !stopped.get() && !canceled.get() {
+                let id = id.clone();
+                ctx.store
+                    .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
+            }
+        });
+    }
+
+    dialog.set_default_widget(Some(&keep));
+    dialog.present(Some(&ctx.window));
 }
 
 /// Find the `GtkText` inside an entry so we can intercept pastes.

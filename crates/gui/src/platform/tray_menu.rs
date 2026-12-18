@@ -277,7 +277,12 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             }
             sub.push(Item::separator());
             if !b.locked {
-                sub.push(Item::new("Stop", Action::Stop(b.id.clone())));
+                let label = if b.config.lock == LockKind::None {
+                    "Stop…"
+                } else {
+                    "Stop"
+                };
+                sub.push(Item::new(label, Action::Stop(b.id.clone())));
             } else if !b.protected && matches!(b.config.lock, LockKind::Random | LockKind::Password)
             {
                 sub.push(Item::new("Unlock…", Action::Unlock(b.id.clone())));

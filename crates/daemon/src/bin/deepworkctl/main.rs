@@ -1,25 +1,26 @@
 //! Command-line control for DeepWork.
 
-use deepwork_core::client::Client;
+use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
-use deepwork_core::protocol::BlockStatus;
-use deepwork_core::{format_duration, now};
+use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
 
   status                 show blocks and what's running
   start <block> <min>    start a block for <min> minutes
-  stop <block>           stop a block (if it isn't locked)
+  stop <block>           stop a block (unlocked active blocks require a cooldown)
   unlock <block>         unlock a block with a random-text lock
   freeze <min>           lock the whole computer for <min> minutes
-  locked                 exit 0 if any block is locked or a freeze is running
+  locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
   add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:PATH>...
-                         create a block, e.g. add Social list:social reddit.com app:steam;
-                         only:PATH blocks every app except the ones named so (on Linux,
-                         a canonical root-owned executable path such as /usr/bin/firefox)
-  delete <block>         delete a block (if it isn't locked)
+                         create a block (defaults to --lock random), e.g. add Social list:social
+                         reddit.com app:steam; only:PATH blocks every app except the ones named
+                         so (on Linux, a canonical root-owned executable path such as
+                         /usr/bin/firefox)
+  delete <block>         delete a block (unlocked active blocks require a cooldown)
   --version              show the version
 
 <block> is a block's name or id.";
@@ -72,6 +73,22 @@ fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Option<&'a BlockStatus> {
             .iter()
             .find(|b| b.config.name.eq_ignore_ascii_case(key))
     })
+}
+
+fn locked_exit_code(
+    status: deepwork_core::client::Result<deepwork_core::protocol::Status>,
+    now: f64,
+) -> i32 {
+    match status {
+        Ok(s) => {
+            let locked = s.frozen_until > now || s.blocks.iter().any(|b| b.locked);
+            if locked { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("deepworkctl: {e}");
+            2
+        }
+    }
 }
 
 fn main() {
@@ -141,8 +158,17 @@ fn main() {
         ["stop", key] => {
             let s = status();
             let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
-            client.stop_block(&b.id).unwrap_or_else(|e| fail(&e));
-            println!("Stopped “{}”", b.config.name);
+            match client.stop_block(&b.id) {
+                Ok(()) => println!("Stopped “{}”", b.config.name),
+                Err(ClientError::Refused {
+                    code: Some(ErrorCode::Cooldown),
+                    message,
+                }) => {
+                    report_cooldown(&client, &b.id, key, "stop", &message);
+                    std::process::exit(1);
+                }
+                Err(e) => fail(&e),
+            }
         }
         ["unlock", key] => {
             let s = status();
@@ -196,8 +222,17 @@ fn main() {
         ["delete", key] => {
             let s = status();
             let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
-            client.delete_block(&b.id).unwrap_or_else(|e| fail(&e));
-            println!("Deleted “{}”", b.config.name);
+            match client.delete_block(&b.id) {
+                Ok(()) => println!("Deleted “{}”", b.config.name),
+                Err(ClientError::Refused {
+                    code: Some(ErrorCode::Cooldown),
+                    message,
+                }) => {
+                    report_cooldown(&client, &b.id, key, "delete", &message);
+                    std::process::exit(1);
+                }
+                Err(e) => fail(&e),
+            }
         }
         ["freeze", mins] => {
             let m: u32 = mins
@@ -207,15 +242,26 @@ fn main() {
             println!("Freezing for {}", format_duration(m as f64 * 60.0));
         }
         ["--version"] | ["version"] => println!("deepworkctl {}", deepwork_core::VERSION),
-        ["locked"] => {
-            let s = status();
-            let locked = s.frozen_until > now() || s.blocks.iter().any(|b| b.locked);
-            std::process::exit(if locked { 0 } else { 1 });
-        }
+        ["locked"] => std::process::exit(locked_exit_code(client.status(), now())),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
         }
+    }
+}
+
+fn report_cooldown(client: &Client, id: &str, key: &str, cmd: &str, message: &str) {
+    eprintln!("deepworkctl: {message}");
+    if let Ok(s) = client.status()
+        && let Some(b) = s.blocks.iter().find(|b| b.id == id)
+        && b.exit_cooldown_until > 0.0
+    {
+        let remaining = (b.exit_cooldown_until - now()).max(0.0);
+        eprintln!(
+            "Exit ready at {} ({} remaining). Run `deepworkctl {cmd} {key}` again then to confirm.",
+            format_time(b.exit_cooldown_until),
+            format_duration(remaining)
+        );
     }
 }
 

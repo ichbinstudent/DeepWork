@@ -100,6 +100,12 @@ fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
         .unwrap();
     assert!(!act_unlocked.label.contains("(Locked)"));
     assert_eq!(act_unlocked.icon, None);
+    assert!(
+        act_unlocked
+            .children
+            .iter()
+            .any(|c| c.label == "Stop…" && c.action == Some(Action::Stop("u_act".into())))
+    );
 
     let start_menu = items.iter().find(|i| i.label == "Start a block").unwrap();
     let idle_locked = start_menu
