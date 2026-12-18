@@ -118,26 +118,49 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     // Programmatic updates must not be sent back to the daemon.
     let syncing = Rc::new(Cell::new(false));
+    let in_flight = Rc::new(Cell::new(false));
     let send = {
-        let (ctx, doh, filter, syncing) =
-            (ctx.clone(), doh.clone(), filter.clone(), syncing.clone());
+        let (ctx, doh, filter, syncing, in_flight) = (
+            ctx.clone(),
+            doh.clone(),
+            filter.clone(),
+            syncing.clone(),
+            in_flight.clone(),
+        );
         move || {
-            if syncing.get() {
+            if syncing.get() || in_flight.get() {
                 return;
             }
+            in_flight.set(true);
+            doh.set_sensitive(false);
+            filter.set_sensitive(false);
             let settings = Settings {
                 block_doh: doh.is_active(),
                 https_filter: filter.is_active(),
             };
-            if ctx.act(ctx.store.client.set_settings(settings)).is_none() {
-                // Refused (e.g. a block is locked): show the real state again.
-                if let Some(s) = ctx.store.status() {
-                    syncing.set(true);
-                    doh.set_active(s.settings.block_doh);
-                    filter.set_active(s.settings.https_filter);
-                    syncing.set(false);
-                }
-            }
+            let (ctx2, doh, filter, syncing, in_flight) = (
+                ctx.clone(),
+                doh.clone(),
+                filter.clone(),
+                syncing.clone(),
+                in_flight.clone(),
+            );
+            ctx.act(
+                move |c| c.set_settings(settings),
+                move |_| {
+                    in_flight.set(false);
+                    let caps = ctx2.store.capabilities();
+                    doh.set_sensitive(caps.encrypted_dns);
+                    filter.set_sensitive(caps.https_filter);
+                    // Sync with the real daemon state (rolls back on refusal).
+                    if let Some(s) = ctx2.store.status() {
+                        syncing.set(true);
+                        doh.set_active(s.settings.block_doh);
+                        filter.set_active(s.settings.https_filter);
+                        syncing.set(false);
+                    }
+                },
+            );
         }
     };
     {
@@ -152,14 +175,16 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let group = group.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
-            syncing.set(true);
-            doh.set_active(s.settings.block_doh);
-            filter.set_active(s.settings.https_filter);
-            syncing.set(false);
-            let net = &s.net;
             let caps = ctx.store.capabilities();
-            doh.set_sensitive(caps.encrypted_dns);
-            filter.set_sensitive(caps.https_filter);
+            if !in_flight.get() {
+                syncing.set(true);
+                doh.set_active(s.settings.block_doh);
+                filter.set_active(s.settings.https_filter);
+                syncing.set(false);
+                doh.set_sensitive(caps.encrypted_dns);
+                filter.set_sensitive(caps.https_filter);
+            }
+            let net = &s.net;
             // Nothing to switch on this OS: leave the section out. (On Linux
             // it stays, to explain what's missing, e.g. nftables.)
             group.set_visible(caps.os == "Linux" || caps.encrypted_dns || caps.https_filter);

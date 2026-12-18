@@ -1,11 +1,17 @@
 //! Blocking client for the daemon socket.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 
 use crate::model::BlockConfig;
 use crate::protocol::{ErrorCode, Event, Request, Response, Stats, Status, socket_path};
+
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type Stream = std::fs::File;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -33,22 +39,34 @@ impl std::error::Error for ClientError {}
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
-#[derive(Debug, Clone)]
 pub struct Client {
     path: String,
+    conn: Mutex<Option<BufReader<Stream>>>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").field("path", &self.path).finish()
+    }
+}
+
+impl Clone for Client {
+    fn clone(&self) -> Self {
+        // Each clone manages its own persistent connection so independent
+        // worker threads (e.g. command worker and poller) never contend on one
+        // socket mutex.
+        Self::new(self.path.clone())
+    }
 }
 
 impl Default for Client {
     fn default() -> Self {
-        Self {
-            path: socket_path(),
-        }
+        Self::new(socket_path())
     }
 }
 
 /// Explain why the service can't be reached in words a user can act on.
 fn unreachable(e: std::io::Error) -> ClientError {
-    use std::io::ErrorKind;
     let msg = match e.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
             "the service isn't running. Is DeepWork installed?".to_string()
@@ -57,6 +75,13 @@ fn unreachable(e: std::io::Error) -> ClientError {
         _ => e.to_string(),
     };
     ClientError::Unavailable(msg)
+}
+
+/// Whether an I/O error on a previously cached connection warrants a single
+/// transparent reconnect. Timeouts are excluded so slow requests are never
+/// silently re-sent.
+fn should_reconnect(e: &std::io::Error) -> bool {
+    !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
 }
 
 /// Open a connection to the daemon (Unix socket).
@@ -109,28 +134,75 @@ pub fn is_service_pipe(path: &str) -> bool {
     path.eq_ignore_ascii_case(crate::protocol::DEFAULT_SOCKET)
 }
 
+enum RoundTripError {
+    Io(std::io::Error),
+    Closed,
+}
+
+fn round_trip(
+    reader: &mut BufReader<Stream>,
+    line: &[u8],
+) -> std::result::Result<String, RoundTripError> {
+    reader
+        .get_mut()
+        .write_all(line)
+        .map_err(RoundTripError::Io)?;
+    let mut buf = String::new();
+    let n = reader.read_line(&mut buf).map_err(RoundTripError::Io)?;
+    if n == 0 {
+        return Err(RoundTripError::Closed);
+    }
+    Ok(buf)
+}
+
 impl Client {
     pub fn new(path: impl Into<String>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            conn: Mutex::new(None),
+        }
     }
 
     pub fn call_raw(&self, req: &Request) -> Result<serde_json::Value> {
-        let mut stream = connect(&self.path)?;
         let mut line = serde_json::to_vec(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
         line.push(b'\n');
-        stream
-            .write_all(&line)
-            .map_err(|e| ClientError::Unavailable(e.to_string()))?;
-        let mut reader = BufReader::new(stream);
-        let mut buf = String::new();
-        reader
-            .read_line(&mut buf)
-            .map_err(|e| ClientError::Unavailable(e.to_string()))?;
-        if buf.is_empty() {
-            return Err(ClientError::Unavailable("connection closed".into()));
-        }
-        let resp: Response =
-            serde_json::from_str(&buf).map_err(|e| ClientError::Protocol(e.to_string()))?;
+
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reused = guard.is_some();
+        let buf = loop {
+            if guard.is_none() {
+                *guard = Some(BufReader::new(connect(&self.path)?));
+            }
+            let reader = guard.as_mut().expect("connection just opened");
+            match round_trip(reader, &line) {
+                Ok(buf) => break buf,
+                Err(RoundTripError::Closed) => {
+                    *guard = None;
+                    if reused {
+                        reused = false;
+                        continue;
+                    }
+                    return Err(ClientError::Unavailable("connection closed".into()));
+                }
+                Err(RoundTripError::Io(e)) => {
+                    *guard = None;
+                    if reused && should_reconnect(&e) {
+                        reused = false;
+                        continue;
+                    }
+                    return Err(ClientError::Unavailable(e.to_string()));
+                }
+            }
+        };
+
+        let resp: Response = match serde_json::from_str(&buf) {
+            Ok(resp) => resp,
+            Err(e) => {
+                // Framing may be out of sync; drop the cached stream.
+                *guard = None;
+                return Err(ClientError::Protocol(e.to_string()));
+            }
+        };
         if resp.ok {
             Ok(resp.data)
         } else {
@@ -213,5 +285,155 @@ impl Client {
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_raw(&Request::Freeze { minutes }).map(|_| ())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    struct TempSocket {
+        path: PathBuf,
+    }
+
+    impl TempSocket {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "deepwork-client-test-{}-{}-{n}.sock",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+
+        fn path_str(&self) -> String {
+            self.path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn spawn_mock_server(
+        path: &PathBuf,
+        accepts: Arc<AtomicUsize>,
+        max_requests_per_conn: Option<usize>,
+        refuse_every_second: bool,
+    ) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(path).expect("bind unix socket");
+        thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let conn_idx = accepts.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut writer = stream;
+                    let mut handled = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let req: Request = serde_json::from_str(&line).expect("valid request");
+                        handled += 1;
+                        let resp = if refuse_every_second && handled.is_multiple_of(2) {
+                            Response::err("refused for test")
+                        } else {
+                            match req {
+                                Request::Ping => Response::ok(serde_json::json!({
+                                    "conn": conn_idx,
+                                    "handled": handled
+                                })),
+                                _ => Response::ok(serde_json::Value::Null),
+                            }
+                        };
+                        let mut out = serde_json::to_vec(&resp).expect("serialize resp");
+                        out.push(b'\n');
+                        if writer.write_all(&out).is_err() {
+                            break;
+                        }
+                        if max_requests_per_conn.is_some_and(|m| handled >= m) {
+                            break;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    #[test]
+    fn reuses_persistent_connection_across_requests() {
+        let sock = TempSocket::new("reuse");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, false);
+
+        let client = Client::new(sock.path_str());
+        for i in 1..=5 {
+            let v = client.call_raw(&Request::Ping).expect("ping succeeds");
+            assert_eq!(v["conn"], 0);
+            assert_eq!(v["handled"], i);
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reconnects_once_when_server_drops_idle_connection() {
+        let sock = TempSocket::new("reconnect");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        // Server closes each connection right after answering 1 request.
+        let _server = spawn_mock_server(&sock.path, accepts.clone(), Some(1), false);
+
+        let client = Client::new(sock.path_str());
+        let v1 = client.call_raw(&Request::Ping).expect("first ping");
+        assert_eq!(v1["conn"], 0);
+        // Next request sees EOF/BrokenPipe on the cached socket and
+        // transparently reconnects once.
+        let v2 = client.call_raw(&Request::Ping).expect("second ping");
+        assert_eq!(v2["conn"], 1);
+        assert_eq!(v2["handled"], 1);
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn refused_response_keeps_persistent_connection() {
+        let sock = TempSocket::new("refused");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, true);
+
+        let client = Client::new(sock.path_str());
+        assert!(client.call_raw(&Request::Ping).is_ok());
+        assert!(matches!(
+            client.call_raw(&Request::Ping),
+            Err(ClientError::Refused { .. })
+        ));
+        let v3 = client.call_raw(&Request::Ping).expect("third ping");
+        assert_eq!(v3["conn"], 0);
+        assert_eq!(v3["handled"], 3);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cloned_clients_use_independent_connections() {
+        let sock = TempSocket::new("clone");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let _server = spawn_mock_server(&sock.path, accepts.clone(), None, false);
+
+        let c1 = Client::new(sock.path_str());
+        let c2 = c1.clone();
+        let v1 = c1.call_raw(&Request::Ping).expect("c1 ping");
+        let v2 = c2.call_raw(&Request::Ping).expect("c2 ping");
+        assert_ne!(v1["conn"], v2["conn"]);
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
     }
 }

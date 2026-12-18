@@ -8,6 +8,7 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_duration, format_time, model::today_key};
 
+use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
@@ -32,8 +33,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
         let btn = text_button("End Break", &["flat"]);
         set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |_| {
-            ctx.act(ctx.store.client.end_break(&id));
+        btn.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let (b, id) = (b.clone(), id.clone());
+            ctx.act(move |c| c.end_break(&id), move |_| b.set_sensitive(true));
         });
         row.add_suffix(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
@@ -90,8 +93,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
         let stop = text_button("Stop", &["flat", "error"]);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |_| {
-            ctx.act(ctx.store.client.stop_block(&id));
+        stop.connect_clicked(move |b| {
+            b.set_sensitive(false);
+            let (b, id) = (b.clone(), id.clone());
+            ctx.act(move |c| c.stop_block(&id), move |_| b.set_sensitive(true));
         });
         row.add_suffix(&stop);
     }
@@ -153,11 +158,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .valign(gtk::Align::Center)
         .hexpand(true)
         .build();
-    let title = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["hero-title"])
-        .build();
+    let title = a11y::heading_label("", 1, "hero-title");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
     let subtitle = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)

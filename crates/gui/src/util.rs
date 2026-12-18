@@ -407,7 +407,10 @@ mod tests {
     /// Skips cleanly in headless environments without a display server.
     #[test]
     fn focus_preservation_and_transitions_gtk() {
-        if adw::init().is_err() {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        if gtk::init().is_err() || adw::init().is_err() {
             return;
         }
         if let Some(settings) = gtk::Settings::default() {
