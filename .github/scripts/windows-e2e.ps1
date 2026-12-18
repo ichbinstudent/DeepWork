@@ -303,8 +303,9 @@ Check (-not ((Get-Content $hosts -Raw) -match 'example\.com')) 'hosts file is cl
 Check (-not ((Blocklist) -contains 'example.com')) 'Chrome blocklist is clean again'
 if (-not $chromeBefore) { Check (-not (Test-Path $chrome)) "Chrome's policy key is gone" }
 
-# Updating keeps blocks and a running lock.
-Ctl add Locked --lock strict example.org | Out-Null
+# Updating keeps blocks and a running lock. Use a random lock so it locks
+# immediately (strict blocks require --yes and have a 60s undo grace window).
+Ctl add Locked --lock random example.org | Out-Null
 Ctl start Locked 5 | Out-Null
 Wait-Until { (Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.org' } 10 | Out-Null
 Check ((Install $Setup 'update') -eq 0) 'installing again (update) succeeds'
