@@ -207,7 +207,10 @@ fn cleanup_enforces_locks_and_recovery_policy() {
     assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_ok());
 
     // Unlocked block: allowed.
-    let mut unlocked = Block::new(BlockConfig::default());
+    let mut unlocked = Block::new(BlockConfig {
+        lock: LockKind::None,
+        ..BlockConfig::default()
+    });
     unlocked.rt.session_until = now + 600.0;
     let p_unlocked = state::Persisted {
         blocks: vec![unlocked],

@@ -202,3 +202,24 @@ fn accessible_desc_covers_all_six_icon_states() {
         );
     }
 }
+
+#[test]
+fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
+    let mut b = block(true, true);
+    b.config.allowance_minutes = 10;
+    b.allowance_left = 300.0;
+    b.break_cooldown_until = 180.0;
+    let (_, items) = compute(Some(&status(vec![b])), 0.0, Some(true));
+    let sub = items
+        .iter()
+        .find(|item| !item.children.is_empty())
+        .expect("active block submenu");
+    assert!(sub.children.iter().any(|item| !item.enabled
+        && item.action.is_none()
+        && item.label.contains("Break cooldown")));
+    assert!(
+        !sub.children
+            .iter()
+            .any(|item| matches!(item.action, Some(Action::Break(_))))
+    );
+}

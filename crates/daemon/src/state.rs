@@ -38,6 +38,23 @@ const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 const FREE_GUESSES: u32 = 5;
 const FIRST_GUESS_WAIT: f64 = 5.0;
 const MAX_GUESS_WAIT: f64 = 300.0;
+/// Minimum allowance debited per break (prevents 1-second peeks from
+/// stretching a small allowance indefinitely).
+const MIN_BREAK_CHARGE: f64 = 60.0;
+/// Cooldown between consecutive breaks on Strict and Hardcore blocks.
+const LOCKED_BREAK_COOLDOWN: f64 = 5.0 * 60.0;
+
+fn has_break_cooldown(lock: LockKind) -> bool {
+    matches!(lock, LockKind::Strict | LockKind::Hardcore)
+}
+
+fn effective_break_cooldown_until(b: &Block, now: f64) -> f64 {
+    let mut until = b.rt.break_cooldown_until;
+    if b.rt.pause_until != 0.0 && b.rt.pause_until <= now && has_break_cooldown(b.config.lock) {
+        until = until.max(b.rt.pause_until + LOCKED_BREAK_COOLDOWN);
+    }
+    if until > now { until } else { 0.0 }
+}
 
 fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
     if cfg.protect_until > now && cfg.lock == LockKind::None {
@@ -88,7 +105,7 @@ pub struct Plan {
     pub block_doh: bool,
     /// Send web traffic through the HTTPS filter (only while websites are blocked).
     pub https_filter: bool,
-    /// Refuse traffic through VPN tunnels (a hardcore block is blocking).
+    /// Refuse traffic through VPN tunnels (a hardcore block is active).
     pub block_tunnels: bool,
     /// Keep administrator rights away until this time (0 = not now).
     pub hardcore_until: f64,
@@ -290,6 +307,7 @@ impl Daemon {
                 shift(&mut b.rt.session_start);
                 shift(&mut b.rt.cycle_start);
                 shift(&mut b.rt.pause_until);
+                shift(&mut b.rt.break_cooldown_until);
                 shift(&mut b.rt.unlocked_until);
                 shift(&mut b.rt.exit_cooldown_until);
                 shift(&mut b.config.protect_until);
@@ -364,9 +382,19 @@ impl Daemon {
                 self.dirty = true;
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
+                if has_break_cooldown(b.config.lock) {
+                    let until = b.rt.pause_until + LOCKED_BREAK_COOLDOWN;
+                    if until > now {
+                        b.rt.break_cooldown_until = b.rt.break_cooldown_until.max(until);
+                    }
+                }
                 b.rt.pause_until = 0.0;
                 b.rt.pause_grant = 0.0;
                 b.rt.pause_key.clear();
+                self.dirty = true;
+            }
+            if b.rt.break_cooldown_until != 0.0 && b.rt.break_cooldown_until <= now {
+                b.rt.break_cooldown_until = 0.0;
                 self.dirty = true;
             }
             b.rt.allowance_used.retain(|k, _| *k > cutoff);
@@ -378,9 +406,11 @@ impl Daemon {
         let mut locked_now = HashSet::new();
         let mut transitions = Vec::new();
         let mut hardcore_wanted: f64 = 0.0;
+        let mut block_tunnels = false;
         for b in &self.p.blocks {
             if let Some(until) = b.hardcore_until(now) {
                 hardcore_wanted = hardcore_wanted.max(until);
+                block_tunnels = true;
             }
             if b.locked(now, &self.boot_id) {
                 locked_now.insert(b.id.clone());
@@ -427,10 +457,9 @@ impl Daemon {
             || enforcing_now != self.was_enforcing
             || locked_now != self.was_locked
             || frozen != self.was_frozen
-            || self
-                .cached_plan
-                .as_ref()
-                .is_none_or(|p| p.hardcore_until != hardcore_until);
+            || self.cached_plan.as_ref().is_none_or(|p| {
+                p.hardcore_until != hardcore_until || p.block_tunnels != block_tunnels
+            });
 
         self.was_enforcing = enforcing_now;
         self.was_locked = locked_now;
@@ -440,7 +469,10 @@ impl Daemon {
             return Arc::clone(cached);
         }
 
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            block_tunnels,
+            ..Plan::default()
+        };
         {
             let Persisted {
                 blocks,
@@ -454,9 +486,6 @@ impl Daemon {
                 let enforcing = self.was_enforcing.contains(&b.id);
                 let locked = self.was_locked.contains(&b.id);
                 if enforcing {
-                    if b.config.lock == LockKind::Hardcore {
-                        plan.block_tunnels = true;
-                    }
                     plan.apps.block.extend(
                         b.config
                             .effective_apps()
@@ -774,6 +803,7 @@ impl Daemon {
             window_start: window.map(|w| w.0),
             window_end: window.map(|w| w.1),
             pause_until: if b.paused(now) { b.rt.pause_until } else { 0.0 },
+            break_cooldown_until: effective_break_cooldown_until(b, now),
             pomodoro: b.pomodoro(now),
             allowance_left: b.allowance_left(now),
             lock_reason: locked.then_some(b.config.lock),
@@ -845,6 +875,7 @@ impl Daemon {
                         window_start: window.map(|w| w.0),
                         window_end: window.map(|w| w.1),
                         pause_until: if b.paused(now) { b.rt.pause_until } else { 0.0 },
+                        break_cooldown_until: effective_break_cooldown_until(b, now),
                         pomodoro: b.pomodoro(now),
                         allowance_left: b.allowance_left(now),
                         lock_reason: locked.then_some(b.config.lock),
@@ -1415,6 +1446,7 @@ impl Daemon {
         b.rt.pause_until = 0.0;
         b.rt.pause_grant = 0.0;
         b.rt.pause_key.clear();
+        b.rt.break_cooldown_until = 0.0;
         Ok(())
     }
 
@@ -1594,8 +1626,18 @@ impl Daemon {
         if b.paused(now) {
             return Err("You're already on a break".into());
         }
+        let cooldown_until = effective_break_cooldown_until(b, now);
+        if cooldown_until > now {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "Wait {} before taking another break.",
+                    seconds_text(cooldown_until - now)
+                ),
+            ));
+        }
         let left = b.allowance_left(now);
-        if left < 1.0 {
+        if left < MIN_BREAK_CHARGE {
             return Err("You've used today's allowance".into());
         }
         let grant = (minutes.max(1) as f64 * 60.0).min(left);
@@ -1612,7 +1654,7 @@ impl Daemon {
         if b.paused(now) {
             let remaining = (b.rt.pause_until - now).max(0.0);
             let refund = if b.rt.pause_grant > 0.0 {
-                remaining.min(b.rt.pause_grant)
+                remaining.min((b.rt.pause_grant - MIN_BREAK_CHARGE).max(0.0))
             } else {
                 remaining
             };
@@ -1626,6 +1668,10 @@ impl Daemon {
             b.rt.pause_until = 0.0;
             b.rt.pause_grant = 0.0;
             b.rt.pause_key.clear();
+            if has_break_cooldown(b.config.lock) {
+                b.rt.break_cooldown_until =
+                    b.rt.break_cooldown_until.max(now + LOCKED_BREAK_COOLDOWN);
+            }
         }
         Ok(())
     }
@@ -1749,6 +1795,7 @@ struct BlockStatusWire<'a> {
     window_start: Option<f64>,
     window_end: Option<f64>,
     pause_until: f64,
+    break_cooldown_until: f64,
     pomodoro: Option<(bool, f64)>,
     allowance_left: f64,
     lock_reason: Option<LockKind>,

@@ -979,6 +979,18 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
 // --------------------------------------------------------------------------- break
 
 pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
+    let now = deepwork_core::now();
+    if block.break_cooldown_until > now {
+        return explain(
+            ctx,
+            "Break cooldown",
+            &format!(
+                "Wait {} before taking another break from “{}”.",
+                format_duration(block.break_cooldown_until - now),
+                block.config.name
+            ),
+        );
+    }
     let left_min = (block.allowance_left / 60.0).floor() as u32;
     if left_min == 0 {
         return explain(
@@ -988,10 +1000,15 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
         );
     }
     let content = vbox(14);
+    let availability = if block.config.lock == LockKind::Hardcore {
+        "Websites and apps it blocks are available during the break, while Hardcore VPN tunnel blocking stays active."
+    } else {
+        "Everything it blocks is available during the break."
+    };
     content.append(
         &gtk::Label::builder()
             .label(format!(
-                "You have {} of break time left today for “{}”. Everything it blocks is available during the break.",
+                "You have {} of break time left today for “{}”. {availability} Each break uses at least 1 minute of allowance.",
                 format_duration(block.allowance_left),
                 block.config.name
             ))
