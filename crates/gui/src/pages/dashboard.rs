@@ -12,9 +12,9 @@ use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, decorative_lock_icon, dot, icon_button,
-    icon_button_labeled, live_line, pill, plural, set_accessible_name, short_duration, signature,
-    text_button,
+    badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
+    pill, plural, rebuild_listbox, set_accessible_name, set_control_name, set_row_key,
+    short_duration, signature, text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -61,6 +61,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
 
     if b.paused {
         let btn = text_button("End Break", &["flat"]);
+        set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |b| {
             b.set_sensitive(false);
@@ -77,6 +78,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
             ),
             &format!("Take a break from {}", b.config.name),
         );
+        set_control_name(&btn, "break");
         let (ctx, b2) = (ctx.clone(), b.clone());
         btn.connect_clicked(move |_| dialogs::take_break(&ctx, &b2));
         actions.append(&btn);
@@ -87,6 +89,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         "Add time",
         &format!("Add time to {}", b.config.name),
     );
+    set_control_name(&more, "add-time");
     {
         let (ctx, id) = (ctx.clone(), b.id.clone());
         more.connect_clicked(move |_| {
@@ -110,6 +113,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
             if unlockable { "Unlock" } else { "Locked" },
             &label,
         );
+        set_control_name(&btn, "unlock");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |_| {
             if let Some(b) = ctx.store.block(&id) {
@@ -119,6 +123,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         actions.append(&btn);
     } else {
         let stop = text_button("Stop", &["flat", "error"]);
+        set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         stop.connect_clicked(move |b| {
             b.set_sensitive(false);
@@ -143,6 +148,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         .activatable(false)
         .child(&outer)
         .build();
+    set_row_key(&row, &b.id);
     (row, subtitle, b.clone())
 }
 
@@ -153,11 +159,13 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
         .subtitle(glib_escape(&summary))
         .activatable(true)
         .build();
+    set_row_key(&row, &b.id);
     row.add_prefix(&dot(&b.config.color));
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
     let start = text_button("Start", &[]);
+    set_control_name(&start, "start");
     {
         let (ctx, b) = (ctx.clone(), b.clone());
         start.connect_clicked(move |_| dialogs::start(&ctx, &b));
@@ -352,20 +360,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         })
                         .collect();
                 }
-                clear_listbox(&running_list);
-                clear_listbox(&others_list);
-                live_rows.borrow_mut().clear();
-                for b in &active {
-                    let (row, subtitle, b) = active_row(&ctx, b);
-                    running_list.append(&row);
-                    live_rows.borrow_mut().push((subtitle, b.id));
-                }
-                for b in &idle {
-                    others_list.append(&idle_row(&ctx, b));
-                }
-                running.set_visible(!active.is_empty());
-                others.set_visible(!idle.is_empty());
-
                 let selected = choice_ids
                     .borrow()
                     .get(dropdown.selected() as usize)
@@ -380,6 +374,27 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 dropdown.set_visible(!idle.is_empty());
                 start_btn.set_visible(!idle.is_empty());
                 create_btn.set_visible(s.blocks.is_empty());
+
+                let fallbacks: [&gtk::Widget; 3] = [
+                    start_btn.upcast_ref(),
+                    create_btn.upcast_ref(),
+                    new_btn.upcast_ref(),
+                ];
+                live_rows.borrow_mut().clear();
+                rebuild_listbox(&running_list, &fallbacks, |list| {
+                    for b in &active {
+                        let (row, subtitle, b) = active_row(&ctx, b);
+                        list.append(&row);
+                        live_rows.borrow_mut().push((subtitle, b.id));
+                    }
+                    running.set_visible(!active.is_empty());
+                });
+                rebuild_listbox(&others_list, &fallbacks, |list| {
+                    for b in &idle {
+                        list.append(&idle_row(&ctx, b));
+                    }
+                    others.set_visible(!idle.is_empty());
+                });
             }
             for (subtitle, id) in live_rows.borrow().iter() {
                 if let Some(b) = s.blocks.iter().find(|b| b.id == *id) {
