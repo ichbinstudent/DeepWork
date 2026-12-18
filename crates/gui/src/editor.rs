@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, COLORS, LockKind};
+use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
@@ -271,6 +271,16 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let cfg = existing.map(|b| b.config.clone()).unwrap_or_default();
+    open_inner(ctx, existing, cfg);
+}
+
+/// Open the block editor for a brand-new block pre-filled with `cfg` without
+/// saving it to the daemon until the user clicks Create.
+pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
+    open_inner(ctx, None, cfg);
+}
+
+fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
     let locked = existing.is_some_and(|b| b.locked);
     let has_password = existing.is_some_and(|b| b.has_password);
     let ed = Rc::new(Editor {

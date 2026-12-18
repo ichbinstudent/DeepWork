@@ -11,6 +11,7 @@ use deepwork_core::{format_clock, format_duration, format_time, model::today_key
 use crate::a11y;
 use crate::dialogs;
 use crate::editor;
+use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
     pill, plural, rebuild_listbox, set_accessible_name, set_control_name, set_row_key,
@@ -257,6 +258,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     );
     content.append(&hero);
 
+    let starters = StarterSection::new(ctx);
+    content.append(starters.widget());
+
     let choice_ids: Rc<RefCell<Vec<String>>> = Rc::default();
     {
         let (ctx, ids, dd) = (ctx.clone(), choice_ids.clone(), dropdown.clone());
@@ -396,6 +400,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 dropdown.set_visible(!idle.is_empty());
                 start_btn.set_visible(!idle.is_empty());
                 create_btn.set_visible(s.blocks.is_empty());
+                starters.sync(s.blocks.is_empty(), &ctx.store.capabilities());
 
                 let fallbacks: [&gtk::Widget; 3] = [
                     start_btn.upcast_ref(),

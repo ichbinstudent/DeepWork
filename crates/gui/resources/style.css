@@ -117,7 +117,7 @@
   color: var(--dw-muted-fg-color);
 }
 
-.chart-card, .schedule-card {
+.chart-card, .schedule-card, .starter-card {
   padding: 16px;
   border-radius: 16px;
   background: var(--card-bg-color);
