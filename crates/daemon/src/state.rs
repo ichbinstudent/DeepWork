@@ -29,6 +29,8 @@ const MAX_BLOCKS: usize = 500;
 /// Upper limit on websites across all blocks combined; keeps the state file
 /// and generated `/etc/hosts` bounded.
 pub(crate) const MAX_TOTAL_WEBSITES: usize = 50_000;
+/// Maximum distinct blocked domains recorded per day in `DayStats.websites`.
+pub(crate) const MAX_STATS_WEBSITES_PER_DAY: usize = 100;
 /// How long an unlock lasts for a block that isn't running (protected only).
 const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 /// Wrong passwords for a block in a row before the service makes everyone
@@ -580,6 +582,26 @@ impl Daemon {
                 format!("Blocked by “{block}”"),
             );
             self.dirty = true;
+        }
+    }
+
+    pub fn record_website_blocks(&mut self, now: f64, blocks: BTreeMap<String, u32>) {
+        let mut recorded = false;
+        for (domain, count) in blocks {
+            if count == 0 {
+                continue;
+            }
+            let day = self.day(now);
+            day.blocked_websites = day.blocked_websites.saturating_add(count);
+            if let Some(existing) = day.websites.get_mut(&domain) {
+                *existing = existing.saturating_add(count);
+            } else if day.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
+                day.websites.insert(domain, count);
+            }
+            recorded = true;
+        }
+        if recorded {
+            self.stats_dirty = true;
         }
     }
 
