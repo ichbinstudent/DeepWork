@@ -86,6 +86,8 @@ pub struct Look {
     /// The countdown shown next to the icon (empty when hidden).
     pub label: String,
     pub tooltip: String,
+    /// Dynamic status description for assistive technologies (e.g. `IconAccessibleDesc`).
+    pub accessible_desc: String,
 }
 
 fn settings_path() -> PathBuf {
@@ -160,6 +162,21 @@ fn block_left(b: &BlockStatus, now: f64) -> String {
     }
 }
 
+fn format_locked_block_label(base: String, lock_suffix: Option<String>) -> String {
+    match lock_suffix {
+        Some(suffix) => format!("{base} ({suffix})"),
+        None => base,
+    }
+}
+
+fn format_accessible_desc(headline: &str, countdown: &str) -> String {
+    if countdown.is_empty() {
+        format!("DeepWork — {headline}")
+    } else {
+        format!("DeepWork — {headline} ({countdown} left)")
+    }
+}
+
 // ----------------------------------------------------------------------------- state -> look/menu
 
 /// The tray's look and menu for a status. `show_timer` is the "show timer"
@@ -173,6 +190,10 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             title: "DeepWork".into(),
             label: String::new(),
             tooltip: "The DeepWork service isn't running".into(),
+            accessible_desc: format_accessible_desc(
+                "Offline, the DeepWork service isn't running",
+                "",
+            ),
         };
         items.push(Item::info("Service isn't running"));
         items.push(Item::separator());
@@ -264,10 +285,11 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             } else {
                 block_left(b, now)
             };
-            items.push(
-                Item::submenu(format!("{} — {state}", b.config.name), sub)
-                    .with_icon(b.locked.then_some(LOCK_ICON)),
+            let label = format_locked_block_label(
+                format!("{} — {state}", b.config.name),
+                b.locked.then(|| "Locked".to_string()),
             );
+            items.push(Item::submenu(label, sub).with_icon(b.locked.then_some(LOCK_ICON)));
         }
     }
 
@@ -289,7 +311,12 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
                     "Other duration…",
                     Action::StartCustom(b.id.clone()),
                 ));
-                Item::submenu(b.config.name.clone(), durations)
+                let label = format_locked_block_label(
+                    b.config.name.clone(),
+                    (b.config.lock != LockKind::None)
+                        .then(|| format!("Lock: {}", b.config.lock.label())),
+                );
+                Item::submenu(label, durations)
                     .with_icon((b.config.lock != LockKind::None).then_some(LOCK_ICON))
             })
             .collect();
@@ -309,6 +336,7 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
     items.push(Item::new("Open DeepWork", Action::Open(None)));
     items.push(Item::new("Quit", Action::Quit));
 
+    let accessible_desc = format_accessible_desc(&headline, &label);
     let look = Look {
         icon,
         title: "DeepWork".into(),
@@ -318,6 +346,7 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             String::new()
         },
         tooltip: headline,
+        accessible_desc,
     };
     (look, items)
 }

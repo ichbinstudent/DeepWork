@@ -130,10 +130,21 @@ fn render_apps(ed: &Rc<Editor>) {
         ),
         AppMode::Allow if caps.app_allowlist => (
             "Allowed applications",
-            "Every other app is closed while the block is on. Your desktop and system \
-             services keep running; apps of filter lists stay blocked."
-                .to_string(),
-            "Allow by process name, e.g. heptabase",
+            if cfg!(target_os = "linux") {
+                "Every other app is closed while the block is on. On Linux, allowed apps \
+                 must be canonical root-owned executable paths (e.g. /usr/bin/firefox). \
+                 Your desktop and system services keep running; apps of filter lists stay \
+                 blocked."
+            } else {
+                "Every other app is closed while the block is on. Your desktop and system \
+                 services keep running; apps of filter lists stay blocked."
+            }
+            .to_string(),
+            if cfg!(target_os = "linux") {
+                "Allow by executable path, e.g. /usr/bin/firefox"
+            } else {
+                "Allow by process name, e.g. heptabase"
+            },
         ),
         AppMode::Allow => (
             "Allowed applications",
@@ -290,6 +301,15 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             let text = row.text().trim().to_string();
             if text.is_empty() {
                 return;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let allow_mode = ed.draft.borrow().config.app_mode == AppMode::Allow;
+                if allow_mode && let Err(e) = deepwork_core::model::verify_linux_allow_path(&text) {
+                    row.add_css_class("error");
+                    ed.ctx.toast(&e.0);
+                    return;
+                }
             }
             let result = ed.draft.borrow_mut().add_apps(&[text]);
             match result {

@@ -186,60 +186,111 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             // Nothing to switch on this OS: leave the section out. (On Linux
             // it stays, to explain what's missing, e.g. nftables.)
             group.set_visible(caps.os == "Linux" || caps.encrypted_dns || caps.https_filter);
-            let (icon, text) = if !net.firewall_available && caps.os != "Linux" {
+            let (icon, text, fw_state, fw_spoken, fw_priority, fw_alert) = if !net
+                .firewall_available
+                && caps.os != "Linux"
+            {
+                let msg = format!("Not available on {} yet", caps.os);
                 (
                     "dialog-warning-symbolic",
-                    format!("Not available on {} yet", caps.os),
+                    msg.clone(),
+                    "unavailable_os".to_string(),
+                    format!("Website protection is not available on {} yet.", caps.os),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                    false,
                 )
             } else if !net.firewall_available {
+                let msg = "Not available: the service needs the nft command (nftables) and must run as root".to_string();
                 (
-                    "dialog-warning-symbolic",
-                    "Not available: the service needs the nft command (nftables) and must run as root"
-                        .to_string(),
-                )
+                        "dialog-warning-symbolic",
+                        msg,
+                        "unavailable_nft".to_string(),
+                        "Firewall error: website protection is not available because the service needs nftables and root privileges.".to_string(),
+                        gtk::AccessibleAnnouncementPriority::High,
+                        false,
+                    )
             } else if let Some(e) = &net.error {
+                let first = e.lines().next().unwrap_or(e).to_string();
                 (
                     "dialog-warning-symbolic",
-                    e.lines().next().unwrap_or(e).to_string(),
+                    first.clone(),
+                    format!("error:{first}"),
+                    format!("Firewall error: {first}"),
+                    gtk::AccessibleAnnouncementPriority::High,
+                    true,
                 )
             } else if net.filtering {
+                let doh_suffix = if net.doh_blocked {
+                    " and blocking encrypted DNS"
+                } else {
+                    ""
+                };
                 (
                     "security-high-symbolic",
                     format!(
-                        "Filtering web traffic{} · {} connections refused so far",
-                        if net.doh_blocked {
-                            " and blocking encrypted DNS"
-                        } else {
-                            ""
-                        },
+                        "Filtering web traffic{doh_suffix} · {} connections refused so far",
                         net.filtered_connections
                     ),
+                    format!("filtering:{}", net.doh_blocked),
+                    format!("Filtering web traffic{doh_suffix}."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                    false,
                 )
             } else if net.doh_blocked {
                 (
                     "security-medium-symbolic",
                     "Blocking encrypted DNS".to_string(),
+                    "doh".to_string(),
+                    "Blocking encrypted DNS.".to_string(),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                    false,
                 )
             } else {
                 (
                     "security-low-symbolic",
                     "Waiting for the next website block".to_string(),
+                    "waiting".to_string(),
+                    "Waiting for the next website block.".to_string(),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                    false,
                 )
             };
             status_icon.set_icon_name(Some(icon));
             status.set_subtitle(&text);
+            if fw_alert {
+                ctx.announce_alert("firewall", &fw_state, Some(&fw_spoken), fw_priority);
+            } else {
+                ctx.announce_change("firewall", &fw_state, Some(&fw_spoken), fw_priority);
+            }
 
             let hc = &s.hardcore;
-            hardcore.set_visible(hc.until > s.now);
-            hc_row.set_subtitle(&format!(
-                "Nobody can use sudo, su, pkexec or admin passwords until {}{}.",
-                deepwork_core::format_time(hc.until),
+            let hc_active = hc.until > s.now;
+            hardcore.set_visible(hc_active);
+            let hc_until = deepwork_core::format_time(hc.until);
+            let hc_subtitle = format!(
+                "Nobody can use sudo, su, pkexec or admin passwords until {hc_until}{}.",
                 if net.tunnels_blocked {
                     ". VPN tunnels are refused"
                 } else {
                     ""
                 }
-            ));
+            );
+            hc_row.set_subtitle(&hc_subtitle);
+            if hc_active {
+                ctx.announce_change(
+                    "hardcore_state",
+                    &format!("active:{hc_until}:{}", net.tunnels_blocked),
+                    Some(&format!("Hardcore mode active. {hc_subtitle}")),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            } else {
+                ctx.announce_change(
+                    "hardcore_state",
+                    "inactive",
+                    Some("Hardcore mode ended."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            }
             crate::util::clear_listbox(&hc_warnings);
             hc_warnings.set_visible(!hc.warnings.is_empty());
             for w in &hc.warnings {
@@ -249,6 +300,18 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .build();
                 row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
                 hc_warnings.append(&row);
+            }
+            if hc_active && !hc.warnings.is_empty() {
+                let state = hc.warnings.join("\n");
+                let msg = format!("Warning: still open: {}", hc.warnings.join(". "));
+                ctx.announce_alert(
+                    "hardcore_warnings",
+                    &state,
+                    Some(&msg),
+                    gtk::AccessibleAnnouncementPriority::High,
+                );
+            } else {
+                ctx.record_announcement_state("hardcore_warnings", "");
             }
         }
     };

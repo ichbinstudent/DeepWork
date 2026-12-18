@@ -9,7 +9,7 @@ use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, DAY, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, Settings,
     TimeZone, WEEK_MINUTES, hash_password, pin_zone, random_text, schedule_minutes,
-    settings_weakening, system_zone, today_key, validate_config, verify_password,
+    settings_weakening, system_zone, today_key, today_key_in, validate_config, verify_password,
     weakening_reasons, zones_differ,
 };
 #[cfg(test)]
@@ -51,7 +51,7 @@ fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
 /// formats (tested with the files in `tests/data`).
 pub const STATE_FORMAT: u32 = 1;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Persisted {
     /// [`STATE_FORMAT`] of the release that wrote it (0: written before
@@ -98,9 +98,12 @@ pub struct Daemon {
     pub p: Persisted,
     pub boot_id: String,
     pub dirty: bool,
+    pub stats_dirty: bool,
     challenges: HashMap<String, String>,
     /// Block id -> wrong passwords in a row, and when the next guess may come.
     guesses: HashMap<String, (u32, f64)>,
+    /// Block ids with a password verification currently running outside the lock.
+    verifying: HashSet<String>,
     events: VecDeque<Event>,
     next_seq: u64,
     was_enforcing: HashSet<String>,
@@ -153,6 +156,22 @@ impl From<&str> for RequestError {
 
 type R<T> = Result<T, RequestError>;
 
+/// Outcome of the first phase of [`Request::Unlock`].
+pub enum UnlockStep {
+    /// Request finished (unlocked, refused, or non-password lock).
+    Done(Response),
+    /// Password verification must run outside the lock, then complete via
+    /// [`Daemon::finish_password_unlock`].
+    VerifyPassword { hash: String },
+}
+
+fn wrap<T: Serialize>(r: R<T>) -> Response {
+    match r {
+        Ok(v) => Response::ok(v),
+        Err(e) => Response::refusal(e.code, e.message),
+    }
+}
+
 impl Daemon {
     pub fn new(mut p: Persisted, boot_id: String, caps: Capabilities) -> Self {
         p.format = STATE_FORMAT;
@@ -173,8 +192,10 @@ impl Daemon {
             p,
             boot_id,
             dirty: false,
+            stats_dirty: false,
             challenges: HashMap::new(),
             guesses: HashMap::new(),
+            verifying: HashSet::new(),
             events: VecDeque::new(),
             next_seq: 1,
             was_enforcing: HashSet::new(),
@@ -335,6 +356,8 @@ impl Daemon {
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
                 b.rt.pause_until = 0.0;
+                b.rt.pause_grant = 0.0;
+                b.rt.pause_key.clear();
                 self.dirty = true;
             }
             b.rt.allowance_used.retain(|k, _| *k > cutoff);
@@ -491,11 +514,19 @@ impl Daemon {
 
     fn update_stats(&mut self, now: f64, mono_dt: f64, frozen: bool) {
         if !self.was_enforcing.is_empty() || frozen {
-            self.day(now).focus_seconds += mono_dt.clamp(0.0, 5.0);
+            let dt = mono_dt.clamp(0.0, 5.0);
+            if dt > 0.0 {
+                self.day(now).focus_seconds += dt;
+                self.stats_dirty = true;
+            }
         }
         if self.p.stats.len() > 400 {
             let cutoff = today_key(now - 400.0 * DAY);
+            let before = self.p.stats.len();
             self.p.stats.retain(|k, _| *k > cutoff);
+            if self.p.stats.len() != before {
+                self.stats_dirty = true;
+            }
         }
     }
 
@@ -638,13 +669,24 @@ impl Daemon {
         }
     }
 
+    /// Whether `follow_zone_with` would mutate state for `zone` at `now`.
+    pub fn needs_zone_update(&self, zone: &TimeZone, now: f64) -> bool {
+        match &self.zone {
+            None => true,
+            Some(old) => zones_differ(old, zone, now),
+        }
+    }
+
     /// Notice a change of the system's time zone. Requests do this too, before
     /// they look at any schedule: a lock check in the new zone must not come
     /// before the running windows of the old one are kept.
     /// Everything after it goes by the zone seen here, even if the system's
     /// changes in between.
     fn follow_zone(&mut self, now: f64) {
-        let zone = system_zone();
+        self.follow_zone_with(system_zone(), now);
+    }
+
+    pub fn follow_zone_with(&mut self, zone: TimeZone, now: f64) {
         pin_zone(zone.clone());
         if let Some(old) = self.zone.replace(zone.clone())
             && zones_differ(&old, &zone, now)
@@ -656,9 +698,13 @@ impl Daemon {
     /// The system's time zone changed, which Windows lets every user do.
     /// Scheduled windows that were running in the old zone keep running, as
     /// sessions, for the time they had left, so the change can't end a block
-    /// early. Later windows follow the new zone.
+    /// early. Break allowance already used today carries over if the local
+    /// date changes. Later windows follow the new zone.
     fn zone_changed(&mut self, old: &TimeZone, now: f64) {
         let mut kept = false;
+        let mut carried = false;
+        let old_key = today_key_in(now, old);
+        let new_key = today_key(now);
         for b in &mut self.p.blocks {
             if let Some((start, end)) = b.sched_window_in(now, old)
                 && end > now
@@ -669,10 +715,22 @@ impl Daemon {
                 b.rt.session_until = b.rt.session_until.max(end);
                 kept = true;
             }
+            if old_key != new_key
+                && let Some(&old_used) = b.rt.allowance_used.get(&old_key)
+                && old_used > 0.0
+            {
+                let entry = b.rt.allowance_used.entry(new_key.clone()).or_default();
+                if old_used > *entry {
+                    *entry = old_used;
+                    carried = true;
+                }
+            }
+        }
+        if kept || carried {
+            self.dirty = true;
         }
         self.plan_dirty = true;
         if kept {
-            self.dirty = true;
             self.push_event(
                 now,
                 "clock",
@@ -795,17 +853,124 @@ impl Daemon {
         }
     }
 
+    /// Answer read-only requests under a shared read lock and serialize the
+    /// response directly to newline-delimited JSON bytes without building an
+    /// intermediate `serde_json::Value`. Caller must ensure the current time
+    /// zone has been pinned and checked with [`Self::needs_zone_update`].
+    pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
+        fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+            let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+            out.push(b'\n');
+            out
+        }
+        match req {
+            Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
+            Request::Status {
+                known_config_version,
+            } => Some(encode_ok_wire(self.status_wire(now, *known_config_version))),
+            Request::Events { since } => Some(encode_ok_wire(
+                self.events
+                    .iter()
+                    .filter(|e| e.seq > *since)
+                    .collect::<Vec<_>>(),
+            )),
+            Request::Stats { days } => {
+                let cutoff = today_key(now - (*days).min(400) as f64 * DAY);
+                Some(encode_ok_wire(
+                    self.p
+                        .stats
+                        .iter()
+                        .filter(|(k, _)| **k > cutoff)
+                        .collect::<BTreeMap<_, _>>(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------ requests
 
-    /// Handle a request and serialize the response directly to newline-delimited
-    /// JSON bytes without building an intermediate `serde_json::Value`.
+    /// Direct wire-level request handler for unit tests (hashes/verifies inline
+    /// without holding an external lock). IPC connections must use
+    /// [`Self::handle_read_to_wire`], [`Self::handle_prehashed_to_wire`], and
+    /// [`Self::begin_unlock`] / [`Self::finish_password_unlock`] so PBKDF2 never
+    /// runs under the lock.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
+        match req {
+            Request::CreateBlock { config, password } => {
+                let hash = password
+                    .filter(|p| !p.is_empty())
+                    .map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(
+                    Request::CreateBlock {
+                        config,
+                        password: None,
+                    },
+                    hash,
+                    now,
+                )
+            }
+            Request::UpdateBlock {
+                id,
+                config,
+                password,
+            } => {
+                let hash = password
+                    .filter(|p| !p.is_empty())
+                    .map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(
+                    Request::UpdateBlock {
+                        id,
+                        config,
+                        password: None,
+                    },
+                    hash,
+                    now,
+                )
+            }
+            Request::Unlock { id, response } => {
+                self.follow_zone(now);
+                let resp = match self.begin_unlock(&id, &response, now) {
+                    UnlockStep::Done(resp) => resp,
+                    UnlockStep::VerifyPassword { hash } => {
+                        let matched = verify_password(&response, &hash);
+                        self.finish_password_unlock(&id, &hash, matched, now)
+                    }
+                };
+                if resp.ok {
+                    self.dirty = true;
+                }
+                let mut wire = serde_json::to_vec(&resp).unwrap_or_default();
+                wire.push(b'\n');
+                wire
+            }
+            other => self.handle_prehashed_to_wire(other, None, now),
+        }
+    }
+
+    /// Direct request handler for unit tests (delegates to [`Self::handle_to_wire`]).
+    #[cfg(test)]
+    pub fn handle(&mut self, req: Request, now: f64) -> Response {
+        let wire = self.handle_to_wire(req, now);
+        serde_json::from_slice(&wire).unwrap_or_else(|e| Response::err(e.to_string()))
+    }
+
+    /// Dispatch a request whose password (if any) was already hashed outside the
+    /// daemon lock, serializing the response directly to newline-delimited JSON
+    /// bytes without building an intermediate `serde_json::Value`. Never invokes PBKDF2.
+    pub fn handle_prehashed_to_wire(
+        &mut self,
+        req: Request,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> Vec<u8> {
         self.follow_zone(now);
         let mutating = !matches!(
             req,
             Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
         );
-        let (ok, mut wire) = self.dispatch_wire(req, now);
+        let (ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
         if mutating && ok {
             self.dirty = true;
         }
@@ -813,13 +978,12 @@ impl Daemon {
         wire
     }
 
-    #[cfg(test)]
-    pub fn handle(&mut self, req: Request, now: f64) -> Response {
-        let wire = self.handle_to_wire(req, now);
-        serde_json::from_slice(&wire).unwrap_or_else(|e| Response::err(e.to_string()))
-    }
-
-    fn dispatch_wire(&mut self, req: Request, now: f64) -> (bool, Vec<u8>) {
+    fn dispatch_prehashed_wire(
+        &mut self,
+        req: Request,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> (bool, Vec<u8>) {
         fn encode_ok<T: Serialize>(v: T) -> (bool, Vec<u8>) {
             (
                 true,
@@ -856,17 +1020,27 @@ impl Daemon {
                         .collect::<BTreeMap<_, _>>(),
                 )
             }
-            Request::CreateBlock { config, password } => wrap(self.create(config, password, now)),
-            Request::UpdateBlock {
-                id,
-                config,
-                password,
-            } => wrap(self.update(&id, config, password, now)),
+            Request::CreateBlock { config, .. } => wrap(self.create(config, password_hash, now)),
+            Request::UpdateBlock { id, config, .. } => {
+                wrap(self.update(&id, config, password_hash, now))
+            }
             Request::DeleteBlock { id } => wrap(self.delete(&id, now)),
             Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
             Request::UnlockChallenge { id } => wrap(self.challenge(&id, now)),
-            Request::Unlock { id, response } => wrap(self.unlock(&id, &response, now)),
+            Request::Unlock { id, response } => match self.begin_unlock(&id, &response, now) {
+                UnlockStep::Done(resp) => (resp.ok, serde_json::to_vec(&resp).unwrap_or_default()),
+                UnlockStep::VerifyPassword { .. } => {
+                    self.verifying.remove(&id);
+                    (
+                        false,
+                        serde_json::to_vec(&Response::err(
+                            "Password unlock must be verified outside the daemon lock",
+                        ))
+                        .unwrap_or_default(),
+                    )
+                }
+            },
             Request::TakeBreak { id, minutes } => wrap(self.take_break(&id, minutes, now)),
             Request::EndBreak { id } => wrap(self.end_break(&id, now)),
             Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
@@ -978,7 +1152,12 @@ impl Daemon {
         Ok(())
     }
 
-    fn create(&mut self, config: BlockConfig, password: Option<String>, now: f64) -> R<String> {
+    fn create(
+        &mut self,
+        config: BlockConfig,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> R<String> {
         if self.p.blocks.len() >= MAX_BLOCKS {
             return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
@@ -994,8 +1173,8 @@ impl Daemon {
         if b.config.protect_until > now {
             b.rt.protect_boot_id = self.boot_id.clone();
         }
-        match password.filter(|p| !p.is_empty()) {
-            Some(p) => b.password_hash = hash_password(&p),
+        match password_hash.filter(|h| !h.is_empty()) {
+            Some(hash) => b.password_hash = hash,
             None if b.config.lock == LockKind::Password => {
                 return Err("A password lock needs a password".into());
             }
@@ -1017,7 +1196,7 @@ impl Daemon {
         &mut self,
         id: &str,
         config: BlockConfig,
-        password: Option<String>,
+        password_hash: Option<String>,
         now: f64,
     ) -> R<()> {
         let boot = self.boot_id.clone();
@@ -1046,9 +1225,9 @@ impl Daemon {
             }
         }
         let b = self.block_mut(id)?;
-        let password = password.filter(|p| !p.is_empty());
+        let password_hash = password_hash.filter(|h| !h.is_empty());
         if b.locked(now, &boot) {
-            let reasons = weakening_reasons(&b.config, &new, password.is_some());
+            let reasons = weakening_reasons(&b.config, &new, password_hash.is_some());
             if !reasons.is_empty() {
                 let allowed_edits = match b.config.app_mode {
                     AppMode::Block => "You can still add websites, apps or schedule time.",
@@ -1066,11 +1245,11 @@ impl Daemon {
                 ));
             }
         }
-        if new.lock == LockKind::Password && password.is_none() && b.password_hash.is_empty() {
+        if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
-        if let Some(p) = password {
-            b.password_hash = hash_password(&p);
+        if let Some(hash) = password_hash {
+            b.password_hash = hash;
         }
         if new.lock != LockKind::Password {
             b.password_hash.clear();
@@ -1117,6 +1296,7 @@ impl Daemon {
         self.block_counts.remove(id);
         self.challenges.remove(id);
         self.guesses.remove(id);
+        self.verifying.remove(id);
         self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
@@ -1177,6 +1357,8 @@ impl Daemon {
         b.rt.session_start = 0.0;
         b.rt.unlocked_until = 0.0;
         b.rt.pause_until = 0.0;
+        b.rt.pause_grant = 0.0;
+        b.rt.pause_key.clear();
         Ok(())
     }
 
@@ -1221,54 +1403,114 @@ impl Daemon {
         Ok(text)
     }
 
-    fn unlock(&mut self, id: &str, response: &str, now: f64) -> R<()> {
+    /// Phase 1 of [`Request::Unlock`]: validate block state and guess backoff.
+    /// For password locks, records `id` as in-flight and returns the stored
+    /// hash so PBKDF2 verification can run without holding the daemon lock.
+    pub fn begin_unlock(&mut self, id: &str, response: &str, now: f64) -> UnlockStep {
+        self.follow_zone(now);
         let boot = self.boot_id.clone();
         let challenge = self.challenges.get(id).cloned();
-        let b = self.block_mut(id)?;
+        let b = match self.block_mut(id) {
+            Ok(b) => b,
+            Err(e) => return UnlockStep::Done(wrap::<()>(Err(e))),
+        };
         if !b.locked(now, &boot) {
-            return Ok(());
+            self.dirty = true;
+            return UnlockStep::Done(Response::ok(()));
         }
         match b.config.lock {
             LockKind::Random => {
                 if !challenge.is_some_and(|c| !c.is_empty() && c == response) {
-                    return Err("The text doesn't match. Type it exactly as shown.".into());
+                    return UnlockStep::Done(wrap::<()>(Err(
+                        "The text doesn't match. Type it exactly as shown.".into(),
+                    )));
                 }
+                let window_end = b.window(now).map(|w| w.1).unwrap_or(now);
+                b.rt.unlocked_until = window_end.max(now + UNLOCK_GRACE);
+                self.challenges.remove(id);
+                self.dirty = true;
+                UnlockStep::Done(Response::ok(()))
             }
             LockKind::Password => {
                 let hash = b.password_hash.clone();
-                self.check_password(id, response, &hash, now)?;
+                let (_, next) = self.guesses.get(id).copied().unwrap_or_default();
+                if now < next {
+                    return UnlockStep::Done(wrap::<()>(Err(format!(
+                        "Too many wrong passwords. Try again in {}.",
+                        seconds_text(next - now)
+                    )
+                    .into())));
+                }
+                if !self.verifying.insert(id.to_string()) {
+                    return UnlockStep::Done(wrap::<()>(Err(
+                        "Another unlock attempt is already in progress. Try again in a moment."
+                            .into(),
+                    )));
+                }
+                UnlockStep::VerifyPassword { hash }
             }
-            _ => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block can't be unlocked",
-                ));
-            }
+            _ => UnlockStep::Done(wrap::<()>(Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block can't be unlocked",
+            )))),
         }
-        // Unlocked for the rest of the running window, and at least a few
-        // minutes so a protected block that isn't running can be edited.
-        let b = self.block_mut(id)?;
-        let window_end = b.window(now).map(|w| w.1).unwrap_or(now);
-        b.rt.unlocked_until = window_end.max(now + UNLOCK_GRACE);
-        self.challenges.remove(id);
-        Ok(())
     }
 
-    /// Check a block's password, making callers wait between guesses after
-    /// [`FREE_GUESSES`] wrong ones in a row.
-    fn check_password(&mut self, id: &str, response: &str, hash: &str, now: f64) -> R<()> {
-        let (wrong, next) = self.guesses.get(id).copied().unwrap_or_default();
-        if now < next {
-            return Err(format!(
-                "Too many wrong passwords. Try again in {}.",
-                seconds_text(next - now)
-            )
-            .into());
+    /// Phase 3 of [`Request::Unlock`]: re-check block state and `password_hash`
+    /// after off-lock verification, then update backoff state or unlock.
+    pub fn finish_password_unlock(
+        &mut self,
+        id: &str,
+        expected_hash: &str,
+        matched: bool,
+        now: f64,
+    ) -> Response {
+        self.verifying.remove(id);
+        self.follow_zone(now);
+        let res = self.apply_password_unlock(id, expected_hash, matched, now);
+        if res.is_ok() {
+            self.dirty = true;
         }
-        if verify_password(response, hash) {
-            self.guesses.remove(id);
+        wrap(res)
+    }
+
+    /// Clean up the in-flight verification marker if verification aborts early.
+    pub fn cancel_password_unlock(&mut self, id: &str) {
+        self.verifying.remove(id);
+    }
+
+    fn apply_password_unlock(
+        &mut self,
+        id: &str,
+        expected_hash: &str,
+        matched: bool,
+        now: f64,
+    ) -> R<()> {
+        let boot = self.boot_id.clone();
+        let b = self.block_mut(id)?;
+        if !b.locked(now, &boot) {
             return Ok(());
         }
+        if b.config.lock != LockKind::Password {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block can't be unlocked",
+            ));
+        }
+        if b.password_hash != expected_hash {
+            return Err("Wrong password".into());
+        }
+        if matched {
+            self.guesses.remove(id);
+            // Unlocked for the rest of the running window, and at least a few
+            // minutes so a protected block that isn't running can be edited.
+            let b = self.block_mut(id)?;
+            let window_end = b.window(now).map(|w| w.1).unwrap_or(now);
+            b.rt.unlocked_until = window_end.max(now + UNLOCK_GRACE);
+            self.challenges.remove(id);
+            return Ok(());
+        }
+        let (wrong, _) = self.guesses.get(id).copied().unwrap_or_default();
         let wrong = wrong + 1;
         let wait = if wrong < FREE_GUESSES {
             0.0
@@ -1301,18 +1543,33 @@ impl Daemon {
             return Err("You've used today's allowance".into());
         }
         let grant = (minutes.max(1) as f64 * 60.0).min(left);
+        let key = today_key(now);
         b.rt.pause_until = now + grant;
-        *b.rt.allowance_used.entry(today_key(now)).or_default() += grant;
+        b.rt.pause_grant = grant;
+        b.rt.pause_key = key.clone();
+        *b.rt.allowance_used.entry(key).or_default() += grant;
         Ok(grant)
     }
 
     fn end_break(&mut self, id: &str, now: f64) -> R<()> {
         let b = self.block_mut(id)?;
         if b.paused(now) {
-            let refund = b.rt.pause_until - now;
-            let used = b.rt.allowance_used.entry(today_key(now)).or_default();
+            let remaining = (b.rt.pause_until - now).max(0.0);
+            let refund = if b.rt.pause_grant > 0.0 {
+                remaining.min(b.rt.pause_grant)
+            } else {
+                remaining
+            };
+            let key = if b.rt.pause_key.is_empty() {
+                today_key(now)
+            } else {
+                b.rt.pause_key.clone()
+            };
+            let used = b.rt.allowance_used.entry(key).or_default();
             *used = (*used - refund).max(0.0);
             b.rt.pause_until = 0.0;
+            b.rt.pause_grant = 0.0;
+            b.rt.pause_key.clear();
         }
         Ok(())
     }

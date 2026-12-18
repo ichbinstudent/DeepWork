@@ -49,3 +49,150 @@ fn locked_block_shows_timer_and_unlock() {
     assert_eq!(look.label, "1h 05m");
     assert!(items.iter().all(|i| i.action != Some(Action::ToggleTimer)));
 }
+
+#[test]
+fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
+    let mut unlocked_active = block(true, false);
+    unlocked_active.id = "u_act".into();
+    unlocked_active.config.name = "Work".into();
+    unlocked_active.config.lock = LockKind::None;
+
+    let mut locked_active = block(true, true);
+    locked_active.id = "l_act".into();
+    locked_active.config.name = "Social".into();
+    locked_active.config.lock = LockKind::Strict;
+
+    let mut unlocked_idle = block(false, false);
+    unlocked_idle.id = "u_idle".into();
+    unlocked_idle.config.name = "News".into();
+    unlocked_idle.config.lock = LockKind::None;
+
+    let mut locked_idle = block(false, false);
+    locked_idle.id = "l_idle".into();
+    locked_idle.config.name = "Gaming".into();
+    locked_idle.config.lock = LockKind::Hardcore;
+
+    let (_, items) = compute(
+        Some(&status(vec![
+            unlocked_active,
+            locked_active,
+            unlocked_idle,
+            locked_idle,
+        ])),
+        0.0,
+        Some(true),
+    );
+
+    let act_locked = items
+        .iter()
+        .find(|i| i.label.starts_with("Social —"))
+        .unwrap();
+    assert!(
+        act_locked.label.ends_with(" (Locked)"),
+        "{}",
+        act_locked.label
+    );
+    assert_eq!(act_locked.icon, Some(LOCK_ICON));
+
+    let act_unlocked = items
+        .iter()
+        .find(|i| i.label.starts_with("Work —"))
+        .unwrap();
+    assert!(!act_unlocked.label.contains("(Locked)"));
+    assert_eq!(act_unlocked.icon, None);
+
+    let start_menu = items.iter().find(|i| i.label == "Start a block").unwrap();
+    let idle_locked = start_menu
+        .children
+        .iter()
+        .find(|i| i.label.starts_with("Gaming"))
+        .unwrap();
+    assert_eq!(idle_locked.label, "Gaming (Lock: Hardcore)");
+    assert_eq!(idle_locked.icon, Some(LOCK_ICON));
+
+    let idle_unlocked = start_menu
+        .children
+        .iter()
+        .find(|i| i.label.starts_with("News"))
+        .unwrap();
+    assert_eq!(idle_unlocked.label, "News");
+    assert_eq!(idle_unlocked.icon, None);
+
+    fn all(items: &[Item]) -> Vec<&Item> {
+        items
+            .iter()
+            .flat_map(|i| std::iter::once(i).chain(all(&i.children)))
+            .collect()
+    }
+    assert!(all(&items).iter().all(|i| {
+        i.label.is_ascii()
+            || i.label
+                .chars()
+                .all(|c| (c as u32) < 0x2000 || "—…".contains(c))
+    }));
+}
+
+#[test]
+fn accessible_desc_covers_all_six_icon_states() {
+    let (offline, _) = compute(None, 0.0, Some(true));
+    assert_eq!(offline.icon, "offline");
+    assert!(offline.accessible_desc.starts_with("DeepWork"));
+    assert!(offline.accessible_desc.contains("Offline"));
+
+    let (idle, _) = compute(Some(&status(vec![block(false, false)])), 0.0, Some(true));
+    assert_eq!(idle.icon, "idle");
+    assert!(idle.accessible_desc.starts_with("DeepWork"));
+    assert!(idle.accessible_desc.contains("Not blocking anything"));
+
+    let (active, _) = compute(Some(&status(vec![block(true, false)])), 0.0, Some(true));
+    assert_eq!(active.icon, "active");
+    assert!(active.accessible_desc.contains("Blocking until"));
+    assert!(active.accessible_desc.contains("1h 05m left"));
+
+    let (locked, _) = compute(Some(&status(vec![block(true, true)])), 0.0, Some(false));
+    assert_eq!(locked.icon, "locked");
+    assert_eq!(locked.label, "");
+    assert!(locked.accessible_desc.contains("locked"));
+    assert!(locked.accessible_desc.contains("1h 05m left"));
+
+    let mut on_break = block(true, false);
+    on_break.enforcing = false;
+    on_break.on_break = true;
+    on_break.paused = true;
+    on_break.pause_until = 300.0;
+    let (brk, _) = compute(Some(&status(vec![on_break])), 0.0, Some(true));
+    assert_eq!(brk.icon, "break");
+    assert!(brk.accessible_desc.contains("On a break until"));
+    assert!(brk.accessible_desc.contains("5m left"));
+
+    let mut frozen_status = status(vec![]);
+    frozen_status.frozen_until = 1800.0;
+    let (frozen, _) = compute(Some(&frozen_status), 0.0, Some(true));
+    assert_eq!(frozen.icon, "frozen");
+    assert!(frozen.accessible_desc.contains("Frozen until"));
+    assert!(frozen.accessible_desc.contains("30m left"));
+
+    let looks = [offline, idle, active, locked, brk, frozen];
+    let icons: std::collections::BTreeSet<&str> = looks.iter().map(|l| l.icon).collect();
+    let expected_icons: std::collections::BTreeSet<&str> = ICONS.iter().copied().collect();
+    assert_eq!(icons, expected_icons);
+
+    let descs: std::collections::BTreeSet<&str> =
+        looks.iter().map(|l| l.accessible_desc.as_str()).collect();
+    assert_eq!(descs.len(), ICONS.len());
+    for l in &looks {
+        assert!(
+            l.accessible_desc.encode_utf16().count() < 127,
+            "accessible_desc too long: {}",
+            l.accessible_desc
+        );
+        let mut win_tip = format!("{} \u{2013} {}", l.title, l.tooltip);
+        if !l.label.is_empty() {
+            win_tip.push_str(&format!(" ({} left)", l.label));
+        }
+        assert!(
+            win_tip.encode_utf16().count() < 127,
+            "windows tip too long: {win_tip}"
+        );
+    }
+}

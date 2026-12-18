@@ -31,11 +31,12 @@ fn who_may_connect() {
 #[test]
 fn survives_garbage_and_mangled_requests() {
     use deepwork_core::protocol::Capabilities;
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
         String::new(),
         Capabilities::all("test"),
     )));
+    let limiter = HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL);
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut next = move || {
         x ^= x << 13;
@@ -70,39 +71,72 @@ fn survives_garbage_and_mangled_requests() {
         };
         req.push(b'\n');
         let mut out = Vec::new();
-        handle_conn(&req[..], &mut out, daemon.clone(), true);
+        handle_conn_with_limiter(
+            &req[..],
+            &mut out,
+            daemon.clone(),
+            Some(Caller::Admin),
+            true,
+            &limiter,
+        );
     }
     // Real requests with silly values are answered too.
     for s in samples {
         let mut out = Vec::new();
-        handle_conn(format!("{s}\n").as_bytes(), &mut out, daemon.clone(), true);
+        handle_conn_with_limiter(
+            format!("{s}\n").as_bytes(),
+            &mut out,
+            daemon.clone(),
+            Some(Caller::Admin),
+            true,
+            &limiter,
+        );
         assert!(!out.is_empty(), "{s}");
     }
     let mut out = Vec::new();
-    handle_conn(&b"{\"cmd\":\"status\"}\n"[..], &mut out, daemon, true);
+    handle_conn_with_limiter(
+        &b"{\"cmd\":\"status\"}\n"[..],
+        &mut out,
+        daemon,
+        Some(Caller::Admin),
+        true,
+        &limiter,
+    );
     assert!(String::from_utf8_lossy(&out).contains("\"ok\":true"));
 }
 
 #[test]
 fn refuses_strangers_and_huge_requests() {
     use deepwork_core::protocol::Capabilities;
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
         String::new(),
         Capabilities::all("test"),
     )));
     // Not permitted: one refusal, without waiting for a request.
     let mut out = Vec::new();
-    handle_conn(std::io::empty(), &mut out, daemon.clone(), false);
+    handle_conn(std::io::empty(), &mut out, daemon.clone(), None, false);
     assert!(String::from_utf8_lossy(&out).contains("not allowed"));
 
     let mut out = Vec::new();
     let huge = vec![b'x'; MAX_REQUEST + 10];
-    handle_conn(&huge[..], &mut out, daemon.clone(), true);
+    handle_conn(
+        &huge[..],
+        &mut out,
+        daemon.clone(),
+        Some(Caller::Admin),
+        true,
+    );
     assert!(String::from_utf8_lossy(&out).contains("too large"));
 
     let mut out = Vec::new();
-    handle_conn(&b"{\"cmd\":\"ping\"}\n"[..], &mut out, daemon, true);
+    handle_conn(
+        &b"{\"cmd\":\"ping\"}\n"[..],
+        &mut out,
+        daemon,
+        Some(Caller::Admin),
+        true,
+    );
     assert!(String::from_utf8_lossy(&out).contains("\"ok\":true"));
 }
 
@@ -140,13 +174,13 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
     use deepwork_core::model::BlockConfig;
     use deepwork_core::protocol::{Capabilities, Status};
 
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
         "boot-1".into(),
         Capabilities::all("test"),
     )));
     {
-        let mut d = daemon.lock().unwrap();
+        let mut d = daemon.write().unwrap();
         for b in 0..2 {
             let websites = (0..10_000)
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
@@ -172,6 +206,7 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
         &b"{\"cmd\":\"status\"}\n"[..],
         &mut full_out,
         daemon.clone(),
+        Some(Caller::Admin),
         true,
     );
     assert!(full_out.len() > 400_000, "full_out={}", full_out.len());
@@ -186,7 +221,13 @@ fn slim_status_omits_large_website_lists_on_the_wire() {
     // Matching known_config_version drops wire size under 2,000 bytes.
     let req = format!("{{\"cmd\":\"status\",\"known_config_version\":{ver}}}\n");
     let mut slim_out = Vec::new();
-    handle_conn(req.as_bytes(), &mut slim_out, daemon, true);
+    handle_conn(
+        req.as_bytes(),
+        &mut slim_out,
+        daemon,
+        Some(Caller::Admin),
+        true,
+    );
     assert!(
         slim_out.len() < 2_000,
         "expected slim status < 2000 bytes, got {}",
@@ -215,13 +256,13 @@ fn status_ipc_roundtrip_20k_websites() {
     use deepwork_core::model::BlockConfig;
     use deepwork_core::protocol::Capabilities;
 
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
         "boot-1".into(),
         Capabilities::all("test"),
     )));
     {
-        let mut d = daemon.lock().unwrap();
+        let mut d = daemon.write().unwrap();
         for b in 0..2 {
             let websites = (0..10_000)
                 .map(|i| format!("site-{b}-{i:05}.example.com"))
@@ -260,7 +301,7 @@ fn status_ipc_roundtrip_20k_websites() {
                 break;
             }
             let r = stream.try_clone().unwrap();
-            handle_conn(r, stream, daemon_srv.clone(), true);
+            handle_conn(r, stream, daemon_srv.clone(), Some(Caller::Admin), true);
         }
     });
 
@@ -293,13 +334,13 @@ fn status_ipc_roundtrip_20k_websites() {
     }
     slim_times.sort_by(f64::total_cmp);
 
-    let full_wire = daemon.lock().unwrap().handle_to_wire(
+    let full_wire = daemon.write().unwrap().handle_to_wire(
         Request::Status {
             known_config_version: None,
         },
         1_800_000_000.0,
     );
-    let slim_wire = daemon.lock().unwrap().handle_to_wire(
+    let slim_wire = daemon.write().unwrap().handle_to_wire(
         Request::Status {
             known_config_version: Some(ver),
         },
@@ -319,4 +360,473 @@ fn status_ipc_roundtrip_20k_websites() {
     let _ = std::os::unix::net::UnixStream::connect(&sock);
     srv.join().unwrap();
     let _ = std::fs::remove_file(&sock);
+}
+
+fn send_req(
+    daemon: &Arc<RwLock<Daemon>>,
+    caller: Caller,
+    limiter: &HashRateLimiter,
+    req: &Request,
+) -> Response {
+    let mut input = serde_json::to_vec(req).unwrap();
+    input.push(b'\n');
+    let mut out = Vec::new();
+    handle_conn_with_limiter(
+        &input[..],
+        &mut out,
+        daemon.clone(),
+        Some(caller),
+        true,
+        limiter,
+    );
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn password_hash_rate_limiter_is_per_caller_and_refills() {
+    let limiter = HashRateLimiter::new(3, Duration::from_secs(2));
+    let start = Instant::now();
+    let u1 = Caller::Uid(1000);
+    let u2 = Caller::Uid(1001);
+
+    // Caller u1 consumes its burst.
+    assert!(limiter.check_at(&u1, start));
+    assert!(limiter.check_at(&u1, start));
+    assert!(limiter.check_at(&u1, start));
+    assert!(!limiter.check_at(&u1, start));
+
+    // Other callers and Admin are unaffected.
+    assert!(limiter.check_at(&Caller::Admin, start));
+    assert!(limiter.check_at(&u2, start));
+
+    // After one refill interval, u1 gets one token back.
+    assert!(limiter.check_at(&u1, start + Duration::from_secs(2)));
+    assert!(!limiter.check_at(&u1, start + Duration::from_secs(2)));
+}
+
+#[test]
+fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
+    use deepwork_core::model::{BlockConfig, LockKind};
+    use deepwork_core::protocol::Capabilities;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
+    let pw_cfg = BlockConfig {
+        name: "Pw".into(),
+        websites: vec!["example.com".into()],
+        lock: LockKind::Password,
+        ..Default::default()
+    };
+
+    // First password-bearing create for Uid(1000) succeeds.
+    let r1 = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::CreateBlock {
+            config: pw_cfg.clone(),
+            password: Some("secret-one".into()),
+        },
+    );
+    assert!(r1.ok, "{:?}", r1.error);
+
+    // Second immediate password-bearing create for Uid(1000) is rate-limited.
+    let r2 = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::CreateBlock {
+            config: pw_cfg.clone(),
+            password: Some("secret-two".into()),
+        },
+    );
+    assert!(!r2.ok);
+    assert!(
+        r2.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many password changes")
+    );
+
+    // Non-password requests for Uid(1000) still succeed.
+    let r3 = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::CreateBlock {
+            config: BlockConfig {
+                name: "NoPw".into(),
+                websites: vec!["example.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            password: None,
+        },
+    );
+    assert!(r3.ok, "{:?}", r3.error);
+
+    // Caller::Admin is not throttled by Uid(1000).
+    let r4 = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::CreateBlock {
+            config: pw_cfg,
+            password: Some("admin-secret".into()),
+        },
+    );
+    assert!(r4.ok, "{:?}", r4.error);
+}
+
+#[test]
+fn concurrent_reads_stay_fast_during_password_operations() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use deepwork_core::model::{BlockConfig, LockKind};
+    use deepwork_core::protocol::Capabilities;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let limiter = Arc::new(HashRateLimiter::new(10, Duration::from_secs(1)));
+
+    let create = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::CreateBlock {
+            config: BlockConfig {
+                name: "Work".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Password,
+                ..Default::default()
+            },
+            password: Some("correct-pass".into()),
+        },
+    );
+    assert!(create.ok);
+    let id = create.data.as_str().unwrap().to_string();
+    assert!(
+        send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+        )
+        .ok
+    );
+    // Prime time zone once so subsequent Status polls take the shared read path.
+    assert!(
+        send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::Status {
+                known_config_version: None,
+            },
+        )
+        .ok
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(3));
+
+    let d1 = daemon.clone();
+    let l1 = limiter.clone();
+    let b1 = start_barrier.clone();
+    let id1 = id.clone();
+    let unlock_thread = std::thread::spawn(move || {
+        b1.wait();
+        let resp = send_req(
+            &d1,
+            Caller::Uid(1000),
+            &l1,
+            &Request::Unlock {
+                id: id1,
+                response: "wrong-pass".into(),
+            },
+        );
+        assert!(!resp.ok);
+    });
+
+    let d2 = daemon.clone();
+    let l2 = limiter.clone();
+    let b2 = start_barrier.clone();
+    let create_thread = std::thread::spawn(move || {
+        b2.wait();
+        let resp = send_req(
+            &d2,
+            Caller::Uid(1001),
+            &l2,
+            &Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Other".into(),
+                    websites: vec!["news.ycombinator.com".into()],
+                    lock: LockKind::Password,
+                    ..Default::default()
+                },
+                password: Some("another-pass".into()),
+            },
+        );
+        assert!(resp.ok, "{:?}", resp.error);
+    });
+
+    let d3 = daemon.clone();
+    let l3 = limiter.clone();
+    let done3 = done.clone();
+    let poll_thread = std::thread::spawn(move || {
+        start_barrier.wait();
+        let mut status_latencies = Vec::new();
+        while !done3.load(Ordering::Acquire) || status_latencies.len() < 20 {
+            let t0 = Instant::now();
+            let resp = send_req(
+                &d3,
+                Caller::Admin,
+                &l3,
+                &Request::Status {
+                    known_config_version: None,
+                },
+            );
+            let elapsed = t0.elapsed();
+            assert!(resp.ok);
+            status_latencies.push(elapsed);
+
+            assert!(send_req(&d3, Caller::Admin, &l3, &Request::Ping).ok);
+            assert!(send_req(&d3, Caller::Admin, &l3, &Request::Events { since: 0 }).ok);
+            assert!(send_req(&d3, Caller::Admin, &l3, &Request::Stats { days: 7 }).ok);
+        }
+        status_latencies
+    });
+
+    unlock_thread.join().unwrap();
+    create_thread.join().unwrap();
+    done.store(true, Ordering::Release);
+    let mut latencies = poll_thread.join().unwrap();
+    latencies.sort();
+    let p99_idx = ((latencies.len() * 99) / 100).min(latencies.len() - 1);
+    let p99 = latencies[p99_idx];
+    assert!(
+        p99 < Duration::from_millis(5),
+        "Status p99 latency {p99:?} exceeded 5 ms across {} samples",
+        latencies.len()
+    );
+}
+
+#[test]
+fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
+    use std::sync::Barrier;
+
+    use deepwork_core::model::{BlockConfig, LockKind};
+    use deepwork_core::protocol::Capabilities;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let limiter = Arc::new(HashRateLimiter::new(10, Duration::from_secs(1)));
+
+    let create = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::CreateBlock {
+            config: BlockConfig {
+                name: "Locked".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Password,
+                ..Default::default()
+            },
+            password: Some("right-password".into()),
+        },
+    );
+    let id = create.data.as_str().unwrap().to_string();
+    assert!(
+        send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+        )
+        .ok
+    );
+
+    // 4 wrong guesses leave 1 free guess before exponential backoff activates.
+    for _ in 0..4 {
+        let r = send_req(
+            &daemon,
+            Caller::Uid(1000),
+            &limiter,
+            &Request::Unlock {
+                id: id.clone(),
+                response: "wrong".into(),
+            },
+        );
+        assert_eq!(r.error.as_deref(), Some("Wrong password"));
+    }
+
+    // 6 simultaneous wrong guesses race on the 5th attempt: only one may run
+    // PBKDF2 and trigger the 5-second backoff; the others are rejected immediately.
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let d = daemon.clone();
+        let l = limiter.clone();
+        let b = barrier.clone();
+        let id = id.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            send_req(
+                &d,
+                Caller::Uid(1000),
+                &l,
+                &Request::Unlock {
+                    id,
+                    response: "wrong".into(),
+                },
+            )
+        }));
+    }
+    let mut backoff_triggered = 0;
+    let mut in_progress_rejected = 0;
+    for h in handles {
+        let r = h.join().unwrap();
+        assert!(!r.ok);
+        let msg = r.error.unwrap_or_default();
+        if msg.contains("Try again in 5 seconds") {
+            backoff_triggered += 1;
+        } else if msg.contains("already in progress") || msg.contains("Too many wrong passwords") {
+            in_progress_rejected += 1;
+        } else {
+            panic!("unexpected unlock error: {msg}");
+        }
+    }
+    assert_eq!(backoff_triggered, 1);
+    assert_eq!(in_progress_rejected, 5);
+
+    // Even the right password is now blocked by backoff.
+    let r = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::Unlock {
+            id,
+            response: "right-password".into(),
+        },
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many wrong passwords")
+    );
+}
+
+#[test]
+fn password_create_update_and_unlock_over_ipc() {
+    use deepwork_core::model::{BlockConfig, LockKind};
+    use deepwork_core::protocol::Capabilities;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let limiter = HashRateLimiter::new(10, Duration::from_secs(1));
+
+    let cfg = BlockConfig {
+        name: "PwBlock".into(),
+        websites: vec!["example.com".into()],
+        lock: LockKind::Password,
+        ..Default::default()
+    };
+    let created = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::CreateBlock {
+            config: cfg.clone(),
+            password: Some("pass-v1".into()),
+        },
+    );
+    assert!(created.ok);
+    let id = created.data.as_str().unwrap().to_string();
+
+    // Update password while unlocked.
+    let updated = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::UpdateBlock {
+            id: id.clone(),
+            config: cfg.clone(),
+            password: Some("pass-v2".into()),
+        },
+    );
+    assert!(updated.ok, "{:?}", updated.error);
+
+    // Invalid update (unknown block) discards pre-hashed password cleanly.
+    let missing = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::UpdateBlock {
+            id: "does-not-exist".into(),
+            config: cfg,
+            password: Some("unused".into()),
+        },
+    );
+    assert!(!missing.ok);
+
+    // Start block: old password fails, new password unlocks.
+    assert!(
+        send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+        )
+        .ok
+    );
+    assert!(
+        !send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::Unlock {
+                id: id.clone(),
+                response: "pass-v1".into(),
+            },
+        )
+        .ok
+    );
+    assert!(
+        send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::Unlock {
+                id,
+                response: "pass-v2".into(),
+            },
+        )
+        .ok
+    );
 }
