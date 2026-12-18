@@ -15,13 +15,19 @@ const PREFIXES: &[&str] = &[
 /// rest only `www.`, to keep the hosts file a reasonable size.
 const FULL_EXPANSION_LIMIT: usize = 2000;
 
+/// Defensive cap on how many domains from `domains` are expanded into the
+/// hosts file, matching the daemon's global website limit.
+pub const MAX_HOSTS_DOMAINS: usize = crate::state::MAX_TOTAL_WEBSITES;
+
 /// The host names for `domains`, which come most important first (see
-/// [`crate::state::Plan::priority`]): the first [`FULL_EXPANSION_LIMIT`] get
-/// every common subdomain. Domains added later go to the back, so they can't
-/// take subdomains away from domains that were blocked already.
+/// [`crate::state::Plan::priority`]): at most [`MAX_HOSTS_DOMAINS`] domains
+/// are expanded, and the first [`FULL_EXPANSION_LIMIT`] get every common
+/// subdomain. Domains added later go to the back, so they can't take
+/// subdomains away from domains that were blocked already.
 pub fn expand(domains: &[String]) -> BTreeSet<String> {
     domains
         .iter()
+        .take(MAX_HOSTS_DOMAINS)
         .enumerate()
         .flat_map(|(i, d)| {
             let prefixes = if i < FULL_EXPANSION_LIMIT {
