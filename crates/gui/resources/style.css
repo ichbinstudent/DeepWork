@@ -164,3 +164,11 @@
   font-feature-settings: "tnum";
   letter-spacing: -0.02em;
 }
+
+/* ---------- inline form validation errors ---------- */
+.form-error {
+  color: var(--error-color);
+  margin-top: 6px;
+  margin-bottom: 2px;
+}
+

@@ -14,8 +14,8 @@ use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
-    decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill, rebuild_listbox,
-    set_accessible_name, set_control_name, set_row_key, text_button,
+    FormError, decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill,
+    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
@@ -723,11 +723,17 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             "Password"
         })
         .build();
+    let password_error = FormError::new(&password);
+    password_error.clear_on_changed(&password);
     let sync_lock_rows = {
-        let (random_len, password) = (random_len.clone(), password.clone());
+        let (random_len, password, password_error) =
+            (random_len.clone(), password.clone(), password_error.clone());
         move |k: LockKind| {
             random_len.set_visible(k == LockKind::Random);
             password.set_visible(k == LockKind::Password);
+            if k != LockKind::Password {
+                password_error.clear();
+            }
         }
     };
     let hardcore_row = adw::ActionRow::builder()
@@ -779,6 +785,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
     set_accessible_name(&cal, "Protect until date");
+    let protect_error = FormError::new(&cal);
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
@@ -802,9 +809,14 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .build();
     pop_box.append(&cal);
     pop_box.append(&cal_status);
+    pop_box.append(protect_error.widget());
     pop_box.append(&actions);
     let pop = gtk::Popover::builder().child(&pop_box).build();
     pop.set_default_widget(Some(&apply));
+    {
+        let protect_error = protect_error.clone();
+        pop.connect_closed(move |_| protect_error.clear());
+    }
     let date_btn = gtk::MenuButton::builder()
         .icon_name("x-office-calendar-symbolic")
         .tooltip_text("Choose protect-until date")
@@ -816,33 +828,40 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);
     let sync_calendar_status = {
-        let (ed, cal, cal_status, apply) =
-            (ed.clone(), cal.clone(), cal_status.clone(), apply.clone());
+        let (ed, cal, cal_status, protect_error, apply) = (
+            ed.clone(),
+            cal.clone(),
+            cal_status.clone(),
+            protect_error.clone(),
+            apply.clone(),
+        );
         move || {
             let ts = end_of_day(&cal.date());
             let lock = ed.draft.borrow().config.lock;
             match validate_protect_date(ts, deepwork_core::now(), lock) {
                 Ok(()) => {
+                    protect_error.clear();
                     cal_status.set_label(&format!("Protect until {}", format_time(ts)));
-                    cal_status.remove_css_class("error");
-                    cal_status.add_css_class("dim-label");
+                    cal_status.set_visible(true);
                     apply.set_sensitive(true);
                 }
                 Err(msg) => {
-                    cal_status.set_label(msg);
-                    cal_status.remove_css_class("dim-label");
-                    cal_status.add_css_class("error");
+                    cal_status.set_visible(false);
+                    if !protect_error.is_showing(msg) {
+                        protect_error.set(msg);
+                    }
                     apply.set_sensitive(false);
                 }
             }
         }
     };
     let commit_protect_date = {
-        let (ed, cal, set_sub, pop, sync_status) = (
+        let (ed, cal, set_sub, pop, protect_error, sync_status) = (
             ed.clone(),
             cal.clone(),
             set_protect_subtitle.clone(),
             pop.clone(),
+            protect_error.clone(),
             sync_calendar_status.clone(),
         );
         move || {
@@ -852,6 +871,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                 sync_status();
                 return;
             }
+            protect_error.clear();
             ed.draft.borrow_mut().config.protect_until = ts;
             set_sub(ts);
             pop.popdown();
@@ -911,8 +931,13 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         });
     }
     {
-        let (ed, set_sub) = (ed.clone(), set_protect_subtitle.clone());
+        let (ed, set_sub, protect_error) = (
+            ed.clone(),
+            set_protect_subtitle.clone(),
+            protect_error.clone(),
+        );
         clear.connect_clicked(move |_| {
+            protect_error.clear();
             ed.draft.borrow_mut().config.protect_until = 0.0;
             set_sub(0.0);
             pop.popdown();
@@ -961,6 +986,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     lock_group.add(&password);
 
     lock_group.add(&protect_row);
+    lock_group.add(password_error.widget());
     prefs.add(&lock_group);
 
     // ------------------------------------------------------------- breaks
@@ -1099,14 +1125,15 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .child(&tv)
         .build();
     {
-        let ed = ed.clone();
+        let (ed, password_error) = (ed.clone(), password_error.clone());
         save.connect_clicked(move |btn| {
             let cfg = ed.draft.borrow().config.clone();
             if cfg.lock == LockKind::Password && password.text().is_empty() && !has_password {
-                ed.ctx.toast("Enter a password for the password lock");
+                password_error.set("Enter a password for the password lock");
                 password.grab_focus();
                 return;
             }
+            password_error.clear();
             let pw = Some(password.text().to_string()).filter(|p| !p.is_empty());
             let id_opt = ed.id.clone();
             let is_edit = id_opt.is_some();

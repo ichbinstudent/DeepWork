@@ -14,7 +14,9 @@ use crate::announce::{
     count_search_matches, format_duration_announcement, format_search_announcement,
 };
 use crate::apps::{self, AppEntry};
-use crate::util::{WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by};
+use crate::util::{
+    FormError, WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by,
+};
 use crate::window::Ctx;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -360,13 +362,17 @@ fn after_unlock(ctx: &Rc<Ctx>, id: &str, name: &str) {
 }
 
 /// Find the `GtkText` inside an entry so we can intercept pastes.
-fn block_paste(entry: &impl IsA<gtk::Widget>) {
+fn block_paste(entry: &impl IsA<gtk::Widget>, on_paste: Rc<dyn Fn()>) {
     let mut child = entry.first_child();
     while let Some(c) = child {
         if let Ok(text) = c.clone().downcast::<gtk::Text>() {
-            text.connect_paste_clipboard(|t| t.stop_signal_emission_by_name("paste-clipboard"));
+            let on_paste = on_paste.clone();
+            text.connect_paste_clipboard(move |t| {
+                t.stop_signal_emission_by_name("paste-clipboard");
+                on_paste();
+            });
         } else {
-            block_paste(&c);
+            block_paste(&c, on_paste.clone());
         }
         child = c.next_sibling();
     }
@@ -466,8 +472,21 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     let entry = gtk::Entry::builder().placeholder_text("Type here…").build();
     set_accessible_name(&entry, "Challenge text");
     entry.add_css_class("monospace");
-    block_paste(&entry);
+    let entry_error = FormError::new(&entry);
+    const PASTE_DISABLED_MSG: &str = "Pasting is disabled. Type one character at a time.";
+    {
+        let entry_ref = entry.clone();
+        let entry_error = entry_error.clone();
+        block_paste(
+            &entry,
+            Rc::new(move || {
+                entry_ref.error_bell();
+                entry_error.set(PASTE_DISABLED_MSG);
+            }),
+        );
+    }
     content.append(&entry);
+    content.append(entry_error.widget());
     let progress = gtk::Label::builder()
         .xalign(1.0)
         .css_classes(["muted-text", "numeric", "caption"])
@@ -500,13 +519,14 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
             let guard = Rc::new(Cell::new(false));
             let in_flight = Rc::new(Cell::new(false));
             {
-                let (challenge, go, progress, last, guard, in_flight) = (
+                let (challenge, go, progress, last, guard, in_flight, entry_error) = (
                     challenge.clone(),
                     go.clone(),
                     progress.clone(),
                     last.clone(),
                     guard.clone(),
                     in_flight.clone(),
+                    entry_error.clone(),
                 );
                 entry.connect_changed(move |e| {
                     if guard.get() {
@@ -520,6 +540,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         e.set_position(-1);
                         guard.set(false);
                         e.error_bell();
+                        entry_error.set(PASTE_DISABLED_MSG);
                         return;
                     }
                     *last.borrow_mut() = text.clone();
@@ -532,19 +553,26 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         "{correct} / {} correct",
                         challenge.chars().count()
                     ));
-                    if text.len() > correct {
-                        e.add_css_class("error");
+                    if text.chars().count() > correct {
+                        let msg = format!(
+                            "Character {} doesn't match the challenge text.",
+                            correct + 1
+                        );
+                        if !entry_error.is_showing(&msg) {
+                            entry_error.set(&msg);
+                        }
                     } else {
-                        e.remove_css_class("error");
+                        entry_error.clear();
                     }
                     go.set_sensitive(!in_flight.get() && text == challenge);
                 });
             }
             let submit = {
-                let (ctx, dialog, entry, go, id, name, challenge, in_flight) = (
+                let (ctx, dialog, entry, entry_error, go, id, name, challenge, in_flight) = (
                     ctx2.clone(),
                     dialog.clone(),
                     entry.clone(),
+                    entry_error.clone(),
                     go.clone(),
                     id.clone(),
                     name.clone(),
@@ -563,6 +591,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         ctx2,
                         dialog,
                         entry,
+                        entry_error,
                         go,
                         id_rpc,
                         id_done,
@@ -574,6 +603,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         ctx.clone(),
                         dialog.clone(),
                         entry.clone(),
+                        entry_error.clone(),
                         go.clone(),
                         id.clone(),
                         id.clone(),
@@ -582,17 +612,22 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         in_flight.clone(),
                         then.clone(),
                     );
-                    ctx.act(
+                    ctx.store.run_and_refresh(
                         move |c| c.unlock(&id_rpc, &response),
                         move |res| {
                             in_flight.set(false);
-                            if res.is_some() {
-                                dialog.close();
-                                then();
-                                after_unlock(&ctx2, &id_done, &name);
-                            } else {
-                                entry.set_sensitive(true);
-                                go.set_sensitive(entry.text().as_str() == challenge.as_str());
+                            match res {
+                                Ok(_) => {
+                                    entry_error.clear();
+                                    dialog.close();
+                                    then();
+                                    after_unlock(&ctx2, &id_done, &name);
+                                }
+                                Err(e) => {
+                                    entry.set_sensitive(true);
+                                    go.set_sensitive(entry.text().as_str() == challenge.as_str());
+                                    entry_error.set(&e.to_string());
+                                }
                             }
                         },
                     );
@@ -629,18 +664,22 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
             .build(),
     );
     let pw = adw::PasswordEntryRow::builder().title("Password").build();
+    let pw_error = FormError::new(&pw);
+    pw_error.clear_on_changed(&pw);
     let group = adw::PreferencesGroup::new();
     group.add(&pw);
+    group.add(pw_error.widget());
     content.append(&group);
     let go = big_button("Unlock", "destructive-action");
     content.append(&go);
     let dialog = dialog_shell("Unlock", 420, &content);
     let in_flight = Rc::new(Cell::new(false));
     let submit = {
-        let (ctx, dialog, pw, go, id, name, in_flight) = (
+        let (ctx, dialog, pw, pw_error, go, id, name, in_flight) = (
             ctx.clone(),
             dialog.clone(),
             pw.clone(),
+            pw_error.clone(),
             go.clone(),
             block.id.clone(),
             block.config.name.clone(),
@@ -654,10 +693,11 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
             go.set_sensitive(false);
             pw.set_sensitive(false);
             let text = pw.text().to_string();
-            let (ctx2, dialog, pw, go, id_rpc, id_done, name, in_flight, then) = (
+            let (ctx2, dialog, pw, pw_error, go, id_rpc, id_done, name, in_flight, then) = (
                 ctx.clone(),
                 dialog.clone(),
                 pw.clone(),
+                pw_error.clone(),
                 go.clone(),
                 id.clone(),
                 id.clone(),
@@ -665,19 +705,23 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 in_flight.clone(),
                 then.clone(),
             );
-            ctx.act(
+            ctx.store.run_and_refresh(
                 move |c| c.unlock(&id_rpc, &text),
                 move |res| {
                     in_flight.set(false);
-                    if res.is_some() {
-                        dialog.close();
-                        then();
-                        after_unlock(&ctx2, &id_done, &name);
-                    } else {
-                        pw.set_sensitive(true);
-                        go.set_sensitive(true);
-                        pw.add_css_class("error");
-                        pw.grab_focus();
+                    match res {
+                        Ok(_) => {
+                            pw_error.clear();
+                            dialog.close();
+                            then();
+                            after_unlock(&ctx2, &id_done, &name);
+                        }
+                        Err(e) => {
+                            pw.set_sensitive(true);
+                            go.set_sensitive(true);
+                            pw_error.set(&e.to_string());
+                            pw.grab_focus();
+                        }
                     }
                 },
             );

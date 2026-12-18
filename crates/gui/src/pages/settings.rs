@@ -6,7 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::Settings;
 
-use crate::util::{rebuild_listbox, set_row_key};
+use crate::util::{FormError, rebuild_listbox, set_row_key};
 use crate::window::Ctx;
 
 /// What DeepWork can't stop on this OS.
@@ -83,9 +83,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     status.add_css_class("property");
     let status_icon = gtk::Image::new();
     status.add_prefix(&status_icon);
+    let settings_error = FormError::unbound();
     group.add(&doh);
     group.add(&filter);
     group.add(&status);
+    group.add(settings_error.widget());
     content.append(&group);
 
     // Only shown while a hardcore block runs.
@@ -120,17 +122,19 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let syncing = Rc::new(Cell::new(false));
     let in_flight = Rc::new(Cell::new(false));
     let send = {
-        let (ctx, doh, filter, syncing, in_flight) = (
+        let (ctx, doh, filter, syncing, in_flight, settings_error) = (
             ctx.clone(),
             doh.clone(),
             filter.clone(),
             syncing.clone(),
             in_flight.clone(),
+            settings_error.clone(),
         );
-        move || {
+        move |target: &adw::SwitchRow| {
             if syncing.get() || in_flight.get() {
                 return;
             }
+            settings_error.clear();
             in_flight.set(true);
             doh.set_sensitive(false);
             filter.set_sensitive(false);
@@ -138,16 +142,18 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 block_doh: doh.is_active(),
                 https_filter: filter.is_active(),
             };
-            let (ctx2, doh, filter, syncing, in_flight) = (
+            let (ctx2, doh, filter, syncing, in_flight, settings_error, target) = (
                 ctx.clone(),
                 doh.clone(),
                 filter.clone(),
                 syncing.clone(),
                 in_flight.clone(),
+                settings_error.clone(),
+                target.clone(),
             );
-            ctx.act(
+            ctx.store.run_and_refresh(
                 move |c| c.set_settings(settings),
-                move |_| {
+                move |res| {
                     in_flight.set(false);
                     let caps = ctx2.store.capabilities();
                     doh.set_sensitive(caps.encrypted_dns);
@@ -159,15 +165,18 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         filter.set_active(s.settings.https_filter);
                         syncing.set(false);
                     }
+                    if let Err(e) = res {
+                        settings_error.set_for(&target, &e.to_string());
+                    }
                 },
             );
         }
     };
     {
         let send = send.clone();
-        doh.connect_active_notify(move |_| send());
+        doh.connect_active_notify(move |row| send(row));
     }
-    filter.connect_active_notify(move |_| send());
+    filter.connect_active_notify(move |row| send(row));
 
     let prev_warnings: RefCell<Option<Vec<String>>> = RefCell::new(None);
     let update = {
