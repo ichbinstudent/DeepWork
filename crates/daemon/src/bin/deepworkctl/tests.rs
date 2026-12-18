@@ -15,6 +15,16 @@ fn add_arguments() {
     assert_eq!(cfg.lock, LockKind::Strict);
     assert_eq!(cfg.lists, ["social"]);
     assert_eq!(cfg.websites, ["reddit.com"]);
+    assert_eq!(
+        parse_add("DefaultLock", &["example.com"]).unwrap().lock,
+        LockKind::Random
+    );
+    assert_eq!(
+        parse_add("Unlocked", &["--lock", "none", "example.com"])
+            .unwrap()
+            .lock,
+        LockKind::None
+    );
     assert!(parse_add("x", &[]).is_err());
     assert!(parse_add("x", &["list:nope"]).is_err());
     assert_eq!(parse_add("x", &["@chat"]).unwrap().lists, ["chat"]);
