@@ -71,44 +71,52 @@ foreach ($p in $programs) {
 # (the .pfx file, base64) and WINDOWS_SIGN_PASSWORD (repository secrets).
 # Signs our programs here, and the installer and uninstaller through ISCC.
 $sign = $null
-if ($env:WINDOWS_SIGN_PFX) {
-    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
-        Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
-    if (-not $signtool) { throw 'signtool.exe not found' }
-    $pfx = Join-Path $env:RUNNER_TEMP 'deepwork-sign.pfx'
-    [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX))
-    $sign = @('sign', '/f', $pfx, '/p', $env:WINDOWS_SIGN_PASSWORD, '/fd', 'sha256',
-        '/tr', 'http://timestamp.digicert.com', '/td', 'sha256', '/d', 'DeepWork')
-    foreach ($p in $programs) {
-        & $signtool @sign (Join-Path $stage $p.File)
-        if ($LASTEXITCODE -ne 0) { throw "signing $($p.File) failed" }
+$pfx = $null
+$wrapper = $null
+try {
+    if ($env:WINDOWS_SIGN_PFX) {
+        $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+        if (-not $signtool) { throw 'signtool.exe not found' }
+        $pfx = Join-Path $env:RUNNER_TEMP 'deepwork-sign.pfx'
+        [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX))
+        $sign = @('sign', '/f', $pfx, '/p', $env:WINDOWS_SIGN_PASSWORD, '/fd', 'sha256',
+            '/tr', 'http://timestamp.digicert.com', '/td', 'sha256', '/d', 'DeepWork')
+        foreach ($p in $programs) {
+            & $signtool @sign (Join-Path $stage $p.File)
+            if ($LASTEXITCODE -ne 0) { throw "signing $($p.File) failed" }
+        }
+    } else {
+        Write-Host 'Not signing: no certificate configured (WINDOWS_SIGN_PFX).'
     }
-} else {
-    Write-Host 'Not signing: no certificate configured (WINDOWS_SIGN_PFX).'
-}
 
-# Licenses of the Rust crates (the MSYS2 ones came with the app bundle).
-python .github/scripts/third_party_notices.py (Join-Path $stage 'THIRD-PARTY-NOTICES.txt')
-if ($LASTEXITCODE -ne 0) { throw 'third_party_notices.py failed' }
+    # Licenses of the Rust crates (the MSYS2 ones came with the app bundle).
+    python .github/scripts/third_party_notices.py (Join-Path $stage 'THIRD-PARTY-NOTICES.txt')
+    if ($LASTEXITCODE -ne 0) { throw 'third_party_notices.py failed' }
 
-New-Item -ItemType Directory -Force $Out | Out-Null
-$outDir = (Resolve-Path $Out).Path
-$isccArgs = @('/Q', "/DVersion=$version", "/DArch=$Arch", "/DSource=$stage", "/DOutput=$outDir")
-if ($Fast) { $isccArgs += '/DFast' }
-if ($sign) {
-    # ISCC runs this for the installer and the uninstaller ($f is the file).
-    # A wrapper in a path without spaces, so the command needs no quoting.
-    $wrapper = Join-Path $env:RUNNER_TEMP 'deepwork-sign.cmd'
-    # The password comes from the environment, not the file.
-    $cmdArgs = $sign | ForEach-Object {
-        if ($_ -eq $env:WINDOWS_SIGN_PASSWORD) { '"%WINDOWS_SIGN_PASSWORD%"' }
-        elseif ($_ -match ' ') { "`"$_`"" } else { $_ }
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    $outDir = (Resolve-Path $Out).Path
+    $isccArgs = @('/Q', "/DVersion=$version", "/DArch=$Arch", "/DSource=$stage", "/DOutput=$outDir")
+    if ($Fast) { $isccArgs += '/DFast' }
+    if ($sign) {
+        # ISCC runs this for the installer and the uninstaller ($f is the file).
+        # A wrapper in a path without spaces, so the command needs no quoting.
+        $wrapper = Join-Path $env:RUNNER_TEMP 'deepwork-sign.cmd'
+        # The password comes from the environment, not the file.
+        $cmdArgs = $sign | ForEach-Object {
+            if ($_ -eq $env:WINDOWS_SIGN_PASSWORD) { '"%WINDOWS_SIGN_PASSWORD%"' }
+            elseif ($_ -match ' ') { "`"$_`"" } else { $_ }
+        }
+        Set-Content -Encoding ascii $wrapper "@`"$signtool`" $($cmdArgs -join ' ') %*"
+        $isccArgs += @('/DSign', "/Ssigntool=$wrapper `$f")
     }
-    Set-Content -Encoding ascii $wrapper "@`"$signtool`" $($cmdArgs -join ' ') %*"
-    $isccArgs += @('/DSign', "/Ssigntool=$wrapper `$f")
+    & $iscc @isccArgs windows\deepwork.iss
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+} finally {
+    if ($pfx) { Remove-Item -Force $pfx -ErrorAction SilentlyContinue }
+    if ($wrapper) { Remove-Item -Force $wrapper -ErrorAction SilentlyContinue }
+    Remove-Item Env:WINDOWS_SIGN_PFX, Env:WINDOWS_SIGN_PASSWORD -ErrorAction SilentlyContinue
 }
-& $iscc @isccArgs windows\deepwork.iss
-if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 
 # Debug information, published next to the installer: PDBs of the service
 # and command line, and the app's DWARF file.

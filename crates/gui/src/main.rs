@@ -3,6 +3,7 @@
 // No console window behind the app on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod a11y;
 mod apps;
 mod dialogs;
 mod editor;
@@ -175,7 +176,6 @@ fn main() -> glib::ExitCode {
     platform::windows::set_app_id();
     #[cfg(windows)]
     platform::windows::fine_timer();
-    #[cfg(windows)]
     platform::apps::preload();
     // One copy per user: a second one shows the first one's window instead.
     #[cfg(windows)]

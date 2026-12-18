@@ -7,6 +7,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 use gtk::gio;
 
+use crate::a11y;
 use crate::pages;
 use crate::store::Store;
 
@@ -99,6 +100,29 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
     b.append(&gtk::Image::from_icon_name(item.icon));
     b.append(&gtk::Label::builder().label(item.title).xalign(0.0).build());
     gtk::ListBoxRow::builder().child(&b).name(item.name).build()
+}
+
+fn navigate_to(
+    list: &gtk::ListBox,
+    stack: &gtk::Stack,
+    content: &adw::NavigationPage,
+    split: &adw::NavigationSplitView,
+    name: &str,
+) {
+    let Some(item) = NAV.iter().find(|i| i.name == name) else {
+        return;
+    };
+    let mut i = 0;
+    while let Some(row) = list.row_at_index(i) {
+        if row.widget_name() == item.name {
+            list.select_row(Some(&row));
+            break;
+        }
+        i += 1;
+    }
+    stack.set_visible_child_name(item.name);
+    content.set_title(item.title);
+    split.set_show_content(true);
 }
 
 #[cfg(not(windows))]
@@ -228,6 +252,7 @@ pub fn build(
 
     // ---------------------------------------------------------------- sidebar
     let list = gtk::ListBox::new();
+    list.set_activate_on_single_click(true);
     list.add_css_class("navigation-sidebar");
     for item in NAV {
         list.append(&sidebar_row(item));
@@ -235,7 +260,7 @@ pub fn build(
     let service_dot = gtk::Box::builder().valign(gtk::Align::Center).build();
     service_dot.add_css_class("status-dot");
     let service_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
-    let service = gtk::Box::builder().spacing(10).build();
+    let service = a11y::status_region(10, "Service status");
     service.add_css_class("service-status");
     service.append(&service_dot);
     service.append(&service_label);
@@ -256,7 +281,7 @@ pub fn build(
         .child(&list)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    side_box.append(&scroller);
+    side_box.append(&a11y::navigation_landmark(&scroller, "Primary navigation"));
     side_box.append(&service);
     let side_tv = adw::ToolbarView::new();
     side_tv.add_top_bar(&side_header);
@@ -278,29 +303,20 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
-        list.connect_row_selected(move |_, row| {
-            let Some(row) = row else { return };
-            let name = row.widget_name();
-            if let Some(item) = NAV.iter().find(|i| i.name == name.as_str()) {
-                stack.set_visible_child_name(item.name);
-                content.set_title(item.title);
-                split.set_show_content(true);
-            }
+        list.connect_row_activated(move |list, row| {
+            navigate_to(list, &stack, &content, &split, row.widget_name().as_str());
         });
     }
     {
         let list = list.clone();
+        let stack = stack.clone();
+        let content = content.clone();
+        let split = split.clone();
         *ctx.go_to.borrow_mut() = Some(Box::new(move |name: &str| {
-            let mut i = 0;
-            while let Some(row) = list.row_at_index(i) {
-                if row.widget_name() == name {
-                    list.select_row(Some(&row));
-                }
-                i += 1;
-            }
+            navigate_to(&list, &stack, &content, &split, name);
         }));
     }
-    list.select_row(list.row_at_index(0).as_ref());
+    navigate_to(&list, &stack, &content, &split, NAV[0].name);
 
     // ---------------------------------------------------------------- online / offline
     let top = gtk::Stack::builder()
@@ -425,17 +441,16 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
             (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b),
             (Ok("unlock"), Some(b)) => crate::dialogs::unlock(&ctx2, &b),
             (Ok("apps"), _) => {
-                for (kind, apps) in [
-                    ("installed", crate::apps::installed()),
-                    ("running", crate::apps::running()),
-                ] {
+                let installed = crate::apps::installed();
+                let running = crate::apps::running(&installed);
+                for (kind, apps) in [("installed", &installed), ("running", &running)] {
                     let list: Vec<String> = apps
                         .iter()
                         .map(|a| format!("{} [{}]", a.name, a.detail))
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
-                crate::dialogs::choose_app(&ctx2, |_| {});
+                crate::dialogs::choose_app(&ctx2, &installed, |_| {});
             }
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})

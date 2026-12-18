@@ -9,8 +9,9 @@ use deepwork_core::DAY_NAMES;
 use deepwork_core::model::{DAY, today_key};
 use deepwork_core::protocol::Stats;
 
-use crate::util::{clear_listbox, pill, short_duration, signature};
-use crate::widgets::a11y;
+use crate::a11y;
+use crate::util::{clear_listbox, plural, short_duration, signature};
+use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
 
@@ -19,23 +20,7 @@ struct Tile {
 }
 
 fn tile(label: &str) -> (gtk::Box, Tile) {
-    let b = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .build();
-    b.add_css_class("stat-tile");
-    let value = gtk::Label::builder()
-        .xalign(0.0)
-        .css_classes(["stat-value"])
-        .build();
-    let l = gtk::Label::builder()
-        .label(label)
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["stat-label"])
-        .build();
-    b.append(&l);
-    b.append(&value);
+    let (b, value) = a11y::stat_tile(label);
     (b, Tile { value })
 }
 
@@ -109,12 +94,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .spacing(12)
         .build();
     chart_card.add_css_class("chart-card");
-    let chart_heading = gtk::Label::builder()
-        .label("Focus time, last 14 days")
-        .xalign(0.0)
-        .css_classes(["heading"])
-        .build();
-    a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
+    let chart_heading = a11y::heading_label("Focus time, last 14 days", 2, "heading");
+    chart_heading.set_xalign(0.0);
+    a11y::label_container(&chart_card, gtk::AccessibleRole::Group, &chart_heading);
+    widget_a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
     chart_card.append(&chart_heading);
     chart_card.append(&chart.area);
 
@@ -123,13 +106,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .margin_top(8)
         .build();
     table_list.add_css_class("boxed-list");
-    a11y::set_label(&table_list, "Daily focus time, last 14 days");
+    widget_a11y::set_label(&table_list, "Daily focus time, last 14 days");
     let table_expander = gtk::Expander::builder()
         .label("Daily focus data (14 days)")
         .expanded(false)
         .child(&table_list)
         .build();
-    a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
+    widget_a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
     chart_card.append(&table_expander);
     content.append(&chart_card);
 
@@ -228,7 +211,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 let row = adw::ActionRow::builder()
                     .title(gtk::glib::markup_escape_text(app).as_str())
                     .build();
-                row.add_suffix(&pill(&n.to_string(), ""));
+                row.add_suffix(&a11y::labeled_pill(
+                    &n.to_string(),
+                    "",
+                    &format!("Blocked {}", plural(*n as usize, "time", "times")),
+                ));
                 top_list.append(&row);
             }
             top.set_visible(!apps.is_empty());
