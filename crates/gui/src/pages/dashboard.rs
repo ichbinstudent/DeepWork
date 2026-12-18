@@ -107,7 +107,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         let (ctx, id) = (ctx.clone(), b.id.clone());
         more.connect_clicked(move |_| {
             if let Some(b) = ctx.store.block(&id) {
-                dialogs::start(&ctx, &b);
+                dialogs::start(&ctx, &b, None);
             }
         });
     }
@@ -187,7 +187,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
     set_control_name(&start, "start");
     {
         let (ctx, b) = (ctx.clone(), b.clone());
-        start.connect_clicked(move |_| dialogs::start(&ctx, &b));
+        start.connect_clicked(move |_| dialogs::start(&ctx, &b, None));
     }
     row.add_suffix(&start);
     let (ctx, b) = (ctx.clone(), b.clone());
@@ -263,7 +263,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         start_btn.connect_clicked(move |_| {
             let id = ids.borrow().get(dd.selected() as usize).cloned();
             if let Some(b) = id.and_then(|id| ctx.store.block(&id)) {
-                dialogs::start(&ctx, &b);
+                dialogs::start(&ctx, &b, None);
             }
         });
     }
