@@ -16,16 +16,35 @@ fi
 PURGE=0
 [[ "${1:-}" == "--purge" ]] && PURGE=1
 
-if command -v deepworkctl >/dev/null && deepworkctl locked 2>/dev/null; then
+if [[ ! -x "$BINDIR/deepworkctl" ]]; then
+    echo "Cannot verify lock state: $BINDIR/deepworkctl was not found. Aborting uninstall." >&2
+    exit 1
+fi
+
+lock_rc=0
+"$BINDIR/deepworkctl" locked 2>/dev/null || lock_rc=$?
+if [[ $lock_rc -eq 0 ]]; then
     echo "A block is locked or a freeze is running. Uninstall again when it's over." >&2
-    deepworkctl status || true
+    "$BINDIR/deepworkctl" status || true
+    exit 1
+elif [[ $lock_rc -ne 1 ]]; then
+    echo "Cannot reach the DeepWork service to verify lock state (exit $lock_rc). Start deepwork.service and try again." >&2
     exit 1
 fi
 
 pkill -x deepwork 2>/dev/null || true
-$SUDO systemctl disable --now deepwork.service 2>/dev/null || true
-# Remove our /etc/hosts section and browser policies.
-$SUDO "$BINDIR/deepwork-daemon" --cleanup || true
+if [[ -d /run/systemd/system ]]; then
+    $SUDO systemctl stop deepwork.service 2>/dev/null || true
+    # Remove our /etc/hosts section and browser policies.
+    if ! $SUDO "$BINDIR/deepwork-daemon" --cleanup; then
+        $SUDO systemctl start deepwork.service 2>/dev/null || true
+        exit 1
+    fi
+    $SUDO systemctl disable deepwork.service 2>/dev/null || true
+else
+    # Remove our /etc/hosts section and browser policies.
+    $SUDO "$BINDIR/deepwork-daemon" --cleanup
+fi
 
 $SUDO rm -f "$BINDIR/deepwork" "$BINDIR/deepwork-daemon" "$BINDIR/deepworkctl" \
     "$DATADIR/applications/io.github.ichbinstudent.DeepWork.desktop" \

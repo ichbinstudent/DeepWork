@@ -295,10 +295,18 @@ begin
 end;
 
 function InitializeUninstall: Boolean;
+var
+  Code: Integer;
 begin
-  Result := True;
-  if Run(ExpandConstant('{app}\deepworkctl.exe'), 'locked') = 0 then begin
+  Code := Run(ExpandConstant('{app}\deepworkctl.exe'), 'locked');
+  if Code = 1 then begin
+    Result := True;
+  end else if Code = 0 then begin
     SuppressibleMsgBox('A block is locked, or the computer is frozen. DeepWork can be uninstalled once it has ended.',
+      mbError, MB_OK, IDOK);
+    Result := False;
+  end else begin
+    SuppressibleMsgBox('Cannot reach the DeepWork service to verify lock state. Start the DeepWork service and try again.',
       mbError, MB_OK, IDOK);
     Result := False;
   end;
@@ -311,9 +319,18 @@ begin
   App := ExpandConstant('{app}');
   if CurUninstallStep = usUninstall then begin
     StopDeepWork;
-    Sys('sc.exe', 'delete ' + ServiceName);
     { Take the blocks out of the hosts file and the browsers. }
-    Run(App + '\deepwork-daemon.exe', '--cleanup');
+    if Run(App + '\deepwork-daemon.exe', '--cleanup') <> 0 then begin
+      Log('cleanup failed or was refused; restarting service and aborting uninstall');
+      if ServiceExists then begin
+        Sys('sc.exe', 'failure ' + ServiceName + ' reset= 86400 actions= restart/1000/restart/5000/restart/10000');
+        Sys('sc.exe', 'start ' + ServiceName);
+      end;
+      SuppressibleMsgBox('DeepWork could not remove its blocks (a lock may still be active). Uninstall aborted.',
+        mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    Sys('sc.exe', 'delete ' + ServiceName);
     RemoveFromPath(App);
   end;
   if CurUninstallStep = usPostUninstall then begin
