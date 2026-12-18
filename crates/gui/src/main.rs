@@ -55,14 +55,23 @@ fn send(app: &adw::Application, id: &str, title: &str, body: &str) {
     app.send_notification(Some(id), &n);
 }
 
+fn notification_id(ev: &deepwork_core::protocol::Event) -> Option<String> {
+    match ev.kind.as_str() {
+        // Distinct id per warning event so simultaneous warnings for different
+        // blocks do not overwrite each other.
+        "block_warning" => Some(format!("deepwork-block-warning-{}", ev.seq)),
+        // One id per kind so repeated "app blocked" messages replace each other.
+        "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock" => {
+            Some(format!("deepwork-{}", ev.kind))
+        }
+        _ => None,
+    }
+}
+
 fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
     for ev in events {
-        if matches!(
-            ev.kind.as_str(),
-            "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock"
-        ) {
-            // One id per kind so repeated "app blocked" messages replace each other.
-            send(app, &format!("deepwork-{}", ev.kind), &ev.title, &ev.body);
+        if let Some(id) = notification_id(&ev) {
+            send(app, &id, &ev.title, &ev.body);
         }
     }
 }
@@ -292,3 +301,6 @@ fn main() -> glib::ExitCode {
     // GTK doesn't know our flags; keep only the program name.
     adw_app.run_with_args(&["deepwork"])
 }
+
+#[cfg(test)]
+mod tests;

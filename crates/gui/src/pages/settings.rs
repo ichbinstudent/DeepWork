@@ -4,9 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::Settings;
+use deepwork_core::model::{Settings, format_warning_minutes, parse_warning_minutes};
 
-use crate::util::{FormError, rebuild_listbox, set_row_key};
+use crate::util::{FormError, has_focus_within, rebuild_listbox, set_row_key};
 use crate::window::Ctx;
 
 /// What DeepWork can't stop on this OS.
@@ -90,6 +90,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     group.add(settings_error.widget());
     content.append(&group);
 
+    let notifications = adw::PreferencesGroup::builder()
+        .title("Notifications")
+        .description(
+            "Desktop warnings before a scheduled block starts or a break ends. \
+             Enter comma-separated minutes (for example, 5, 1), or leave empty to turn off.",
+        )
+        .build();
+    let warning_row = adw::EntryRow::builder()
+        .title("Warn before blocking (minutes)")
+        .show_apply_button(true)
+        .build();
+    let warning_error = FormError::new(&warning_row);
+    warning_error.clear_on_changed(&warning_row);
+    notifications.add(&warning_row);
+    notifications.add(warning_error.widget());
+    content.append(&notifications);
+
     // Only shown while a hardcore block runs.
     let hardcore = adw::PreferencesGroup::builder()
         .title("Hardcore mode")
@@ -138,9 +155,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             in_flight.set(true);
             doh.set_sensitive(false);
             filter.set_sensitive(false);
+            let current = ctx
+                .store
+                .status()
+                .map(|s| s.settings.clone())
+                .unwrap_or_default();
             let settings = Settings {
                 block_doh: doh.is_active(),
                 https_filter: filter.is_active(),
+                warning_minutes: current.warning_minutes,
             };
             let (ctx2, doh, filter, syncing, in_flight, settings_error, target) = (
                 ctx.clone(),
@@ -178,10 +201,75 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     filter.connect_active_notify(move |row| send(row));
 
+    let last_synced_warnings: Rc<RefCell<Option<Vec<u32>>>> = Rc::new(RefCell::new(None));
+    let warning_in_flight = Rc::new(Cell::new(false));
+    {
+        let (ctx, warning_row, warning_error, warning_in_flight, last_synced_warnings) = (
+            ctx.clone(),
+            warning_row.clone(),
+            warning_error.clone(),
+            warning_in_flight.clone(),
+            last_synced_warnings.clone(),
+        );
+        warning_row.connect_apply(move |row| {
+            if warning_in_flight.get() {
+                return;
+            }
+            warning_error.clear();
+            let parsed = match parse_warning_minutes(&row.text()) {
+                Ok(v) => v,
+                Err(e) => {
+                    warning_error.set(&e.0);
+                    return;
+                }
+            };
+            let current = ctx
+                .store
+                .status()
+                .map(|s| s.settings.clone())
+                .unwrap_or_default();
+            let settings = Settings {
+                block_doh: current.block_doh,
+                https_filter: current.https_filter,
+                warning_minutes: parsed,
+            };
+            warning_in_flight.set(true);
+            row.set_sensitive(false);
+            let (ctx2, row, warning_error, warning_in_flight, last_synced_warnings) = (
+                ctx.clone(),
+                row.clone(),
+                warning_error.clone(),
+                warning_in_flight.clone(),
+                last_synced_warnings.clone(),
+            );
+            ctx.store.run_and_refresh(
+                move |c| c.set_settings(settings),
+                move |res| {
+                    warning_in_flight.set(false);
+                    row.set_sensitive(true);
+                    if let Some(s) = ctx2.store.status() {
+                        let formatted = format_warning_minutes(&s.settings.warning_minutes);
+                        if row.text().as_str() != formatted {
+                            row.set_text(&formatted);
+                        }
+                        *last_synced_warnings.borrow_mut() =
+                            Some(s.settings.warning_minutes.clone());
+                    }
+                    if let Err(e) = res {
+                        warning_error.set(&e.to_string());
+                    }
+                },
+            );
+        });
+    }
+
     let prev_warnings: RefCell<Option<Vec<String>>> = RefCell::new(None);
     let update = {
         let ctx = ctx.clone();
         let group = group.clone();
+        let warning_row = warning_row.clone();
+        let warning_in_flight = warning_in_flight.clone();
+        let last_synced_warnings = last_synced_warnings.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
             let caps = ctx.store.capabilities();
@@ -192,6 +280,20 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 syncing.set(false);
                 doh.set_sensitive(caps.encrypted_dns);
                 filter.set_sensitive(caps.https_filter);
+            }
+            if !warning_in_flight.get() {
+                let changed = last_synced_warnings.borrow().as_deref()
+                    != Some(s.settings.warning_minutes.as_slice());
+                if changed
+                    && (last_synced_warnings.borrow().is_none() || !has_focus_within(&warning_row))
+                {
+                    let formatted = format_warning_minutes(&s.settings.warning_minutes);
+                    if warning_row.text().as_str() != formatted {
+                        warning_row.set_text(&formatted);
+                    }
+                    *last_synced_warnings.borrow_mut() = Some(s.settings.warning_minutes.clone());
+                }
+                warning_row.set_sensitive(true);
             }
             let net = &s.net;
             // Nothing to switch on this OS: leave the section out. (On Linux
