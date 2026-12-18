@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gtk::glib;
 
-use deepwork_core::client::{Client, ClientError};
+use deepwork_core::client::{self, Client, ClientError};
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
 
@@ -388,25 +388,38 @@ impl Store {
     }
 
     pub fn refresh_stats(self: &Rc<Self>) {
-        self.refresh_stats_then(|| {});
+        self.refresh_stats_then(|_| {});
     }
 
-    pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce() + 'static) {
+    pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce(client::Result<()>) + 'static) {
         let (tx, rx) = async_channel::bounded(1);
-        let _ = self.worker.send_blocking(Box::new(move |client| {
-            let stats = client.stats(60);
-            let _ = tx.send_blocking(stats);
-        }));
+        if self
+            .worker
+            .send_blocking(Box::new(move |client| {
+                let stats = client.stats(60);
+                let _ = tx.send_blocking(stats);
+            }))
+            .is_err()
+        {
+            on_done(Err(ClientError::Unavailable(
+                "background worker stopped".into(),
+            )));
+            return;
+        }
         let store = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            if let Ok(stats) = rx.recv().await
-                && let Some(store) = store.upgrade()
-            {
-                if let Ok(s) = stats {
-                    store.stats.replace(s);
-                    store.notify_listeners();
+            match rx.recv().await {
+                Ok(Ok(s)) => {
+                    if let Some(store) = store.upgrade() {
+                        store.stats.replace(s);
+                        store.notify_listeners();
+                    }
+                    on_done(Ok(()));
                 }
-                on_done();
+                Ok(Err(e)) => on_done(Err(e)),
+                Err(_) => on_done(Err(ClientError::Unavailable(
+                    "statistics refresh cancelled".into(),
+                ))),
             }
         });
     }

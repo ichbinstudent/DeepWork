@@ -21,6 +21,16 @@ pub fn heading_label(text: &str, level: i32, css_class: &str) -> gtk::Label {
 /// and `LabelledBy` relations linking both the tile container and its live
 /// value label to the metric label.
 pub fn stat_tile(label: &str) -> (gtk::Box, gtk::Label) {
+    stat_tile_impl(label, None)
+}
+
+/// Build a statistics summary tile with a concise explanatory subtitle linked
+/// via `AccessibleRelation::DescribedBy`.
+pub fn stat_tile_with_subtitle(label: &str, subtitle: &str) -> (gtk::Box, gtk::Label) {
+    stat_tile_impl(label, Some(subtitle))
+}
+
+fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label) {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
@@ -49,6 +59,23 @@ pub fn stat_tile(label: &str) -> (gtk::Box, gtk::Label) {
 
     container.append(&label_widget);
     container.append(&value);
+
+    if let Some(sub) = subtitle {
+        let sub_widget = gtk::Label::builder()
+            .label(sub)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["caption", "muted-text"])
+            .build();
+        container.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
+            sub_widget.upcast_ref()
+        ])]);
+        value.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
+            sub_widget.upcast_ref()
+        ])]);
+        container.append(&sub_widget);
+    }
+
     (container, value)
 }
 
