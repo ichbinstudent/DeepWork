@@ -626,3 +626,15 @@ fn random_length_floor_enforced_and_legacy_deserializes() {
     assert_eq!(legacy.random_length, 8);
     assert_eq!(legacy.lock, LockKind::Random);
 }
+
+#[test]
+fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
+    assert_eq!(BlockConfig::default().lock, LockKind::Random);
+
+    let explicit_none: BlockConfig =
+        serde_json::from_str(r#"{"name":"Unlocked","lock":"none"}"#).unwrap();
+    assert_eq!(explicit_none.lock, LockKind::None);
+
+    let legacy_omitted: BlockConfig = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
+    assert_eq!(legacy_omitted.lock, LockKind::None);
+}

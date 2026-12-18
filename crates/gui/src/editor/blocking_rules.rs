@@ -74,8 +74,28 @@ fn render_sites(ed: &Rc<Editor>) {
             clear.add_css_class("destructive-action");
             let ed2 = ed.clone();
             clear.connect_activated(move |_| {
-                ed2.draft.borrow_mut().clear_sites();
-                render_sites(&ed2);
+                let count = ed2.draft.borrow().config.websites.len();
+                let d = adw::AlertDialog::new(
+                    Some("Remove all websites?"),
+                    Some(&format!(
+                        "This will remove {} from this block. You can still cancel by leaving \
+                         the editor without saving.",
+                        plural(count, "website", "websites")
+                    )),
+                );
+                d.add_response("cancel", "Cancel");
+                d.add_response("remove", "Remove All");
+                d.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+                d.set_default_response(Some("cancel"));
+                d.set_close_response("cancel");
+                let ed3 = ed2.clone();
+                d.connect_response(None, move |_, r| {
+                    if r == "remove" {
+                        ed3.draft.borrow_mut().clear_sites();
+                        render_sites(&ed3);
+                    }
+                });
+                d.present(Some(&ed2.ctx.window));
             });
             sites_box.append(&clear);
         }
