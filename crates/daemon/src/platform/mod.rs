@@ -216,7 +216,7 @@ pub const DEFAULT_UID_MIN: u32 = if cfg!(target_os = "macos") { 500 } else { 100
 /// Listen for clients at `path` and serve them until the process ends.
 pub fn serve(
     path: &std::path::Path,
-    daemon: std::sync::Arc<std::sync::Mutex<crate::state::Daemon>>,
+    daemon: std::sync::Arc<std::sync::RwLock<crate::state::Daemon>>,
     allowed: Option<Vec<crate::server::UserId>>,
 ) -> std::io::Result<()> {
     #[cfg(unix)]

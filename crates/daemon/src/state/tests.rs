@@ -1648,6 +1648,71 @@ fn end_break_after_time_zone_change_does_not_inflate_allowance() {
 }
 
 #[test]
+fn update_stats_tracks_stats_dirty() {
+    let (mut d, id) = daemon_with(sites(), None);
+    d.dirty = false;
+    d.stats_dirty = false;
+
+    // Idle tick does not mark stats_dirty.
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.stats_dirty);
+
+    // Active enforcing tick increments focus_seconds and marks stats_dirty.
+    assert!(d.handle(Request::StartBlock { id, minutes: 10 }, T).ok);
+    d.dirty = false;
+    d.stats_dirty = false;
+    d.tick(T + 1.0, 1.0, 1.0);
+    assert!(d.stats_dirty);
+    assert!(!d.dirty);
+
+    // Trimming old stats marks stats_dirty even when idle.
+    let mut idle = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    for i in 0..405 {
+        idle.p
+            .stats
+            .insert(today_key(T - (i as f64) * DAY), DayStats::default());
+    }
+    idle.tick(T, 1.0, 1.0);
+    assert!(idle.stats_dirty);
+}
+
+#[test]
+fn stale_password_verification_is_rejected_if_hash_changed() {
+    let (password, _) = test_password();
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            ..sites()
+        },
+        Some(&password),
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let hash = match d.begin_unlock(&id, &password, T + 1.0) {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+    // Simulate password hash changing while verification was in flight.
+    d.p.blocks[0].password_hash = "pbkdf2$00$00".into();
+    let resp = d.finish_password_unlock(&id, &hash, true, T + 2.0);
+    assert!(!resp.ok);
+    assert!(d.status(T + 2.0).blocks[0].locked);
+    assert!(!d.verifying.contains(&id));
+}
+
+#[test]
 fn steady_state_tick_reuses_cached_plan() {
     let (mut d, id) = daemon_with(
         BlockConfig {

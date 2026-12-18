@@ -15,8 +15,9 @@ mod webfilter;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use deepwork_core::protocol::DEFAULT_SOCKET;
 use serde::Deserialize;
@@ -24,6 +25,37 @@ use serde::Deserialize;
 use crate::enforcer::Enforcer;
 use crate::platform::Options;
 use crate::state::Daemon;
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn shutting_down() -> bool {
+    SHUTDOWN.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_shutdown_handlers() {
+    // SAFETY: `handle_shutdown_signal` only performs an async-signal-safe atomic store.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
 
 /// Write a file atomically (temp file + rename) with the given Unix mode
 /// (ignored elsewhere).
@@ -436,11 +468,14 @@ fn run() {
     };
 
     let caps = enforcer.capabilities();
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         persisted,
         enforcer.boot_id(),
         caps.clone(),
     )));
+    let mut saver = persist::Saver::new(state_file, daemon.clone());
+    #[cfg(unix)]
+    install_shutdown_handlers();
 
     {
         let daemon = daemon.clone();
@@ -478,15 +513,22 @@ fn run() {
 
     let mut last_wall = deepwork_core::now();
     let mut last_mono = steady_seconds();
-    let mut last_save = Instant::now();
-    loop {
-        std::thread::sleep(Duration::from_millis(1000));
+    while !shutting_down() {
+        for _ in 0..10 {
+            if shutting_down() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if shutting_down() {
+            break;
+        }
         let wall = deepwork_core::now();
         let mono = steady_seconds();
         let mono_dt = mono - last_mono;
         let plan =
             daemon
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .tick(wall, wall - last_wall, mono_dt);
         last_wall = wall;
@@ -495,17 +537,16 @@ fn run() {
         let kills = enforcer.apply(&plan);
 
         {
-            let mut d = daemon.lock().unwrap_or_else(|e| e.into_inner());
+            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
             if !kills.is_empty() {
                 d.record_kills(wall, kills);
             }
             d.net = enforcer.net_status();
             d.hardcore = enforcer.hardcore_status();
         }
-        if let Err(e) = persist::save_if_needed(&state_file, &daemon, &mut last_save) {
-            eprintln!("deepwork: cannot save state: {e}");
-        }
+        saver.save_if_needed(&daemon);
     }
+    saver.flush(&daemon);
 }
 
 /// Seconds on a clock that nobody can set but that keeps counting while the
@@ -532,6 +573,7 @@ fn steady_seconds() -> f64 {
 /// On Windows `Instant` (QueryPerformanceCounter) already counts sleep.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn steady_seconds() -> f64 {
+    use std::time::Instant;
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
