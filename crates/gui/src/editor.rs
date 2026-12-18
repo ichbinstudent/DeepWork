@@ -13,7 +13,10 @@ use gtk::{gdk, glib};
 use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
-use crate::util::{FormError, clear_listbox, dot, icon_button, list_summary, pill, text_button};
+use crate::util::{
+    FormError, decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill,
+    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
+};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
@@ -53,49 +56,62 @@ fn render_schedule_ranges(
     grid: &ScheduleGrid,
     sub: &adw::SwitchRow,
     list: &gtk::ListBox,
+    add_range_btn: &gtk::Button,
 ) {
-    clear_listbox(list);
     let ranges = {
         let draft = ed.draft.borrow();
         per_day_schedule_ranges(&draft.config.schedule)
     };
-    for (day_idx, start_min, end_min) in ranges {
-        let weekly_range = [
-            day_idx as u32 * 1440 + start_min,
-            day_idx as u32 * 1440 + end_min,
-        ];
-        let time_str = format!("{}–{}", format_hm(start_min), format_hm(end_min));
-        let row = adw::ActionRow::builder()
-            .title(FULL_DAY_NAMES[day_idx])
-            .subtitle(&time_str)
-            .build();
-        let lock_state = ed.draft.borrow().range_lock_state(weekly_range);
-        if lock_state != RangeLockState::Unlocked {
-            row.add_suffix(&pill("Locked", "locked"));
-        }
-        let tooltip = match lock_state {
-            RangeLockState::Locked => "Locked ranges can't be removed",
-            RangeLockState::PartiallyLocked => "Remove unlocked time from range",
-            RangeLockState::Unlocked => "Remove time range",
-        };
-        let rm = icon_button("user-trash-symbolic", tooltip);
-        let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
-        rm.update_property(&[gtk::accessible::Property::Label(&rm_label)]);
-        rm.set_sensitive(lock_state != RangeLockState::Locked);
-        let (ed2, grid2, sub2, list2) = (ed.clone(), grid.clone(), sub.clone(), list.clone());
-        rm.connect_clicked(move |_| {
-            let (merged, sched_locked) = {
-                let mut draft = ed2.draft.borrow_mut();
-                let m = draft.remove_schedule_range(weekly_range);
-                (m, draft.schedule_locked())
+    rebuild_listbox(list, &[add_range_btn.upcast_ref()], |list| {
+        for (day_idx, start_min, end_min) in &ranges {
+            let day_idx = *day_idx;
+            let start_min = *start_min;
+            let end_min = *end_min;
+            let weekly_range = [
+                day_idx as u32 * 1440 + start_min,
+                day_idx as u32 * 1440 + end_min,
+            ];
+            let time_str = format!("{}–{}", format_hm(start_min), format_hm(end_min));
+            let row = adw::ActionRow::builder()
+                .title(FULL_DAY_NAMES[day_idx])
+                .subtitle(&time_str)
+                .build();
+            set_row_key(&row, &format!("{day_idx}:{start_min}-{end_min}"));
+            let lock_state = ed.draft.borrow().range_lock_state(weekly_range);
+            if lock_state != RangeLockState::Unlocked {
+                row.add_suffix(&pill("Locked", "locked"));
+            }
+            let tooltip = match lock_state {
+                RangeLockState::Locked => "Locked ranges can't be removed",
+                RangeLockState::PartiallyLocked => "Remove unlocked time from range",
+                RangeLockState::Unlocked => "Remove time range",
             };
-            grid2.set_ranges(&merged);
-            sub2.set_subtitle(&schedule_subtitle(&merged, sched_locked));
-            render_schedule_ranges(&ed2, &grid2, &sub2, &list2);
-        });
-        row.add_suffix(&rm);
-        list.append(&row);
-    }
+            let rm = icon_button("user-trash-symbolic", tooltip);
+            set_control_name(&rm, "remove");
+            let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
+            rm.update_property(&[gtk::accessible::Property::Label(&rm_label)]);
+            rm.set_sensitive(lock_state != RangeLockState::Locked);
+            let (ed2, grid2, sub2, list2, add_btn2) = (
+                ed.clone(),
+                grid.clone(),
+                sub.clone(),
+                list.clone(),
+                add_range_btn.clone(),
+            );
+            rm.connect_clicked(move |_| {
+                let (merged, sched_locked) = {
+                    let mut draft = ed2.draft.borrow_mut();
+                    let m = draft.remove_schedule_range(weekly_range);
+                    (m, draft.schedule_locked())
+                };
+                grid2.set_ranges(&merged);
+                sub2.set_subtitle(&schedule_subtitle(&merged, sched_locked));
+                render_schedule_ranges(&ed2, &grid2, &sub2, &list2, &add_btn2);
+            });
+            row.add_suffix(&rm);
+            list.append(&row);
+        }
+    });
 }
 
 struct Editor {
@@ -106,10 +122,12 @@ struct Editor {
     apps: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    add_site: adw::EntryRow,
     add_app: adw::EntryRow,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
+    add_lists: gtk::Button,
     installed: Vec<AppEntry>,
 }
 
@@ -150,55 +168,62 @@ fn confirm_hardcore(ed: &Rc<Editor>, row: &adw::ComboRow, previous: u32) {
 }
 
 fn render_lists(ed: &Rc<Editor>) {
-    clear_listbox(&ed.lists);
     let ids = ed.draft.borrow().config.lists.clone();
     ed.lists_group.set_title(&if ids.is_empty() {
         "Filter lists".to_string()
     } else {
         format!("Filter lists ({})", ids.len())
     });
-    for id in &ids {
-        let Some(l) = lists::get(id) else { continue };
-        let row = adw::ExpanderRow::builder()
-            .title(glib::markup_escape_text(l.name).as_str())
-            .subtitle(list_summary(l))
-            .build();
-        row.add_prefix(&gtk::Image::from_icon_name(l.icon));
-        let rm = icon_button("user-trash-symbolic", "Remove list");
-        rm.set_sensitive(
-            !ed.draft.borrow().locked || !ed.draft.borrow().original.lists.contains(id),
-        );
-        let (ed2, id2) = (ed.clone(), id.clone());
-        rm.connect_clicked(move |_| {
-            ed2.draft.borrow_mut().config.lists.retain(|x| *x != id2);
-            render_lists(&ed2);
-        });
-        row.add_suffix(&rm);
-        if !l.websites.is_empty() {
-            let r = adw::ActionRow::builder()
-                .title("Websites")
-                .subtitle(l.websites.join(", "))
-                .subtitle_selectable(true)
+    rebuild_listbox(&ed.lists, &[ed.add_lists.upcast_ref()], |lists_box| {
+        for id in &ids {
+            let Some(l) = lists::get(id) else { continue };
+            let row = adw::ExpanderRow::builder()
+                .title(glib::markup_escape_text(l.name).as_str())
+                .subtitle(list_summary(l))
                 .build();
-            row.add_row(&r);
+            set_row_key(&row, id);
+            row.add_prefix(&decorative_icon(l.icon));
+            let rm = icon_button_labeled(
+                "user-trash-symbolic",
+                "Remove list",
+                &format!("Remove filter list {}", l.name),
+            );
+            set_control_name(&rm, "remove");
+            rm.set_sensitive(
+                !ed.draft.borrow().locked || !ed.draft.borrow().original.lists.contains(id),
+            );
+            let (ed2, id2) = (ed.clone(), id.clone());
+            rm.connect_clicked(move |_| {
+                ed2.draft.borrow_mut().config.lists.retain(|x| *x != id2);
+                render_lists(&ed2);
+            });
+            row.add_suffix(&rm);
+            if !l.websites.is_empty() {
+                let r = adw::ActionRow::builder()
+                    .title("Websites")
+                    .subtitle(l.websites.join(", "))
+                    .subtitle_selectable(true)
+                    .build();
+                row.add_row(&r);
+            }
+            if !l.apps.is_empty() {
+                let names: Vec<String> = l
+                    .apps
+                    .iter()
+                    .map(|a| apps::describe_rule(a, &ed.installed).0)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let r = adw::ActionRow::builder()
+                    .title("Applications")
+                    .subtitle(glib::markup_escape_text(&names.join(", ")).as_str())
+                    .subtitle_selectable(true)
+                    .build();
+                row.add_row(&r);
+            }
+            lists_box.append(&row);
         }
-        if !l.apps.is_empty() {
-            let names: Vec<String> = l
-                .apps
-                .iter()
-                .map(|a| apps::describe_rule(a, &ed.installed).0)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let r = adw::ActionRow::builder()
-                .title("Applications")
-                .subtitle(glib::markup_escape_text(&names.join(", ")).as_str())
-                .subtitle_selectable(true)
-                .build();
-            row.add_row(&r);
-        }
-        ed.lists.append(&row);
-    }
+    });
 }
 
 fn group(title: &str, description: &str) -> adw::PreferencesGroup {
@@ -264,12 +289,24 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             "Blocked in every browser. Subdomains are included.",
         ),
         apps_group: group("Applications", ""),
+        add_site: adw::EntryRow::builder()
+            .title("Add website, e.g. reddit.com")
+            .show_apply_button(true)
+            .build(),
         add_app: adw::EntryRow::builder().show_apply_button(true).build(),
         choose_app: gtk::Button::builder()
             .child(
                 &adw::ButtonContent::builder()
                     .label("Choose app")
                     .icon_name("view-app-grid-symbolic")
+                    .build(),
+            )
+            .build(),
+        add_lists: gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .label("Add lists")
+                    .icon_name("view-list-symbolic")
                     .build(),
             )
             .build(),
@@ -340,9 +377,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let colors = a11y::radio_group(4, &color_row);
     colors.set_valign(gtk::Align::Center);
     colors.set_align(1.0);
+    set_accessible_name(&colors, "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
         let b = a11y::radio_toggle(&dot(c), c);
+        set_accessible_name(&b, &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));
@@ -363,14 +402,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     prefs.add(&general);
 
     // ------------------------------------------------------------- filter lists
-    let add_lists = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .label("Add lists")
-                .icon_name("view-list-symbolic")
-                .build(),
-        )
-        .build();
+    let add_lists = ed.add_lists.clone();
     add_lists.add_css_class("flat");
     {
         let ed = ed.clone();
@@ -436,7 +468,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
              lock below to keep it on until each scheduled time is over.",
         )
         .build();
-    sched_hint.add_prefix(&gtk::Image::from_icon_name("dialog-information-symbolic"));
+    sched_hint.add_prefix(&decorative_icon("dialog-information-symbolic"));
     sched_hint.set_visible(cfg.schedule_enabled && cfg.lock == LockKind::None);
     sched_group.add(&sched_hint);
     if locked && cfg.schedule_enabled {
@@ -481,14 +513,21 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             .build(),
     ));
 
+    let add_range_btn = gtk::Button::builder()
+        .label("Add range")
+        .valign(gtk::Align::Center)
+        .build();
+    add_range_btn.add_css_class("suggested-action");
+
     let render_ranges: Rc<dyn Fn()> = {
-        let (ed, grid, sub, list) = (
+        let (ed, grid, sub, list, add_btn) = (
             ed.clone(),
             grid.clone(),
             sched_switch.clone(),
             ranges_list.clone(),
+            add_range_btn.clone(),
         );
-        Rc::new(move || render_schedule_ranges(&ed, &grid, &sub, &list))
+        Rc::new(move || render_schedule_ranges(&ed, &grid, &sub, &list, &add_btn))
     };
 
     {
@@ -577,11 +616,6 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     end_dd.set_selected(33); // 17:00
     end_dd.update_property(&[gtk::accessible::Property::Label("End time")]);
 
-    let add_range_btn = gtk::Button::builder()
-        .label("Add range")
-        .valign(gtk::Align::Center)
-        .build();
-    add_range_btn.add_css_class("suggested-action");
     {
         let ed = ed.clone();
         let grid = grid.clone();
@@ -712,7 +746,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
              counting every hardcore block.",
         )
         .build();
-    hardcore_row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    hardcore_row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
     hardcore_row.add_css_class("warning");
     let sync_lock_rows = {
         let hardcore_row = hardcore_row.clone();
@@ -750,6 +784,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     };
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
+    set_accessible_name(&cal, "Protect until date");
     let protect_error = FormError::new(&cal);
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
@@ -784,9 +819,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     }
     let date_btn = gtk::MenuButton::builder()
         .icon_name("x-office-calendar-symbolic")
+        .tooltip_text("Choose protect-until date")
         .popover(&pop)
         .valign(gtk::Align::Center)
         .build();
+    set_accessible_name(&date_btn, "Choose protect-until date");
     date_btn.add_css_class("flat");
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);

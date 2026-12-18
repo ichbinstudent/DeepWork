@@ -1,6 +1,6 @@
 //! Main window: sidebar navigation, pages, toasts and the offline screen.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -11,6 +11,7 @@ use crate::a11y;
 use crate::announce::Announcer;
 use crate::pages;
 use crate::store::Store;
+use crate::util::{decorative_icon, set_accessible_name};
 
 type GoTo = Box<dyn Fn(&str)>;
 
@@ -155,7 +156,7 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
         .margin_top(2)
         .margin_bottom(2)
         .build();
-    b.append(&gtk::Image::from_icon_name(item.icon));
+    b.append(&decorative_icon(item.icon));
     b.append(&gtk::Label::builder().label(item.title).xalign(0.0).build());
     gtk::ListBoxRow::builder().child(&b).name(item.name).build()
 }
@@ -196,7 +197,7 @@ const OFFLINE_HELP: &str = "Blocking is done by a small background service that 
     administrator rights. If DeepWork was installed, start the <b>DeepWork</b> service in \
     <i>Services</i>, or from an administrator terminal with:";
 
-fn offline_page(store: &Rc<Store>) -> gtk::Widget {
+fn offline_page(store: &Rc<Store>) -> (gtk::Widget, gtk::Button) {
     let retry = gtk::Button::builder()
         .label("Try again")
         .halign(gtk::Align::Center)
@@ -235,7 +236,7 @@ fn offline_page(store: &Rc<Store>) -> gtk::Widget {
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     tv.set_content(Some(&status));
-    tv.upcast()
+    (tv.upcast(), retry)
 }
 
 fn loading_page() -> gtk::Widget {
@@ -331,9 +332,11 @@ pub fn build(
     menu.append(Some("Quit"), Some("app.quit"));
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
+        .tooltip_text("Main menu")
         .menu_model(&menu)
         .primary(true)
         .build();
+    set_accessible_name(&menu_btn, "Main menu");
     let side_header = adw::HeaderBar::new();
     side_header.pack_end(&menu_btn);
     let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -383,9 +386,10 @@ pub fn build(
     let top = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
+    let (offline, retry_btn) = offline_page(&store);
     top.add_named(&loading_page(), Some("loading"));
     top.add_named(&split, Some("main"));
-    top.add_named(&offline_page(&store), Some("offline"));
+    top.add_named(&offline, Some("offline"));
     // App and service from different versions (e.g. the app was open during
     // an update): it works, but newer features may be missing.
     let mismatch = adw::Banner::builder().button_label("Quit").build();
@@ -404,12 +408,15 @@ pub fn build(
     toasts.set_child(Some(&column));
     window.set_content(Some(&toasts));
 
+    let was_online = Cell::new(None::<bool>);
     let update = {
         let ctx = ctx.clone();
         let store = store.clone();
         let top = top.clone();
         let list = list.clone();
         let mismatch = mismatch.clone();
+        let offline = offline.clone();
+        let retry_btn = retry_btn.clone();
         move || {
             if !store.loaded() {
                 top.set_visible_child_name("loading");
@@ -418,7 +425,15 @@ pub fn build(
                 return;
             }
             let online = store.online();
+            let prev = was_online.replace(Some(online));
+            let focus_in_offline =
+                prev == Some(false) && online && crate::util::has_focus_within(&offline);
             top.set_visible_child_name(if online { "main" } else { "offline" });
+            if !online && prev != Some(false) {
+                retry_btn.grab_focus();
+            } else if focus_in_offline && let Some(row) = list.selected_row() {
+                row.grab_focus();
+            }
             if online {
                 ctx.announce_change(
                     "service",

@@ -10,7 +10,9 @@ use deepwork_core::model::{DAY, today_key};
 use deepwork_core::protocol::Stats;
 
 use crate::a11y;
-use crate::util::{clear_listbox, plural, short_duration, signature};
+use crate::util::{
+    icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
+};
 use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
@@ -60,10 +62,7 @@ pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableR
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let refresh = gtk::Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh")
-        .build();
+    let refresh = icon_button_labeled("view-refresh-symbolic", "Refresh", "Refresh statistics");
     header.pack_end(&refresh);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
@@ -130,6 +129,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let sig = Rc::new(RefCell::new(String::new()));
     let update = {
         let ctx = ctx.clone();
+        let refresh = refresh.clone();
         move || {
             let stats: Stats = ctx.store.stats();
             let s = signature(&stats);
@@ -183,20 +183,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 .collect();
             chart.set(bars);
 
-            clear_listbox(&table_list);
-            for row_data in build_focus_table_rows(&stats, now) {
-                let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(&row_data.day_label).as_str())
-                    .subtitle(gtk::glib::markup_escape_text(&row_data.date_key).as_str())
-                    .build();
-                let duration = gtk::Label::builder()
-                    .label(&row_data.duration)
-                    .valign(gtk::Align::Center)
-                    .css_classes(["numeric", "dim-label"])
-                    .build();
-                row.add_suffix(&duration);
-                table_list.append(&row);
-            }
+            rebuild_listbox(
+                &table_list,
+                &[table_expander.upcast_ref(), refresh.upcast_ref()],
+                |list| {
+                    for row_data in build_focus_table_rows(&stats, now) {
+                        let row = adw::ActionRow::builder()
+                            .title(gtk::glib::markup_escape_text(&row_data.day_label).as_str())
+                            .subtitle(gtk::glib::markup_escape_text(&row_data.date_key).as_str())
+                            .build();
+                        set_row_key(&row, &row_data.date_key);
+                        let duration = gtk::Label::builder()
+                            .label(&row_data.duration)
+                            .valign(gtk::Align::Center)
+                            .css_classes(["numeric", "dim-label"])
+                            .build();
+                        row.add_suffix(&duration);
+                        list.append(&row);
+                    }
+                },
+            );
 
             let mut apps: BTreeMap<String, u32> = BTreeMap::new();
             for i in 0..30 {
@@ -206,19 +212,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let mut apps: Vec<_> = apps.into_iter().collect();
             apps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-            clear_listbox(&top_list);
-            for (app, n) in apps.iter().take(8) {
-                let row = adw::ActionRow::builder()
-                    .title(gtk::glib::markup_escape_text(app).as_str())
-                    .build();
-                row.add_suffix(&a11y::labeled_pill(
-                    &n.to_string(),
-                    "",
-                    &format!("Blocked {}", plural(*n as usize, "time", "times")),
-                ));
-                top_list.append(&row);
-            }
-            top.set_visible(!apps.is_empty());
+            rebuild_listbox(&top_list, &[refresh.upcast_ref()], |list| {
+                for (app, n) in apps.iter().take(8) {
+                    let row = adw::ActionRow::builder()
+                        .title(gtk::glib::markup_escape_text(app).as_str())
+                        .build();
+                    set_row_key(&row, app);
+                    row.add_suffix(&a11y::labeled_pill(
+                        &n.to_string(),
+                        "",
+                        &format!("Blocked {}", plural(*n as usize, "time", "times")),
+                    ));
+                    list.append(&row);
+                }
+                top.set_visible(!apps.is_empty());
+            });
         }
     };
     update();

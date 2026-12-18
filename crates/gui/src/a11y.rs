@@ -101,13 +101,7 @@ pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> adw::Wr
         .line_spacing(spacing)
         .accessible_role(gtk::AccessibleRole::RadioGroup)
         .build();
-    let accessible = labelled_by
-        .upcast_ref::<gtk::Widget>()
-        .upcast_ref::<gtk::Accessible>();
-    group
-        .upcast_ref::<gtk::Widget>()
-        .upcast_ref::<gtk::Accessible>()
-        .update_relation(&[gtk::accessible::Relation::LabelledBy(&[accessible])]);
+    crate::util::set_labelled_by(&group, &[labelled_by]);
     group
 }
 

@@ -14,7 +14,9 @@ use crate::announce::{
     count_search_matches, format_duration_announcement, format_search_announcement,
 };
 use crate::apps::{self, AppEntry};
-use crate::util::{FormError, WrapToggleGroup};
+use crate::util::{
+    FormError, WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by,
+};
 use crate::window::Ctx;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -39,6 +41,26 @@ fn vbox(spacing: i32) -> gtk::Box {
         .margin_start(24)
         .margin_end(24)
         .build()
+}
+
+fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button) {
+    fn walk(w: &gtk::Widget, btn: &gtk::Button) {
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Ok(text) = c.clone().downcast::<gtk::Text>() {
+                let btn = btn.clone();
+                text.connect_activate(move |_| {
+                    if btn.is_sensitive() {
+                        btn.emit_clicked();
+                    }
+                });
+            } else {
+                walk(&c, btn);
+            }
+            child = c.next_sibling();
+        }
+    }
+    walk(spin.upcast_ref(), default_btn);
 }
 
 fn big_button(label: &str, class: &str) -> gtk::Button {
@@ -98,6 +120,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&big_box);
 
     let toggles = WrapToggleGroup::new(PRESETS);
+    set_accessible_name(&toggles.widget, "Duration presets");
     content.append(&toggles.widget);
 
     let hours = adw::SpinRow::with_range(0.0, 24.0 * 30.0, 1.0);
@@ -290,7 +313,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             );
         });
     }
+    bind_spin_activate(&hours, &go);
+    bind_spin_activate(&minutes, &go);
+    dialog.set_default_widget(Some(&go));
+    dialog.set_focus(Some(&hours));
     dialog.present(Some(&ctx.window));
+    hours.grab_focus();
 }
 
 // --------------------------------------------------------------------------- unlock
@@ -423,13 +451,12 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     stack.add_named(&loading_box, Some("loading"));
 
     let content = vbox(14);
-    content.append(
-        &gtk::Label::builder()
-            .label("To unlock, type the characters below exactly as shown. Pasting is turned off.")
-            .wrap(true)
-            .xalign(0.0)
-            .build(),
-    );
+    let instruction = gtk::Label::builder()
+        .label("To unlock, type the characters below exactly as shown. Pasting is turned off.")
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    content.append(&instruction);
     let shown = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::Char)
@@ -443,6 +470,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     shown.set_attributes(Some(&attrs));
     content.append(&shown);
     let entry = gtk::Entry::builder().placeholder_text("Type here…").build();
+    set_accessible_name(&entry, "Challenge text");
     entry.add_css_class("monospace");
     let entry_error = FormError::new(&entry);
     const PASTE_DISABLED_MSG: &str = "Pasting is disabled. Type one character at a time.";
@@ -464,6 +492,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
         .css_classes(["muted-text", "numeric", "caption"])
         .build();
     content.append(&progress);
+    set_described_by(&entry, &[&instruction, &progress]);
     let go = big_button("Unlock", "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
@@ -739,12 +768,15 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let go = big_button("Start Break", "suggested-action");
     content.append(&go);
     let dialog = dialog_shell("Take a break", 420, &content);
-    let (ctx2, d2, id) = (ctx.clone(), dialog.clone(), block.id.clone());
+    bind_spin_activate(&mins, &go);
+    dialog.set_default_widget(Some(&go));
+    dialog.set_focus(Some(&mins));
+    let (ctx2, d2, id, mins2) = (ctx.clone(), dialog.clone(), block.id.clone(), mins.clone());
     go.connect_clicked(move |btn| {
         btn.set_sensitive(false);
-        mins.set_sensitive(false);
-        let m = mins.value() as u32;
-        let (btn, mins, d2, id) = (btn.clone(), mins.clone(), d2.clone(), id.clone());
+        mins2.set_sensitive(false);
+        let m = mins2.value() as u32;
+        let (btn, mins2, d2, id) = (btn.clone(), mins2.clone(), d2.clone(), id.clone());
         ctx2.act(
             move |c| c.take_break(&id, m),
             move |res| {
@@ -752,12 +784,13 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     d2.close();
                 } else {
                     btn.set_sensitive(true);
-                    mins.set_sensitive(true);
+                    mins2.set_sensitive(true);
                 }
             },
         );
     });
     dialog.present(Some(&ctx.window));
+    mins.grab_focus();
 }
 
 // --------------------------------------------------------------------------- app chooser
@@ -794,7 +827,7 @@ fn app_list(
         };
         img.set_pixel_size(32);
         row.add_prefix(&img);
-        row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
+        row.add_suffix(&decorative_icon("list-add-symbolic"));
         let (e, f) = (e.clone(), on_pick.clone());
         row.connect_activated(move |_| f(&e));
         list.append(&row);
@@ -872,6 +905,7 @@ pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEn
         .placeholder_text("Search apps")
         .hexpand(true)
         .build();
+    set_accessible_name(&search, "Search apps");
     let stack = adw::ViewStack::new();
     let dialog = adw::Dialog::builder()
         .title("Choose an app")
@@ -1122,7 +1156,7 @@ pub fn choose_lists(
             )))
             .activatable(true)
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(l.icon));
+        row.add_prefix(&decorative_icon(l.icon));
         let check = gtk::CheckButton::builder()
             .active(chosen.borrow().iter().any(|c| c == l.id))
             .valign(gtk::Align::Center)

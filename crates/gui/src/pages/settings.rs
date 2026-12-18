@@ -1,12 +1,12 @@
 //! "Settings" page: how deep website blocking goes.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::Settings;
 
-use crate::util::FormError;
+use crate::util::{FormError, rebuild_listbox, set_row_key};
 use crate::window::Ctx;
 
 /// What DeepWork can't stop on this OS.
@@ -178,6 +178,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     filter.connect_active_notify(move |row| send(row));
 
+    let prev_warnings: RefCell<Option<Vec<String>>> = RefCell::new(None);
     let update = {
         let ctx = ctx.clone();
         let group = group.clone();
@@ -301,15 +302,24 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     gtk::AccessibleAnnouncementPriority::Medium,
                 );
             }
-            crate::util::clear_listbox(&hc_warnings);
-            hc_warnings.set_visible(!hc.warnings.is_empty());
-            for w in &hc.warnings {
-                let row = adw::ActionRow::builder()
-                    .title("Still open")
-                    .subtitle(gtk::glib::markup_escape_text(w).as_str())
-                    .build();
-                row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
-                hc_warnings.append(&row);
+            if prev_warnings.borrow().as_deref() != Some(hc.warnings.as_slice()) {
+                *prev_warnings.borrow_mut() = Some(hc.warnings.clone());
+                rebuild_listbox(
+                    &hc_warnings,
+                    &[hc_row.upcast_ref(), doh.upcast_ref()],
+                    |list| {
+                        list.set_visible(!hc.warnings.is_empty());
+                        for w in &hc.warnings {
+                            let row = adw::ActionRow::builder()
+                                .title("Still open")
+                                .subtitle(gtk::glib::markup_escape_text(w).as_str())
+                                .build();
+                            set_row_key(&row, w);
+                            row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+                            list.append(&row);
+                        }
+                    },
+                );
             }
             if hc_active && !hc.warnings.is_empty() {
                 let state = hc.warnings.join("\n");
