@@ -425,17 +425,16 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
             (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b),
             (Ok("unlock"), Some(b)) => crate::dialogs::unlock(&ctx2, &b),
             (Ok("apps"), _) => {
-                for (kind, apps) in [
-                    ("installed", crate::apps::installed()),
-                    ("running", crate::apps::running()),
-                ] {
+                let installed = crate::apps::installed();
+                let running = crate::apps::running(&installed);
+                for (kind, apps) in [("installed", &installed), ("running", &running)] {
                     let list: Vec<String> = apps
                         .iter()
                         .map(|a| format!("{} [{}]", a.name, a.detail))
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
-                crate::dialogs::choose_app(&ctx2, |_| {});
+                crate::dialogs::choose_app(&ctx2, &installed, |_| {});
             }
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})

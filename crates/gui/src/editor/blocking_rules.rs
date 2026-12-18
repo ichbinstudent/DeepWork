@@ -261,7 +261,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
             let ed2 = ed.clone();
-            dialogs::choose_app(&ed.ctx, move |entry| {
+            dialogs::choose_app(&ed.ctx, &ed.installed, move |entry| {
                 let result = ed2.draft.borrow_mut().add_apps(&entry.rules);
                 match result {
                     Ok(_) => render_apps(&ed2),
