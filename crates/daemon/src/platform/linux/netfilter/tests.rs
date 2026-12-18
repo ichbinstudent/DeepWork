@@ -88,3 +88,244 @@ fn ruleset_shapes() {
     assert!(down.contains("ip daddr != 127.0.0.0/8 tcp dport { 80, 443 } reject"));
     assert!(!down.contains("redirect"));
 }
+
+pub(crate) fn mock_nft_json(cfg: &Config, want: NetWant) -> serde_json::Value {
+    use serde_json::json;
+
+    let mut entries = vec![json!({"metainfo": {"json_schema_version": 1}})];
+    if !want.any() {
+        return json!({"nftables": entries});
+    }
+    entries.push(json!({"table": {"family": "inet", "name": TABLE}}));
+    if want.doh {
+        entries.push(json!({
+            "set": {
+                "family": "inet",
+                "name": "doh4",
+                "table": TABLE,
+                "type": "ipv4_addr",
+                "flags": ["interval"],
+                "elem": ["1.1.1.1", "8.8.8.8"]
+            }
+        }));
+        entries.push(json!({
+            "set": {
+                "family": "inet",
+                "name": "doh6",
+                "table": TABLE,
+                "type": "ipv6_addr",
+                "flags": ["interval"],
+                "elem": ["2606:4700:4700::1111"]
+            }
+        }));
+    }
+    entries.push(json!({
+        "chain": {
+            "family": "inet",
+            "table": TABLE,
+            "name": "guard",
+            "type": "filter",
+            "hook": "output",
+            "prio": -150,
+            "policy": "accept"
+        }
+    }));
+    let rule = |chain: &str, expr: serde_json::Value| {
+        json!({
+            "rule": {
+                "family": "inet",
+                "table": TABLE,
+                "chain": chain,
+                "expr": expr
+            }
+        })
+    };
+    entries.push(rule(
+        "guard",
+        json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "mark"}}, "right": MARK}},
+            {"return": null}
+        ]),
+    ));
+    if cfg.uid_min > 0 {
+        entries.push(rule(
+            "guard",
+            json!([
+                {"match": {"op": "<", "left": {"meta": {"key": "skuid"}}, "right": cfg.uid_min}},
+                {"return": null}
+            ]),
+        ));
+    }
+    if want.tunnels {
+        entries.push(rule(
+            "guard",
+            json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "oiftype"}}, "right": {"set": [65534, "ipip"]}}},
+                {"reject": null}
+            ]),
+        ));
+    }
+    if want.doh {
+        entries.push(rule(
+            "guard",
+            json!([
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "@doh4"}},
+                {"reject": null}
+            ]),
+        ));
+        entries.push(rule(
+            "guard",
+            json!([
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "daddr"}}, "right": "@doh6"}},
+                {"reject": null}
+            ]),
+        ));
+    }
+    if want.filter {
+        entries.push(rule(
+            "guard",
+            json!([
+                {"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": 443}},
+                {"reject": null}
+            ]),
+        ));
+        let refuse = |proto: &str| {
+            rule(
+                "guard",
+                json!([
+                    {"match": {"op": "!=", "left": {"payload": {"protocol": proto, "field": "daddr"}}, "right": "::1"}},
+                    {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": {"set": [80, 443]}}},
+                    {"reject": {"type": "tcp reset"}}
+                ]),
+            )
+        };
+        match cfg.filter {
+            None => {
+                entries.push(refuse("ip"));
+                entries.push(refuse("ip6"));
+            }
+            Some(FilterPorts { v6: None, .. }) => entries.push(refuse("ip6")),
+            Some(_) => {}
+        }
+    }
+    if want.filter
+        && let Some(ports) = cfg.filter
+    {
+        entries.push(json!({
+            "chain": {
+                "family": "inet",
+                "table": TABLE,
+                "name": "web_redirect",
+                "type": "nat",
+                "hook": "output",
+                "prio": -100,
+                "policy": "accept"
+            }
+        }));
+        entries.push(rule(
+            "web_redirect",
+            json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "mark"}}, "right": MARK}},
+                {"return": null}
+            ]),
+        ));
+        if cfg.uid_min > 0 {
+            entries.push(rule(
+                "web_redirect",
+                json!([
+                    {"match": {"op": "<", "left": {"meta": {"key": "skuid"}}, "right": cfg.uid_min}},
+                    {"return": null}
+                ]),
+            ));
+        }
+        entries.push(rule(
+            "web_redirect",
+            json!([
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": {"prefix": {"addr": "127.0.0.0", "len": 8}}}},
+                {"return": null}
+            ]),
+        ));
+        entries.push(rule(
+            "web_redirect",
+            json!([
+                {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "daddr"}}, "right": "::1"}},
+                {"return": null}
+            ]),
+        ));
+        let redir = |family: &str, dport: u16, to_port: u16| {
+            rule(
+                "web_redirect",
+                json!([
+                    {"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": family}},
+                    {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": dport}},
+                    {"redirect": {"port": to_port}}
+                ]),
+            )
+        };
+        entries.push(redir("ipv4", 443, ports.v4.0));
+        entries.push(redir("ipv4", 80, ports.v4.1));
+        if let Some((tls6, http6)) = ports.v6 {
+            entries.push(redir("ipv6", 443, tls6));
+            entries.push(redir("ipv6", 80, http6));
+        }
+    }
+    json!({"nftables": entries})
+}
+
+#[test]
+fn structural_matches_json_detects_flushed_or_altered_rules() {
+    let want = NetWant {
+        doh: true,
+        filter: true,
+        tunnels: true,
+    };
+    let c = cfg();
+    let intact = mock_nft_json(&c, want);
+    assert!(matches_json(&intact.to_string(), &c, want));
+
+    // Flushing `guard` while keeping `table inet deepwork` and empty `chain guard` fails.
+    let mut flushed_guard = intact.clone();
+    flushed_guard["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e.pointer("/rule/chain").and_then(Value::as_str) != Some("guard"));
+    assert!(!matches_json(&flushed_guard.to_string(), &c, want));
+
+    // Flushing `web_redirect` while keeping `table inet deepwork` fails.
+    let mut flushed_redir = intact.clone();
+    flushed_redir["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e.pointer("/rule/chain").and_then(Value::as_str) != Some("web_redirect"));
+    assert!(!matches_json(&flushed_redir.to_string(), &c, want));
+
+    // Altering a redirect port fails.
+    let altered_port = intact.to_string().replace("41443", "59999");
+    assert!(!matches_json(&altered_port, &c, want));
+
+    // Emptying `doh4` set fails.
+    let mut empty_doh = intact.clone();
+    for entry in empty_doh["nftables"].as_array_mut().unwrap() {
+        if entry.pointer("/set/name").and_then(Value::as_str) == Some("doh4") {
+            entry["set"]["elem"] = serde_json::json!([]);
+        }
+    }
+    assert!(!matches_json(&empty_doh.to_string(), &c, want));
+
+    // Keeping `web_redirect` around when filtering is disabled fails.
+    let no_filter = NetWant {
+        doh: true,
+        filter: false,
+        tunnels: true,
+    };
+    assert!(!matches_json(&intact.to_string(), &c, no_filter));
+
+    // Malformed or unexpected JSON returns false without panicking.
+    assert!(!matches_json("not json", &c, want));
+    assert!(!matches_json("{}", &c, want));
+    assert!(!matches_json(
+        r#"{"nftables": [123, null, {"rule": "bad"}]}"#,
+        &c,
+        want
+    ));
+}

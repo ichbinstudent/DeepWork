@@ -65,6 +65,8 @@ pub struct Enforcer {
     cached_section: Option<String>,
     last_hosts_stat: Option<HostsStat>,
     last_hosts_check: Instant,
+    last_policies_check: Instant,
+    policies_dirty: bool,
     last_lock: Option<Instant>,
     last_lock_error: Option<String>,
     hardcore_until: f64,
@@ -127,6 +129,8 @@ impl Enforcer {
             cached_section: None,
             last_hosts_stat: None,
             last_hosts_check: Instant::now(),
+            last_policies_check: Instant::now(),
+            policies_dirty: false,
             last_lock: None,
             last_lock_error: None,
             hardcore_until: 0.0,
@@ -252,12 +256,6 @@ impl Enforcer {
                 Err(e) => eprintln!("deepwork: cannot update the hosts file: {e}"),
             }
             if changed {
-                if priority_changed
-                    && let Some(p) = &self.policies
-                    && let Err(e) = p.apply(&plan.priority)
-                {
-                    eprintln!("deepwork: cannot update browser policies: {e}");
-                }
                 self.last_domains = Some(plan.domains.clone());
                 self.last_priority = Some(plan.priority.clone());
                 self.last_doh = plan.block_doh;
@@ -267,6 +265,20 @@ impl Enforcer {
                         set.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
                     }
                     net.set_blocked(set);
+                }
+            }
+        }
+        let periodic_policies = !plan.priority.is_empty()
+            && self.last_policies_check.elapsed() > Duration::from_secs(5);
+        if let Some(p) = &self.policies
+            && (priority_changed || self.policies_dirty || periodic_policies)
+        {
+            self.last_policies_check = Instant::now();
+            match p.apply(&plan.priority) {
+                Ok(()) => self.policies_dirty = false,
+                Err(e) => {
+                    self.policies_dirty = true;
+                    eprintln!("deepwork: cannot update browser policies: {e}");
                 }
             }
         }
@@ -423,7 +435,11 @@ impl Enforcer {
             net.cleanup();
         }
         match &self.policies {
-            Some(p) => p.cleanup(),
+            Some(p) => {
+                p.cleanup()?;
+                self.policies_dirty = false;
+                Ok(())
+            }
             None => Ok(()),
         }
     }

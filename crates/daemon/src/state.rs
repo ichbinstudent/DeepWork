@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    AppMode, Block, BlockConfig, DAY, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, Settings,
-    TimeZone, WEEK_MINUTES, hash_password, pin_zone, random_text, schedule_minutes,
-    settings_weakening, system_zone, today_key, today_key_in, validate_config, verify_password,
-    weakening_reasons, zones_differ,
+    AppMode, Block, BlockConfig, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK,
+    LockKind, MAX_HARDCORE_SECONDS, Settings, TimeZone, WEEK_MINUTES, hash_password, pin_zone,
+    random_text, schedule_minutes, settings_weakening, system_zone, today_key, today_key_in,
+    validate_config, verify_password, weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -291,6 +291,7 @@ impl Daemon {
                 shift(&mut b.rt.cycle_start);
                 shift(&mut b.rt.pause_until);
                 shift(&mut b.rt.unlocked_until);
+                shift(&mut b.rt.exit_cooldown_until);
                 shift(&mut b.config.protect_until);
                 if let Some((start, end)) = window {
                     let real_now = prev + mono_dt;
@@ -342,17 +343,25 @@ impl Daemon {
                 if !b.rt.lock_boot_id.is_empty()
                     || b.rt.session_until != 0.0
                     || b.rt.cycle_start != 0.0
+                    || b.rt.exit_cooldown_until != 0.0
                     || stale_unlock
                 {
                     b.rt.lock_boot_id.clear();
                     b.rt.session_until = 0.0;
                     b.rt.session_start = 0.0;
                     b.rt.cycle_start = 0.0;
+                    b.rt.exit_cooldown_until = 0.0;
                     if stale_unlock {
                         b.rt.unlocked_until = 0.0;
                     }
                     self.dirty = true;
                 }
+            }
+            if b.rt.exit_cooldown_until != 0.0
+                && now > b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
+            {
+                b.rt.exit_cooldown_until = 0.0;
+                self.dirty = true;
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
                 b.rt.pause_until = 0.0;
@@ -771,6 +780,7 @@ impl Daemon {
             protected,
             effective_website_count,
             effective_app_count,
+            exit_cooldown_until: active_exit_cooldown(b, now),
         }
     }
 
@@ -841,6 +851,7 @@ impl Daemon {
                         protected,
                         effective_website_count,
                         effective_app_count,
+                        exit_cooldown_until: active_exit_cooldown(b, now),
                     }
                 })
                 .collect(),
@@ -1027,6 +1038,7 @@ impl Daemon {
             Request::DeleteBlock { id } => wrap(self.delete(&id, now)),
             Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
+            Request::CancelExit { id } => wrap(self.cancel_exit(&id)),
             Request::UnlockChallenge { id } => wrap(self.challenge(&id, now)),
             Request::Unlock { id, response } => match self.begin_unlock(&id, &response, now) {
                 UnlockStep::Done(resp) => (resp.ok, serde_json::to_vec(&resp).unwrap_or_default()),
@@ -1291,6 +1303,45 @@ impl Daemon {
         Ok(())
     }
 
+    fn require_exit_cooldown(&mut self, id: &str, verb: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        if b.config.lock != LockKind::None || !b.in_window(now) {
+            return Ok(());
+        }
+        let until = b.rt.exit_cooldown_until;
+        if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+            b.rt.exit_cooldown_until = 0.0;
+            return Ok(());
+        }
+        let name = b.config.name.clone();
+        if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
+            b.rt.exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
+            self.dirty = true;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "{verb} “{name}” requires a {}-second cooldown. Try again in {}.",
+                    EXIT_COOLDOWN_SECONDS as u64,
+                    seconds_text(EXIT_COOLDOWN_SECONDS)
+                ),
+            ));
+        }
+        let remaining = until - now;
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!(
+                "Cooldown active for “{name}”. Try again in {}.",
+                seconds_text(remaining)
+            ),
+        ))
+    }
+
+    fn cancel_exit(&mut self, id: &str) -> R<()> {
+        let b = self.block_mut(id)?;
+        b.rt.exit_cooldown_until = 0.0;
+        Ok(())
+    }
+
     fn delete(&mut self, id: &str, now: f64) -> R<()> {
         self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
@@ -1304,6 +1355,7 @@ impl Daemon {
                 ),
             ));
         }
+        self.require_exit_cooldown(id, "Deleting", now)?;
         self.p.blocks.retain(|b| b.id != id);
         self.block_counts.remove(id);
         self.challenges.remove(id);
@@ -1347,6 +1399,7 @@ impl Daemon {
         b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
         b.rt.unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
+        b.rt.exit_cooldown_until = 0.0;
         if b.rt.lock_boot_id.is_empty() {
             b.rt.lock_boot_id = boot;
         }
@@ -1363,12 +1416,15 @@ impl Daemon {
                 format!("“{}” is locked. Unlock it first.", b.config.name),
             ));
         }
+        self.require_exit_cooldown(id, "Stopping", now)?;
+        let b = self.block_mut(id)?;
         if let Some((_, end)) = b.sched_window(now) {
             b.rt.skip_until = end.min(now + DAY);
         }
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;
         b.rt.unlocked_until = 0.0;
+        b.rt.exit_cooldown_until = 0.0;
         b.rt.pause_until = 0.0;
         b.rt.pause_grant = 0.0;
         b.rt.pause_key.clear();
@@ -1595,9 +1651,9 @@ impl Daemon {
 
     fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
         let boot = self.boot_id.clone();
-        if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &boot)) {
-            let reasons = settings_weakening(&self.p.settings, &settings);
-            if !reasons.is_empty() {
+        let reasons = settings_weakening(&self.p.settings, &settings);
+        if !reasons.is_empty() {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &boot)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -1607,13 +1663,22 @@ impl Daemon {
                     ),
                 ));
             }
-        }
-        if self.p.frozen_until > now && !settings_weakening(&self.p.settings, &settings).is_empty()
-        {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                "Settings can't be relaxed during a freeze",
-            ));
+            if let Some(b) = self.p.blocks.iter().find(|b| b.enforcing(now)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is currently active, so you can't {} right now.",
+                        b.config.name,
+                        join_human(&reasons)
+                    ),
+                ));
+            }
+            if self.p.frozen_until > now {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "Settings can't be relaxed during a freeze",
+                ));
+            }
         }
         self.p.settings = settings;
         self.bump_config_version();
@@ -1677,6 +1742,17 @@ fn join_human(items: &[&str]) -> String {
     }
 }
 
+fn active_exit_cooldown(b: &Block, now: f64) -> f64 {
+    if b.in_window(now)
+        && b.rt.exit_cooldown_until > 0.0
+        && now <= b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
+    {
+        b.rt.exit_cooldown_until
+    } else {
+        0.0
+    }
+}
+
 #[derive(Serialize)]
 struct BlockStatusWire<'a> {
     id: &'a str,
@@ -1698,6 +1774,7 @@ struct BlockStatusWire<'a> {
     protected: bool,
     effective_website_count: usize,
     effective_app_count: usize,
+    exit_cooldown_until: f64,
 }
 
 #[derive(Serialize)]

@@ -205,12 +205,15 @@ impl Policies {
 
     /// Block `domains` (most important first); none takes our policies out.
     pub fn apply(&self, domains: &[String]) -> std::io::Result<()> {
+        let mut errors = Vec::new();
         if domains.is_empty() {
             for flavor in self.layout.chromium {
                 let dir = self.path(flavor.dir);
                 let file = dir.join(POLICY_FILE);
-                if file.exists() {
-                    fs::remove_file(&file)?;
+                if file.exists()
+                    && let Err(e) = fs::remove_file(&file)
+                {
+                    errors.push(format!("{}: {e}", file.display()));
                 }
             }
             self.cache
@@ -218,22 +221,32 @@ impl Policies {
                 .unwrap_or_else(|e| e.into_inner())
                 .chromium = None;
         } else if !self.layout.chromium.is_empty() {
-            self.apply_chromium(domains)?;
+            self.apply_chromium(domains, &mut errors);
         }
         if let Some((policy, markers)) = self.layout.firefox {
             if domains.is_empty() {
-                self.restore_firefox(policy)?;
-            } else if self.installed(markers) || self.path(policy).exists() {
-                self.apply_firefox(policy, domains)?;
+                if let Err(e) = self.restore_firefox(policy) {
+                    errors.push(format!("firefox: {e}"));
+                }
+            } else if (self.installed(markers) || self.path(policy).exists())
+                && let Err(e) = self.apply_firefox(policy, domains)
+            {
+                errors.push(format!("firefox: {e}"));
             }
         }
-        if let Some(store) = &self.layout.chromium_store {
-            store.apply(domains)?;
+        if let Some(store) = &self.layout.chromium_store
+            && let Err(e) = store.apply(domains)
+        {
+            errors.push(format!("chromium policy store: {e}"));
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(errors.join("; ")))
+        }
     }
 
-    fn apply_chromium(&self, domains: &[String]) -> std::io::Result<()> {
+    fn apply_chromium(&self, domains: &[String], errors: &mut Vec<String>) {
         let top = &domains[..domains.len().min(CHROMIUM_MAX_ENTRIES)];
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let same_top = guard
@@ -262,16 +275,32 @@ impl Policies {
                         continue;
                     }
                 }
-                fs::create_dir_all(&dir)?;
-                crate::write_atomic(&file, &cache.serialized, 0o644)?;
-                if let Some(stamp) = file_stamp(&file) {
-                    cache.flavor_stamps.insert(file, stamp);
+                let write_res = fs::create_dir_all(&dir)
+                    .and_then(|()| crate::write_atomic(&file, &cache.serialized, 0o644));
+                match write_res {
+                    Ok(()) => {
+                        if let Some(stamp) = file_stamp(&file) {
+                            cache.flavor_stamps.insert(file, stamp);
+                        } else {
+                            cache.flavor_stamps.remove(&file);
+                        }
+                    }
+                    Err(e) => {
+                        cache.flavor_stamps.remove(&file);
+                        errors.push(format!("{}: {e}", file.display()));
+                    }
                 }
             }
-            return Ok(());
+            return;
         }
 
-        let bytes = serde_json::to_string_pretty(&chromium_policy(domains))?.into_bytes();
+        let bytes = match serde_json::to_string_pretty(&chromium_policy(domains)) {
+            Ok(s) => s.into_bytes(),
+            Err(e) => {
+                errors.push(format!("chromium policy serialize: {e}"));
+                return;
+            }
+        };
         let mut flavor_stamps = HashMap::new();
         for flavor in self.layout.chromium {
             let dir = self.path(flavor.dir);
@@ -287,10 +316,17 @@ impl Policies {
                 }
                 continue;
             }
-            fs::create_dir_all(&dir)?;
-            crate::write_atomic(&file, &bytes, 0o644)?;
-            if let Some(stamp) = file_stamp(&file) {
-                flavor_stamps.insert(file, stamp);
+            let write_res =
+                fs::create_dir_all(&dir).and_then(|()| crate::write_atomic(&file, &bytes, 0o644));
+            match write_res {
+                Ok(()) => {
+                    if let Some(stamp) = file_stamp(&file) {
+                        flavor_stamps.insert(file, stamp);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", file.display()));
+                }
             }
         }
         guard.chromium = Some(ChromiumCache {
@@ -298,7 +334,6 @@ impl Policies {
             serialized: bytes,
             flavor_stamps,
         });
-        Ok(())
     }
 
     fn firefox_backup(&self) -> PathBuf {
