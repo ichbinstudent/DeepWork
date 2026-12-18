@@ -8,8 +8,8 @@ use deepwork_core::model::LockKind;
 
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, decorative_icon, dot, icon_button, pill,
-    set_accessible_description, signature, status_icon,
+    badge, block_summary, clear_listbox, decorative_icon, decorative_lock_icon, dot, icon_button,
+    pill, signature,
 };
 use crate::window::Ctx;
 
@@ -77,11 +77,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .build();
                 row.add_prefix(&dot(&b.config.color));
                 if b.config.lock != LockKind::None {
-                    let lock_label = format!("Lock: {}", b.config.lock.label());
-                    let img = status_icon("changes-prevent-symbolic", &lock_label);
-                    img.add_css_class("dim-label");
-                    row.add_suffix(&img);
-                    set_accessible_description(&row, &format!("{summary} · {lock_label}"));
+                    row.add_suffix(&decorative_lock_icon(b.config.lock));
                 }
                 let (text, class) = badge(b);
                 row.add_suffix(&pill(text, class));

@@ -12,11 +12,11 @@ use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, dot, icon_button, icon_button_labeled, live_line, pill,
-    plural, set_accessible_description, set_accessible_name, short_duration, signature,
-    status_icon, text_button,
+    badge, block_summary, clear_listbox, decorative_lock_icon, dot, icon_button,
+    icon_button_labeled, live_line, pill, plural, set_accessible_name, short_duration, signature,
+    text_button,
 };
-use crate::widgets::ring::{Ring, RingColor};
+use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
@@ -109,11 +109,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
         .build();
     row.add_prefix(&dot(&b.config.color));
     if b.config.lock != LockKind::None {
-        let lock_label = format!("Lock: {}", b.config.lock.label());
-        let img = status_icon("changes-prevent-symbolic", &lock_label);
-        img.add_css_class("dim-label");
-        row.add_suffix(&img);
-        set_accessible_description(&row, &format!("{summary} · {lock_label}"));
+        row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
     let start = text_button("Start", &[]);
     {
@@ -306,22 +302,31 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let enforcing: Vec<&&BlockStatus> = active.iter().filter(|b| b.enforcing).collect();
             if frozen {
+                let until = format_time(s.frozen_until);
                 title.set_label("Frozen");
-                subtitle.set_label(&format!(
-                    "Your computer stays locked until {}.",
-                    format_time(s.frozen_until)
-                ));
+                subtitle.set_label(&format!("Your computer stays locked until {until}."));
                 ring.set(
                     1.0,
                     RingColor::Named("blue".into()),
                     &format_clock(s.frozen_until - now),
                     "FROZEN",
+                    RingMode::Frozen,
                 );
+                ctx.announce_change(
+                    "freeze_state",
+                    &format!("frozen:{until}"),
+                    Some(&format!(
+                        "Frozen until {until}. Your computer stays locked."
+                    )),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+                ctx.record_announcement_state("hero_state", "frozen");
             } else if let Some(primary) = active.iter().max_by(|a, b| {
                 a.window_end
                     .unwrap_or(0.0)
                     .total_cmp(&b.window_end.unwrap_or(0.0))
             }) {
+                ctx.record_announcement_state("freeze_state", "not_frozen");
                 let sites: std::collections::BTreeSet<String> = enforcing
                     .iter()
                     .flat_map(|b| b.config.effective_websites())
@@ -344,15 +349,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             }
                         })
                         .fold(f64::MAX, f64::min);
-                    subtitle.set_label(&format!(
-                        "Everything is unblocked until {}. Enjoy it.",
-                        format_time(back)
-                    ));
+                    let until = format_time(back);
+                    subtitle
+                        .set_label(&format!("Everything is unblocked until {until}. Enjoy it."));
                     ring.set(
                         ((back - now) / 300.0).clamp(0.0, 1.0),
                         RingColor::Named("green".into()),
                         &format_clock(back - now),
                         "BREAK",
+                        RingMode::Break,
+                    );
+                    ctx.announce_change(
+                        "hero_state",
+                        "break",
+                        Some(&format!(
+                            "On a break. Everything is unblocked until {until}."
+                        )),
+                        gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 } else {
                     title.set_label("Focus mode is on");
@@ -380,24 +393,36 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         what.push(plural(apps.len(), "app", "apps"));
                     }
                     let locked = active.iter().any(|b| b.locked);
-                    subtitle.set_label(&format!(
-                        "Blocking {} until {}{}",
-                        what.join(" and "),
-                        format_time(end),
-                        if s.hardcore.until > now {
-                            " · hardcore"
-                        } else if locked {
-                            " · locked"
-                        } else {
-                            ""
-                        }
-                    ));
+                    let until = format_time(end);
+                    let (ui_suffix, spoken_suffix, lock_tag) = if s.hardcore.until > now {
+                        (" · hardcore", ", hardcore", "hardcore")
+                    } else if locked {
+                        (" · locked", ", locked", "locked")
+                    } else {
+                        ("", "", "unlocked")
+                    };
+                    let what_text = what.join(" and ");
+                    subtitle.set_label(&format!("Blocking {what_text} until {until}{ui_suffix}"));
                     let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
                     ring.set(
                         frac,
                         RingColor::Named(primary.config.color.clone()),
                         &format_clock(end - now),
                         "REMAINING",
+                        RingMode::Focus,
+                    );
+                    let spoken = if what_text.is_empty() {
+                        format!("Focus mode is on until {until}{spoken_suffix}.")
+                    } else {
+                        format!(
+                            "Focus mode is on. Blocking {what_text} until {until}{spoken_suffix}."
+                        )
+                    };
+                    ctx.announce_change(
+                        "hero_state",
+                        &format!("focus:{what_text}:{until}:{lock_tag}"),
+                        Some(&spoken),
+                        gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 }
             } else {
@@ -422,7 +447,28 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     RingColor::Accent,
                     &short_duration(today),
                     "FOCUSED TODAY",
+                    RingMode::Idle,
                 );
+                let freeze_ended = ctx.announce_change(
+                    "freeze_state",
+                    "not_frozen",
+                    Some("Freeze ended."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+                if freeze_ended {
+                    ctx.record_announcement_state("hero_state", "idle");
+                } else {
+                    ctx.announce_change(
+                        "hero_state",
+                        "idle",
+                        Some(if s.blocks.is_empty() {
+                            "No blocks running."
+                        } else {
+                            "Focus mode ended. Ready to focus."
+                        }),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
             }
         }
     };
