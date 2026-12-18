@@ -113,9 +113,8 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     }
     actions.append(&more);
 
-    if b.locked {
-        let unlockable =
-            !b.protected && matches!(b.config.lock, LockKind::Random | LockKind::Password);
+    if b.session_locked {
+        let unlockable = matches!(b.config.lock, LockKind::Random | LockKind::Password);
         let label = if unlockable {
             format!("Unlock {}", b.config.name)
         } else {
@@ -138,15 +137,9 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         let stop = text_button("Stop", &["flat", "error"]);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |btn| {
+        stop.connect_clicked(move |_| {
             if let Some(b) = ctx.store.block(&id) {
-                if b.config.lock == LockKind::None {
-                    dialogs::confirm_stop(&ctx, &b);
-                } else {
-                    btn.set_sensitive(false);
-                    let (btn, id) = (btn.clone(), id.clone());
-                    ctx.act(move |c| c.stop_block(&id), move |_| btn.set_sensitive(true));
-                }
+                dialogs::confirm_stop(&ctx, &b);
             }
         });
         actions.append(&stop);
@@ -297,7 +290,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     struct DashboardBlockKey {
         id: String,
         active: bool,
-        locked: bool,
+        session_locked: bool,
         on_break: bool,
         paused: bool,
         can_break: bool,
@@ -353,7 +346,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
                         k.id == b.id
                             && k.active == b.active
-                            && k.locked == b.locked
+                            && k.session_locked == b.session_locked
                             && k.on_break == b.on_break
                             && k.paused == b.paused
                             && k.can_break == (b.allowance_left >= 60.0)
@@ -373,7 +366,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         .map(|b| DashboardBlockKey {
                             id: b.id.clone(),
                             active: b.active,
-                            locked: b.locked,
+                            session_locked: b.session_locked,
                             on_break: b.on_break,
                             paused: b.paused,
                             can_break: b.allowance_left >= 60.0,
@@ -571,7 +564,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     } else if app_count > 0 {
                         what.push(plural(app_count, "app", "apps"));
                     }
-                    let locked = active.iter().any(|b| b.locked);
+                    let locked = active.iter().any(|b| b.session_locked);
                     let until = format_time(end);
                     let (ui_suffix, spoken_suffix, lock_tag) = if s.hardcore.until > now {
                         (" · hardcore", ", hardcore", "hardcore")

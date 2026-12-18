@@ -382,6 +382,17 @@ pub const COLORS: &[&str] = &[
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
 ];
 
+/// Which lock scope an unlock challenge or unlock response applies to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlockScope {
+    /// Temporarily allow stopping an active session or scheduled window.
+    #[default]
+    Session,
+    /// Temporarily allow weakening block settings, deleting the block, or relaxing app settings.
+    Settings,
+}
+
 /// State that only the daemon writes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -390,8 +401,10 @@ pub struct BlockRuntime {
     pub session_until: f64,
     /// A scheduled window was stopped early; ignore the schedule until then.
     pub skip_until: f64,
-    /// Unlocked for the rest of the current window.
-    pub unlocked_until: f64,
+    /// Temporary unlock window for stopping an active session.
+    pub session_unlocked_until: f64,
+    /// Temporary unlock window for weakening or deleting protected settings.
+    pub settings_unlocked_until: f64,
     /// Allowance break.
     pub pause_until: f64,
     /// Seconds granted for the active allowance break (caps early-end refunds).
@@ -1009,7 +1022,8 @@ impl Block {
 
     /// The "protect settings until" date is in force. It follows the lock
     /// type: a restart lock lifts it after a reboot; random text and password
-    /// locks can lift it early through [`Block::locked`]'s unlock window.
+    /// locks can lift it temporarily through [`Block::settings_locked`]'s
+    /// unlock window.
     pub fn protection_active(&self, now: f64, boot_id: &str) -> bool {
         if self.config.protect_until <= now {
             return false;
@@ -1022,19 +1036,39 @@ impl Block {
         }
     }
 
-    /// Whether the block may NOT be stopped, deleted or weakened right now:
-    /// it is running with a lock, or its settings are protected until a date,
-    /// and it hasn't been unlocked.
-    pub fn locked(&self, now: f64, boot_id: &str) -> bool {
-        let running_locked = self.in_window(now)
+    fn running_locked(&self, now: f64, boot_id: &str) -> bool {
+        self.in_window(now)
             && match self.config.lock {
                 LockKind::None => false,
                 LockKind::Restart => {
                     self.rt.lock_boot_id.is_empty() || self.rt.lock_boot_id == boot_id
                 }
                 _ => true,
-            };
-        (running_locked || self.protection_active(now, boot_id)) && self.rt.unlocked_until <= now
+            }
+    }
+
+    /// Whether the running session may NOT be stopped right now.
+    pub fn session_locked(&self, now: f64, boot_id: &str) -> bool {
+        self.running_locked(now, boot_id) && self.rt.session_unlocked_until <= now
+    }
+
+    /// Whether the block's settings may NOT be weakened or deleted right now.
+    pub fn settings_locked(&self, now: f64, boot_id: &str) -> bool {
+        (self.running_locked(now, boot_id) || self.protection_active(now, boot_id))
+            && self.rt.settings_unlocked_until <= now
+    }
+
+    /// Whether the given unlock scope is currently locked.
+    pub fn locked_for(&self, scope: UnlockScope, now: f64, boot_id: &str) -> bool {
+        match scope {
+            UnlockScope::Session => self.session_locked(now, boot_id),
+            UnlockScope::Settings => self.settings_locked(now, boot_id),
+        }
+    }
+
+    /// Whether either the active session or settings protection is currently locked.
+    pub fn locked(&self, now: f64, boot_id: &str) -> bool {
+        self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
     }
 
     /// End of the current hardcore window: while it runs, nobody gets

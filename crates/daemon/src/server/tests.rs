@@ -554,6 +554,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             &Request::Unlock {
                 id: id1,
                 response: "wrong-pass".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         );
         assert!(!resp.ok);
@@ -673,6 +674,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
             &Request::Unlock {
                 id: id.clone(),
                 response: "wrong".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         );
         assert_eq!(r.error.as_deref(), Some("Wrong password"));
@@ -696,6 +698,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
                 &Request::Unlock {
                     id,
                     response: "wrong".into(),
+                    scope: deepwork_core::protocol::UnlockScope::Session,
                 },
             )
         }));
@@ -725,6 +728,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
         &Request::Unlock {
             id,
             response: "right-password".into(),
+            scope: deepwork_core::protocol::UnlockScope::Session,
         },
     );
     assert!(!r.ok);
@@ -813,6 +817,7 @@ fn password_create_update_and_unlock_over_ipc() {
             &Request::Unlock {
                 id: id.clone(),
                 response: "pass-v1".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         )
         .ok
@@ -825,6 +830,7 @@ fn password_create_update_and_unlock_over_ipc() {
             &Request::Unlock {
                 id,
                 response: "pass-v2".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         )
         .ok
