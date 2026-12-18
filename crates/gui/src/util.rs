@@ -1,7 +1,7 @@
 //! Small widget helpers.
 
 use adw::prelude::*;
-use deepwork_core::model::BlockConfig;
+use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_clock, format_time};
 use gtk::gdk;
@@ -261,7 +261,7 @@ pub fn all_apps_but(allowed: usize) -> String {
     }
 }
 
-/// "2 lists · 46 websites · 22 apps · Weekdays 09:00–17:00"
+/// "2 lists · 46 websites · 22 apps · Weekdays 09:00–17:00 · Lock: Strict"
 pub fn block_summary(cfg: &BlockConfig) -> String {
     let mut parts = vec![];
     if !cfg.lists.is_empty() {
@@ -282,7 +282,21 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
     if cfg.schedule_enabled && !cfg.schedule.is_empty() {
         parts.push(describe_schedule(&cfg.schedule));
     }
+    if cfg.lock != LockKind::None {
+        parts.push(format!("Lock: {}", cfg.lock.label()));
+    }
     parts.join(" · ")
+}
+
+/// Decorative lock indicator paired with visible lock text in the row subtitle.
+pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
+    let img = gtk::Image::builder()
+        .icon_name("changes-prevent-symbolic")
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .tooltip_text(format!("Lock: {}", lock.label()))
+        .build();
+    img.add_css_class("dim-label");
+    img
 }
 
 /// One-line live state for an active block.
@@ -605,5 +619,46 @@ mod tests {
 
         dialog.force_close();
         win.destroy();
+    }
+
+    #[test]
+    fn block_summary_omits_lock_for_none() {
+        let cfg = BlockConfig {
+            websites: vec!["example.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        };
+        let summary = block_summary(&cfg);
+        assert_eq!(summary, "1 website");
+        assert!(!summary.contains("Lock:"));
+    }
+
+    #[test]
+    fn block_summary_includes_lock_label_for_all_locked_kinds() {
+        for lock in LockKind::ALL {
+            let cfg = BlockConfig {
+                websites: vec!["example.com".into()],
+                lock,
+                ..Default::default()
+            };
+            let summary = block_summary(&cfg);
+            if lock == LockKind::None {
+                assert!(!summary.contains("Lock:"));
+            } else {
+                assert!(
+                    summary.ends_with(&format!(" · Lock: {}", lock.label())),
+                    "unexpected summary for {lock:?}: {summary}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_summary_empty_locked_block_keeps_empty_and_lock() {
+        let cfg = BlockConfig {
+            lock: LockKind::Strict,
+            ..Default::default()
+        };
+        assert_eq!(block_summary(&cfg), "Empty · Lock: Strict");
     }
 }

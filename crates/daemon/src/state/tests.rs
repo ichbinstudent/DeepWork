@@ -1402,9 +1402,14 @@ fn guessing_passwords_gets_slow() {
 
 #[test]
 fn allow_only_blocks() {
+    const ALLOWED: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/project-meta"
+    } else {
+        "project-meta"
+    };
     let cfg = BlockConfig {
         name: "Heptabase only".into(),
-        apps: vec!["project-meta".into()],
+        apps: vec![ALLOWED.into()],
         app_mode: AppMode::Allow,
         ..Default::default()
     };
@@ -1417,10 +1422,7 @@ fn allow_only_blocks() {
     assert!(plan.apps.block.is_empty());
     assert_eq!(
         plan.apps.allow_only,
-        vec![(
-            vec!["project-meta".to_string()],
-            "Heptabase only".to_string()
-        )]
+        vec![(vec![ALLOWED.to_string()], "Heptabase only".to_string())]
     );
 
     // Where apps can't be told apart from the rest, it's refused.
@@ -1452,7 +1454,14 @@ fn allow_only_blocks() {
         .ok
     );
     let mut more = locked_cfg;
-    more.apps.push("firefox".into());
+    more.apps.push(
+        if cfg!(target_os = "linux") {
+            "/usr/bin/firefox"
+        } else {
+            "firefox"
+        }
+        .into(),
+    );
     let r = d.handle(
         Request::UpdateBlock {
             id,

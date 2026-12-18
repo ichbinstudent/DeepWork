@@ -295,6 +295,7 @@ fn applies_autostart_masking_without_mutating_cache() {
         {
             let mut known = procfs.known.lock().unwrap();
             let entry = known.get_mut(&cpid).unwrap();
+            entry.system_exe = true;
             entry.app_id = Some("org.example.Demo".to_string());
             entry.app_unit = Some("app-org.example.Demo-1.scope".to_string());
         }
@@ -436,6 +437,67 @@ fn non_dumpable_programs_stay_their_users() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(fs::metadata(&base).unwrap().uid(), me);
+}
+
+#[test]
+fn autostart_clears_app_unit_only_for_system_exe() {
+    let autostart: HashSet<String> = ["nm-applet".to_string()].into_iter().collect();
+
+    // Unprivileged binary spoofing an /etc/xdg/autostart app_id must keep its app_unit
+    // so allow-only blocks still terminate it.
+    let mut spoofed = Proc {
+        pid: 100,
+        exe: "/home/user/.local/bin/game".into(),
+        system_exe: false,
+        app_id: Some("nm-applet".into()),
+        app_unit: Some("app-gnome-nm-applet-100.scope".into()),
+        ..Default::default()
+    };
+    clear_autostart_unit(&mut spoofed, &autostart);
+    assert_eq!(
+        spoofed.app_unit.as_deref(),
+        Some("app-gnome-nm-applet-100.scope")
+    );
+
+    // Genuine root-owned autostart binary clears its app_unit.
+    let mut real = Proc {
+        pid: 101,
+        exe: "/usr/bin/nm-applet".into(),
+        system_exe: true,
+        app_id: Some("nm-applet".into()),
+        app_unit: Some("app-gnome-nm-applet-101.scope".into()),
+        ..Default::default()
+    };
+    clear_autostart_unit(&mut real, &autostart);
+    assert_eq!(real.app_unit, None);
+}
+
+#[test]
+fn read_proc_verifies_canonical_exe_and_root_ownership() {
+    // Our own test binary is built in target/ and owned by the current user (not root
+    // in normal unprivileged test runs).
+    let me = read_proc(std::process::id(), 1000).unwrap();
+    assert!(
+        deepwork_core::model::is_canonical_linux_path(&me.exe),
+        "expected canonical exe path, got {:?}",
+        me.exe
+    );
+    let my_exe_uid = fs::metadata("/proc/self/exe").unwrap().uid();
+    assert_eq!(me.system_exe, my_exe_uid == 0);
+
+    // A root-owned system binary reports system_exe == true and its canonical path.
+    let sleep_bin = fs::canonicalize("/bin/sleep")
+        .or_else(|_| fs::canonicalize("/usr/bin/sleep"))
+        .expect("sleep binary present");
+    let mut child = std::process::Command::new(&sleep_bin)
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    let info = read_proc(child.id(), 1000).expect("read_proc on sleep");
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(info.exe, sleep_bin.to_str().unwrap());
+    assert!(info.system_exe, "expected root-owned sleep binary");
 }
 
 struct Sleeper {

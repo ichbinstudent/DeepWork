@@ -91,6 +91,20 @@ pub fn is_user_account(uid: u32, uid_min: u32) -> bool {
     uid != 0 && uid >= uid_min && !SYSTEM_RANGES.iter().any(|r| r.contains(&uid))
 }
 
+/// Clear `app_unit` for root-owned system autostart processes so allow-only
+/// blocks do not close desktop agents/applets started from `/etc/xdg/autostart`.
+/// Unprivileged binaries cannot clear their `app_unit` by forging an autostart
+/// `app_id`.
+fn clear_autostart_unit(p: &mut Proc, system: &HashSet<String>) {
+    if p.system_exe
+        && p.app_id
+            .as_ref()
+            .is_some_and(|id| system.contains(&id.to_lowercase()))
+    {
+        p.app_unit = None;
+    }
+}
+
 /// Opens a Linux process file descriptor for `pid` (`O_CLOEXEC` is set by the kernel).
 fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
     // SAFETY: plain syscall; a non-negative return value is a newly opened fd owned by us.
@@ -169,12 +183,7 @@ impl ProcessTable for ProcFs {
             .values()
             .cloned()
             .map(|mut p| {
-                if p.app_id
-                    .as_ref()
-                    .is_some_and(|id| system.contains(&id.to_lowercase()))
-                {
-                    p.app_unit = None;
-                }
+                clear_autostart_unit(&mut p, &system);
                 p
             })
             .collect()
