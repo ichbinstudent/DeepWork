@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod a11y;
+mod announce;
 mod apps;
 mod dialogs;
 mod editor;

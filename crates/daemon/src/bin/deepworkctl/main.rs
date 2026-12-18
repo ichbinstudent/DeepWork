@@ -15,9 +15,10 @@ const USAGE: &str = "usage: deepworkctl <command>
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if any block is locked or a freeze is running
   lists                  show the built-in filter lists
-  add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:NAME>...
+  add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:PATH>...
                          create a block, e.g. add Social list:social reddit.com app:steam;
-                         only:NAME blocks every app except the ones named so
+                         only:PATH blocks every app except the ones named so (on Linux,
+                         a canonical root-owned executable path such as /usr/bin/firefox)
   delete <block>         delete a block (if it isn't locked)
   --version              show the version
 
@@ -170,6 +171,14 @@ fn main() {
         }
         ["add", name, rest @ ..] => {
             let cfg = parse_add(name, rest).unwrap_or_else(|e| fail(&e));
+            #[cfg(target_os = "linux")]
+            if cfg.app_mode == AppMode::Allow {
+                for app in &cfg.apps {
+                    if let Err(e) = deepwork_core::model::verify_linux_allow_path(app) {
+                        fail(&format!("only:{app}: {e}"));
+                    }
+                }
+            }
             let id = client.create_block(cfg, None).unwrap_or_else(|e| fail(&e));
             // Refer to it by name when that is unambiguous and easy to type.
             let same = status()

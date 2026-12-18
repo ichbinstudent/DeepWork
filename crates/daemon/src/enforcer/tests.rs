@@ -626,3 +626,67 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+struct CountingStore(Arc<AtomicUsize>);
+
+impl crate::browser::PolicyStore for CountingStore {
+    fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn toggling_doh_with_unchanged_priority_skips_browser_policies() {
+    let root = std::env::temp_dir().join(format!("dw-enforcer-doh-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("state")).unwrap();
+
+    let opts = Options {
+        root: root.clone(),
+        state_dir: root.join("state"),
+        sandbox: true,
+        force_net: false,
+        filter_uid_min: 1000,
+        filter_ports: (0, 0),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut plat = crate::platform::unsupported(&opts);
+    plat.browsers = Some(crate::browser::Layout {
+        chromium: &[],
+        chromium_store: Some(Box::new(CountingStore(Arc::clone(&calls)))),
+        firefox: None,
+    });
+    let resolver = Resolver::new(Arc::new(|_| vec![]), 1, Duration::from_secs(1));
+    let mut enforcer = Enforcer::with_resolver(plat, &opts, resolver, Duration::ZERO);
+
+    let mut plan = plan_for(&["blocked.invalid"], false);
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hosts_before = fs::read_to_string(root.join("etc/hosts")).unwrap();
+    assert!(hosts_before.contains("blocked.invalid"));
+    assert!(!hosts_before.contains(DOH_HOSTS[0]));
+
+    // Toggle block_doh on without changing priority: hosts updates, browser policies do not.
+    plan.block_doh = true;
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hosts_doh = fs::read_to_string(root.join("etc/hosts")).unwrap();
+    assert!(hosts_doh.contains(DOH_HOSTS[0]));
+
+    // Toggle block_doh off without changing priority: still no browser policy write.
+    plan.block_doh = false;
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hosts_off = fs::read_to_string(root.join("etc/hosts")).unwrap();
+    assert!(!hosts_off.contains(DOH_HOSTS[0]));
+
+    // Changing priority triggers a browser policy update.
+    plan.domains.insert("second.invalid".to_string());
+    plan.priority.push("second.invalid".to_string());
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
