@@ -1,7 +1,7 @@
 [Trigger]
 Operation = Remove
-Type = Package
-Target = deepwork-bin
+Type = Path
+Target = usr/bin/deepwork-daemon
 
 [Action]
 Description = Stopping DeepWork and removing its system rules

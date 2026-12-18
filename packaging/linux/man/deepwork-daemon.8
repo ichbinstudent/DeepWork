@@ -16,7 +16,13 @@ to apply.
 .TP
 .B \-\-cleanup
 Remove DeepWork's entries from the hosts file, the browser policies and the firewall, and give
-administrator rights back after hardcore mode, then exit.
+administrator rights back after hardcore mode, then exit. Refuses with a non-zero exit status if
+\fBstate.json\fR records an active lock or freeze or cannot be read safely.
+.TP
+.B \-\-force\-recovery
+Used together with \fB\-\-cleanup\fR to bypass active lock checks during emergency recovery.
+Only permitted when the host is booted into a rescue or single-user environment (or when no
+unexpired lock exists).
 .TP
 .BI \-\-filter\-uid\-min " uid"
 The lowest uid of a person's account (default 1000). Only their processes are network-filtered or
