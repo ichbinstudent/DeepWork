@@ -5,13 +5,50 @@ pub mod schedule;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, pango};
 
-pub fn set_source(cr: &cairo::Context, c: &gdk::RGBA, alpha: f64) {
+/// Set the Cairo source color using a normalized target alpha rather than
+/// multiplying by `c.alpha()`. This keeps contrast consistent across Adwaita
+/// Light (where foreground alpha is 0.80) and Adwaita Dark (1.00).
+pub fn set_source_alpha(cr: &cairo::Context, c: &gdk::RGBA, alpha: f64) {
     cr.set_source_rgba(
         c.red() as f64,
         c.green() as f64,
         c.blue() as f64,
-        c.alpha() as f64 * alpha,
+        alpha.clamp(0.0, 1.0),
     );
+}
+
+pub fn set_source_opaque(cr: &cairo::Context, c: &gdk::RGBA) {
+    set_source_alpha(cr, c, 1.0);
+}
+
+pub fn is_dark() -> bool {
+    adw::StyleManager::default().is_dark()
+}
+
+/// Queue a redraw on `widget` whenever Adwaita switches between Light and Dark
+/// or changes the system accent color.
+pub fn connect_theme_redraw(widget: &impl IsA<gtk::Widget>) {
+    let style = adw::StyleManager::default();
+    let w_dark = widget.downgrade();
+    let dark_id = style.connect_dark_notify(move |_| {
+        if let Some(w) = w_dark.upgrade() {
+            w.queue_draw();
+        }
+    });
+    let w_accent = widget.downgrade();
+    let accent_id = style.connect_accent_color_notify(move |_| {
+        if let Some(w) = w_accent.upgrade() {
+            w.queue_draw();
+        }
+    });
+    let ids = std::cell::RefCell::new(Some((dark_id, accent_id)));
+    widget.connect_destroy(move |_| {
+        if let Some((dark_id, accent_id)) = ids.borrow_mut().take() {
+            let style = adw::StyleManager::default();
+            style.disconnect(dark_id);
+            style.disconnect(accent_id);
+        }
+    });
 }
 
 pub fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {

@@ -10,7 +10,15 @@ use deepwork_core::DAY_NAMES;
 use deepwork_core::model::minute_of_week;
 use gtk::prelude::*;
 
-use super::{accent, measure_text, on_font_change, rounded_rect, set_source, text};
+use crate::theme::{
+    CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, ERASE_BORDER_ALPHA,
+    PREVIEW_BORDER_ALPHA, now_marker_colors,
+};
+
+use super::{
+    accent, connect_theme_redraw, is_dark, measure_text, on_font_change, rounded_rect,
+    set_source_alpha, set_source_opaque, text,
+};
 
 pub const SLOT_MIN: u32 = 30;
 pub const SLOTS_PER_DAY: usize = (24 * 60 / SLOT_MIN) as usize;
@@ -176,6 +184,7 @@ impl ScheduleGrid {
             on_change: Rc::default(),
         };
         grid.update_metrics();
+        connect_theme_redraw(&grid.area);
         grid.setup_draw();
         grid.setup_drag();
         {
@@ -231,12 +240,20 @@ impl ScheduleGrid {
             // hour labels
             for h in (0..24).step_by(3) {
                 let x = m.left + (h * 2) as f64 * cw;
-                set_source(cr, &fg, 0.5);
+                set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
                 text(area, cr, &format!("{h:02}"), x, 0.0, 0.0, HOUR_SCALE, false);
             }
             for (d, name) in DAY_NAMES.iter().enumerate() {
                 let y = m.top + d as f64 * (m.row_h + m.gap);
-                set_source(cr, &fg, if d == today { 0.95 } else { 0.55 });
+                set_source_alpha(
+                    cr,
+                    &fg,
+                    if d == today {
+                        CAIRO_LABEL_HIGHLIGHT_ALPHA
+                    } else {
+                        CAIRO_LABEL_ALPHA
+                    },
+                );
                 text(
                     area,
                     cr,
@@ -256,20 +273,57 @@ impl ScheduleGrid {
                     }
                     // extra gap between hours for readability
                     let x = m.left + c as f64 * cw + if c % 2 == 0 { 1.0 } else { 0.0 };
-                    let cell_w = cw - 1.5;
+                    let cell_w = (cw - 1.5).max(1.0);
                     if on {
-                        set_source(cr, &acc, if preview { 0.6 } else { 0.9 });
+                        set_source_opaque(cr, &acc);
+                        rounded_rect(cr, x, y, cell_w, m.row_h, 3.0);
+                        let _ = cr.fill();
+                        if preview && cell_w > 2.0 {
+                            set_source_alpha(cr, &fg, PREVIEW_BORDER_ALPHA);
+                            cr.set_line_width(1.5);
+                            rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, m.row_h - 1.5, 2.5);
+                            let _ = cr.stroke();
+                        }
+                    } else if preview {
+                        set_source_alpha(cr, &fg, ERASE_BORDER_ALPHA);
+                        cr.set_dash(&[3.0, 2.0], 0.0);
+                        cr.set_line_width(1.5);
+                        rounded_rect(
+                            cr,
+                            x + 0.75,
+                            y + 0.75,
+                            (cell_w - 1.5).max(1.0),
+                            m.row_h - 1.5,
+                            2.5,
+                        );
+                        let _ = cr.stroke();
+                        cr.set_dash(&[], 0.0);
                     } else {
-                        set_source(cr, &fg, if preview { 0.14 } else { 0.06 });
+                        set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
+                        cr.set_line_width(1.0);
+                        rounded_rect(
+                            cr,
+                            x + 0.5,
+                            y + 0.5,
+                            (cell_w - 1.0).max(1.0),
+                            m.row_h - 1.0,
+                            3.0,
+                        );
+                        let _ = cr.stroke();
                     }
-                    rounded_rect(cr, x, y, cell_w.max(1.0), m.row_h, 3.0);
-                    let _ = cr.fill();
                 }
             }
-            // "now" marker
+            // halo-cased "now" marker
             let y = m.top + today as f64 * (m.row_h + m.gap);
             let x = m.left + (now_mow % 1440.0) / SLOT_MIN as f64 * cw;
-            cr.set_source_rgba(0.88, 0.11, 0.14, 0.9);
+            let ((hr, hg, hb), (cr_r, cr_g, cr_b)) = now_marker_colors(is_dark());
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_source_rgb(hr, hg, hb);
+            cr.set_line_width(5.0);
+            cr.move_to(x, y - 2.0);
+            cr.line_to(x, y + m.row_h + 2.0);
+            let _ = cr.stroke();
+            cr.set_source_rgb(cr_r, cr_g, cr_b);
             cr.set_line_width(2.0);
             cr.move_to(x, y - 2.0);
             cr.line_to(x, y + m.row_h + 2.0);

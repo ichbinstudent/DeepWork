@@ -1,3 +1,11 @@
+:root {
+  --dw-muted-fg-color: color-mix(in srgb, var(--window-fg-color) 78%, transparent);
+}
+
+.muted-text {
+  color: var(--dw-muted-fg-color);
+}
+
 /* ---------- block colour dots ---------- */
 .dot {
   min-width: 12px;
@@ -15,15 +23,18 @@
 .dot.purple { background: var(--purple-3); }
 
 .color-choice {
-  padding: 3px;
-  min-width: 22px;
-  min-height: 22px;
+  padding: 4px;
+  min-width: 26px;
+  min-height: 26px;
   border-radius: 999px;
   background: none;
   box-shadow: none;
 }
 .color-choice:checked {
-  box-shadow: inset 0 0 0 2px var(--accent-color);
+  background: var(--card-bg-color);
+  box-shadow:
+    inset 0 0 0 2px var(--window-fg-color),
+    inset 0 0 0 4px var(--card-bg-color);
 }
 .color-choice .dot { min-width: 18px; min-height: 18px; }
 
@@ -61,7 +72,7 @@
   font-size: 0.77em;
   font-weight: 700;
   letter-spacing: 0.08em;
-  opacity: 0.6;
+  color: var(--dw-muted-fg-color);
 }
 
 /* ---------- small status pills ---------- */
@@ -73,16 +84,16 @@
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
 .pill-label.active {
-  color: var(--accent-color);
-  background: color-mix(in srgb, var(--accent-bg-color) 15%, transparent);
+  color: color-mix(in srgb, var(--accent-color) 70%, var(--window-fg-color));
+  background: color-mix(in srgb, var(--accent-bg-color) 12%, transparent);
 }
 .pill-label.locked {
-  color: var(--warning-color);
-  background: color-mix(in srgb, var(--warning-bg-color) 15%, transparent);
+  color: color-mix(in srgb, var(--warning-color) 70%, var(--window-fg-color));
+  background: color-mix(in srgb, var(--warning-bg-color) 12%, transparent);
 }
 .pill-label.break {
-  color: var(--success-color);
-  background: color-mix(in srgb, var(--success-bg-color) 15%, transparent);
+  color: color-mix(in srgb, var(--success-color) 70%, var(--window-fg-color));
+  background: color-mix(in srgb, var(--success-bg-color) 12%, transparent);
 }
 
 .numeric { font-feature-settings: "tnum"; }
@@ -103,7 +114,7 @@
   font-size: 0.82em;
   font-weight: 700;
   letter-spacing: 0.05em;
-  opacity: 0.6;
+  color: var(--dw-muted-fg-color);
 }
 
 .chart-card, .schedule-card {

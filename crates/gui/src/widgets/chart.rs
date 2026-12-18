@@ -5,7 +5,15 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
-use super::{accent, measure_text, on_font_change, rounded_rect, set_source, text};
+use crate::theme::{
+    BAR_HIGHLIGHT_BORDER_ALPHA, BASELINE_ALPHA, CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA,
+    GRIDLINE_ALPHA,
+};
+
+use super::{
+    accent, connect_theme_redraw, measure_text, on_font_change, rounded_rect, set_source_alpha,
+    set_source_opaque, text,
+};
 
 const LABEL_SCALE: f64 = 7.5 / 11.0;
 const MIN_PLOT_HEIGHT: f64 = 188.0;
@@ -96,6 +104,7 @@ impl BarChart {
             .content_height(220)
             .hexpand(true)
             .build();
+        connect_theme_redraw(&area);
         let data: Rc<RefCell<Vec<Bar>>> = Rc::default();
         let d = data.clone();
         area.set_draw_func(move |area, cr, w, h| {
@@ -115,12 +124,20 @@ impl BarChart {
             for i in 0..=4 {
                 let v = max * i as f64 / 4.0;
                 let y = top + plot_h - plot_h * i as f64 / 4.0;
-                set_source(cr, &fg, if i == 0 { 0.18 } else { 0.07 });
-                cr.set_line_width(1.0);
+                if i == 0 {
+                    set_source_alpha(cr, &fg, BASELINE_ALPHA);
+                    cr.set_dash(&[], 0.0);
+                    cr.set_line_width(1.5);
+                } else {
+                    set_source_alpha(cr, &fg, GRIDLINE_ALPHA);
+                    cr.set_dash(&[3.0, 4.0], 0.0);
+                    cr.set_line_width(1.0);
+                }
                 cr.move_to(left, y.round() + 0.5);
                 cr.line_to(w, y.round() + 0.5);
                 let _ = cr.stroke();
-                set_source(cr, &fg, 0.5);
+                cr.set_dash(&[], 0.0);
+                set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
                 let label = format_y_label(v);
                 text(
                     area,
@@ -142,19 +159,35 @@ impl BarChart {
                 let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
                 let bh = (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
                 if bh > 0.0 {
-                    set_source(cr, &acc, if b.highlight { 1.0 } else { 0.55 });
-                    rounded_rect(
-                        cr,
-                        x,
-                        top + plot_h - bh,
-                        bar_w,
-                        bh,
-                        6.0_f64.min(bar_w / 2.0),
-                    );
+                    let y = top + plot_h - bh;
+                    let radius = 6.0_f64.min(bar_w / 2.0);
+                    set_source_opaque(cr, &acc);
+                    rounded_rect(cr, x, y, bar_w, bh, radius);
                     let _ = cr.fill();
+                    if b.highlight && bar_w > 2.0 && bh > 2.0 {
+                        set_source_alpha(cr, &fg, BAR_HIGHLIGHT_BORDER_ALPHA);
+                        cr.set_line_width(2.0);
+                        rounded_rect(
+                            cr,
+                            x + 1.0,
+                            y + 1.0,
+                            bar_w - 2.0,
+                            bh - 2.0,
+                            (radius - 1.0).max(0.0),
+                        );
+                        let _ = cr.stroke();
+                    }
                 }
                 if (last_idx - i).is_multiple_of(step) {
-                    set_source(cr, &fg, if b.highlight { 0.9 } else { 0.5 });
+                    set_source_alpha(
+                        cr,
+                        &fg,
+                        if b.highlight {
+                            CAIRO_LABEL_HIGHLIGHT_ALPHA
+                        } else {
+                            CAIRO_LABEL_ALPHA
+                        },
+                    );
                     let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, b.highlight);
                     let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
                     text(
