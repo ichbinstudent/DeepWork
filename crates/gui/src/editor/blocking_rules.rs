@@ -40,7 +40,7 @@ fn render_sites(ed: &Rc<Editor>) {
         let more = adw::ActionRow::builder()
             .title(format!("…and {} more", sites.len() - MAX_ROWS))
             .build();
-        more.add_css_class("dim-label");
+        more.add_css_class("muted-text");
         ed.sites.append(&more);
     }
     if sites.len() > 10 && !ed.draft.borrow().locked {
@@ -261,7 +261,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
             let ed2 = ed.clone();
-            dialogs::choose_app(&ed.ctx, move |entry| {
+            dialogs::choose_app(&ed.ctx, &ed.installed, move |entry| {
                 let result = ed2.draft.borrow_mut().add_apps(&entry.rules);
                 match result {
                     Ok(_) => render_apps(&ed2),

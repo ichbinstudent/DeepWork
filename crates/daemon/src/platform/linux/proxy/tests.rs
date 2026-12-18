@@ -98,6 +98,66 @@ fn connections_beyond_the_limit_are_refused() {
 }
 
 #[test]
+fn two_stage_slot_reservation_and_rollback() {
+    let shared = shared(); // max = 4, per_user = 3
+
+    // Unassigned global slot (e.g. unknown UID): increments total, leaves per_user empty,
+    // and rolls back total cleanly on drop.
+    let unknown = Slot::take_global(&shared).unwrap();
+    {
+        let slots = shared.slots.lock().unwrap();
+        assert_eq!(slots.total, 1);
+        assert!(slots.per_user.is_empty());
+    }
+    drop(unknown);
+    {
+        let slots = shared.slots.lock().unwrap();
+        assert_eq!(slots.total, 0);
+        assert!(slots.per_user.is_empty());
+    }
+
+    // Reserve and assign up to per_user limit (3) for uid 1000.
+    let mut s1 = Slot::take_global(&shared).unwrap();
+    assert!(s1.assign_user(1000));
+    // Re-assigning an already-assigned slot is refused.
+    assert!(!s1.assign_user(1000));
+    let mut s2 = Slot::take_global(&shared).unwrap();
+    assert!(s2.assign_user(1000));
+    let mut s3 = Slot::take_global(&shared).unwrap();
+    assert!(s3.assign_user(1000));
+
+    // Fourth global slot succeeds (total = 4 <= max), but assigning uid 1000 fails
+    // because per_user = 3 is exhausted.
+    let mut over_user = Slot::take_global(&shared).unwrap();
+    assert!(Slot::take_global(&shared).is_none()); // global limit exhausted
+    assert!(!over_user.assign_user(1000));
+    drop(over_user);
+
+    // Dropping the failed per-user slot restored total to 3 without touching per_user[1000].
+    {
+        let slots = shared.slots.lock().unwrap();
+        assert_eq!(slots.total, 3);
+        assert_eq!(slots.per_user.get(&1000), Some(&3));
+    }
+
+    // Another user (1001) can still take the remaining global slot.
+    let mut s4 = Slot::take_global(&shared).unwrap();
+    assert!(s4.assign_user(1001));
+    assert!(Slot::take_global(&shared).is_none());
+
+    // Dropping all slots restores total to 0 and clears per_user map.
+    drop(s1);
+    drop(s2);
+    drop(s3);
+    drop(s4);
+    {
+        let slots = shared.slots.lock().unwrap();
+        assert_eq!(slots.total, 0);
+        assert!(slots.per_user.is_empty());
+    }
+}
+
+#[test]
 fn finds_whose_a_connection_is() {
     let table = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
@@ -121,6 +181,70 @@ fn finds_whose_a_connection_is() {
         let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let found = owner::owner(c.local_addr().unwrap(), c.peer_addr().unwrap());
         assert_eq!(found, Some(me), "{at}");
+    }
+}
+
+#[test]
+fn owner_table_order_and_ipv6_matching() {
+    let v4_from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let v4_to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+    let v6_from: SocketAddr = "[::1]:52024".parse().unwrap();
+    let v6_to: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let mapped_from: SocketAddr = "[::ffff:10.0.0.5]:52024".parse().unwrap();
+    let mapped_to: SocketAddr = "[::ffff:192.168.0.1]:443".parse().unwrap();
+
+    // Address-family-aware table search ordering.
+    assert_eq!(owner::tables_for(v6_from, v6_to), &["/proc/net/tcp6"]);
+    assert_eq!(
+        owner::tables_for(v4_from, v4_to),
+        &["/proc/net/tcp", "/proc/net/tcp6"]
+    );
+    assert_eq!(
+        owner::tables_for(mapped_from, mapped_to),
+        &["/proc/net/tcp6", "/proc/net/tcp"]
+    );
+    assert!(owner::tables_for(v4_from, v6_to).is_empty());
+
+    if cfg!(target_endian = "little") {
+        let tcp6_table = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:CB38 B80D0120000000000000000001000000:01BB 01 00000000:00000000 00:00000000 00000000  1002        0 10 1
+   1: 0000000000000000FFFF00000500000A:CB38 0000000000000000FFFF00000100A8C0:01BB 01 00000000:00000000 00:00000000 00000000  1003        0 11 1
+";
+        let tcp4_table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0500000A:CB38 0100A8C0:01BB 01 00000000:00000000 00:00000000 00000000  1004        0 12 1
+";
+        // Native IPv6 match.
+        assert_eq!(owner::owner_in(tcp6_table, v6_from, v6_to), Some(1002));
+        // IPv4 query matching an IPv4-mapped IPv6 row in /proc/net/tcp6.
+        assert_eq!(owner::owner_in(tcp6_table, v4_from, v4_to), Some(1003));
+        // IPv4-mapped IPv6 query matching both /proc/net/tcp6 and /proc/net/tcp.
+        assert_eq!(
+            owner::owner_in(tcp6_table, mapped_from, mapped_to),
+            Some(1003)
+        );
+        assert_eq!(
+            owner::owner_in(tcp4_table, mapped_from, mapped_to),
+            Some(1004)
+        );
+
+        // Buffered reader stops scanning immediately upon an early match.
+        let mut big = String::from(tcp4_table);
+        for i in 1..200 {
+            big.push_str(&format!(
+                "{i:4}: 0100007F:{i:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 {i} 1\n"
+            ));
+        }
+        let mut cursor = io::Cursor::new(big.as_bytes());
+        assert_eq!(
+            owner::owner_in_reader(&mut cursor, v4_from, v4_to),
+            Some(1004)
+        );
+        assert!(
+            (cursor.position() as usize) < big.len(),
+            "reader should stop after matching row without consuming remaining lines"
+        );
     }
 }
 
@@ -259,4 +383,97 @@ fn listens_on_free_ports() {
     let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = taken.local_addr().unwrap().port();
     assert!(Proxy::start(port, 0).is_err());
+}
+
+#[test]
+fn relay_shares_sockets_without_duplicating_descriptors() {
+    let shared = shared();
+    let (browser, client) = pair();
+    let (upstream, server) = pair();
+    let client_fd = client.as_raw_fd();
+    let upstream_fd = upstream.as_raw_fd();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || {
+        relay(
+            client,
+            upstream,
+            None,
+            LOCAL,
+            vec!["news.example".into()],
+            &s,
+        )
+    });
+
+    // Wait until both directions are active by passing data both ways.
+    (&browser).write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    (&server).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping");
+    (&server).write_all(b"pong").unwrap();
+    (&browser).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"pong");
+
+    {
+        let relays = shared.relays();
+        assert_eq!(relays.len(), 1);
+        let relayed = relays.values().next().unwrap();
+        assert_eq!(relayed.sockets[0].as_raw_fd(), client_fd);
+        assert_eq!(relayed.sockets[1].as_raw_fd(), upstream_fd);
+        // Forward pump, reverse pump, and Relayed.sockets share the same Arcs.
+        assert_eq!(Arc::strong_count(&relayed.sockets[0]), 3);
+        assert_eq!(Arc::strong_count(&relayed.sockets[1]), 3);
+    }
+
+    let proxy = Proxy {
+        shared: shared.clone(),
+        ports: FilterPorts {
+            v4: (0, 0),
+            v6: None,
+        },
+    };
+    proxy.set_blocked(["news.example".into()].into());
+    done.join().unwrap();
+    assert!(drain(&browser).is_empty());
+    assert!(drain(&server).is_empty());
+    assert!(shared.relays().is_empty());
+}
+
+#[test]
+fn max_connections_respects_rlimit_nofile() {
+    // Normal limits reserve 256 descriptors and budget 2 per connection.
+    assert_eq!(max_connections_for(320), 32);
+    assert_eq!(max_connections_for(512), 128);
+    assert_eq!(max_connections_for(1024), 384);
+    assert_eq!(max_connections_for(4096), 1920);
+    // Upper bound is capped at 4096.
+    assert_eq!(max_connections_for(10_000), 4096);
+    assert_eq!(max_connections_for(usize::MAX), 4096);
+    // Small limits never exceed RLIMIT_NOFILE.
+    for files in [0, 1, 2, 10, 32, 63, 64, 128, 256, 319] {
+        let max = max_connections_for(files);
+        assert!(
+            max * 2 <= files,
+            "max_connections_for({files}) = {max} exceeds {files} descriptors"
+        );
+    }
+    for files in [320, 512, 1024, 4096, 65536] {
+        let max = max_connections_for(files);
+        assert!(
+            max * 2 + 256 <= files,
+            "max_connections_for({files}) = {max} leaves less than 256 headroom"
+        );
+    }
+
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+        0
+    );
+    let files = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+    let max = max_connections();
+    assert!(max <= 4096);
+    assert!(max * 2 <= files);
 }
