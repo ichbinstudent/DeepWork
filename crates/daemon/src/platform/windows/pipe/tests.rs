@@ -18,7 +18,7 @@ use crate::state::Persisted;
 #[test]
 fn answers_over_the_pipe() {
     let name = format!(r"\\.\pipe\deepwork-test-{}", std::process::id());
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         Persisted::default(),
         String::new(),
         Capabilities::all("Windows"),
@@ -47,7 +47,7 @@ fn answers_over_the_pipe() {
     // A second server can't take over the name.
     let err = serve(
         Path::new(&name),
-        Arc::new(Mutex::new(Daemon::new(
+        Arc::new(RwLock::new(Daemon::new(
             Persisted::default(),
             String::new(),
             Capabilities::all("Windows"),
@@ -168,7 +168,7 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
 #[test]
 fn anonymous_pipe_client_is_refused() {
     let name = format!(r"\\.\pipe\deepwork-test-anon-{}", std::process::id());
-    let daemon = Arc::new(Mutex::new(Daemon::new(
+    let daemon = Arc::new(RwLock::new(Daemon::new(
         Persisted::default(),
         String::new(),
         Capabilities::all("Windows"),

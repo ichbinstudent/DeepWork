@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::server::{Caller, Slot, UserId, handle_conn, permitted};
@@ -41,7 +41,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 
 pub fn serve(
     path: &Path,
-    daemon: Arc<Mutex<Daemon>>,
+    daemon: Arc<RwLock<Daemon>>,
     allowed: Option<Vec<UserId>>,
 ) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
@@ -72,7 +72,7 @@ pub fn serve(
             let Ok(writer) = stream.try_clone() else {
                 return;
             };
-            handle_conn(stream, writer, daemon, ok);
+            handle_conn(stream, writer, daemon, Some(caller), ok);
         });
     }
     Ok(())

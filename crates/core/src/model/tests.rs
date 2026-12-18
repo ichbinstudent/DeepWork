@@ -269,6 +269,15 @@ fn allowance_accounting() {
 }
 
 #[test]
+fn today_key_in_uses_given_zone() {
+    // 1970-01-01T11:00:00Z spans three calendar dates across UTC-12, UTC, UTC+14.
+    let ts = 11.0 * 3600.0;
+    assert_eq!(today_key_in(ts, &fixed_zone(-12 * 3600)), "1969-12-31");
+    assert_eq!(today_key_in(ts, &fixed_zone(0)), "1970-01-01");
+    assert_eq!(today_key_in(ts, &fixed_zone(14 * 3600)), "1970-01-02");
+}
+
+#[test]
 fn weakening_detection() {
     let old = validate_config(BlockConfig {
         websites: vec!["a.com".into(), "b.com".into()],

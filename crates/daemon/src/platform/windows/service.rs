@@ -85,21 +85,25 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
     STATUS.store(handle, Ordering::SeqCst);
     report(SERVICE_RUNNING, NO_ERROR);
     let main = *MAIN.get().expect("service main");
-    std::thread::spawn(move || {
-        // The daemon only returns on a fatal error; a non-zero exit code
+    let worker = std::thread::spawn(move || {
+        // The daemon only returns early on a fatal error; a non-zero exit code
         // lets the service manager's recovery actions restart it.
         main();
-        report(SERVICE_STOPPED, 1);
-        std::process::exit(1);
+        if !crate::shutting_down() {
+            report(SERVICE_STOPPED, 1);
+            std::process::exit(1);
+        }
     });
-    // Wait for the stop request, then end the process (state is saved as
-    // it changes, so there is nothing to finish).
+    // Wait for the stop request, ask the daemon loop to flush state and exit,
+    // then report stopped.
     let (lock, cond) = &STOP;
     let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !*stop {
         stop = cond.wait(stop).unwrap_or_else(|e| e.into_inner());
     }
     eprintln!("deepwork: service stopping");
+    crate::request_shutdown();
+    let _ = worker.join();
     report(SERVICE_STOPPED, NO_ERROR);
     std::process::exit(0);
 }

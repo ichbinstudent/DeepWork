@@ -387,6 +387,10 @@ pub struct BlockRuntime {
     pub unlocked_until: f64,
     /// Allowance break.
     pub pause_until: f64,
+    /// Seconds granted for the active allowance break (caps early-end refunds).
+    pub pause_grant: f64,
+    /// Local date key (`YYYY-MM-DD`) where the active allowance break was debited.
+    pub pause_key: String,
     /// Where the pomodoro rhythm of the current window started: its start,
     /// or when the rhythm last changed. Moving the window's start (more
     /// schedule time, a time zone change) doesn't move the rhythm, so it
@@ -733,7 +737,12 @@ pub fn minute_of_week_in(ts: f64, zone: &TimeZone) -> f64 {
 }
 
 pub fn today_key(ts: f64) -> String {
-    local_time(ts)
+    today_key_in(ts, &current_zone())
+}
+
+/// [`today_key`] in the given time zone.
+pub fn today_key_in(ts: f64, zone: &TimeZone) -> String {
+    local_time_in(ts, zone)
         .unwrap_or_else(jiff::ZonedDateTime::now)
         .strftime("%Y-%m-%d")
         .to_string()
