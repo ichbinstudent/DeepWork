@@ -7,7 +7,9 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
 use crate::editor;
-use crate::util::{badge, block_summary, clear_listbox, dot, pill, signature};
+use crate::util::{
+    badge, block_summary, clear_listbox, decorative_lock_icon, dot, pill, signature,
+};
 use crate::window::Ctx;
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -76,10 +78,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .build();
                 row.add_prefix(&dot(&b.config.color));
                 if b.config.lock != LockKind::None {
-                    let img = gtk::Image::from_icon_name("changes-prevent-symbolic");
-                    img.set_tooltip_text(Some(&format!("Lock: {}", b.config.lock.label())));
-                    img.add_css_class("dim-label");
-                    row.add_suffix(&img);
+                    row.add_suffix(&decorative_lock_icon(b.config.lock));
                 }
                 let (text, class) = badge(b);
                 row.add_suffix(&pill(text, class));
