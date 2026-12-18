@@ -275,7 +275,7 @@ fn raise_open_files_limit() {
 fn usage() -> ! {
     eprintln!(
         "usage: deepwork-daemon [--sandbox DIR] [--socket PATH] [--net] [--filter-uid-min N]\n                       \
-         [--proxy-ports TLS,HTTP] [--cleanup] [--allow-user ID]\n\n  \
+         [--proxy-ports TLS,HTTP] [--cleanup [--force-recovery]] [--allow-user ID]\n\n  \
          --sandbox DIR         keep all files under DIR and don't touch the system (for testing)\n  \
          --socket PATH         listen on PATH instead of the default socket\n  \
          --net                 manage the firewall and HTTPS filter even in the sandbox\n  \
@@ -283,11 +283,124 @@ fn usage() -> ! {
        network-filtered or closed by app blocks (default {uid_min})\n  \
          --proxy-ports T,H     ports of the HTTPS and HTTP filter (default: any free ports)\n  \
          --cleanup             remove blocks from the hosts file, browser policies and the firewall,\n                        \
-       and give administrator rights back (hardcore mode), then exit\n  \
+       and give administrator rights back (hardcore mode), then exit\n                        \
+       (refuses while a block is locked, a freeze is active, or state cannot be read)\n  \
+         --force-recovery      with --cleanup, bypass active lock checks only in a rescue or\n                        \
+       single-user environment\n  \
          --allow-user ID       let a user control DeepWork (a uid, or a SID on Windows), then exit",
         uid_min = platform::DEFAULT_UID_MIN
     );
     std::process::exit(2)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_rescue_cmdline(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|token| {
+        matches!(
+            token,
+            "single"
+                | "S"
+                | "s"
+                | "1"
+                | "rescue"
+                | "emergency"
+                | "systemd.unit=rescue.target"
+                | "systemd.unit=emergency.target"
+                | "init=/bin/sh"
+                | "init=/bin/bash"
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_rescue_environment() -> bool {
+    if fs::read_to_string("/proc/cmdline").is_ok_and(|cmdline| is_rescue_cmdline(&cmdline)) {
+        return true;
+    }
+    for bin in ["/usr/bin/systemctl", "/bin/systemctl"] {
+        if Path::new(bin).exists() {
+            for target in ["rescue.target", "emergency.target"] {
+                if std::process::Command::new(bin)
+                    .args(["is-active", "--quiet", target])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_rescue_environment() -> bool {
+    // SAFETY: GetSystemMetrics(SM_CLEANBOOT) is a read-only system query:
+    // 0 = normal boot, 1 = Fail-safe boot, 2 = Fail-safe with network.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows_sys::Win32::UI::WindowsAndMessaging::SM_CLEANBOOT,
+        ) != 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn is_rescue_environment() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootargs"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|args| args.split_whitespace().any(|t| t == "-s"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn active_lock_reason(persisted: &state::Persisted, now: f64, boot_id: &str) -> Option<String> {
+    if persisted.frozen_until > now {
+        return Some("a freeze is active".into());
+    }
+    if let Some(b) = persisted.blocks.iter().find(|b| b.locked(now, boot_id)) {
+        return Some(format!("block “{}” is locked", b.config.name));
+    }
+    None
+}
+
+/// Enforce fail-closed lock policy before running `enforcer.cleanup()`.
+fn check_cleanup_allowed(
+    state_file: &Path,
+    now: f64,
+    boot_id: &str,
+    force_recovery: bool,
+    in_rescue: bool,
+) -> Result<(), String> {
+    let blocked_reason = match persist::load_for_cleanup(state_file) {
+        Ok(persisted) => active_lock_reason(&persisted, now, boot_id),
+        Err(e) => Some(format!("cannot read state safely ({e})")),
+    };
+    let Some(reason) = blocked_reason else {
+        return Ok(());
+    };
+    if force_recovery {
+        if in_rescue {
+            eprintln!(
+                "deepwork: --force-recovery accepted in rescue/single-user environment ({reason})"
+            );
+            return Ok(());
+        }
+        return Err(format!(
+            "cleanup refused: {reason}; --force-recovery is only permitted in a rescue or single-user environment"
+        ));
+    }
+    Err(format!(
+        "cleanup refused: {reason}. Wait until locks end, or run --cleanup --force-recovery from a rescue shell"
+    ))
 }
 
 fn main() {
@@ -364,6 +477,7 @@ fn run() {
     let mut config_path = defaults.config;
     let mut socket: Option<PathBuf> = None;
     let mut cleanup = false;
+    let mut force_recovery = false;
     let mut allow: Option<String> = None;
     let mut args = std::env::args().skip(1).filter(|a| a != "--service");
     while let Some(a) = args.next() {
@@ -379,6 +493,7 @@ fn run() {
             }
             "--socket" => socket = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--cleanup" => cleanup = true,
+            "--force-recovery" => force_recovery = true,
             "--net" => opts.force_net = true,
             "--filter-uid-min" => {
                 opts.filter_uid_min = args
@@ -400,6 +515,10 @@ fn run() {
             }
             _ => usage(),
         }
+    }
+    if force_recovery && !cleanup {
+        eprintln!("deepwork: --force-recovery may only be used with --cleanup");
+        usage();
     }
     let socket = socket.unwrap_or_else(|| DEFAULT_SOCKET.into());
     // Windows: the data folder must belong to administrators before
@@ -443,8 +562,20 @@ fn run() {
         let _ = fs::create_dir_all(hosts.parent().unwrap());
         let _ = fs::copy(platform::system_hosts_file(), &hosts);
     }
+    let state_file = opts.state_dir.join("state.json");
     let mut enforcer = Enforcer::new(platform, &opts);
     if cleanup {
+        let boot_id = enforcer.boot_id();
+        if let Err(e) = check_cleanup_allowed(
+            &state_file,
+            deepwork_core::now(),
+            &boot_id,
+            force_recovery,
+            is_rescue_environment(),
+        ) {
+            eprintln!("deepwork: {e}");
+            std::process::exit(1);
+        }
         match enforcer.cleanup() {
             Ok(()) => println!("DeepWork blocks removed from the system."),
             Err(e) => {
@@ -455,7 +586,6 @@ fn run() {
         return;
     }
 
-    let state_file = opts.state_dir.join("state.json");
     let persisted = persist::load(&state_file).unwrap_or_else(|e| {
         eprintln!("deepwork: {e}");
         std::process::exit(1);
