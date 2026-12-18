@@ -58,6 +58,9 @@ pub enum Request {
     StopBlock {
         id: String,
     },
+    CancelExit {
+        id: String,
+    },
     UnlockChallenge {
         id: String,
         #[serde(default)]
@@ -88,6 +91,7 @@ pub enum Request {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     Locked,
+    Cooldown,
     Unsupported,
     InvalidInput,
     NotFound,
@@ -172,6 +176,8 @@ pub struct BlockStatus {
     pub effective_website_count: usize,
     /// Precomputed count of effective blocked apps (own + filter lists).
     pub effective_app_count: usize,
+    /// Pending exit cooldown deadline for an active unlocked block (0 = none).
+    pub exit_cooldown_until: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

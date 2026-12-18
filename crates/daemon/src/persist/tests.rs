@@ -44,6 +44,18 @@ fn corrupt_state_falls_back_to_the_backup() {
 }
 
 #[test]
+fn load_for_cleanup_fails_closed_when_corrupt_without_backup() {
+    let path = temp("cleanup-corrupt");
+    assert!(load_for_cleanup(&path).unwrap().blocks.is_empty());
+
+    fs::write(&path, "{ broken").unwrap();
+    assert!(load_for_cleanup(&path).is_err());
+
+    fs::write(backup(&path), r#"{"blocks": [], "frozen_until": 9.0}"#).unwrap();
+    assert_eq!(load_for_cleanup(&path).unwrap().frozen_until, 9.0);
+}
+
+#[test]
 fn refuses_state_from_a_newer_release() {
     let path = temp("newer");
     let known_good = br#"{"frozen_until":5.0}"#;

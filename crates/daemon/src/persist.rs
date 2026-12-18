@@ -33,18 +33,33 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// instead, so blocks and locks aren't lost. State from a newer release is
 /// refused rather than overwritten.
 pub fn load(path: &Path) -> Result<Persisted, String> {
+    load_inner(path, false)
+}
+
+/// Load the state for `--cleanup` lock enforcement. Unlike [`load`], a corrupt
+/// `state.json` without a usable backup returns an error rather than falling
+/// back to an empty state, and no backup files are written.
+pub fn load_for_cleanup(path: &Path) -> Result<Persisted, String> {
+    load_inner(path, true)
+}
+
+fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
     let Some(bytes) = read(path)? else {
         return Ok(Persisted::default());
     };
     match serde_json::from_slice::<Persisted>(&bytes) {
         Ok(state) => {
             let state = check_format(path, state)?;
-            keep_copy(&backup(path), &bytes);
+            if !strict {
+                keep_copy(&backup(path), &bytes);
+            }
             Ok(state)
         }
         Err(e) => {
             eprintln!("deepwork: {} is corrupt ({e})", path.display());
-            keep_copy(&path.with_extension("json.corrupt"), &bytes);
+            if !strict {
+                keep_copy(&path.with_extension("json.corrupt"), &bytes);
+            }
             let backup = backup(path);
             if let Some(bytes) = read(&backup)?
                 && let Ok(state) = serde_json::from_slice(&bytes)
@@ -52,6 +67,12 @@ pub fn load(path: &Path) -> Result<Persisted, String> {
                 let state = check_format(&backup, state)?;
                 eprintln!("deepwork: using the state from the last start instead");
                 return Ok(state);
+            }
+            if strict {
+                return Err(format!(
+                    "{} is corrupt ({e}) and no usable backup exists",
+                    path.display()
+                ));
             }
             eprintln!("deepwork: no usable backup either; starting without blocks");
             Ok(Persisted::default())

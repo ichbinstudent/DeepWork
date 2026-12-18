@@ -286,6 +286,9 @@ impl Client {
     pub fn stop_block(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::StopBlock { id: id.into() })
     }
+    pub fn cancel_exit(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::CancelExit { id: id.into() })
+    }
     pub fn unlock_challenge(
         &self,
         id: &str,

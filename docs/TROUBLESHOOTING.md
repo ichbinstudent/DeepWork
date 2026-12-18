@@ -60,8 +60,10 @@ without cleaning up (e.g. its files were deleted by hand), run as administrator:
 - Windows: `"C:\Program Files\DeepWork\deepwork-daemon.exe" --cleanup`
 
 This removes the hosts-file section, browser policies and firewall rules, and gives
-administrator rights back after hardcore mode. As a last resort, delete the lines between the
-`DeepWork` markers in the hosts file and the `URLBlocklist` policies.
+administrator rights back after hardcore mode. For safety, `--cleanup` checks `state.json` and
+refuses to run while a lock or freeze is still active (or if `state.json` cannot be read safely).
+As a last resort, delete the lines between the `DeepWork` markers in the hosts file and the
+`URLBlocklist` policies.
 
 ## Locked out
 
@@ -71,8 +73,12 @@ Locks are meant to hold, but never forever:
 - Hardcore mode (Linux) gives administrator rights back when it ends, and an independent timer
   does the same even if the service is gone. If something still fails, start a recovery shell
   (on most distributions: add `systemd.unit=rescue.target` to the kernel command line) and run
-  `deepwork-daemon --cleanup`.
-- On Windows, an administrator can stop the DeepWork service at any time.
+  `deepwork-daemon --cleanup --force-recovery` (plain `deepwork-daemon --cleanup` refuses while
+  locks are active; `--force-recovery` is accepted only in a rescue or single-user environment, or
+  once all locks have expired).
+- On Windows, an administrator can stop the DeepWork service at any time; to clear leftover rules
+  while a lock is still recorded, boot into Safe Mode and run
+  `"C:\Program Files\DeepWork\deepwork-daemon.exe" --cleanup --force-recovery`.
 
 ## Corrupt or missing data
 

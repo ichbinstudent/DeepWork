@@ -236,6 +236,12 @@ pub const MAX_HARDCORE_SECONDS: f64 = 7.0 * DAY;
 /// stretch for [`MAX_HARDCORE_SECONDS`], and after that long a stretch the
 /// rights come back for at least this long.
 pub const HARDCORE_BREAK: f64 = 3600.0;
+/// Daemon-enforced cooldown before stopping or deleting an active unlocked
+/// (`LockKind::None`) block.
+pub const EXIT_COOLDOWN_SECONDS: f64 = 30.0;
+/// How long a completed exit cooldown stays ready before a fresh cooldown is
+/// required.
+pub const EXIT_COOLDOWN_GRACE: f64 = 5.0 * 60.0;
 
 /// User-editable settings of a block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,6 +258,7 @@ pub struct BlockConfig {
     /// `[start, end)` ranges in minutes of the week, Monday 00:00 = 0.
     pub schedule: Vec<[u32; 2]>,
     pub schedule_enabled: bool,
+    #[serde(default)]
     pub lock: LockKind,
     pub random_length: u32,
     /// Minutes per day the block may be paused.
@@ -275,7 +282,7 @@ impl Default for BlockConfig {
             lists: vec![],
             schedule: vec![],
             schedule_enabled: false,
-            lock: LockKind::None,
+            lock: LockKind::Random,
             random_length: 32,
             allowance_minutes: 0,
             break_every: 0,
@@ -413,6 +420,8 @@ pub struct BlockRuntime {
     pub lock_boot_id: String,
     /// Boot in which the "protect until" date was set (restart lock).
     pub protect_boot_id: String,
+    /// Pending exit cooldown deadline for an active `LockKind::None` block (0 = none).
+    pub exit_cooldown_until: f64,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
     pub allowance_used: BTreeMap<String, f64>,
 }
