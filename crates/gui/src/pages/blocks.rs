@@ -8,16 +8,14 @@ use deepwork_core::model::LockKind;
 
 use crate::editor;
 use crate::util::{
-    badge, block_summary, decorative_lock_icon, dot, pill, rebuild_listbox, set_row_key, signature,
+    badge, block_summary, decorative_icon, decorative_lock_icon, dot, icon_button, pill,
+    rebuild_listbox, set_row_key, signature,
 };
 use crate::window::Ctx;
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let new_btn = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("New block")
-        .build();
+    let new_btn = icon_button("list-add-symbolic", "New block");
     {
         let ctx = ctx.clone();
         new_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -114,11 +112,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 &[empty_btn.upcast_ref(), new_btn.upcast_ref()],
                 |list| {
                     for b in &s.blocks {
+                        let summary = block_summary(&b.config);
                         let row = adw::ActionRow::builder()
                             .title(gtk::glib::markup_escape_text(&b.config.name).as_str())
-                            .subtitle(
-                                gtk::glib::markup_escape_text(&block_summary(&b.config)).as_str(),
-                            )
+                            .subtitle(gtk::glib::markup_escape_text(&summary).as_str())
                             .activatable(true)
                             .build();
                         set_row_key(&row, &b.id);
@@ -128,7 +125,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         }
                         let (text, class) = badge(b);
                         row.add_suffix(&pill(text, class));
-                        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                        row.add_suffix(&decorative_icon("go-next-symbolic"));
                         let (ctx, id) = (ctx.clone(), b.id.clone());
                         row.connect_activated(move |_| {
                             if let Some(b) = ctx.store.block(&id) {

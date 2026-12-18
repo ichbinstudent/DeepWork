@@ -14,7 +14,7 @@ use crate::announce::{
     count_search_matches, format_duration_announcement, format_search_announcement,
 };
 use crate::apps::{self, AppEntry};
-use crate::util::WrapToggleGroup;
+use crate::util::{WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by};
 use crate::window::Ctx;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -118,6 +118,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&big_box);
 
     let toggles = WrapToggleGroup::new(PRESETS);
+    set_accessible_name(&toggles.widget, "Duration presets");
     content.append(&toggles.widget);
 
     let hours = adw::SpinRow::with_range(0.0, 24.0 * 30.0, 1.0);
@@ -444,13 +445,12 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     stack.add_named(&loading_box, Some("loading"));
 
     let content = vbox(14);
-    content.append(
-        &gtk::Label::builder()
-            .label("To unlock, type the characters below exactly as shown. Pasting is turned off.")
-            .wrap(true)
-            .xalign(0.0)
-            .build(),
-    );
+    let instruction = gtk::Label::builder()
+        .label("To unlock, type the characters below exactly as shown. Pasting is turned off.")
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    content.append(&instruction);
     let shown = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::Char)
@@ -464,6 +464,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     shown.set_attributes(Some(&attrs));
     content.append(&shown);
     let entry = gtk::Entry::builder().placeholder_text("Type here…").build();
+    set_accessible_name(&entry, "Challenge text");
     entry.add_css_class("monospace");
     block_paste(&entry);
     content.append(&entry);
@@ -472,6 +473,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
         .css_classes(["muted-text", "numeric", "caption"])
         .build();
     content.append(&progress);
+    set_described_by(&entry, &[&instruction, &progress]);
     let go = big_button("Unlock", "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
@@ -781,7 +783,7 @@ fn app_list(
         };
         img.set_pixel_size(32);
         row.add_prefix(&img);
-        row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
+        row.add_suffix(&decorative_icon("list-add-symbolic"));
         let (e, f) = (e.clone(), on_pick.clone());
         row.connect_activated(move |_| f(&e));
         list.append(&row);
@@ -859,6 +861,7 @@ pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEn
         .placeholder_text("Search apps")
         .hexpand(true)
         .build();
+    set_accessible_name(&search, "Search apps");
     let stack = adw::ViewStack::new();
     let dialog = adw::Dialog::builder()
         .title("Choose an app")
@@ -1109,7 +1112,7 @@ pub fn choose_lists(
             )))
             .activatable(true)
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(l.icon));
+        row.add_prefix(&decorative_icon(l.icon));
         let check = gtk::CheckButton::builder()
             .active(chosen.borrow().iter().any(|c| c == l.id))
             .valign(gtk::Align::Center)

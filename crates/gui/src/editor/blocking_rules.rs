@@ -11,7 +11,9 @@ use gtk::{gio, glib};
 use super::Editor;
 use crate::apps;
 use crate::dialogs;
-use crate::util::{icon_button, plural, rebuild_listbox, set_control_name, set_row_key};
+use crate::util::{
+    decorative_icon, icon_button_labeled, plural, rebuild_listbox, set_control_name, set_row_key,
+};
 
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
@@ -38,8 +40,12 @@ fn render_sites(ed: &Rc<Editor>) {
         for (site, removable) in visible {
             let row = adw::ActionRow::builder().title(site.as_str()).build();
             set_row_key(&row, &site);
-            row.add_prefix(&gtk::Image::from_icon_name("dw-globe-symbolic"));
-            let rm = icon_button("user-trash-symbolic", "Remove");
+            row.add_prefix(&decorative_icon("dw-globe-symbolic"));
+            let rm = icon_button_labeled(
+                "user-trash-symbolic",
+                "Remove",
+                &format!("Remove website {site}"),
+            );
             set_control_name(&rm, "remove");
             rm.set_sensitive(removable);
             let ed2 = ed.clone();
@@ -191,7 +197,11 @@ fn render_apps(ed: &Rc<Editor>) {
                 };
                 img.set_pixel_size(24);
                 row.add_prefix(&img);
-                let rm = icon_button("user-trash-symbolic", "Remove");
+                let rm = icon_button_labeled(
+                    "user-trash-symbolic",
+                    "Remove",
+                    &format!("Remove app {name}"),
+                );
                 set_control_name(&rm, "remove");
                 rm.set_sensitive(ed.draft.borrow().removable_app(rule));
                 let (ed2, rule) = (ed.clone(), rule.clone());

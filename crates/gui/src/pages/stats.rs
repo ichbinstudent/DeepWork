@@ -10,7 +10,9 @@ use deepwork_core::model::{DAY, today_key};
 use deepwork_core::protocol::Stats;
 
 use crate::a11y;
-use crate::util::{plural, rebuild_listbox, set_row_key, short_duration, signature};
+use crate::util::{
+    icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
+};
 use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
@@ -60,10 +62,7 @@ pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableR
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let refresh = gtk::Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh")
-        .build();
+    let refresh = icon_button_labeled("view-refresh-symbolic", "Refresh", "Refresh statistics");
     header.pack_end(&refresh);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
