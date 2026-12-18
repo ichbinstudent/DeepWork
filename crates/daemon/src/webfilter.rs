@@ -8,22 +8,43 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
 
+use deepwork_core::{format_duration, format_time};
+
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 
-/// `example.com` blocks `example.com` and every subdomain.
-pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
+/// Active block metadata associated with a blocked domain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockMeta {
+    pub block_name: String,
+    pub unblock_at: Option<f64>,
+    pub break_available: bool,
+}
+
+/// A throttled blocked-site refusal recorded by the web filter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiteBlockEvent {
+    pub host: String,
+    pub meta: Option<BlockMeta>,
+}
+
+/// Return the entry in `blocked` that matches `host` (exact match or parent
+/// domain), normalizing trailing dots and ASCII case.
+pub fn matched_domain<'a>(host: &str, blocked: &'a HashSet<String>) -> Option<&'a str> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut s = host.as_str();
     loop {
-        if blocked.contains(s) {
-            return true;
+        if let Some(found) = blocked.get(s) {
+            return Some(found.as_str());
         }
-        match s.find('.') {
-            Some(i) => s = &s[i + 1..],
-            None => return false,
-        }
+        let i = s.find('.')?;
+        s = &s[i + 1..];
     }
+}
+
+/// `example.com` blocks `example.com` and every subdomain.
+pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
+    matched_domain(host, blocked).is_some()
 }
 
 // ----------------------------------------------------------------------------- TLS
@@ -519,18 +540,93 @@ impl HttpGate {
     }
 }
 
-pub fn block_page(host: &str) -> String {
-    let host: String = host
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
+    let sanitized_host: String = host
+        .trim_end_matches('.')
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
+    let host_display = if sanitized_host.is_empty() {
+        "this site".to_string()
+    } else {
+        escape_html(&sanitized_host)
+    };
+
+    let details_html = match meta {
+        Some(m) => {
+            let block_name = escape_html(&m.block_name);
+            let time_row = match m.unblock_at.filter(|&until| until > now) {
+                Some(until) => {
+                    let remaining = escape_html(&format_duration(until - now));
+                    let at = format_time(until);
+                    let time_text = if at.is_empty() {
+                        format!("in {remaining}")
+                    } else {
+                        format!("in {remaining} (at {})", escape_html(&at))
+                    };
+                    format!(
+                        "<div class=row><span class=label>Unblocks</span><span class=val>{time_text}</span></div>"
+                    )
+                }
+                None => String::new(),
+            };
+            let break_html = if m.break_available {
+                "<p class=hint>Need a short pause? A break is available in DeepWork.</p>"
+            } else {
+                ""
+            };
+            format!(
+                "<section class=card><div class=row><span class=label>Active block</span><span class=val>{block_name}</span></div>{time_row}</section>{break_html}"
+            )
+        }
+        None => String::new(),
+    };
+
     let body = format!(
         "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-         <title>Blocked</title><style>body{{font:16px system-ui,sans-serif;display:grid;place-items:center;\
-         min-height:90vh;margin:0;background:#f6f5f4;color:#2e3436}}main{{text-align:center;max-width:32em;padding:2em}}\
-         h1{{font-size:2em;margin:.2em 0}}p{{opacity:.75}}@media(prefers-color-scheme:dark){{body{{background:#222226;color:#eee}}}}\
-         </style></head><body><main><div style=\"font-size:3em\">&#x1F6E1;</div><h1>Blocked by DeepWork</h1>\
-         <p><b>{host}</b> is blocked right now. Back to work &mdash; it'll still be there later.</p></main></body></html>"
+         <title>Blocked &mdash; DeepWork</title><style>\
+         :root{{color-scheme:light dark}}\
+         body{{font:16px/1.5 system-ui,-apple-system,sans-serif;display:grid;place-items:center;\
+         min-height:92vh;margin:0;padding:1.5em;box-sizing:border-box;background:#f6f5f4;color:#2e3436}}\
+         main{{text-align:center;max-width:30em;width:100%}}\
+         .icon{{font-size:3em;line-height:1;margin-bottom:.25em}}\
+         h1{{font-size:1.75em;margin:.2em 0 .4em;letter-spacing:-.01em}}\
+         .host{{display:inline-block;padding:.2em .65em;border-radius:999px;background:rgba(0,0,0,.06);\
+         font-weight:600;word-break:break-all;margin:.25em 0 1em}}\
+         .card{{background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:12px;padding:.75em 1.1em;\
+         margin:.5em 0 1.25em;text-align:left;box-shadow:0 1px 3px rgba(0,0,0,.05)}}\
+         .row{{display:flex;justify-content:space-between;gap:1em;padding:.35em 0}}\
+         .row+.row{{border-top:1px solid rgba(0,0,0,.07)}}\
+         .label{{opacity:.65;font-size:.92em}}\
+         .val{{font-weight:600;text-align:right;word-break:break-word}}\
+         .quote{{opacity:.8;margin:.75em 0 0}}\
+         .hint{{margin:1em 0 0;padding:.65em .9em;border-radius:10px;background:rgba(53,132,228,.12);\
+         color:#1c71d8;font-size:.93em;font-weight:500}}\
+         @media(prefers-color-scheme:dark){{\
+         body{{background:#222226;color:#eee}}\
+         .host{{background:rgba(255,255,255,.09)}}\
+         .card{{background:#2e2e33;border-color:rgba(255,255,255,.1)}}\
+         .row+.row{{border-top-color:rgba(255,255,255,.08)}}\
+         .hint{{background:rgba(98,160,234,.16);color:#99c1f1}}}}\
+         </style></head><body><main><div class=icon>&#x1F6E1;</div><h1>Blocked by DeepWork</h1>\
+         <div class=host>{host_display}</div>{details_html}\
+         <p class=quote>Stay focused &mdash; it&rsquo;ll still be there when your block ends.</p>\
+         </main></body></html>"
     );
     format!(
         "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\

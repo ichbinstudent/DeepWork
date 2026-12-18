@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK,
     LockKind, MAX_HARDCORE_SECONDS, Settings, TimeZone, WEEK_MINUTES, hash_password, pin_zone,
@@ -17,9 +16,11 @@ use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
     Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request, Response, Stats,
 };
+use deepwork_core::{format_duration, format_time};
 use serde::{Deserialize, Serialize};
 
 use crate::procs::AppRules;
+use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 const MAX_FREEZE_MINUTES: u32 = 60 * 12;
@@ -93,6 +94,9 @@ pub struct Persisted {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Plan {
     pub domains: BTreeSet<String>,
+    /// Active block metadata per blocked domain (matched block name, unblock
+    /// timestamp, and whether a break is currently available).
+    pub domain_meta: BTreeMap<String, BlockMeta>,
     /// `domains`, most important first: websites of locked blocks in the
     /// order they were locked, then the rest. Where only some fit (subdomains
     /// in the hosts file, browser 1000-entry blocklists) the first ones
@@ -396,6 +400,7 @@ impl Daemon {
             if b.rt.break_cooldown_until != 0.0 && b.rt.break_cooldown_until <= now {
                 b.rt.break_cooldown_until = 0.0;
                 self.dirty = true;
+                self.plan_dirty = true;
             }
             b.rt.allowance_used.retain(|k, _| *k > cutoff);
         }
@@ -499,10 +504,37 @@ impl Daemon {
                     }
                 }
                 if enforcing || locked {
+                    let meta = enforcing.then(|| BlockMeta {
+                        block_name: b.config.name.clone(),
+                        unblock_at: b.window(now).map(|(_, end)| end),
+                        break_available: b.config.allowance_minutes > 0
+                            && b.allowance_left(now) >= MIN_BREAK_CHARGE
+                            && effective_break_cooldown_until(b, now) == 0.0,
+                    });
                     new_locked.clear();
                     visit_effective_websites(&b.config, |site| {
-                        if enforcing && !plan.domains.contains(site) {
-                            plan.domains.insert(site.to_string());
+                        if let Some(meta) = &meta {
+                            if !plan.domains.contains(site) {
+                                plan.domains.insert(site.to_string());
+                            }
+                            match plan.domain_meta.get_mut(site) {
+                                Some(existing) => {
+                                    let replace_owner = match (existing.unblock_at, meta.unblock_at)
+                                    {
+                                        (Some(a), Some(b)) => b > a,
+                                        (None, Some(_)) => true,
+                                        _ => false,
+                                    };
+                                    if replace_owner {
+                                        existing.block_name = meta.block_name.clone();
+                                        existing.unblock_at = meta.unblock_at;
+                                    }
+                                    existing.break_available &= meta.break_available;
+                                }
+                                None => {
+                                    plan.domain_meta.insert(site.to_string(), meta.clone());
+                                }
+                            }
                         }
                         if locked {
                             if !lock_order.contains_key(site) {
@@ -580,6 +612,14 @@ impl Daemon {
                 format!("Blocked by “{block}”"),
             );
             self.dirty = true;
+        }
+    }
+
+    pub fn record_site_blocks(&mut self, now: f64, blocks: Vec<SiteBlockEvent>) {
+        for ev in blocks {
+            let title = format!("{} is blocked", ev.host);
+            let body = format_site_block_body(ev.meta.as_ref(), now);
+            self.push_event(now, "site_blocked", title, body);
         }
     }
 
@@ -1422,6 +1462,7 @@ impl Daemon {
         if b.rt.lock_boot_id.is_empty() {
             b.rt.lock_boot_id = boot;
         }
+        self.plan_dirty = true;
         Ok(())
     }
 
@@ -1646,6 +1687,7 @@ impl Daemon {
         b.rt.pause_grant = grant;
         b.rt.pause_key = key.clone();
         *b.rt.allowance_used.entry(key).or_default() += grant;
+        self.plan_dirty = true;
         Ok(grant)
     }
 
@@ -1672,6 +1714,7 @@ impl Daemon {
                 b.rt.break_cooldown_until =
                     b.rt.break_cooldown_until.max(now + LOCKED_BREAK_COOLDOWN);
             }
+            self.plan_dirty = true;
         }
         Ok(())
     }
@@ -1767,6 +1810,26 @@ fn join_human(items: &[&str]) -> String {
         [a] => a.to_string(),
         [rest @ .., last] => format!("{} or {}", rest.join(", "), last),
     }
+}
+
+fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {
+    let Some(m) = meta else {
+        return "Blocked by DeepWork.".into();
+    };
+    let mut parts = vec![format!("Blocked by “{}”", m.block_name)];
+    if let Some(until) = m.unblock_at.filter(|&u| u > now) {
+        let rem = format_duration(until - now);
+        let at = format_time(until);
+        if at.is_empty() {
+            parts.push(format!("unblocks in {rem}"));
+        } else {
+            parts.push(format!("unblocks in {rem} ({at})"));
+        }
+    }
+    if m.break_available {
+        parts.push("break available".into());
+    }
+    parts.join(" · ")
 }
 
 fn active_exit_cooldown(b: &Block, now: f64) -> f64 {

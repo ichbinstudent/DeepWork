@@ -1,7 +1,7 @@
 //! Applies a [`Plan`] to the system through the [`Platform`]. Features the
 //! platform doesn't have are skipped.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,16 @@ use crate::hosts;
 use crate::platform::{NetWant, Options, Platform};
 use crate::procs::Killer;
 use crate::state::Plan;
+use crate::webfilter::{BlockMeta, SiteBlockEvent};
+
+/// Enforcement events produced during a single [`Enforcer::apply`] tick.
+#[derive(Debug, Default)]
+pub struct ApplyOutcome {
+    /// `(app, block)` pairs that were just closed.
+    pub kills: Vec<(String, String)>,
+    /// Throttled blocked-site refusals drained from the web filter.
+    pub site_blocks: Vec<SiteBlockEvent>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HostsStat {
@@ -60,6 +70,7 @@ pub struct Enforcer {
     policies: Option<Policies>,
     killer: Option<Killer>,
     last_domains: Option<BTreeSet<String>>,
+    last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
     last_doh: bool,
     cached_section: Option<String>,
@@ -123,6 +134,7 @@ impl Enforcer {
             policies,
             killer,
             last_domains: None,
+            last_domain_meta: None,
             last_priority: None,
             last_doh: false,
             cached_section: None,
@@ -153,12 +165,13 @@ impl Enforcer {
         self.platform.system.boot_id().unwrap_or_default()
     }
 
-    /// Returns `(app, block)` pairs that were just closed.
-    pub fn apply(&mut self, plan: &Plan) -> Vec<(String, String)> {
+    /// Apply `plan` and return any newly closed apps and blocked-site refusals.
+    pub fn apply(&mut self, plan: &Plan) -> ApplyOutcome {
         // The order matters too: it decides which domains get subdomains in
         // the hosts file and a place in Chromium's blocklist.
         let priority_changed = self.last_priority.as_ref() != Some(&plan.priority);
         let doh_changed = self.last_doh != plan.block_doh;
+        let meta_changed = self.last_domain_meta.as_ref() != Some(&plan.domain_meta);
         let changed = priority_changed || doh_changed;
         let unblocked = changed
             && self
@@ -257,13 +270,21 @@ impl Enforcer {
                 self.last_domains = Some(plan.domains.clone());
                 self.last_priority = Some(plan.priority.clone());
                 self.last_doh = plan.block_doh;
-                if let Some(net) = self.platform.net.as_mut() {
-                    let mut set: HashSet<String> = plan.domains.iter().cloned().collect();
-                    if plan.block_doh {
-                        set.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
-                    }
-                    net.set_blocked(set);
+            }
+        }
+        if changed || meta_changed {
+            self.last_domain_meta = Some(plan.domain_meta.clone());
+            if let Some(net) = self.platform.net.as_mut() {
+                let mut set: HashSet<String> = plan.domains.iter().cloned().collect();
+                if plan.block_doh {
+                    set.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
                 }
+                let meta: HashMap<String, BlockMeta> = plan
+                    .domain_meta
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                net.set_blocked(set, meta);
             }
         }
         let periodic_policies = !plan.priority.is_empty()
@@ -290,13 +311,16 @@ impl Enforcer {
                 self.cutting = None;
             }
         }
-        if let Some(net) = self.platform.net.as_mut() {
+        let site_blocks = if let Some(net) = self.platform.net.as_mut() {
             net.apply(NetWant {
                 doh: plan.block_doh,
                 filter: plan.https_filter,
                 tunnels: plan.block_tunnels,
             });
-        }
+            net.drain_site_blocks()
+        } else {
+            Vec::new()
+        };
         if let Some(admin) = self.platform.admin.as_mut() {
             admin.apply(plan.hardcore_until);
         }
@@ -311,10 +335,11 @@ impl Enforcer {
             self.platform.system.lock_screen();
         }
 
-        match self.killer.as_mut() {
+        let kills = match self.killer.as_mut() {
             Some(k) => k.enforce(&plan.apps),
             None => vec![],
-        }
+        };
+        ApplyOutcome { kills, site_blocks }
     }
 
     fn drain_resolver(&mut self, out: &mut Vec<IpAddr>) -> bool {

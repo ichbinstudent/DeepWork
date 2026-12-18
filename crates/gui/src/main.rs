@@ -44,25 +44,50 @@ fn load_style() {
     gtk::IconTheme::for_display(&display).add_resource_path(&format!("{RESOURCE_PREFIX}/icons"));
 }
 
-fn send(app: &adw::Application, id: &str, title: &str, body: &str) {
+fn notification_spec(
+    ev: &deepwork_core::protocol::Event,
+) -> Option<(String, Option<&'static str>)> {
+    if matches!(
+        ev.kind.as_str(),
+        "app_blocked"
+            | "site_blocked"
+            | "block_started"
+            | "block_ended"
+            | "frozen"
+            | "thawed"
+            | "clock"
+    ) {
+        let action = (ev.kind == "site_blocked").then_some("app.open-focus");
+        Some((format!("deepwork-{}", ev.kind), action))
+    } else {
+        None
+    }
+}
+
+fn build_notification(title: &str, body: &str, default_action: Option<&str>) -> gio::Notification {
+    let n = gio::Notification::new(title);
+    n.set_body(Some(body));
+    n.set_icon(&gio::ThemedIcon::new(APP_ID));
+    if let Some(action) = default_action {
+        n.set_default_action(action);
+    }
+    n
+}
+
+fn send(app: &adw::Application, id: &str, title: &str, body: &str, default_action: Option<&str>) {
     #[cfg(windows)]
     if crate::platform::tray::notify(title, body) {
         return;
     }
-    let n = gio::Notification::new(title);
-    n.set_body(Some(body));
-    n.set_icon(&gio::ThemedIcon::new(APP_ID));
+    let n = build_notification(title, body, default_action);
     app.send_notification(Some(id), &n);
 }
 
 fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
     for ev in events {
-        if matches!(
-            ev.kind.as_str(),
-            "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock"
-        ) {
-            // One id per kind so repeated "app blocked" messages replace each other.
-            send(app, &format!("deepwork-{}", ev.kind), &ev.title, &ev.body);
+        if let Some((id, action)) = notification_spec(&ev) {
+            // One id per kind so repeated "app blocked" / "site blocked" messages replace each other.
+            send(app, &id, &ev.title, &ev.body, action);
         }
     }
 }
@@ -103,7 +128,7 @@ impl App {
         let app = self.app.clone();
         self.store.run_and_refresh(op, move |r| {
             if let Err(e) = r {
-                send(&app, "deepwork-error", "DeepWork", &e.to_string());
+                send(&app, "deepwork-error", "DeepWork", &e.to_string(), None);
             }
         });
     }
@@ -234,7 +259,17 @@ fn main() -> glib::ExitCode {
             let quit = gio::ActionEntry::builder("quit")
                 .activate(|gapp: &adw::Application, _, _| gapp.quit())
                 .build();
-            gapp.add_action_entries([about, quit]);
+            let open_focus = {
+                let app = Rc::downgrade(&app);
+                gio::ActionEntry::builder("open-focus")
+                    .activate(move |_: &adw::Application, _, _| {
+                        if let Some(app) = app.upgrade() {
+                            app.show(Some("focus"));
+                        }
+                    })
+                    .build()
+            };
+            gapp.add_action_entries([about, quit, open_focus]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
 
@@ -291,4 +326,48 @@ fn main() -> glib::ExitCode {
 
     // GTK doesn't know our flags; keep only the program name.
     adw_app.run_with_args(&["deepwork"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepwork_core::protocol::Event;
+
+    fn sample_event(kind: &str) -> Event {
+        Event {
+            seq: 1,
+            ts: 1_700_000_000.0,
+            kind: kind.into(),
+            title: "reddit.com is blocked".into(),
+            body: "Blocked by “Focus” · unblocks in 30 min".into(),
+        }
+    }
+
+    #[test]
+    fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
+        let ev = sample_event("site_blocked");
+        let spec = notification_spec(&ev);
+        assert_eq!(
+            spec,
+            Some(("deepwork-site_blocked".to_string(), Some("app.open-focus")))
+        );
+
+        // Constructing the gio::Notification with the default action succeeds headlessly.
+        let (id, action) = spec.unwrap();
+        assert_eq!(id, "deepwork-site_blocked");
+        let _notification = build_notification(&ev.title, &ev.body, action);
+    }
+
+    #[test]
+    fn other_event_kinds_preserve_ids_and_ignore_unknown_kinds() {
+        assert_eq!(
+            notification_spec(&sample_event("app_blocked")),
+            Some(("deepwork-app_blocked".to_string(), None))
+        );
+        assert_eq!(
+            notification_spec(&sample_event("block_started")),
+            Some(("deepwork-block_started".to_string(), None))
+        );
+        assert_eq!(notification_spec(&sample_event("unknown_event")), None);
+    }
 }
