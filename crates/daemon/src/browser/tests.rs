@@ -149,3 +149,22 @@ fn firefox_from_nothing() {
     assert!(merged.pointer("/policies/WebsiteFilter").is_none());
     assert!(merged.pointer("/policies/DNSOverHTTPS").is_none());
 }
+
+#[test]
+fn firefox_keeps_the_first_domains() {
+    let orig = json!({"policies": {"WebsiteFilter": {"Block": ["*://existing.example/*"]}}});
+    let mut d = vec!["reddit.com".to_string()];
+    d.extend((0..FIREFOX_MAX_ENTRIES).map(|i| format!("a{i:04}.example")));
+    let merged = firefox_policy(&orig, &orig, &d);
+    let block = merged
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(block.len(), 1 + 2 * FIREFOX_MAX_ENTRIES);
+    assert!(block.contains(&json!("*://existing.example/*")));
+    assert!(block.contains(&json!("*://reddit.com/*")));
+    assert!(block.contains(&json!("*://*.reddit.com/*")));
+    assert!(!block.contains(&json!("*://a0999.example/*")));
+    assert!(!block.contains(&json!("*://*.a0999.example/*")));
+}
