@@ -198,7 +198,7 @@ fn hardcore_blocks() {
 
 /// Tick every half hour from `from` to `to`, like the service does
 /// every second; returns the last plan.
-fn tick_through(d: &mut Daemon, from: f64, to: f64) -> Plan {
+fn tick_through(d: &mut Daemon, from: f64, to: f64) -> Arc<Plan> {
     let mut t = from;
     let mut plan = d.tick(t, 1.0, 1.0);
     while t < to {
@@ -1510,6 +1510,304 @@ fn refusals_report_machine_readable_codes() {
         T,
     );
     assert_eq!(missing.error_code, Some(ErrorCode::NotFound));
+}
+
+#[test]
+fn steady_state_tick_reuses_cached_plan() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+
+    let first = d.tick(T, 1.0, 1.0);
+    let gen_after_first = d.plan_generation;
+    assert_eq!(gen_after_first, 1);
+    assert!(first.domains.contains("reddit.com"));
+
+    for step in 1..=5 {
+        let next = d.tick(T + step as f64, 1.0, 1.0);
+        assert!(
+            Arc::ptr_eq(&first, &next),
+            "unchanged tick {step} should reuse cached Arc<Plan>"
+        );
+        assert_eq!(d.plan_generation, gen_after_first);
+    }
+}
+
+#[test]
+fn plan_rebuilds_on_requests_and_time_transitions() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 10,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+
+    // Initial tick builds generation 1.
+    let p0 = d.tick(T, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 1);
+    assert!(p0.domains.is_empty());
+
+    // StartBlock -> enforces on next tick.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    let p_start = d.tick(T + 1.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 2);
+    assert!(!Arc::ptr_eq(&p0, &p_start));
+    assert!(p_start.domains.contains("reddit.com"));
+
+    // UpdateBlock (adding a website while locked) -> rebuilds on next tick.
+    let mut updated_cfg = d.p.blocks[0].config.clone();
+    updated_cfg.websites.push("news.ycombinator.com".into());
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: updated_cfg,
+                password: None,
+            },
+            T + 2.0
+        )
+        .ok
+    );
+    let p_update = d.tick(T + 2.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 3);
+    assert!(p_update.domains.contains("news.ycombinator.com"));
+
+    // TakeBreak -> pauses enforcement on next tick.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 3.0
+        )
+        .ok
+    );
+    let p_break = d.tick(T + 3.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 4);
+    assert!(p_break.domains.is_empty());
+
+    // EndBreak -> resumes enforcement on next tick.
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 4.0).ok);
+    let p_resumed = d.tick(T + 4.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 5);
+    assert!(p_resumed.domains.contains("reddit.com"));
+
+    // SetSettings -> updates plan flags on next tick.
+    let mut settings = d.p.settings;
+    settings.https_filter = true;
+    assert!(d.handle(Request::SetSettings { settings }, T + 5.0).ok);
+    let p_settings = d.tick(T + 5.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 6);
+    assert!(p_settings.https_filter);
+
+    // Freeze -> sets plan.frozen on next tick.
+    assert!(d.handle(Request::Freeze { minutes: 1 }, T + 6.0).ok);
+    let p_frozen = d.tick(T + 6.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 7);
+    assert!(p_frozen.frozen);
+
+    // Thaw -> clears plan.frozen on next tick.
+    let p_thawed = d.tick(T + 70.0, 64.0, 64.0);
+    assert_eq!(d.plan_generation, 8);
+    assert!(!p_thawed.frozen);
+
+    // Unlock -> removes block from locked set and prunes lock_order on next tick.
+    let challenge = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 71.0)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: challenge,
+            },
+            T + 71.0
+        )
+        .ok
+    );
+    let _p_unlocked = d.tick(T + 71.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 9);
+    assert!(d.p.lock_order.is_empty());
+
+    // StopBlock -> stops enforcing on next tick.
+    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 72.0).ok);
+    let p_stopped = d.tick(T + 72.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 10);
+    assert!(p_stopped.domains.is_empty());
+
+    // CreateBlock -> marks plan dirty and increments generation on next tick.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Second".into(),
+                websites: vec!["example.org".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T + 73.0,
+    );
+    assert!(r.ok);
+    let id2 = r.data.as_str().unwrap().to_string();
+    let _p_created = d.tick(T + 73.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 11);
+
+    // DeleteBlock -> marks plan dirty and increments generation on next tick.
+    assert!(d.handle(Request::DeleteBlock { id: id2 }, T + 74.0).ok);
+    let _p_deleted = d.tick(T + 74.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, 12);
+
+    // Scheduled window start and end transitions.
+    let mut sched_d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let r = sched_d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Scheduled".into(),
+                websites: vec!["scheduled.example".into()],
+                schedule: window_around_t(),
+                schedule_enabled: true,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T - 3700.0,
+    );
+    assert!(r.ok);
+    let p_before = sched_d.tick(T - 3700.0, 1.0, 1.0);
+    assert!(p_before.domains.is_empty());
+    let g1 = sched_d.plan_generation;
+
+    // Enter scheduled window.
+    let p_in = sched_d.tick(T, 3700.0, 3700.0);
+    assert!(p_in.domains.contains("scheduled.example"));
+    assert_eq!(sched_d.plan_generation, g1 + 1);
+
+    // Steady tick inside scheduled window reuses cached plan.
+    let p_in2 = sched_d.tick(T + 1.0, 1.0, 1.0);
+    assert!(Arc::ptr_eq(&p_in, &p_in2));
+    assert_eq!(sched_d.plan_generation, g1 + 1);
+
+    // Exit scheduled window.
+    let p_after = sched_d.tick(T + 3700.0, 3699.0, 3699.0);
+    assert!(p_after.domains.is_empty());
+    assert_eq!(sched_d.plan_generation, g1 + 2);
+
+    // Pomodoro break transitions (focus -> break -> focus).
+    let (mut pomo_d, pomo_id) = daemon_with(
+        BlockConfig {
+            break_every: 25,
+            break_length: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        pomo_d
+            .handle(
+                Request::StartBlock {
+                    id: pomo_id,
+                    minutes: 60,
+                },
+                T
+            )
+            .ok
+    );
+    let p_focus1 = pomo_d.tick(T, 1.0, 1.0);
+    assert!(p_focus1.domains.contains("reddit.com"));
+    let g_focus1 = pomo_d.plan_generation;
+
+    // Steady-state during focus reuses cached plan.
+    let p_focus1_again = pomo_d.tick(T + 10.0, 10.0, 10.0);
+    assert!(Arc::ptr_eq(&p_focus1, &p_focus1_again));
+    assert_eq!(pomo_d.plan_generation, g_focus1);
+
+    // Enter Pomodoro break at 25 min + 1s.
+    let p_pomo_break = pomo_d.tick(T + 25.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert!(p_pomo_break.domains.is_empty());
+    assert_eq!(pomo_d.plan_generation, g_focus1 + 1);
+
+    // Return to focus at 30 min + 1s.
+    let p_focus2 = pomo_d.tick(T + 30.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert!(p_focus2.domains.contains("reddit.com"));
+    assert_eq!(pomo_d.plan_generation, g_focus1 + 2);
+}
+
+#[test]
+fn locked_update_places_new_websites_after_existing_in_priority() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Locked".into(),
+            websites: vec!["zeta.example".into(), "middle.example".into()],
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    let p1 = d.tick(T, 1.0, 1.0);
+    assert_eq!(p1.priority, vec!["middle.example", "zeta.example"]);
+    let gen1 = d.plan_generation;
+
+    // Add websites that sort alphabetically before the existing locked ones.
+    let mut cfg = d.p.blocks[0].config.clone();
+    cfg.websites.push("beta.example".into());
+    cfg.websites.push("alpha.example".into());
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id,
+                config: cfg,
+                password: None,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    let p2 = d.tick(T + 2.0, 1.0, 1.0);
+    assert_eq!(d.plan_generation, gen1 + 1);
+    assert_eq!(
+        p2.priority,
+        vec![
+            "middle.example",
+            "zeta.example",
+            "alpha.example",
+            "beta.example",
+        ]
+    );
 }
 
 #[test]
