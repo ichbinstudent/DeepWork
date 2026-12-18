@@ -175,12 +175,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     update();
-    ctx.store.subscribe_ui(update.clone());
+    ctx.store.subscribe_ui(update);
     {
         let ctx = ctx.clone();
-        refresh.connect_clicked(move |_| {
-            ctx.store.refresh_stats();
-            update();
+        refresh.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn = btn.clone();
+            ctx.store
+                .refresh_stats_then(move || btn.set_sensitive(true));
         });
     }
 

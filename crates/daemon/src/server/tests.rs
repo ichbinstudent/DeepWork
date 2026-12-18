@@ -314,6 +314,7 @@ fn status_ipc_roundtrip_20k_websites() {
         slim_times[slim_times.len() / 2],
     );
 
+    drop(client);
     stop.store(true, Ordering::Relaxed);
     let _ = std::os::unix::net::UnixStream::connect(&sock);
     srv.join().unwrap();

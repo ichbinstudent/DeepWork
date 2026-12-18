@@ -40,7 +40,7 @@ fn render_sites(ed: &Rc<Editor>) {
         let more = adw::ActionRow::builder()
             .title(format!("…and {} more", sites.len() - MAX_ROWS))
             .build();
-        more.add_css_class("dim-label");
+        more.add_css_class("muted-text");
         ed.sites.append(&more);
     }
     if sites.len() > 10 && !ed.draft.borrow().locked {
