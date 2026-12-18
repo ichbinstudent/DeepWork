@@ -9,7 +9,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -112,7 +112,7 @@ impl Drop for ImpersonationGuard {
 /// (for a client that never reads, as long as the process lives) and disconnect.
 fn serve_conn(
     mut pipe: File,
-    daemon: Arc<Mutex<Daemon>>,
+    daemon: Arc<RwLock<Daemon>>,
     allowed: Arc<Option<Vec<UserId>>>,
     pending: Pending,
 ) {
@@ -138,7 +138,13 @@ fn serve_conn(
             return;
         };
         let _slot = slot;
-        handle_conn(first.as_slice().chain(&pipe), &pipe, daemon, true);
+        handle_conn(
+            first.as_slice().chain(&pipe),
+            &pipe,
+            daemon,
+            Some(caller),
+            true,
+        );
     } else {
         let Some(refusal) = Refusal::take() else {
             // SAFETY: `pipe` still owns the handle.
@@ -146,7 +152,7 @@ fn serve_conn(
             return;
         };
         let _refusal = refusal;
-        handle_conn(io::empty(), &pipe, daemon, false);
+        handle_conn(io::empty(), &pipe, daemon, None, false);
     }
 
     // SAFETY: `pipe` still owns the handle.
@@ -159,7 +165,7 @@ fn serve_conn(
 /// Serve clients on the pipe at `path` until the process ends.
 pub fn serve(
     path: &Path,
-    daemon: Arc<Mutex<Daemon>>,
+    daemon: Arc<RwLock<Daemon>>,
     allowed: Option<Vec<UserId>>,
 ) -> io::Result<()> {
     let allowed = Arc::new(allowed);
