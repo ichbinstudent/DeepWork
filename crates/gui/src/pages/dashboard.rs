@@ -15,7 +15,7 @@ use crate::util::{
     badge, block_summary, clear_listbox, dot, live_line, pill, plural, short_duration, signature,
     text_button,
 };
-use crate::widgets::ring::{Ring, RingColor};
+use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
@@ -313,6 +313,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     RingColor::Named("blue".into()),
                     &format_clock(s.frozen_until - now),
                     "FROZEN",
+                    RingMode::Frozen,
                 );
             } else if let Some(primary) = active.iter().max_by(|a, b| {
                 a.window_end
@@ -350,6 +351,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         RingColor::Named("green".into()),
                         &format_clock(back - now),
                         "BREAK",
+                        RingMode::Break,
                     );
                 } else {
                     title.set_label("Focus mode is on");
@@ -395,6 +397,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         RingColor::Named(primary.config.color.clone()),
                         &format_clock(end - now),
                         "REMAINING",
+                        RingMode::Focus,
                     );
                 }
             } else {
@@ -419,6 +422,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     RingColor::Accent,
                     &short_duration(today),
                     "FOCUSED TODAY",
+                    RingMode::Idle,
                 );
             }
         }

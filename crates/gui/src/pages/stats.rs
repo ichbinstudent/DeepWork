@@ -11,6 +11,7 @@ use deepwork_core::protocol::Stats;
 
 use crate::a11y;
 use crate::util::{clear_listbox, plural, short_duration, signature};
+use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
 
@@ -25,6 +26,36 @@ fn tile(label: &str) -> (gtk::Box, Tile) {
 
 fn day_key(offset: i64, now: f64) -> String {
     today_key(now - offset as f64 * DAY)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FocusTableRow {
+    pub day_label: String,
+    pub date_key: String,
+    pub duration: String,
+}
+
+/// Build the 14 daily focus rows matching the 14-day bar chart order
+/// (oldest day first, ending with "Today").
+pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableRow> {
+    (0..14)
+        .rev()
+        .map(|i| {
+            let ts = now - i as f64 * DAY;
+            let key = today_key(ts);
+            let wd = deepwork_core::model::minute_of_week(ts) as usize / 1440;
+            let focus_seconds = stats.get(&key).map(|d| d.focus_seconds).unwrap_or(0.0);
+            FocusTableRow {
+                day_label: if i == 0 {
+                    "Today".into()
+                } else {
+                    DAY_NAMES[wd.min(6)].into()
+                },
+                date_key: key,
+                duration: short_duration(focus_seconds),
+            }
+        })
+        .collect()
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -66,13 +97,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let chart_heading = a11y::heading_label("Focus time, last 14 days", 2, "heading");
     chart_heading.set_xalign(0.0);
     a11y::label_container(&chart_card, gtk::AccessibleRole::Group, &chart_heading);
-    chart
-        .area
-        .update_relation(&[gtk::accessible::Relation::LabelledBy(&[
-            chart_heading.upcast_ref()
-        ])]);
+    widget_a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
     chart_card.append(&chart_heading);
     chart_card.append(&chart.area);
+
+    let table_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .margin_top(8)
+        .build();
+    table_list.add_css_class("boxed-list");
+    widget_a11y::set_label(&table_list, "Daily focus time, last 14 days");
+    let table_expander = gtk::Expander::builder()
+        .label("Daily focus data (14 days)")
+        .expanded(false)
+        .child(&table_list)
+        .build();
+    widget_a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
+    chart_card.append(&table_expander);
     content.append(&chart_card);
 
     let top = adw::PreferencesGroup::builder()
@@ -142,6 +183,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 .collect();
             chart.set(bars);
 
+            clear_listbox(&table_list);
+            for row_data in build_focus_table_rows(&stats, now) {
+                let row = adw::ActionRow::builder()
+                    .title(gtk::glib::markup_escape_text(&row_data.day_label).as_str())
+                    .subtitle(gtk::glib::markup_escape_text(&row_data.date_key).as_str())
+                    .build();
+                let duration = gtk::Label::builder()
+                    .label(&row_data.duration)
+                    .valign(gtk::Align::Center)
+                    .css_classes(["numeric", "dim-label"])
+                    .build();
+                row.add_suffix(&duration);
+                table_list.append(&row);
+            }
+
             let mut apps: BTreeMap<String, u32> = BTreeMap::new();
             for i in 0..30 {
                 for (app, n) in get(&day_key(i, now)).apps {
@@ -178,4 +234,67 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
 
     crate::pages::page_shell(&content, &header).upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepwork_core::protocol::DayStats;
+
+    // 2026-12-16T12:00:00Z (Wednesday)
+    const SAMPLE_NOW: f64 = 1_797_422_400.0;
+
+    fn day_with_focus(secs: f64) -> DayStats {
+        DayStats {
+            focus_seconds: secs,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn focus_table_rows_for_empty_stats() {
+        let stats = Stats::new();
+        let rows = build_focus_table_rows(&stats, SAMPLE_NOW);
+        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.last().unwrap().day_label, "Today");
+        assert!(rows.iter().all(|r| r.duration == "0m"));
+        assert!(rows.iter().all(|r| !r.date_key.is_empty()));
+    }
+
+    #[test]
+    fn focus_table_rows_for_partial_stats() {
+        let mut stats = Stats::new();
+        stats.insert(day_key(0, SAMPLE_NOW), day_with_focus(5400.0)); // 1h 30m
+        stats.insert(day_key(3, SAMPLE_NOW), day_with_focus(2700.0)); // 45m
+
+        let rows = build_focus_table_rows(&stats, SAMPLE_NOW);
+        assert_eq!(rows.len(), 14);
+        assert_eq!(rows[13].day_label, "Today");
+        assert_eq!(rows[13].date_key, day_key(0, SAMPLE_NOW));
+        assert_eq!(rows[13].duration, "1h 30m");
+        assert_eq!(rows[10].date_key, day_key(3, SAMPLE_NOW));
+        assert_eq!(rows[10].duration, "45m");
+        assert_eq!(rows[0].duration, "0m");
+    }
+
+    #[test]
+    fn focus_table_rows_for_full_14_day_stats() {
+        let mut stats = Stats::new();
+        for i in 0..14 {
+            stats.insert(
+                day_key(i, SAMPLE_NOW),
+                day_with_focus((i as f64 + 1.0) * 600.0),
+            );
+        }
+
+        let rows = build_focus_table_rows(&stats, SAMPLE_NOW);
+        assert_eq!(rows.len(), 14);
+        // Oldest day (offset 13) had 14 * 600s = 8400s = 2h 20m.
+        assert_eq!(rows[0].date_key, day_key(13, SAMPLE_NOW));
+        assert_eq!(rows[0].duration, "2h 20m");
+        // Today (offset 0) had 1 * 600s = 10m.
+        assert_eq!(rows[13].day_label, "Today");
+        assert_eq!(rows[13].date_key, day_key(0, SAMPLE_NOW));
+        assert_eq!(rows[13].duration, "10m");
+    }
 }
