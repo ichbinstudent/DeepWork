@@ -8,6 +8,7 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_duration, format_time, model::today_key};
 
+use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
@@ -145,11 +146,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .valign(gtk::Align::Center)
         .hexpand(true)
         .build();
-    let title = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["hero-title"])
-        .build();
+    let title = a11y::heading_label("", 1, "hero-title");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
     let subtitle = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)

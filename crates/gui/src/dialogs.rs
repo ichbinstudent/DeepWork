@@ -8,6 +8,7 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_duration, format_time};
 
+use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::window::Ctx;
 
@@ -71,15 +72,13 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let title = if extending { "Add time" } else { "Start block" };
     let content = vbox(18);
 
-    let heading = gtk::Label::builder()
-        .label(if extending {
-            format!("Keep “{}” on for longer", block.config.name)
-        } else {
-            format!("How long should “{}” run?", block.config.name)
-        })
-        .wrap(true)
-        .css_classes(["title-4"])
-        .build();
+    let prompt = if extending {
+        format!("Keep “{}” on for longer", block.config.name)
+    } else {
+        format!("How long should “{}” run?", block.config.name)
+    };
+    let heading = a11y::heading_label(&prompt, 2, "title-4");
+    heading.set_wrap(true);
     content.append(&heading);
 
     let big = gtk::Label::builder().css_classes(["duration-big"]).build();

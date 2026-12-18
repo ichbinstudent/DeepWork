@@ -10,6 +10,7 @@ use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::glib;
 
+use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{clear_listbox, dot, icon_button, list_summary};
@@ -241,16 +242,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     }
     general.add(&name);
     let color_row = adw::ActionRow::builder().title("Color").build();
-    let colors = gtk::Box::builder()
-        .spacing(4)
-        .valign(gtk::Align::Center)
-        .build();
+    let colors = a11y::radio_group(4, &color_row);
+    colors.set_valign(gtk::Align::Center);
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
-        let b = gtk::ToggleButton::builder()
-            .child(&dot(c))
-            .tooltip_text(*c)
-            .build();
+        let b = a11y::radio_toggle(&dot(c), c);
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));

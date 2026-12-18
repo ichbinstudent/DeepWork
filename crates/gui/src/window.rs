@@ -7,6 +7,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 use gtk::gio;
 
+use crate::a11y;
 use crate::pages;
 use crate::store::Store;
 
@@ -204,7 +205,7 @@ pub fn build(
     let service_dot = gtk::Box::builder().valign(gtk::Align::Center).build();
     service_dot.add_css_class("status-dot");
     let service_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
-    let service = gtk::Box::builder().spacing(10).build();
+    let service = a11y::status_region(10, "Service status");
     service.add_css_class("service-status");
     service.append(&service_dot);
     service.append(&service_label);
@@ -225,7 +226,7 @@ pub fn build(
         .child(&list)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    side_box.append(&scroller);
+    side_box.append(&a11y::navigation_landmark(&scroller, "Primary navigation"));
     side_box.append(&service);
     let side_tv = adw::ToolbarView::new();
     side_tv.add_top_bar(&side_header);
