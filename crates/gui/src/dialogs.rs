@@ -7,7 +7,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
-use deepwork_core::{format_duration, format_time};
+use deepwork_core::{format_clock, format_duration, format_time};
 
 use crate::a11y;
 use crate::announce::{
@@ -94,6 +94,90 @@ pub fn effective_minutes(block: &BlockStatus, m: u32) -> u32 {
     } else {
         m
     }
+}
+
+/// Ask for explicit confirmation showing the exact unlock timestamp before
+/// starting or extending a Strict or Hardcore block.
+pub fn confirm_strict_start(
+    ctx: &Rc<Ctx>,
+    block: &BlockStatus,
+    minutes: u32,
+    extending: bool,
+    on_confirm: impl Fn() + 'static,
+    on_cancel: impl Fn() + 'static,
+) {
+    let end = (deepwork_core::now() + minutes as f64 * 60.0).max(block.window_end.unwrap_or(0.0));
+    let until = format_time(end);
+    let is_hardcore = block.config.lock == LockKind::Hardcore;
+    let heading = match (extending, is_hardcore) {
+        (true, true) => "Extend hardcore block?",
+        (true, false) => "Extend strict block?",
+        (false, true) => "Start hardcore block?",
+        (false, false) => "Start strict block?",
+    };
+    let body = if extending {
+        format!(
+            "“{}” uses {} lock and will stay locked until {until}.\n\n\
+             Time added to a running strict block cannot be taken away.",
+            block.config.name,
+            block.config.lock.label(),
+        )
+    } else {
+        format!(
+            "“{}” uses {} lock and will stay locked until {until}.\n\n{}\n\n\
+             You will have 60 seconds after starting to undo it before the lock activates.",
+            block.config.name,
+            block.config.lock.label(),
+            block.config.lock.description(),
+        )
+    };
+    let d = adw::AlertDialog::new(Some(heading), Some(&body));
+    d.add_response("cancel", "Cancel");
+    d.add_response(
+        "confirm",
+        if extending { "Add Time" } else { "Start Block" },
+    );
+    d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d.connect_response(None, move |_, resp| {
+        if resp == "confirm" {
+            on_confirm();
+        } else {
+            on_cancel();
+        }
+    });
+    d.present(Some(&ctx.window));
+}
+
+/// Confirm and start/extend a Strict or Hardcore block (used by tray shortcuts).
+pub fn confirm_and_start(ctx: &Rc<Ctx>, block: &BlockStatus, minutes: u32, extending: bool) {
+    let (ctx2, id, name) = (ctx.clone(), block.id.clone(), block.config.name.clone());
+    confirm_strict_start(
+        ctx,
+        block,
+        minutes,
+        extending,
+        move || {
+            let (ctx3, id_rpc, id_done, name) =
+                (ctx2.clone(), id.clone(), id.clone(), name.clone());
+            ctx2.act(
+                move |c| c.start_block(&id_rpc, minutes),
+                move |res| {
+                    if res.is_some() {
+                        let until = ctx3
+                            .store
+                            .block(&id_done)
+                            .and_then(|b| b.window_end)
+                            .map(format_time)
+                            .unwrap_or_default();
+                        ctx3.toast(&format!("“{name}” is on until {until}"));
+                    }
+                },
+            );
+        },
+        || {},
+    );
 }
 
 pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
@@ -264,13 +348,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     set_total(60, false, false);
 
     {
-        let (ctx, dialog, id, name, total, in_flight) = (
+        let (ctx, dialog, id, name, total, in_flight, block_snapshot) = (
             ctx.clone(),
             dialog.clone(),
             block.id.clone(),
             block.config.name.clone(),
             total.clone(),
             in_flight.clone(),
+            block.clone(),
         );
         go.connect_clicked(move |btn| {
             if in_flight.get() {
@@ -278,39 +363,63 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
             in_flight.set(true);
             btn.set_sensitive(false);
-            let minutes = ctx
+            let current = ctx
                 .store
                 .block(&id)
-                .map(|b| effective_minutes(&b, total.get()))
-                .unwrap_or(total.get());
-            let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
-                ctx.clone(),
-                dialog.clone(),
-                id.clone(),
-                id.clone(),
-                name.clone(),
-                total.clone(),
-                in_flight.clone(),
-                btn.clone(),
-            );
-            ctx.act(
-                move |c| c.start_block(&id_rpc, minutes),
-                move |res| {
-                    in_flight.set(false);
-                    if res.is_some() {
-                        dialog.close();
-                        let until = ctx2
-                            .store
-                            .block(&id_done)
-                            .and_then(|b| b.window_end)
-                            .map(format_time)
-                            .unwrap_or_default();
-                        ctx2.toast(&format!("“{name}” is on until {until}"));
-                    } else {
-                        btn.set_sensitive(total.get() > 0);
-                    }
-                },
-            );
+                .unwrap_or_else(|| block_snapshot.clone());
+            let minutes = effective_minutes(&current, total.get());
+            let run_start = {
+                let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
+                    ctx.clone(),
+                    dialog.clone(),
+                    id.clone(),
+                    id.clone(),
+                    name.clone(),
+                    total.clone(),
+                    in_flight.clone(),
+                    btn.clone(),
+                );
+                move || {
+                    let (ctx3, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
+                        ctx2.clone(),
+                        dialog.clone(),
+                        id_rpc.clone(),
+                        id_done.clone(),
+                        name.clone(),
+                        total.clone(),
+                        in_flight.clone(),
+                        btn.clone(),
+                    );
+                    ctx2.act(
+                        move |c| c.start_block(&id_rpc, minutes),
+                        move |res| {
+                            in_flight.set(false);
+                            if res.is_some() {
+                                dialog.close();
+                                let until = ctx3
+                                    .store
+                                    .block(&id_done)
+                                    .and_then(|b| b.window_end)
+                                    .map(format_time)
+                                    .unwrap_or_default();
+                                ctx3.toast(&format!("“{name}” is on until {until}"));
+                            } else {
+                                btn.set_sensitive(total.get() > 0);
+                            }
+                        },
+                    );
+                }
+            };
+            if current.config.lock.is_strict() {
+                let (in_flight_cancel, btn_cancel, total_cancel) =
+                    (in_flight.clone(), btn.clone(), total.clone());
+                confirm_strict_start(&ctx, &current, minutes, extending, run_start, move || {
+                    in_flight_cancel.set(false);
+                    btn_cancel.set_sensitive(total_cancel.get() > 0);
+                });
+            } else {
+                run_start();
+            }
         });
     }
     bind_spin_activate(&hours, &go);
@@ -417,6 +526,7 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
         ),
         LockKind::Random => unlock_random(ctx, block, then),
         LockKind::Password => unlock_password(ctx, block, then),
+        LockKind::Cooldown => unlock_cooldown(ctx, block, then),
         LockKind::None if block.protected => explain(
             ctx,
             "Settings are protected",
@@ -734,6 +844,237 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     pw.connect_entry_activated(move |_| submit());
     dialog.present(Some(&ctx.window));
     pw.grab_focus();
+}
+
+fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
+    let content = vbox(14);
+    let status_label = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    let timer_label = gtk::Label::builder()
+        .css_classes(["duration-big", "numeric"])
+        .halign(gtk::Align::Center)
+        .build();
+    let detail_label = gtk::Label::builder()
+        .css_classes(["muted-text"])
+        .wrap(true)
+        .halign(gtk::Align::Center)
+        .build();
+    let primary_btn = big_button("Start Cooldown", "destructive-action");
+    let cancel_btn = big_button("Cancel Cooldown", "flat");
+
+    content.append(&status_label);
+    content.append(&timer_label);
+    content.append(&detail_label);
+    content.append(&primary_btn);
+    content.append(&cancel_btn);
+
+    let dialog = dialog_shell("Cooldown unlock", 460, &content);
+    let in_flight = Rc::new(Cell::new(false));
+    let id = block.id.clone();
+    let fallback_block = block.clone();
+
+    let refresh: Rc<dyn Fn()> = {
+        let (
+            ctx,
+            dialog,
+            id,
+            fallback_block,
+            status_label,
+            timer_label,
+            detail_label,
+            primary_btn,
+            cancel_btn,
+            in_flight,
+        ) = (
+            ctx.clone(),
+            dialog.clone(),
+            id.clone(),
+            fallback_block.clone(),
+            status_label.clone(),
+            timer_label.clone(),
+            detail_label.clone(),
+            primary_btn.clone(),
+            cancel_btn.clone(),
+            in_flight.clone(),
+        );
+        Rc::new(move || {
+            let b = ctx
+                .store
+                .block(&id)
+                .unwrap_or_else(|| fallback_block.clone());
+            if !b.locked {
+                dialog.close();
+                return;
+            }
+            let now = deepwork_core::now();
+            let name = &b.config.name;
+            let busy = in_flight.get();
+            if b.cooldown_claim_until > now {
+                let claim_until = b.cooldown_claim_until;
+                status_label.set_label(&format!(
+                    "The cooldown for “{name}” has finished. Confirm now to unlock, or cancel to stay focused."
+                ));
+                timer_label.set_label(&format_clock(claim_until - now));
+                timer_label.set_visible(true);
+                detail_label.set_label(&format!(
+                    "Claim window ends at {}",
+                    format_time(claim_until)
+                ));
+                detail_label.set_visible(true);
+                primary_btn.set_label("Confirm Unlock");
+                primary_btn.set_visible(true);
+                primary_btn.set_sensitive(!busy);
+                cancel_btn.set_visible(true);
+                cancel_btn.set_sensitive(!busy);
+            } else if b.cooldown_unlock_at > now {
+                let unlock_at = b.cooldown_unlock_at;
+                status_label.set_label(&format!(
+                    "Blocking stays active while the cooldown counts down for “{name}”. When it finishes, you will have 5 minutes to confirm the unlock."
+                ));
+                timer_label.set_label(&format_clock(unlock_at - now));
+                timer_label.set_visible(true);
+                detail_label.set_label(&format!("Ready to unlock at {}", format_time(unlock_at)));
+                detail_label.set_visible(true);
+                primary_btn.set_visible(false);
+                cancel_btn.set_visible(true);
+                cancel_btn.set_sensitive(!busy);
+            } else {
+                status_label.set_label(&format!(
+                    "To unlock “{name}”, start a {}-minute cooldown. Full blocking stays active until the timer finishes, then you must confirm within 5 minutes.",
+                    b.config.cooldown_minutes
+                ));
+                timer_label.set_visible(false);
+                detail_label.set_label(&format!(
+                    "Would be ready at {}",
+                    format_time(now + b.config.cooldown_minutes as f64 * 60.0)
+                ));
+                detail_label.set_visible(true);
+                primary_btn.set_label("Start Cooldown");
+                primary_btn.set_visible(true);
+                primary_btn.set_sensitive(!busy);
+                cancel_btn.set_visible(false);
+            }
+        })
+    };
+
+    refresh();
+
+    let timer_id: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
+    {
+        let refresh = refresh.clone();
+        let id = gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
+            refresh();
+            gtk::glib::ControlFlow::Continue
+        });
+        *timer_id.borrow_mut() = Some(id);
+    }
+    {
+        let timer_id = timer_id.clone();
+        dialog.connect_closed(move |_| {
+            if let Some(id) = timer_id.borrow_mut().take() {
+                id.remove();
+            }
+        });
+    }
+
+    {
+        let (ctx, dialog, id, name, in_flight, refresh, then) = (
+            ctx.clone(),
+            dialog.clone(),
+            block.id.clone(),
+            block.config.name.clone(),
+            in_flight.clone(),
+            refresh.clone(),
+            then.clone(),
+        );
+        primary_btn.connect_clicked(move |_| {
+            if in_flight.get() {
+                return;
+            }
+            in_flight.set(true);
+            refresh();
+            let now = deepwork_core::now();
+            let in_claim = ctx
+                .store
+                .block(&id)
+                .is_some_and(|b| b.cooldown_claim_until > now);
+            if in_claim {
+                let (ctx2, dialog, id_rpc, id_done, name, in_flight, refresh, then) = (
+                    ctx.clone(),
+                    dialog.clone(),
+                    id.clone(),
+                    id.clone(),
+                    name.clone(),
+                    in_flight.clone(),
+                    refresh.clone(),
+                    then.clone(),
+                );
+                ctx.store.run_and_refresh(
+                    move |c| c.unlock(&id_rpc, ""),
+                    move |res| {
+                        in_flight.set(false);
+                        match res {
+                            Ok(_) => {
+                                dialog.close();
+                                then();
+                                after_unlock(&ctx2, &id_done, &name);
+                            }
+                            Err(e) => {
+                                ctx2.toast(&e.to_string());
+                                refresh();
+                            }
+                        }
+                    },
+                );
+            } else {
+                let (id_rpc, in_flight, refresh) = (id.clone(), in_flight.clone(), refresh.clone());
+                ctx.act(
+                    move |c| c.request_cooldown_unlock(&id_rpc),
+                    move |_| {
+                        in_flight.set(false);
+                        refresh();
+                    },
+                );
+            }
+        });
+    }
+
+    {
+        let (ctx, dialog, id, in_flight, refresh) = (
+            ctx.clone(),
+            dialog.clone(),
+            block.id.clone(),
+            in_flight.clone(),
+            refresh.clone(),
+        );
+        cancel_btn.connect_clicked(move |_| {
+            if in_flight.get() {
+                return;
+            }
+            in_flight.set(true);
+            refresh();
+            let (ctx2, dialog, id_rpc, in_flight, refresh) = (
+                ctx.clone(),
+                dialog.clone(),
+                id.clone(),
+                in_flight.clone(),
+                refresh.clone(),
+            );
+            ctx.act(
+                move |c| c.cancel_cooldown_unlock(&id_rpc),
+                move |res| {
+                    in_flight.set(false);
+                    if res.is_some() {
+                        ctx2.toast("Cooldown canceled");
+                        dialog.close();
+                    } else {
+                        refresh();
+                    }
+                },
+            );
+        });
+    }
+
+    dialog.present(Some(&ctx.window));
 }
 
 // --------------------------------------------------------------------------- break

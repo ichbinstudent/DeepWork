@@ -1,21 +1,28 @@
 //! Command-line control for DeepWork.
 
+use std::io::{BufRead, Write};
+
 use deepwork_core::client::Client;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
+use deepwork_core::model::{
+    AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MIN_COOLDOWN_MINUTES, normalize_app_rule,
+    normalize_domain,
+};
 use deepwork_core::protocol::BlockStatus;
-use deepwork_core::{format_duration, now};
+use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
 
   status                 show blocks and what's running
-  start <block> <min>    start a block for <min> minutes
-  stop <block>           stop a block (if it isn't locked)
-  unlock <block>         unlock a block with a random-text lock
+  start <block> <min> [--yes]
+                         start a block for <min> minutes (--yes skips Strict/Hardcore prompt)
+  stop <block>           stop a block (if it isn't locked, or within the 60s undo grace window)
+  unlock <block>         unlock a block with a random-text or cooldown lock
+  cancel-unlock <block>  cancel a pending cooldown unlock request
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if any block is locked or a freeze is running
   lists                  show the built-in filter lists
-  add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:PATH>...
+  add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:PATH>...
                          create a block, e.g. add Social list:social reddit.com app:steam;
                          only:PATH blocks every app except the ones named so (on Linux,
                          a canonical root-owned executable path such as /usr/bin/firefox)
@@ -36,9 +43,24 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
             cfg.lock = match args.next().copied() {
                 Some("none") => LockKind::None,
                 Some("random") => LockKind::Random,
+                Some("cooldown") => LockKind::Cooldown,
                 Some("strict") => LockKind::Strict,
-                _ => return Err("--lock takes none, random or strict".into()),
+                _ => return Err("--lock takes none, random, cooldown or strict".into()),
             };
+        } else if *a == "--cooldown" {
+            let mins: u32 = args
+                .next()
+                .ok_or_else(|| {
+                    format!("--cooldown requires minutes ({MIN_COOLDOWN_MINUTES}–{MAX_COOLDOWN_MINUTES})")
+                })?
+                .parse()
+                .map_err(|_| "--cooldown minutes must be a number".to_string())?;
+            if !(MIN_COOLDOWN_MINUTES..=MAX_COOLDOWN_MINUTES).contains(&mins) {
+                return Err(format!(
+                    "--cooldown must be between {MIN_COOLDOWN_MINUTES} and {MAX_COOLDOWN_MINUTES} minutes"
+                ));
+            }
+            cfg.cooldown_minutes = mins;
         } else if let Some(id) = a.strip_prefix("list:").or_else(|| a.strip_prefix('@')) {
             if lists::get(id).is_none() {
                 return Err(format!("no filter list “{id}” (see: deepworkctl lists)"));
@@ -64,6 +86,57 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
         return Err("name at least one website, list:ID, app:NAME or only:NAME".into());
     }
     Ok(cfg)
+}
+
+/// Parse `start` arguments: `<block> <min>` plus optional `--yes` / `-y`.
+fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, u32, bool), String> {
+    let mut yes = false;
+    let mut positional = Vec::new();
+    for &arg in rest {
+        if arg == "--yes" || arg == "-y" {
+            yes = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    let [key, mins] = positional.as_slice() else {
+        return Err("usage: deepworkctl start <block> <min> [--yes]".into());
+    };
+    let m: u32 = mins
+        .parse()
+        .map_err(|_| "minutes must be a number".to_string())?;
+    Ok((key, m, yes))
+}
+
+fn confirm_strict_start(
+    block: &BlockStatus,
+    minutes: u32,
+    t: f64,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> std::io::Result<bool> {
+    let end = (t + minutes as f64 * 60.0).max(block.window_end.unwrap_or(0.0));
+    let _ = writeln!(
+        writer,
+        "Starting {} block “{}” for {} (unlocks at {}).",
+        block.config.lock.label(),
+        block.config.name,
+        format_duration(minutes as f64 * 60.0),
+        format_time(end),
+    );
+    let _ = writeln!(writer, "Lock rule: {}.", block.config.lock.description());
+    if !block.active {
+        let _ = writeln!(
+            writer,
+            "You will have a 60-second undo grace window to stop it before the lock arms."
+        );
+    }
+    write!(writer, "Confirm start? [y/N]: ")?;
+    writer.flush()?;
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
 }
 
 fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Option<&'a BlockStatus> {
@@ -98,13 +171,29 @@ fn main() {
                 println!("No blocks yet. Open DeepWork or use “deepworkctl add” to create one.");
             }
             for b in &s.blocks {
-                let state = if b.on_break {
+                let mut state = if b.on_break {
                     "on break".to_string()
                 } else if let Some(end) = b.window_end.filter(|_| b.active) {
                     format!("active, {} left", format_duration(end - t))
                 } else {
                     "off".to_string()
                 };
+                if b.undo_grace_until > t {
+                    state.push_str(&format!(
+                        " (undo grace: {}s)",
+                        (b.undo_grace_until - t).ceil() as u64
+                    ));
+                } else if b.cooldown_claim_until > t {
+                    state.push_str(&format!(
+                        " (cooldown ready: {} to confirm)",
+                        format_duration(b.cooldown_claim_until - t)
+                    ));
+                } else if b.cooldown_unlock_at > t {
+                    state.push_str(&format!(
+                        " (cooldown: {} left)",
+                        format_duration(b.cooldown_unlock_at - t)
+                    ));
+                }
                 let apps = match b.config.allowed_apps() {
                     Some([]) => "all apps".to_string(),
                     Some(allowed) => format!("all apps but {}", allowed.len()),
@@ -125,12 +214,21 @@ fn main() {
                 );
             }
         }
-        ["start", key, mins] => {
+        ["start", rest @ ..] => {
+            let (key, m, yes) = parse_start(rest).unwrap_or_else(|e| fail(&e));
             let s = status();
             let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
-            let m: u32 = mins
-                .parse()
-                .unwrap_or_else(|_| fail(&"minutes must be a number"));
+            if b.config.lock.is_strict() && !yes {
+                let stdin = std::io::stdin();
+                let mut reader = stdin.lock();
+                let mut stdout = std::io::stdout();
+                let confirmed = confirm_strict_start(b, m, now(), &mut reader, &mut stdout)
+                    .unwrap_or_else(|e| fail(&e));
+                if !confirmed {
+                    eprintln!("Cancelled.");
+                    std::process::exit(1);
+                }
+            }
             client.start_block(&b.id, m).unwrap_or_else(|e| fail(&e));
             println!(
                 "Started “{}” for {}",
@@ -146,17 +244,56 @@ fn main() {
         }
         ["unlock", key] => {
             let s = status();
+            let t = now();
             let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
-            let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
-            println!("Type this text to unlock “{}”:\n\n{text}\n", b.config.name);
-            let mut answer = String::new();
-            std::io::stdin()
-                .read_line(&mut answer)
-                .unwrap_or_else(|e| fail(&e));
+            if b.config.lock == LockKind::Cooldown {
+                if b.cooldown_claim_until > t {
+                    client.unlock(&b.id, "").unwrap_or_else(|e| fail(&e));
+                    println!("Unlocked “{}”", b.config.name);
+                } else if b.cooldown_unlock_at > t {
+                    println!(
+                        "Cooldown unlock for “{}” is counting down ({} left, ready at {}).\n\
+                         Blocking stays active until you confirm during the claim window.\n\
+                         Run “deepworkctl cancel-unlock {}” to abort.",
+                        b.config.name,
+                        format_duration(b.cooldown_unlock_at - t),
+                        format_time(b.cooldown_unlock_at),
+                        key,
+                    );
+                } else {
+                    let unlock_at = client
+                        .request_cooldown_unlock(&b.id)
+                        .unwrap_or_else(|e| fail(&e));
+                    println!(
+                        "Cooldown unlock requested for “{}”.\n\
+                         Blocking stays active until {}. Run “deepworkctl unlock {}” during the \
+                         5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
+                        b.config.name,
+                        format_time(unlock_at),
+                        key,
+                        key,
+                    );
+                }
+            } else {
+                let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
+                println!("Type this text to unlock “{}”:\n\n{text}\n", b.config.name);
+                let mut answer = String::new();
+                std::io::stdin()
+                    .read_line(&mut answer)
+                    .unwrap_or_else(|e| fail(&e));
+                client
+                    .unlock(&b.id, answer.trim_end_matches(['\r', '\n']))
+                    .unwrap_or_else(|e| fail(&e));
+                println!("Unlocked “{}”", b.config.name);
+            }
+        }
+        ["cancel-unlock", key] => {
+            let s = status();
+            let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
             client
-                .unlock(&b.id, answer.trim_end_matches(['\r', '\n']))
+                .cancel_cooldown_unlock(&b.id)
                 .unwrap_or_else(|e| fail(&e));
-            println!("Unlocked “{}”", b.config.name);
+            println!("Cancelled pending cooldown unlock for “{}”", b.config.name);
         }
         ["lists"] => {
             for l in lists::LISTS {

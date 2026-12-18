@@ -105,21 +105,24 @@ fn network_settings() {
     };
     assert!(d.handle(Request::SetSettings { settings: on }, T).ok);
     d.handle(Request::StartBlock { id, minutes: 30 }, T);
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
     assert!(plan.block_doh && plan.https_filter);
     // locked: can't relax
     let off = Settings {
         block_doh: false,
         https_filter: false,
     };
-    let r = d.handle(Request::SetSettings { settings: off }, T + 2.0);
+    let r = d.handle(
+        Request::SetSettings { settings: off },
+        T + STRICT_UNDO_GRACE + 2.0,
+    );
     assert!(!r.ok);
     assert!(
         r.error
             .unwrap()
             .contains("turn off encrypted DNS blocking or turn off HTTPS filtering")
     );
-    assert!(d.status(T + 2.0).settings.https_filter);
+    assert!(d.status(T + STRICT_UNDO_GRACE + 2.0).settings.https_filter);
 }
 
 #[test]
@@ -154,7 +157,11 @@ fn hardcore_blocks() {
         "extending counts too"
     );
 
-    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    // During the 60s undo grace window, hardcore admin revocation has not armed yet.
+    assert_eq!(d.tick(T + 1.0, 1.0, 1.0).hardcore_until, 0.0);
+
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    let plan = d.tick(after_grace, 1.0, 1.0);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
     assert!(plan.block_tunnels);
     // The VPN list comes with it, and the network protections are on
@@ -164,10 +171,16 @@ fn hardcore_blocks() {
     assert!(plan.block_doh && plan.https_filter);
 
     // Strict: no stopping, no unlocking, no changing the lock.
-    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 2.0).ok);
     assert!(
-        !d.handle(Request::UnlockChallenge { id: id.clone() }, T + 2.0)
+        !d.handle(Request::StopBlock { id: id.clone() }, after_grace + 1.0)
             .ok
+    );
+    assert!(
+        !d.handle(
+            Request::UnlockChallenge { id: id.clone() },
+            after_grace + 1.0
+        )
+        .ok
     );
     let r = d.handle(
         Request::UpdateBlock {
@@ -178,7 +191,7 @@ fn hardcore_blocks() {
             },
             password: None,
         },
-        T + 2.0,
+        after_grace + 1.0,
     );
     assert!(!r.ok);
 
@@ -186,7 +199,7 @@ fn hardcore_blocks() {
     let mut b = d.p.blocks[0].clone();
     b.rt.pause_until = T + 600.0;
     d.p.blocks[0] = b;
-    let plan = d.tick(T + 3.0, 1.0, 1.0);
+    let plan = d.tick(after_grace + 2.0, 1.0, 1.0);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
     assert!(!plan.block_tunnels && plan.domains.is_empty());
 
@@ -243,26 +256,36 @@ fn hardcore_blocks_together_stop_after_7_days() {
     };
     let day = 24 * 60;
     assert!(start(&mut d, 0, 6 * day, T).ok);
-    tick_through(&mut d, T, T + 5.0 * DAY);
-    // A second hardcore block continues the stretch: 7 days from T.
+    // Hardcore arms once the 60-second undo grace window ends.
+    let armed = T + STRICT_UNDO_GRACE;
+    tick_through(&mut d, armed, T + 5.0 * DAY);
+    // A second hardcore block continues the stretch: 7 days from `armed`.
     let r = start(&mut d, 1, 3 * day, T + 5.0 * DAY);
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("at most 7 days"));
     assert!(start(&mut d, 1, 2 * day, T + 5.0 * DAY).ok);
-    let plan = tick_through(&mut d, T + 5.0 * DAY, T + 7.0 * DAY - 60.0);
+    let plan = tick_through(
+        &mut d,
+        T + 5.0 * DAY + STRICT_UNDO_GRACE,
+        T + 7.0 * DAY - 60.0,
+    );
     assert_eq!(plan.hardcore_until, T + 7.0 * DAY);
-    let plan = tick_through(&mut d, T + 7.0 * DAY - 60.0, T + 7.0 * DAY + 600.0);
+    let plan = tick_through(&mut d, T + 7.0 * DAY - 60.0, armed + 7.0 * DAY + 600.0);
     assert_eq!(plan.hardcore_until, 0.0);
 
     // Right after, a third one can't take the rights away again...
-    let r = start(&mut d, 2, day, T + 7.0 * DAY + 600.0);
+    let r = start(&mut d, 2, day, armed + 7.0 * DAY + 600.0);
     assert!(!r.ok);
     assert!(r.error.unwrap().contains("back for an hour"));
     // ...but once they've been back for an hour, it can.
-    let later = T + 7.0 * DAY + 600.0 + HARDCORE_BREAK;
-    tick_through(&mut d, T + 7.0 * DAY + 600.0, later);
+    let later = armed + 7.0 * DAY + 600.0 + HARDCORE_BREAK;
+    tick_through(&mut d, armed + 7.0 * DAY + 600.0, later);
     assert!(start(&mut d, 2, day, later).ok);
-    assert_eq!(d.tick(later + 1.0, 1.0, 1.0).hardcore_until, later + DAY);
+    assert_eq!(
+        d.tick(later + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0)
+            .hardcore_until,
+        later + DAY
+    );
 }
 
 /// However hardcore windows are chained (here: a session longer than
@@ -759,7 +782,8 @@ fn websites_of_locked_blocks_come_first() {
             T,
         );
     }
-    let plan = d.tick(T, 1.0, 1.0);
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    let plan = d.tick(after_grace, 1.0, 1.0);
     assert_eq!(plan.priority[0], "reddit.com");
     assert_eq!(plan.priority.len(), plan.domains.len());
 
@@ -774,11 +798,11 @@ fn websites_of_locked_blocks_come_first() {
                 config: cfg,
                 password: None,
             },
-            T + 1.0
+            after_grace + 1.0
         )
         .ok
     );
-    let plan = d.tick(T + 2.0, 1.0, 1.0);
+    let plan = d.tick(after_grace + 2.0, 1.0, 1.0);
     assert_eq!(plan.priority[0], "reddit.com");
     assert!(plan.priority[1].ends_with(".earlier"));
     assert!(plan.priority[3001].ends_with(".example"));
@@ -789,7 +813,10 @@ fn websites_of_locked_blocks_come_first() {
         "boot-1".into(),
         Capabilities::all("test"),
     );
-    assert_eq!(d.tick(T + 3.0, 1.0, 1.0).priority[0], "reddit.com");
+    assert_eq!(
+        d.tick(after_grace + 3.0, 1.0, 1.0).priority[0],
+        "reddit.com"
+    );
     d.tick(T + 3601.0, 1.0, 1.0);
     assert!(d.p.lock_order.is_empty());
 }
@@ -987,8 +1014,9 @@ fn strict_cannot_be_unlocked() {
         },
         T,
     );
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     assert!(
-        !d.handle(Request::UnlockChallenge { id: id.clone() }, T + 1.0)
+        !d.handle(Request::UnlockChallenge { id: id.clone() }, after_grace)
             .ok
     );
     assert!(
@@ -997,7 +1025,7 @@ fn strict_cannot_be_unlocked() {
                 id: id.clone(),
                 response: String::new()
             },
-            T + 1.0
+            after_grace
         )
         .ok
     );
@@ -1468,7 +1496,7 @@ fn allow_only_blocks() {
             config: more,
             password: None,
         },
-        T + 1.0,
+        T + STRICT_UNDO_GRACE + 1.0,
     );
     assert!(!r.ok);
     let err = r.error.unwrap();
@@ -1505,7 +1533,7 @@ fn refusals_report_machine_readable_codes() {
     );
     assert!(started.ok);
     assert_eq!(started.error_code, None);
-    let locked = d.handle(Request::StopBlock { id }, T);
+    let locked = d.handle(Request::StopBlock { id }, T + STRICT_UNDO_GRACE + 1.0);
     assert_eq!(locked.error_code, Some(ErrorCode::Locked));
 
     d.caps.freeze = false;
@@ -1987,7 +2015,8 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
         )
         .ok
     );
-    let p1 = d.tick(T, 1.0, 1.0);
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    let p1 = d.tick(after_grace, 1.0, 1.0);
     assert_eq!(p1.priority, vec!["middle.example", "zeta.example"]);
     let gen1 = d.plan_generation;
 
@@ -2002,11 +2031,11 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
                 config: cfg,
                 password: None,
             },
-            T + 1.0
+            after_grace + 1.0
         )
         .ok
     );
-    let p2 = d.tick(T + 2.0, 1.0, 1.0);
+    let p2 = d.tick(after_grace + 2.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, gen1 + 1);
     assert_eq!(
         p2.priority,
@@ -2395,4 +2424,384 @@ fn status_omits_configs_only_when_known_version_matches() {
     assert_eq!(slim_resp.data.blocks[0].effective_website_count, 2);
     assert_eq!(slim_resp.data.blocks[0].effective_app_count, 1);
     assert!(slim_resp.data.blocks[0].config.websites.is_empty());
+}
+
+#[test]
+fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T, 1.0, 1.0);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(d.status(T).blocks[0].locked);
+
+    // Cannot unlock before requesting cooldown.
+    let early = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: String::new(),
+        },
+        T + 1.0,
+    );
+    assert!(!early.ok);
+    assert_eq!(early.error_code, Some(ErrorCode::Locked));
+
+    // Request cooldown unlock (10 min = 600s).
+    let req = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 5.0);
+    assert!(req.ok);
+    let unlock_at = req.data.as_f64().unwrap();
+    assert_eq!(unlock_at, T + 605.0);
+
+    // Calling request again does not reset or shorten the countdown.
+    let req2 = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 100.0);
+    assert!(req2.ok);
+    assert_eq!(req2.data.as_f64().unwrap(), unlock_at);
+
+    // Blocking remains active during countdown, and unlock fails early.
+    let plan = d.tick(T + 300.0, 1.0, 1.0);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(d.status(T + 300.0).blocks[0].locked);
+    assert_eq!(d.status(T + 300.0).blocks[0].cooldown_unlock_at, unlock_at);
+    assert_eq!(d.status(T + 300.0).blocks[0].cooldown_claim_until, 0.0);
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+            },
+            T + 300.0,
+        )
+        .ok
+    );
+
+    // Simulated daemon restart preserves the persisted cooldown timestamp.
+    let saved = serde_json::to_string(&d.p).unwrap();
+    let mut d = Daemon::new(
+        serde_json::from_str(&saved).unwrap(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(d.tick(T + 500.0, 1.0, 1.0).domains.contains("reddit.com"));
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+            },
+            T + 500.0,
+        )
+        .ok
+    );
+
+    // Once countdown finishes, blocking STILL stays active until user confirms within claim window.
+    let ready_at = unlock_at + 10.0;
+    assert!(d.tick(ready_at, 1.0, 1.0).domains.contains("reddit.com"));
+    let st = d.status(ready_at);
+    assert!(st.blocks[0].locked);
+    assert_eq!(st.blocks[0].cooldown_unlock_at, unlock_at);
+    assert_eq!(
+        st.blocks[0].cooldown_claim_until,
+        unlock_at + COOLDOWN_CLAIM_WINDOW
+    );
+
+    // Confirm unlock during claim window succeeds, allowing stop.
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+            },
+            ready_at,
+        )
+        .ok
+    );
+    assert!(!d.status(ready_at + 1.0).blocks[0].locked);
+    assert!(
+        d.handle(Request::StopBlock { id: id.clone() }, ready_at + 1.0)
+            .ok
+    );
+    assert!(d.tick(ready_at + 2.0, 1.0, 1.0).domains.is_empty());
+}
+
+#[test]
+fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Request, then cancel -> stays locked and cannot unlock.
+    assert!(
+        d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 1.0)
+            .ok
+    );
+    assert!(
+        d.handle(Request::CancelCooldownUnlock { id: id.clone() }, T + 10.0)
+            .ok
+    );
+    assert_eq!(d.status(T + 10.0).blocks[0].cooldown_unlock_at, 0.0);
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+            },
+            T + 400.0,
+        )
+        .ok
+    );
+
+    // Request again, then let claim window expire -> stays locked, unlock rejected.
+    let req = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 500.0);
+    let unlock_at = req.data.as_f64().unwrap();
+    let expired = unlock_at + COOLDOWN_CLAIM_WINDOW + 1.0;
+    assert!(d.tick(expired, 1.0, 1.0).domains.contains("reddit.com"));
+    assert!(d.status(expired).blocks[0].locked);
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+            },
+            expired,
+        )
+        .ok
+    );
+
+    // Clock jump forward does not bypass a pending cooldown.
+    let req = d.handle(
+        Request::RequestCooldownUnlock { id: id.clone() },
+        expired + 10.0,
+    );
+    let before_jump = req.data.as_f64().unwrap();
+    let jumped = expired + 10.0 + 3600.0;
+    d.tick(jumped, 3600.0, 1.0);
+    assert!(d.p.blocks[0].rt.cooldown_unlock_at > jumped);
+    assert!(
+        d.p.blocks[0].rt.cooldown_unlock_at > before_jump + 3500.0,
+        "cooldown timer should shift with wall clock jump"
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+            },
+            jumped + 1.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn strict_and_hardcore_undo_grace_window() {
+    let (mut d, strict_id) = daemon_with(
+        BlockConfig {
+            name: "StrictFocus".into(),
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    let hc_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "HardcoreFocus".into(),
+                    lock: LockKind::Hardcore,
+                    apps: vec!["steam".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Start Strict block: blocking starts immediately, undo grace lasts 60s.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(d.tick(T + 10.0, 1.0, 1.0).domains.contains("reddit.com"));
+    assert!(!d.status(T + 10.0).blocks[0].locked);
+    assert_eq!(
+        d.status(T + 10.0).blocks[0].undo_grace_until,
+        T + STRICT_UNDO_GRACE
+    );
+    // Stopping within 60 seconds succeeds.
+    assert!(
+        d.handle(
+            Request::StopBlock {
+                id: strict_id.clone()
+            },
+            T + 30.0
+        )
+        .ok
+    );
+    assert!(d.tick(T + 31.0, 1.0, 1.0).domains.is_empty());
+
+    // Start again and let 60s grace expire: stopping after grace fails with Locked.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 30,
+            },
+            T + 100.0,
+        )
+        .ok
+    );
+    let after = T + 100.0 + STRICT_UNDO_GRACE + 1.0;
+    assert!(d.status(after).blocks[0].locked);
+    assert_eq!(d.status(after).blocks[0].undo_grace_until, 0.0);
+    let stop = d.handle(
+        Request::StopBlock {
+            id: strict_id.clone(),
+        },
+        after,
+    );
+    assert!(!stop.ok);
+    assert_eq!(stop.error_code, Some(ErrorCode::Locked));
+
+    // Extending an already-running strict block does NOT grant a new undo grace window.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 60,
+            },
+            after + 10.0,
+        )
+        .ok
+    );
+    assert!(d.status(after + 11.0).blocks[0].locked);
+    assert_eq!(d.status(after + 11.0).blocks[0].undo_grace_until, 0.0);
+
+    // Hardcore block: admin revocation is deferred during 60s grace, stop succeeds inside grace,
+    // and arms after 60s.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: hc_id.clone(),
+                minutes: 30,
+            },
+            T + 500.0,
+        )
+        .ok
+    );
+    let plan_grace = d.tick(T + 530.0, 1.0, 1.0);
+    assert_eq!(plan_grace.hardcore_until, 0.0);
+    assert!(!plan_grace.block_tunnels);
+    assert!(
+        d.handle(Request::StopBlock { id: hc_id.clone() }, T + 540.0)
+            .ok
+    );
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: hc_id.clone(),
+                minutes: 30,
+            },
+            T + 600.0,
+        )
+        .ok
+    );
+    let hc_after = T + 600.0 + STRICT_UNDO_GRACE + 1.0;
+    let plan_armed = d.tick(hc_after, 1.0, 1.0);
+    assert_eq!(plan_armed.hardcore_until, T + 600.0 + 30.0 * 60.0);
+    assert!(plan_armed.block_tunnels);
+    let hc_stop = d.handle(Request::StopBlock { id: hc_id }, hc_after);
+    assert!(!hc_stop.ok);
+    assert_eq!(hc_stop.error_code, Some(ErrorCode::Locked));
+}
+
+#[test]
+fn daemon_rejects_protect_until_beyond_90_days() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let too_far = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                lock: LockKind::Strict,
+                protect_until: T + 91.0 * DAY,
+                ..sites()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!too_far.ok);
+    assert!(too_far.error.unwrap().contains("90 days"));
+
+    let ok = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                lock: LockKind::Strict,
+                protect_until: T + 90.0 * DAY,
+                ..sites()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(ok.ok);
+    let id = ok.data.as_str().unwrap().to_string();
+
+    let bad_update = d.handle(
+        Request::UpdateBlock {
+            id,
+            config: BlockConfig {
+                lock: LockKind::Strict,
+                protect_until: T + 120.0 * DAY,
+                ..sites()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!bad_update.ok);
+    assert!(bad_update.error.unwrap().contains("90 days"));
 }

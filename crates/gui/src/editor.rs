@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, COLORS, LockKind};
+use deepwork_core::model::{
+    AppMode, COLORS, LockKind, MAX_COOLDOWN_MINUTES, MAX_PROTECT_SECONDS, MIN_COOLDOWN_MINUTES,
+};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
@@ -253,6 +255,9 @@ fn validate_protect_date(ts: f64, now: f64, lock: LockKind) -> Result<(), &'stat
     if ts <= now {
         return Err("Pick a date in the future");
     }
+    if ts > now + MAX_PROTECT_SECONDS {
+        return Err("Protection date can be at most 90 days from now");
+    }
     if lock == LockKind::None {
         return Err("Choose a lock type first");
     }
@@ -339,9 +344,13 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);
-    if let Some(b) = existing
-        .filter(|b| b.locked && matches!(b.config.lock, LockKind::Random | LockKind::Password))
-    {
+    if let Some(b) = existing.filter(|b| {
+        b.locked
+            && matches!(
+                b.config.lock,
+                LockKind::Random | LockKind::Password | LockKind::Cooldown
+            )
+    }) {
         banner.set_button_label(Some("Unlock…"));
         let (ctx, b) = (ctx.clone(), b.clone());
         banner.connect_button_clicked(move |_| {
@@ -716,6 +725,14 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     random_len.set_title("Characters to type");
     random_len.set_subtitle("Longer is harder to get through on a whim");
     random_len.set_value(cfg.random_length as f64);
+    let cooldown_mins = adw::SpinRow::with_range(
+        MIN_COOLDOWN_MINUTES as f64,
+        MAX_COOLDOWN_MINUTES as f64,
+        5.0,
+    );
+    cooldown_mins.set_title("Cooldown delay (minutes)");
+    cooldown_mins.set_subtitle("Wait time required before unlocking early");
+    cooldown_mins.set_value(cfg.cooldown_minutes as f64);
     let password = adw::PasswordEntryRow::builder()
         .title(if has_password {
             "New password (leave empty to keep)"
@@ -726,10 +743,15 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let password_error = FormError::new(&password);
     password_error.clear_on_changed(&password);
     let sync_lock_rows = {
-        let (random_len, password, password_error) =
-            (random_len.clone(), password.clone(), password_error.clone());
+        let (random_len, cooldown_mins, password, password_error) = (
+            random_len.clone(),
+            cooldown_mins.clone(),
+            password.clone(),
+            password_error.clone(),
+        );
         move |k: LockKind| {
             random_len.set_visible(k == LockKind::Random);
+            cooldown_mins.set_visible(k == LockKind::Cooldown);
             password.set_visible(k == LockKind::Password);
             if k != LockKind::Password {
                 password_error.clear();
@@ -767,6 +789,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             let how = match lock {
                 LockKind::Random => "Typing the random text lifts it early.",
                 LockKind::Password => "The password lifts it early.",
+                LockKind::Cooldown => "Waiting out the cooldown lifts it early.",
                 LockKind::Restart => "Restarting the computer lifts it early.",
                 LockKind::Strict | LockKind::Hardcore | LockKind::None => "Nothing lifts it early.",
             };
@@ -974,15 +997,25 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             ed.draft.borrow_mut().config.random_length = r.value() as u32
         });
     }
+    {
+        let ed = ed.clone();
+        cooldown_mins.connect_value_notify(move |r| {
+            ed.draft.borrow_mut().config.cooldown_minutes = r.value() as u32
+        });
+    }
     if locked {
         // Mirror the daemon's rules so the form only offers allowed changes.
         lock_row.set_sensitive(false);
         password.set_sensitive(false);
         random_len.adjustment().set_lower(cfg.random_length as f64);
+        cooldown_mins
+            .adjustment()
+            .set_lower(cfg.cooldown_minutes as f64);
     }
     lock_group.add(&lock_row);
     lock_group.add(&hardcore_row);
     lock_group.add(&random_len);
+    lock_group.add(&cooldown_mins);
     lock_group.add(&password);
 
     lock_group.add(&protect_row);
@@ -1127,7 +1160,10 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     {
         let (ed, password_error) = (ed.clone(), password_error.clone());
         save.connect_clicked(move |btn| {
-            let cfg = ed.draft.borrow().config.clone();
+            let (cfg, original_protect) = {
+                let d = ed.draft.borrow();
+                (d.config.clone(), d.original.protect_until)
+            };
             if cfg.lock == LockKind::Password && password.text().is_empty() && !has_password {
                 password_error.set("Enter a password for the password lock");
                 password.grab_focus();
@@ -1137,22 +1173,67 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             let pw = Some(password.text().to_string()).filter(|p| !p.is_empty());
             let id_opt = ed.id.clone();
             let is_edit = id_opt.is_some();
-            btn.set_sensitive(false);
-            let (ed2, btn) = (ed.clone(), btn.clone());
-            ed.ctx.act(
-                move |c| match &id_opt {
-                    Some(id) => c.update_block(id, cfg, pw),
-                    None => c.create_block(cfg, pw).map(|_| ()),
-                },
-                move |res| {
-                    btn.set_sensitive(true);
-                    if res.is_some() {
-                        ed2.ctx.blocks_nav.pop();
-                        ed2.ctx
-                            .toast(if is_edit { "Saved" } else { "Block created" });
+            let do_save = {
+                let (ed, btn, cfg, pw, id_opt) = (
+                    ed.clone(),
+                    btn.clone(),
+                    cfg.clone(),
+                    pw.clone(),
+                    id_opt.clone(),
+                );
+                move || {
+                    btn.set_sensitive(false);
+                    let (ed2, btn, cfg, pw, id_opt) = (
+                        ed.clone(),
+                        btn.clone(),
+                        cfg.clone(),
+                        pw.clone(),
+                        id_opt.clone(),
+                    );
+                    ed.ctx.act(
+                        move |c| match &id_opt {
+                            Some(id) => c.update_block(id, cfg, pw),
+                            None => c.create_block(cfg, pw).map(|_| ()),
+                        },
+                        move |res| {
+                            btn.set_sensitive(true);
+                            if res.is_some() {
+                                ed2.ctx.blocks_nav.pop();
+                                ed2.ctx
+                                    .toast(if is_edit { "Saved" } else { "Block created" });
+                            }
+                        },
+                    );
+                }
+            };
+            let needs_protect_confirm = cfg.lock.is_strict()
+                && cfg.protect_until > deepwork_core::now()
+                && (!is_edit || (cfg.protect_until - original_protect).abs() > 1.0);
+            if needs_protect_confirm {
+                let until = format_time(cfg.protect_until);
+                let d = adw::AlertDialog::new(
+                    Some("Protect settings with strict lock?"),
+                    Some(&format!(
+                        "“{}” uses {} lock and its settings will stay protected until {until}.\n\n\
+                         You will not be able to stop, delete, or weaken this block until then.",
+                        cfg.name,
+                        cfg.lock.label(),
+                    )),
+                );
+                d.add_response("cancel", "Cancel");
+                d.add_response("confirm", "Protect Settings");
+                d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+                d.set_default_response(Some("cancel"));
+                d.set_close_response("cancel");
+                d.connect_response(None, move |_, resp| {
+                    if resp == "confirm" {
+                        do_save();
                     }
-                },
-            );
+                });
+                d.present(Some(&ed.ctx.window));
+            } else {
+                do_save();
+            }
         });
     }
     ctx.go("blocks");
@@ -1181,6 +1262,14 @@ mod tests {
         assert_eq!(
             validate_protect_date(now + 3600.0, now, LockKind::Strict),
             Ok(())
+        );
+        assert_eq!(
+            validate_protect_date(now + MAX_PROTECT_SECONDS, now, LockKind::Strict),
+            Ok(())
+        );
+        assert_eq!(
+            validate_protect_date(now + MAX_PROTECT_SECONDS + 1.0, now, LockKind::Strict),
+            Err("Protection date can be at most 90 days from now")
         );
     }
 

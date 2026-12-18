@@ -64,6 +64,12 @@ pub enum Request {
         id: String,
         response: String,
     },
+    RequestCooldownUnlock {
+        id: String,
+    },
+    CancelCooldownUnlock {
+        id: String,
+    },
     TakeBreak {
         id: String,
         minutes: u32,
@@ -165,6 +171,13 @@ pub struct BlockStatus {
     pub effective_website_count: usize,
     /// Precomputed count of effective blocked apps (own + filter lists).
     pub effective_app_count: usize,
+    /// When a pending cooldown unlock finishes counting down (`0.0` = none).
+    pub cooldown_unlock_at: f64,
+    /// End of the active cooldown unlock claim window (`0.0` = not ready).
+    pub cooldown_claim_until: f64,
+    /// End of the short undo grace window for a newly started Strict/Hardcore
+    /// session (`0.0` = not in grace window).
+    pub undo_grace_until: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
