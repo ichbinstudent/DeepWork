@@ -15,7 +15,7 @@ const USAGE: &str = "usage: deepworkctl <command>
   stop <block>           stop a block (if it isn't locked)
   unlock <block>         unlock a block with a random-text lock
   freeze [--yes] <min>   lock the whole computer for <min> minutes
-  locked                 exit 0 if any block is locked or a freeze is running
+  locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
   add <name> [--lock none|random|strict] <site|list:ID|app:NAME|only:PATH>...
                          create a block, e.g. add Social list:social reddit.com app:steam;
@@ -123,6 +123,22 @@ fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Option<&'a BlockStatus> {
             .iter()
             .find(|b| b.config.name.eq_ignore_ascii_case(key))
     })
+}
+
+fn locked_exit_code(
+    status: deepwork_core::client::Result<deepwork_core::protocol::Status>,
+    now: f64,
+) -> i32 {
+    match status {
+        Ok(s) => {
+            let locked = s.frozen_until > now || s.blocks.iter().any(|b| b.locked);
+            if locked { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("deepworkctl: {e}");
+            2
+        }
+    }
 }
 
 fn main() {
@@ -268,11 +284,7 @@ fn main() {
             println!("Freezing for {}", format_duration(m as f64 * 60.0));
         }
         ["--version"] | ["version"] => println!("deepworkctl {}", deepwork_core::VERSION),
-        ["locked"] => {
-            let s = status();
-            let locked = s.frozen_until > now() || s.blocks.iter().any(|b| b.locked);
-            std::process::exit(if locked { 0 } else { 1 });
-        }
+        ["locked"] => std::process::exit(locked_exit_code(client.status(), now())),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
