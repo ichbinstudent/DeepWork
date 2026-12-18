@@ -94,12 +94,35 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> 
         let _ = mode;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path).or_else(|e| {
-        // Some files can't be replaced, only rewritten: a mount point (e.g.
-        // /etc/hosts in containers), or a file another program holds open.
-        let _ = fs::remove_file(&tmp);
-        rewrite_in_place(path, data).map_err(|_| e)
-    })
+    fs::rename(&tmp, path)
+        .map(|()| {
+            sync_dir(dir);
+        })
+        .or_else(|e| {
+            // Some files can't be replaced, only rewritten: a mount point (e.g.
+            // /etc/hosts in containers), or a file another program holds open.
+            let _ = fs::remove_file(&tmp);
+            rewrite_in_place(path, data).map_err(|_| e)
+        })
+}
+
+/// Best-effort parent directory fsync so a rename survives sudden power loss.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
 }
 
 /// Extended attributes a replacement takes over from the file it replaces:
@@ -140,7 +163,9 @@ fn rewrite_in_place(path: &Path, data: &[u8]) -> std::io::Result<()> {
     opts.write(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
-    opts.open(path)?.write_all(data)
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 /// Read a file the service manages, following a symlink at `path` only when
@@ -473,15 +498,16 @@ fn run() {
         enforcer.boot_id(),
         caps.clone(),
     )));
-    let mut saver = persist::Saver::new(state_file, daemon.clone());
+    let saver = Arc::new(persist::Saver::new(state_file, daemon.clone()));
     #[cfg(unix)]
     install_shutdown_handlers();
 
     {
         let daemon = daemon.clone();
+        let saver = saver.clone();
         let socket = socket.clone();
         std::thread::spawn(move || {
-            if let Err(e) = platform::serve(&socket, daemon, allowed) {
+            if let Err(e) = platform::serve(&socket, daemon, saver, allowed) {
                 eprintln!("deepwork: socket {} failed: {e}", socket.display());
                 std::process::exit(1);
             }

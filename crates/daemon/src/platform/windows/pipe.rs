@@ -36,7 +36,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use deepwork_core::client::is_service_pipe;
 use deepwork_core::windows::{owned_by_admins, sid_string};
 
-use crate::server::{Caller, Slot, UserId, handle_conn, permitted};
+use crate::persist::Saver;
+use crate::server::{Caller, Slot, UserId, handle_conn_with_saver, permitted};
 use crate::state::Daemon;
 
 /// SYSTEM and administrators get full access. Other signed-in users may read
@@ -113,6 +114,7 @@ impl Drop for ImpersonationGuard {
 fn serve_conn(
     mut pipe: File,
     daemon: Arc<RwLock<Daemon>>,
+    saver: Arc<Saver>,
     allowed: Arc<Option<Vec<UserId>>>,
     pending: Pending,
 ) {
@@ -138,10 +140,11 @@ fn serve_conn(
             return;
         };
         let _slot = slot;
-        handle_conn(
+        handle_conn_with_saver(
             first.as_slice().chain(&pipe),
             &pipe,
             daemon,
+            saver,
             Some(caller),
             true,
         );
@@ -152,7 +155,7 @@ fn serve_conn(
             return;
         };
         let _refusal = refusal;
-        handle_conn(io::empty(), &pipe, daemon, None, false);
+        handle_conn_with_saver(io::empty(), &pipe, daemon, saver, None, false);
     }
 
     // SAFETY: `pipe` still owns the handle.
@@ -166,6 +169,7 @@ fn serve_conn(
 pub fn serve(
     path: &Path,
     daemon: Arc<RwLock<Daemon>>,
+    saver: Arc<Saver>,
     allowed: Option<Vec<UserId>>,
 ) -> io::Result<()> {
     let allowed = Arc::new(allowed);
@@ -252,8 +256,9 @@ pub fn serve(
             continue;
         };
         let daemon = daemon.clone();
+        let saver = saver.clone();
         let allowed = allowed.clone();
-        std::thread::spawn(move || serve_conn(pipe, daemon, allowed, pending));
+        std::thread::spawn(move || serve_conn(pipe, daemon, saver, allowed, pending));
     }
 }
 
