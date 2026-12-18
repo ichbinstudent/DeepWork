@@ -1,9 +1,13 @@
 //! Command-line control for DeepWork.
 
+use std::io::{Read, Write};
+
 use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
-use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::protocol::{
+    BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME,
+};
 use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
@@ -21,6 +25,10 @@ const USAGE: &str = "usage: deepworkctl <command>
                          so (on Linux, a canonical root-owned executable path such as
                          /usr/bin/firefox)
   delete <block>         delete a block (unlocked active blocks require a cooldown)
+  export [--include-stats] [FILE|-]
+                         export blocks, settings (and optionally stats) as JSON
+  import [--mode merge|replace] [--include-stats] <FILE|->
+                         import a JSON backup (defaults to --mode merge)
   --version              show the version
 
 <block> is a block's name or id.";
@@ -65,6 +73,113 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
         return Err("name at least one website, list:ID, app:NAME or only:NAME".into());
     }
     Ok(cfg)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExportArgs {
+    include_stats: bool,
+    output: Option<String>,
+}
+
+fn parse_export_args(args: &[&str]) -> Result<ExportArgs, String> {
+    let mut include_stats = false;
+    let mut output: Option<String> = None;
+    for &arg in args {
+        if arg == "--include-stats" {
+            include_stats = true;
+        } else if arg != "-" && arg.starts_with('-') {
+            return Err(format!("unknown export option “{arg}”"));
+        } else if output.is_some() {
+            return Err("export takes at most one output file".into());
+        } else {
+            output = Some(arg.to_string());
+        }
+    }
+    Ok(ExportArgs {
+        include_stats,
+        output,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ImportArgs {
+    mode: ImportMode,
+    include_stats: bool,
+    input: String,
+}
+
+fn parse_import_args(args: &[&str]) -> Result<ImportArgs, String> {
+    let mut mode = ImportMode::Merge;
+    let mut include_stats = false;
+    let mut input: Option<String> = None;
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--include-stats" => include_stats = true,
+            "--mode" => {
+                mode = match iter.next() {
+                    Some("merge") => ImportMode::Merge,
+                    Some("replace") => ImportMode::Replace,
+                    _ => return Err("--mode takes merge or replace".into()),
+                };
+            }
+            a if a != "-" && a.starts_with('-') => {
+                return Err(format!("unknown import option “{a}”"));
+            }
+            a => {
+                if input.is_some() {
+                    return Err("import takes exactly one input file".into());
+                }
+                input = Some(a.to_string());
+            }
+        }
+    }
+    let input = input.ok_or_else(|| "import requires a file path or “-” for stdin".to_string())?;
+    Ok(ImportArgs {
+        mode,
+        include_stats,
+        input,
+    })
+}
+
+fn read_bounded_bundle(mut reader: impl Read) -> Result<ExportBundle, String> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_IPC_FRAME as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read input: {e}"))?;
+    if buf.len() > MAX_IPC_FRAME {
+        return Err(format!(
+            "backup file exceeds the {} MiB transfer limit",
+            MAX_IPC_FRAME >> 20
+        ));
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("invalid backup JSON: {e}"))
+}
+
+fn format_import_summary(report: &ImportReport) -> String {
+    let mut parts = Vec::new();
+    if report.blocks_added > 0 {
+        parts.push(format!("{} added", report.blocks_added));
+    }
+    if report.blocks_updated > 0 {
+        parts.push(format!("{} updated", report.blocks_updated));
+    }
+    if report.blocks_skipped > 0 {
+        parts.push(format!("{} unchanged", report.blocks_skipped));
+    }
+    if report.settings_applied {
+        parts.push("settings applied".into());
+    }
+    if report.stats_days_merged > 0 {
+        parts.push(format!("{} stats days merged", report.stats_days_merged));
+    }
+    if parts.is_empty() {
+        "Nothing to import.".into()
+    } else {
+        format!("Imported: {}.", parts.join(", "))
+    }
 }
 
 fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Option<&'a BlockStatus> {
@@ -240,6 +355,52 @@ fn main() {
                 .unwrap_or_else(|_| fail(&"minutes must be a number"));
             client.freeze(m).unwrap_or_else(|e| fail(&e));
             println!("Freezing for {}", format_duration(m as f64 * 60.0));
+        }
+        ["export", rest @ ..] => {
+            let parsed = parse_export_args(rest).unwrap_or_else(|e| fail(&e));
+            let bundle = client
+                .export_config(parsed.include_stats)
+                .unwrap_or_else(|e| fail(&e));
+            let json = serde_json::to_string_pretty(&bundle)
+                .unwrap_or_else(|e| fail(&format!("cannot serialize backup: {e}")));
+            match parsed.output.as_deref() {
+                None | Some("-") => {
+                    let mut out = std::io::stdout().lock();
+                    writeln!(out, "{json}")
+                        .unwrap_or_else(|e| fail(&format!("cannot write stdout: {e}")));
+                }
+                Some(path) => {
+                    std::fs::write(path, format!("{json}\n"))
+                        .unwrap_or_else(|e| fail(&format!("cannot write {path}: {e}")));
+                    println!(
+                        "Exported {} blocks{} to {path}",
+                        bundle.blocks.len(),
+                        if bundle.stats.is_some() {
+                            " and statistics"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+        }
+        ["import", rest @ ..] => {
+            let parsed = parse_import_args(rest).unwrap_or_else(|e| fail(&e));
+            let bundle = if parsed.input == "-" {
+                read_bounded_bundle(std::io::stdin().lock())
+            } else {
+                let file = std::fs::File::open(&parsed.input)
+                    .unwrap_or_else(|e| fail(&format!("cannot open {}: {e}", parsed.input)));
+                read_bounded_bundle(file)
+            }
+            .unwrap_or_else(|e| fail(&e));
+            let report = client
+                .import_config(bundle, parsed.mode, parsed.include_stats)
+                .unwrap_or_else(|e| fail(&e));
+            println!("{}", format_import_summary(&report));
+            for w in &report.warnings {
+                eprintln!("warning: {w}");
+            }
         }
         ["--version"] | ["version"] => println!("deepworkctl {}", deepwork_core::VERSION),
         ["locked"] => std::process::exit(locked_exit_code(client.status(), now())),

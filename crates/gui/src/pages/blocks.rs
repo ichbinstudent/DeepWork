@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
+use crate::backup;
 use crate::editor;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, icon_button, pill,
@@ -21,6 +22,20 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         new_btn.connect_clicked(move |_| editor::open(&ctx, None));
     }
     header.pack_start(&new_btn);
+    let export_btn = icon_button("document-save-symbolic", "Export configuration");
+    {
+        let ctx = ctx.clone();
+        export_btn.connect_clicked(move |_| {
+            backup::export_dialog(&ctx, true, "deepwork-backup.json");
+        });
+    }
+    let import_btn = icon_button("document-open-symbolic", "Import configuration");
+    {
+        let ctx = ctx.clone();
+        import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
+    }
+    header.pack_end(&export_btn);
+    header.pack_end(&import_btn);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
     let group = adw::PreferencesGroup::builder()

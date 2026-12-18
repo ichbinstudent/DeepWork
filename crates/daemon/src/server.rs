@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use deepwork_core::model::{hash_password, pin_zone, system_zone, verify_password};
-use deepwork_core::protocol::{Request, Response};
+use deepwork_core::protocol::{MAX_IPC_FRAME, Request, Response};
 use serde::Deserialize;
 
 use crate::state::{Daemon, UnlockStep};
@@ -51,7 +51,7 @@ pub fn permitted(caller: Option<&Caller>, allowed: Option<&[UserId]>) -> bool {
 
 /// Requests longer than this are refused (blocks with thousands of sites
 /// stay far below it).
-const MAX_REQUEST: usize = 4 << 20;
+const MAX_REQUEST: usize = MAX_IPC_FRAME;
 /// Connections served at the same time; more are closed right away.
 const MAX_CONNECTIONS: usize = 64;
 /// How many of them one user may have (the app needs a few), so that a user
@@ -236,7 +236,10 @@ fn dispatch_request(
 
     if matches!(
         req,
-        Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
+        Request::Status { .. }
+            | Request::Events { .. }
+            | Request::Stats { .. }
+            | Request::ExportConfig { .. }
     ) {
         let zone = system_zone();
         pin_zone(zone.clone());

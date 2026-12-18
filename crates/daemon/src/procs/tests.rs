@@ -61,6 +61,15 @@ impl ProcessTable for Fake {
     }
 }
 
+/// Construct a [`Killer`] backed by [`Fake`] with a sentinel `own_pid` that
+/// cannot collide with synthetic test PIDs when running inside a container PID
+/// namespace (where `std::process::id()` is often a small integer like 10–150).
+fn fake_killer(table: Fake) -> Killer {
+    let mut k = Killer::new(Box::new(table));
+    k.own_pid = u32::MAX;
+    k
+}
+
 #[test]
 fn killer_spares_privileged_and_protected() {
     let p = |pid, comm: &str, privileged| Proc {
@@ -81,7 +90,7 @@ fn killer_spares_privileged_and_protected() {
         ],
         log.clone(),
     );
-    let mut k = Killer::new(Box::new(table));
+    let mut k = fake_killer(table);
     let rules = AppRules {
         block: vec![
             ("steam".to_string(), "Games".to_string()),
@@ -126,7 +135,7 @@ fn protected_names_cant_be_borrowed() {
         ],
         log.clone(),
     );
-    let mut k = Killer::new(Box::new(table));
+    let mut k = fake_killer(table);
     let rules = AppRules {
         block: vec![(
             "cmd:net.minecraft.client.main.Main".to_string(),
@@ -186,7 +195,7 @@ fn allow_only_closes_every_other_app() {
     ];
     let run = |allowed: &[&str]| {
         let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-        let mut k = Killer::new(Box::new(Fake(processes.clone(), log.clone())));
+        let mut k = fake_killer(Fake(processes.clone(), log.clone()));
         let rules = AppRules {
             block: vec![("steam".to_string(), "Games".to_string())],
             allow_only: vec![(
@@ -231,7 +240,7 @@ fn allow_only_closes_every_other_app() {
     spoof.exe = "/usr/lib/firefox/firefox".into();
     spoof.argv0 = "project-meta".into();
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(vec![spoof], log.clone())));
+    let mut k = fake_killer(Fake(vec![spoof], log.clone()));
     let rules = AppRules {
         allow_only: vec![(vec![allow_rule("project-meta")], "Focus".to_string())],
         ..Default::default()
@@ -334,7 +343,7 @@ fn linux_allow_only_rejects_spoofing_vectors() {
     ];
 
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(processes.clone(), log.clone())));
+    let mut k = fake_killer(Fake(processes.clone(), log.clone()));
     let rules = AppRules {
         allow_only: vec![(
             vec![
@@ -356,7 +365,7 @@ fn linux_allow_only_rejects_spoofing_vectors() {
     // Verify block-list matching (AppMode::Block) still retains broad matching on comm,
     // argv0, cmdline, basename, and app_id.
     let block_log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(
+    let mut k = fake_killer(Fake(
         vec![
             mk(
                 60,
@@ -378,7 +387,7 @@ fn linux_allow_only_rejects_spoofing_vectors() {
             ),
         ],
         block_log.clone(),
-    )));
+    ));
     let block_rules = AppRules {
         block: vec![
             ("com.discordapp.Discord".to_string(), "Chat".to_string()),
@@ -513,7 +522,7 @@ fn compiled_block_rules_match_all_rule_kinds() {
 
     // Verify compiled matching matches linear matches() for every process.
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(processes.clone(), log.clone())));
+    let mut k = fake_killer(Fake(processes.clone(), log.clone()));
     let reported = k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
 
@@ -560,7 +569,7 @@ fn overlapping_block_rules_preserve_first_match_precedence() {
         ..Default::default()
     };
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(vec![p_cmd_first.clone()], log)));
+    let mut k = fake_killer(Fake(vec![p_cmd_first.clone()], log));
     assert_eq!(
         k.enforce(&rules_cmd_first),
         vec![("steamwebhelper_ (special-flag)".into(), "FirstCmd".into())]
@@ -580,7 +589,7 @@ fn overlapping_block_rules_preserve_first_match_precedence() {
         ..Default::default()
     };
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(vec![p_cmd_first], log)));
+    let mut k = fake_killer(Fake(vec![p_cmd_first], log));
     assert_eq!(
         k.enforce(&rules_path_first),
         vec![("steamwebhelper".into(), "FirstPath".into())]
@@ -602,7 +611,7 @@ fn overlapping_block_rules_preserve_first_match_precedence() {
         ..Default::default()
     };
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(vec![p_dup], log)));
+    let mut k = fake_killer(Fake(vec![p_dup], log));
     assert_eq!(
         k.enforce(&rules_dup),
         vec![("Steam.exe".into(), "FirstBlock".into())]
@@ -697,7 +706,7 @@ fn compiled_allow_only_rules_and_spoofing_protection() {
     ];
 
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(processes, log.clone())));
+    let mut k = fake_killer(Fake(processes, log.clone()));
     let rules = AppRules {
         allow_only: vec![(
             vec![
@@ -740,7 +749,7 @@ fn killer_caches_recompiles_and_clears_compiled_rules() {
         },
     ];
     let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let mut k = Killer::new(Box::new(Fake(processes, log.clone())));
+    let mut k = fake_killer(Fake(processes, log.clone()));
 
     let rules_a = AppRules {
         block: vec![("steam".into(), "Games".into())],
