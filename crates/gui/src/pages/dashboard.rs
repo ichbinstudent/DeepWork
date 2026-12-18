@@ -12,8 +12,9 @@ use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, decorative_lock_icon, dot, live_line, pill, plural,
-    short_duration, signature, text_button,
+    badge, block_summary, clear_listbox, decorative_lock_icon, dot, icon_button,
+    icon_button_labeled, live_line, pill, plural, set_accessible_name, short_duration, signature,
+    text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -68,26 +69,24 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         });
         actions.append(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
-        let btn = gtk::Button::builder()
-            .icon_name("dw-coffee-symbolic")
-            .tooltip_text(format!(
+        let btn = icon_button_labeled(
+            "dw-coffee-symbolic",
+            &format!(
                 "Take a break ({} left today)",
                 format_duration(b.allowance_left)
-            ))
-            .valign(gtk::Align::Center)
-            .build();
-        btn.add_css_class("flat");
+            ),
+            &format!("Take a break from {}", b.config.name),
+        );
         let (ctx, b2) = (ctx.clone(), b.clone());
         btn.connect_clicked(move |_| dialogs::take_break(&ctx, &b2));
         actions.append(&btn);
     }
 
-    let more = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("Add time")
-        .valign(gtk::Align::Center)
-        .build();
-    more.add_css_class("flat");
+    let more = icon_button_labeled(
+        "list-add-symbolic",
+        "Add time",
+        &format!("Add time to {}", b.config.name),
+    );
     {
         let (ctx, id) = (ctx.clone(), b.id.clone());
         more.connect_clicked(move |_| {
@@ -101,12 +100,16 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     if b.locked {
         let unlockable =
             !b.protected && matches!(b.config.lock, LockKind::Random | LockKind::Password);
-        let btn = gtk::Button::builder()
-            .icon_name("changes-prevent-symbolic")
-            .tooltip_text(if unlockable { "Unlock" } else { "Locked" })
-            .valign(gtk::Align::Center)
-            .build();
-        btn.add_css_class("flat");
+        let label = if unlockable {
+            format!("Unlock {}", b.config.name)
+        } else {
+            format!("{} is locked", b.config.name)
+        };
+        let btn = icon_button_labeled(
+            "changes-prevent-symbolic",
+            if unlockable { "Unlock" } else { "Locked" },
+            &label,
+        );
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |_| {
             if let Some(b) = ctx.store.block(&id) {
@@ -144,9 +147,10 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
 }
 
 fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
+    let summary = block_summary(&b.config);
     let row = adw::ActionRow::builder()
         .title(glib_escape(&b.config.name))
-        .subtitle(glib_escape(&block_summary(&b.config)))
+        .subtitle(glib_escape(&summary))
         .activatable(true)
         .build();
     row.add_prefix(&dot(&b.config.color));
@@ -170,10 +174,7 @@ fn glib_escape(s: &str) -> String {
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let new_btn = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("New block")
-        .build();
+    let new_btn = icon_button("list-add-symbolic", "New block");
     {
         let ctx = ctx.clone();
         new_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -214,6 +215,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .model(&choices)
         .valign(gtk::Align::Center)
         .build();
+    set_accessible_name(&dropdown, "Block to start");
     let start_btn = text_button("Start…", &["pill", "suggested-action"]);
     let create_btn = text_button("Create Your First Block", &["pill", "suggested-action"]);
     quick.append(&dropdown);

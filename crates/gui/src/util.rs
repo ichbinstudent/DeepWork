@@ -157,13 +157,68 @@ pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
     }
 }
 
+pub fn set_accessible_name(widget: &impl IsA<gtk::Widget>, name: &str) {
+    widget
+        .upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Label(name)]);
+}
+
+#[allow(dead_code)]
+pub fn set_accessible_description(widget: &impl IsA<gtk::Widget>, description: &str) {
+    widget
+        .upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Description(description)]);
+}
+
+pub fn set_labelled_by(widget: &impl IsA<gtk::Widget>, labels: &[&impl IsA<gtk::Widget>]) {
+    let refs: Vec<&gtk::Accessible> = labels
+        .iter()
+        .map(|w| w.upcast_ref::<gtk::Widget>().upcast_ref())
+        .collect();
+    widget
+        .upcast_ref::<gtk::Widget>()
+        .update_relation(&[gtk::accessible::Relation::LabelledBy(&refs)]);
+}
+
+pub fn set_described_by(widget: &impl IsA<gtk::Widget>, descriptions: &[&impl IsA<gtk::Widget>]) {
+    let refs: Vec<&gtk::Accessible> = descriptions
+        .iter()
+        .map(|w| w.upcast_ref::<gtk::Widget>().upcast_ref())
+        .collect();
+    widget
+        .upcast_ref::<gtk::Widget>()
+        .update_relation(&[gtk::accessible::Relation::DescribedBy(&refs)]);
+}
+
+pub fn decorative_icon(icon_name: &str) -> gtk::Image {
+    gtk::Image::builder()
+        .icon_name(icon_name)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build()
+}
+
+#[allow(dead_code)]
+pub fn status_icon(icon_name: &str, label: &str) -> gtk::Image {
+    let img = gtk::Image::builder()
+        .icon_name(icon_name)
+        .tooltip_text(label)
+        .build();
+    set_accessible_name(&img, label);
+    img
+}
+
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+    icon_button_labeled(icon, tooltip, tooltip)
+}
+
+pub fn icon_button_labeled(icon: &str, tooltip: &str, accessible_name: &str) -> gtk::Button {
     let b = gtk::Button::builder()
         .icon_name(icon)
         .tooltip_text(tooltip)
         .valign(gtk::Align::Center)
         .build();
     b.add_css_class("flat");
+    set_accessible_name(&b, accessible_name);
     b
 }
 

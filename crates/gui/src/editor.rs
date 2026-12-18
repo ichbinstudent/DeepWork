@@ -13,7 +13,10 @@ use gtk::{gdk, glib};
 use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
-use crate::util::{clear_listbox, dot, icon_button, list_summary, pill, text_button};
+use crate::util::{
+    clear_listbox, decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill,
+    set_accessible_name, text_button,
+};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
@@ -163,8 +166,12 @@ fn render_lists(ed: &Rc<Editor>) {
             .title(glib::markup_escape_text(l.name).as_str())
             .subtitle(list_summary(l))
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(l.icon));
-        let rm = icon_button("user-trash-symbolic", "Remove list");
+        row.add_prefix(&decorative_icon(l.icon));
+        let rm = icon_button_labeled(
+            "user-trash-symbolic",
+            "Remove list",
+            &format!("Remove filter list {}", l.name),
+        );
         rm.set_sensitive(
             !ed.draft.borrow().locked || !ed.draft.borrow().original.lists.contains(id),
         );
@@ -340,9 +347,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let colors = a11y::radio_group(4, &color_row);
     colors.set_valign(gtk::Align::Center);
     colors.set_align(1.0);
+    set_accessible_name(&colors, "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
         let b = a11y::radio_toggle(&dot(c), c);
+        set_accessible_name(&b, &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));
@@ -436,7 +445,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
              lock below to keep it on until each scheduled time is over.",
         )
         .build();
-    sched_hint.add_prefix(&gtk::Image::from_icon_name("dialog-information-symbolic"));
+    sched_hint.add_prefix(&decorative_icon("dialog-information-symbolic"));
     sched_hint.set_visible(cfg.schedule_enabled && cfg.lock == LockKind::None);
     sched_group.add(&sched_hint);
     if locked && cfg.schedule_enabled {
@@ -706,7 +715,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
              counting every hardcore block.",
         )
         .build();
-    hardcore_row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+    hardcore_row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
     hardcore_row.add_css_class("warning");
     let sync_lock_rows = {
         let hardcore_row = hardcore_row.clone();
@@ -744,6 +753,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     };
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
+    set_accessible_name(&cal, "Protect until date");
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
@@ -772,9 +782,11 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     pop.set_default_widget(Some(&apply));
     let date_btn = gtk::MenuButton::builder()
         .icon_name("x-office-calendar-symbolic")
+        .tooltip_text("Choose protect-until date")
         .popover(&pop)
         .valign(gtk::Align::Center)
         .build();
+    set_accessible_name(&date_btn, "Choose protect-until date");
     date_btn.add_css_class("flat");
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);
