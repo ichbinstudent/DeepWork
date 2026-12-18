@@ -378,6 +378,7 @@ pub mod test_util {
             allowance_left: 0.0,
             lock_reason: None,
             protected: false,
+            ..Default::default()
         }
     }
 
@@ -391,6 +392,7 @@ pub mod test_util {
             net: Default::default(),
             hardcore: Default::default(),
             capabilities: Default::default(),
+            ..Default::default()
         }
     }
 }

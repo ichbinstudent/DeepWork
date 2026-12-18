@@ -163,7 +163,7 @@ impl Client {
         }
     }
 
-    pub fn call_raw(&self, req: &Request) -> Result<serde_json::Value> {
+    fn call_response<T: DeserializeOwned + Default>(&self, req: &Request) -> Result<Response<T>> {
         let mut line = serde_json::to_vec(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
         line.push(b'\n');
 
@@ -195,14 +195,18 @@ impl Client {
             }
         };
 
-        let resp: Response = match serde_json::from_str(&buf) {
-            Ok(resp) => resp,
+        match serde_json::from_str(&buf) {
+            Ok(resp) => Ok(resp),
             Err(e) => {
                 // Framing may be out of sync; drop the cached stream.
                 *guard = None;
-                return Err(ClientError::Protocol(e.to_string()));
+                Err(ClientError::Protocol(e.to_string()))
             }
-        };
+        }
+    }
+
+    pub fn call_raw(&self, req: &Request) -> Result<serde_json::Value> {
+        let resp: Response = self.call_response(req)?;
         if resp.ok {
             Ok(resp.data)
         } else {
@@ -214,12 +218,40 @@ impl Client {
     }
 
     pub fn call<T: DeserializeOwned>(&self, req: &Request) -> Result<T> {
-        let v = self.call_raw(req)?;
-        serde_json::from_value(v).map_err(|e| ClientError::Protocol(e.to_string()))
+        let resp: Response<Option<T>> = self.call_response(req)?;
+        if !resp.ok {
+            return Err(ClientError::Refused {
+                message: resp.error.unwrap_or_else(|| "request refused".into()),
+                code: resp.error_code,
+            });
+        }
+        match resp.data {
+            Some(v) => Ok(v),
+            None => serde_json::from_value(serde_json::Value::Null)
+                .map_err(|e| ClientError::Protocol(e.to_string())),
+        }
+    }
+
+    fn call_unit(&self, req: &Request) -> Result<()> {
+        let resp: Response<Option<serde::de::IgnoredAny>> = self.call_response(req)?;
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(ClientError::Refused {
+                message: resp.error.unwrap_or_else(|| "request refused".into()),
+                code: resp.error_code,
+            })
+        }
     }
 
     pub fn status(&self) -> Result<Status> {
-        self.call(&Request::Status)
+        self.status_since(None)
+    }
+
+    pub fn status_since(&self, known_config_version: Option<u64>) -> Result<Status> {
+        self.call(&Request::Status {
+            known_config_version,
+        })
     }
     pub fn events(&self, since: u64) -> Result<Vec<Event>> {
         self.call(&Request::Events { since })
@@ -236,55 +268,47 @@ impl Client {
         config: BlockConfig,
         password: Option<String>,
     ) -> Result<()> {
-        self.call_raw(&Request::UpdateBlock {
+        self.call_unit(&Request::UpdateBlock {
             id: id.into(),
             config,
             password,
         })
-        .map(|_| ())
     }
     pub fn delete_block(&self, id: &str) -> Result<()> {
-        self.call_raw(&Request::DeleteBlock { id: id.into() })
-            .map(|_| ())
+        self.call_unit(&Request::DeleteBlock { id: id.into() })
     }
     pub fn start_block(&self, id: &str, minutes: u32) -> Result<()> {
-        self.call_raw(&Request::StartBlock {
+        self.call_unit(&Request::StartBlock {
             id: id.into(),
             minutes,
         })
-        .map(|_| ())
     }
     pub fn stop_block(&self, id: &str) -> Result<()> {
-        self.call_raw(&Request::StopBlock { id: id.into() })
-            .map(|_| ())
+        self.call_unit(&Request::StopBlock { id: id.into() })
     }
     pub fn unlock_challenge(&self, id: &str) -> Result<String> {
         self.call(&Request::UnlockChallenge { id: id.into() })
     }
     pub fn unlock(&self, id: &str, response: &str) -> Result<()> {
-        self.call_raw(&Request::Unlock {
+        self.call_unit(&Request::Unlock {
             id: id.into(),
             response: response.into(),
         })
-        .map(|_| ())
     }
     pub fn take_break(&self, id: &str, minutes: u32) -> Result<()> {
-        self.call_raw(&Request::TakeBreak {
+        self.call_unit(&Request::TakeBreak {
             id: id.into(),
             minutes,
         })
-        .map(|_| ())
     }
     pub fn end_break(&self, id: &str) -> Result<()> {
-        self.call_raw(&Request::EndBreak { id: id.into() })
-            .map(|_| ())
+        self.call_unit(&Request::EndBreak { id: id.into() })
     }
     pub fn set_settings(&self, settings: crate::model::Settings) -> Result<()> {
-        self.call_raw(&Request::SetSettings { settings })
-            .map(|_| ())
+        self.call_unit(&Request::SetSettings { settings })
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
-        self.call_raw(&Request::Freeze { minutes }).map(|_| ())
+        self.call_unit(&Request::Freeze { minutes })
     }
 }
 

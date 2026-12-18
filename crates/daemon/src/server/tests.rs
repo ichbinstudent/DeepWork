@@ -169,6 +169,199 @@ fn connections_are_shared_fairly() {
     assert!(slots.0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn slim_status_omits_large_website_lists_on_the_wire() {
+    use deepwork_core::model::BlockConfig;
+    use deepwork_core::protocol::{Capabilities, Status};
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    {
+        let mut d = daemon.write().unwrap();
+        for b in 0..2 {
+            let websites = (0..10_000)
+                .map(|i| format!("site-{b}-{i:05}.example.com"))
+                .collect();
+            let r = d.handle(
+                Request::CreateBlock {
+                    config: BlockConfig {
+                        name: format!("Block {b}"),
+                        websites,
+                        ..Default::default()
+                    },
+                    password: None,
+                },
+                1_800_000_000.0,
+            );
+            assert!(r.ok, "{:?}", r.error);
+        }
+    }
+
+    // Full status contains all 20,000 websites.
+    let mut full_out = Vec::new();
+    handle_conn(
+        &b"{\"cmd\":\"status\"}\n"[..],
+        &mut full_out,
+        daemon.clone(),
+        Some(Caller::Admin),
+        true,
+    );
+    assert!(full_out.len() > 400_000, "full_out={}", full_out.len());
+    let full: Response<Status> = serde_json::from_slice(&full_out).unwrap();
+    assert!(full.ok);
+    assert!(!full.data.configs_omitted);
+    let ver = full.data.config_version;
+    assert_eq!(full.data.blocks.len(), 2);
+    assert_eq!(full.data.blocks[0].effective_website_count, 10_000);
+    assert_eq!(full.data.blocks[1].effective_website_count, 10_000);
+
+    // Matching known_config_version drops wire size under 2,000 bytes.
+    let req = format!("{{\"cmd\":\"status\",\"known_config_version\":{ver}}}\n");
+    let mut slim_out = Vec::new();
+    handle_conn(
+        req.as_bytes(),
+        &mut slim_out,
+        daemon,
+        Some(Caller::Admin),
+        true,
+    );
+    assert!(
+        slim_out.len() < 2_000,
+        "expected slim status < 2000 bytes, got {}",
+        slim_out.len()
+    );
+    assert!(
+        !std::str::from_utf8(&slim_out)
+            .unwrap()
+            .contains("example.com")
+    );
+    let slim: Response<Status> = serde_json::from_slice(&slim_out).unwrap();
+    assert!(slim.ok);
+    assert!(slim.data.configs_omitted);
+    assert_eq!(slim.data.blocks[0].effective_website_count, 10_000);
+    assert_eq!(slim.data.blocks[1].effective_website_count, 10_000);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_ipc_roundtrip_20k_websites() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use deepwork_core::client::Client;
+    use deepwork_core::model::BlockConfig;
+    use deepwork_core::protocol::Capabilities;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    {
+        let mut d = daemon.write().unwrap();
+        for b in 0..2 {
+            let websites = (0..10_000)
+                .map(|i| format!("site-{b}-{i:05}.example.com"))
+                .collect();
+            let r = d.handle(
+                Request::CreateBlock {
+                    config: BlockConfig {
+                        name: format!("Block {b}"),
+                        websites,
+                        ..Default::default()
+                    },
+                    password: None,
+                },
+                1_800_000_000.0,
+            );
+            assert!(r.ok, "{:?}", r.error);
+        }
+    }
+
+    let sock = std::env::temp_dir().join(format!(
+        "deepwork-bench-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let daemon_srv = daemon.clone();
+    let srv = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if stop_srv.load(Ordering::Relaxed) {
+                break;
+            }
+            let r = stream.try_clone().unwrap();
+            handle_conn(r, stream, daemon_srv.clone(), Some(Caller::Admin), true);
+        }
+    });
+
+    let client = Client::new(sock.to_string_lossy().into_owned());
+
+    // Measure full-config round-trip.
+    let mut full_times = Vec::with_capacity(25);
+    let mut ver = 0;
+    for _ in 0..25 {
+        let t0 = Instant::now();
+        let s = client.status().unwrap();
+        full_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert!(!s.configs_omitted);
+        assert_eq!(s.blocks.len(), 2);
+        assert_eq!(s.blocks[0].config.websites.len(), 10_000);
+        ver = s.config_version;
+    }
+    full_times.sort_by(f64::total_cmp);
+
+    // Measure steady-state slim round-trip.
+    let mut slim_times = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let t0 = Instant::now();
+        let s = client.status_since(Some(ver)).unwrap();
+        slim_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert!(s.configs_omitted);
+        assert_eq!(s.config_version, ver);
+        assert_eq!(s.blocks[0].effective_website_count, 10_000);
+        assert_eq!(s.blocks[1].effective_website_count, 10_000);
+    }
+    slim_times.sort_by(f64::total_cmp);
+
+    let full_wire = daemon.write().unwrap().handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        1_800_000_000.0,
+    );
+    let slim_wire = daemon.write().unwrap().handle_to_wire(
+        Request::Status {
+            known_config_version: Some(ver),
+        },
+        1_800_000_000.0,
+    );
+    assert!(slim_wire.len() < 2_000);
+    eprintln!(
+        "20k-website IPC: full_wire_bytes={} full_median_ms={:.3} slim_wire_bytes={} slim_median_ms={:.3}",
+        full_wire.len(),
+        full_times[full_times.len() / 2],
+        slim_wire.len(),
+        slim_times[slim_times.len() / 2],
+    );
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::os::unix::net::UnixStream::connect(&sock);
+    srv.join().unwrap();
+    let _ = std::fs::remove_file(&sock);
+}
+
 fn send_req(
     daemon: &Arc<RwLock<Daemon>>,
     caller: Caller,
@@ -333,7 +526,17 @@ fn concurrent_reads_stay_fast_during_password_operations() {
         .ok
     );
     // Prime time zone once so subsequent Status polls take the shared read path.
-    assert!(send_req(&daemon, Caller::Admin, &limiter, &Request::Status).ok);
+    assert!(
+        send_req(
+            &daemon,
+            Caller::Admin,
+            &limiter,
+            &Request::Status {
+                known_config_version: None,
+            },
+        )
+        .ok
+    );
 
     let done = Arc::new(AtomicBool::new(false));
     let start_barrier = Arc::new(Barrier::new(3));
@@ -386,7 +589,14 @@ fn concurrent_reads_stay_fast_during_password_operations() {
         let mut status_latencies = Vec::new();
         while !done3.load(Ordering::Acquire) || status_latencies.len() < 20 {
             let t0 = Instant::now();
-            let resp = send_req(&d3, Caller::Admin, &l3, &Request::Status);
+            let resp = send_req(
+                &d3,
+                Caller::Admin,
+                &l3,
+                &Request::Status {
+                    known_config_version: None,
+                },
+            );
             let elapsed = t0.elapsed();
             assert!(resp.ok);
             status_latencies.push(elapsed);
