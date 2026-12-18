@@ -1,6 +1,7 @@
 //! Shared, polled view of the daemon state.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +10,7 @@ use std::time::Duration;
 use gtk::glib;
 
 use deepwork_core::client::{Client, ClientError};
+use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
 
 type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
@@ -16,10 +18,14 @@ type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
 pub struct Store {
     client: Client,
     worker: async_channel::Sender<WorkerJob>,
-    status: RefCell<Option<Status>>,
+    status: RefCell<Option<Rc<Status>>>,
     stats: RefCell<Stats>,
     error: RefCell<Option<String>>,
+    /// Always-active callbacks (e.g. system tray icon).
     listeners: RefCell<Vec<Box<dyn Fn()>>>,
+    /// Window and page callbacks, skipped while the main window is hidden.
+    ui_listeners: RefCell<Vec<Box<dyn Fn()>>>,
+    ui_visible: Cell<bool>,
     /// True once the first status answer (online or offline) has arrived.
     loaded: Cell<bool>,
     /// Counts user-initiated requests and refreshes, so an older answer from
@@ -27,6 +33,8 @@ pub struct Store {
     generation: Arc<AtomicU64>,
     /// Highest generation already applied on the GTK main thread.
     applied_generation: Cell<u64>,
+    /// Last `config_version` cached in `status` (0 = unknown or legacy daemon).
+    known_config_version: Arc<AtomicU64>,
 }
 
 /// What the background poller brings back.
@@ -56,13 +64,16 @@ impl Store {
             stats: RefCell::new(Stats::new()),
             error: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
+            ui_listeners: RefCell::new(Vec::new()),
+            ui_visible: Cell::new(false),
             loaded: Cell::new(false),
             generation: Arc::default(),
             applied_generation: Cell::new(0),
+            known_config_version: Arc::default(),
         }
     }
 
-    pub fn status(&self) -> Option<Status> {
+    pub fn status(&self) -> Option<Rc<Status>> {
         self.status.borrow().clone()
     }
 
@@ -99,9 +110,24 @@ impl Store {
             .cloned()
     }
 
-    /// Register a callback run after every refresh.
+    /// Register a callback run after every refresh (even when the window is hidden).
     pub fn subscribe(&self, f: impl Fn() + 'static) {
         self.listeners.borrow_mut().push(Box::new(f));
+    }
+
+    /// Register a window/page callback skipped while the main window is hidden
+    /// to the tray, and run immediately when the window becomes visible again.
+    pub fn subscribe_ui(&self, f: impl Fn() + 'static) {
+        self.ui_listeners.borrow_mut().push(Box::new(f));
+    }
+
+    /// Track whether the main window is visible. Transitioning to visible
+    /// immediately notifies all UI subscribers with the latest state.
+    pub fn set_ui_visible(&self, visible: bool) {
+        let was = self.ui_visible.replace(visible);
+        if visible && !was {
+            self.notify_ui();
+        }
     }
 
     /// Ask the service for fresh status on the background worker.
@@ -114,10 +140,13 @@ impl Store {
     pub fn refresh_then(self: &Rc<Self>, on_done: impl FnOnce() + 'static) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let generation = self.generation.clone();
+        let known_config_version = self.known_config_version.clone();
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {
             let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let status = client.status();
+            let known = known_config_version.load(Ordering::SeqCst);
+            let req_ver = (known != 0).then_some(known);
+            let status = client.status_since(req_ver);
             let _ = tx.send_blocking((worker_gen, status));
         }));
         let store = Rc::downgrade(self);
@@ -142,6 +171,7 @@ impl Store {
         // Invalidate any background poll that started before this user action.
         self.generation.fetch_add(1, Ordering::SeqCst);
         let generation = self.generation.clone();
+        let known_config_version = self.known_config_version.clone();
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {
             let result = op(client);
@@ -149,7 +179,11 @@ impl Store {
             let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
             let status = match &result {
                 Err(ClientError::Unavailable(e)) => Err(ClientError::Unavailable(e.clone())),
-                _ => client.status(),
+                _ => {
+                    let known = known_config_version.load(Ordering::SeqCst);
+                    let req_ver = (known != 0).then_some(known);
+                    client.status_since(req_ver)
+                }
             };
             let _ = tx.send_blocking((result, worker_gen, status));
         }));
@@ -171,6 +205,7 @@ impl Store {
         let (tx, rx) = async_channel::unbounded();
         let client = self.client.clone();
         let generation = self.generation.clone();
+        let known_config_version = self.known_config_version.clone();
         // The last event seen; the first answer only sets it, so old events
         // don't produce a burst of notifications.
         let mut since: Option<u64> = None;
@@ -178,7 +213,9 @@ impl Store {
             for tick in 1u64.. {
                 std::thread::sleep(Duration::from_secs(1));
                 let generation = generation.load(Ordering::SeqCst);
-                let mut out = vec![Polled::Status(generation, client.status())];
+                let known = known_config_version.load(Ordering::SeqCst);
+                let req_ver = (known != 0).then_some(known);
+                let mut out = vec![Polled::Status(generation, client.status_since(req_ver))];
                 if tick % 2 == 0
                     && let Ok(events) = client.events(since.unwrap_or(0))
                 {
@@ -220,22 +257,41 @@ impl Store {
         });
     }
 
-    fn apply_status(&self, generation: u64, r: Result<Status, ClientError>) {
+    fn apply_status(self: &Rc<Self>, generation: u64, r: Result<Status, ClientError>) {
         if generation < self.applied_generation.get() {
             return;
         }
         self.applied_generation.set(generation);
-        self.set_status(r);
+        self.set_status(r, true);
     }
 
-    fn set_status(&self, r: Result<Status, ClientError>) {
+    fn set_status(self: &Rc<Self>, r: Result<Status, ClientError>, allow_refetch: bool) {
         self.loaded.set(true);
         match r {
-            Ok(s) => {
-                self.status.replace(Some(s));
+            Ok(mut s) => {
+                if s.configs_omitted {
+                    if !self.merge_cached_configs(&mut s) {
+                        self.known_config_version.store(0, Ordering::SeqCst);
+                        if allow_refetch {
+                            self.refetch_full_status();
+                            return;
+                        }
+                        self.status.replace(None);
+                        self.error.replace(Some(
+                            "Received slim status for unknown config version".into(),
+                        ));
+                        self.notify_listeners();
+                        return;
+                    }
+                    s.configs_omitted = false;
+                }
+                self.known_config_version
+                    .store(s.config_version, Ordering::SeqCst);
+                self.status.replace(Some(Rc::new(s)));
                 self.error.replace(None);
             }
             Err(e) => {
+                self.known_config_version.store(0, Ordering::SeqCst);
                 self.status.replace(None);
                 self.error.replace(Some(match e {
                     ClientError::Unavailable(m) => m,
@@ -246,10 +302,87 @@ impl Store {
         self.notify_listeners();
     }
 
+    /// Fetch a full `Status` (with `known_config_version: None`) on the
+    /// background worker when a slim status arrives for an unknown config
+    /// version (e.g. after a daemon restart).
+    fn refetch_full_status(self: &Rc<Self>) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let generation = self.generation.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.worker.send_blocking(Box::new(move |client| {
+            let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let status = client.status();
+            let _ = tx.send_blocking((worker_gen, status));
+        }));
+        let store = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            if let Ok((worker_gen, status)) = rx.recv().await
+                && let Some(store) = store.upgrade()
+            {
+                if worker_gen < store.applied_generation.get() {
+                    return;
+                }
+                store.applied_generation.set(worker_gen);
+                store.set_status(status, false);
+            }
+        });
+    }
+
+    /// Merge cached `BlockConfig`s from the previous `Rc<Status>` into a slim
+    /// status update. Moves configs out without cloning when no subscriber
+    /// holds an extra `Rc` reference (the steady-state case).
+    fn merge_cached_configs(&self, slim: &mut Status) -> bool {
+        if slim.config_version == 0 {
+            return false;
+        }
+        let Some(prev_rc) = self.status.borrow_mut().take() else {
+            return false;
+        };
+        if prev_rc.config_version != slim.config_version {
+            return false;
+        }
+        match Rc::try_unwrap(prev_rc) {
+            Ok(prev) => {
+                let mut map: HashMap<String, BlockConfig> =
+                    prev.blocks.into_iter().map(|b| (b.id, b.config)).collect();
+                for b in &mut slim.blocks {
+                    let Some(cfg) = map.remove(&b.id) else {
+                        return false;
+                    };
+                    b.config = cfg;
+                }
+                true
+            }
+            Err(prev_rc) => {
+                let map: HashMap<&str, &BlockConfig> = prev_rc
+                    .blocks
+                    .iter()
+                    .map(|b| (b.id.as_str(), &b.config))
+                    .collect();
+                for b in &mut slim.blocks {
+                    let Some(cfg) = map.get(b.id.as_str()) else {
+                        return false;
+                    };
+                    b.config = (*cfg).clone();
+                }
+                true
+            }
+        }
+    }
+
     fn notify_listeners(&self) {
         // Clone the list of listeners isn't possible (Box<dyn Fn>), so hold a
         // shared borrow; listeners must not subscribe while being notified.
         for l in self.listeners.borrow().iter() {
+            l();
+        }
+        if self.ui_visible.get() {
+            self.notify_ui();
+        }
+    }
+
+    fn notify_ui(&self) {
+        for l in self.ui_listeners.borrow().iter() {
             l();
         }
     }
@@ -279,208 +412,5 @@ impl Store {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::time::Instant;
-
-    use deepwork_core::protocol::{Capabilities, HardcoreStatus, NetStatus, Request, Response};
-
-    struct TempSocket {
-        path: PathBuf,
-    }
-
-    impl TempSocket {
-        fn new(name: &str) -> Self {
-            static SEQ: AtomicUsize = AtomicUsize::new(0);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "deepwork-store-test-{}-{}-{n}.sock",
-                std::process::id(),
-                name
-            ));
-            let _ = std::fs::remove_file(&path);
-            Self { path }
-        }
-
-        fn path_str(&self) -> String {
-            self.path.to_string_lossy().into_owned()
-        }
-    }
-
-    impl Drop for TempSocket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-
-    fn make_status(version: &str) -> Status {
-        Status {
-            now: 1000.0,
-            blocks: vec![],
-            settings: deepwork_core::model::Settings::default(),
-            frozen_until: 0.0,
-            net: NetStatus::default(),
-            hardcore: HardcoreStatus::default(),
-            capabilities: Capabilities::all("Linux"),
-            version: version.to_string(),
-        }
-    }
-
-    fn run_until(ctx: &glib::MainContext, cond: impl Fn() -> bool, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while !cond() {
-            assert!(Instant::now() < deadline, "timed out waiting for condition");
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    #[test]
-    fn dispatch_does_not_block_main_thread_when_daemon_is_slow() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("async");
-                let listener = UnixListener::bind(&sock.path).expect("bind socket");
-                let delay = Duration::from_millis(200);
-                std::thread::spawn(move || {
-                    while let Ok((stream, _)) = listener.accept() {
-                        std::thread::spawn(move || {
-                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                            let mut writer = stream;
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
-                                }
-                                let req: Request = serde_json::from_str(&line).expect("request");
-                                std::thread::sleep(delay);
-                                let resp = match req {
-                                    Request::Status => Response::ok(
-                                        serde_json::to_value(make_status("1.0")).unwrap(),
-                                    ),
-                                    Request::Freeze { .. } => Response::ok(serde_json::Value::Null),
-                                    _ => Response::ok(serde_json::Value::Null),
-                                };
-                                let mut out = serde_json::to_vec(&resp).unwrap();
-                                out.push(b'\n');
-                                if writer.write_all(&out).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                let done = Rc::new(Cell::new(false));
-                let done2 = done.clone();
-
-                let t0 = Instant::now();
-                store.run_and_refresh(
-                    |c| c.freeze(15),
-                    move |res| {
-                        assert!(res.is_ok());
-                        done2.set(true);
-                    },
-                );
-                let dispatch_elapsed = t0.elapsed();
-                assert!(
-                    dispatch_elapsed < Duration::from_millis(20),
-                    "dispatch blocked main thread for {dispatch_elapsed:?}"
-                );
-                assert!(!done.get(), "command should complete asynchronously");
-
-                run_until(&main_ctx, || done.get(), Duration::from_secs(3));
-                assert!(store.loaded());
-                assert!(store.online());
-                assert_eq!(store.status().unwrap().version, "1.0");
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn older_poll_does_not_overwrite_newer_mutation_state() {
-        let sock = TempSocket::new("gen");
-        let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-
-        // Simulate a poll that started at generation 0.
-        let stale_gen = store.generation.load(Ordering::SeqCst);
-        // A user mutation advances generation and applies newer state.
-        let newer_gen = store.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        store.apply_status(newer_gen, Ok(make_status("after-mutation")));
-        assert_eq!(store.status().unwrap().version, "after-mutation");
-
-        // Now the stale poll arrives with older generation and older state.
-        if stale_gen == store.generation.load(Ordering::SeqCst) {
-            store.apply_status(stale_gen, Ok(make_status("stale-poll")));
-        }
-        // Even calling apply_status directly with stale_gen must not overwrite.
-        store.apply_status(stale_gen, Ok(make_status("stale-poll")));
-        assert_eq!(store.status().unwrap().version, "after-mutation");
-    }
-
-    #[test]
-    fn worker_recovers_after_daemon_drops_connection() {
-        let main_ctx = glib::MainContext::new();
-        main_ctx
-            .with_thread_default(|| {
-                let sock = TempSocket::new("reconnect");
-                let listener = UnixListener::bind(&sock.path).expect("bind socket");
-                let accepts = Arc::new(AtomicUsize::new(0));
-                let drop_first = Arc::new(AtomicBool::new(true));
-                let accepts_srv = accepts.clone();
-                std::thread::spawn(move || {
-                    while let Ok((stream, _)) = listener.accept() {
-                        let conn = accepts_srv.fetch_add(1, Ordering::SeqCst);
-                        let drop_first = drop_first.clone();
-                        std::thread::spawn(move || {
-                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                            let mut writer = stream;
-                            loop {
-                                let mut line = String::new();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
-                                }
-                                let resp = Response::ok(
-                                    serde_json::to_value(make_status(&format!("conn-{conn}")))
-                                        .unwrap(),
-                                );
-                                let mut out = serde_json::to_vec(&resp).unwrap();
-                                out.push(b'\n');
-                                if writer.write_all(&out).is_err() {
-                                    break;
-                                }
-                                // Close the first connection right after answering.
-                                if drop_first.swap(false, Ordering::SeqCst) {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-
-                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
-                let step1 = Rc::new(Cell::new(false));
-                let step1_cb = step1.clone();
-                store.refresh_then(move || step1_cb.set(true));
-                run_until(&main_ctx, || step1.get(), Duration::from_secs(2));
-                assert_eq!(store.status().unwrap().version, "conn-0");
-
-                let step2 = Rc::new(Cell::new(false));
-                let step2_cb = step2.clone();
-                store.refresh_then(move || step2_cb.set(true));
-                run_until(&main_ctx, || step2.get(), Duration::from_secs(2));
-                assert_eq!(store.status().unwrap().version, "conn-1");
-                assert_eq!(accepts.load(Ordering::SeqCst), 2);
-            })
-            .unwrap();
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -425,8 +425,23 @@ fn a_pinned_zone_is_used_for_schedules() {
 
 #[test]
 fn allow_only_apps() {
+    const ALLOWED_1: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/project-meta"
+    } else {
+        "project-meta"
+    };
+    const ALLOWED_2: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/bash"
+    } else {
+        "bash"
+    };
+    const ALLOWED_3: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/firefox"
+    } else {
+        "firefox"
+    };
     let old = validate_config(BlockConfig {
-        apps: vec!["project-meta".into(), "bash".into()],
+        apps: vec![ALLOWED_1.into(), ALLOWED_2.into()],
         app_mode: AppMode::Allow,
         lists: vec!["games".into()],
         lock: LockKind::Random,
@@ -437,7 +452,7 @@ fn allow_only_apps() {
     assert_eq!(old.allowed_apps().unwrap().len(), 2);
     // The block's own apps are the allowed ones; the lists' stay blocked.
     let blocked = old.effective_apps();
-    assert!(!blocked.iter().any(|a| a == "project-meta"));
+    assert!(!blocked.iter().any(|a| a == ALLOWED_1));
     assert!(blocked.iter().any(|a| a == "steam"));
     assert!(
         !BlockConfig {
@@ -452,7 +467,7 @@ fn allow_only_apps() {
     fewer.apps.pop();
     assert!(weakening_reasons(&old, &fewer, false).is_empty());
     let mut more = old.clone();
-    more.apps.push("firefox".into());
+    more.apps.push(ALLOWED_3.into());
     assert_eq!(
         weakening_reasons(&old, &more, false),
         vec!["allow more applications"]
@@ -463,4 +478,100 @@ fn allow_only_apps() {
         weakening_reasons(&old, &block, false)
             .contains(&"switch between blocking and allowing applications")
     );
+}
+
+#[test]
+fn canonical_linux_path_check() {
+    assert!(is_canonical_linux_path("/usr/bin/firefox"));
+    assert!(is_canonical_linux_path("/opt/app/.hidden"));
+    for bad in [
+        "",
+        "/",
+        "firefox",
+        "cmd:firefox",
+        "./firefox",
+        "usr/bin/firefox",
+        "/usr/bin/",
+        "/usr//bin/firefox",
+        "/usr/./bin/firefox",
+        "/usr/bin/.",
+        "/usr/bin/../bin/firefox",
+        r"C:\Program Files\App\app.exe",
+        "/usr/bin/a\nb",
+        "/usr/bin/a\0b",
+    ] {
+        assert!(!is_canonical_linux_path(bad), "should reject {bad:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_allow_only_rules_require_canonical_root_owned_paths() {
+    // Syntax validation in normalize_app_rule rejects bare names, cmd:, and non-canonical paths.
+    for bad in [
+        "firefox",
+        "com.mozilla.firefox",
+        "cmd:firefox-browser",
+        "./firefox",
+        "/usr/bin/../bin/firefox",
+        "/usr/bin/",
+    ] {
+        assert!(
+            normalize_app_rule(bad, AppMode::Allow).is_err(),
+            "AppMode::Allow should reject {bad:?}"
+        );
+    }
+    assert_eq!(
+        normalize_app_rule("/usr/bin/firefox", AppMode::Allow).unwrap(),
+        "/usr/bin/firefox"
+    );
+    // Block-list rules keep broad matching (bare names and cmd:).
+    assert_eq!(
+        normalize_app_rule("firefox", AppMode::Block).unwrap(),
+        "firefox"
+    );
+    assert_eq!(
+        normalize_app_rule("cmd:net.minecraft.client.main.Main", AppMode::Block).unwrap(),
+        "cmd:net.minecraft.client.main.Main"
+    );
+
+    // On-disk verification accepts a real canonical root-owned executable.
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert!(verify_linux_allow_path(root_bin_str).is_ok());
+
+    // Rejects nonexistent paths.
+    assert!(verify_linux_allow_path("/usr/bin/deepwork-definitely-missing-bin").is_err());
+
+    // Rejects directories.
+    assert!(verify_linux_allow_path("/usr/bin").is_err());
+
+    // Rejects symlinks to root-owned binaries (not canonical).
+    let dir = std::env::temp_dir().join(format!("deepwork-allow-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let link = dir.join("sh-link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&root_bin, &link).unwrap();
+    let err = verify_linux_allow_path(link.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.0.contains("not a canonical path"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // Rejects non-root-owned user files (when test runs unprivileged).
+    let user_file = dir.join("fake-firefox");
+    std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
+    let user_canonical = std::fs::canonicalize(&user_file).unwrap();
+    let meta = std::fs::metadata(&user_canonical).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != 0 {
+        let err = verify_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

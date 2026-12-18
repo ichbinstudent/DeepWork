@@ -111,10 +111,20 @@ impl Drop for Slot {
     }
 }
 
-fn send(writer: &mut impl Write, resp: &Response) -> bool {
+fn encode_wire(resp: &Response) -> Vec<u8> {
     let mut out = serde_json::to_vec(resp).unwrap_or_default();
     out.push(b'\n');
-    writer.write_all(&out).is_ok()
+    out
+}
+
+fn encode_ok_wire<T: serde::Serialize>(v: T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+fn send(writer: &mut impl Write, resp: &Response) -> bool {
+    writer.write_all(&encode_wire(resp)).is_ok()
 }
 
 /// How many password-hashing requests one caller may burst before throttling.
@@ -217,16 +227,16 @@ fn dispatch_request(
     daemon: &RwLock<Daemon>,
     caller: Option<&Caller>,
     limiter: &HashRateLimiter,
-) -> Response {
+) -> Vec<u8> {
     if matches!(req, Request::Ping) {
-        return Response::ok(deepwork_core::VERSION);
+        return encode_ok_wire(deepwork_core::VERSION);
     }
 
     let now = deepwork_core::now();
 
     if matches!(
         req,
-        Request::Status | Request::Events { .. } | Request::Stats { .. }
+        Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
     ) {
         let zone = system_zone();
         pin_zone(zone.clone());
@@ -234,14 +244,14 @@ fn dispatch_request(
             let d = daemon.read().unwrap_or_else(|e| e.into_inner());
             if !d.needs_zone_update(&zone, now) {
                 return d
-                    .handle_read(&req, now)
+                    .handle_read_to_wire(&req, now)
                     .expect("read-only request handled under read lock");
             }
         }
         let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
         d.follow_zone_with(zone, now);
         return d
-            .handle_read(&req, now)
+            .handle_read_to_wire(&req, now)
             .expect("read-only request handled under write lock");
     }
 
@@ -252,7 +262,9 @@ fn dispatch_request(
                     if let Some(c) = caller
                         && !limiter.check(c)
                     {
-                        return Response::err("Too many password changes. Try again in a moment.");
+                        return encode_wire(&Response::err(
+                            "Too many password changes. Try again in a moment.",
+                        ));
                     }
                     Some(hash_password(&p))
                 }
@@ -261,7 +273,7 @@ fn dispatch_request(
             daemon
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .handle_prehashed(
+                .handle_prehashed_to_wire(
                     Request::CreateBlock {
                         config,
                         password: None,
@@ -280,7 +292,9 @@ fn dispatch_request(
                     if let Some(c) = caller
                         && !limiter.check(c)
                     {
-                        return Response::err("Too many password changes. Try again in a moment.");
+                        return encode_wire(&Response::err(
+                            "Too many password changes. Try again in a moment.",
+                        ));
                     }
                     Some(hash_password(&p))
                 }
@@ -289,7 +303,7 @@ fn dispatch_request(
             daemon
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .handle_prehashed(
+                .handle_prehashed_to_wire(
                     Request::UpdateBlock {
                         id,
                         config,
@@ -304,7 +318,7 @@ fn dispatch_request(
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .begin_unlock(&id, &response, now);
-            match step {
+            let resp = match step {
                 UnlockStep::Done(resp) => resp,
                 UnlockStep::VerifyPassword { hash } => {
                     let mut guard = VerifyGuard::new(daemon, id.clone());
@@ -315,12 +329,13 @@ fn dispatch_request(
                         .unwrap_or_else(|e| e.into_inner())
                         .finish_password_unlock(&id, &hash, matched, deepwork_core::now())
                 }
-            }
+            };
+            encode_wire(&resp)
         }
         other => daemon
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .handle_prehashed(other, None, now),
+            .handle_prehashed_to_wire(other, None, now),
     }
 }
 
@@ -373,11 +388,11 @@ fn handle_conn_with_limiter(
         if text.trim().is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<Request>(text) {
+        let out = match serde_json::from_str::<Request>(text) {
             Ok(req) => dispatch_request(req, &daemon, caller.as_ref(), limiter),
-            Err(e) => Response::err(format!("Bad request: {e}")),
+            Err(e) => encode_wire(&Response::err(format!("Bad request: {e}"))),
         };
-        if !send(&mut writer, &resp) {
+        if writer.write_all(&out).is_err() {
             break;
         }
     }

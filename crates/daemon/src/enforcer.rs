@@ -106,11 +106,13 @@ impl Enforcer {
         resolver: Resolver,
         hosts_defer_deadline: Duration,
     ) -> Self {
-        let policies = platform.browsers.take().map(|layout| Policies {
-            layout,
-            root: opts.root.clone(),
-            state_dir: opts.state_dir.clone(),
-            sandbox: opts.sandbox,
+        let policies = platform.browsers.take().map(|layout| {
+            Policies::new(
+                layout,
+                opts.root.clone(),
+                opts.state_dir.clone(),
+                opts.sandbox,
+            )
         });
         let killer = platform.processes.take().map(Killer::new);
         Self {
@@ -151,8 +153,9 @@ impl Enforcer {
     pub fn apply(&mut self, plan: &Plan) -> Vec<(String, String)> {
         // The order matters too: it decides which domains get subdomains in
         // the hosts file and a place in Chromium's blocklist.
-        let changed =
-            self.last_priority.as_ref() != Some(&plan.priority) || self.last_doh != plan.block_doh;
+        let priority_changed = self.last_priority.as_ref() != Some(&plan.priority);
+        let doh_changed = self.last_doh != plan.block_doh;
+        let changed = priority_changed || doh_changed;
         let unblocked = changed
             && self
                 .last_domains
@@ -247,7 +250,8 @@ impl Enforcer {
                 Err(e) => eprintln!("deepwork: cannot update the hosts file: {e}"),
             }
             if changed {
-                if let Some(p) = &self.policies
+                if priority_changed
+                    && let Some(p) = &self.policies
                     && let Err(e) = p.apply(&plan.priority)
                 {
                     eprintln!("deepwork: cannot update browser policies: {e}");

@@ -69,3 +69,48 @@ fn response_codes_are_optional_and_forward_compatible() {
     assert_eq!(future.error_code, Some(ErrorCode::Unknown));
     assert_eq!(future.error.as_deref(), Some("Try later"));
 }
+
+#[test]
+fn status_request_is_backwards_compatible() {
+    use crate::protocol::{Request, Status};
+
+    // Older clients omit known_config_version.
+    let old_req: Request = serde_json::from_str(r#"{"cmd":"status"}"#).unwrap();
+    assert!(matches!(
+        old_req,
+        Request::Status {
+            known_config_version: None
+        }
+    ));
+
+    // New clients sending None emit the exact legacy wire payload.
+    let wire_none = serde_json::to_string(&Request::Status {
+        known_config_version: None,
+    })
+    .unwrap();
+    assert_eq!(wire_none, r#"{"cmd":"status"}"#);
+
+    // Versioned request round-trips known_config_version.
+    let wire_some = serde_json::to_string(&Request::Status {
+        known_config_version: Some(42),
+    })
+    .unwrap();
+    let parsed: Request = serde_json::from_str(&wire_some).unwrap();
+    assert!(matches!(
+        parsed,
+        Request::Status {
+            known_config_version: Some(42)
+        }
+    ));
+
+    // Legacy daemon status without new fields deserializes with defaults.
+    let legacy_status: Status = serde_json::from_str(
+        r#"{"version":"0.3.0","now":1.0,"frozen_until":0.0,"blocks":[{"id":"b1","config":{"name":"Work"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_status.config_version, 0);
+    assert!(!legacy_status.configs_omitted);
+    assert_eq!(legacy_status.blocks.len(), 1);
+    assert_eq!(legacy_status.blocks[0].effective_website_count, 0);
+    assert_eq!(legacy_status.blocks[0].effective_app_count, 0);
+}

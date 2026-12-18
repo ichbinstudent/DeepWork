@@ -137,15 +137,30 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             controls.set_visible(!frozen);
             countdown.set_visible(frozen);
             if frozen {
-                status.set_title(&format!("Frozen until {}", format_time(s.frozen_until)));
+                let until = format_time(s.frozen_until);
+                status.set_title(&format!("Frozen until {until}"));
                 countdown.set_label(&format_clock(s.frozen_until - now));
+                ctx.announce_change(
+                    "freeze_state",
+                    &format!("frozen:{until}"),
+                    Some(&format!(
+                        "Frozen until {until}. Your computer stays locked."
+                    )),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
             } else {
                 status.set_title("Freeze");
+                ctx.announce_change(
+                    "freeze_state",
+                    "not_frozen",
+                    Some("Freeze ended."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
             }
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
 
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);

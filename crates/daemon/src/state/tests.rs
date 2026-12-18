@@ -1402,9 +1402,14 @@ fn guessing_passwords_gets_slow() {
 
 #[test]
 fn allow_only_blocks() {
+    const ALLOWED: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/project-meta"
+    } else {
+        "project-meta"
+    };
     let cfg = BlockConfig {
         name: "Heptabase only".into(),
-        apps: vec!["project-meta".into()],
+        apps: vec![ALLOWED.into()],
         app_mode: AppMode::Allow,
         ..Default::default()
     };
@@ -1417,10 +1422,7 @@ fn allow_only_blocks() {
     assert!(plan.apps.block.is_empty());
     assert_eq!(
         plan.apps.allow_only,
-        vec![(
-            vec!["project-meta".to_string()],
-            "Heptabase only".to_string()
-        )]
+        vec![(vec![ALLOWED.to_string()], "Heptabase only".to_string())]
     );
 
     // Where apps can't be told apart from the rest, it's refused.
@@ -1452,7 +1454,14 @@ fn allow_only_blocks() {
         .ok
     );
     let mut more = locked_cfg;
-    more.apps.push("firefox".into());
+    more.apps.push(
+        if cfg!(target_os = "linux") {
+            "/usr/bin/firefox"
+        } else {
+            "firefox"
+        }
+        .into(),
+    );
     let r = d.handle(
         Request::UpdateBlock {
             id,
@@ -2222,4 +2231,168 @@ fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
     );
     assert!(!with_site.ok);
     assert_eq!(with_site.error_code, Some(ErrorCode::InvalidInput));
+}
+
+#[test]
+fn config_version_increments_on_config_and_settings_mutations() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let v0 = d.status(T).config_version;
+    assert_eq!(v0, 1);
+
+    // CreateBlock bumps version.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: sites(),
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok);
+    let id = r.data.as_str().unwrap().to_string();
+    let v1 = d.status(T).config_version;
+    assert_eq!(v1, v0 + 1);
+
+    // Runtime-only operations do not bump config_version.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10
+            },
+            T
+        )
+        .ok
+    );
+    assert_eq!(d.status(T).config_version, v1);
+    assert!(d.handle(Request::StopBlock { id: id.clone() }, T).ok);
+    assert_eq!(d.status(T).config_version, v1);
+
+    // UpdateBlock bumps version.
+    let mut updated = sites();
+    updated.websites.push("example.com".into());
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: updated,
+                password: None,
+            },
+            T
+        )
+        .ok
+    );
+    let v2 = d.status(T).config_version;
+    assert_eq!(v2, v1 + 1);
+
+    // Failed UpdateBlock does not bump version.
+    assert!(
+        !d.handle(
+            Request::UpdateBlock {
+                id: "missing".into(),
+                config: sites(),
+                password: None,
+            },
+            T
+        )
+        .ok
+    );
+    assert_eq!(d.status(T).config_version, v2);
+
+    // SetSettings bumps version.
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    block_doh: true,
+                    https_filter: true,
+                },
+            },
+            T
+        )
+        .ok
+    );
+    let v3 = d.status(T).config_version;
+    assert_eq!(v3, v2 + 1);
+
+    // DeleteBlock bumps version.
+    assert!(d.handle(Request::DeleteBlock { id }, T).ok);
+    let v4 = d.status(T).config_version;
+    assert_eq!(v4, v3 + 1);
+}
+
+#[test]
+fn status_omits_configs_only_when_known_version_matches() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Work".into(),
+            websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30
+            },
+            T
+        )
+        .ok
+    );
+    let ver = d.config_version;
+
+    // Omitted version returns full configs.
+    let full_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        T + 5.0,
+    );
+    let full_text = std::str::from_utf8(&full_wire).unwrap();
+    assert!(full_text.contains("reddit.com"));
+    let full_resp: Response<Status> = serde_json::from_slice(&full_wire).unwrap();
+    assert!(full_resp.ok);
+    assert!(!full_resp.data.configs_omitted);
+    assert_eq!(full_resp.data.config_version, ver);
+    assert_eq!(full_resp.data.blocks[0].config.websites.len(), 2);
+    assert_eq!(full_resp.data.blocks[0].effective_website_count, 2);
+    assert_eq!(full_resp.data.blocks[0].effective_app_count, 1);
+
+    // Stale version also returns full configs.
+    let stale_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: Some(ver - 1),
+        },
+        T + 5.0,
+    );
+    let stale_resp: Response<Status> = serde_json::from_slice(&stale_wire).unwrap();
+    assert!(!stale_resp.data.configs_omitted);
+    assert_eq!(stale_resp.data.blocks[0].config.websites.len(), 2);
+
+    // Matching version omits BlockConfig on the wire while keeping counts & runtime state.
+    let slim_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: Some(ver),
+        },
+        T + 5.0,
+    );
+    let slim_text = std::str::from_utf8(&slim_wire).unwrap();
+    assert!(!slim_text.contains("reddit.com"));
+    assert!(!slim_text.contains("news.ycombinator.com"));
+    assert!(!slim_text.contains("\"config\""));
+    let slim_resp: Response<Status> = serde_json::from_slice(&slim_wire).unwrap();
+    assert!(slim_resp.ok);
+    assert!(slim_resp.data.configs_omitted);
+    assert_eq!(slim_resp.data.config_version, ver);
+    assert!(slim_resp.data.blocks[0].active);
+    assert!(slim_resp.data.blocks[0].enforcing);
+    assert_eq!(slim_resp.data.blocks[0].effective_website_count, 2);
+    assert_eq!(slim_resp.data.blocks[0].effective_app_count, 1);
+    assert!(slim_resp.data.blocks[0].config.websites.is_empty());
 }

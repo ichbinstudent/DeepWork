@@ -5,17 +5,17 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_clock, format_duration, format_time, model::today_key};
 
 use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, clear_listbox, dot, live_line, pill, plural, short_duration, signature,
-    text_button,
+    badge, block_summary, clear_listbox, decorative_lock_icon, dot, live_line, pill, plural,
+    short_duration, signature, text_button,
 };
-use crate::widgets::ring::{Ring, RingColor};
+use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
@@ -151,10 +151,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
         .build();
     row.add_prefix(&dot(&b.config.color));
     if b.config.lock != LockKind::None {
-        let img = gtk::Image::from_icon_name("changes-prevent-symbolic");
-        img.set_tooltip_text(Some(b.config.lock.label()));
-        img.add_css_class("dim-label");
-        row.add_suffix(&img);
+        row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
     let start = text_button("Start", &[]);
     {
@@ -268,12 +265,38 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&others);
 
     // ---------------------------------------------------------------- updates
-    let sig = Rc::new(RefCell::new(String::new()));
+    struct DashboardBlockKey {
+        id: String,
+        active: bool,
+        locked: bool,
+        on_break: bool,
+        paused: bool,
+        can_break: bool,
+        protected: bool,
+    }
+    #[derive(Default)]
+    struct DashboardSig {
+        initialized: bool,
+        config_version: u64,
+        blocks: Vec<DashboardBlockKey>,
+        legacy_config_sig: String,
+    }
+    #[derive(Default)]
+    struct EnforcingCountsCache {
+        valid: bool,
+        config_version: u64,
+        enforcing_ids: Vec<String>,
+        site_count: usize,
+        app_count: usize,
+        allowed_count: Option<usize>,
+    }
+    let sig = Rc::new(RefCell::new(DashboardSig::default()));
+    let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));
     let live_rows: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::default();
     let update = {
         let ctx = ctx.clone();
         move || {
-            let Some(s): Option<Status> = ctx.store.status() else {
+            let Some(s) = ctx.store.status() else {
                 return;
             };
             let now = deepwork_core::now();
@@ -281,25 +304,52 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
 
             // Rebuild lists only when something structural changed.
-            let new_sig = signature(
-                &s.blocks
-                    .iter()
-                    .map(|b| {
-                        (
-                            &b.id,
-                            &b.config,
-                            b.active,
-                            b.locked,
-                            b.on_break,
-                            b.paused,
-                            b.allowance_left >= 60.0,
-                            b.protected,
-                        )
+            let legacy_sig = (s.config_version == 0).then(|| {
+                signature(
+                    &s.blocks
+                        .iter()
+                        .map(|b| (&b.id, &b.config))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let unchanged = {
+                let prev = sig.borrow();
+                prev.initialized
+                    && prev.config_version == s.config_version
+                    && legacy_sig
+                        .as_deref()
+                        .is_none_or(|ls| prev.legacy_config_sig == ls)
+                    && prev.blocks.len() == s.blocks.len()
+                    && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
+                        k.id == b.id
+                            && k.active == b.active
+                            && k.locked == b.locked
+                            && k.on_break == b.on_break
+                            && k.paused == b.paused
+                            && k.can_break == (b.allowance_left >= 60.0)
+                            && k.protected == b.protected
                     })
-                    .collect::<Vec<_>>(),
-            );
-            if *sig.borrow() != new_sig {
-                *sig.borrow_mut() = new_sig;
+            };
+            if !unchanged {
+                {
+                    let mut prev = sig.borrow_mut();
+                    prev.initialized = true;
+                    prev.config_version = s.config_version;
+                    prev.legacy_config_sig = legacy_sig.unwrap_or_default();
+                    prev.blocks = s
+                        .blocks
+                        .iter()
+                        .map(|b| DashboardBlockKey {
+                            id: b.id.clone(),
+                            active: b.active,
+                            locked: b.locked,
+                            on_break: b.on_break,
+                            paused: b.paused,
+                            can_break: b.allowance_left >= 60.0,
+                            protected: b.protected,
+                        })
+                        .collect();
+                }
                 clear_listbox(&running_list);
                 clear_listbox(&others_list);
                 live_rows.borrow_mut().clear();
@@ -353,30 +403,31 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let enforcing: Vec<&&BlockStatus> = active.iter().filter(|b| b.enforcing).collect();
             if frozen {
+                let until = format_time(s.frozen_until);
                 title.set_label("Frozen");
-                subtitle.set_label(&format!(
-                    "Your computer stays locked until {}.",
-                    format_time(s.frozen_until)
-                ));
+                subtitle.set_label(&format!("Your computer stays locked until {until}."));
                 ring.set(
                     1.0,
                     RingColor::Named("blue".into()),
                     &format_clock(s.frozen_until - now),
                     "FROZEN",
+                    RingMode::Frozen,
                 );
+                ctx.announce_change(
+                    "freeze_state",
+                    &format!("frozen:{until}"),
+                    Some(&format!(
+                        "Frozen until {until}. Your computer stays locked."
+                    )),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+                ctx.record_announcement_state("hero_state", "frozen");
             } else if let Some(primary) = active.iter().max_by(|a, b| {
                 a.window_end
                     .unwrap_or(0.0)
                     .total_cmp(&b.window_end.unwrap_or(0.0))
             }) {
-                let sites: std::collections::BTreeSet<String> = enforcing
-                    .iter()
-                    .flat_map(|b| b.config.effective_websites())
-                    .collect();
-                let apps: std::collections::BTreeSet<String> = enforcing
-                    .iter()
-                    .flat_map(|b| b.config.effective_apps())
-                    .collect();
+                ctx.record_announcement_state("freeze_state", "not_frozen");
                 let end = primary.window_end.unwrap_or(now);
                 let start = primary.window_start.unwrap_or(now);
                 if enforcing.is_empty() {
@@ -391,60 +442,127 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             }
                         })
                         .fold(f64::MAX, f64::min);
-                    subtitle.set_label(&format!(
-                        "Everything is unblocked until {}. Enjoy it.",
-                        format_time(back)
-                    ));
+                    let until = format_time(back);
+                    subtitle
+                        .set_label(&format!("Everything is unblocked until {until}. Enjoy it."));
                     ring.set(
                         ((back - now) / 300.0).clamp(0.0, 1.0),
                         RingColor::Named("green".into()),
                         &format_clock(back - now),
                         "BREAK",
+                        RingMode::Break,
+                    );
+                    ctx.announce_change(
+                        "hero_state",
+                        "break",
+                        Some(&format!(
+                            "On a break. Everything is unblocked until {until}."
+                        )),
+                        gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 } else {
                     title.set_label("Focus mode is on");
+                    let (site_count, app_count, allowed_count) = {
+                        let cache_hit = {
+                            let c = counts_cache.borrow();
+                            s.config_version != 0
+                                && c.valid
+                                && c.config_version == s.config_version
+                                && c.enforcing_ids.len() == enforcing.len()
+                                && c.enforcing_ids
+                                    .iter()
+                                    .zip(&enforcing)
+                                    .all(|(id, b)| id == &b.id)
+                        };
+                        if cache_hit {
+                            let c = counts_cache.borrow();
+                            (c.site_count, c.app_count, c.allowed_count)
+                        } else {
+                            let (site_count, app_count, allowed_count) = if enforcing.len() == 1
+                                && s.config_version != 0
+                                && enforcing[0].config.allowed_apps().is_none()
+                            {
+                                (
+                                    enforcing[0].effective_website_count,
+                                    enforcing[0].effective_app_count,
+                                    None,
+                                )
+                            } else {
+                                let sites: std::collections::BTreeSet<String> = enforcing
+                                    .iter()
+                                    .flat_map(|b| b.config.effective_websites())
+                                    .collect();
+                                let apps: std::collections::BTreeSet<String> = enforcing
+                                    .iter()
+                                    .flat_map(|b| b.config.effective_apps())
+                                    .collect();
+                                let mut allow_lists =
+                                    enforcing.iter().filter_map(|b| b.config.allowed_apps());
+                                let allowed_count = allow_lists.next().map(|first| {
+                                    let mut common: std::collections::BTreeSet<String> =
+                                        first.iter().map(|a| a.to_lowercase()).collect();
+                                    for list in allow_lists {
+                                        let set: std::collections::BTreeSet<String> =
+                                            list.iter().map(|a| a.to_lowercase()).collect();
+                                        common.retain(|a| set.contains(a));
+                                    }
+                                    for blocked in &apps {
+                                        common.remove(&blocked.to_lowercase());
+                                    }
+                                    common.len()
+                                });
+                                (sites.len(), apps.len(), allowed_count)
+                            };
+                            let mut c = counts_cache.borrow_mut();
+                            c.valid = s.config_version != 0;
+                            c.config_version = s.config_version;
+                            c.enforcing_ids = enforcing.iter().map(|b| b.id.clone()).collect();
+                            c.site_count = site_count;
+                            c.app_count = app_count;
+                            c.allowed_count = allowed_count;
+                            (site_count, app_count, allowed_count)
+                        }
+                    };
                     let mut what = vec![];
-                    if !sites.is_empty() {
-                        what.push(plural(sites.len(), "website", "websites"));
+                    if site_count > 0 {
+                        what.push(plural(site_count, "website", "websites"));
                     }
-                    let mut allow_lists = enforcing.iter().filter_map(|b| b.config.allowed_apps());
-                    let allowed_count = allow_lists.next().map(|first| {
-                        let mut common: std::collections::BTreeSet<String> =
-                            first.iter().map(|a| a.to_lowercase()).collect();
-                        for list in allow_lists {
-                            let set: std::collections::BTreeSet<String> =
-                                list.iter().map(|a| a.to_lowercase()).collect();
-                            common.retain(|a| set.contains(a));
-                        }
-                        for blocked in &apps {
-                            common.remove(&blocked.to_lowercase());
-                        }
-                        common.len()
-                    });
                     if let Some(n) = allowed_count {
                         what.push(crate::util::all_apps_but(n));
-                    } else if !apps.is_empty() {
-                        what.push(plural(apps.len(), "app", "apps"));
+                    } else if app_count > 0 {
+                        what.push(plural(app_count, "app", "apps"));
                     }
                     let locked = active.iter().any(|b| b.locked);
-                    subtitle.set_label(&format!(
-                        "Blocking {} until {}{}",
-                        what.join(" and "),
-                        format_time(end),
-                        if s.hardcore.until > now {
-                            " · hardcore"
-                        } else if locked {
-                            " · locked"
-                        } else {
-                            ""
-                        }
-                    ));
+                    let until = format_time(end);
+                    let (ui_suffix, spoken_suffix, lock_tag) = if s.hardcore.until > now {
+                        (" · hardcore", ", hardcore", "hardcore")
+                    } else if locked {
+                        (" · locked", ", locked", "locked")
+                    } else {
+                        ("", "", "unlocked")
+                    };
+                    let what_text = what.join(" and ");
+                    subtitle.set_label(&format!("Blocking {what_text} until {until}{ui_suffix}"));
                     let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
                     ring.set(
                         frac,
                         RingColor::Named(primary.config.color.clone()),
                         &format_clock(end - now),
                         "REMAINING",
+                        RingMode::Focus,
+                    );
+                    let spoken = if what_text.is_empty() {
+                        format!("Focus mode is on until {until}{spoken_suffix}.")
+                    } else {
+                        format!(
+                            "Focus mode is on. Blocking {what_text} until {until}{spoken_suffix}."
+                        )
+                    };
+                    ctx.announce_change(
+                        "hero_state",
+                        &format!("focus:{what_text}:{until}:{lock_tag}"),
+                        Some(&spoken),
+                        gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 }
             } else {
@@ -469,12 +587,33 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     RingColor::Accent,
                     &short_duration(today),
                     "FOCUSED TODAY",
+                    RingMode::Idle,
                 );
+                let freeze_ended = ctx.announce_change(
+                    "freeze_state",
+                    "not_frozen",
+                    Some("Freeze ended."),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+                if freeze_ended {
+                    ctx.record_announcement_state("hero_state", "idle");
+                } else {
+                    ctx.announce_change(
+                        "hero_state",
+                        "idle",
+                        Some(if s.blocks.is_empty() {
+                            "No blocks running."
+                        } else {
+                            "Focus mode ended. Ready to focus."
+                        }),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
             }
         }
     };
     update();
-    ctx.store.subscribe(update);
+    ctx.store.subscribe_ui(update);
 
     crate::pages::page_shell(&content, &header).upcast()
 }

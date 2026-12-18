@@ -36,6 +36,7 @@ const XML: &str = r#"<node>
   <property name="IconThemePath" type="s" access="read"/>
   <property name="IconName" type="s" access="read"/>
   <property name="IconPixmap" type="a(iiay)" access="read"/>
+  <property name="IconAccessibleDesc" type="s" access="read"/>
   <property name="OverlayIconName" type="s" access="read"/>
   <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
   <property name="AttentionIconName" type="s" access="read"/>
@@ -257,20 +258,18 @@ impl Tray {
         })?;
         let node = gio::DBusNodeInfo::for_xml(XML)?;
         let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+        let show_timer = load_show_timer();
+        let (initial_look, _) = compute(None, 0.0, Some(show_timer));
         let tray = Rc::new(Tray {
             conn: conn.clone(),
             bus_name: bus_name.clone(),
             icon_dir: install_icons(),
-            look: RefCell::new(Look {
-                icon: "offline",
-                title: "DeepWork".into(),
-                ..Default::default()
-            }),
+            look: RefCell::new(initial_look),
             menu: RefCell::new(Menu::build(vec![])),
             menu_sig: RefCell::new(String::new()),
             revision: Cell::new(1),
             pixmaps: ICONS.iter().map(|n| (*n, render_pixmaps(n))).collect(),
-            show_timer: Cell::new(load_show_timer()),
+            show_timer: Cell::new(show_timer),
             registered: Cell::new(false),
             on_action: Box::new(on_action),
             on_registered: Box::new(on_registered),
@@ -365,36 +364,7 @@ impl Tray {
 
     fn item_property(&self, prop: &str) -> Variant {
         let look = self.look.borrow();
-        match prop {
-            "Category" => "ApplicationStatus".to_variant(),
-            "Id" => "deepwork".to_variant(),
-            "Title" => look.title.to_variant(),
-            "Status" => "Active".to_variant(),
-            "WindowId" => 0i32.to_variant(),
-            "IconThemePath" => self.icon_dir.to_string_lossy().to_string().to_variant(),
-            "IconName" => format!("deepwork-{}-symbolic", look.icon).to_variant(),
-            "IconPixmap" => self
-                .pixmaps
-                .get(look.icon)
-                .cloned()
-                .unwrap_or_default()
-                .to_variant(),
-            "OverlayIconPixmap" | "AttentionIconPixmap" => Vec::<Pixmap>::new().to_variant(),
-            "ToolTip" => (
-                "",
-                Vec::<Pixmap>::new(),
-                look.title.as_str(),
-                look.tooltip.as_str(),
-            )
-                .to_variant(),
-            "ItemIsMenu" => false.to_variant(),
-            "Menu" => glib::variant::ObjectPath::try_from(MENU_PATH)
-                .unwrap()
-                .to_variant(),
-            "XAyatanaLabel" => look.label.to_variant(),
-            "XAyatanaLabelGuide" => "00h 00m".to_variant(),
-            _ => "".to_variant(),
-        }
+        item_property_from_look(&look, &self.icon_dir, &self.pixmaps, prop)
     }
 
     fn menu_call(self: &Rc<Self>, method: &str, params: &Variant, inv: gio::DBusMethodInvocation) {
@@ -474,19 +444,22 @@ impl Tray {
     pub fn update(&self, store: &Store) {
         let status = store.status();
         let (look, items) = compute(
-            status.as_ref(),
+            status.as_deref(),
             deepwork_core::now(),
             Some(self.show_timer.get()),
         );
         let old = self.look.replace(look.clone());
-        if old.icon != look.icon {
+        let signals = look_change_signals(&old, &look);
+        if signals.new_icon {
             self.emit_item("NewIcon", None);
         }
-        if old.tooltip != look.tooltip || old.title != look.title {
+        if signals.new_tooltip {
             self.emit_item("NewToolTip", None);
+        }
+        if signals.new_title {
             self.emit_item("NewTitle", None);
         }
-        if old.label != look.label {
+        if signals.new_label {
             self.emit_item(
                 "XAyatanaNewLabel",
                 Some((look.label.as_str(), "00h 00m").to_variant()),
@@ -512,6 +485,63 @@ impl Tray {
         let _ = self
             .conn
             .emit_signal(None, ITEM_PATH, ITEM_IFACE, signal, args.as_ref());
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LookSignals {
+    new_icon: bool,
+    new_tooltip: bool,
+    new_title: bool,
+    new_label: bool,
+}
+
+fn look_change_signals(old: &Look, new: &Look) -> LookSignals {
+    let desc_changed = old.accessible_desc != new.accessible_desc;
+    let text_changed = old.tooltip != new.tooltip || old.title != new.title;
+    LookSignals {
+        new_icon: old.icon != new.icon || desc_changed,
+        new_tooltip: text_changed || desc_changed,
+        new_title: text_changed,
+        new_label: old.label != new.label,
+    }
+}
+
+fn item_property_from_look(
+    look: &Look,
+    icon_dir: &std::path::Path,
+    pixmaps: &HashMap<&'static str, Vec<Pixmap>>,
+    prop: &str,
+) -> Variant {
+    match prop {
+        "Category" => "ApplicationStatus".to_variant(),
+        "Id" => "deepwork".to_variant(),
+        "Title" => look.title.to_variant(),
+        "Status" => "Active".to_variant(),
+        "WindowId" => 0i32.to_variant(),
+        "IconThemePath" => icon_dir.to_string_lossy().to_string().to_variant(),
+        "IconName" => format!("deepwork-{}-symbolic", look.icon).to_variant(),
+        "IconPixmap" => pixmaps
+            .get(look.icon)
+            .cloned()
+            .unwrap_or_default()
+            .to_variant(),
+        "IconAccessibleDesc" => look.accessible_desc.to_variant(),
+        "OverlayIconPixmap" | "AttentionIconPixmap" => Vec::<Pixmap>::new().to_variant(),
+        "ToolTip" => (
+            "",
+            Vec::<Pixmap>::new(),
+            look.title.as_str(),
+            look.tooltip.as_str(),
+        )
+            .to_variant(),
+        "ItemIsMenu" => false.to_variant(),
+        "Menu" => glib::variant::ObjectPath::try_from(MENU_PATH)
+            .unwrap()
+            .to_variant(),
+        "XAyatanaLabel" => look.label.to_variant(),
+        "XAyatanaLabelGuide" => "00h 00m".to_variant(),
+        _ => "".to_variant(),
     }
 }
 
