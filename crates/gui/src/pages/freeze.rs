@@ -109,7 +109,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     {
         let ctx = ctx.clone();
-        go.connect_clicked(move |_| {
+        go.connect_clicked(move |btn| {
             let m = minutes.get();
             let until = format_time(deepwork_core::now() + m as f64 * 60.0);
             let d = adw::AlertDialog::new(
@@ -122,10 +122,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             d.add_response("freeze", "Freeze");
             d.set_response_appearance("freeze", adw::ResponseAppearance::Destructive);
             d.set_default_response(Some("cancel"));
-            let ctx2 = ctx.clone();
+            let (ctx2, btn) = (ctx.clone(), btn.clone());
             d.connect_response(None, move |_, r| {
                 if r == "freeze" {
-                    ctx2.act(ctx2.store.client.freeze(m));
+                    btn.set_sensitive(false);
+                    let btn = btn.clone();
+                    ctx2.act(move |c| c.freeze(m), move |_| btn.set_sensitive(true));
                 }
             });
             d.present(Some(&ctx.window));
