@@ -89,6 +89,7 @@ fn locked_exit_code_three_state_contract() {
         protected: false,
         effective_website_count: 0,
         effective_app_count: 0,
+        exit_cooldown_until: 0.0,
     });
     assert_eq!(locked_exit_code(Ok(status.clone()), 100.0), 0);
 
