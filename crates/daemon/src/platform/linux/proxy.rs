@@ -77,7 +77,7 @@ struct Slots {
 /// A relayed connection: the sites it is for, and both of its sockets.
 struct Relayed {
     hosts: Vec<String>,
-    sockets: [TcpStream; 2],
+    sockets: [Arc<TcpStream>; 2],
 }
 
 impl Shared {
@@ -175,6 +175,11 @@ fn no_ipv6(e: &io::Error) -> bool {
 
 /// How many connections may be relayed at once: each takes two open files
 /// and two threads. Leaves room for the service's other files.
+fn max_connections_for(files: usize) -> usize {
+    let floor = 32.min(files / 2);
+    (files.saturating_sub(256) / 2).clamp(floor, 4096)
+}
+
 fn max_connections() -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -186,7 +191,7 @@ fn max_connections() -> usize {
     } else {
         1024
     };
-    (files.saturating_sub(256) / 2).clamp(32, 4096)
+    max_connections_for(files)
 }
 
 impl Proxy {
@@ -567,16 +572,15 @@ fn relay(
     hosts: Vec<String>,
     shared: &Shared,
 ) {
-    let (Ok(c), Ok(u)) = (client.try_clone(), upstream.try_clone()) else {
-        return;
-    };
+    let client = Arc::new(client);
+    let upstream = Arc::new(upstream);
     let id = shared.next_relay.fetch_add(1, Ordering::Relaxed);
     let _registered = Registered { shared, id };
     shared.relays().insert(
         id,
         Relayed {
             hosts: hosts.clone(),
-            sockets: [c, u],
+            sockets: [Arc::clone(&client), Arc::clone(&upstream)],
         },
     );
     // Blocked since it was checked, before it was registered.
@@ -595,9 +599,8 @@ fn relay(
     });
     let (tx, rx) = mpsc::channel();
     let watch = gate.as_ref().is_some_and(HttpGate::awaiting_upgrade);
-    let (Ok(c2), Ok(u2)) = (client.try_clone(), upstream.try_clone()) else {
-        return;
-    };
+    let c2 = Arc::clone(&client);
+    let u2 = Arc::clone(&upstream);
     let act = activity.clone();
     let back = std::thread::Builder::new()
         .stack_size(128 * 1024)
