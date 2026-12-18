@@ -2999,3 +2999,289 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
         .ok
     );
 }
+
+#[test]
+fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Focus".into(),
+            lock: LockKind::None,
+            websites: vec!["example.com".into()],
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_started"]
+    );
+    d.events.clear();
+
+    // Start a 5-minute manual break: emits break_started with resume time, not block_ended.
+    let break_start = T + 60.0;
+    let resume_at = break_start + 5.0 * 60.0;
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            break_start,
+        )
+        .ok
+    );
+    d.tick(break_start + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_started"]
+    );
+    assert!(
+        d.events[0].body.contains(&format_time(resume_at)),
+        "expected resume time in body, got: {}",
+        d.events[0].body
+    );
+    d.events.clear();
+
+    // End the break early while still in window: emits break_ended, not block_started.
+    let end_early = break_start + 120.0;
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, end_early).ok);
+    d.tick(end_early + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_ended"]
+    );
+    d.events.clear();
+
+    // Take another break and let it expire naturally: emits break_started then break_ended.
+    let break2 = end_early + 10.0;
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            break2,
+        )
+        .ok
+    );
+    d.tick(break2 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_started"]
+    );
+    d.events.clear();
+
+    d.tick(break2 + 5.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_ended"]
+    );
+    d.events.clear();
+
+    // Stopping the block emits block_ended.
+    let stop_at = break2 + 6.0 * 60.0;
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, stop_at)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let stop_done = stop_at + EXIT_COOLDOWN_SECONDS;
+    assert!(d.handle(Request::StopBlock { id }, stop_done).ok);
+    d.tick(stop_done + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+}
+
+#[test]
+fn pomodoro_break_emits_break_events_and_window_expiry_emits_block_ended() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Pomodoro".into(),
+            websites: vec!["example.com".into()],
+            break_every: 25,
+            break_length: 5,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_started"]
+    );
+    d.events.clear();
+
+    // Enter pomodoro break at T + 25m.
+    let break_tick = T + 25.0 * 60.0 + 1.0;
+    d.tick(break_tick, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_started"]
+    );
+    assert!(
+        d.events[0].body.contains(&format_time(T + 30.0 * 60.0)),
+        "expected pomodoro resume time in body, got: {}",
+        d.events[0].body
+    );
+    d.events.clear();
+
+    // Pomodoro break ends at T + 30m: emits break_ended, not block_started.
+    d.tick(T + 30.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_ended"]
+    );
+    d.events.clear();
+
+    // Window expires at T + 60m: emits block_ended.
+    d.tick(T + 60.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+}
+
+#[test]
+fn stopping_or_expiring_during_break_emits_block_ended() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Work".into(),
+            lock: LockKind::None,
+            websites: vec!["example.com".into()],
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 60.0,
+        )
+        .ok
+    );
+    d.tick(T + 61.0, 1.0, 1.0);
+    d.events.clear();
+
+    // Stop while on a break -> emits block_ended, not break_ended.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, T + 120.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let stop_done = T + 120.0 + EXIT_COOLDOWN_SECONDS;
+    assert!(
+        d.handle(Request::StopBlock { id: id.clone() }, stop_done)
+            .ok
+    );
+    d.tick(stop_done + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+    d.events.clear();
+
+    // Start again, take a break that outlasts the window, let window expire -> block_ended.
+    let t2 = stop_done + 60.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 3,
+            },
+            t2,
+        )
+        .ok
+    );
+    d.tick(t2, 1.0, 1.0);
+    assert!(
+        d.handle(Request::TakeBreak { id, minutes: 5 }, t2 + 60.0,)
+            .ok
+    );
+    d.tick(t2 + 61.0, 1.0, 1.0);
+    d.events.clear();
+
+    d.tick(t2 + 3.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+}
+
+#[test]
+fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
+    let b1 = Block::new(BlockConfig {
+        name: "First".into(),
+        websites: vec!["example.com".into()],
+        ..Default::default()
+    });
+    let b2 = Block::new(BlockConfig {
+        name: "Second".into(),
+        websites: vec!["example.org".into()],
+        ..Default::default()
+    });
+    let id1 = b1.id.clone();
+    let id2 = b2.id.clone();
+    let mut d = Daemon::new(
+        Persisted {
+            blocks: vec![b1, b2],
+            ..Default::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1,
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2,
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(d.events.len(), 2);
+    assert_eq!(d.events[0].kind, "block_started");
+    assert_eq!(d.events[1].kind, "block_started");
+    assert_ne!(d.events[0].seq, d.events[1].seq);
+}

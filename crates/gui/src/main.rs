@@ -22,8 +22,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::platform::Action;
 use crate::platform::tray::Tray;
+use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
 use crate::window::Ctx;
 
@@ -44,27 +44,50 @@ fn load_style() {
     gtk::IconTheme::for_display(&display).add_resource_path(&format!("{RESOURCE_PREFIX}/icons"));
 }
 
-fn send(app: &adw::Application, id: &str, title: &str, body: &str) {
-    #[cfg(windows)]
-    if crate::platform::tray::notify(title, body) {
-        return;
+fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
+    match kind {
+        "hardcore_break" => Some(NotificationUrgency::Warning),
+        "app_blocked" | "block_started" | "block_ended" | "break_started" | "break_ended"
+        | "frozen" | "thawed" | "clock" => Some(NotificationUrgency::Info),
+        _ => None,
     }
+}
+
+fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
+    if ev.kind == "app_blocked" {
+        // Shared id so repeated "app blocked" messages replace each other.
+        "deepwork-app_blocked".to_string()
+    } else {
+        format!("deepwork-{}-{}", ev.kind, ev.seq)
+    }
+}
+
+fn notification_priority(urgency: NotificationUrgency) -> gio::NotificationPriority {
+    match urgency {
+        NotificationUrgency::Info => gio::NotificationPriority::Normal,
+        NotificationUrgency::Warning => gio::NotificationPriority::Urgent,
+        NotificationUrgency::Error => gio::NotificationPriority::High,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn toast_message(title: &str, body: &str) -> String {
+    if title.is_empty() || title == "DeepWork" {
+        body.to_string()
+    } else if body.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} — {body}")
+    }
+}
+
+fn build_notification(title: &str, body: &str, urgency: NotificationUrgency) -> gio::Notification {
     let n = gio::Notification::new(title);
     n.set_body(Some(body));
     n.set_icon(&gio::ThemedIcon::new(APP_ID));
-    app.send_notification(Some(id), &n);
-}
-
-fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
-    for ev in events {
-        if matches!(
-            ev.kind.as_str(),
-            "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock"
-        ) {
-            // One id per kind so repeated "app blocked" messages replace each other.
-            send(app, &format!("deepwork-{}", ev.kind), &ev.title, &ev.body);
-        }
-    }
+    n.set_default_action("app.show");
+    n.set_priority(notification_priority(urgency));
+    n
 }
 
 /// Everything the app-level callbacks share.
@@ -92,23 +115,55 @@ impl App {
         ctx
     }
 
+    fn send(&self, id: &str, title: &str, body: &str, urgency: NotificationUrgency) {
+        #[cfg(windows)]
+        {
+            if crate::platform::tray::notify(title, body, urgency) {
+                return;
+            }
+            if urgency.is_urgent() {
+                let ctx = self.show(None);
+                ctx.toast(&toast_message(title, body));
+                return;
+            }
+        }
+        let n = build_notification(title, body, urgency);
+        self.app.send_notification(Some(id), &n);
+    }
+
+    fn notify(&self, events: Vec<deepwork_core::protocol::Event>) {
+        for ev in events {
+            if let Some(urgency) = event_urgency(&ev.kind) {
+                let id = notification_id(&ev);
+                self.send(&id, &ev.title, &ev.body, urgency);
+            }
+        }
+    }
+
     /// Run a daemon request from the tray on the background worker; errors
     /// become desktop notifications.
     fn report<T: Send + 'static>(
-        &self,
+        self: &Rc<Self>,
         op: impl FnOnce(&deepwork_core::client::Client) -> deepwork_core::client::Result<T>
         + Send
         + 'static,
     ) {
-        let app = self.app.clone();
+        let app = Rc::downgrade(self);
         self.store.run_and_refresh(op, move |r| {
-            if let Err(e) = r {
-                send(&app, "deepwork-error", "DeepWork", &e.to_string());
+            if let Err(e) = r
+                && let Some(app) = app.upgrade()
+            {
+                app.send(
+                    "deepwork-error",
+                    "DeepWork",
+                    &e.to_string(),
+                    NotificationUrgency::Error,
+                );
             }
         });
     }
 
-    fn handle(&self, action: Action) {
+    fn handle(self: &Rc<Self>, action: Action) {
         let with_block = |id: &str, f: &dyn Fn(&Rc<Ctx>, &deepwork_core::protocol::BlockStatus)| {
             if let Some(b) = self.store.block(id) {
                 f(&self.show(Some("focus")), &b);
@@ -212,6 +267,16 @@ fn main() -> glib::ExitCode {
                 std::mem::forget(gapp.hold());
             }
 
+            let show = {
+                let app = Rc::downgrade(&app);
+                gio::ActionEntry::builder("show")
+                    .activate(move |_: &adw::Application, _, _| {
+                        if let Some(app) = app.upgrade() {
+                            app.show(None);
+                        }
+                    })
+                    .build()
+            };
             let about = gio::ActionEntry::builder("about")
                 .activate(|gapp: &adw::Application, _, _| {
                     let dialog = adw::AboutDialog::builder()
@@ -234,7 +299,7 @@ fn main() -> glib::ExitCode {
             let quit = gio::ActionEntry::builder("quit")
                 .activate(|gapp: &adw::Application, _, _| gapp.quit())
                 .build();
-            gapp.add_action_entries([about, quit]);
+            gapp.add_action_entries([show, about, quit]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
 
@@ -270,10 +335,10 @@ fn main() -> glib::ExitCode {
                 }
             }
 
-            let weak_app = gapp.downgrade();
+            let weak_app = Rc::downgrade(&app);
             store.poll_in_background(move |events| {
-                if let Some(gapp) = weak_app.upgrade() {
-                    notify(&gapp, events);
+                if let Some(app) = weak_app.upgrade() {
+                    app.notify(events);
                 }
             });
         });
@@ -291,4 +356,118 @@ fn main() -> glib::ExitCode {
 
     // GTK doesn't know our flags; keep only the program name.
     adw_app.run_with_args(&["deepwork"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepwork_core::protocol::Event;
+
+    fn event(seq: u64, kind: &str) -> Event {
+        Event {
+            seq,
+            ts: 1_700_000_000.0,
+            kind: kind.into(),
+            title: "Title".into(),
+            body: "Body".into(),
+        }
+    }
+
+    #[test]
+    fn event_urgency_allowlist_and_levels() {
+        assert_eq!(
+            event_urgency("hardcore_break"),
+            Some(NotificationUrgency::Warning)
+        );
+        assert!(NotificationUrgency::Warning.is_urgent());
+        assert!(NotificationUrgency::Error.is_urgent());
+        assert!(!NotificationUrgency::Info.is_urgent());
+
+        for kind in [
+            "app_blocked",
+            "block_started",
+            "block_ended",
+            "break_started",
+            "break_ended",
+            "frozen",
+            "thawed",
+            "clock",
+        ] {
+            assert_eq!(
+                event_urgency(kind),
+                Some(NotificationUrgency::Info),
+                "expected Info for {kind}"
+            );
+        }
+        assert_eq!(event_urgency("unknown"), None);
+    }
+
+    #[test]
+    fn notification_id_is_unique_for_lifecycle_and_shared_for_app_blocked() {
+        assert_eq!(
+            notification_id(&event(1, "block_started")),
+            "deepwork-block_started-1"
+        );
+        assert_eq!(
+            notification_id(&event(2, "block_started")),
+            "deepwork-block_started-2"
+        );
+        assert_eq!(
+            notification_id(&event(3, "break_started")),
+            "deepwork-break_started-3"
+        );
+        assert_eq!(
+            notification_id(&event(4, "break_ended")),
+            "deepwork-break_ended-4"
+        );
+        assert_eq!(
+            notification_id(&event(5, "hardcore_break")),
+            "deepwork-hardcore_break-5"
+        );
+        assert_eq!(
+            notification_id(&event(10, "app_blocked")),
+            "deepwork-app_blocked"
+        );
+        assert_eq!(
+            notification_id(&event(11, "app_blocked")),
+            "deepwork-app_blocked"
+        );
+    }
+
+    #[test]
+    fn notification_priority_and_build() {
+        assert_eq!(
+            notification_priority(NotificationUrgency::Info),
+            gio::NotificationPriority::Normal
+        );
+        assert_eq!(
+            notification_priority(NotificationUrgency::Warning),
+            gio::NotificationPriority::Urgent
+        );
+        assert_eq!(
+            notification_priority(NotificationUrgency::Error),
+            gio::NotificationPriority::High
+        );
+        // Verify constructing gio::Notification with default action & priority works headlessly.
+        let _ = build_notification("Title", "Body", NotificationUrgency::Info);
+        let _ = build_notification("Hardcore", "Recovery window", NotificationUrgency::Warning);
+        let _ = build_notification("DeepWork", "Error", NotificationUrgency::Error);
+    }
+
+    #[test]
+    fn toast_message_formats_errors_and_alerts() {
+        assert_eq!(
+            toast_message("DeepWork", "Block is locked"),
+            "Block is locked"
+        );
+        assert_eq!(toast_message("", "Block is locked"), "Block is locked");
+        assert_eq!(toast_message("Headline", ""), "Headline");
+        assert_eq!(
+            toast_message(
+                "Administrator rights are back for an hour",
+                "Hardcore mode resumes after 15:00."
+            ),
+            "Administrator rights are back for an hour — Hardcore mode resumes after 15:00."
+        );
+    }
 }

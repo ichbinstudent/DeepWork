@@ -124,6 +124,8 @@ pub struct Daemon {
     events: VecDeque<Event>,
     next_seq: u64,
     was_enforcing: HashSet<String>,
+    was_active: HashSet<String>,
+    was_on_break: HashSet<String>,
     was_locked: HashSet<String>,
     was_frozen: bool,
     was_hardcore: bool,
@@ -216,6 +218,8 @@ impl Daemon {
             events: VecDeque::new(),
             next_seq: 1,
             was_enforcing: HashSet::new(),
+            was_active: HashSet::new(),
+            was_on_break: HashSet::new(),
             was_locked: HashSet::new(),
             was_frozen: false,
             was_hardcore: false,
@@ -402,7 +406,16 @@ impl Daemon {
     }
 
     fn build_plan(&mut self, now: f64) -> Arc<Plan> {
+        enum Transition {
+            BlockStarted(String),
+            BlockEnded(String),
+            BreakStarted(String, Option<f64>),
+            BreakEnded(String),
+        }
+
         let mut enforcing_now = HashSet::new();
+        let mut active_now = HashSet::new();
+        let mut on_break_now = HashSet::new();
         let mut locked_now = HashSet::new();
         let mut transitions = Vec::new();
         let mut hardcore_wanted: f64 = 0.0;
@@ -415,30 +428,65 @@ impl Daemon {
             if b.locked(now, &self.boot_id) {
                 locked_now.insert(b.id.clone());
             }
-            if b.enforcing(now) {
-                enforcing_now.insert(b.id.clone());
-                if !self.was_enforcing.contains(&b.id) {
-                    transitions.push((true, b.config.name.clone()));
+            let in_window = b.in_window(now);
+            let on_break = in_window && b.on_break(now);
+            let was_active = self.was_active.contains(&b.id);
+            let was_on_break = self.was_on_break.contains(&b.id);
+            if in_window {
+                active_now.insert(b.id.clone());
+                if on_break {
+                    on_break_now.insert(b.id.clone());
+                    if !was_active || !was_on_break {
+                        transitions.push(Transition::BreakStarted(
+                            b.config.name.clone(),
+                            break_resume_time(b, now),
+                        ));
+                    }
+                } else {
+                    enforcing_now.insert(b.id.clone());
+                    if !was_active {
+                        transitions.push(Transition::BlockStarted(b.config.name.clone()));
+                    } else if was_on_break {
+                        transitions.push(Transition::BreakEnded(b.config.name.clone()));
+                    }
                 }
-            } else if self.was_enforcing.contains(&b.id) {
-                transitions.push((false, b.config.name.clone()));
+            } else if was_active {
+                transitions.push(Transition::BlockEnded(b.config.name.clone()));
             }
         }
-        for (started, name) in transitions {
-            if started {
-                self.push_event(
-                    now,
-                    "block_started",
-                    format!("{name} is on"),
-                    "Time to focus.".into(),
-                );
-            } else {
-                self.push_event(
-                    now,
-                    "block_ended",
-                    format!("{name} is off"),
-                    "Distractions are unblocked.".into(),
-                );
+        for t in transitions {
+            match t {
+                Transition::BlockStarted(name) => {
+                    self.push_event(
+                        now,
+                        "block_started",
+                        format!("{name} is on"),
+                        "Time to focus.".into(),
+                    );
+                }
+                Transition::BlockEnded(name) => {
+                    self.push_event(
+                        now,
+                        "block_ended",
+                        format!("{name} is off"),
+                        "Distractions are unblocked.".into(),
+                    );
+                }
+                Transition::BreakStarted(name, resume) => {
+                    let body = match resume {
+                        Some(until) => format!("Blocking resumes at {}.", format_time(until)),
+                        None => "Blocking is paused for a break.".into(),
+                    };
+                    self.push_event(now, "break_started", format!("{name} is on a break"), body);
+                }
+                Transition::BreakEnded(name) => {
+                    self.push_event(
+                        now,
+                        "break_ended",
+                        format!("{name} resumed"),
+                        "Break is over. Time to focus.".into(),
+                    );
+                }
             }
         }
 
@@ -462,6 +510,8 @@ impl Daemon {
             });
 
         self.was_enforcing = enforcing_now;
+        self.was_active = active_now;
+        self.was_on_break = on_break_now;
         self.was_locked = locked_now;
         self.was_frozen = frozen;
 
@@ -1732,6 +1782,18 @@ impl Daemon {
             "Your computer will stay locked until the timer ends.".into(),
         );
         Ok(())
+    }
+}
+
+/// When a block currently on a manual or pomodoro break is scheduled to resume.
+fn break_resume_time(b: &Block, now: f64) -> Option<f64> {
+    let manual = b.paused(now).then_some(b.rt.pause_until);
+    let pomodoro = b
+        .pomodoro(now)
+        .and_then(|(on_break, left)| on_break.then_some(now + left));
+    match (manual, pomodoro) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     }
 }
 
