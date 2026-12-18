@@ -143,7 +143,7 @@ fn unlock_prompt_selects_password_or_random_text() {
     pw.lock_reason = Some(LockKind::Password);
     assert_eq!(
         unlock_prompt(&pw, ""),
-        UnlockPrompt::Password("Password to unlock “Work”: ".into())
+        UnlockPrompt::Masked("Password to unlock “Work”: ".into())
     );
 
     let mut pw_fallback = sample_block("b2", "Focus");
@@ -152,7 +152,7 @@ fn unlock_prompt_selects_password_or_random_text() {
     pw_fallback.lock_reason = None;
     assert_eq!(
         unlock_prompt(&pw_fallback, ""),
-        UnlockPrompt::Password("Password to unlock “Focus”: ".into())
+        UnlockPrompt::Masked("Password to unlock “Focus”: ".into())
     );
 
     let mut rand = sample_block("b3", "Social");
@@ -161,7 +161,7 @@ fn unlock_prompt_selects_password_or_random_text() {
     rand.lock_reason = Some(LockKind::Random);
     assert_eq!(
         unlock_prompt(&rand, "abc-123"),
-        UnlockPrompt::RandomText("Type this text to unlock “Social”:\n\nabc-123\n".into())
+        UnlockPrompt::Visible("Type this text to unlock “Social”:\n\nabc-123\n".into())
     );
 }
 

@@ -204,8 +204,8 @@ fn format_start_message(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UnlockPrompt {
-    Password(String),
-    RandomText(String),
+    Masked(String),
+    Visible(String),
 }
 
 fn unlock_prompt(block: &BlockStatus, challenge: &str) -> UnlockPrompt {
@@ -214,9 +214,9 @@ fn unlock_prompt(block: &BlockStatus, challenge: &str) -> UnlockPrompt {
         .filter(|&k| k != LockKind::None)
         .unwrap_or(block.config.lock);
     if lock == LockKind::Password {
-        UnlockPrompt::Password(format!("Password to unlock “{}”: ", block.config.name))
+        UnlockPrompt::Masked(format!("Password to unlock “{}”: ", block.config.name))
     } else {
-        UnlockPrompt::RandomText(format!(
+        UnlockPrompt::Visible(format!(
             "Type this text to unlock “{}”:\n\n{challenge}\n",
             block.config.name
         ))
@@ -321,7 +321,7 @@ impl EchoGuard {
     }
 }
 
-fn read_password_line(prompt: &str) -> std::io::Result<String> {
+fn read_masked_line(prompt: &str) -> std::io::Result<String> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let guard = EchoGuard::disable();
@@ -410,10 +410,10 @@ fn main() {
             let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
             let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
             let answer = match unlock_prompt(b, &text) {
-                UnlockPrompt::Password(prompt) => {
-                    read_password_line(&prompt).unwrap_or_else(|e| fail(&e))
+                UnlockPrompt::Masked(prompt) => {
+                    read_masked_line(&prompt).unwrap_or_else(|e| fail(&e))
                 }
-                UnlockPrompt::RandomText(prompt) => {
+                UnlockPrompt::Visible(prompt) => {
                     println!("{prompt}");
                     let mut answer = String::new();
                     std::io::stdin()
