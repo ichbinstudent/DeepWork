@@ -287,7 +287,12 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             if b.undo_grace_until > now {
                 sub.push(Item::new("Undo start", Action::Stop(b.id.clone())));
             } else if !b.locked {
-                sub.push(Item::new("Stop", Action::Stop(b.id.clone())));
+                let label = if b.config.lock == LockKind::None {
+                    "Stop…"
+                } else {
+                    "Stop"
+                };
+                sub.push(Item::new(label, Action::Stop(b.id.clone())));
             } else if !b.protected
                 && matches!(
                     b.config.lock,

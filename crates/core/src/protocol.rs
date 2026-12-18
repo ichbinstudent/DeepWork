@@ -57,6 +57,9 @@ pub enum Request {
     StopBlock {
         id: String,
     },
+    CancelExit {
+        id: String,
+    },
     UnlockChallenge {
         id: String,
     },
@@ -89,6 +92,7 @@ pub enum Request {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     Locked,
+    Cooldown,
     Unsupported,
     InvalidInput,
     NotFound,
@@ -178,6 +182,8 @@ pub struct BlockStatus {
     /// End of the short undo grace window for a newly started Strict/Hardcore
     /// session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
+    /// Pending exit cooldown deadline for an active unlocked block (0 = none).
+    pub exit_cooldown_until: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

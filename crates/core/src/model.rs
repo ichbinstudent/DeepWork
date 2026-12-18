@@ -257,6 +257,12 @@ pub const STRICT_UNDO_GRACE: f64 = 60.0;
 pub const MAX_PROTECT_DAYS: u32 = 90;
 /// Maximum horizon (seconds) for `protect_until` dates.
 pub const MAX_PROTECT_SECONDS: f64 = MAX_PROTECT_DAYS as f64 * DAY;
+/// Daemon-enforced cooldown before stopping or deleting an active unlocked
+/// (`LockKind::None`) block.
+pub const EXIT_COOLDOWN_SECONDS: f64 = 30.0;
+/// How long a completed exit cooldown stays ready before a fresh cooldown is
+/// required.
+pub const EXIT_COOLDOWN_GRACE: f64 = 5.0 * 60.0;
 
 /// User-editable settings of a block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -273,6 +279,7 @@ pub struct BlockConfig {
     /// `[start, end)` ranges in minutes of the week, Monday 00:00 = 0.
     pub schedule: Vec<[u32; 2]>,
     pub schedule_enabled: bool,
+    #[serde(default)]
     pub lock: LockKind,
     pub random_length: u32,
     /// Minutes to wait before a [`LockKind::Cooldown`] unlock can be confirmed.
@@ -298,7 +305,7 @@ impl Default for BlockConfig {
             lists: vec![],
             schedule: vec![],
             schedule_enabled: false,
-            lock: LockKind::None,
+            lock: LockKind::Random,
             random_length: 32,
             cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
             allowance_minutes: 0,
@@ -430,6 +437,8 @@ pub struct BlockRuntime {
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
+    /// Pending exit cooldown deadline for an active `LockKind::None` block (0 = none).
+    pub exit_cooldown_until: f64,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
     pub allowance_used: BTreeMap<String, f64>,
 }

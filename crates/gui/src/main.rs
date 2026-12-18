@@ -139,7 +139,14 @@ impl App {
                     self.report(move |c| c.start_block(&id, m));
                 }
             }
-            Action::Stop(id) => self.report(move |c| c.stop_block(&id)),
+            Action::Stop(id) => with_block(&id, &|ctx, b| {
+                if b.config.lock == deepwork_core::model::LockKind::None {
+                    dialogs::confirm_stop(ctx, b);
+                } else {
+                    let id = b.id.clone();
+                    ctx.act(move |c| c.stop_block(&id), |_| {});
+                }
+            }),
             Action::EndBreak(id) => self.report(move |c| c.end_break(&id)),
             Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b)),
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
