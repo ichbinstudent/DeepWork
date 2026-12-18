@@ -3,12 +3,14 @@
 // No console window behind the app on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod a11y;
 mod apps;
 mod dialogs;
 mod editor;
 mod pages;
 mod platform;
 mod store;
+mod theme;
 mod util;
 mod widgets;
 mod window;
@@ -89,16 +91,23 @@ impl App {
         ctx
     }
 
-    /// Run a daemon request from the tray; errors become notifications.
-    fn report<T>(&self, r: deepwork_core::client::Result<T>) {
-        if let Err(e) = r {
-            send(&self.app, "deepwork-error", "DeepWork", &e.to_string());
-        }
-        self.store.refresh();
+    /// Run a daemon request from the tray on the background worker; errors
+    /// become desktop notifications.
+    fn report<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&deepwork_core::client::Client) -> deepwork_core::client::Result<T>
+        + Send
+        + 'static,
+    ) {
+        let app = self.app.clone();
+        self.store.run_and_refresh(op, move |r| {
+            if let Err(e) = r {
+                send(&app, "deepwork-error", "DeepWork", &e.to_string());
+            }
+        });
     }
 
     fn handle(&self, action: Action) {
-        let client = &self.store.client;
         let with_block = |id: &str, f: &dyn Fn(&Rc<Ctx>, &deepwork_core::protocol::BlockStatus)| {
             if let Some(b) = self.store.block(id) {
                 f(&self.show(Some("focus")), &b);
@@ -108,17 +117,17 @@ impl App {
             Action::Open(page) => {
                 self.show(page);
             }
-            Action::Start(id, m) => self.report(client.start_block(&id, m)),
+            Action::Start(id, m) => self.report(move |c| c.start_block(&id, m)),
             Action::AddTime(id, m) => {
                 let m = self
                     .store
                     .block(&id)
                     .map(|b| dialogs::effective_minutes(&b, m))
                     .unwrap_or(m);
-                self.report(client.start_block(&id, m));
+                self.report(move |c| c.start_block(&id, m));
             }
-            Action::Stop(id) => self.report(client.stop_block(&id)),
-            Action::EndBreak(id) => self.report(client.end_break(&id)),
+            Action::Stop(id) => self.report(move |c| c.stop_block(&id)),
+            Action::EndBreak(id) => self.report(move |c| c.end_break(&id)),
             Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b)),
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
             Action::Break(id) => with_block(&id, &|ctx, b| dialogs::take_break(ctx, b)),
@@ -167,7 +176,6 @@ fn main() -> glib::ExitCode {
     platform::windows::set_app_id();
     #[cfg(windows)]
     platform::windows::fine_timer();
-    #[cfg(windows)]
     platform::apps::preload();
     // One copy per user: a second one shows the first one's window instead.
     #[cfg(windows)]

@@ -228,3 +228,370 @@ fn allow_only_closes_every_other_app() {
     k.enforce(&rules);
     assert_eq!(*log.lock().unwrap(), vec![(50, false)]);
 }
+
+#[test]
+fn compiled_block_rules_match_all_rule_kinds() {
+    let processes = vec![
+        // Name + .exe stripping via comm
+        Proc {
+            pid: 10,
+            comm: "Discord.exe".into(),
+            exe: "/opt/other/bin".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Name matched via argv0 basename only
+        Proc {
+            pid: 11,
+            comm: "wrapper".into(),
+            exe: "/usr/bin/wrapper".into(),
+            argv0: "/opt/apps/Spotify.EXE".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // app_id match (exact lowercase, no .exe stripping)
+        Proc {
+            pid: 12,
+            comm: "electron".into(),
+            exe: "/usr/lib/electron/electron".into(),
+            app_id: Some("com.slack.Slack".into()),
+            start_time: 1,
+            ..Default::default()
+        },
+        // app_id must NOT match if .exe would need to be stripped
+        Proc {
+            pid: 13,
+            comm: "other".into(),
+            exe: "/usr/bin/other".into(),
+            app_id: Some("notepad.exe".into()),
+            start_time: 1,
+            ..Default::default()
+        },
+        // 15-byte truncated Linux comm
+        Proc {
+            pid: 14,
+            comm: "steamwebhelper_".into(),
+            exe: "/usr/bin/helper".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Multi-byte UTF-8 rule name where byte 15 is inside a char (must not panic)
+        Proc {
+            pid: 15,
+            comm: "aaaaaaaaaaaaaaé".into(),
+            exe: "/usr/bin/utf8app".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Case-sensitive POSIX path (matches exe)
+        Proc {
+            pid: 16,
+            comm: "bin".into(),
+            exe: "/opt/Games/Launcher".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Wrong case for POSIX path on non-macOS
+        Proc {
+            pid: 17,
+            comm: "bin".into(),
+            exe: "/opt/games/launcher".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Case-insensitive Windows path (matches argv0)
+        Proc {
+            pid: 18,
+            comm: "bin".into(),
+            exe: "/usr/bin/wine".into(),
+            argv0: r"c:\Program Files\Game\Play.EXE".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // cmd: needle match
+        Proc {
+            pid: 19,
+            comm: "java".into(),
+            exe: "/usr/bin/java".into(),
+            cmdline: "/usr/bin/java -jar Net.Minecraft.Client.jar".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Unmatched process (empty cmd: must not match)
+        Proc {
+            pid: 20,
+            comm: "editor".into(),
+            exe: "/usr/bin/editor".into(),
+            cmdline: "/usr/bin/editor notes.txt".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+    ];
+
+    let rules = AppRules {
+        block: vec![
+            ("discord".into(), "Chat".into()),
+            ("spotify".into(), "Music".into()),
+            ("COM.SLACK.SLACK".into(), "Work".into()),
+            ("notepad".into(), "Notes".into()),
+            ("steamwebhelper_long".into(), "Games".into()),
+            ("aaaaaaaaaaaaaaé".into(), "Utf8".into()),
+            ("/opt/Games/Launcher".into(), "PosixPath".into()),
+            (r"C:\Program Files\Game\play.exe".into(), "WinPath".into()),
+            ("cmd:".into(), "EmptyCmd".into()),
+            ("cmd:net.minecraft.client".into(), "Minecraft".into()),
+        ],
+        ..Default::default()
+    };
+
+    // Verify compiled matching matches linear matches() for every process.
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(processes.clone(), log.clone())));
+    let reported = k.enforce(&rules);
+    let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+
+    let expected_closed: Vec<u32> = processes
+        .iter()
+        .filter(|p| rules.block.iter().any(|(r, _)| matches(r, p)))
+        .map(|p| p.pid)
+        .collect();
+    assert_eq!(closed, expected_closed);
+    if cfg!(target_os = "macos") {
+        assert_eq!(closed, vec![10, 11, 12, 14, 15, 16, 17, 18, 19]);
+    } else {
+        assert_eq!(closed, vec![10, 11, 12, 14, 15, 16, 18, 19]);
+    }
+    assert!(reported.contains(&("discord".into(), "Chat".into())));
+    assert!(reported.contains(&("SLACK".into(), "Work".into())));
+    assert!(reported.contains(&("Launcher".into(), "PosixPath".into())));
+    assert!(reported.contains(&("play.exe".into(), "WinPath".into())));
+    assert!(reported.contains(&("java (net.minecraft.client)".into(), "Minecraft".into())));
+}
+
+#[test]
+fn overlapping_block_rules_preserve_first_match_precedence() {
+    // Process matches: cmd: rule (idx 0), name rule (idx 1), truncated comm (idx 2),
+    // app_id (idx 3), path (idx 4).
+    let p_cmd_first = Proc {
+        pid: 100,
+        comm: "steamwebhelper_".into(),
+        exe: "/opt/steam/steamwebhelper".into(),
+        argv0: "/opt/steam/steamwebhelper".into(),
+        cmdline: "/opt/steam/steamwebhelper --special-flag".into(),
+        app_id: Some("com.valvesoftware.Steam".into()),
+        start_time: 1,
+        ..Default::default()
+    };
+    let rules_cmd_first = AppRules {
+        block: vec![
+            ("cmd:special-flag".into(), "FirstCmd".into()),
+            ("steamwebhelper".into(), "SecondName".into()),
+            ("steamwebhelper_long".into(), "ThirdTrunc".into()),
+            ("com.valvesoftware.steam".into(), "FourthAppId".into()),
+            ("/opt/steam/steamwebhelper".into(), "FifthPath".into()),
+        ],
+        ..Default::default()
+    };
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(vec![p_cmd_first.clone()], log)));
+    assert_eq!(
+        k.enforce(&rules_cmd_first),
+        vec![("steamwebhelper_ (special-flag)".into(), "FirstCmd".into())]
+    );
+
+    // Reverse order: path (idx 0) beats app_id (idx 1), truncated comm (idx 2),
+    // duplicate name (idx 3 & 4), and cmd: (idx 5).
+    let rules_path_first = AppRules {
+        block: vec![
+            ("/opt/steam/steamwebhelper".into(), "FirstPath".into()),
+            ("com.valvesoftware.steam".into(), "SecondAppId".into()),
+            ("steamwebhelper_long".into(), "ThirdTrunc".into()),
+            ("steamwebhelper.exe".into(), "FourthExe".into()),
+            ("steamwebhelper".into(), "FifthName".into()),
+            ("cmd:special-flag".into(), "SixthCmd".into()),
+        ],
+        ..Default::default()
+    };
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(vec![p_cmd_first], log)));
+    assert_eq!(
+        k.enforce(&rules_path_first),
+        vec![("steamwebhelper".into(), "FirstPath".into())]
+    );
+
+    // Duplicate normalized name rules keep the first entry's block and display name.
+    let p_dup = Proc {
+        pid: 101,
+        comm: "steam".into(),
+        exe: "/usr/bin/steam".into(),
+        start_time: 1,
+        ..Default::default()
+    };
+    let rules_dup = AppRules {
+        block: vec![
+            ("Steam.exe".into(), "FirstBlock".into()),
+            ("steam".into(), "SecondBlock".into()),
+        ],
+        ..Default::default()
+    };
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(vec![p_dup], log)));
+    assert_eq!(
+        k.enforce(&rules_dup),
+        vec![("Steam.exe".into(), "FirstBlock".into())]
+    );
+}
+
+#[test]
+fn compiled_allow_only_rules_and_spoofing_protection() {
+    let unit = |name: &str, pid: u32| Some(format!("app-gnome-{name}-{pid}.scope"));
+    let processes = vec![
+        // Allowed via exe basename (.exe stripped)
+        Proc {
+            pid: 10,
+            ppid: 1,
+            comm: "renamed".into(),
+            exe: "/opt/notes/Notes.exe".into(),
+            app_unit: unit("notes", 10),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Allowed via app_id
+        Proc {
+            pid: 11,
+            ppid: 1,
+            comm: "electron".into(),
+            exe: "/usr/lib/electron/electron".into(),
+            app_id: Some("md.obsidian.Obsidian".into()),
+            app_unit: unit("obsidian", 11),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Allowed via exact POSIX exe path
+        Proc {
+            pid: 12,
+            ppid: 1,
+            comm: "tool".into(),
+            exe: "/opt/work/CustomTool".into(),
+            app_unit: unit("tool", 12),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Allowed via case-insensitive Windows exe path
+        Proc {
+            pid: 13,
+            ppid: 1,
+            comm: "winapp".into(),
+            exe: r"c:\Work\Allowed.exe".into(),
+            app_unit: unit("winapp", 13),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Allowed via cmd: needle
+        Proc {
+            pid: 14,
+            ppid: 1,
+            comm: "python3".into(),
+            exe: "/usr/bin/python3".into(),
+            cmdline: "/usr/bin/python3 /opt/work/StudyApp.py".into(),
+            app_unit: unit("study", 14),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Spoofed comm + argv0 path must NOT be spared
+        Proc {
+            pid: 15,
+            ppid: 1,
+            comm: "notes".into(),
+            exe: "/usr/bin/game".into(),
+            argv0: "/opt/work/CustomTool".into(),
+            app_unit: unit("game", 15),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Spoofed argv0 basename must NOT be spared
+        Proc {
+            pid: 16,
+            ppid: 1,
+            comm: "game2".into(),
+            exe: "/usr/bin/game2".into(),
+            argv0: "/opt/notes/Notes.exe".into(),
+            app_unit: unit("game2", 16),
+            start_time: 1,
+            ..Default::default()
+        },
+    ];
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(processes, log.clone())));
+    let rules = AppRules {
+        allow_only: vec![(
+            vec![
+                "notes".into(),
+                "MD.OBSIDIAN.OBSIDIAN".into(),
+                "/opt/work/CustomTool".into(),
+                r"C:\WORK\ALLOWED.EXE".into(),
+                "cmd:studyapp.py".into(),
+                "cmd:".into(),
+            ],
+            "Focus".into(),
+        )],
+        ..Default::default()
+    };
+    k.enforce(&rules);
+    let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+    assert_eq!(closed, vec![15, 16]);
+}
+
+#[test]
+fn killer_caches_recompiles_and_clears_compiled_rules() {
+    let processes = vec![
+        Proc {
+            pid: 10,
+            comm: "steam".into(),
+            exe: "/usr/bin/steam".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        Proc {
+            pid: 11,
+            comm: "discord".into(),
+            exe: "/usr/bin/discord".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+    ];
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(processes, log.clone())));
+
+    let rules_a = AppRules {
+        block: vec![("steam".into(), "Games".into())],
+        ..Default::default()
+    };
+    assert!(k.cached_rules.is_none());
+    let r1 = k.enforce(&rules_a);
+    assert_eq!(r1, vec![("steam".into(), "Games".into())]);
+    assert!(k.cached_rules.is_some());
+
+    // Calling again with equal rules reuses cache and does not re-report.
+    let ptr_before = std::ptr::from_ref(&k.cached_rules.as_ref().unwrap().1);
+    let r2 = k.enforce(&rules_a);
+    assert!(r2.is_empty());
+    let ptr_after = std::ptr::from_ref(&k.cached_rules.as_ref().unwrap().1);
+    assert_eq!(ptr_before, ptr_after);
+
+    // Changing rules recompiles and blocks the newly targeted app.
+    let rules_b = AppRules {
+        block: vec![("discord".into(), "Chat".into())],
+        ..Default::default()
+    };
+    let r3 = k.enforce(&rules_b);
+    assert_eq!(r3, vec![("discord".into(), "Chat".into())]);
+    assert_eq!(k.cached_rules.as_ref().unwrap().0, rules_b);
+
+    // Empty rules clears cached_rules and pending.
+    let r4 = k.enforce(&AppRules::default());
+    assert!(r4.is_empty());
+    assert!(k.cached_rules.is_none());
+    assert!(k.pending.is_empty());
+}

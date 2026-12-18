@@ -1,20 +1,25 @@
 use super::*;
 
-/// Minimal but well-formed ClientHello with an SNI extension.
-pub fn client_hello(sni: &str) -> Vec<u8> {
-    let mut ext = Vec::new();
-    // some unrelated extension first (supported_groups)
-    ext.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+fn sni_extension(sni: &str) -> Vec<u8> {
     let name = sni.as_bytes();
     let mut sn = Vec::new();
     sn.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
     sn.push(0);
     sn.extend_from_slice(&(name.len() as u16).to_be_bytes());
     sn.extend_from_slice(name);
+    let mut ext = Vec::new();
     ext.extend_from_slice(&[0x00, 0x00]);
     ext.extend_from_slice(&(sn.len() as u16).to_be_bytes());
     ext.extend_from_slice(&sn);
+    ext
+}
 
+fn ech_extension() -> Vec<u8> {
+    // Extension type 0xfe0d (encrypted_client_hello) with minimal payload.
+    vec![0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03]
+}
+
+fn client_hello_with_extensions(ext: &[u8]) -> Vec<u8> {
     let mut body = vec![0x03, 0x03];
     body.extend_from_slice(&[7u8; 32]);
     body.push(32);
@@ -22,7 +27,7 @@ pub fn client_hello(sni: &str) -> Vec<u8> {
     body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
     body.extend_from_slice(&[0x01, 0x00]);
     body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext);
+    body.extend_from_slice(ext);
 
     let mut hs = vec![0x01];
     hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
@@ -33,12 +38,84 @@ pub fn client_hello(sni: &str) -> Vec<u8> {
     rec
 }
 
+/// Minimal but well-formed ClientHello with an SNI extension.
+pub fn client_hello(sni: &str) -> Vec<u8> {
+    let mut ext = Vec::new();
+    // some unrelated extension first (supported_groups)
+    ext.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+    ext.extend_from_slice(&sni_extension(sni));
+    client_hello_with_extensions(&ext)
+}
+
+/// Well-formed ClientHello with an SNI extension and an ECH (`0xfe0d`)
+/// extension placed either before or after `server_name`.
+pub fn client_hello_with_ech(sni: &str, ech_before_sni: bool) -> Vec<u8> {
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+    if ech_before_sni {
+        ext.extend_from_slice(&ech_extension());
+        ext.extend_from_slice(&sni_extension(sni));
+    } else {
+        ext.extend_from_slice(&sni_extension(sni));
+        ext.extend_from_slice(&ech_extension());
+    }
+    client_hello_with_extensions(&ext)
+}
+
 #[test]
 fn reads_sni() {
     let hello = client_hello("Www.Reddit.com");
-    let (raw, sni) = read_client_hello(&mut hello.as_slice()).unwrap();
+    let (raw, info) = read_client_hello(&mut hello.as_slice()).unwrap();
     assert_eq!(raw, hello);
-    assert_eq!(sni.as_deref(), Some("www.reddit.com"));
+    assert_eq!(info.sni.as_deref(), Some("www.reddit.com"));
+    assert!(!info.has_ech);
+}
+
+#[test]
+fn detects_ech_before_and_after_sni() {
+    for ech_before_sni in [true, false] {
+        let hello = client_hello_with_ech("cloudflare-ech.com", ech_before_sni);
+        let (raw, info) = read_client_hello(&mut hello.as_slice()).unwrap();
+        assert_eq!(raw, hello);
+        assert_eq!(
+            info,
+            ClientHelloInfo {
+                sni: Some("cloudflare-ech.com".into()),
+                has_ech: true,
+            },
+            "ech_before_sni={ech_before_sni}"
+        );
+    }
+}
+
+#[test]
+fn truncated_extensions_fail_closed() {
+    // 1. Extension payload length exceeds the extensions block.
+    let mut bad_ext = sni_extension("example.org");
+    bad_ext.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x10, 0x00, 0x01]); // claims 16 bytes, only 2 present
+    let hello = client_hello_with_extensions(&bad_ext);
+    let (_, info) = read_client_hello(&mut hello.as_slice()).unwrap();
+    assert_eq!(info, ClientHelloInfo::default());
+
+    // 2. Trailing incomplete extension header (fewer than 4 bytes).
+    let mut trailing = sni_extension("example.org");
+    trailing.extend_from_slice(&[0xfe, 0x0d]);
+    let hello = client_hello_with_extensions(&trailing);
+    let (_, info) = read_client_hello(&mut hello.as_slice()).unwrap();
+    assert_eq!(info, ClientHelloInfo::default());
+
+    // 3. Extensions block length exceeds the ClientHello handshake message.
+    let mut hs = client_hello("example.org")[5..].to_vec();
+    // Truncate the last 4 bytes of the handshake while keeping the declared ext_len intact.
+    hs.truncate(hs.len() - 4);
+    assert_eq!(parse_client_hello(&hs), ClientHelloInfo::default());
+
+    // 4. Overflowing extension length (0xffff) after SNI.
+    let mut overflow_ext = sni_extension("example.org");
+    overflow_ext.extend_from_slice(&[0x00, 0x0b, 0xff, 0xff, 0x00]);
+    let hello = client_hello_with_extensions(&overflow_ext);
+    let (_, info) = read_client_hello(&mut hello.as_slice()).unwrap();
+    assert_eq!(info, ClientHelloInfo::default());
 }
 
 #[test]
@@ -53,16 +130,20 @@ fn reads_fragmented_hello() {
     two.extend_from_slice(&[0x16, 0x03, 0x01]);
     two.extend_from_slice(&(b.len() as u16).to_be_bytes());
     two.extend_from_slice(b);
-    let (raw, sni) = read_client_hello(&mut two.as_slice()).unwrap();
+    let (raw, info) = read_client_hello(&mut two.as_slice()).unwrap();
     assert_eq!(raw, two);
-    assert_eq!(sni.as_deref(), Some("example.org"));
+    assert_eq!(info.sni.as_deref(), Some("example.org"));
+    assert!(!info.has_ech);
 }
 
 #[test]
 fn garbage_is_not_a_hello() {
-    let (_, sni) = read_client_hello(&mut &b"GET / HTTP/1.1\r\n\r\n"[..]).unwrap();
-    assert_eq!(sni, None);
-    assert_eq!(parse_sni(&[1, 0, 0, 3, 3, 3]), None);
+    let (_, info) = read_client_hello(&mut &b"GET / HTTP/1.1\r\n\r\n"[..]).unwrap();
+    assert_eq!(info, ClientHelloInfo::default());
+    assert_eq!(
+        parse_client_hello(&[1, 0, 0, 3, 3, 3]),
+        ClientHelloInfo::default()
+    );
 }
 
 fn blocked() -> HashSet<String> {
