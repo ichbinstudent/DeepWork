@@ -630,7 +630,7 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
 struct CountingStore(Arc<AtomicUsize>);
 
 impl crate::browser::PolicyStore for CountingStore {
-    fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -697,7 +697,7 @@ struct FlakyStore {
 }
 
 impl crate::browser::PolicyStore for FlakyStore {
-    fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let prev = self
             .fail_remaining

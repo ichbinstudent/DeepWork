@@ -88,6 +88,59 @@ fn locked_website_drafts_keep_original_sites_and_reject_invalid_batches() {
 }
 
 #[test]
+fn website_modes_and_exceptions_enforce_lock_rules() {
+    // Unlocked mode switching preserves separate drafts.
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert!(draft.config.websites.is_empty());
+    draft.add_sites("docs.rs").unwrap();
+    assert!(draft.set_website_mode(WebsiteMode::Block));
+    assert_eq!(draft.config.websites, ["reddit.com"]);
+    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert_eq!(draft.config.websites, ["docs.rs"]);
+
+    // Locked Allow mode: cannot switch mode or add allowed websites, can remove them.
+    let mut locked_allow = BlockDraft::new(
+        BlockConfig {
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(!locked_allow.set_website_mode(WebsiteMode::Block));
+    assert!(!locked_allow.can_add_sites());
+    assert!(locked_allow.add_sites("example.org").is_err());
+    assert_eq!(
+        locked_allow.import_sites(vec!["example.org".into()]),
+        (0, 0)
+    );
+    locked_allow.remove_site("docs.rs");
+    assert_eq!(locked_allow.config.websites, ["rust-lang.org"]);
+
+    // Locked Block mode: cannot switch mode or add exceptions, can remove exceptions.
+    let mut locked_block = BlockDraft::new(
+        BlockConfig {
+            website_mode: WebsiteMode::Block,
+            website_exceptions: vec!["linkedin.com".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(!locked_block.set_website_mode(WebsiteMode::Allow));
+    assert!(!locked_block.can_add_exceptions());
+    assert!(locked_block.add_exceptions("youtube.com").is_err());
+    locked_block.remove_exception("linkedin.com");
+    assert!(locked_block.config.website_exceptions.is_empty());
+}
+
+#[test]
 fn schedule_range_editor_validates_and_normalizes_ranges() {
     let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert!(draft.add_schedule_ranges(&[], 540, 1020).is_err());
