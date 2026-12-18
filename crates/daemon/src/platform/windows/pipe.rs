@@ -2,7 +2,8 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
@@ -18,20 +19,19 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, IsWellKnownSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, WinLocalSystemSid,
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, IsWellKnownSid,
+    PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use deepwork_core::client::is_service_pipe;
 use deepwork_core::windows::{owned_by_admins, sid_string};
@@ -43,6 +43,30 @@ use crate::state::Daemon;
 /// and write (`FILE_GENERIC_READ | FILE_WRITE_DATA`), but not create pipe
 /// instances, so nobody can pose as the service.
 const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012008b;;;AU)";
+
+/// Connections waiting for their first byte so Windows can capture the
+/// client's security context for `ImpersonateNamedPipeClient`.
+const MAX_PENDING: usize = 16;
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the [`MAX_PENDING`]; freed when dropped.
+struct Pending(());
+
+impl Pending {
+    fn take() -> Option<Pending> {
+        if PENDING.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
+            PENDING.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Pending(()))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Refusals not yet read by clients that may not control DeepWork. They
 /// have places of their own, so leaving refusals unread can't use up the
@@ -69,11 +93,68 @@ impl Drop for Refusal {
     }
 }
 
-/// Answer one client, then wait until it has read everything (for a client
-/// that never reads, as long as the process lives) and disconnect.
-fn serve_one(pipe: File, daemon: Arc<RwLock<Daemon>>, caller: Option<Caller>, permitted: bool) {
-    handle_conn(&pipe, &pipe, daemon, caller, permitted);
+/// Reverts named-pipe client impersonation on every exit path and aborts
+/// (fails closed) if `RevertToSelf` fails so the thread can never continue
+/// executing under an untrusted client's security context.
+struct ImpersonationGuard(PhantomData<*const ()>);
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after `ImpersonateNamedPipeClient` succeeds
+        // on the current thread, and `!Send` keeps it on that thread.
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
+/// Authenticate and answer one client, then wait until it has read everything
+/// (for a client that never reads, as long as the process lives) and disconnect.
+fn serve_conn(
+    mut pipe: File,
+    daemon: Arc<RwLock<Daemon>>,
+    allowed: Arc<Option<Vec<UserId>>>,
+    pending: Pending,
+) {
+    // Windows requires reading from a named pipe before
+    // `ImpersonateNamedPipeClient` can capture the client's security context
+    // (otherwise it fails with `ERROR_CANNOT_IMPERSONATE`).
+    let mut first = [0u8; 1];
+    let read_ok = matches!(pipe.read(&mut first), Ok(1));
+    let caller = if read_ok { client(&pipe) } else { None };
+    drop(pending);
+
     let h = pipe.as_raw_handle() as HANDLE;
+    if !read_ok {
+        // SAFETY: `pipe` still owns the handle.
+        unsafe { DisconnectNamedPipe(h) };
+        return;
+    }
+
+    if let Some(caller) = caller.filter(|c| permitted(Some(c), allowed.as_deref())) {
+        let Some(slot) = Slot::take(&caller) else {
+            // SAFETY: `pipe` still owns the handle.
+            unsafe { DisconnectNamedPipe(h) };
+            return;
+        };
+        let _slot = slot;
+        handle_conn(
+            first.as_slice().chain(&pipe),
+            &pipe,
+            daemon,
+            Some(caller),
+            true,
+        );
+    } else {
+        let Some(refusal) = Refusal::take() else {
+            // SAFETY: `pipe` still owns the handle.
+            unsafe { DisconnectNamedPipe(h) };
+            return;
+        };
+        let _refusal = refusal;
+        handle_conn(io::empty(), &pipe, daemon, None, false);
+    }
+
     // SAFETY: `pipe` still owns the handle.
     unsafe {
         FlushFileBuffers(h);
@@ -87,6 +168,7 @@ pub fn serve(
     daemon: Arc<RwLock<Daemon>>,
     allowed: Option<Vec<UserId>>,
 ) -> io::Result<()> {
+    let allowed = Arc::new(allowed);
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let sddl: Vec<u16> = SDDL.encode_utf16().chain([0]).collect();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -164,29 +246,14 @@ pub fn serve(
         if !connected {
             continue;
         }
+        let Some(pending) = Pending::take() else {
+            // SAFETY: `pipe` still owns the handle.
+            unsafe { DisconnectNamedPipe(h) };
+            continue;
+        };
         let daemon = daemon.clone();
-        let caller = client(&pipe);
-        if let Some(caller) = caller.filter(|c| permitted(Some(c), allowed.as_deref())) {
-            let Some(slot) = Slot::take(&caller) else {
-                // SAFETY: `pipe` still owns the handle.
-                unsafe { DisconnectNamedPipe(h) };
-                continue;
-            };
-            std::thread::spawn(move || {
-                let _slot = slot;
-                serve_one(pipe, daemon, Some(caller), true);
-            });
-        } else {
-            let Some(refusal) = Refusal::take() else {
-                // SAFETY: `pipe` still owns the handle.
-                unsafe { DisconnectNamedPipe(h) };
-                continue;
-            };
-            std::thread::spawn(move || {
-                let _refusal = refusal;
-                serve_one(pipe, daemon, None, false);
-            });
-        }
+        let allowed = allowed.clone();
+        std::thread::spawn(move || serve_conn(pipe, daemon, allowed, pending));
     }
 }
 
@@ -204,44 +271,39 @@ fn held_by_admins(path: &Path) -> bool {
         .is_ok_and(|f| owned_by_admins(&f))
 }
 
-/// The caller: an administrator for SYSTEM and elevated administrators,
-/// otherwise their user SID.
+/// The caller: an administrator for SYSTEM and active members of the builtin
+/// Administrators group, otherwise their user SID.
 fn client(pipe: &File) -> Option<Caller> {
-    // SAFETY: plain Win32 calls with valid out pointers; every handle we open
-    // is wrapped in an `OwnedHandle` so it gets closed.
-    unsafe {
-        let mut pid = 0u32;
-        if GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) == 0 {
+    // SAFETY: plain Win32 calls with valid handles and out pointers;
+    // impersonation is reverted by `ImpersonationGuard` on every exit path,
+    // and the opened token handle is wrapped in `OwnedHandle`.
+    let token = unsafe {
+        if ImpersonateNamedPipeClient(pipe.as_raw_handle() as HANDLE) == 0 {
             return None;
         }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let process = OwnedHandle::from_raw_handle(process as RawHandle);
+        let _guard = ImpersonationGuard(PhantomData);
         let mut token: HANDLE = null_mut();
-        if OpenProcessToken(process.as_raw_handle() as HANDLE, TOKEN_QUERY, &mut token) == 0 {
+        if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
             return None;
         }
-        let token = OwnedHandle::from_raw_handle(token as RawHandle);
-        let token = token.as_raw_handle() as HANDLE;
+        OwnedHandle::from_raw_handle(token as RawHandle)
+    };
+    // SAFETY: `token` is a valid impersonation token opened with `TOKEN_QUERY`.
+    unsafe { caller_from_token(token.as_raw_handle() as HANDLE) }
+}
 
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        if GetTokenInformation(
-            token,
-            TokenElevation,
-            &mut elevation as *mut _ as *mut c_void,
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        ) != 0
-            && elevation.TokenIsElevated != 0
-        {
-            return Some(Caller::Admin);
-        }
-
+/// Classify an impersonation token opened with `TOKEN_QUERY`: `Caller::Admin`
+/// only for `SYSTEM` or enabled members of `WinBuiltinAdministratorsSid`,
+/// otherwise `Caller::Sid`.
+///
+/// # Safety
+/// `token` must be a valid impersonation token handle with `TOKEN_QUERY` access.
+unsafe fn caller_from_token(token: HANDLE) -> Option<Caller> {
+    // SAFETY: valid token handle and aligned output buffers.
+    unsafe {
         // TOKEN_USER plus the SID it points to; u64s keep it aligned.
         let mut buf = [0u64; 64];
+        let mut len = 0u32;
         if GetTokenInformation(
             token,
             TokenUser,
@@ -254,6 +316,25 @@ fn client(pipe: &File) -> Option<Caller> {
         }
         let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
         if IsWellKnownSid(sid, WinLocalSystemSid) != 0 {
+            return Some(Caller::Admin);
+        }
+
+        let mut admin_sid = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u64>())];
+        let mut admin_sid_len = size_of_val(&admin_sid) as u32;
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            admin_sid.as_mut_ptr() as PSID,
+            &mut admin_sid_len,
+        ) == 0
+        {
+            return None;
+        }
+        let mut is_member = 0;
+        if CheckTokenMembership(token, admin_sid.as_mut_ptr() as PSID, &mut is_member) == 0 {
+            return None;
+        }
+        if is_member != 0 {
             return Some(Caller::Admin);
         }
         sid_string(sid).map(Caller::Sid)

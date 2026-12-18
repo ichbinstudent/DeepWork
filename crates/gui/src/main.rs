@@ -3,6 +3,7 @@
 // No console window behind the app on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod a11y;
 mod apps;
 mod dialogs;
 mod editor;

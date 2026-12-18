@@ -4,10 +4,10 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use deepwork_core::doh::DOH_HOSTS;
 use deepwork_core::protocol::{Capabilities, HardcoreStatus, NetStatus};
@@ -17,6 +17,27 @@ use crate::hosts;
 use crate::platform::{NetWant, Options, Platform};
 use crate::procs::Killer;
 use crate::state::Plan;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostsStat {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl HostsStat {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified,
+            #[cfg(unix)]
+            ino: std::os::unix::fs::MetadataExt::ino(&meta),
+        })
+    }
+}
 
 /// Maximum number of newly blocked domains resolved per cut cycle (selected in
 /// [`Plan::priority`] order) so large imported blocklists cannot queue tens of
@@ -41,6 +62,8 @@ pub struct Enforcer {
     last_domains: Option<BTreeSet<String>>,
     last_priority: Option<Vec<String>>,
     last_doh: bool,
+    cached_section: Option<String>,
+    last_hosts_stat: Option<HostsStat>,
     last_hosts_check: Instant,
     last_lock: Option<Instant>,
     hardcore_until: f64,
@@ -98,6 +121,8 @@ impl Enforcer {
             last_domains: None,
             last_priority: None,
             last_doh: false,
+            cached_section: None,
+            last_hosts_stat: None,
             last_hosts_check: Instant::now(),
             last_lock: None,
             hardcore_until: 0.0,
@@ -128,12 +153,6 @@ impl Enforcer {
         // the hosts file and a place in Chromium's blocklist.
         let changed =
             self.last_priority.as_ref() != Some(&plan.priority) || self.last_doh != plan.block_doh;
-        let exact: BTreeSet<String> = if plan.block_doh {
-            DOH_HOSTS.iter().map(|h| h.to_string()).collect()
-        } else {
-            BTreeSet::new()
-        };
-
         let unblocked = changed
             && self
                 .last_domains
@@ -205,23 +224,24 @@ impl Enforcer {
             hosts_deferral_ended = true;
         }
 
-        if changed
-            || hosts_deferral_ended
-            || self.last_hosts_check.elapsed() > Duration::from_secs(5)
-        {
+        let force_hosts = changed || hosts_deferral_ended || self.cached_section.is_none();
+        if force_hosts || self.last_hosts_check.elapsed() > Duration::from_secs(5) {
             self.last_hosts_check = Instant::now();
-            let sync_result = if let Some((deferred, _)) = &self.deferred_hosts {
-                let hosts_domains: Vec<String> = plan
-                    .priority
-                    .iter()
-                    .filter(|d| !deferred.contains(*d))
-                    .cloned()
-                    .collect();
-                self.sync_hosts(&hosts_domains, &exact)
-            } else {
-                self.sync_hosts(&plan.priority, &exact)
-            };
-            match sync_result {
+            if force_hosts {
+                let exact: &[&str] = if plan.block_doh { DOH_HOSTS } else { &[] };
+                self.cached_section = Some(if let Some((deferred, _)) = &self.deferred_hosts {
+                    let hosts_domains: Vec<String> = plan
+                        .priority
+                        .iter()
+                        .filter(|d| !deferred.contains(*d))
+                        .cloned()
+                        .collect();
+                    hosts::render_section(&hosts_domains, exact)
+                } else {
+                    hosts::render_section(&plan.priority, exact)
+                });
+            }
+            match self.sync_hosts(force_hosts) {
                 Ok(true) => self.platform.system.flush_dns(),
                 Ok(false) => {}
                 Err(e) => eprintln!("deepwork: cannot update the hosts file: {e}"),
@@ -237,7 +257,9 @@ impl Enforcer {
                 self.last_doh = plan.block_doh;
                 if let Some(net) = self.platform.net.as_mut() {
                     let mut set: HashSet<String> = plan.domains.iter().cloned().collect();
-                    set.extend(exact.iter().cloned());
+                    if plan.block_doh {
+                        set.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
+                    }
                     net.set_blocked(set);
                 }
             }
@@ -320,24 +342,35 @@ impl Enforcer {
 
     /// Returns whether the file was rewritten. A file that can't be read is
     /// left alone, and one that isn't UTF-8 keeps its bytes.
-    fn sync_hosts(&self, domains: &[String], exact: &BTreeSet<String>) -> std::io::Result<bool> {
+    fn sync_hosts(&mut self, force: bool) -> std::io::Result<bool> {
         let Some(path) = &self.hosts_path else {
             return Ok(false);
         };
+        if !force
+            && let Some(prev) = self.last_hosts_stat
+            && HostsStat::of(path) == Some(prev)
+        {
+            return Ok(false);
+        }
+        self.last_hosts_stat = None;
         let current = match fs::read(path) {
             Ok(bytes) => hosts::from_bytes(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
         };
+        let section = self.cached_section.as_deref().unwrap_or("");
         // Nothing of ours to add or take out: don't touch the file at all.
-        if domains.is_empty() && exact.is_empty() && !hosts::has_section(&current) {
+        if section.is_empty() && !hosts::has_section(&current) {
+            self.last_hosts_stat = HostsStat::of(path);
             return Ok(false);
         }
-        let wanted = hosts::render(&current, domains, exact);
+        let wanted = hosts::apply_section(&current, section);
         if wanted == current {
+            self.last_hosts_stat = HostsStat::of(path);
             return Ok(false);
         }
         crate::write_atomic(path, &hosts::to_bytes(&wanted), 0o644)?;
+        self.last_hosts_stat = HostsStat::of(path);
         Ok(true)
     }
 
@@ -350,7 +383,10 @@ impl Enforcer {
         if let Some(admin) = self.platform.admin.as_mut() {
             admin.release();
         }
-        self.sync_hosts(&[], &BTreeSet::new())?;
+        self.cached_section = None;
+        self.last_hosts_stat = None;
+        self.sync_hosts(true)?;
+        self.last_hosts_stat = None;
         if let Some(net) = self.platform.net.as_mut() {
             net.cleanup();
         }
