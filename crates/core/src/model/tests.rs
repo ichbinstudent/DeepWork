@@ -575,3 +575,54 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn random_length_floor_enforced_and_legacy_deserializes() {
+    // New/updated configs below 24 characters are clamped up to MIN_RANDOM_LENGTH (24).
+    for short in [0, 1, 8, 10, 23] {
+        let cfg = validate_config(BlockConfig {
+            random_length: short,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.random_length, MIN_RANDOM_LENGTH,
+            "random_length {short} should clamp to {MIN_RANDOM_LENGTH}"
+        );
+    }
+
+    // Valid values in 24..=500 are preserved; values > 500 clamp to 500.
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 24,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        24
+    );
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 64,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        64
+    );
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 999,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        MAX_RANDOM_LENGTH
+    );
+
+    // Legacy persisted BlockConfig JSON with random_length < 24 still deserializes cleanly.
+    let legacy_json = r#"{"name":"Legacy","lock":"random","random_length":8}"#;
+    let legacy: BlockConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.random_length, 8);
+    assert_eq!(legacy.lock, LockKind::Random);
+}

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, COLORS, LockKind};
+use deepwork_core::model::{AppMode, COLORS, LockKind, MAX_RANDOM_LENGTH, MIN_RANDOM_LENGTH};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
@@ -712,7 +712,8 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .build();
     lock_row.set_selected(kinds.iter().position(|l| *l == cfg.lock).unwrap_or(0) as u32);
     lock_row.set_subtitle(cfg.lock.description());
-    let random_len = adw::SpinRow::with_range(8.0, 500.0, 8.0);
+    let random_len =
+        adw::SpinRow::with_range(MIN_RANDOM_LENGTH as f64, MAX_RANDOM_LENGTH as f64, 8.0);
     random_len.set_title("Characters to type");
     random_len.set_subtitle("Longer is harder to get through on a whim");
     random_len.set_value(cfg.random_length as f64);
@@ -978,7 +979,9 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         // Mirror the daemon's rules so the form only offers allowed changes.
         lock_row.set_sensitive(false);
         password.set_sensitive(false);
-        random_len.adjustment().set_lower(cfg.random_length as f64);
+        random_len
+            .adjustment()
+            .set_lower((cfg.random_length as f64).max(MIN_RANDOM_LENGTH as f64));
     }
     lock_group.add(&lock_row);
     lock_group.add(&hardcore_row);

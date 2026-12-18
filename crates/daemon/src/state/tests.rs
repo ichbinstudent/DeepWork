@@ -465,13 +465,13 @@ fn protection_date_follows_the_lock_type() {
                 id: id.clone(),
                 response: text
             },
-            T + 1.0
+            T + 10.0
         )
         .ok
     );
-    d.tick(T + 2.0, 1.0, 1.0); // the unlock survives a tick outside any window
+    d.tick(T + 11.0, 1.0, 1.0); // the unlock survives a tick outside any window
     assert!(
-        d.handle(upd(off(&d)), T + 3.0).ok,
+        d.handle(upd(off(&d)), T + 12.0).ok,
         "can remove the date after unlocking"
     );
 
@@ -483,12 +483,15 @@ fn protection_date_follows_the_lock_type() {
         .as_str()
         .unwrap()
         .to_string();
-    d.handle(
-        Request::Unlock {
-            id: id.clone(),
-            response: text,
-        },
-        T,
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text,
+            },
+            T + 10.0,
+        )
+        .ok
     );
     assert!(!d.status(T + 60.0).blocks[0].locked);
     d.tick(T + 16.0 * 60.0, 1.0, 1.0);
@@ -585,8 +588,11 @@ fn settings_follow_the_lock_type() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(d.handle(Request::Unlock { id, response: text }, T + 3.0).ok);
-    assert!(set(&mut d, off, T + 4.0));
+    assert!(
+        d.handle(Request::Unlock { id, response: text }, T + 10.0)
+            .ok
+    );
+    assert!(set(&mut d, off, T + 11.0));
 
     // Strict: locked until the block is over.
     let (mut d, id) = daemon_with(
@@ -890,29 +896,37 @@ fn random_lock_flow() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(text.len(), 10);
+    assert_eq!(text.len(), deepwork_core::model::MIN_RANDOM_LENGTH as usize);
+    // Wrong answer is rejected and rotates the challenge.
     assert!(
         !d.handle(
             Request::Unlock {
                 id: id.clone(),
                 response: text[1..].to_string()
             },
-            T + 7.0
+            T + 12.0
         )
         .ok
     );
+    let rotated = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 12.5)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(rotated, text);
     assert!(
         d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: text
+                response: rotated
             },
-            T + 8.0
+            T + 20.0
         )
         .ok
     );
-    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 9.0).ok);
-    assert!(d.tick(T + 10.0, 1.0, 1.0).domains.is_empty());
+    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 21.0).ok);
+    assert!(d.tick(T + 22.0, 1.0, 1.0).domains.is_empty());
 }
 
 #[test]
@@ -1851,11 +1865,11 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
                 id: id.clone(),
                 response: challenge,
             },
-            T + 71.0
+            T + 80.0
         )
         .ok
     );
-    let _p_unlocked = d.tick(T + 71.0, 1.0, 1.0);
+    let _p_unlocked = d.tick(T + 80.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 9);
     assert!(d.p.lock_order.is_empty());
 
@@ -2395,4 +2409,391 @@ fn status_omits_configs_only_when_known_version_matches() {
     assert_eq!(slim_resp.data.blocks[0].effective_website_count, 2);
     assert_eq!(slim_resp.data.blocks[0].effective_app_count, 1);
     assert!(slim_resp.data.blocks[0].config.websites.is_empty());
+}
+
+#[test]
+fn random_unlock_rejects_instant_and_rotates_on_failure() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T
+        )
+        .ok
+    );
+
+    let first = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 1.0)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first.len(), 24);
+
+    // Instant submission (0.2s < min_typing_seconds(24)) is rejected and rotates challenge.
+    let fast = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: first.clone(),
+        },
+        T + 1.2,
+    );
+    assert!(!fast.ok);
+    assert!(
+        fast.error.as_deref().unwrap_or("").contains("too quickly"),
+        "unexpected error: {:?}",
+        fast.error
+    );
+
+    // Re-submitting the old challenge even after waiting still fails because it was rotated.
+    let stale = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: first.clone(),
+        },
+        T + 20.0,
+    );
+    assert!(!stale.ok);
+
+    // Fetching the rotated challenge succeeds immediately without tripping rate limits.
+    let second = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 20.1)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(second.len(), 24);
+    assert_ne!(second, first);
+
+    // Submitting at human typing speed (>= min_typing_seconds(24)) unlocks the block.
+    let wait = min_typing_seconds(second.len()) + 0.5;
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: second,
+            },
+            T + 20.1 + wait
+        )
+        .ok
+    );
+    assert!(!d.status(T + 25.0).blocks[0].locked);
+}
+
+#[test]
+fn random_unlock_expires_stale_challenge() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 1.0)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // After RANDOM_CHALLENGE_TTL, the challenge is expired and rejected.
+    let expired_at = T + 1.0 + RANDOM_CHALLENGE_TTL + 1.0;
+    let r = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: text.clone(),
+        },
+        expired_at,
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("expired"),
+        "unexpected error: {:?}",
+        r.error
+    );
+
+    // Client can fetch the rotated challenge and unlock normally.
+    let fresh = d
+        .handle(
+            Request::UnlockChallenge { id: id.clone() },
+            expired_at + 0.1,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(fresh, text);
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: fresh,
+            },
+            expired_at + 10.0
+        )
+        .ok
+    );
+}
+
+#[test]
+fn random_unlock_enforces_exponential_backoff() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let mut now = T + 1.0;
+    // First (RANDOM_FREE_ATTEMPTS - 1) failures do not trigger backoff yet.
+    for _ in 0..(RANDOM_FREE_ATTEMPTS - 1) {
+        let ch = d
+            .handle(Request::UnlockChallenge { id: id.clone() }, now)
+            .data
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: ch,
+            },
+            now + 0.1, // too fast
+        );
+        assert!(!r.ok);
+        assert!(
+            !r.error.as_deref().unwrap_or("").contains("try again in"),
+            "unexpected early backoff: {:?}",
+            r.error
+        );
+        now += 0.2;
+    }
+
+    // Attempt RANDOM_FREE_ATTEMPTS triggers FIRST_GUESS_WAIT (5s) backoff.
+    let ch = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, now)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: ch,
+        },
+        now + 0.1,
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("5 seconds"),
+        "expected 5s backoff: {:?}",
+        r.error
+    );
+
+    // Submitting during the backoff window is refused even with the right rotated text.
+    let rotated = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, now + 0.2)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blocked = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: rotated.clone(),
+        },
+        now + 4.0,
+    );
+    assert!(!blocked.ok);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many failed unlock attempts"),
+        "expected backoff refusal: {:?}",
+        blocked.error
+    );
+
+    // Next failure after backoff expires doubles the wait to 10 seconds.
+    now += FIRST_GUESS_WAIT + 4.0;
+    let r2 = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: "wrong".into(),
+        },
+        now,
+    );
+    assert!(!r2.ok);
+    assert!(
+        r2.error.as_deref().unwrap_or("").contains("10 seconds"),
+        "expected 10s doubled backoff: {:?}",
+        r2.error
+    );
+
+    // After waiting out the 10s backoff and typing the rotated challenge, unlock succeeds.
+    let final_ch = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, now + 0.5)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: final_ch,
+            },
+            now + 11.0
+        )
+        .ok
+    );
+}
+
+#[test]
+fn random_unlock_challenge_requests_are_rate_limited() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // First request succeeds.
+    assert!(
+        d.handle(Request::UnlockChallenge { id: id.clone() }, T + 1.0)
+            .ok
+    );
+
+    // Immediate second request while an active challenge is already delivered is rate-limited.
+    let rapid = d.handle(Request::UnlockChallenge { id: id.clone() }, T + 2.0);
+    assert!(!rapid.ok);
+    assert!(
+        rapid.error.as_deref().unwrap_or("").contains("Please wait"),
+        "unexpected rapid challenge error: {:?}",
+        rapid.error
+    );
+
+    // Repeated spaced requests hit the per-window cap (MAX_CHALLENGE_REQUESTS in CHALLENGE_RATE_WINDOW).
+    let mut now = T + 1.0 + CHALLENGE_MIN_INTERVAL + 0.5;
+    for _ in 1..MAX_CHALLENGE_REQUESTS {
+        assert!(
+            d.handle(Request::UnlockChallenge { id: id.clone() }, now)
+                .ok
+        );
+        now += CHALLENGE_MIN_INTERVAL + 0.5;
+    }
+    let capped = d.handle(Request::UnlockChallenge { id: id.clone() }, now);
+    assert!(!capped.ok);
+    assert!(
+        capped
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many challenge requests"),
+        "unexpected window cap error: {:?}",
+        capped.error
+    );
+}
+
+#[test]
+fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
+    let mut block = Block::new(BlockConfig {
+        lock: LockKind::Random,
+        random_length: 8,
+        ..sites()
+    });
+    block.rt.session_start = T;
+    block.rt.session_until = T + 1800.0;
+    let id = block.id.clone();
+    let persisted = Persisted {
+        format: STATE_FORMAT,
+        blocks: vec![block],
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&persisted).unwrap();
+    let loaded: Persisted = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.blocks[0].config.random_length, 8);
+
+    let mut d = Daemon::new(loaded, "boot-1".into(), Capabilities::all("test"));
+    let text = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 1.0)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(text.len(), 8);
+    // Floor still blocks instant submission on legacy short challenges.
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text
+            },
+            T + 1.1
+        )
+        .ok
+    );
+    let rotated = d
+        .handle(Request::UnlockChallenge { id: id.clone() }, T + 1.5)
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: rotated
+            },
+            T + 1.5 + min_typing_seconds(8) + 0.5
+        )
+        .ok
+    );
 }
