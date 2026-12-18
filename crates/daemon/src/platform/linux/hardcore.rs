@@ -386,21 +386,45 @@ fn release_service(script: &Path) -> String {
 /// doesn't depend on the DeepWork binaries.
 fn release_script(p: &Paths, deadline: i64) -> String {
     let q = |path: PathBuf| format!("'{}'", path.display());
+    let sudoers_tmp = p.sudoers.with_file_name("sudoers.deepwork-release");
+    let doas_tmp = p.doas.with_file_name("doas.conf.deepwork-release");
     format!(
         "#!/bin/sh\n\
          # DeepWork hardcore mode safety net: gives administrator rights back\n\
          # after the deadline in case the DeepWork service couldn't.\n\
          [ \"$(date +%s)\" -ge {deadline} ] || exit 0\n\
          rm -f {sudoers_d} {polkit}\n\
-         for f in {sudoers} {doas}; do\n\
-         \x20   if [ -f \"$f\" ]; then sed -i '/^{begin}$/,/^{end}$/d' \"$f\"; fi\n\
-         done\n\
+         if [ -f {sudoers} ]; then\n\
+         \x20   tmp={sudoers_tmp}\n\
+         \x20   if sed '/^{begin}$/,/^{end}$/d' {sudoers} > \"$tmp\" && chmod 0440 \"$tmp\"; then\n\
+         \x20       if visudo -cqf \"$tmp\"; then\n\
+         \x20           mv -f \"$tmp\" {sudoers}\n\
+         \x20       else\n\
+         \x20           echo \"deepwork: visudo rejected candidate sudoers file; leaving {sudoers} intact\" >&2\n\
+         \x20           rm -f \"$tmp\"\n\
+         \x20       fi\n\
+         \x20   else\n\
+         \x20       echo \"deepwork: failed to prepare candidate sudoers file; leaving {sudoers} intact\" >&2\n\
+         \x20       rm -f \"$tmp\"\n\
+         \x20   fi\n\
+         fi\n\
+         if [ -f {doas} ]; then\n\
+         \x20   tmp={doas_tmp}\n\
+         \x20   if sed '/^{begin}$/,/^{end}$/d' {doas} > \"$tmp\" && chmod 0600 \"$tmp\"; then\n\
+         \x20       mv -f \"$tmp\" {doas}\n\
+         \x20   else\n\
+         \x20       echo \"deepwork: failed to prepare candidate doas.conf; leaving {doas} intact\" >&2\n\
+         \x20       rm -f \"$tmp\"\n\
+         \x20   fi\n\
+         fi\n\
          if [ -e {marker} ]; then usermod -U root && rm -f {marker}; fi\n\
          systemctl disable --now {UNIT}.timer\n",
         sudoers_d = q(p.sudoers_file()),
         sudoers = q(p.sudoers.clone()),
+        sudoers_tmp = q(sudoers_tmp),
         polkit = q(p.polkit_file()),
         doas = q(p.doas.clone()),
+        doas_tmp = q(doas_tmp),
         marker = q(p.root_marker.clone()),
         begin = BEGIN,
         end = END,

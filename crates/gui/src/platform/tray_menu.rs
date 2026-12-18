@@ -253,9 +253,24 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
     if !active.is_empty() {
         items.push(Item::separator());
         for b in &active {
+            let strict = b.config.lock.is_strict();
             let mut sub = vec![
-                Item::new("Add 15 minutes", Action::AddTime(b.id.clone(), 15)),
-                Item::new("Add 1 hour", Action::AddTime(b.id.clone(), 60)),
+                Item::new(
+                    if strict {
+                        "Add 15 minutes…"
+                    } else {
+                        "Add 15 minutes"
+                    },
+                    Action::AddTime(b.id.clone(), 15),
+                ),
+                Item::new(
+                    if strict {
+                        "Add 1 hour…"
+                    } else {
+                        "Add 1 hour"
+                    },
+                    Action::AddTime(b.id.clone(), 60),
+                ),
             ];
             if b.paused {
                 sub.push(Item::new("End break", Action::EndBreak(b.id.clone())));
@@ -276,16 +291,33 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
                 }
             }
             sub.push(Item::separator());
-            if !b.locked {
+            if b.undo_grace_until > now {
+                sub.push(Item::new("Undo start", Action::Stop(b.id.clone())));
+            } else if !b.locked {
                 let label = if b.config.lock == LockKind::None {
                     "Stop…"
                 } else {
                     "Stop"
                 };
                 sub.push(Item::new(label, Action::Stop(b.id.clone())));
-            } else if !b.protected && matches!(b.config.lock, LockKind::Random | LockKind::Password)
+            } else if !b.protected
+                && matches!(
+                    b.config.lock,
+                    LockKind::Random | LockKind::Password | LockKind::Cooldown
+                )
             {
-                sub.push(Item::new("Unlock…", Action::Unlock(b.id.clone())));
+                let unlock_label = if b.config.lock == LockKind::Cooldown {
+                    if b.cooldown_claim_until > now {
+                        "Confirm unlock…"
+                    } else if b.cooldown_unlock_at > now {
+                        "Cooldown pending…"
+                    } else {
+                        "Unlock…"
+                    }
+                } else {
+                    "Unlock…"
+                };
+                sub.push(Item::new(unlock_label, Action::Unlock(b.id.clone())));
             } else {
                 sub.push(Item::info(match b.config.lock {
                     LockKind::Restart => "Locked until restart",
@@ -310,6 +342,7 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
         let blocks = idle
             .iter()
             .map(|b| {
+                let strict = b.config.lock.is_strict();
                 let mut durations: Vec<Item> = [
                     (25, "25 minutes"),
                     (60, "1 hour"),
@@ -317,7 +350,14 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
                     (240, "4 hours"),
                 ]
                 .iter()
-                .map(|(m, l)| Item::new(*l, Action::Start(b.id.clone(), *m)))
+                .map(|(m, l)| {
+                    let label = if strict {
+                        format!("{l}…")
+                    } else {
+                        (*l).to_string()
+                    };
+                    Item::new(label, Action::Start(b.id.clone(), *m))
+                })
                 .collect();
                 durations.push(Item::new(
                     "Other duration…",

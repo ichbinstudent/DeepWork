@@ -166,6 +166,8 @@ pub enum LockKind {
     Random,
     /// Somebody else's password unlocks it.
     Password,
+    /// Wait out a persisted cooldown timer, then confirm unlock during a short claim window.
+    Cooldown,
     /// Unlocks only after the computer restarts.
     Restart,
     /// Cannot be unlocked until the block ends.
@@ -177,10 +179,11 @@ pub enum LockKind {
 }
 
 impl LockKind {
-    pub const ALL: [LockKind; 6] = [
+    pub const ALL: [LockKind; 7] = [
         LockKind::None,
         LockKind::Random,
         LockKind::Password,
+        LockKind::Cooldown,
         LockKind::Restart,
         LockKind::Strict,
         LockKind::Hardcore,
@@ -191,6 +194,7 @@ impl LockKind {
             LockKind::None => "No lock",
             LockKind::Random => "Random text",
             LockKind::Password => "Password",
+            LockKind::Cooldown => "Cooldown",
             LockKind::Restart => "Until restart",
             LockKind::Strict => "Strict",
             LockKind::Hardcore => "Hardcore",
@@ -202,6 +206,7 @@ impl LockKind {
             LockKind::None => "Stop the block whenever you like",
             LockKind::Random => "Type a string of random characters to unlock",
             LockKind::Password => "Unlock with a password somebody else keeps",
+            LockKind::Cooldown => "Wait out a cooldown delay before confirming unlock",
             LockKind::Restart => "Unlock only after restarting the computer",
             LockKind::Strict => "No way out until the time is up",
             LockKind::Hardcore => "Strict, and nobody gets admin rights until the time is up",
@@ -236,6 +241,22 @@ pub const MAX_HARDCORE_SECONDS: f64 = 7.0 * DAY;
 /// stretch for [`MAX_HARDCORE_SECONDS`], and after that long a stretch the
 /// rights come back for at least this long.
 pub const HARDCORE_BREAK: f64 = 3600.0;
+/// Minimum configurable delay for [`LockKind::Cooldown`] (in minutes).
+pub const MIN_COOLDOWN_MINUTES: u32 = 5;
+/// Maximum configurable delay for [`LockKind::Cooldown`] (in minutes).
+pub const MAX_COOLDOWN_MINUTES: u32 = 120;
+/// Default delay for [`LockKind::Cooldown`] (in minutes).
+pub const DEFAULT_COOLDOWN_MINUTES: u32 = 15;
+/// Short claim window (seconds) after a cooldown countdown finishes during
+/// which the user must confirm unlock, or the block stays locked.
+pub const COOLDOWN_CLAIM_WINDOW: f64 = 5.0 * 60.0;
+/// Short undo grace window (seconds) after starting a `Strict` or `Hardcore`
+/// session before irreversible lock state and Hardcore admin revocation arm.
+pub const STRICT_UNDO_GRACE: f64 = 60.0;
+/// Maximum horizon (days) for `protect_until` dates.
+pub const MAX_PROTECT_DAYS: u32 = 90;
+/// Maximum horizon (seconds) for `protect_until` dates.
+pub const MAX_PROTECT_SECONDS: f64 = MAX_PROTECT_DAYS as f64 * DAY;
 /// Daemon-enforced cooldown before stopping or deleting an active unlocked
 /// (`LockKind::None`) block.
 pub const EXIT_COOLDOWN_SECONDS: f64 = 30.0;
@@ -261,6 +282,8 @@ pub struct BlockConfig {
     #[serde(default)]
     pub lock: LockKind,
     pub random_length: u32,
+    /// Minutes to wait before a [`LockKind::Cooldown`] unlock can be confirmed.
+    pub cooldown_minutes: u32,
     /// Minutes per day the block may be paused.
     pub allowance_minutes: u32,
     /// Pomodoro: focus minutes before a break (0 = off).
@@ -284,6 +307,7 @@ impl Default for BlockConfig {
             schedule_enabled: false,
             lock: LockKind::Random,
             random_length: 32,
+            cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
             allowance_minutes: 0,
             break_every: 0,
             break_length: 0,
@@ -410,6 +434,12 @@ pub struct BlockRuntime {
     pub lock_boot_id: String,
     /// Boot in which the "protect until" date was set (restart lock).
     pub protect_boot_id: String,
+    /// Timestamp when a pending [`LockKind::Cooldown`] unlock finishes counting
+    /// down and enters its claim window (`0.0` = no pending request).
+    pub cooldown_unlock_at: f64,
+    /// End of the short undo grace window after starting a `Strict` or
+    /// `Hardcore` session (`0.0` = not in grace window).
+    pub undo_grace_until: f64,
     /// Pending exit cooldown deadline for an active `LockKind::None` block (0 = none).
     pub exit_cooldown_until: f64,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
@@ -615,7 +645,12 @@ pub fn schedule_minutes(ranges: &[[u32; 2]]) -> BTreeSet<u32> {
 }
 
 /// Validate and normalize a config coming from a client.
-pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationError> {
+pub fn validate_config(c: BlockConfig) -> Result<BlockConfig, ValidationError> {
+    validate_config_at(c, crate::now())
+}
+
+/// Validate and normalize a config relative to `now` (unix seconds).
+pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, ValidationError> {
     c.name = c.name.trim().chars().take(80).collect();
     if c.name.is_empty() {
         c.name = "Untitled block".into();
@@ -664,11 +699,19 @@ pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationErro
     c.lists.retain(|id| seen.insert(id.clone()));
     c.schedule = normalize_schedule(&c.schedule);
     c.random_length = c.random_length.clamp(8, 500);
+    c.cooldown_minutes = c
+        .cooldown_minutes
+        .clamp(MIN_COOLDOWN_MINUTES, MAX_COOLDOWN_MINUTES);
     c.allowance_minutes = c.allowance_minutes.min(24 * 60);
     c.break_every = c.break_every.min(24 * 60);
     c.break_length = c.break_length.min(24 * 60);
     if !c.protect_until.is_finite() || c.protect_until < 0.0 {
         c.protect_until = 0.0;
+    }
+    if c.protect_until > now + MAX_PROTECT_SECONDS {
+        return invalid(format!(
+            "Protection date can be at most {MAX_PROTECT_DAYS} days from now"
+        ));
     }
     Ok(c)
 }
@@ -729,6 +772,9 @@ pub fn weakening_reasons(
     }
     if new.random_length < old.random_length {
         reasons.push("shorten the unlock text");
+    }
+    if new.cooldown_minutes < old.cooldown_minutes {
+        reasons.push("shorten the cooldown delay");
     }
     if new.allowance_minutes > old.allowance_minutes {
         reasons.push("increase the allowance");
@@ -1022,11 +1068,33 @@ impl Block {
         }
     }
 
+    /// Whether a newly started `Strict` or `Hardcore` session is still within
+    /// its short undo grace window.
+    pub fn in_undo_grace(&self, now: f64) -> bool {
+        self.config.lock.is_strict() && self.rt.undo_grace_until > now && self.session_active(now)
+    }
+
+    /// Whether a cooldown unlock request is currently counting down.
+    pub fn cooldown_pending(&self, now: f64) -> bool {
+        self.config.lock == LockKind::Cooldown && self.rt.cooldown_unlock_at > now
+    }
+
+    /// End of the active claim window if a cooldown countdown has finished and
+    /// can currently be confirmed.
+    pub fn cooldown_claim_until(&self, now: f64) -> Option<f64> {
+        if self.config.lock != LockKind::Cooldown || self.rt.cooldown_unlock_at <= 0.0 {
+            return None;
+        }
+        let claim_end = self.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
+        (now >= self.rt.cooldown_unlock_at && now < claim_end).then_some(claim_end)
+    }
+
     /// Whether the block may NOT be stopped, deleted or weakened right now:
     /// it is running with a lock, or its settings are protected until a date,
     /// and it hasn't been unlocked.
     pub fn locked(&self, now: f64, boot_id: &str) -> bool {
         let running_locked = self.in_window(now)
+            && !self.in_undo_grace(now)
             && match self.config.lock {
                 LockKind::None => false,
                 LockKind::Restart => {
@@ -1038,9 +1106,10 @@ impl Block {
     }
 
     /// End of the current hardcore window: while it runs, nobody gets
-    /// administrator rights. Breaks don't count as an end.
+    /// administrator rights. Breaks don't count as an end, and the initial
+    /// undo grace window defers admin revocation until it expires.
     pub fn hardcore_until(&self, now: f64) -> Option<f64> {
-        if self.config.lock != LockKind::Hardcore {
+        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
             return None;
         }
         self.window(now).map(|w| w.1)

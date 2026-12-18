@@ -118,14 +118,26 @@ impl App {
             Action::Open(page) => {
                 self.show(page);
             }
-            Action::Start(id, m) => self.report(move |c| c.start_block(&id, m)),
+            Action::Start(id, m) => {
+                if let Some(b) = self.store.block(&id)
+                    && b.config.lock.is_strict()
+                {
+                    dialogs::confirm_and_start(&self.show(Some("focus")), &b, m, false);
+                } else {
+                    self.report(move |c| c.start_block(&id, m));
+                }
+            }
             Action::AddTime(id, m) => {
-                let m = self
-                    .store
-                    .block(&id)
-                    .map(|b| dialogs::effective_minutes(&b, m))
-                    .unwrap_or(m);
-                self.report(move |c| c.start_block(&id, m));
+                if let Some(b) = self.store.block(&id) {
+                    let eff = dialogs::effective_minutes(&b, m);
+                    if b.config.lock.is_strict() {
+                        dialogs::confirm_and_start(&self.show(Some("focus")), &b, eff, true);
+                    } else {
+                        self.report(move |c| c.start_block(&id, eff));
+                    }
+                } else {
+                    self.report(move |c| c.start_block(&id, m));
+                }
             }
             Action::Stop(id) => with_block(&id, &|ctx, b| {
                 if b.config.lock == deepwork_core::model::LockKind::None {
