@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn form_error_lifecycle_and_delegates() {
-    if adw::init().is_err() {
+    if gtk::init().is_err() || gdk::Display::default().is_none() || adw::init().is_err() {
         // Headless CI without a display server.
         return;
     }
