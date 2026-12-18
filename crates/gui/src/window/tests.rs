@@ -1,0 +1,245 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use deepwork_core::client::Client;
+use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
+
+use super::*;
+use crate::util::row_key;
+use crate::util::tests::run_on_gtk_thread;
+
+fn make_block(id: &str, name: &str, active: bool, locked: bool) -> BlockStatus {
+    let now = deepwork_core::now();
+    BlockStatus {
+        id: id.into(),
+        config: BlockConfig {
+            name: name.into(),
+            websites: vec!["example.com".into()],
+            lock: if locked {
+                LockKind::Random
+            } else {
+                LockKind::None
+            },
+            ..Default::default()
+        },
+        active,
+        enforcing: active,
+        locked,
+        window_start: active.then_some(now - 60.0),
+        window_end: active.then_some(now + 1800.0),
+        session_until: if active { now + 1800.0 } else { 0.0 },
+        effective_website_count: 1,
+        ..Default::default()
+    }
+}
+
+fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
+    Status {
+        version: deepwork_core::VERSION.into(),
+        now: deepwork_core::now(),
+        frozen_until: 0.0,
+        blocks,
+        settings: Default::default(),
+        net: NetStatus::default(),
+        hardcore: HardcoreStatus::default(),
+        capabilities: Capabilities::all("Linux"),
+        config_version,
+        configs_omitted: false,
+    }
+}
+
+fn walk_widgets(root: &gtk::Widget, visit: &mut impl FnMut(&gtk::Widget)) {
+    visit(root);
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        walk_widgets(&c, visit);
+        child = c.next_sibling();
+    }
+}
+
+fn find_stack_page(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(stack) = w.downcast_ref::<gtk::Stack>()
+            && let Some(child) = stack.child_by_name(name)
+        {
+            found = Some(child);
+        }
+    });
+    found
+}
+
+fn find_row_by_key(root: &gtk::Widget, key: &str) -> Option<gtk::ListBoxRow> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
+            && row_key(row).as_deref() == Some(key)
+        {
+            found = Some(row.clone());
+        }
+    });
+    found
+}
+
+fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(btn) = w.downcast_ref::<gtk::Button>()
+            && btn.label().as_deref() == Some(label)
+        {
+            found = Some(btn.clone());
+        }
+    });
+    found
+}
+
+fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
+    let app = adw::Application::builder()
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-gui-test.sock",
+    )));
+    store.set_ui_visible(true);
+    store.set_status(Ok(make_status(1, blocks)), false);
+    let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+    (app, store, ctx)
+}
+
+#[test]
+fn editor_returns_to_originating_page_and_preserves_across_unlock() {
+    run_on_gtk_thread(|| {
+        let idle = make_block("blk-idle", "Social", false, false);
+        let locked = make_block("blk-locked", "Deep Focus", true, true);
+        let unlocked = make_block("blk-locked", "Deep Focus", true, false);
+        let (_app, _store, ctx) = build_test_ctx(vec![idle.clone(), locked.clone()]);
+
+        // 1. Opening editor from Focus and popping returns to Focus.
+        assert_eq!(ctx.current_page(), "focus");
+        crate::editor::open(&ctx, None);
+        assert_eq!(ctx.current_page(), "blocks");
+        assert_ne!(
+            ctx.blocks_nav
+                .visible_page()
+                .and_then(|p| p.tag())
+                .as_deref(),
+            Some("list")
+        );
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
+
+        // 2. Opening editor from Blocks and popping stays on Blocks.
+        ctx.go("blocks");
+        assert_eq!(ctx.current_page(), "blocks");
+        crate::editor::open(&ctx, Some(&idle));
+        assert_eq!(ctx.current_page(), "blocks");
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "blocks");
+
+        // 3. Unlock-and-reopen from Focus keeps Focus as the return page.
+        ctx.go("focus");
+        crate::editor::open(&ctx, Some(&locked));
+        assert_eq!(ctx.current_page(), "blocks");
+
+        let return_page = ctx.take_editor_return_page();
+        assert_eq!(return_page.as_deref(), Some("focus"));
+        assert!(ctx.blocks_nav.pop());
+        // Popping for reopen did not prematurely jump back to Focus.
+        assert_eq!(ctx.current_page(), "blocks");
+        crate::editor::open_with_return(&ctx, Some(&unlocked), return_page);
+        assert_eq!(ctx.current_page(), "blocks");
+
+        // Closing the reopened editor returns to Focus.
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
+    });
+}
+
+#[test]
+fn blocks_page_renders_start_and_add_time_and_updates_when_active_changes() {
+    run_on_gtk_thread(|| {
+        let idle = make_block("blk-idle", "Social", false, false);
+        let running = make_block("blk-run", "Work", true, false);
+        let (_app, store, ctx) = build_test_ctx(vec![idle.clone(), running.clone()]);
+
+        let blocks_page =
+            find_stack_page(ctx.window.upcast_ref(), "blocks").expect("blocks page in stack");
+
+        let idle_row = find_row_by_key(&blocks_page, "blk-idle").expect("idle row");
+        assert!(find_button_with_label(idle_row.upcast_ref(), "Start").is_some());
+        assert!(find_button_with_label(idle_row.upcast_ref(), "Add time").is_none());
+
+        let running_row = find_row_by_key(&blocks_page, "blk-run").expect("running row");
+        assert!(find_button_with_label(running_row.upcast_ref(), "Add time").is_some());
+        assert!(find_button_with_label(running_row.upcast_ref(), "Start").is_none());
+
+        // Flip blk-idle to active and blk-run to idle; verify buttons update.
+        let now_active = make_block("blk-idle", "Social", true, false);
+        let now_idle = make_block("blk-run", "Work", false, false);
+        store.set_status(Ok(make_status(1, vec![now_active, now_idle])), false);
+
+        let updated_active = find_row_by_key(&blocks_page, "blk-idle").expect("updated active row");
+        assert!(find_button_with_label(updated_active.upcast_ref(), "Add time").is_some());
+        assert!(find_button_with_label(updated_active.upcast_ref(), "Start").is_none());
+
+        let updated_idle = find_row_by_key(&blocks_page, "blk-run").expect("updated idle row");
+        assert!(find_button_with_label(updated_idle.upcast_ref(), "Start").is_some());
+        assert!(find_button_with_label(updated_idle.upcast_ref(), "Add time").is_none());
+    });
+}
+
+#[test]
+fn focus_page_omits_hero_dropdown_and_activates_running_rows() {
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let focus_page =
+            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+
+        // Empty state: Create Your First Block is visible, no dropdown or Start… button.
+        let mut has_dropdown = false;
+        walk_widgets(&focus_page, &mut |w| {
+            if w.is::<gtk::DropDown>() {
+                has_dropdown = true;
+            }
+        });
+        assert!(!has_dropdown, "Focus hero must not render a DropDown");
+        assert!(
+            find_button_with_label(&focus_page, "Start…").is_none(),
+            "Focus hero must not render duplicate Start… button"
+        );
+        let create_btn = find_button_with_label(&focus_page, "Create Your First Block")
+            .expect("Create Your First Block button");
+        assert!(create_btn.get_visible());
+
+        // Populated state: Create Your First Block is hidden, running row is activatable.
+        let running = make_block("blk-run", "Deep Work", true, false);
+        let idle = make_block("blk-idle", "Social", false, false);
+        store.set_status(Ok(make_status(2, vec![running, idle])), false);
+
+        assert!(!create_btn.get_visible());
+        let running_row = find_row_by_key(&focus_page, "blk-run").expect("running row on focus");
+        assert!(running_row.is_activatable());
+
+        // Activating the running row opens the editor and popping returns to Focus.
+        let running_list = running_row
+            .parent()
+            .and_then(|p| p.downcast::<gtk::ListBox>().ok())
+            .expect("running row parent is ListBox");
+        running_list.emit_by_name::<()>("row-activated", &[&running_row]);
+        assert_eq!(ctx.current_page(), "blocks");
+        assert_ne!(
+            ctx.blocks_nav
+                .visible_page()
+                .and_then(|p| p.tag())
+                .as_deref(),
+            Some("list")
+        );
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
+    });
+}
