@@ -108,6 +108,20 @@ impl App {
         });
     }
 
+    fn request_quit(&self) {
+        if let Some(ctx) = self.ui.borrow().as_ref().cloned()
+            && ctx.has_unsaved_editor_changes()
+        {
+            ctx.window.present();
+            let gapp = self.app.clone();
+            ctx.confirm_discard_editor(Rc::new(move || {
+                gapp.quit();
+            }));
+            return;
+        }
+        self.app.quit();
+    }
+
     fn handle(&self, action: Action) {
         let with_block = |id: &str, f: &dyn Fn(&Rc<Ctx>, &deepwork_core::protocol::BlockStatus)| {
             if let Some(b) = self.store.block(id) {
@@ -140,7 +154,7 @@ impl App {
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
             Action::Break(id) => with_block(&id, &|ctx, b| dialogs::take_break(ctx, b)),
             Action::ToggleTimer => self.store.refresh(),
-            Action::Quit => self.app.quit(),
+            Action::Quit => self.request_quit(),
         }
     }
 }
@@ -231,8 +245,9 @@ fn main() -> glib::ExitCode {
                     dialog.present(gapp.active_window().as_ref());
                 })
                 .build();
+            let quit_app = app.clone();
             let quit = gio::ActionEntry::builder("quit")
-                .activate(|gapp: &adw::Application, _, _| gapp.quit())
+                .activate(move |_: &adw::Application, _, _| quit_app.request_quit())
                 .build();
             gapp.add_action_entries([about, quit]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
