@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use deepwork_core::model::is_canonical_linux_path;
 use deepwork_core::model::{CMD_PREFIX, is_protected_process};
 
 use crate::platform::ProcessTable;
@@ -232,17 +234,34 @@ impl CompiledBlockRules {
 }
 
 /// Pre-compiled allow-only rules. Ignores self-modifiable `comm` and `argv0`
-/// so another program can't borrow an allowed app's name.
+/// so another program can't borrow an allowed app's name. On Linux, requires
+/// a root-owned executable whose canonical `/proc/<pid>/exe` path exactly
+/// matches the rule.
 #[derive(Default)]
 struct CompiledAllowRules {
+    #[cfg(not(target_os = "linux"))]
     names: HashSet<String>,
+    #[cfg(not(target_os = "linux"))]
     app_ids: HashSet<String>,
     paths_exact: HashSet<String>,
+    #[cfg(not(target_os = "linux"))]
     paths_ci: HashSet<String>,
+    #[cfg(not(target_os = "linux"))]
     cmd_needles: Vec<String>,
 }
 
 impl CompiledAllowRules {
+    #[cfg(target_os = "linux")]
+    fn compile(rules: &[String]) -> Self {
+        let paths_exact = rules
+            .iter()
+            .filter(|rule| is_canonical_linux_path(rule))
+            .cloned()
+            .collect();
+        Self { paths_exact }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn compile(rules: &[String]) -> Self {
         let mut compiled = Self::default();
         for rule in rules {
@@ -267,6 +286,12 @@ impl CompiledAllowRules {
         compiled
     }
 
+    #[cfg(target_os = "linux")]
+    fn matches(&self, p: &Proc, _norm: &NormalizedProc) -> bool {
+        p.system_exe && !self.paths_exact.is_empty() && self.paths_exact.contains(&p.exe)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn matches(&self, p: &Proc, norm: &NormalizedProc) -> bool {
         if !self.names.is_empty() && self.names.contains(&norm.exe_name) {
             return true;
@@ -296,6 +321,28 @@ impl CompiledAllowRules {
                 .as_deref()
                 .is_some_and(|cmd| self.cmd_needles.iter().any(|n| cmd.contains(n.as_str())))
     }
+
+    fn needs_ci_paths(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            !self.paths_ci.is_empty()
+        }
+    }
+
+    fn needs_cmdline(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            !self.cmd_needles.is_empty()
+        }
+    }
 }
 
 struct CompiledAppRules {
@@ -314,9 +361,9 @@ impl CompiledAppRules {
             .map(|(r, _)| CompiledAllowRules::compile(r))
             .collect();
         let needs_ci_paths =
-            !block.paths_ci.is_empty() || allow_only.iter().any(|a| !a.paths_ci.is_empty());
-        let needs_cmdline =
-            !block.cmd_needles.is_empty() || allow_only.iter().any(|a| !a.cmd_needles.is_empty());
+            !block.paths_ci.is_empty() || allow_only.iter().any(CompiledAllowRules::needs_ci_paths);
+        let needs_cmdline = !block.cmd_needles.is_empty()
+            || allow_only.iter().any(CompiledAllowRules::needs_cmdline);
         Self {
             block,
             allow_only,

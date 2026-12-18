@@ -11,12 +11,22 @@ fn app_modes_keep_separate_drafts() {
     );
     assert!(draft.set_app_mode(AppMode::Allow));
     assert!(draft.config.apps.is_empty());
-    draft.add_apps(&["Heptabase".into()]).unwrap();
-    draft.add_apps(&["heptabase".into()]).unwrap();
+    const ALLOW_UPPER: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/Heptabase"
+    } else {
+        "Heptabase"
+    };
+    const ALLOW_LOWER: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/heptabase"
+    } else {
+        "heptabase"
+    };
+    draft.add_apps(&[ALLOW_UPPER.into()]).unwrap();
+    draft.add_apps(&[ALLOW_LOWER.into()]).unwrap();
     assert!(draft.set_app_mode(AppMode::Block));
     assert_eq!(draft.config.apps, ["steam"]);
     assert!(draft.set_app_mode(AppMode::Allow));
-    assert_eq!(draft.config.apps, ["Heptabase"]);
+    assert_eq!(draft.config.apps, [ALLOW_UPPER]);
 }
 
 #[test]
