@@ -274,3 +274,124 @@ fn firefox_keeps_the_first_domains() {
     assert!(!block.contains(&json!("*://a0999.example/*")));
     assert!(!block.contains(&json!("*://*.a0999.example/*")));
 }
+
+struct RecordingStore {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PolicyStore for RecordingStore {
+    fn apply(&self, domains: &[String]) -> std::io::Result<()> {
+        self.calls.lock().unwrap().push(domains.to_vec());
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected store error"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    let root = std::env::temp_dir().join(format!("dw-browser-isolate-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // Block Chromium flavor 0 by placing a regular file where its directory goes.
+    let chrome_dir = root.join("etc/opt/chrome/policies/managed");
+    fs::create_dir_all(chrome_dir.parent().unwrap()).unwrap();
+    fs::write(&chrome_dir, "not a directory").unwrap();
+
+    let store_calls = Arc::new(Mutex::new(Vec::new()));
+    let store_fail = Arc::new(AtomicBool::new(false));
+    let p = Policies::new(
+        Layout {
+            chromium: TEST_CHROMIUM,
+            chromium_store: Some(Box::new(RecordingStore {
+                calls: Arc::clone(&store_calls),
+                fail: Arc::clone(&store_fail),
+            })),
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir.clone(),
+        true,
+    );
+
+    let chrome_file = chrome_dir.join(POLICY_FILE);
+    let chromium_file = root.join("etc/chromium/policies/managed").join(POLICY_FILE);
+    let firefox_file = root.join("etc/firefox/policies/policies.json");
+
+    let domains = vec!["reddit.com".to_string()];
+    let err = p.apply(&domains).unwrap_err();
+    assert!(
+        err.to_string().contains("chrome"),
+        "expected chrome failure in error: {err}"
+    );
+    // Remaining targets must still have been updated.
+    assert!(
+        chromium_file.exists(),
+        "chromium flavor 1 should be written"
+    );
+    assert!(firefox_file.exists(), "firefox policy should be written");
+    assert_eq!(
+        store_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&domains)
+    );
+
+    let chromium_stamp = stamp(&chromium_file);
+    let firefox_stamp = stamp(&firefox_file);
+
+    // Fix flavor 0 and retry: flavor 0 succeeds, already-synced targets are untouched.
+    fs::remove_file(&chrome_dir).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    p.apply(&domains).unwrap();
+    assert!(
+        chrome_file.exists(),
+        "chrome flavor 0 should recover on retry"
+    );
+    assert_eq!(stamp(&chromium_file), chromium_stamp);
+    assert_eq!(stamp(&firefox_file), firefox_stamp);
+
+    // A Firefox error does not prevent Chromium or chromium_store from updating.
+    fs::write(&firefox_file, "{ invalid json").unwrap();
+    let updated = vec!["youtube.com".to_string()];
+    let err = p.apply(&updated).unwrap_err();
+    assert!(err.to_string().contains("firefox"));
+    assert!(
+        fs::read_to_string(&chrome_file)
+            .unwrap()
+            .contains("youtube.com")
+    );
+    assert!(
+        fs::read_to_string(&chromium_file)
+            .unwrap()
+            .contains("youtube.com")
+    );
+    assert_eq!(store_calls.lock().unwrap().last(), Some(&updated));
+
+    // Restore valid Firefox JSON, then verify empty-domain cleanup also isolates errors.
+    fs::write(&firefox_file, r#"{"policies": {}}"#).unwrap();
+    p.apply(&updated).unwrap();
+    // Replace flavor 0 policy file with a non-empty directory so remove_file fails.
+    fs::remove_file(&chrome_file).unwrap();
+    fs::create_dir_all(&chrome_file).unwrap();
+    fs::write(chrome_file.join("keep"), "x").unwrap();
+
+    let err = p.apply(&[]).unwrap_err();
+    assert!(err.to_string().contains("chrome"));
+    assert!(
+        !chromium_file.exists(),
+        "chromium flavor 1 should be removed"
+    );
+    assert!(
+        !firefox_file.exists(),
+        "firefox policy should be restored/removed"
+    );
+    assert_eq!(store_calls.lock().unwrap().last(), Some(&Vec::new()));
+
+    let _ = fs::remove_dir_all(&root);
+}

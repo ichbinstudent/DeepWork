@@ -198,13 +198,14 @@ fn hardcore_blocks() {
     );
     assert!(!r.ok);
 
-    // A break unblocks, but administrator rights stay away.
+    // A break unblocks websites and apps, while administrator rights and
+    // VPN tunnel blocking stay active.
     let mut b = d.p.blocks[0].clone();
     b.rt.pause_until = T + 600.0;
     d.p.blocks[0] = b;
     let plan = d.tick(T + 3.0, 1.0, 1.0);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
-    assert!(!plan.block_tunnels && plan.domains.is_empty());
+    assert!(plan.block_tunnels && plan.domains.is_empty());
 
     // Over: everything comes back.
     let plan = d.tick(T + 121.0 * 60.0, 1.0, 1.0);
@@ -3021,6 +3022,321 @@ fn legacy_state_format_1_with_unlocked_until_loads_cleanly() {
     assert!(st.session_locked);
     assert!(st.settings_locked);
     assert!(st.locked);
+}
+
+#[test]
+fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Ending a 10-minute break after 2 seconds still charges 60 seconds.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 2.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 2.0) - 540.0).abs() < 1e-6);
+
+    // Ending a 1-minute break after 2 seconds refunds nothing (full 60s grant charged).
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 12.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 12.0) - 480.0).abs() < 1e-6);
+
+    // Ending after more than 60 seconds keeps exact refund behavior.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 20.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 110.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 110.0) - 390.0).abs() < 1e-6);
+
+    // Less than 60 seconds of allowance left cannot start another break.
+    d.p.blocks[0]
+        .rt
+        .allowance_used
+        .insert(today_key(T + 120.0), 541.0);
+    assert!((d.p.blocks[0].allowance_left(T + 120.0) - 59.0).abs() < 1e-6);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 120.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
+    for lock in [LockKind::Strict, LockKind::Hardcore] {
+        let (mut d, id) = daemon_with(
+            BlockConfig {
+                lock,
+                allowance_minutes: 10,
+                ..sites()
+            },
+            None,
+        );
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 120,
+                },
+                T,
+            )
+            .ok
+        );
+
+        // Early end sets a 5-minute cooldown.
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 2,
+                },
+                T + 10.0,
+            )
+            .ok
+        );
+        assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 12.0).ok);
+        let status = d.status(T + 12.0);
+        assert!((status.blocks[0].break_cooldown_until - (T + 312.0)).abs() < 1e-6);
+
+        let rejected = d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 100.0,
+        );
+        assert!(!rejected.ok);
+        assert_eq!(rejected.error_code, Some(ErrorCode::Locked));
+        assert!(
+            rejected
+                .error
+                .as_deref()
+                .is_some_and(|m| m.contains("4 minutes")),
+            "expected remaining wait in error: {:?}",
+            rejected.error
+        );
+
+        // Once cooldown passes, another break is allowed.
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 312.0,
+            )
+            .ok
+        );
+
+        // Natural break expiry sets cooldown from pause_until + 300s, not now + 300s.
+        // Break ends at T + 372.0; tick arrives 20 seconds late at T + 392.0.
+        d.tick(T + 392.0, 1.0, 1.0);
+        assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 672.0)).abs() < 1e-6);
+        assert!(
+            !d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 671.0,
+            )
+            .ok
+        );
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 672.0,
+            )
+            .ok
+        );
+    }
+
+    // Unlocked blocks remain free of cooldown friction.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 5.0).ok);
+    assert_eq!(d.status(T + 5.0).blocks[0].break_cooldown_until, 0.0);
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 6.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn clock_jump_preserves_break_cooldown() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 10.0).ok);
+    // Cooldown ends at T + 310.0.
+    d.tick(T + 11.0, 1.0, 1.0);
+
+    // Wall clock jumps 10 minutes ahead in 1 monotonic second.
+    let jumped = T + 12.0 + 600.0;
+    d.tick(jumped, 601.0, 1.0);
+    assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 310.0 + 600.0)).abs() < 1.0);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            jumped + 1.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            allowance_minutes: 10,
+            websites: vec!["reddit.com".into()],
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(plan.block_tunnels);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
+
+    // Start an allowance break: websites and apps unblock, VPN tunnels stay blocked.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 11.0, 1.0, 1.0);
+    assert!(plan.block_tunnels);
+    assert!(plan.domains.is_empty());
+    assert!(plan.apps.block.is_empty());
+    assert!(!plan.block_doh && !plan.https_filter);
+
+    // When the Hardcore window ends, tunnel blocking stops too.
+    let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
+    assert!(!plan.block_tunnels);
 }
 
 #[test]

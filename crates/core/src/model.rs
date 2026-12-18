@@ -411,6 +411,9 @@ pub struct BlockRuntime {
     pub pause_grant: f64,
     /// Local date key (`YYYY-MM-DD`) where the active allowance break was debited.
     pub pause_key: String,
+    /// Cooldown deadline before another break may start on locked blocks.
+    #[serde(default)]
+    pub break_cooldown_until: f64,
     /// Where the pomodoro rhythm of the current window started: its start,
     /// or when the rhythm last changed. Moving the window's start (more
     /// schedule time, a time zone change) doesn't move the rhythm, so it
