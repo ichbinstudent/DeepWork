@@ -20,7 +20,7 @@ pub struct Store {
     worker: async_channel::Sender<WorkerJob>,
     status: RefCell<Option<Rc<Status>>>,
     stats: RefCell<Stats>,
-    error: RefCell<Option<String>>,
+    error: RefCell<Option<ClientError>>,
     /// Always-active callbacks (e.g. system tray icon).
     listeners: RefCell<Vec<Box<dyn Fn()>>>,
     /// Window and page callbacks, skipped while the main window is hidden.
@@ -75,6 +75,10 @@ impl Store {
 
     pub fn status(&self) -> Option<Rc<Status>> {
         self.status.borrow().clone()
+    }
+
+    pub fn error(&self) -> Option<ClientError> {
+        self.error.borrow().clone()
     }
 
     /// What the service supports on this OS. Until it has answered (or if
@@ -178,7 +182,7 @@ impl Store {
             // Invalidate any background poll that started while `op` was running.
             let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
             let status = match &result {
-                Err(ClientError::Unavailable(e)) => Err(ClientError::Unavailable(e.clone())),
+                Err(e) if e.is_connection_error() => Err(e.clone()),
                 _ => {
                     let known = known_config_version.load(Ordering::SeqCst);
                     let req_ver = (known != 0).then_some(known);
@@ -277,9 +281,9 @@ impl Store {
                             return;
                         }
                         self.status.replace(None);
-                        self.error.replace(Some(
+                        self.error.replace(Some(ClientError::Protocol(
                             "Received slim status for unknown config version".into(),
-                        ));
+                        )));
                         self.notify_listeners();
                         return;
                     }
@@ -293,10 +297,7 @@ impl Store {
             Err(e) => {
                 self.known_config_version.store(0, Ordering::SeqCst);
                 self.status.replace(None);
-                self.error.replace(Some(match e {
-                    ClientError::Unavailable(m) => m,
-                    other => other.to_string(),
-                }));
+                self.error.replace(Some(e));
             }
         }
         self.notify_listeners();
