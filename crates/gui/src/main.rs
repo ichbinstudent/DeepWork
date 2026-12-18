@@ -10,6 +10,7 @@ mod dialogs;
 mod editor;
 mod pages;
 mod platform;
+mod prefs;
 mod store;
 mod theme;
 mod util;
@@ -118,7 +119,17 @@ impl App {
             Action::Open(page) => {
                 self.show(page);
             }
-            Action::Start(id, m) => self.report(move |c| c.start_block(&id, m)),
+            Action::Start(id, m) => {
+                let app = self.app.clone();
+                let id_rpc = id.clone();
+                self.store.run_and_refresh(
+                    move |c| c.start_block(&id_rpc, m),
+                    move |r| match r {
+                        Ok(_) => prefs::save_last_start(&id, m),
+                        Err(e) => send(&app, "deepwork-error", "DeepWork", &e.to_string()),
+                    },
+                );
+            }
             Action::AddTime(id, m) => {
                 let m = self
                     .store
@@ -237,6 +248,12 @@ fn main() -> glib::ExitCode {
             gapp.add_action_entries([about, quit]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
+            gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
+            gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
+            gapp.set_accels_for_action("win.nav-blocks", &["<Control>2"]);
+            gapp.set_accels_for_action("win.nav-freeze", &["<Control>3"]);
+            gapp.set_accels_for_action("win.nav-stats", &["<Control>4"]);
+            gapp.set_accels_for_action("win.nav-settings", &["<Control>5"]);
 
             let store = app.store.clone();
             store.refresh();

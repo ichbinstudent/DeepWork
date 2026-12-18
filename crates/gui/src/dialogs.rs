@@ -168,7 +168,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     let dialog = dialog_shell(title, 460, &content);
 
-    let total = Rc::new(Cell::new(60u32));
+    let initial_minutes = if extending {
+        crate::prefs::DEFAULT_DURATION_MINUTES
+    } else {
+        crate::prefs::last_duration_minutes()
+    };
+    let total = Rc::new(Cell::new(initial_minutes));
     let updating = Rc::new(Cell::new(false));
     let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
     let in_flight = Rc::new(Cell::new(false));
@@ -262,7 +267,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
         });
     }
-    set_total(60, false, false);
+    set_total(initial_minutes, false, false);
 
     {
         let (ctx, dialog, id, name, total, in_flight) = (
@@ -279,11 +284,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
             in_flight.set(true);
             btn.set_sensitive(false);
+            let chosen_minutes = total.get();
             let minutes = ctx
                 .store
                 .block(&id)
-                .map(|b| effective_minutes(&b, total.get()))
-                .unwrap_or(total.get());
+                .map(|b| effective_minutes(&b, chosen_minutes))
+                .unwrap_or(chosen_minutes);
             let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
                 ctx.clone(),
                 dialog.clone(),
@@ -299,6 +305,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 move |res| {
                     in_flight.set(false);
                     if res.is_some() {
+                        if !extending {
+                            crate::prefs::save_last_start(&id_done, chosen_minutes);
+                        }
                         dialog.close();
                         let until = ctx2
                             .store

@@ -1125,6 +1125,24 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .child(&tv)
         .build();
     {
+        let shortcuts = gtk::ShortcutController::new();
+        shortcuts.set_scope(gtk::ShortcutScope::Managed);
+        let save_btn = save.clone();
+        let action = gtk::CallbackAction::new(move |_, _| {
+            if save_btn.is_sensitive() && save_btn.is_mapped() {
+                save_btn.emit_clicked();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>s"),
+            Some(action),
+        ));
+        page.add_controller(shortcuts);
+    }
+    {
         let (ed, password_error) = (ed.clone(), password_error.clone());
         save.connect_clicked(move |btn| {
             let cfg = ed.draft.borrow().config.clone();
