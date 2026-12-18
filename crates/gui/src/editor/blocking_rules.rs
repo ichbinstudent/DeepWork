@@ -43,7 +43,7 @@ fn render_sites(ed: &Rc<Editor>) {
                 .title(format!("…and {} more", sites.len() - MAX_ROWS))
                 .build();
             set_row_key(&more, "__more__");
-            more.add_css_class("dim-label");
+            more.add_css_class("muted-text");
             sites_box.append(&more);
         }
         if sites.len() > 10 && !ed.draft.borrow().locked {

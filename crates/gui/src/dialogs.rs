@@ -103,7 +103,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&heading);
 
     let big = gtk::Label::builder().css_classes(["duration-big"]).build();
-    let ends = gtk::Label::builder().css_classes(["dim-label"]).build();
+    let ends = gtk::Label::builder().css_classes(["muted-text"]).build();
     let big_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
@@ -404,7 +404,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     content.append(&entry);
     let progress = gtk::Label::builder()
         .xalign(1.0)
-        .css_classes(["dim-label", "numeric", "caption"])
+        .css_classes(["muted-text", "numeric", "caption"])
         .build();
     content.append(&progress);
     let go = big_button("Unlock", "destructive-action");
@@ -625,7 +625,7 @@ fn app_list(
                 .label("Nothing here")
                 .margin_top(24)
                 .margin_bottom(24)
-                .css_classes(["dim-label"])
+                .css_classes(["muted-text"])
                 .build(),
         ));
     }
@@ -789,7 +789,7 @@ pub fn choose_lists(
             .label("Everything in a list is blocked along with the block's own websites and apps. Lists are updated with new versions of DeepWork.")
             .wrap(true)
             .xalign(0.0)
-            .css_classes(["dim-label"])
+            .css_classes(["muted-text"])
             .build(),
     );
     content.append(&list);

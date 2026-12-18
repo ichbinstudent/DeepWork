@@ -11,10 +11,10 @@ use deepwork_core::{format_clock, format_duration, format_time, model::today_key
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, color_rgba, dot, live_line, pill, plural, rebuild_listbox,
-    set_control_name, set_row_key, short_duration, signature, text_button,
+    badge, block_summary, dot, live_line, pill, plural, rebuild_listbox, set_control_name,
+    set_row_key, short_duration, signature, text_button,
 };
-use crate::widgets::ring::Ring;
+use crate::widgets::ring::{Ring, RingColor};
 use crate::window::Ctx;
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (adw::ActionRow, BlockStatus) {
@@ -322,7 +322,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 ));
                 ring.set(
                     1.0,
-                    gtk::gdk::RGBA::parse("#3584e4").unwrap(),
+                    RingColor::Named("blue".into()),
                     &format_clock(s.frozen_until - now),
                     "FROZEN",
                 );
@@ -359,7 +359,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     ));
                     ring.set(
                         ((back - now) / 300.0).clamp(0.0, 1.0),
-                        color_rgba("green"),
+                        RingColor::Named("green".into()),
                         &format_clock(back - now),
                         "BREAK",
                     );
@@ -404,7 +404,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
                     ring.set(
                         frac,
-                        color_rgba(&primary.config.color),
+                        RingColor::Named(primary.config.color.clone()),
                         &format_clock(end - now),
                         "REMAINING",
                     );
@@ -428,7 +428,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .unwrap_or(0.0);
                 ring.set(
                     0.0,
-                    crate::widgets::accent(),
+                    RingColor::Accent,
                     &short_duration(today),
                     "FOCUSED TODAY",
                 );

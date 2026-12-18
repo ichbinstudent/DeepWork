@@ -6,18 +6,13 @@ use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_clock, format_time};
 use gtk::gdk;
 
-pub fn color_rgba(name: &str) -> gdk::RGBA {
-    let hex = match name {
-        "teal" => "#2190a4",
-        "green" => "#2ec27e",
-        "yellow" => "#e5a50a",
-        "orange" => "#ff7800",
-        "red" => "#e01b24",
-        "pink" => "#e64b9d",
-        "purple" => "#9141ac",
-        _ => "#3584e4",
-    };
+pub fn color_rgba_for_theme(name: &str, dark: bool) -> gdk::RGBA {
+    let hex = crate::theme::block_color_hex(name, dark);
     gdk::RGBA::parse(hex).unwrap_or(gdk::RGBA::BLUE)
+}
+
+pub fn color_rgba(name: &str) -> gdk::RGBA {
+    color_rgba_for_theme(name, adw::StyleManager::default().is_dark())
 }
 
 pub fn dot(color: &str) -> gtk::Box {
