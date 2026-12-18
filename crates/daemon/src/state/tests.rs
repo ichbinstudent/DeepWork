@@ -1511,3 +1511,217 @@ fn refusals_report_machine_readable_codes() {
     );
     assert_eq!(missing.error_code, Some(ErrorCode::NotFound));
 }
+
+#[test]
+fn global_website_cap_rejects_oversized_create_and_update() {
+    let make_sites = |prefix: &str, n: usize| -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i}.example")).collect()
+    };
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    let r1 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "B1".into(),
+                websites: make_sites("a", 20_000),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r1.ok, "{:?}", r1.error);
+
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "B2".into(),
+                websites: make_sites("b", 20_000),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r2.ok, "{:?}", r2.error);
+
+    let remaining = MAX_TOTAL_WEBSITES - 40_000;
+    let too_many = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "B3".into(),
+                websites: make_sites("c", remaining + 1),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!too_many.ok);
+    assert_eq!(too_many.error_code, Some(ErrorCode::InvalidInput));
+    assert!(
+        too_many
+            .error
+            .unwrap()
+            .contains(&MAX_TOTAL_WEBSITES.to_string())
+    );
+
+    let exact = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "B3".into(),
+                websites: make_sites("c", remaining),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(exact.ok, "{:?}", exact.error);
+    let b3_id = exact.data.as_str().unwrap().to_string();
+
+    let over_update = d.handle(
+        Request::UpdateBlock {
+            id: b3_id.clone(),
+            config: BlockConfig {
+                name: "B3".into(),
+                websites: make_sites("c", remaining + 1),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!over_update.ok);
+    assert_eq!(over_update.error_code, Some(ErrorCode::InvalidInput));
+
+    let same_count_update = d.handle(
+        Request::UpdateBlock {
+            id: b3_id.clone(),
+            config: BlockConfig {
+                name: "B3 renamed".into(),
+                websites: make_sites("c", remaining),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(same_count_update.ok, "{:?}", same_count_update.error);
+
+    let reduced_update = d.handle(
+        Request::UpdateBlock {
+            id: b3_id,
+            config: BlockConfig {
+                name: "B3 smaller".into(),
+                websites: make_sites("c", remaining - 1),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(reduced_update.ok, "{:?}", reduced_update.error);
+}
+
+#[test]
+fn legacy_over_cap_state_loads_and_allows_non_increasing_updates() {
+    let make_sites = |prefix: &str, n: usize| -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}{i}.example")).collect()
+    };
+    let blocks: Vec<Block> = ["a", "b", "c"]
+        .into_iter()
+        .map(|p| {
+            Block::new(BlockConfig {
+                name: p.into(),
+                websites: make_sites(p, 20_000),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let b0_id = blocks[0].id.clone();
+    let persisted = Persisted {
+        blocks,
+        ..Default::default()
+    };
+    let mut d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("test"));
+    assert_eq!(d.p.blocks.len(), 3);
+
+    // Keeping the website count unchanged is allowed even when already over cap.
+    let same = d.handle(
+        Request::UpdateBlock {
+            id: b0_id.clone(),
+            config: BlockConfig {
+                name: "a-renamed".into(),
+                websites: make_sites("a", 20_000),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(same.ok, "{:?}", same.error);
+
+    // Reducing websites is allowed even if the new total still exceeds the cap.
+    let reduced = d.handle(
+        Request::UpdateBlock {
+            id: b0_id.clone(),
+            config: BlockConfig {
+                name: "a-reduced".into(),
+                websites: make_sites("a", 19_000),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(reduced.ok, "{:?}", reduced.error);
+
+    // Increasing websites while over cap is rejected.
+    let increased = d.handle(
+        Request::UpdateBlock {
+            id: b0_id,
+            config: BlockConfig {
+                name: "a-increased".into(),
+                websites: make_sites("a", 19_001),
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!increased.ok);
+    assert_eq!(increased.error_code, Some(ErrorCode::InvalidInput));
+
+    // App-only block with no websites still works; adding websites does not.
+    let app_only = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Apps".into(),
+                apps: vec!["steam".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(app_only.ok, "{:?}", app_only.error);
+
+    let with_site = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Extra".into(),
+                websites: vec!["extra.example".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!with_site.ok);
+    assert_eq!(with_site.error_code, Some(ErrorCode::InvalidInput));
+}
