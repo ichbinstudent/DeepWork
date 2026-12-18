@@ -9,7 +9,7 @@ use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, DAY, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, Settings,
     TimeZone, WEEK_MINUTES, hash_password, pin_zone, random_text, schedule_minutes,
-    settings_weakening, system_zone, today_key, validate_config, verify_password,
+    settings_weakening, system_zone, today_key, today_key_in, validate_config, verify_password,
     weakening_reasons, zones_differ,
 };
 use deepwork_core::protocol::{
@@ -301,6 +301,8 @@ impl Daemon {
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
                 b.rt.pause_until = 0.0;
+                b.rt.pause_grant = 0.0;
+                b.rt.pause_key.clear();
                 self.dirty = true;
             }
             b.rt.allowance_used.retain(|k, _| *k > cutoff);
@@ -622,9 +624,13 @@ impl Daemon {
     /// The system's time zone changed, which Windows lets every user do.
     /// Scheduled windows that were running in the old zone keep running, as
     /// sessions, for the time they had left, so the change can't end a block
-    /// early. Later windows follow the new zone.
+    /// early. Break allowance already used today carries over if the local
+    /// date changes. Later windows follow the new zone.
     fn zone_changed(&mut self, old: &TimeZone, now: f64) {
         let mut kept = false;
+        let mut carried = false;
+        let old_key = today_key_in(now, old);
+        let new_key = today_key(now);
         for b in &mut self.p.blocks {
             if let Some((start, end)) = b.sched_window_in(now, old)
                 && end > now
@@ -635,10 +641,22 @@ impl Daemon {
                 b.rt.session_until = b.rt.session_until.max(end);
                 kept = true;
             }
+            if old_key != new_key
+                && let Some(&old_used) = b.rt.allowance_used.get(&old_key)
+                && old_used > 0.0
+            {
+                let entry = b.rt.allowance_used.entry(new_key.clone()).or_default();
+                if old_used > *entry {
+                    *entry = old_used;
+                    carried = true;
+                }
+            }
+        }
+        if kept || carried {
+            self.dirty = true;
         }
         self.plan_dirty = true;
         if kept {
-            self.dirty = true;
             self.push_event(
                 now,
                 "clock",
@@ -1053,6 +1071,8 @@ impl Daemon {
         b.rt.session_start = 0.0;
         b.rt.unlocked_until = 0.0;
         b.rt.pause_until = 0.0;
+        b.rt.pause_grant = 0.0;
+        b.rt.pause_key.clear();
         Ok(())
     }
 
@@ -1177,18 +1197,33 @@ impl Daemon {
             return Err("You've used today's allowance".into());
         }
         let grant = (minutes.max(1) as f64 * 60.0).min(left);
+        let key = today_key(now);
         b.rt.pause_until = now + grant;
-        *b.rt.allowance_used.entry(today_key(now)).or_default() += grant;
+        b.rt.pause_grant = grant;
+        b.rt.pause_key = key.clone();
+        *b.rt.allowance_used.entry(key).or_default() += grant;
         Ok(grant)
     }
 
     fn end_break(&mut self, id: &str, now: f64) -> R<()> {
         let b = self.block_mut(id)?;
         if b.paused(now) {
-            let refund = b.rt.pause_until - now;
-            let used = b.rt.allowance_used.entry(today_key(now)).or_default();
+            let remaining = (b.rt.pause_until - now).max(0.0);
+            let refund = if b.rt.pause_grant > 0.0 {
+                remaining.min(b.rt.pause_grant)
+            } else {
+                remaining
+            };
+            let key = if b.rt.pause_key.is_empty() {
+                today_key(now)
+            } else {
+                b.rt.pause_key.clone()
+            };
+            let used = b.rt.allowance_used.entry(key).or_default();
             *used = (*used - refund).max(0.0);
             b.rt.pause_until = 0.0;
+            b.rt.pause_grant = 0.0;
+            b.rt.pause_key.clear();
         }
         Ok(())
     }
