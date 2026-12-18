@@ -86,3 +86,135 @@ fn locked_website_drafts_keep_original_sites_and_reject_invalid_batches() {
     draft.remove_site("example.org");
     assert_eq!(draft.config.websites, ["example.com"]);
 }
+
+#[test]
+fn add_sites_deduplicates_preserves_order_and_rejects_invalid_atomically() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["existing.com".into()],
+            ..Default::default()
+        },
+        false,
+    );
+
+    draft
+        .add_sites("alpha.com, existing.com; ALPHA.COM beta.com")
+        .unwrap();
+    assert_eq!(
+        draft.config.websites,
+        ["existing.com", "alpha.com", "beta.com"]
+    );
+
+    // Invalid entry in batch must not mutate config.websites or site_set.
+    assert!(draft.add_sites("gamma.com !!!!").is_err());
+    assert_eq!(
+        draft.config.websites,
+        ["existing.com", "alpha.com", "beta.com"]
+    );
+    // Because gamma.com did not enter site_set, it can be added in a subsequent valid call.
+    draft.add_sites("gamma.com").unwrap();
+    assert_eq!(
+        draft.config.websites,
+        ["existing.com", "alpha.com", "beta.com", "gamma.com"]
+    );
+}
+
+#[test]
+fn remove_site_and_clear_sites_keep_index_in_sync_for_readd() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["one.com".into(), "two.com".into()],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(draft.original_site_set.is_empty());
+
+    draft.remove_site("missing.com");
+    assert_eq!(draft.config.websites, ["one.com", "two.com"]);
+
+    draft.remove_site("one.com");
+    assert_eq!(draft.config.websites, ["two.com"]);
+
+    draft.add_sites("one.com").unwrap();
+    assert_eq!(draft.config.websites, ["two.com", "one.com"]);
+
+    draft.clear_sites();
+    assert!(draft.config.websites.is_empty());
+
+    draft.add_sites("one.com two.com").unwrap();
+    assert_eq!(draft.config.websites, ["one.com", "two.com"]);
+}
+
+#[test]
+fn locked_removable_site_protects_only_original_sites() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["locked.com".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(!draft.removable_site("locked.com"));
+    assert!(draft.removable_site("new.com"));
+
+    draft.add_sites("new.com").unwrap();
+    assert!(!draft.removable_site("locked.com"));
+    assert!(draft.removable_site("new.com"));
+
+    draft.remove_site("locked.com");
+    assert_eq!(draft.config.websites, ["locked.com", "new.com"]);
+
+    draft.remove_site("new.com");
+    assert_eq!(draft.config.websites, ["locked.com"]);
+
+    // Removed non-original site can be re-added on a locked draft.
+    draft.add_sites("new.com").unwrap();
+    assert_eq!(draft.config.websites, ["locked.com", "new.com"]);
+}
+
+#[test]
+fn import_sites_handles_max_websites_overflow_and_duplicates() {
+    let initial: Vec<String> = (0..MAX_WEBSITES - 2)
+        .map(|i| format!("site-{i}.example.com"))
+        .collect();
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: initial,
+            ..Default::default()
+        },
+        false,
+    );
+
+    let (added, dropped) = draft.import_sites(vec![
+        "site-0.example.com".into(), // already present
+        "fit-1.example.com".into(),  // fits (1)
+        "fit-1.example.com".into(),  // duplicate of newly added
+        "fit-2.example.com".into(),  // fits (2) -> now at MAX_WEBSITES
+        "fit-2.example.com".into(),  // duplicate after reaching MAX_WEBSITES
+        "over-1.example.com".into(), // overflow (1)
+        "over-1.example.com".into(), // duplicate overflow -> still counts once
+        "over-2.example.com".into(), // overflow (2)
+        "site-1.example.com".into(), // already present -> not dropped
+    ]);
+    assert_eq!((added, dropped), (2, 2));
+    assert_eq!(draft.config.websites.len(), MAX_WEBSITES);
+    assert_eq!(
+        &draft.config.websites[MAX_WEBSITES - 2..],
+        ["fit-1.example.com", "fit-2.example.com"]
+    );
+
+    // Overflow entries must not have entered site_set: freeing one slot allows importing them.
+    draft.remove_site("fit-2.example.com");
+    assert_eq!(
+        draft.import_sites(vec![
+            "over-1.example.com".into(),
+            "over-2.example.com".into(),
+        ]),
+        (1, 1)
+    );
+    assert_eq!(
+        draft.config.websites.last().map(String::as_str),
+        Some("over-1.example.com")
+    );
+}
