@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -22,7 +26,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config \
             libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin curl ca-certificates git python3 \
-            binutils
+            binutils lintian desktop-file-utils appstream
           rustup_version=1.29.3
           rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
           rustup_tmp=$(mktemp -d)
@@ -52,6 +56,12 @@ jobs:
         env:
           PACKAGE_MAINTAINER: ${{ vars.PACKAGE_MAINTAINER }}
         run: .github/scripts/package-linux.sh target/release dist
+      - name: Lint
+        run: |
+          desktop-file-validate data/*.desktop
+          appstreamcli validate --no-net data/*.metainfo.xml
+          # bogus-mail-host: until the PACKAGE_MAINTAINER variable is set.
+          lintian --fail-on error --suppress-tags bogus-mail-host,mail-address-loops-or-bounces --info dist/*.deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-x86_64
@@ -61,6 +71,7 @@ jobs:
   # the service and deepworkctl, and the installer.
   windows:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x64
@@ -79,18 +90,32 @@ jobs:
           cache: true
           pacboy: >-
             cc:p pkgconf:p rust:p gtk4:p libadwaita:p librsvg:p adwaita-icon-theme:p
-      # The app's dependencies take minutes to build; keep them between runs.
-      # Saved after every run and the newest one restored, so the cache follows
-      # MSYS2's Rust updates instead of going stale.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Native libraries and the Rust toolchain both come from MSYS2.
+      - name: Fingerprint the Windows app build environment
+        id: app-cache-key
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          fingerprint=$(
+            {
+              rustc -vV &&
+              cargo -V &&
+              LC_ALL=C pacman -Q &&
+              printf '%s\n' "${CARGO_PROFILE_RELEASE_LTO:-}" "${CARGO_PROFILE_RELEASE_OPT_LEVEL:-}"
+            } | sha256sum
+          )
+          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+      # Reuse dependency builds when Cargo inputs change within the same
+      # build environment. An exact match skips another cache upload.
+      - name: Cache Windows app dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             target-gnu
             .cargo-gnu
-          key: app-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          key: app-release-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.app-cache-key.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*') }}
           restore-keys: |
-            app-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-
-            app-v2-${{ matrix.arch }}-
+            app-release-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.app-cache-key.outputs.fingerprint }}-
       - name: Build and bundle the app
         shell: msys2 {0}
         env:
@@ -166,6 +191,9 @@ jobs:
           path: dist
       - name: Test the package
         run: .github/scripts/linux-package-test.sh dist/${{ matrix.package }}
+      - name: rpmlint
+        if: matrix.image == 'fedora:42'
+        run: dnf install -y -q rpmlint && rpmlint dist/*.rpm
 
   test-windows:
     needs: windows
