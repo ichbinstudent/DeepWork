@@ -1,6 +1,6 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use deepwork_core::protocol::NetStatus;
@@ -8,6 +8,7 @@ use deepwork_core::protocol::NetStatus;
 use super::netfilter::{self, FilterPorts};
 use super::proxy::Proxy;
 use crate::platform::{NetGuard, NetWant, Options};
+use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 trait Firewall: Send {
     fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool;
@@ -40,6 +41,7 @@ pub struct LinuxNet {
     proxy_error: Option<String>,
     last_proxy_try: Instant,
     blocked: HashSet<String>,
+    blocked_meta: HashMap<String, BlockMeta>,
     applied: Option<NetWant>,
     applied_ports: Option<FilterPorts>,
     last_check: Instant,
@@ -62,6 +64,7 @@ impl LinuxNet {
             proxy_error: None,
             last_proxy_try: Instant::now(),
             blocked: HashSet::new(),
+            blocked_meta: HashMap::new(),
             applied: None,
             applied_ports: None,
             last_check: Instant::now(),
@@ -75,7 +78,7 @@ impl LinuxNet {
         let (tls, http) = self.requested_ports;
         match Proxy::start(tls, http) {
             Ok(p) => {
-                p.set_blocked(self.blocked.clone());
+                p.set_blocked(self.blocked.clone(), self.blocked_meta.clone());
                 self.proxy = Some(p);
                 self.proxy_error = None;
             }
@@ -138,11 +141,19 @@ impl NetGuard for LinuxNet {
         }
     }
 
-    fn set_blocked(&mut self, domains: HashSet<String>) {
+    fn set_blocked(&mut self, domains: HashSet<String>, meta: HashMap<String, BlockMeta>) {
         if let Some(p) = &self.proxy {
-            p.set_blocked(domains.clone());
+            p.set_blocked(domains.clone(), meta.clone());
         }
         self.blocked = domains;
+        self.blocked_meta = meta;
+    }
+
+    fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {
+        self.proxy
+            .as_ref()
+            .map(Proxy::drain_refusals)
+            .unwrap_or_default()
     }
 
     fn status(&self) -> NetStatus {

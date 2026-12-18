@@ -307,3 +307,46 @@ fn requests_must_reach_their_site() {
         Err(Stop::Invalid)
     );
 }
+
+#[test]
+fn block_page_renders_metadata_and_escapes_dynamic_text() {
+    let now = 1_700_000_000.0;
+    let meta = BlockMeta {
+        block_name: "Deep <Focus> & \"Work\" '24".into(),
+        unblock_at: Some(now + 45.0 * 60.0),
+        break_available: true,
+    };
+    let resp = block_page("old.reddit.com.<script>", Some(&meta), now);
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    let (headers, body) = resp.split_once("\r\n\r\n").unwrap();
+    let expected_len = format!("Content-Length: {}", body.len());
+    assert!(headers.contains(&expected_len));
+    assert!(body.contains("old.reddit.com.script"));
+    assert!(!body.contains("<script>"));
+    assert!(body.contains("Deep &lt;Focus&gt; &amp; &quot;Work&quot; &#39;24"));
+    assert!(!body.contains("Deep <Focus>"));
+    assert!(body.contains("45 min"));
+    assert!(body.contains("break is available in DeepWork"));
+    assert!(body.contains("Stay focused"));
+}
+
+#[test]
+fn block_page_omits_break_hint_when_unavailable_and_falls_back_without_meta() {
+    let now = 1_700_000_000.0;
+    let meta = BlockMeta {
+        block_name: "Strict Focus".into(),
+        unblock_at: Some(now + 120.0),
+        break_available: false,
+    };
+    let with_meta = block_page("news.ycombinator.com", Some(&meta), now);
+    assert!(with_meta.contains("Strict Focus"));
+    assert!(with_meta.contains("2 min"));
+    assert!(!with_meta.contains("break is available"));
+
+    let fallback = block_page("example.com", None, now);
+    assert!(fallback.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(fallback.contains("example.com"));
+    assert!(fallback.contains("Blocked by DeepWork"));
+    assert!(!fallback.contains("Active block"));
+    assert!(!fallback.contains("break is available"));
+}

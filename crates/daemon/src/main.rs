@@ -671,12 +671,15 @@ fn run_enforcement_loop(
         last_wall = wall;
         last_mono = mono;
 
-        let kills = enforcer.apply(&plan);
+        let outcome = enforcer.apply(&plan);
 
         {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-            if !kills.is_empty() {
-                d.record_kills(wall, kills);
+            if !outcome.kills.is_empty() {
+                d.record_kills(wall, outcome.kills);
+            }
+            if !outcome.site_blocks.is_empty() {
+                d.record_site_blocks(wall, outcome.site_blocks);
             }
             d.net = enforcer.net_status();
             d.hardcore = enforcer.hardcore_status();

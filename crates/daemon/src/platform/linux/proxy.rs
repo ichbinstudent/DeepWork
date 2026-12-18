@@ -17,7 +17,7 @@
 mod owner;
 mod sites;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{
@@ -33,7 +33,10 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use self::sites::{Names, ip_literal, is_name, local_network};
 use super::netfilter::FilterPorts;
-use crate::webfilter::{HttpGate, Sites, Stop, block_page, is_blocked, read_client_hello};
+use crate::webfilter::{
+    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, block_page, is_blocked, matched_domain,
+    read_client_hello,
+};
 
 /// Mark set on the proxy's own outgoing connections so the firewall never
 /// redirects them back to the proxy.
@@ -45,6 +48,12 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often a waiting relay checks whether its connection went idle.
 const POLL: Duration = Duration::from_secs(30);
+/// Per-domain cooldown between emitted blocked-site refusal events.
+const REFUSAL_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum buffered refusal events waiting for the daemon loop to drain.
+const MAX_REFUSAL_EVENTS: usize = 64;
+/// Upper bound on tracked per-domain cooldown timestamps.
+const MAX_COOLDOWN_ENTRIES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -52,9 +61,83 @@ enum Kind {
     Http,
 }
 
+#[derive(Default)]
+struct BlockedState {
+    domains: HashSet<String>,
+    meta: HashMap<String, BlockMeta>,
+}
+
+impl BlockedState {
+    fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+    }
+
+    fn match_host(&self, host: &str) -> Option<(&str, Option<&BlockMeta>)> {
+        let rule = matched_domain(host, &self.domains)?;
+        Some((rule, self.meta.get(rule)))
+    }
+}
+
+impl Sites for BlockedState {
+    fn blocked(&self, host: &str) -> bool {
+        is_blocked(host, &self.domains)
+    }
+}
+
+struct RefusalTracker {
+    cooldown: Duration,
+    last_emitted: HashMap<String, Instant>,
+    queue: VecDeque<SiteBlockEvent>,
+}
+
+impl RefusalTracker {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_emitted: HashMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn record_at(&mut self, now: Instant, key: &str, host: &str, meta: Option<BlockMeta>) {
+        if let Some(&last) = self.last_emitted.get(key)
+            && now.saturating_duration_since(last) < self.cooldown
+        {
+            return;
+        }
+        if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES {
+            self.last_emitted
+                .retain(|_, t| now.saturating_duration_since(*t) < self.cooldown);
+            if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES
+                && let Some(oldest_key) = self
+                    .last_emitted
+                    .iter()
+                    .min_by_key(|(_, t)| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_emitted.remove(&oldest_key);
+            }
+        }
+        self.last_emitted.insert(key.to_string(), now);
+        let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.queue.push_back(SiteBlockEvent {
+            host: normalized_host,
+            meta,
+        });
+        while self.queue.len() > MAX_REFUSAL_EVENTS {
+            self.queue.pop_front();
+        }
+    }
+
+    fn drain(&mut self) -> Vec<SiteBlockEvent> {
+        self.queue.drain(..).collect()
+    }
+}
+
 struct Shared {
-    blocked: RwLock<Arc<HashSet<String>>>,
+    blocked: RwLock<Arc<BlockedState>>,
     refused: AtomicU64,
+    refusals: Mutex<RefusalTracker>,
     /// Our own listening ports (connections to them aren't relayed).
     ports: Vec<u16>,
     /// Connections being handled, and how many may be: in all, and per user
@@ -82,9 +165,14 @@ struct Relayed {
 
 impl Shared {
     fn new(ports: Vec<u16>, max: usize) -> Shared {
+        Self::with_cooldown(ports, max, REFUSAL_COOLDOWN)
+    }
+
+    fn with_cooldown(ports: Vec<u16>, max: usize, cooldown: Duration) -> Shared {
         Shared {
-            blocked: RwLock::new(Arc::new(HashSet::new())),
+            blocked: RwLock::new(Arc::new(BlockedState::default())),
             refused: AtomicU64::new(0),
+            refusals: Mutex::new(RefusalTracker::new(cooldown)),
             ports,
             slots: Mutex::new(Slots::default()),
             max,
@@ -95,11 +183,24 @@ impl Shared {
         }
     }
 
-    fn blocked(&self) -> Arc<HashSet<String>> {
+    fn blocked(&self) -> Arc<BlockedState> {
         self.blocked
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn record_refusal(&self, host: &str, rule: &str, meta: Option<BlockMeta>) {
+        if let Ok(mut tracker) = self.refusals.lock() {
+            tracker.record_at(Instant::now(), rule, host, meta);
+        }
+    }
+
+    fn drain_refusals(&self) -> Vec<SiteBlockEvent> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
     }
 
     /// Connections one user may have: most, but never all, so others can
@@ -138,7 +239,7 @@ impl Shared {
 /// The blocked sites, and where a plain-HTTP connection goes.
 struct Route<'a> {
     shared: &'a Shared,
-    blocked: Arc<HashSet<String>>,
+    blocked: Arc<BlockedState>,
     dst: IpAddr,
 }
 
@@ -154,7 +255,7 @@ impl<'a> Route<'a> {
 
 impl Sites for Route<'_> {
     fn blocked(&self, host: &str) -> bool {
-        is_blocked(host, &self.blocked)
+        is_blocked(host, &self.blocked.domains)
     }
 
     fn reaches(&self, host: &str) -> bool {
@@ -246,15 +347,19 @@ impl Proxy {
 
     /// Also closes the connections being relayed for sites that are
     /// blocked now: cutting connections by address can miss some.
-    pub fn set_blocked(&self, domains: HashSet<String>) {
+    pub fn set_blocked(&self, domains: HashSet<String>, meta: HashMap<String, BlockMeta>) {
         *self
             .shared
             .blocked
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(domains);
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockedState { domains, meta });
         let blocked = self.shared.blocked();
         for relayed in self.shared.relays().values() {
-            if relayed.hosts.iter().any(|h| is_blocked(h, &blocked)) {
+            if relayed
+                .hosts
+                .iter()
+                .any(|h| is_blocked(h, &blocked.domains))
+            {
                 for s in &relayed.sockets {
                     let _ = s.shutdown(Shutdown::Both);
                 }
@@ -264,6 +369,10 @@ impl Proxy {
 
     pub fn refused(&self) -> u64 {
         self.shared.refused.load(Ordering::Relaxed)
+    }
+
+    pub fn drain_refusals(&self) -> Vec<SiteBlockEvent> {
+        self.shared.drain_refusals()
     }
 }
 
@@ -386,10 +495,11 @@ impl Read for Deadline<'_> {
     }
 }
 
-fn refuse(client: &TcpStream, shared: &Shared, page: Option<&str>) {
+fn refuse(client: &TcpStream, shared: &Shared, page: Option<(&str, Option<&BlockMeta>)>) {
     shared.refused.fetch_add(1, Ordering::Relaxed);
-    if let Some(host) = page {
-        let _ = (&*client).write_all(block_page(host).as_bytes());
+    if let Some((host, meta)) = page {
+        let html = block_page(host, meta, deepwork_core::now());
+        let _ = (&*client).write_all(html.as_bytes());
     }
     let _ = client.shutdown(Shutdown::Both);
 }
@@ -414,10 +524,15 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 refuse(&client, shared, None);
                 return Ok(());
             }
-            let Some(host) = info.sni.filter(|h| !is_blocked(h, &blocked)) else {
+            let Some(host) = info.sni else {
                 refuse(&client, shared, None);
                 return Ok(());
             };
+            if let Some((rule, meta)) = blocked.match_host(&host) {
+                shared.record_refusal(&host, rule, meta.cloned());
+                refuse(&client, shared, None);
+                return Ok(());
+            }
             if !shared.leads_to(&host, dst.ip(), false) {
                 refuse(&client, shared, None);
                 return Ok(());
@@ -440,7 +555,12 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 match gate.feed(&buf[..n], &Route::new(shared, dst.ip()), &mut out) {
                     Ok(()) => {}
                     Err(Stop::Blocked(host)) => {
-                        refuse(&client, shared, Some(&host));
+                        let blocked = shared.blocked();
+                        let matched = blocked.match_host(&host);
+                        let meta = matched.and_then(|(_, m)| m);
+                        let rule = matched.map_or(host.as_str(), |(r, _)| r);
+                        shared.record_refusal(&host, rule, meta.cloned());
+                        refuse(&client, shared, Some((&host, meta)));
                         return Ok(());
                     }
                     Err(Stop::Invalid) => {
@@ -560,8 +680,13 @@ fn pump_http(
         if let Err(stop) = result {
             // The client retries on a new connection, where it gets the
             // block page.
-            if let Stop::Blocked(_) = stop {
+            if let Stop::Blocked(host) = stop {
                 shared.refused.fetch_add(1, Ordering::Relaxed);
+                let blocked = shared.blocked();
+                let matched = blocked.match_host(&host);
+                let meta = matched.and_then(|(_, m)| m.cloned());
+                let rule = matched.map_or(host.as_str(), |(r, _)| r);
+                shared.record_refusal(&host, rule, meta);
             }
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -591,7 +716,7 @@ fn relay(
     );
     // Blocked since it was checked, before it was registered.
     let blocked = shared.blocked();
-    if hosts.iter().any(|h| is_blocked(h, &blocked)) {
+    if hosts.iter().any(|h| is_blocked(h, &blocked.domains)) {
         return;
     }
     for s in [&client, &upstream] {

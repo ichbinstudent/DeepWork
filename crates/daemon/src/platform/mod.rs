@@ -11,7 +11,7 @@
 //! and add it to [`native`]. Start with [`System`] and [`ProcessTable`];
 //! the rest can stay `None` until it's ready.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,6 +20,7 @@ use deepwork_core::protocol::{Capabilities, NetStatus};
 
 use crate::browser::Layout;
 use crate::procs::Proc;
+use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -127,8 +128,13 @@ pub trait NetGuard: Send {
     fn supported(&self) -> NetWant;
     /// Called every tick; should be cheap when nothing changed.
     fn apply(&mut self, want: NetWant);
-    /// Domains the web filter refuses (with all their subdomains).
-    fn set_blocked(&mut self, domains: HashSet<String>);
+    /// Domains the web filter refuses (with all their subdomains) and their
+    /// active block metadata.
+    fn set_blocked(&mut self, domains: HashSet<String>, meta: HashMap<String, BlockMeta>);
+    /// Drain throttled blocked-site refusal events recorded by the web filter.
+    fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {
+        Vec::new()
+    }
     fn status(&self) -> NetStatus;
     /// Remove every rule (service stopping or uninstalling).
     fn cleanup(&mut self);
