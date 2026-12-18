@@ -25,7 +25,7 @@ use std::net::{
     TcpStream,
 };
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,7 @@ struct Shared {
     /// ([`Shared::per_user`]).
     slots: Mutex<Slots>,
     max: usize,
+    busy_warned: AtomicBool,
     names: Names,
     /// Connections being relayed, by number.
     relays: Mutex<HashMap<u64, Relayed>>,
@@ -76,7 +77,7 @@ struct Slots {
 /// A relayed connection: the sites it is for, and both of its sockets.
 struct Relayed {
     hosts: Vec<String>,
-    sockets: [TcpStream; 2],
+    sockets: [Arc<TcpStream>; 2],
 }
 
 impl Shared {
@@ -87,6 +88,7 @@ impl Shared {
             ports,
             slots: Mutex::new(Slots::default()),
             max,
+            busy_warned: AtomicBool::new(false),
             names: Names::default(),
             relays: Mutex::new(HashMap::new()),
             next_relay: AtomicU64::new(0),
@@ -104,6 +106,18 @@ impl Shared {
     /// still browse.
     fn per_user(&self) -> usize {
         self.max - self.max / 4
+    }
+
+    /// Log the busy warning once per saturation episode across concurrent
+    /// acceptor and worker threads.
+    fn warn_busy(&self) {
+        if !self.busy_warned.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "deepwork: web filter busy ({} connections, {} per user), refusing new ones",
+                self.max,
+                self.per_user()
+            );
+        }
     }
 
     fn relays(&self) -> MutexGuard<'_, HashMap<u64, Relayed>> {
@@ -161,6 +175,11 @@ fn no_ipv6(e: &io::Error) -> bool {
 
 /// How many connections may be relayed at once: each takes two open files
 /// and two threads. Leaves room for the service's other files.
+fn max_connections_for(files: usize) -> usize {
+    let floor = 32.min(files / 2);
+    (files.saturating_sub(256) / 2).clamp(floor, 4096)
+}
+
 fn max_connections() -> usize {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -172,7 +191,7 @@ fn max_connections() -> usize {
     } else {
         1024
     };
-    (files.saturating_sub(256) / 2).clamp(32, 4096)
+    max_connections_for(files)
 }
 
 impl Proxy {
@@ -248,25 +267,47 @@ impl Proxy {
     }
 }
 
-/// One of the [`Shared::max`] connections, of a user; freed when dropped.
+/// One of the [`Shared::max`] connections, optionally bound to a user;
+/// freed when dropped.
 struct Slot {
     shared: Arc<Shared>,
-    uid: u32,
+    uid: Option<u32>,
 }
 
 impl Slot {
-    fn take(shared: &Arc<Shared>, uid: u32) -> Option<Slot> {
+    /// Reserve a global slot before spawning a worker thread.
+    fn take_global(shared: &Arc<Shared>) -> Option<Slot> {
         let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = slots.per_user.get(&uid).copied().unwrap_or(0);
-        if slots.total >= shared.max || mine >= shared.per_user() {
+        if slots.total >= shared.max {
             return None;
         }
         slots.total += 1;
-        slots.per_user.insert(uid, mine + 1);
         Some(Slot {
             shared: shared.clone(),
-            uid,
+            uid: None,
         })
+    }
+
+    /// Upgrade a global slot with the resolved user UID, enforcing the
+    /// per-user quota. Returns `false` if the user is already at their limit.
+    fn assign_user(&mut self, uid: u32) -> bool {
+        if self.uid.is_some() {
+            return false;
+        }
+        let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = slots.per_user.get(&uid).copied().unwrap_or(0);
+        if mine >= self.shared.per_user() {
+            return false;
+        }
+        slots.per_user.insert(uid, mine + 1);
+        self.uid = Some(uid);
+        true
+    }
+
+    #[cfg(test)]
+    fn take(shared: &Arc<Shared>, uid: u32) -> Option<Slot> {
+        let mut slot = Slot::take_global(shared)?;
+        slot.assign_user(uid).then_some(slot)
     }
 }
 
@@ -274,10 +315,12 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots.total -= 1;
-        if let Some(n) = slots.per_user.get_mut(&self.uid) {
+        if let Some(uid) = self.uid
+            && let Some(n) = slots.per_user.get_mut(&uid)
+        {
             *n -= 1;
             if *n == 0 {
-                slots.per_user.remove(&self.uid);
+                slots.per_user.remove(&uid);
             }
         }
     }
@@ -285,7 +328,6 @@ impl Drop for Slot {
 
 fn spawn_acceptor(listener: TcpListener, kind: Kind, shared: Arc<Shared>) {
     std::thread::spawn(move || {
-        let mut warned = false;
         for conn in listener.incoming() {
             let Ok(conn) = conn else {
                 // Out of files or memory: don't spin.
@@ -295,27 +337,30 @@ fn spawn_acceptor(listener: TcpListener, kind: Kind, shared: Arc<Shared>) {
             let Ok(dst) = original_dst(&conn) else {
                 continue;
             };
-            // Over the limit (or whose it is unknown), the connection is
-            // closed: refused, not let through.
-            let uid = conn
-                .peer_addr()
-                .ok()
-                .and_then(|from| owner::owner(from, dst));
-            let Some(slot) = uid.and_then(|uid| Slot::take(&shared, uid)) else {
-                if !warned && uid.is_some() {
-                    eprintln!(
-                        "deepwork: web filter busy ({} connections, {} per user), refusing new ones",
-                        shared.max,
-                        shared.per_user()
-                    );
-                    warned = true;
-                }
+            // Cap total worker threads here; ownership lookup and per-user
+            // quota enforcement run inside the worker so /proc reads never
+            // stall the accept loop.
+            let Some(mut slot) = Slot::take_global(&shared) else {
+                shared.warn_busy();
                 continue;
             };
-            warned = false;
             let _ = std::thread::Builder::new()
                 .stack_size(256 * 1024)
                 .spawn(move || {
+                    // Over the limit (or whose it is unknown), the connection
+                    // is closed: refused, not let through.
+                    let uid = conn
+                        .peer_addr()
+                        .ok()
+                        .and_then(|from| owner::owner(from, dst));
+                    let Some(uid) = uid else {
+                        return;
+                    };
+                    if !slot.assign_user(uid) {
+                        slot.shared.warn_busy();
+                        return;
+                    }
+                    slot.shared.busy_warned.store(false, Ordering::Relaxed);
                     let _ = handle(conn, kind, dst, &slot.shared);
                     drop(slot);
                 });
@@ -533,16 +578,15 @@ fn relay(
     hosts: Vec<String>,
     shared: &Shared,
 ) {
-    let (Ok(c), Ok(u)) = (client.try_clone(), upstream.try_clone()) else {
-        return;
-    };
+    let client = Arc::new(client);
+    let upstream = Arc::new(upstream);
     let id = shared.next_relay.fetch_add(1, Ordering::Relaxed);
     let _registered = Registered { shared, id };
     shared.relays().insert(
         id,
         Relayed {
             hosts: hosts.clone(),
-            sockets: [c, u],
+            sockets: [Arc::clone(&client), Arc::clone(&upstream)],
         },
     );
     // Blocked since it was checked, before it was registered.
@@ -561,9 +605,8 @@ fn relay(
     });
     let (tx, rx) = mpsc::channel();
     let watch = gate.as_ref().is_some_and(HttpGate::awaiting_upgrade);
-    let (Ok(c2), Ok(u2)) = (client.try_clone(), upstream.try_clone()) else {
-        return;
-    };
+    let c2 = Arc::clone(&client);
+    let u2 = Arc::clone(&upstream);
     let act = activity.clone();
     let back = std::thread::Builder::new()
         .stack_size(128 * 1024)
