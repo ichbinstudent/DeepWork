@@ -13,7 +13,7 @@ use gtk::{gdk, glib};
 use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
-use crate::util::{FormError, clear_listbox, dot, icon_button, list_summary, text_button};
+use crate::util::{FormError, clear_listbox, dot, icon_button, list_summary, pill, text_button};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
@@ -21,7 +21,82 @@ mod blocking_rules;
 mod draft;
 
 use blocking_rules::{build_app_group, build_website_group};
-use draft::BlockDraft;
+use draft::{BlockDraft, RangeLockState, per_day_schedule_ranges};
+
+const FULL_DAY_NAMES: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+fn format_hm(min: u32) -> String {
+    format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+fn schedule_subtitle(ranges: &[[u32; 2]], schedule_locked: bool) -> String {
+    if schedule_locked {
+        format!(
+            "{} · locked until the block is off",
+            describe_schedule(ranges)
+        )
+    } else {
+        describe_schedule(ranges)
+    }
+}
+
+fn render_schedule_ranges(
+    ed: &Rc<Editor>,
+    grid: &ScheduleGrid,
+    sub: &adw::SwitchRow,
+    list: &gtk::ListBox,
+) {
+    clear_listbox(list);
+    let ranges = {
+        let draft = ed.draft.borrow();
+        per_day_schedule_ranges(&draft.config.schedule)
+    };
+    for (day_idx, start_min, end_min) in ranges {
+        let weekly_range = [
+            day_idx as u32 * 1440 + start_min,
+            day_idx as u32 * 1440 + end_min,
+        ];
+        let time_str = format!("{}–{}", format_hm(start_min), format_hm(end_min));
+        let row = adw::ActionRow::builder()
+            .title(FULL_DAY_NAMES[day_idx])
+            .subtitle(&time_str)
+            .build();
+        let lock_state = ed.draft.borrow().range_lock_state(weekly_range);
+        if lock_state != RangeLockState::Unlocked {
+            row.add_suffix(&pill("Locked", "locked"));
+        }
+        let tooltip = match lock_state {
+            RangeLockState::Locked => "Locked ranges can't be removed",
+            RangeLockState::PartiallyLocked => "Remove unlocked time from range",
+            RangeLockState::Unlocked => "Remove time range",
+        };
+        let rm = icon_button("user-trash-symbolic", tooltip);
+        let rm_label = format!("Remove {} {time_str}", FULL_DAY_NAMES[day_idx]);
+        rm.update_property(&[gtk::accessible::Property::Label(&rm_label)]);
+        rm.set_sensitive(lock_state != RangeLockState::Locked);
+        let (ed2, grid2, sub2, list2) = (ed.clone(), grid.clone(), sub.clone(), list.clone());
+        rm.connect_clicked(move |_| {
+            let (merged, sched_locked) = {
+                let mut draft = ed2.draft.borrow_mut();
+                let m = draft.remove_schedule_range(weekly_range);
+                (m, draft.schedule_locked())
+            };
+            grid2.set_ranges(&merged);
+            sub2.set_subtitle(&schedule_subtitle(&merged, sched_locked));
+            render_schedule_ranges(&ed2, &grid2, &sub2, &list2);
+        });
+        row.add_suffix(&rm);
+        list.append(&row);
+    }
+}
 
 struct Editor {
     ctx: Rc<Ctx>,
@@ -340,11 +415,15 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     // ------------------------------------------------------------- schedule
     let sched_group = group(
         "Schedule",
-        "Turn the block on automatically. Drag across the grid to pick times.",
+        "Turn the block on automatically. Drag, click, or use arrow keys and Space on the grid, \
+         or add time ranges below.",
     );
     let sched_switch = adw::SwitchRow::builder()
         .title("Block on a schedule")
-        .subtitle(describe_schedule(&cfg.schedule))
+        .subtitle(schedule_subtitle(
+            &cfg.schedule,
+            locked && cfg.schedule_enabled,
+        ))
         .active(cfg.schedule_enabled)
         .build();
     sched_group.add(&sched_switch);
@@ -362,10 +441,6 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     if locked && cfg.schedule_enabled {
         // The daemon refuses turning a locked schedule off, so don't offer it.
         sched_switch.set_sensitive(false);
-        sched_switch.set_subtitle(&format!(
-            "{} · locked until the block is off",
-            describe_schedule(&cfg.schedule)
-        ));
     }
     let grid = ScheduleGrid::new();
     grid.set_ranges(&cfg.schedule);
@@ -390,18 +465,57 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         ("Mornings", (0..7).map(|d| day(d, 360, 720)).collect()),
         ("Clear", vec![]),
     ];
+
+    let ranges_list = boxed_list();
+    ranges_list.set_placeholder(Some(
+        &gtk::Label::builder()
+            .label("No scheduled times yet. Add a range above or select slots in the grid.")
+            .wrap(true)
+            .margin_top(14)
+            .margin_bottom(14)
+            .margin_start(12)
+            .margin_end(12)
+            .css_classes(["muted-text"])
+            .build(),
+    ));
+
+    let render_ranges: Rc<dyn Fn()> = {
+        let (ed, grid, sub, list) = (
+            ed.clone(),
+            grid.clone(),
+            sched_switch.clone(),
+            ranges_list.clone(),
+        );
+        Rc::new(move || render_schedule_ranges(&ed, &grid, &sub, &list))
+    };
+
     {
         let ed = ed.clone();
+        let grid_sync = grid.clone();
         let sub = sched_switch.clone();
+        let render = render_ranges.clone();
         grid.connect_changed(move |ranges| {
-            sub.set_subtitle(&describe_schedule(&ranges));
-            ed.draft.borrow_mut().config.schedule = ranges;
+            let (merged, sched_locked) = {
+                let mut draft = ed.draft.borrow_mut();
+                let m = draft.set_schedule(ranges.clone());
+                (m, draft.schedule_locked())
+            };
+            if merged != ranges {
+                grid_sync.set_ranges(&merged);
+            }
+            sub.set_subtitle(&schedule_subtitle(&merged, sched_locked));
+            render();
         });
     }
     for (label, ranges) in schedule_presets {
         let b = gtk::Button::builder().label(label).build();
         b.add_css_class("flat");
-        let (ed, grid, sub) = (ed.clone(), grid.clone(), sched_switch.clone());
+        let (ed, grid, sub, render) = (
+            ed.clone(),
+            grid.clone(),
+            sched_switch.clone(),
+            render_ranges.clone(),
+        );
         b.connect_clicked(move |_| {
             let mut merged = if label == "Clear" {
                 vec![]
@@ -409,33 +523,134 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                 ed.draft.borrow().config.schedule.clone()
             };
             merged.extend(ranges.iter().copied());
-            let merged = deepwork_core::model::normalize_schedule(&merged);
-            let merged = if ed.draft.borrow().locked && ed.draft.borrow().original.schedule_enabled
-            {
-                // Can't clear locked time; keep the original ranges.
-                let mut m = merged;
-                m.extend(ed.draft.borrow().original.schedule.iter().copied());
-                deepwork_core::model::normalize_schedule(&m)
-            } else {
-                merged
+            let (merged, sched_locked) = {
+                let mut draft = ed.draft.borrow_mut();
+                let m = draft.set_schedule(merged);
+                (m, draft.schedule_locked())
             };
             grid.set_ranges(&merged);
-            sub.set_subtitle(&describe_schedule(&merged));
-            ed.draft.borrow_mut().config.schedule = merged;
+            sub.set_subtitle(&schedule_subtitle(&merged, sched_locked));
+            render();
         });
         preset_row.append(&b);
     }
     grid_card.append(&preset_row);
     sched_group.add(&grid_card);
+
+    // Native keyboard- and single-pointer-accessible time-range builder.
+    let range_builder = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(12)
+        .build();
+    range_builder.add_css_class("schedule-range-builder");
+
+    let day_box = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .build();
+    let mut day_buttons = Vec::with_capacity(7);
+    for (idx, short_name) in deepwork_core::DAY_NAMES.iter().enumerate() {
+        let btn = gtk::ToggleButton::builder()
+            .label(*short_name)
+            .tooltip_text(FULL_DAY_NAMES[idx])
+            .active(idx < 5)
+            .build();
+        btn.add_css_class("schedule-day-btn");
+        btn.update_property(&[gtk::accessible::Property::Label(FULL_DAY_NAMES[idx])]);
+        day_box.append(&btn);
+        day_buttons.push(btn);
+    }
+    range_builder.append(&day_box);
+
+    let start_labels: Vec<String> = (0..48).map(|i| format_hm(i * 30)).collect();
+    let start_strs: Vec<&str> = start_labels.iter().map(String::as_str).collect();
+    let start_dd = gtk::DropDown::from_strings(&start_strs);
+    start_dd.set_selected(18); // 09:00
+    start_dd.update_property(&[gtk::accessible::Property::Label("Start time")]);
+
+    let end_labels: Vec<String> = (1..=48).map(|i| format_hm(i * 30)).collect();
+    let end_strs: Vec<&str> = end_labels.iter().map(String::as_str).collect();
+    let end_dd = gtk::DropDown::from_strings(&end_strs);
+    end_dd.set_selected(33); // 17:00
+    end_dd.update_property(&[gtk::accessible::Property::Label("End time")]);
+
+    let add_range_btn = gtk::Button::builder()
+        .label("Add range")
+        .valign(gtk::Align::Center)
+        .build();
+    add_range_btn.add_css_class("suggested-action");
+    {
+        let ed = ed.clone();
+        let grid = grid.clone();
+        let sub = sched_switch.clone();
+        let render = render_ranges.clone();
+        let start_dd = start_dd.clone();
+        let end_dd = end_dd.clone();
+        add_range_btn.connect_clicked(move |_| {
+            let selected_days: Vec<usize> = day_buttons
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.is_active().then_some(i))
+                .collect();
+            let start_min = start_dd.selected() * 30;
+            let end_min = (end_dd.selected() + 1) * 30;
+            let res = {
+                let mut draft = ed.draft.borrow_mut();
+                draft
+                    .add_schedule_ranges(&selected_days, start_min, end_min)
+                    .map(|m| (m, draft.schedule_locked()))
+            };
+            match res {
+                Ok((merged, sched_locked)) => {
+                    grid.set_ranges(&merged);
+                    sub.set_subtitle(&schedule_subtitle(&merged, sched_locked));
+                    render();
+                }
+                Err(msg) => ed.ctx.toast(&msg),
+            }
+        });
+    }
+
+    let time_row = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .build();
+    let from_lbl = gtk::Label::builder()
+        .label("From")
+        .valign(gtk::Align::Center)
+        .build();
+    let to_lbl = gtk::Label::builder()
+        .label("to")
+        .valign(gtk::Align::Center)
+        .build();
+    time_row.append(&from_lbl);
+    time_row.append(&start_dd);
+    time_row.append(&to_lbl);
+    time_row.append(&end_dd);
+    time_row.append(&add_range_btn);
+    range_builder.append(&time_row);
+
+    sched_group.add(&range_builder);
+    sched_group.add(&ranges_list);
+    render_ranges();
+
     {
         let ed = ed.clone();
         let card = grid_card.clone();
+        let builder = range_builder.clone();
+        let list = ranges_list.clone();
         card.set_sensitive(cfg.schedule_enabled);
+        builder.set_sensitive(cfg.schedule_enabled);
+        list.set_sensitive(cfg.schedule_enabled);
         let hint = sched_hint.clone();
         sched_switch.connect_active_notify(move |s| {
-            ed.draft.borrow_mut().config.schedule_enabled = s.is_active();
-            card.set_sensitive(s.is_active());
-            hint.set_visible(s.is_active() && ed.draft.borrow().config.lock == LockKind::None);
+            let active = s.is_active();
+            ed.draft.borrow_mut().config.schedule_enabled = active;
+            card.set_sensitive(active);
+            builder.set_sensitive(active);
+            list.set_sensitive(active);
+            hint.set_visible(active && ed.draft.borrow().config.lock == LockKind::None);
         });
     }
     prefs.add(&sched_group);
