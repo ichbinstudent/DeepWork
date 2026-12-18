@@ -7,7 +7,25 @@ use std::rc::Rc;
 use gtk::gdk;
 use gtk::prelude::*;
 
-use super::{a11y, set_source};
+use crate::theme::RING_TRACK_ALPHA;
+use crate::util::color_rgba;
+
+use super::{a11y, connect_theme_redraw, set_source_alpha, set_source_opaque};
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum RingColor {
+    Accent,
+    Named(String),
+}
+
+impl RingColor {
+    fn resolve(&self) -> gdk::RGBA {
+        match self {
+            Self::Accent => super::accent(),
+            Self::Named(name) => color_rgba(name),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RingMode {
@@ -74,7 +92,7 @@ fn update_a11y_cache(cache: &mut Option<RingA11y>, next: &RingA11y) -> bool {
 pub struct Ring {
     pub widget: gtk::Overlay,
     area: gtk::DrawingArea,
-    state: Rc<RefCell<(f64, gdk::RGBA)>>,
+    state: Rc<RefCell<(f64, RingColor)>>,
     last_a11y: Rc<RefCell<Option<RingA11y>>>,
     pub time: gtk::Label,
     pub caption: gtk::Label,
@@ -85,22 +103,26 @@ impl Ring {
         let area = a11y::drawing_area(gtk::AccessibleRole::ProgressBar);
         area.set_content_width(size);
         area.set_content_height(size);
+        connect_theme_redraw(&area);
         a11y::set_progress_range(&area, 0.0, 100.0);
-        let state = Rc::new(RefCell::new((0.0, super::accent())));
+        let state = Rc::new(RefCell::new((0.0, RingColor::Accent)));
         let st = state.clone();
         area.set_draw_func(move |area, cr, w, h| {
-            let (frac, color): (f64, gdk::RGBA) = *st.borrow();
+            let (frac, color): (f64, gdk::RGBA) = {
+                let s = st.borrow();
+                (s.0, s.1.resolve())
+            };
             let fg = area.color();
             let line = 12.0;
             let r = (w.min(h) as f64 - line) / 2.0;
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             cr.set_line_width(line);
             cr.set_line_cap(gtk::cairo::LineCap::Round);
-            set_source(cr, &fg, 0.08);
+            set_source_alpha(cr, &fg, RING_TRACK_ALPHA);
             cr.arc(cx, cy, r, 0.0, 2.0 * PI);
             let _ = cr.stroke();
             if frac > 0.0 {
-                set_source(cr, &color, 1.0);
+                set_source_opaque(cr, &color);
                 let start = -PI / 2.0;
                 cr.arc(cx, cy, r, start, start + 2.0 * PI * frac.clamp(0.002, 1.0));
                 let _ = cr.stroke();
@@ -141,7 +163,7 @@ impl Ring {
         }
     }
 
-    pub fn set(&self, fraction: f64, color: gdk::RGBA, time: &str, caption: &str, mode: RingMode) {
+    pub fn set(&self, fraction: f64, color: RingColor, time: &str, caption: &str, mode: RingMode) {
         let changed = {
             let s = self.state.borrow();
             (s.0 - fraction).abs() > 1e-4 || s.1 != color
