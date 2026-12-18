@@ -35,6 +35,18 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// used instead, so blocks and locks aren't lost. State from a newer release
 /// is refused rather than overwritten.
 pub fn load(path: &Path) -> Result<Persisted, String> {
+    load_inner(path, false)
+}
+
+/// Load the state for `--cleanup` lock enforcement. Unlike [`load`], a corrupt
+/// `state.json` (or corrupt backup when `state.json` is missing) without a
+/// usable backup returns an error rather than falling back to an empty state,
+/// and no files are written.
+pub fn load_for_cleanup(path: &Path) -> Result<Persisted, String> {
+    load_inner(path, true)
+}
+
+fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
     let Some(bytes) = read(path)? else {
         let backup_path = backup(path);
         let Some(bak_bytes) = read(&backup_path)? else {
@@ -43,15 +55,24 @@ pub fn load(path: &Path) -> Result<Persisted, String> {
         match serde_json::from_slice::<Persisted>(&bak_bytes) {
             Ok(state) => {
                 let state = check_format(&backup_path, state)?;
-                eprintln!(
-                    "deepwork: {} is missing; restoring state from {}",
-                    path.display(),
-                    backup_path.display()
-                );
-                keep_copy(path, &bak_bytes);
+                if !strict {
+                    eprintln!(
+                        "deepwork: {} is missing; restoring state from {}",
+                        path.display(),
+                        backup_path.display()
+                    );
+                    keep_copy(path, &bak_bytes);
+                }
                 return Ok(state);
             }
             Err(e) => {
+                if strict {
+                    return Err(format!(
+                        "{} is missing and {} is corrupt ({e})",
+                        path.display(),
+                        backup_path.display()
+                    ));
+                }
                 eprintln!(
                     "deepwork: {} is missing and {} is corrupt ({e}); starting without blocks",
                     path.display(),
@@ -64,12 +85,16 @@ pub fn load(path: &Path) -> Result<Persisted, String> {
     match serde_json::from_slice::<Persisted>(&bytes) {
         Ok(state) => {
             let state = check_format(path, state)?;
-            keep_copy(&backup(path), &bytes);
+            if !strict {
+                keep_copy(&backup(path), &bytes);
+            }
             Ok(state)
         }
         Err(e) => {
             eprintln!("deepwork: {} is corrupt ({e})", path.display());
-            keep_copy(&path.with_extension("json.corrupt"), &bytes);
+            if !strict {
+                keep_copy(&path.with_extension("json.corrupt"), &bytes);
+            }
             let backup_path = backup(path);
             if let Some(bytes) = read(&backup_path)?
                 && let Ok(state) = serde_json::from_slice(&bytes)
@@ -77,6 +102,12 @@ pub fn load(path: &Path) -> Result<Persisted, String> {
                 let state = check_format(&backup_path, state)?;
                 eprintln!("deepwork: using the backup state instead");
                 return Ok(state);
+            }
+            if strict {
+                return Err(format!(
+                    "{} is corrupt ({e}) and no usable backup exists",
+                    path.display()
+                ));
             }
             eprintln!("deepwork: no usable backup either; starting without blocks");
             Ok(Persisted::default())
