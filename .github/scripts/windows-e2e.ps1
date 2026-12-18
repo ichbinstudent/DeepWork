@@ -76,6 +76,23 @@ function Wait-Until([scriptblock]$cond, [int]$seconds = 15) {
     }
     [bool](& $cond)
 }
+function Stop-Block([string]$name) {
+    $ErrorActionPreference = 'Continue'
+    $out = & $ctl stop $name 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Write-Host "> deepworkctl stop $name`n$out"
+    if ($code -eq 0) { return }
+    Check ($out -match 'Exit ready') "deepworkctl stop $name starts exit cooldown"
+    Start-Sleep -Seconds 30
+    Check (Wait-Until {
+        $ErrorActionPreference = 'Continue'
+        & $ctl stop $name *> $null
+        $ok = $LASTEXITCODE -eq 0
+        $ErrorActionPreference = 'Stop'
+        $ok
+    } 15) "deepworkctl stop $name succeeds after cooldown"
+}
 function ServiceUp {
     for ($i = 0; $i -lt 40; $i++) {
         $s = Get-Service DeepWork -ErrorAction SilentlyContinue
@@ -119,7 +136,7 @@ Check ((New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs
 
 $out = Ctl status
 Check ($out -match 'No blocks yet') 'status answers'
-$out = Ctl add Test list:gambling example.com
+$out = Ctl add Test --lock none list:gambling example.com
 Check ($out -match 'deepworkctl start Test') 'add suggests the name'
 Ctl start Test 5 | Out-Null
 Wait-Until {
@@ -193,7 +210,7 @@ $keep = Start-Pinger 'keepme'
 try { query session } catch { Write-Host 'query session is not available' }
 Start-Sleep -Seconds 12
 Check (-not $open.HasExited -and -not $running.HasExited) 'the test programs run'
-$out = Ctl add Apps app:blockme app:windowed.exe
+$out = Ctl add Apps --lock none app:blockme app:windowed.exe
 Ctl start Apps 5 | Out-Null
 Check ($running.WaitForExit(20000)) 'a running program is closed'
 Check ($open.WaitForExit(15000)) 'a program with a window is closed'
@@ -201,7 +218,7 @@ Check (Test-Path $asked) 'it was asked to close first'
 $again = Start-Pinger 'blockme'
 Check ($again.WaitForExit(5000)) 'a blocked program is closed when it starts'
 Check (-not $keep.HasExited) 'another program keeps running'
-Ctl stop Apps | Out-Null
+Stop-Block 'Apps'
 $after = Start-Pinger 'blockme'
 Start-Sleep -Seconds 3
 Check (-not $after.HasExited) 'the program runs after the block'
@@ -295,7 +312,7 @@ Start-Sleep -Milliseconds 1200
 Check (ServiceUp) 'the service restarts after being killed'
 Check (@(Get-Process deepwork-daemon).Count -eq 1) 'only one service process'
 
-Ctl stop Test | Out-Null
+Stop-Block 'Test'
 Wait-Until {
     -not ((Get-Content $hosts -Raw) -match 'example\.com') -and -not ((Blocklist) -contains 'example.com')
 } 10 | Out-Null

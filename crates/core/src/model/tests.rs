@@ -575,3 +575,15 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
+    assert_eq!(BlockConfig::default().lock, LockKind::Random);
+
+    let explicit_none: BlockConfig =
+        serde_json::from_str(r#"{"name":"Unlocked","lock":"none"}"#).unwrap();
+    assert_eq!(explicit_none.lock, LockKind::None);
+
+    let legacy_omitted: BlockConfig = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
+    assert_eq!(legacy_omitted.lock, LockKind::None);
+}
