@@ -196,3 +196,41 @@ fn accessible_desc_covers_all_six_icon_states() {
         );
     }
 }
+
+#[test]
+fn tray_menu_tracks_session_lock_independently_of_settings_protection() {
+    // Active protected block with session locked and settings unlocked: tray still shows Unlock.
+    let mut settings_unlocked = block(true, true);
+    settings_unlocked.id = "b_sess_locked".into();
+    settings_unlocked.protected = true;
+    settings_unlocked.session_locked = true;
+    settings_unlocked.settings_locked = false;
+    let (look, items) = compute(Some(&status(vec![settings_unlocked])), 0.0, Some(true));
+    assert_eq!(look.icon, "locked");
+    let sub = items.iter().find(|i| i.label.contains("Social")).unwrap();
+    assert!(
+        sub.children
+            .iter()
+            .any(|c| c.action == Some(Action::Unlock("b_sess_locked".into())))
+    );
+    assert!(
+        !sub.children
+            .iter()
+            .any(|c| c.action == Some(Action::Stop("b_sess_locked".into())))
+    );
+
+    // Active protected block with session unlocked and settings still locked: tray shows Stop….
+    let mut session_unlocked = block(true, true);
+    session_unlocked.id = "b_sess_unlocked".into();
+    session_unlocked.protected = true;
+    session_unlocked.session_locked = false;
+    session_unlocked.settings_locked = true;
+    let (look, items) = compute(Some(&status(vec![session_unlocked])), 0.0, Some(true));
+    assert_eq!(look.icon, "active");
+    let sub = items.iter().find(|i| i.label.contains("Social")).unwrap();
+    assert!(
+        sub.children
+            .iter()
+            .any(|c| c.label == "Stop…" && c.action == Some(Action::Stop("b_sess_unlocked".into())))
+    );
+}

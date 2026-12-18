@@ -234,7 +234,7 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             short_clock(back - now),
         )
     } else if enforcing {
-        let locked = active.iter().any(|b| b.locked);
+        let locked = active.iter().any(|b| b.session_locked);
         (
             if locked { "locked" } else { "active" },
             format!(
@@ -269,10 +269,9 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
                 ));
             }
             sub.push(Item::separator());
-            if !b.locked {
-                sub.push(Item::new("Stop", Action::Stop(b.id.clone())));
-            } else if !b.protected && matches!(b.config.lock, LockKind::Random | LockKind::Password)
-            {
+            if !b.session_locked {
+                sub.push(Item::new("Stop…", Action::Stop(b.id.clone())));
+            } else if matches!(b.config.lock, LockKind::Random | LockKind::Password) {
                 sub.push(Item::new("Unlock…", Action::Unlock(b.id.clone())));
             } else {
                 sub.push(Item::info(match b.config.lock {
@@ -287,9 +286,9 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
             };
             let label = format_locked_block_label(
                 format!("{} — {state}", b.config.name),
-                b.locked.then(|| "Locked".to_string()),
+                b.session_locked.then(|| "Locked".to_string()),
             );
-            items.push(Item::submenu(label, sub).with_icon(b.locked.then_some(LOCK_ICON)));
+            items.push(Item::submenu(label, sub).with_icon(b.session_locked.then_some(LOCK_ICON)));
         }
     }
 
@@ -368,6 +367,8 @@ pub mod test_util {
             active,
             enforcing: active,
             locked,
+            session_locked: active && locked,
+            settings_locked: locked,
             on_break: false,
             paused: false,
             session_until: 0.0,

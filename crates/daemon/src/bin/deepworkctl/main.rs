@@ -3,7 +3,7 @@
 use deepwork_core::client::Client;
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use deepwork_core::{format_duration, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
@@ -11,7 +11,8 @@ const USAGE: &str = "usage: deepworkctl <command>
   status                 show blocks and what's running
   start <block> <min>    start a block for <min> minutes
   stop <block>           stop a block (if it isn't locked)
-  unlock <block>         unlock a block with a random-text lock
+  unlock <block> [session|settings]
+                         unlock a block's session (default) or settings with a random-text lock
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if any block is locked or a freeze is running
   lists                  show the built-in filter lists
@@ -144,17 +145,24 @@ fn main() {
             client.stop_block(&b.id).unwrap_or_else(|e| fail(&e));
             println!("Stopped “{}”", b.config.name);
         }
-        ["unlock", key] => {
+        ["unlock", key] | ["unlock", key, "session"] | ["unlock", key, "settings"] => {
+            let scope = if args.get(2).map(String::as_str) == Some("settings") {
+                UnlockScope::Settings
+            } else {
+                UnlockScope::Session
+            };
             let s = status();
             let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
-            let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
+            let text = client
+                .unlock_challenge(&b.id, scope)
+                .unwrap_or_else(|e| fail(&e));
             println!("Type this text to unlock “{}”:\n\n{text}\n", b.config.name);
             let mut answer = String::new();
             std::io::stdin()
                 .read_line(&mut answer)
                 .unwrap_or_else(|e| fail(&e));
             client
-                .unlock(&b.id, answer.trim_end_matches(['\r', '\n']))
+                .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
                 .unwrap_or_else(|e| fail(&e));
             println!("Unlocked “{}”", b.config.name);
         }

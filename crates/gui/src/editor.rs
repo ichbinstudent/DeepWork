@@ -6,7 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, COLORS, LockKind};
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
 
@@ -271,7 +271,7 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let cfg = existing.map(|b| b.config.clone()).unwrap_or_default();
-    let locked = existing.is_some_and(|b| b.locked);
+    let locked = existing.is_some_and(|b| b.settings_locked);
     let has_password = existing.is_some_and(|b| b.has_password);
     let ed = Rc::new(Editor {
         ctx: ctx.clone(),
@@ -332,16 +332,16 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         }
     };
     let banner = adw::Banner::new(&match existing {
-        Some(b) if b.locked && !b.active && b.protected => format!(
+        Some(b) if b.settings_locked && !b.active && b.protected => format!(
             "Protected until {}. {locked_hint}",
             format_time(b.config.protect_until)
         ),
         _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);
-    if let Some(b) = existing
-        .filter(|b| b.locked && matches!(b.config.lock, LockKind::Random | LockKind::Password))
-    {
+    if let Some(b) = existing.filter(|b| {
+        b.settings_locked && matches!(b.config.lock, LockKind::Random | LockKind::Password)
+    }) {
         banner.set_button_label(Some("Unlock…"));
         let (ctx, b) = (ctx.clone(), b.clone());
         banner.connect_button_clicked(move |_| {
@@ -354,7 +354,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
                     open(&ctx2, Some(&fresh));
                 }
             });
-            dialogs::unlock_then(&ctx, &b, reopen);
+            dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);
         });
     }
     page_box.append(&banner);
