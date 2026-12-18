@@ -333,6 +333,7 @@ function Stop-DeepWork {
 }
 Check (Stop-DeepWork) 'the service stops'
 Remove-Item "$data\state\state.json"
+Remove-Item "$data\state\state.json.bak" -ErrorAction SilentlyContinue
 Start-Service DeepWork
 Check (ServiceUp) 'the service runs without the lock'
 Uninstall @('/PURGE=1') | Out-Null

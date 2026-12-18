@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use crate::server::{Caller, Slot, UserId, handle_conn, permitted};
+use crate::persist::Saver;
+use crate::server::{Caller, Slot, UserId, handle_conn_with_saver, permitted};
 use crate::state::Daemon;
 
 #[cfg(target_os = "linux")]
@@ -42,6 +43,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 pub fn serve(
     path: &Path,
     daemon: Arc<RwLock<Daemon>>,
+    saver: Arc<Saver>,
     allowed: Option<Vec<UserId>>,
 ) -> std::io::Result<()> {
     let _ = fs::remove_file(path);
@@ -64,6 +66,7 @@ pub fn serve(
             continue;
         };
         let daemon = daemon.clone();
+        let saver = saver.clone();
         let allowed = allowed.clone();
         std::thread::spawn(move || {
             let _slot = slot;
@@ -72,7 +75,7 @@ pub fn serve(
             let Ok(writer) = stream.try_clone() else {
                 return;
             };
-            handle_conn(stream, writer, daemon, Some(caller), ok);
+            handle_conn_with_saver(stream, writer, daemon, saver, Some(caller), ok);
         });
     }
     Ok(())

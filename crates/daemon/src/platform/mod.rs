@@ -217,17 +217,21 @@ pub const DEFAULT_UID_MIN: u32 = if cfg!(target_os = "macos") { 500 } else { 100
 pub fn serve(
     path: &std::path::Path,
     daemon: std::sync::Arc<std::sync::RwLock<crate::state::Daemon>>,
+    saver: std::sync::Arc<crate::persist::Saver>,
     allowed: Option<Vec<crate::server::UserId>>,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
-    return unix_ipc::serve(path, daemon, allowed);
+    return unix_ipc::serve(path, daemon, saver, allowed);
     #[cfg(windows)]
-    return windows::serve(path, daemon, allowed);
+    return windows::serve(path, daemon, saver, allowed);
     #[cfg(not(any(unix, windows)))]
-    return Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "no IPC transport for this OS",
-    ));
+    {
+        let _ = (path, daemon, saver, allowed);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no IPC transport for this OS",
+        ))
+    }
 }
 
 /// Whether the daemon runs with full privileges (root / SYSTEM).
