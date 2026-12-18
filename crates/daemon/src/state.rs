@@ -15,7 +15,8 @@ use deepwork_core::model::{
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request, Response, Stats,
+    Capabilities, DayStats, EXPORT_FORMAT_VERSION, ErrorCode, Event, ExportBlock, ExportBundle,
+    HardcoreStatus, ImportMode, ImportReport, MAX_IPC_FRAME, NetStatus, Request, Response, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -926,6 +927,11 @@ impl Daemon {
                         .collect::<BTreeMap<_, _>>(),
                 ))
             }
+            Request::ExportConfig { include_stats } => {
+                let (_, mut wire) = self.export_config_wire(*include_stats, now);
+                wire.push(b'\n');
+                Some(wire)
+            }
             _ => None,
         }
     }
@@ -1010,7 +1016,11 @@ impl Daemon {
         self.follow_zone(now);
         let mutating = !matches!(
             req,
-            Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
+            Request::Ping
+                | Request::Status { .. }
+                | Request::Events { .. }
+                | Request::Stats { .. }
+                | Request::ExportConfig { .. }
         );
         let (ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
         if mutating && ok {
@@ -1088,6 +1098,12 @@ impl Daemon {
             Request::EndBreak { id } => wrap(self.end_break(&id, now)),
             Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
             Request::SetSettings { settings } => wrap(self.set_settings(settings, now)),
+            Request::ExportConfig { include_stats } => self.export_config_wire(include_stats, now),
+            Request::ImportConfig {
+                bundle,
+                mode,
+                import_stats,
+            } => wrap(self.import_config(bundle, mode, import_stats, now)),
         }
     }
 
@@ -1676,11 +1692,11 @@ impl Daemon {
         Ok(())
     }
 
-    fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
-        let boot = self.boot_id.clone();
-        let reasons = settings_weakening(&self.p.settings, &settings);
+    fn check_settings_change(&self, settings: &Settings, now: f64) -> R<()> {
+        let boot = &self.boot_id;
+        let reasons = settings_weakening(&self.p.settings, settings);
         if !reasons.is_empty() {
-            if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &boot)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, boot)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -1707,10 +1723,331 @@ impl Daemon {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
+        self.check_settings_change(&settings, now)?;
         self.p.settings = settings;
         self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
+    }
+
+    fn export_bundle(&self, include_stats: bool, now: f64) -> ExportBundle {
+        ExportBundle {
+            format_version: EXPORT_FORMAT_VERSION,
+            exported_at: Some(now),
+            deepwork_version: Some(deepwork_core::VERSION.into()),
+            blocks: self
+                .p
+                .blocks
+                .iter()
+                .map(|b| ExportBlock {
+                    id: Some(b.id.clone()),
+                    config: b.config.clone(),
+                    had_password: !b.password_hash.is_empty(),
+                })
+                .collect(),
+            settings: self.p.settings,
+            stats: include_stats.then(|| self.p.stats.clone()),
+        }
+    }
+
+    fn export_config_wire(&self, include_stats: bool, now: f64) -> (bool, Vec<u8>) {
+        let bundle = self.export_bundle(include_stats, now);
+        let wire = serde_json::to_vec(&Response::typed_ok(bundle)).unwrap_or_default();
+        if wire.len() + 1 > MAX_IPC_FRAME {
+            let err = Response::refusal(
+                ErrorCode::InvalidInput,
+                format!(
+                    "Export exceeds the {} MiB transfer limit. Try exporting without statistics.",
+                    MAX_IPC_FRAME >> 20
+                ),
+            );
+            return (false, serde_json::to_vec(&err).unwrap_or_default());
+        }
+        (true, wire)
+    }
+
+    fn import_config(
+        &mut self,
+        bundle: ExportBundle,
+        mode: ImportMode,
+        import_stats: bool,
+        now: f64,
+    ) -> R<ImportReport> {
+        if bundle.format_version > EXPORT_FORMAT_VERSION {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "This backup was created by a newer version of DeepWork (format {}, this \
+                     version reads up to {EXPORT_FORMAT_VERSION}). Update DeepWork before \
+                     importing it.",
+                    bundle.format_version
+                ),
+            ));
+        }
+        if bundle.format_version == 0 {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!("Unsupported backup format version 0 (expected {EXPORT_FORMAT_VERSION})."),
+            ));
+        }
+
+        let boot = self.boot_id.clone();
+        if mode == ImportMode::Replace {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &boot)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked, so you can't replace all blocks right now.",
+                        b.config.name
+                    ),
+                ));
+            }
+            if self.p.frozen_until > now {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "Configuration can't be replaced during a freeze.",
+                ));
+            }
+        }
+
+        self.check_settings_change(&bundle.settings, now)?;
+
+        let mut staged_blocks: Vec<Block> = match mode {
+            ImportMode::Merge => self.p.blocks.clone(),
+            ImportMode::Replace => Vec::new(),
+        };
+        let mut report = ImportReport::default();
+
+        for entry in bundle.blocks {
+            let match_idx = if mode == ImportMode::Merge {
+                entry
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| staged_blocks.iter().position(|b| b.id == id))
+                    .or_else(|| {
+                        staged_blocks
+                            .iter()
+                            .position(|b| b.config.name.eq_ignore_ascii_case(&entry.config.name))
+                    })
+            } else {
+                None
+            };
+
+            let mut cfg = entry.config;
+            let keep_existing_password = match_idx.is_some_and(|idx| {
+                cfg.lock == LockKind::Password && !staged_blocks[idx].password_hash.is_empty()
+            });
+
+            if cfg.lock == LockKind::Password && !keep_existing_password {
+                cfg.lock = LockKind::None;
+                if cfg.protect_until > 0.0 {
+                    cfg.protect_until = 0.0;
+                }
+                let display_name = if cfg.name.trim().is_empty() {
+                    "Unnamed block"
+                } else {
+                    cfg.name.trim()
+                };
+                report.warnings.push(format!(
+                    "“{display_name}” used a password lock, which is not included in backups. \
+                     It was imported without a lock — set a new password in the block editor."
+                ));
+            } else if cfg.protect_until > 0.0 && cfg.protect_until <= now {
+                cfg.protect_until = 0.0;
+            }
+
+            let new_cfg = validate_config(cfg).map_err(|e| e.0)?;
+            check_protection(&new_cfg, now)?;
+
+            if let Some(idx) = match_idx {
+                let old_lock = staged_blocks[idx].config.lock;
+                let old_app_mode = staged_blocks[idx].config.app_mode;
+                self.check_supported(&new_cfg, Some(old_lock), Some(old_app_mode))?;
+
+                if staged_blocks[idx].config == new_cfg {
+                    report.blocks_skipped += 1;
+                    continue;
+                }
+
+                if staged_blocks[idx].locked(now, &boot) {
+                    let reasons = weakening_reasons(&staged_blocks[idx].config, &new_cfg, false);
+                    if !reasons.is_empty() {
+                        let allowed_edits = match staged_blocks[idx].config.app_mode {
+                            AppMode::Block => "You can still add websites, apps or schedule time.",
+                            AppMode::Allow => {
+                                "You can still add websites or schedule time, or remove allowed apps."
+                            }
+                        };
+                        return Err(RequestError::new(
+                            ErrorCode::Locked,
+                            format!(
+                                "“{}” is locked, so you can't {}. {allowed_edits}",
+                                staged_blocks[idx].config.name,
+                                join_human(&reasons)
+                            ),
+                        ));
+                    }
+                }
+
+                let b = &mut staged_blocks[idx];
+                if new_cfg.lock != LockKind::Password {
+                    b.password_hash.clear();
+                }
+                if new_cfg.protect_until > now && new_cfg.protect_until != b.config.protect_until {
+                    b.rt.protect_boot_id = boot.clone();
+                }
+                if let Some((start, _)) = b.window(now) {
+                    let same = (b.config.break_every, b.config.break_length)
+                        == (new_cfg.break_every, new_cfg.break_length);
+                    b.rt.cycle_start = if !same {
+                        now
+                    } else if (start..=now).contains(&b.rt.cycle_start) {
+                        b.rt.cycle_start
+                    } else {
+                        start
+                    };
+                }
+                b.config = new_cfg;
+                report.blocks_updated += 1;
+            } else {
+                self.check_supported(&new_cfg, None, None)?;
+                let mut b = Block::new(new_cfg);
+                if b.config.protect_until > now {
+                    b.rt.protect_boot_id = boot.clone();
+                }
+                staged_blocks.push(b);
+                report.blocks_added += 1;
+            }
+        }
+
+        if staged_blocks.len() > MAX_BLOCKS {
+            return Err(format!(
+                "There can be at most {MAX_BLOCKS} blocks (import would result in {})",
+                staged_blocks.len()
+            )
+            .into());
+        }
+
+        let total_websites: usize = staged_blocks.iter().map(|b| b.config.websites.len()).sum();
+        if total_websites > MAX_TOTAL_WEBSITES {
+            return Err(format!(
+                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                 (import would bring the total to {total_websites})"
+            )
+            .into());
+        }
+
+        // Combined hardcore schedule check across the entire resulting block set.
+        let mut hardcore_minutes = BTreeSet::new();
+        for b in &staged_blocks {
+            if b.config.lock == LockKind::Hardcore && b.config.schedule_enabled {
+                hardcore_minutes.extend(schedule_minutes(&b.config.schedule));
+            }
+        }
+        if hardcore_minutes.len() >= WEEK_MINUTES as usize {
+            return Err(
+                "Hardcore schedules must leave some time free every week, so \
+                 administrator rights come back now and then (e.g. for updates)"
+                    .into(),
+            );
+        }
+
+        // Hardcore duration check for any resulting hardcore block active right now.
+        for b in &staged_blocks {
+            if b.config.lock == LockKind::Hardcore
+                && let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now))
+            {
+                let prev_end = self
+                    .p
+                    .blocks
+                    .iter()
+                    .find(|old| old.id == b.id)
+                    .and_then(|old| old.hardcore_until(now))
+                    .unwrap_or(0.0);
+                if end > prev_end {
+                    self.check_hardcore_length(&b.config.name, start, end, now)?;
+                }
+            }
+        }
+
+        let staged_stats = if import_stats {
+            if let Some(imported) = bundle.stats {
+                for (date, day) in &imported {
+                    if !day.focus_seconds.is_finite() || day.focus_seconds < 0.0 {
+                        return Err(RequestError::new(
+                            ErrorCode::InvalidInput,
+                            format!("Invalid focus_seconds for stats date “{date}”"),
+                        ));
+                    }
+                }
+                match mode {
+                    ImportMode::Replace => {
+                        report.stats_days_merged = imported.len();
+                        Some(imported)
+                    }
+                    ImportMode::Merge => {
+                        let mut merged = self.p.stats.clone();
+                        for (date, imp) in imported {
+                            merged
+                                .entry(date)
+                                .and_modify(|cur| {
+                                    cur.focus_seconds = cur.focus_seconds.max(imp.focus_seconds);
+                                    cur.blocked_apps = cur.blocked_apps.max(imp.blocked_apps);
+                                    for (app, count) in &imp.apps {
+                                        let entry = cur.apps.entry(app.clone()).or_default();
+                                        *entry = (*entry).max(*count);
+                                    }
+                                })
+                                .or_insert(imp);
+                            report.stats_days_merged += 1;
+                        }
+                        Some(merged)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // All validations succeeded — commit atomically.
+        self.order_locked_sites(now);
+        self.p.blocks = staged_blocks;
+        self.p.settings = bundle.settings;
+        report.settings_applied = true;
+        if let Some(stats) = staged_stats {
+            self.p.stats = stats;
+        }
+        self.block_counts = self
+            .p
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.id.clone(),
+                    (
+                        b.config.effective_websites().len(),
+                        b.config.effective_apps().len(),
+                    ),
+                )
+            })
+            .collect();
+        if mode == ImportMode::Replace {
+            self.challenges.clear();
+            self.guesses.clear();
+            self.verifying.clear();
+        }
+        self.order_locked_sites(now);
+        self.bump_config_version();
+        self.plan_dirty = true;
+        self.dirty = true;
+        Ok(report)
     }
 
     fn freeze(&mut self, minutes: u32, now: f64) -> R<()> {

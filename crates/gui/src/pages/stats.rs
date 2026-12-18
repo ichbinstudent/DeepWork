@@ -10,6 +10,7 @@ use deepwork_core::model::{DAY, today_key};
 use deepwork_core::protocol::Stats;
 
 use crate::a11y;
+use crate::backup;
 use crate::util::{
     icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
 };
@@ -63,7 +64,19 @@ pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableR
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let refresh = icon_button_labeled("view-refresh-symbolic", "Refresh", "Refresh statistics");
+    let export_json = icon_button_labeled(
+        "document-save-symbolic",
+        "Export JSON",
+        "Export statistics and configuration as JSON",
+    );
+    {
+        let ctx = ctx.clone();
+        export_json.connect_clicked(move |_| {
+            backup::export_dialog(&ctx, true, "deepwork-stats-backup.json");
+        });
+    }
     header.pack_end(&refresh);
+    header.pack_end(&export_json);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
 

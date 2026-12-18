@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::Settings;
 
+use crate::backup;
 use crate::util::{FormError, rebuild_listbox, set_row_key};
 use crate::window::Ctx;
 
@@ -105,6 +106,63 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     hc_warnings.set_margin_top(12);
     hardcore.add(&hc_warnings);
     content.append(&hardcore);
+
+    let backup_group = adw::PreferencesGroup::builder()
+        .title("Backup and transfer")
+        .description(
+            "Export your blocks, schedules, settings, and statistics to a JSON file, or restore \
+             from a backup on another device.",
+        )
+        .build();
+    let include_stats = adw::SwitchRow::builder()
+        .title("Include statistics")
+        .subtitle("Also include daily focus and blocked-app history when exporting")
+        .active(true)
+        .build();
+    let export_row = adw::ActionRow::builder()
+        .title("Export configuration")
+        .subtitle("Save blocks, schedules, and settings to a JSON file")
+        .activatable(true)
+        .build();
+    let export_btn = gtk::Button::builder()
+        .label("Export…")
+        .valign(gtk::Align::Center)
+        .build();
+    export_row.add_suffix(&export_btn);
+    {
+        let (ctx, include_stats) = (ctx.clone(), include_stats.clone());
+        export_btn.connect_clicked(move |_| {
+            backup::export_dialog(&ctx, include_stats.is_active(), "deepwork-backup.json");
+        });
+    }
+    {
+        let (ctx, include_stats) = (ctx.clone(), include_stats.clone());
+        export_row.connect_activated(move |_| {
+            backup::export_dialog(&ctx, include_stats.is_active(), "deepwork-backup.json");
+        });
+    }
+    let import_row = adw::ActionRow::builder()
+        .title("Import configuration")
+        .subtitle("Merge or replace blocks and settings from a JSON backup")
+        .activatable(true)
+        .build();
+    let import_btn = gtk::Button::builder()
+        .label("Import…")
+        .valign(gtk::Align::Center)
+        .build();
+    import_row.add_suffix(&import_btn);
+    {
+        let ctx = ctx.clone();
+        import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
+    }
+    {
+        let ctx = ctx.clone();
+        import_row.connect_activated(move |_| backup::import_dialog(&ctx));
+    }
+    backup_group.add(&include_stats);
+    backup_group.add(&export_row);
+    backup_group.add(&import_row);
+    content.append(&backup_group);
 
     let limits = adw::PreferencesGroup::builder()
         .title("What can still get through")
