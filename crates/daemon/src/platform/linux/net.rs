@@ -1,6 +1,6 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use deepwork_core::protocol::NetStatus;
@@ -8,7 +8,7 @@ use deepwork_core::protocol::NetStatus;
 use super::netfilter::{self, FilterPorts};
 use super::proxy::Proxy;
 use crate::platform::{NetGuard, NetWant, Options};
-use crate::webfilter::{BlockMeta, SiteBlockEvent};
+use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
 trait Firewall: Send {
     fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool;
@@ -40,7 +40,7 @@ pub struct LinuxNet {
     /// Why the web filter isn't running.
     proxy_error: Option<String>,
     last_proxy_try: Instant,
-    blocked: HashSet<String>,
+    rules: WebRules,
     blocked_meta: HashMap<String, BlockMeta>,
     applied: Option<NetWant>,
     applied_ports: Option<FilterPorts>,
@@ -63,7 +63,7 @@ impl LinuxNet {
             proxy: None,
             proxy_error: None,
             last_proxy_try: Instant::now(),
-            blocked: HashSet::new(),
+            rules: WebRules::default(),
             blocked_meta: HashMap::new(),
             applied: None,
             applied_ports: None,
@@ -78,7 +78,7 @@ impl LinuxNet {
         let (tls, http) = self.requested_ports;
         match Proxy::start(tls, http) {
             Ok(p) => {
-                p.set_blocked(self.blocked.clone(), self.blocked_meta.clone());
+                p.set_blocked(self.rules.clone(), self.blocked_meta.clone());
                 self.proxy = Some(p);
                 self.proxy_error = None;
             }
@@ -141,11 +141,11 @@ impl NetGuard for LinuxNet {
         }
     }
 
-    fn set_blocked(&mut self, domains: HashSet<String>, meta: HashMap<String, BlockMeta>) {
+    fn set_blocked(&mut self, rules: WebRules, meta: HashMap<String, BlockMeta>) {
         if let Some(p) = &self.proxy {
-            p.set_blocked(domains.clone(), meta.clone());
+            p.set_blocked(rules.clone(), meta.clone());
         }
-        self.blocked = domains;
+        self.rules = rules;
         self.blocked_meta = meta;
     }
 

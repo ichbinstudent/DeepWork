@@ -17,7 +17,7 @@ use crate::hosts;
 use crate::platform::{NetWant, Options, Platform};
 use crate::procs::Killer;
 use crate::state::Plan;
-use crate::webfilter::{BlockMeta, SiteBlockEvent};
+use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
 /// Enforcement events produced during a single [`Enforcer::apply`] tick.
 #[derive(Debug, Default)]
@@ -72,6 +72,8 @@ pub struct Enforcer {
     last_domains: Option<BTreeSet<String>>,
     last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
+    last_allow_domains: Option<Vec<BTreeSet<String>>>,
+    last_allowed_priority: Option<Vec<String>>,
     last_doh: bool,
     cached_section: Option<String>,
     last_hosts_stat: Option<HostsStat>,
@@ -136,6 +138,8 @@ impl Enforcer {
             last_domains: None,
             last_domain_meta: None,
             last_priority: None,
+            last_allow_domains: None,
+            last_allowed_priority: None,
             last_doh: false,
             cached_section: None,
             last_hosts_stat: None,
@@ -156,6 +160,7 @@ impl Enforcer {
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = self.platform.capabilities();
         caps.browser_policies = self.policies.is_some();
+        caps.website_allowlist = caps.browser_policies || caps.https_filter;
         caps.apps = self.killer.is_some();
         caps.app_allowlist = self.killer.as_ref().is_some_and(Killer::knows_apps);
         caps
@@ -170,6 +175,9 @@ impl Enforcer {
         // The order matters too: it decides which domains get subdomains in
         // the hosts file and a place in Chromium's blocklist.
         let priority_changed = self.last_priority.as_ref() != Some(&plan.priority);
+        let allow_changed = self.last_allow_domains.as_ref() != Some(&plan.allow_domains);
+        let allowed_priority_changed =
+            self.last_allowed_priority.as_ref() != Some(&plan.allowed_priority);
         let doh_changed = self.last_doh != plan.block_doh;
         let meta_changed = self.last_domain_meta.as_ref() != Some(&plan.domain_meta);
         let changed = priority_changed || doh_changed;
@@ -272,29 +280,50 @@ impl Enforcer {
                 self.last_doh = plan.block_doh;
             }
         }
-        if changed || meta_changed {
+        if changed || allow_changed || meta_changed {
+            self.last_allow_domains = Some(plan.allow_domains.clone());
             self.last_domain_meta = Some(plan.domain_meta.clone());
             if let Some(net) = self.platform.net.as_mut() {
-                let mut set: HashSet<String> = plan.domains.iter().cloned().collect();
+                let mut blocked: HashSet<String> = plan.domains.iter().cloned().collect();
                 if plan.block_doh {
-                    set.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
+                    blocked.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
                 }
+                let allowlists: Vec<HashSet<String>> = plan
+                    .allow_domains
+                    .iter()
+                    .map(|set| set.iter().cloned().collect())
+                    .collect();
                 let meta: HashMap<String, BlockMeta> = plan
                     .domain_meta
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                net.set_blocked(set, meta);
+                net.set_blocked(
+                    WebRules {
+                        blocked,
+                        allowlists,
+                    },
+                    meta,
+                );
             }
         }
-        let periodic_policies = !plan.priority.is_empty()
+        let allow_active = !plan.allow_domains.is_empty();
+        let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
+        let periodic_policies = (!plan.priority.is_empty() || allow_active)
             && self.last_policies_check.elapsed() > Duration::from_secs(5);
         if let Some(p) = &self.policies
-            && (priority_changed || self.policies_dirty || periodic_policies)
+            && (priority_changed
+                || allow_changed
+                || allowed_priority_changed
+                || self.policies_dirty
+                || periodic_policies)
         {
             self.last_policies_check = Instant::now();
-            match p.apply(&plan.priority) {
-                Ok(()) => self.policies_dirty = false,
+            match p.apply(&plan.priority, allowed_arg) {
+                Ok(()) => {
+                    self.policies_dirty = false;
+                    self.last_allowed_priority = Some(plan.allowed_priority.clone());
+                }
                 Err(e) => {
                     self.policies_dirty = true;
                     eprintln!("deepwork: cannot update browser policies: {e}");

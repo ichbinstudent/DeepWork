@@ -28,6 +28,24 @@ pub struct SiteBlockEvent {
     pub meta: Option<BlockMeta>,
 }
 
+/// Active website filtering rules: a deny set plus zero or more allowlists
+/// (all of which must permit a host when non-empty).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WebRules {
+    pub blocked: HashSet<String>,
+    pub allowlists: Vec<HashSet<String>>,
+}
+
+impl WebRules {
+    pub fn is_active(&self) -> bool {
+        !self.blocked.is_empty() || !self.allowlists.is_empty()
+    }
+
+    pub fn is_blocked(&self, host: &str) -> bool {
+        is_blocked_with(host, &self.blocked, &self.allowlists)
+    }
+}
+
 /// Return the entry in `blocked` that matches `host` (exact match or parent
 /// domain), normalizing trailing dots and ASCII case.
 pub fn matched_domain<'a>(host: &str, blocked: &'a HashSet<String>) -> Option<&'a str> {
@@ -42,9 +60,28 @@ pub fn matched_domain<'a>(host: &str, blocked: &'a HashSet<String>) -> Option<&'
     }
 }
 
+fn matches_domain_set(host: &str, set: &HashSet<String>) -> bool {
+    matched_domain(host, set).is_some()
+}
+
 /// `example.com` blocks `example.com` and every subdomain.
 pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
-    matched_domain(host, blocked).is_some()
+    matches_domain_set(host, blocked)
+}
+
+/// Whether `host` is denied by `blocked` or excluded by any active allowlist
+/// in `allowlists` (fail-closed intersection across all allowlists).
+pub fn is_blocked_with(
+    host: &str,
+    blocked: &HashSet<String>,
+    allowlists: &[HashSet<String>],
+) -> bool {
+    if matches_domain_set(host, blocked) {
+        return true;
+    }
+    allowlists
+        .iter()
+        .any(|allowed| !matches_domain_set(host, allowed))
 }
 
 // ----------------------------------------------------------------------------- TLS
@@ -178,6 +215,12 @@ pub trait Sites {
 impl Sites for HashSet<String> {
     fn blocked(&self, host: &str) -> bool {
         is_blocked(host, self)
+    }
+}
+
+impl Sites for WebRules {
+    fn blocked(&self, host: &str) -> bool {
+        self.is_blocked(host)
     }
 }
 

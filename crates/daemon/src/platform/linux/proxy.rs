@@ -17,7 +17,7 @@
 mod owner;
 mod sites;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{
@@ -34,7 +34,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use self::sites::{Names, ip_literal, is_name, local_network};
 use super::netfilter::FilterPorts;
 use crate::webfilter::{
-    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, block_page, is_blocked, matched_domain,
+    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, WebRules, block_page, matched_domain,
     read_client_hello,
 };
 
@@ -63,24 +63,24 @@ enum Kind {
 
 #[derive(Default)]
 struct BlockedState {
-    domains: HashSet<String>,
+    rules: WebRules,
     meta: HashMap<String, BlockMeta>,
 }
 
 impl BlockedState {
-    fn is_empty(&self) -> bool {
-        self.domains.is_empty()
+    fn is_active(&self) -> bool {
+        self.rules.is_active()
     }
 
     fn match_host(&self, host: &str) -> Option<(&str, Option<&BlockMeta>)> {
-        let rule = matched_domain(host, &self.domains)?;
+        let rule = matched_domain(host, &self.rules.blocked)?;
         Some((rule, self.meta.get(rule)))
     }
 }
 
 impl Sites for BlockedState {
     fn blocked(&self, host: &str) -> bool {
-        is_blocked(host, &self.domains)
+        self.rules.is_blocked(host)
     }
 }
 
@@ -236,7 +236,7 @@ impl Shared {
     }
 }
 
-/// The blocked sites, and where a plain-HTTP connection goes.
+/// The active website rules, and where a plain-HTTP connection goes.
 struct Route<'a> {
     shared: &'a Shared,
     blocked: Arc<BlockedState>,
@@ -255,7 +255,7 @@ impl<'a> Route<'a> {
 
 impl Sites for Route<'_> {
     fn blocked(&self, host: &str) -> bool {
-        is_blocked(host, &self.blocked.domains)
+        self.blocked.rules.is_blocked(host)
     }
 
     fn reaches(&self, host: &str) -> bool {
@@ -347,19 +347,15 @@ impl Proxy {
 
     /// Also closes the connections being relayed for sites that are
     /// blocked now: cutting connections by address can miss some.
-    pub fn set_blocked(&self, domains: HashSet<String>, meta: HashMap<String, BlockMeta>) {
+    pub fn set_blocked(&self, rules: WebRules, meta: HashMap<String, BlockMeta>) {
         *self
             .shared
             .blocked
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockedState { domains, meta });
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockedState { rules, meta });
         let blocked = self.shared.blocked();
         for relayed in self.shared.relays().values() {
-            if relayed
-                .hosts
-                .iter()
-                .any(|h| is_blocked(h, &blocked.domains))
-            {
+            if relayed.hosts.iter().any(|h| blocked.rules.is_blocked(h)) {
                 for s in &relayed.sockets {
                     let _ = s.shutdown(Shutdown::Both);
                 }
@@ -520,7 +516,7 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
             // real one while blocking is active — the filter can't tell which
             // site this is.
             let blocked = shared.blocked();
-            if info.has_ech && !blocked.is_empty() {
+            if info.has_ech && blocked.is_active() {
                 refuse(&client, shared, None);
                 return Ok(());
             }
@@ -528,8 +524,11 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 refuse(&client, shared, None);
                 return Ok(());
             };
-            if let Some((rule, meta)) = blocked.match_host(&host) {
-                shared.record_refusal(&host, rule, meta.cloned());
+            if blocked.rules.is_blocked(&host) {
+                let matched = blocked.match_host(&host);
+                let meta = matched.and_then(|(_, m)| m.cloned());
+                let rule = matched.map_or(host.as_str(), |(r, _)| r);
+                shared.record_refusal(&host, rule, meta);
                 refuse(&client, shared, None);
                 return Ok(());
             }
@@ -716,7 +715,7 @@ fn relay(
     );
     // Blocked since it was checked, before it was registered.
     let blocked = shared.blocked();
-    if hosts.iter().any(|h| is_blocked(h, &blocked.domains)) {
+    if hosts.iter().any(|h| blocked.rules.is_blocked(h)) {
         return;
     }
     for s in [&client, &upstream] {

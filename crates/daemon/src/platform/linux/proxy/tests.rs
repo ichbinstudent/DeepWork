@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -5,7 +7,10 @@ const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 fn shared() -> Arc<Shared> {
     let shared = Shared::new(vec![], 4);
     *shared.blocked.write().unwrap() = Arc::new(BlockedState {
-        domains: ["reddit.com".to_string()].into(),
+        rules: WebRules {
+            blocked: ["reddit.com".to_string()].into(),
+            allowlists: vec![],
+        },
         meta: HashMap::new(),
     });
     Arc::new(shared)
@@ -366,7 +371,10 @@ fn relays_end_when_their_site_is_blocked() {
         },
     };
     proxy.set_blocked(
-        ["reddit.com".into(), "example".into()].into(),
+        WebRules {
+            blocked: ["reddit.com".into(), "example".into()].into(),
+            allowlists: vec![],
+        },
         HashMap::new(),
     );
     done.join().unwrap();
@@ -504,10 +512,54 @@ fn relay_shares_sockets_without_duplicating_descriptors() {
             v6: None,
         },
     };
-    proxy.set_blocked(["news.example".into()].into(), HashMap::new());
+    proxy.set_blocked(
+        WebRules {
+            blocked: ["news.example".into()].into(),
+            allowlists: vec![],
+        },
+        HashMap::new(),
+    );
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(drain(&server).is_empty());
+    assert!(shared.relays().is_empty());
+}
+
+#[test]
+fn relays_end_when_allowlist_excludes_their_site() {
+    let shared = Arc::new(Shared::new(vec![], 4));
+    let (browser, client) = pair();
+    let (upstream, server) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || {
+        relay(
+            client,
+            upstream,
+            None,
+            LOCAL,
+            vec!["news.example".into()],
+            &s,
+        )
+    });
+    (&browser).write_all(b"hello").unwrap();
+    let mut buf = [0u8; 5];
+    (&server).read_exact(&mut buf).unwrap();
+    let proxy = Proxy {
+        shared: shared.clone(),
+        ports: FilterPorts {
+            v4: (0, 0),
+            v6: None,
+        },
+    };
+    proxy.set_blocked(
+        WebRules {
+            blocked: HashSet::new(),
+            allowlists: vec![["docs.rs".into()].into()],
+        },
+        HashMap::new(),
+    );
+    done.join().unwrap();
+    assert!(drain(&browser).is_empty());
     assert!(shared.relays().is_empty());
 }
 
@@ -562,7 +614,10 @@ fn blocked_tls_and_http_enqueue_throttled_refusals() {
     };
     let shared = Arc::new(Shared::with_cooldown(vec![], 4, Duration::from_secs(30)));
     *shared.blocked.write().unwrap() = Arc::new(BlockedState {
-        domains: ["reddit.com".into(), "news.example".into()].into(),
+        rules: WebRules {
+            blocked: ["reddit.com".into(), "news.example".into()].into(),
+            allowlists: vec![],
+        },
         meta: HashMap::from([
             ("reddit.com".into(), meta.clone()),
             ("news.example".into(), meta.clone()),
