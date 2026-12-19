@@ -142,6 +142,11 @@ fn format_status_line(b: &BlockStatus, now: f64) -> String {
     } else {
         "off".to_string()
     };
+    let sites = match b.config.allowed_websites() {
+        Some([]) => "all sites".to_string(),
+        Some(allowed) => format!("all sites but {}", allowed.len()),
+        None => format!("{} sites", b.config.effective_websites().len()),
+    };
     let apps = match b.config.allowed_apps() {
         Some([]) => "all apps".to_string(),
         Some(allowed) => format!("all apps but {}", allowed.len()),
@@ -160,11 +165,10 @@ fn format_status_line(b: &BlockStatus, now: f64) -> String {
         String::new()
     };
     format!(
-        "{} {:<24} {:<26} {} sites, {apps}{}{lock}   [{}]",
+        "{} {:<24} {:<26} {sites}, {apps}{}{lock}   [{}]",
         if b.locked { "🔒" } else { "  " },
         b.config.name,
         state,
-        b.config.effective_websites().len(),
         if b.config.lists.is_empty() {
             String::new()
         } else {
