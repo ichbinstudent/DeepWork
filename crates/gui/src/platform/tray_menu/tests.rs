@@ -256,6 +256,71 @@ fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
 }
 
 #[test]
+fn freeze_item_omitted_when_unsupported_on_windows() {
+    let mut s = status(vec![block(false, false)]);
+    s.capabilities = deepwork_core::protocol::Capabilities {
+        os: "Windows".into(),
+        websites: true,
+        website_allowlist: true,
+        browser_policies: true,
+        apps: true,
+        app_allowlist: true,
+        encrypted_dns: false,
+        https_filter: false,
+        tunnels: false,
+        freeze: false,
+        restart_lock: true,
+        hardcore: false,
+    };
+    let (_, items) = compute(Some(&s), None, 0.0, None);
+    assert!(
+        !items.iter().any(
+            |i| i.label == "Freeze computer…" || i.action == Some(Action::Open(Some("freeze")))
+        )
+    );
+}
+
+#[test]
+fn freeze_item_included_when_supported_or_legacy_daemon() {
+    // Explicit Linux capabilities with freeze supported.
+    let mut linux = status(vec![block(false, false)]);
+    linux.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
+    let (_, items) = compute(Some(&linux), None, 0.0, Some(true));
+    assert!(
+        items.iter().any(
+            |i| i.label == "Freeze computer…" && i.action == Some(Action::Open(Some("freeze")))
+        )
+    );
+
+    // Legacy daemon leaves capabilities.os empty (even with freeze == false).
+    let mut legacy = status(vec![block(false, false)]);
+    legacy.capabilities = deepwork_core::protocol::Capabilities::default();
+    assert!(legacy.capabilities.os.is_empty());
+    assert!(!legacy.capabilities.freeze);
+    let (_, items) = compute(Some(&legacy), None, 0.0, Some(true));
+    assert!(
+        items.iter().any(
+            |i| i.label == "Freeze computer…" && i.action == Some(Action::Open(Some("freeze")))
+        )
+    );
+}
+
+#[test]
+fn no_consecutive_separators_when_all_blocks_active_and_freeze_unsupported() {
+    let mut s = status(vec![block(true, false)]);
+    s.capabilities = deepwork_core::protocol::Capabilities {
+        os: "Windows".into(),
+        freeze: false,
+        ..Default::default()
+    };
+    let (_, items) = compute(Some(&s), None, 0.0, None);
+    assert!(
+        !items.windows(2).any(|w| w[0].separator && w[1].separator),
+        "found consecutive separators in {items:?}"
+    );
+}
+
+#[test]
 fn offline_states_emit_distinct_tooltip_menu_and_accessible_desc() {
     let cases = [
         ClientError::ServiceNotRunning,
