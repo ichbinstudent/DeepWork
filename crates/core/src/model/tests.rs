@@ -1064,3 +1064,113 @@ fn warning_minutes_validation_parsing_and_serde() {
     };
     assert!(settings_weakening(&old, &new).is_empty());
 }
+
+#[test]
+fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() {
+    let assert_matches_reference = |label: &str, cfg: &BlockConfig| {
+        let expected = cfg.effective_websites().is_empty()
+            && cfg.allowed_websites().is_none()
+            && cfg.effective_apps().is_empty()
+            && cfg.allowed_apps().is_none();
+        assert_eq!(cfg.blocks_nothing(), expected, "mismatch for case: {label}");
+    };
+
+    // Empty default block blocks nothing.
+    let empty = BlockConfig::default();
+    assert!(empty.blocks_nothing());
+    assert_matches_reference("empty default", &empty);
+
+    // Empty allowlists still block everything not listed.
+    let empty_web_allow = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        ..Default::default()
+    };
+    assert!(!empty_web_allow.blocks_nothing());
+    assert_matches_reference("empty website allowlist", &empty_web_allow);
+
+    let empty_app_allow = BlockConfig {
+        app_mode: AppMode::Allow,
+        ..Default::default()
+    };
+    assert!(!empty_app_allow.blocks_nothing());
+    assert_matches_reference("empty app allowlist", &empty_app_allow);
+
+    let empty_both_allow = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        app_mode: AppMode::Allow,
+        ..Default::default()
+    };
+    assert!(!empty_both_allow.blocks_nothing());
+    assert_matches_reference("empty website and app allowlist", &empty_both_allow);
+
+    // Websites all covered by website_exceptions (exact and subdomain) -> blocks nothing.
+    let all_excepted = BlockConfig {
+        websites: vec![
+            "example.com".into(),
+            "sub.example.com".into(),
+            "news.org".into(),
+        ],
+        website_exceptions: vec!["example.com".into(), "news.org".into()],
+        ..Default::default()
+    };
+    assert!(all_excepted.blocks_nothing());
+    assert_matches_reference("all websites excepted", &all_excepted);
+
+    // Hardcore lock ignores website_exceptions for HARDCORE_LIST, so it still blocks.
+    let all_excepted_hardcore = BlockConfig {
+        lock: LockKind::Hardcore,
+        ..all_excepted.clone()
+    };
+    assert!(!all_excepted_hardcore.blocks_nothing());
+    assert_matches_reference(
+        "all websites excepted with hardcore",
+        &all_excepted_hardcore,
+    );
+
+    // Partially excepted websites still block.
+    let partially_excepted = BlockConfig {
+        websites: vec!["example.com".into(), "other.com".into()],
+        website_exceptions: vec!["example.com".into()],
+        ..Default::default()
+    };
+    assert!(!partially_excepted.blocks_nothing());
+    assert_matches_reference("partially excepted websites", &partially_excepted);
+
+    // All websites excepted but an app is configured -> still blocks.
+    let excepted_with_app = BlockConfig {
+        apps: vec!["steam".into()],
+        ..all_excepted.clone()
+    };
+    assert!(!excepted_with_app.blocks_nothing());
+    assert_matches_reference("excepted websites with app", &excepted_with_app);
+
+    // Unknown filter list id -> blocks nothing.
+    let unknown_list = BlockConfig {
+        lists: vec!["nonexistent-list-id".into()],
+        ..Default::default()
+    };
+    assert!(unknown_list.blocks_nothing());
+    assert_matches_reference("unknown filter list", &unknown_list);
+
+    // Every built-in filter list with all of its websites excepted (normal & hardcore).
+    for list in crate::lists::LISTS {
+        let exceptions: Vec<String> = list.websites.iter().map(|s| (*s).to_string()).collect();
+        let cfg = BlockConfig {
+            lists: vec![list.id.into()],
+            website_exceptions: exceptions.clone(),
+            ..Default::default()
+        };
+        assert_matches_reference(&format!("list {} excepted normal", list.id), &cfg);
+        assert_eq!(cfg.blocks_nothing(), list.apps.is_empty());
+
+        let hardcore_cfg = BlockConfig {
+            lock: LockKind::Hardcore,
+            ..cfg
+        };
+        assert_matches_reference(
+            &format!("list {} excepted hardcore", list.id),
+            &hardcore_cfg,
+        );
+        assert!(!hardcore_cfg.blocks_nothing());
+    }
+}

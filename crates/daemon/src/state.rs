@@ -296,6 +296,16 @@ impl Daemon {
         })
     }
 
+    fn block_blocks_nothing(&self, b: &Block) -> bool {
+        if b.config.allowed_websites().is_some() || b.config.allowed_apps().is_some() {
+            return false;
+        }
+        match self.block_counts.get(&b.id) {
+            Some(&(websites, apps)) => websites == 0 && apps == 0,
+            None => b.config.blocks_nothing(),
+        }
+    }
+
     pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
         self.events.push_back(Event {
             seq: self.next_seq,
@@ -707,18 +717,25 @@ impl Daemon {
             self.sent_warnings.clear();
             return;
         }
-        let now_sec = now.round() as i64;
-        let live_ids: HashSet<&str> = self.p.blocks.iter().map(|b| b.id.as_str()).collect();
-        self.sent_warnings.retain(|k| {
-            live_ids.contains(k.block_id.as_str())
-                && k.target_sec > now_sec
-                && k.target_sec - now_sec <= k.lead_minutes as i64 * 60 + 60
-        });
+        if !self.sent_warnings.is_empty() {
+            let now_sec = now.round() as i64;
+            let blocks = &self.p.blocks;
+            let block_counts = &self.block_counts;
+            self.sent_warnings.retain(|k| {
+                (block_counts.contains_key(&k.block_id)
+                    || blocks.iter().any(|b| b.id == k.block_id))
+                    && k.target_sec > now_sec
+                    && k.target_sec - now_sec <= k.lead_minutes as i64 * 60 + 60
+            });
+        }
 
-        let leads = self.p.settings.warning_minutes.clone();
         let mut pending: Vec<(String, WarningKind, u32)> = Vec::new();
         for b in &self.p.blocks {
-            let Some((kind, target)) = next_enforcement_start(b, now) else {
+            if self.was_enforcing.contains(&b.id) {
+                continue;
+            }
+            let Some((kind, target)) = next_enforcement_start(b, now, self.block_blocks_nothing(b))
+            else {
                 continue;
             };
             let remaining = target - now;
@@ -726,7 +743,7 @@ impl Daemon {
                 continue;
             }
             let target_sec = target.round() as i64;
-            for &lead in &leads {
+            for &lead in &self.p.settings.warning_minutes {
                 if lead == 0 || lead > MAX_WARNING_MINUTES {
                     continue;
                 }
@@ -1725,14 +1742,14 @@ impl Daemon {
             let end = now + minutes as f64 * 60.0;
             self.check_hardcore_length(&b.config.name, start, end, now)?;
         }
-        let b = self.block_mut(id)?;
-        if b.config.blocks_nothing() {
+        if self.block_blocks_nothing(b) {
             return Err(format!(
                 "“{}” has nothing to block yet. Add a website or an app first.",
                 b.config.name
             )
             .into());
         }
+        let b = self.block_mut(id)?;
         let was_in_window = b.in_window(now);
         if !was_in_window {
             b.rt.cycle_start = now;
@@ -2218,8 +2235,8 @@ fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
     }
 }
 
-fn next_enforcement_start(b: &Block, now: f64) -> Option<(WarningKind, f64)> {
-    if b.config.blocks_nothing() || b.enforcing(now) {
+fn next_enforcement_start(b: &Block, now: f64, blocks_nothing: bool) -> Option<(WarningKind, f64)> {
+    if b.enforcing(now) || blocks_nothing {
         return None;
     }
     if let Some((_, window_end)) = b.window(now) {

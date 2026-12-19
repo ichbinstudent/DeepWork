@@ -404,10 +404,50 @@ impl BlockConfig {
     }
 
     pub fn blocks_nothing(&self) -> bool {
-        self.effective_websites().is_empty()
-            && self.allowed_websites().is_none()
-            && self.effective_apps().is_empty()
-            && self.allowed_apps().is_none()
+        if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
+            return false;
+        }
+        if !self.apps.is_empty() {
+            return false;
+        }
+        if self.lock == LockKind::Hardcore
+            && crate::lists::get(HARDCORE_LIST)
+                .is_some_and(|hc| !hc.apps.is_empty() || !hc.websites.is_empty())
+        {
+            return false;
+        }
+        if self
+            .lists
+            .iter()
+            .filter_map(|id| crate::lists::get(id))
+            .any(|l| !l.apps.is_empty())
+        {
+            return false;
+        }
+        if self.website_exceptions.is_empty() {
+            if !self.websites.is_empty() {
+                return false;
+            }
+            return !self
+                .lists
+                .iter()
+                .filter_map(|id| crate::lists::get(id))
+                .any(|l| !l.websites.is_empty());
+        }
+        let excluded = |d: &str| {
+            self.website_exceptions
+                .iter()
+                .any(|ex| domain_matches(d, ex))
+        };
+        if self.websites.iter().any(|d| !excluded(d)) {
+            return false;
+        }
+        for l in self.lists.iter().filter_map(|id| crate::lists::get(id)) {
+            if l.websites.iter().any(|d| !excluded(d)) {
+                return false;
+            }
+        }
+        true
     }
 }
 

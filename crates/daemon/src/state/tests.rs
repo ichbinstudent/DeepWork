@@ -4941,3 +4941,221 @@ fn website_allowlist_capability_is_enforced() {
     assert!(!resp.ok);
     assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback() {
+    let start = T + 600.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    // 1. Empty WebsiteMode::Allow block: block_counts is (0, 0), yet it blocks all websites.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Strict Web Allow".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec![],
+                schedule: vec![[local_mow, local_mow + 60]],
+                schedule_enabled: true,
+                ..Default::default()
+            },
+            password: None,
+        },
+        start - 600.0,
+    );
+    assert!(r.ok);
+    let web_allow_id: String = serde_json::from_value(r.data).unwrap();
+    assert_eq!(d.block_counts.get(&web_allow_id), Some(&(0, 0)));
+    assert!(!d.block_blocks_nothing(&d.p.blocks[0]));
+
+    // 2. Empty AppMode::Allow block: block_counts is (0, 0), yet it blocks all apps.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Strict App Allow".into(),
+                app_mode: AppMode::Allow,
+                apps: vec![],
+                schedule: vec![[local_mow, local_mow + 60]],
+                schedule_enabled: true,
+                ..Default::default()
+            },
+            password: None,
+        },
+        start - 600.0,
+    );
+    assert!(r.ok);
+    let app_allow_id: String = serde_json::from_value(r.data).unwrap();
+    assert_eq!(d.block_counts.get(&app_allow_id), Some(&(0, 0)));
+    assert!(!d.block_blocks_nothing(&d.p.blocks[1]));
+
+    // 3. Normal block whose websites are all covered by website_exceptions -> blocks nothing.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "All Excepted".into(),
+                websites: vec!["example.com".into(), "sub.example.com".into()],
+                website_exceptions: vec!["example.com".into()],
+                schedule: vec![[local_mow, local_mow + 60]],
+                schedule_enabled: true,
+                ..Default::default()
+            },
+            password: None,
+        },
+        start - 600.0,
+    );
+    assert!(r.ok);
+    let excepted_id: String = serde_json::from_value(r.data).unwrap();
+    assert_eq!(d.block_counts.get(&excepted_id), Some(&(0, 0)));
+    assert!(d.block_blocks_nothing(&d.p.blocks[2]));
+
+    // 4. Hardcore block whose own websites are all excepted -> still blocks HARDCORE_LIST.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Hardcore Excepted".into(),
+                lock: LockKind::Hardcore,
+                websites: vec!["example.com".into()],
+                website_exceptions: vec!["example.com".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        start - 600.0,
+    );
+    assert!(r.ok);
+    let hardcore_id: String = serde_json::from_value(r.data).unwrap();
+    assert!(!d.block_blocks_nothing(&d.p.blocks[3]));
+
+    // Scheduled warnings fire for both empty allowlists, never for the all-excepted block.
+    d.tick(start - 300.0, 1.0, 1.0);
+    let warnings = warning_events(&d);
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .any(|e| e.title.contains("Strict Web Allow"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|e| e.title.contains("Strict App Allow"))
+    );
+    assert!(!warnings.iter().any(|e| e.title.contains("All Excepted")));
+
+    // Starting empty allowlist and hardcore blocks succeeds; starting all-excepted fails.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: web_allow_id.clone(),
+                minutes: 10,
+            },
+            start - 250.0,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: app_allow_id.clone(),
+                minutes: 10,
+            },
+            start - 250.0,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: hardcore_id.clone(),
+                minutes: 10,
+            },
+            start - 250.0,
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::StartBlock {
+                id: excepted_id.clone(),
+                minutes: 10,
+            },
+            start - 250.0,
+        )
+        .ok
+    );
+
+    // Fallback when block_counts lacks an entry still returns exact results.
+    d.block_counts.clear();
+    assert!(!d.block_blocks_nothing(&d.p.blocks[0]));
+    assert!(!d.block_blocks_nothing(&d.p.blocks[1]));
+    assert!(d.block_blocks_nothing(&d.p.blocks[2]));
+    assert!(!d.block_blocks_nothing(&d.p.blocks[3]));
+}
+
+#[test]
+fn steady_state_tick_stays_fast_with_large_website_lists() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    // Two large active enforcing blocks + one idle scheduled block with exceptions.
+    for i in 0..2 {
+        let websites: Vec<String> = (0..5_000)
+            .map(|j| format!("site-{i}-{j}.example.com"))
+            .collect();
+        let r = d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: format!("Large Active {i}"),
+                    websites,
+                    website_exceptions: vec!["allowed.example.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        );
+        assert!(r.ok);
+        let id: String = serde_json::from_value(r.data).unwrap();
+        assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    }
+
+    let idle_websites: Vec<String> = (0..2_000)
+        .map(|j| format!("idle-{j}.example.org"))
+        .collect();
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Large Idle".into(),
+                websites: idle_websites,
+                website_exceptions: vec!["allowed.example.org".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok);
+
+    // Warm up plan cache.
+    let first_plan = d.tick(T + 1.0, 1.0, 1.0);
+    let second_plan = d.tick(T + 2.0, 1.0, 1.0);
+    assert!(std::sync::Arc::ptr_eq(&first_plan, &second_plan));
+
+    let started = std::time::Instant::now();
+    for step in 0..50 {
+        let plan = d.tick(T + 3.0 + step as f64, 1.0, 1.0);
+        assert!(std::sync::Arc::ptr_eq(&first_plan, &plan));
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "50 steady-state ticks with 12k domains took {elapsed:?}, expected < 250ms"
+    );
+}
