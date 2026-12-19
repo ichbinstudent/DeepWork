@@ -245,6 +245,80 @@ fn focus_page_omits_hero_dropdown_and_activates_running_rows() {
 }
 
 #[test]
+fn editor_push_focuses_name_and_pop_restores_blocks_list_focus_gtk() {
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let pump = || {
+            let ctx = gtk::glib::MainContext::default();
+            while ctx.iteration(false) {}
+        };
+
+        let b1 = make_block("blk-1", "Work", false, false);
+        let b2 = make_block("blk-2", "Social", false, false);
+        let (_app, store, ctx) = build_test_ctx(vec![b1.clone(), b2.clone()]);
+        ctx.window.present();
+        ctx.go("blocks");
+        pump();
+
+        let blocks_page =
+            find_stack_page(ctx.window.upcast_ref(), "blocks").expect("blocks page in stack");
+        let row2 = find_row_by_key(&blocks_page, "blk-2").expect("blk-2 row");
+        assert!(row2.grab_focus());
+        pump();
+
+        // 1. Pushing editor focuses the Name entry row.
+        crate::editor::open(&ctx, Some(&b2));
+        pump();
+        let focused = RootExt::focus(&ctx.window).expect("editor should have focused widget");
+        assert!(
+            focused.is::<gtk::Text>(),
+            "pushing block editor should focus the Name entry text delegate"
+        );
+
+        // 2. Popping editor returns focus to the matching block row (blk-2).
+        assert!(ctx.blocks_nav.pop());
+        pump();
+        let row2 = find_row_by_key(&blocks_page, "blk-2").expect("blk-2 row after pop");
+        assert!(
+            crate::util::has_focus_within(&row2),
+            "popping editor should restore focus to the edited block row"
+        );
+
+        // 3. Deleting the edited block and popping focuses the nearest surviving row (blk-1).
+        crate::editor::open(&ctx, Some(&b2));
+        pump();
+        store.set_status(Ok(make_status(2, vec![b1.clone()])), false);
+        assert!(ctx.blocks_nav.pop());
+        pump();
+        let row1 = find_row_by_key(&blocks_page, "blk-1").expect("blk-1 row");
+        assert!(
+            crate::util::has_focus_within(&row1),
+            "deleting blk-2 and popping should focus surviving row blk-1"
+        );
+
+        // 4. Deleting the last block and popping focuses the empty-state New Block button.
+        crate::editor::open(&ctx, Some(&b1));
+        pump();
+        store.set_status(Ok(make_status(3, vec![])), false);
+        assert!(ctx.blocks_nav.pop());
+        pump();
+        let empty_btn =
+            find_button_with_label(&blocks_page, "New Block").expect("New Block empty button");
+        assert!(
+            crate::util::has_focus_within(&empty_btn),
+            "deleting last block and popping should focus empty-state New Block button"
+        );
+
+        ctx.window.destroy();
+    });
+}
+
+#[test]
 fn offline_presentation_tailors_copy_and_command_visibility() {
     let not_running = offline_presentation(Some(&ClientError::ServiceNotRunning));
     assert_eq!(not_running.command, Some(START_SERVICE));

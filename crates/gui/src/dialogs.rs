@@ -16,7 +16,8 @@ use crate::announce::{
 };
 use crate::apps::{self, AppEntry};
 use crate::util::{
-    FormError, WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by,
+    AsyncFocusGuard, FormError, WrapToggleGroup, decorative_icon, present_dialog_with_focus,
+    set_accessible_name, set_described_by,
 };
 use crate::window::Ctx;
 
@@ -339,6 +340,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             if in_flight.get() {
                 return;
             }
+            let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             btn.set_sensitive(false);
             let chosen_minutes = total.get();
@@ -348,7 +350,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 .unwrap_or_else(|| block_snapshot.clone());
             let minutes = effective_minutes(&current, chosen_minutes);
             let run_start = {
-                let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
+                let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn, focus_guard) = (
                     ctx.clone(),
                     dialog.clone(),
                     id.clone(),
@@ -357,9 +359,10 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                     total.clone(),
                     in_flight.clone(),
                     btn.clone(),
+                    focus_guard.clone(),
                 );
                 move || {
-                    let (ctx3, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
+                    let (ctx3, dialog, id_rpc, id_done, name, total, in_flight, btn, focus_guard) = (
                         ctx2.clone(),
                         dialog.clone(),
                         id_rpc.clone(),
@@ -368,6 +371,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                         total.clone(),
                         in_flight.clone(),
                         btn.clone(),
+                        focus_guard.clone(),
                     );
                     ctx2.act(
                         move |c| c.start_block(&id_rpc, minutes),
@@ -387,17 +391,23 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                                 ctx3.toast(&format!("“{name}” is on until {until}"));
                             } else {
                                 btn.set_sensitive(total.get() > 0);
+                                focus_guard.restore();
                             }
                         },
                     );
                 }
             };
             if current.config.lock.is_strict() {
-                let (in_flight_cancel, btn_cancel, total_cancel) =
-                    (in_flight.clone(), btn.clone(), total.clone());
+                let (in_flight_cancel, btn_cancel, total_cancel, focus_guard_cancel) = (
+                    in_flight.clone(),
+                    btn.clone(),
+                    total.clone(),
+                    focus_guard.clone(),
+                );
                 confirm_strict_start(&ctx, &current, minutes, extending, run_start, move || {
                     in_flight_cancel.set(false);
                     btn_cancel.set_sensitive(total_cancel.get() > 0);
+                    focus_guard_cancel.restore();
                 });
             } else {
                 run_start();
@@ -407,9 +417,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     bind_spin_activate(&hours, &go);
     bind_spin_activate(&minutes, &go);
     dialog.set_default_widget(Some(&go));
-    dialog.set_focus(Some(&hours));
-    dialog.present(Some(&ctx.window));
-    hours.grab_focus();
+    present_dialog_with_focus(&dialog, &ctx.window, Some(&hours));
 }
 
 // --------------------------------------------------------------------------- unlock
@@ -633,7 +641,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
-        let (ctx, id, name, dialog, stopped, in_flight, refresh_ui) = (
+        let (ctx, id, name, dialog, stopped, in_flight, refresh_ui, keep) = (
             ctx.clone(),
             id.clone(),
             name.clone(),
@@ -641,14 +649,16 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
             stopped.clone(),
             in_flight.clone(),
             refresh_ui.clone(),
+            keep.clone(),
         );
         stop.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
             }
+            let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             btn.set_sensitive(false);
-            let (ctx2, id_rpc, name2, dialog2, stopped2, in_flight2, refresh2) = (
+            let (ctx2, id_rpc, name2, dialog2, stopped2, in_flight2, refresh2, keep2) = (
                 ctx.clone(),
                 id.clone(),
                 name.clone(),
@@ -656,6 +666,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 stopped.clone(),
                 in_flight.clone(),
                 refresh_ui.clone(),
+                keep.clone(),
             );
             ctx.store.run_and_refresh(
                 move |c| c.stop_block(&id_rpc),
@@ -672,10 +683,16 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             ..
                         }) => {
                             refresh2();
+                            if !focus_guard.restore() {
+                                focus_guard.restore_to(&keep2);
+                            }
                         }
                         Err(e) => {
                             ctx2.toast(&crate::util::log_and_format_client_error(&e));
                             refresh2();
+                            if !focus_guard.restore() {
+                                focus_guard.restore_to(&keep2);
+                            }
                         }
                     }
                 },
@@ -704,7 +721,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     dialog.set_default_widget(Some(&keep));
-    dialog.present(Some(&ctx.window));
+    present_dialog_with_focus(&dialog, &ctx.window, Some(&keep));
 }
 
 /// Find the `GtkText` inside an entry so we can intercept pastes.
@@ -930,6 +947,10 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                     if in_flight.get() {
                         return;
                     }
+                    let focus_guard = AsyncFocusGuard::capture_any(
+                        &[go.upcast_ref(), entry.upcast_ref()],
+                        &entry,
+                    );
                     in_flight.set(true);
                     go.set_sensitive(false);
                     entry.set_sensitive(false);
@@ -972,6 +993,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                                     entry.set_sensitive(true);
                                     go.set_sensitive(entry.text().as_str() == challenge.as_str());
                                     entry_error.set(&crate::util::log_and_format_client_error(&e));
+                                    focus_guard.restore();
                                 }
                             }
                         },
@@ -1034,6 +1056,8 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
             if in_flight.get() {
                 return;
             }
+            let focus_guard =
+                AsyncFocusGuard::capture_any(&[go.upcast_ref(), pw.upcast_ref()], &pw);
             in_flight.set(true);
             go.set_sensitive(false);
             pw.set_sensitive(false);
@@ -1064,7 +1088,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
                             pw.set_sensitive(true);
                             go.set_sensitive(true);
                             pw_error.set(&crate::util::log_and_format_client_error(&e));
-                            pw.grab_focus();
+                            focus_guard.restore();
                         }
                     }
                 },
@@ -1076,8 +1100,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
         go.connect_clicked(move |_| submit());
     }
     pw.connect_entry_activated(move |_| submit());
-    dialog.present(Some(&ctx.window));
-    pw.grab_focus();
+    present_dialog_with_focus(&dialog, &ctx.window, Some(&pw));
 }
 
 fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
@@ -1215,7 +1238,7 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
     }
 
     {
-        let (ctx, dialog, id, name, in_flight, refresh, then) = (
+        let (ctx, dialog, id, name, in_flight, refresh, then, cancel_btn) = (
             ctx.clone(),
             dialog.clone(),
             block.id.clone(),
@@ -1223,11 +1246,13 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
             in_flight.clone(),
             refresh.clone(),
             then.clone(),
+            cancel_btn.clone(),
         );
-        primary_btn.connect_clicked(move |_| {
+        primary_btn.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
             }
+            let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             refresh();
             let now = deepwork_core::now();
@@ -1236,7 +1261,7 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
                 .block(&id)
                 .is_some_and(|b| b.cooldown_claim_until > now);
             if in_claim {
-                let (ctx2, dialog, id_rpc, name, in_flight, refresh, then) = (
+                let (ctx2, dialog, id_rpc, name, in_flight, refresh, then, cancel_btn) = (
                     ctx.clone(),
                     dialog.clone(),
                     id.clone(),
@@ -1244,6 +1269,7 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
                     in_flight.clone(),
                     refresh.clone(),
                     then.clone(),
+                    cancel_btn.clone(),
                 );
                 ctx.store.run_and_refresh(
                     move |c| c.unlock(&id_rpc, "", scope),
@@ -1258,17 +1284,28 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
                             Err(e) => {
                                 ctx2.toast(&e.to_string());
                                 refresh();
+                                if !focus_guard.restore() {
+                                    focus_guard.restore_to(&cancel_btn);
+                                }
                             }
                         }
                     },
                 );
             } else {
-                let (id_rpc, in_flight, refresh) = (id.clone(), in_flight.clone(), refresh.clone());
+                let (id_rpc, in_flight, refresh, cancel_btn) = (
+                    id.clone(),
+                    in_flight.clone(),
+                    refresh.clone(),
+                    cancel_btn.clone(),
+                );
                 ctx.act(
                     move |c| c.request_cooldown_unlock(&id_rpc),
                     move |_| {
                         in_flight.set(false);
                         refresh();
+                        if !focus_guard.restore() {
+                            focus_guard.restore_to(&cancel_btn);
+                        }
                     },
                 );
             }
@@ -1283,10 +1320,11 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
             in_flight.clone(),
             refresh.clone(),
         );
-        cancel_btn.connect_clicked(move |_| {
+        cancel_btn.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
             }
+            let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             refresh();
             let (ctx2, dialog, id_rpc, in_flight, refresh) = (
@@ -1305,13 +1343,19 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
                         dialog.close();
                     } else {
                         refresh();
+                        focus_guard.restore();
                     }
                 },
             );
         });
     }
 
-    dialog.present(Some(&ctx.window));
+    let initial = if primary_btn.is_visible() {
+        &primary_btn
+    } else {
+        &cancel_btn
+    };
+    present_dialog_with_focus(&dialog, &ctx.window, Some(initial));
 }
 
 // --------------------------------------------------------------------------- break
@@ -1365,9 +1409,13 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let dialog = dialog_shell("Take a break", 420, &content);
     bind_spin_activate(&mins, &go);
     dialog.set_default_widget(Some(&go));
-    dialog.set_focus(Some(&mins));
     let (ctx2, d2, id, mins2) = (ctx.clone(), dialog.clone(), block.id.clone(), mins.clone());
     go.connect_clicked(move |btn| {
+        let focus_guard = if crate::util::has_focus_within(&mins2) {
+            AsyncFocusGuard::capture(&mins2)
+        } else {
+            AsyncFocusGuard::capture(btn)
+        };
         btn.set_sensitive(false);
         mins2.set_sensitive(false);
         let m = mins2.value() as u32;
@@ -1380,12 +1428,12 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 } else {
                     btn.set_sensitive(true);
                     mins2.set_sensitive(true);
+                    focus_guard.restore();
                 }
             },
         );
     });
-    dialog.present(Some(&ctx.window));
-    mins.grab_focus();
+    present_dialog_with_focus(&dialog, &ctx.window, Some(&mins));
 }
 
 // --------------------------------------------------------------------------- app chooser
@@ -1762,8 +1810,7 @@ pub fn choose_app(
     tv.add_top_bar(&search_box);
     tv.set_content(Some(&stack));
     dialog.set_child(Some(&tv));
-    dialog.present(Some(&ctx.window));
-    search.grab_focus();
+    present_dialog_with_focus(&dialog, &ctx.window, Some(&search));
 }
 
 // --------------------------------------------------------------------------- filter lists
@@ -1855,7 +1902,8 @@ pub fn choose_lists(
         .content_height(680)
         .child(&tv)
         .build();
-    dialog.present(Some(&ctx.window));
+    let first_row = list.row_at_index(0);
+    present_dialog_with_focus(&dialog, &ctx.window, first_row.as_ref());
 }
 
 /// Show what DeepWork can't stop on this operating system.

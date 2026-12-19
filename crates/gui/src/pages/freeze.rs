@@ -6,7 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::{format_clock, format_duration, format_time};
 
-use crate::util::{WrapToggleGroup, set_accessible_name};
+use crate::util::{AsyncFocusGuard, WrapToggleGroup, set_accessible_name};
 use crate::window::Ctx;
 
 const CHOICES: &[(u32, &str)] = &[
@@ -97,6 +97,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     {
         let ctx = ctx.clone();
         go.connect_clicked(move |btn| {
+            let focus_guard = AsyncFocusGuard::capture(btn);
             let m = minutes.get();
             let until = format_time(deepwork_core::now() + m as f64 * 60.0);
             let d = adw::AlertDialog::new(
@@ -113,8 +114,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             d.connect_response(None, move |_, r| {
                 if r == "freeze" {
                     btn.set_sensitive(false);
-                    let btn = btn.clone();
-                    ctx2.act(move |c| c.freeze(m), move |_| btn.set_sensitive(true));
+                    let (btn, focus_guard) = (btn.clone(), focus_guard.clone());
+                    ctx2.act(
+                        move |c| c.freeze(m),
+                        move |_| {
+                            btn.set_sensitive(true);
+                            focus_guard.restore();
+                        },
+                    );
                 }
             });
             d.present(Some(&ctx.window));

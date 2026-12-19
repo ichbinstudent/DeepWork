@@ -12,11 +12,20 @@ use crate::a11y;
 use crate::announce::Announcer;
 use crate::pages;
 use crate::store::Store;
-use crate::util::{decorative_icon, set_accessible_name};
+use crate::util::{AsyncFocusGuard, decorative_icon, set_accessible_name};
 
 type GoTo = Box<dyn Fn(&str)>;
 pub type DiscardAction = Rc<dyn Fn()>;
 pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
+
+/// Focus target captured before pushing the block editor so popping restores
+/// keyboard focus cleanly to the originating list row or trigger control.
+#[derive(Clone, Default)]
+pub struct EditorReturnTarget {
+    pub block_id: Option<String>,
+    pub row_index: i32,
+    pub trigger: Option<gtk::glib::WeakRef<gtk::Widget>>,
+}
 
 struct EditorGuard {
     page: adw::NavigationPage,
@@ -36,6 +45,7 @@ pub struct Ctx {
     go_to: RefCell<Option<GoTo>>,
     current_page: RefCell<String>,
     editor_return_page: RefCell<Option<String>>,
+    editor_return_target: RefCell<Option<EditorReturnTarget>>,
     announcer: RefCell<Announcer>,
     editor_guards: RefCell<Vec<EditorGuard>>,
 }
@@ -140,6 +150,31 @@ impl Ctx {
     /// Take and clear the recorded editor return page.
     pub fn take_editor_return_page(&self) -> Option<String> {
         self.editor_return_page.borrow_mut().take()
+    }
+
+    /// Record the focus target to restore when the block editor closes.
+    pub fn set_editor_return_target(&self, target: Option<EditorReturnTarget>) {
+        *self.editor_return_target.borrow_mut() = target;
+    }
+
+    /// Take and clear the recorded editor return focus target.
+    pub fn take_editor_return_target(&self) -> Option<EditorReturnTarget> {
+        self.editor_return_target.borrow_mut().take()
+    }
+
+    /// Update the preferred block ID on the recorded editor return focus target.
+    pub fn set_editor_return_block_id(&self, block_id: Option<String>) {
+        let mut slot = self.editor_return_target.borrow_mut();
+        match slot.as_mut() {
+            Some(target) => target.block_id = block_id,
+            None => {
+                *slot = Some(EditorReturnTarget {
+                    block_id,
+                    row_index: 0,
+                    trigger: None,
+                });
+            }
+        }
     }
 
     /// Register a dirty-state guard for an open editor page.
@@ -547,6 +582,7 @@ fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         let ctx = ctx.clone();
         let retry_status = retry_status.clone();
         retry.connect_clicked(move |btn| {
+            let focus_guard = AsyncFocusGuard::capture(btn);
             btn.set_sensitive(false);
             let btn = btn.clone();
             let ctx = ctx.clone();
@@ -561,6 +597,7 @@ fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
                     retry_status.set_visible(true);
                     ctx.toast(msg);
                     ctx.announce(msg, gtk::AccessibleAnnouncementPriority::High);
+                    focus_guard.restore();
                 } else {
                     retry_status.set_visible(false);
                     retry_status.set_label("");
@@ -635,6 +672,7 @@ pub fn build(
         go_to: RefCell::new(None),
         current_page: RefCell::new(NAV[0].name.to_string()),
         editor_return_page: RefCell::new(None),
+        editor_return_target: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
         editor_guards: RefCell::new(Vec::new()),
     });
@@ -655,6 +693,19 @@ pub fn build(
                 && target != ctx_pop.current_page()
             {
                 ctx_pop.go(&target);
+                if let Some(return_target) = ctx_pop.take_editor_return_target()
+                    && let Some(trigger_weak) = return_target.trigger
+                {
+                    gtk::glib::idle_add_local_once(move || {
+                        if let Some(trigger) = trigger_weak.upgrade()
+                            && trigger.is_visible()
+                            && trigger.is_sensitive()
+                            && trigger.is_mapped()
+                        {
+                            let _ = trigger.grab_focus();
+                        }
+                    });
+                }
             }
         });
     }

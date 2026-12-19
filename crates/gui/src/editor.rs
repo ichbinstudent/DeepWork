@@ -17,11 +17,12 @@ use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
-    FormError, decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill,
-    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
+    AsyncFocusGuard, FormError, decorative_icon, dot, has_focus_within, icon_button,
+    icon_button_labeled, list_summary, pill, rebuild_listbox, set_accessible_name,
+    set_control_name, set_row_key, text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
-use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
+use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget};
 
 mod blocking_rules;
 mod draft;
@@ -312,8 +313,37 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
     }
 }
 
+fn capture_return_target(ctx: &Ctx, existing: Option<&BlockStatus>) -> EditorReturnTarget {
+    let focused = gtk::prelude::GtkWindowExt::focus(&ctx.window);
+    let row_index = focused
+        .as_ref()
+        .and_then(|w| {
+            let mut cur = Some(w.clone());
+            while let Some(node) = cur {
+                if let Some(row) = node.downcast_ref::<gtk::ListBoxRow>() {
+                    return Some(row.index());
+                }
+                cur = node.parent();
+            }
+            None
+        })
+        .unwrap_or(0);
+    EditorReturnTarget {
+        block_id: existing.map(|b| b.id.clone()),
+        row_index,
+        trigger: focused.map(|w| w.downgrade()),
+    }
+}
+
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()));
+    let return_target = capture_return_target(ctx, existing);
+    open_with_draft_and_return(
+        ctx,
+        existing,
+        None,
+        Some(ctx.current_page()),
+        Some(return_target),
+    );
 }
 
 #[cfg(test)]
@@ -322,7 +352,8 @@ pub(crate) fn open_with_return(
     existing: Option<&BlockStatus>,
     return_page: Option<String>,
 ) {
-    open_with_draft_and_return(ctx, existing, None, return_page);
+    let return_target = capture_return_target(ctx, existing);
+    open_with_draft_and_return(ctx, existing, None, return_page, Some(return_target));
 }
 
 fn open_with_draft_and_return(
@@ -330,6 +361,7 @@ fn open_with_draft_and_return(
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    return_target: Option<EditorReturnTarget>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
     let cfg = preserved
@@ -488,9 +520,16 @@ fn open_with_draft_and_return(
                     password: ed2.password.text().to_string(),
                 };
                 let return_page = ctx2.take_editor_return_page();
+                let return_target = ctx2.take_editor_return_target();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
-                    open_with_draft_and_return(&ctx2, Some(&fresh), Some(preserved), return_page);
+                    open_with_draft_and_return(
+                        &ctx2,
+                        Some(&fresh),
+                        Some(preserved),
+                        return_page,
+                        return_target,
+                    );
                 } else if let Some(target) = return_page
                     && target != ctx2.current_page()
                 {
@@ -1273,6 +1312,7 @@ fn open_with_draft_and_return(
         del.set_sensitive(!locked);
         let ed = ed.clone();
         del.connect_activated(move |del_btn| {
+            let focus_guard = AsyncFocusGuard::capture(del_btn);
             let d = adw::AlertDialog::new(
                 Some("Delete this block?"),
                 Some(&format!(
@@ -1289,7 +1329,8 @@ fn open_with_draft_and_return(
                     && let Some(id) = ed2.id.clone()
                 {
                     del_btn.set_sensitive(false);
-                    let (ed3, del_btn) = (ed2.clone(), del_btn.clone());
+                    let (ed3, del_btn, focus_guard) =
+                        (ed2.clone(), del_btn.clone(), focus_guard.clone());
                     ed2.ctx.act(
                         move |c| c.delete_block(&id),
                         move |res| {
@@ -1298,6 +1339,7 @@ fn open_with_draft_and_return(
                                 ed3.ctx.toast("Block deleted");
                             } else {
                                 del_btn.set_sensitive(true);
+                                focus_guard.restore();
                             }
                         },
                     );
@@ -1465,34 +1507,42 @@ fn open_with_draft_and_return(
             let pw = Some(ed.password.text().to_string()).filter(|p| !p.is_empty());
             let id_opt = ed.id.clone();
             let is_edit = id_opt.is_some();
+            let focus_guard = AsyncFocusGuard::capture(btn);
             let do_save = {
-                let (ed, btn, cfg, pw, id_opt) = (
+                let (ed, btn, cfg, pw, id_opt, focus_guard) = (
                     ed.clone(),
                     btn.clone(),
                     cfg.clone(),
                     pw.clone(),
                     id_opt.clone(),
+                    focus_guard.clone(),
                 );
                 move || {
                     btn.set_sensitive(false);
-                    let (ed2, btn, cfg, pw, id_opt) = (
+                    let (ed2, btn, cfg, pw, id_opt, focus_guard) = (
                         ed.clone(),
                         btn.clone(),
                         cfg.clone(),
                         pw.clone(),
                         id_opt.clone(),
+                        focus_guard.clone(),
                     );
                     ed.ctx.act(
                         move |c| match &id_opt {
-                            Some(id) => c.update_block(id, cfg, pw),
-                            None => c.create_block(cfg, pw).map(|_| ()),
+                            Some(id) => c.update_block(id, cfg, pw).map(|()| None),
+                            None => c.create_block(cfg, pw).map(Some),
                         },
                         move |res| {
                             btn.set_sensitive(true);
-                            if res.is_some() {
+                            if let Some(created_id) = res {
+                                if let Some(new_id) = created_id {
+                                    ed2.ctx.set_editor_return_block_id(Some(new_id));
+                                }
                                 ed2.ctx.blocks_nav.pop();
                                 ed2.ctx
                                     .toast(if is_edit { "Saved" } else { "Block created" });
+                            } else {
+                                focus_guard.restore();
                             }
                         },
                     );
@@ -1529,8 +1579,21 @@ fn open_with_draft_and_return(
         });
     }
     ctx.set_editor_return_page(return_page);
+    ctx.set_editor_return_target(return_target);
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
+    let _ = name.grab_focus();
+    let name_weak = name.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(name) = name_weak.upgrade()
+            && name.is_visible()
+            && name.is_sensitive()
+            && name.is_mapped()
+            && !has_focus_within(&name)
+        {
+            let _ = name.grab_focus();
+        }
+    });
 }
 
 #[cfg(test)]

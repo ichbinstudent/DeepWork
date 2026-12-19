@@ -13,7 +13,8 @@ use gtk::gio;
 use crate::a11y;
 use crate::apps;
 use crate::util::{
-    icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
+    AsyncFocusGuard, icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration,
+    signature,
 };
 use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
@@ -510,11 +511,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     {
         let ctx = ctx.clone();
         refresh.connect_clicked(move |btn| {
+            let focus_guard = AsyncFocusGuard::capture(btn);
             btn.set_sensitive(false);
             let btn = btn.clone();
             let ctx2 = ctx.clone();
             ctx.store.refresh_stats_then(move |res| {
                 btn.set_sensitive(true);
+                focus_guard.restore();
                 match res {
                     Ok(()) => {
                         ctx2.announce(

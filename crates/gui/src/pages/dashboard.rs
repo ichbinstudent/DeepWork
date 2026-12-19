@@ -12,9 +12,9 @@ use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
-    badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
-    pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
-    signature, text_button,
+    AsyncFocusGuard, badge, block_summary, decorative_lock_icon, dot, icon_button,
+    icon_button_labeled, live_line, pill, plural, rebuild_listbox, row_key, set_control_name,
+    set_row_key, set_visible_with_fallback, short_duration, signature, text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -140,9 +140,16 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |b| {
+            let focus_guard = AsyncFocusGuard::capture(b);
             b.set_sensitive(false);
             let (b, id) = (b.clone(), id.clone());
-            ctx.act(move |c| c.end_break(&id), move |_| b.set_sensitive(true));
+            ctx.act(
+                move |c| c.end_break(&id),
+                move |_| {
+                    b.set_sensitive(true);
+                    focus_guard.restore();
+                },
+            );
         });
         actions.append(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
@@ -476,11 +483,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         })
                         .collect();
                 }
-                create_btn.set_visible(s.blocks.is_empty());
-
-                let fallbacks: [&gtk::Widget; 2] = [create_btn.upcast_ref(), new_btn.upcast_ref()];
+                let running_fallbacks: [&gtk::Widget; 3] = [
+                    others_list.upcast_ref(),
+                    create_btn.upcast_ref(),
+                    new_btn.upcast_ref(),
+                ];
+                let idle_fallbacks: [&gtk::Widget; 3] = [
+                    running_list.upcast_ref(),
+                    create_btn.upcast_ref(),
+                    new_btn.upcast_ref(),
+                ];
+                if s.blocks.is_empty() {
+                    create_btn.set_visible(true);
+                }
                 live_rows.borrow_mut().clear();
-                rebuild_listbox(&running_list, &fallbacks, |list| {
+                rebuild_listbox(&running_list, &running_fallbacks, |list| {
                     for b in &active {
                         let (row, subtitle, b) = active_row(&ctx, b);
                         list.append(&row);
@@ -488,12 +505,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     }
                     running.set_visible(!active.is_empty());
                 });
-                rebuild_listbox(&others_list, &fallbacks, |list| {
+                rebuild_listbox(&others_list, &idle_fallbacks, |list| {
                     for b in &idle {
                         list.append(&idle_row(&ctx, b));
                     }
                     others.set_visible(!idle.is_empty());
                 });
+                if !s.blocks.is_empty() {
+                    set_visible_with_fallback(
+                        &create_btn,
+                        false,
+                        &[
+                            running_list.upcast_ref(),
+                            others_list.upcast_ref(),
+                            new_btn.upcast_ref(),
+                        ],
+                    );
+                }
             }
             for (subtitle, id) in live_rows.borrow().iter() {
                 if let Some(b) = s.blocks.iter().find(|b| b.id == *id) {
