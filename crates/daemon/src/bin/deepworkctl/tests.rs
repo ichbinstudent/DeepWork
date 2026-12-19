@@ -137,6 +137,8 @@ fn locked_exit_code_three_state_contract() {
         active: true,
         enforcing: true,
         locked: true,
+        session_locked: true,
+        settings_locked: true,
         on_break: false,
         paused: false,
         session_until: 200.0,

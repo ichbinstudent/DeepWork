@@ -326,3 +326,153 @@ fn import_sites_handles_max_websites_overflow_and_duplicates() {
         Some("over-1.example.com")
     );
 }
+
+#[test]
+fn dirty_state_tracks_config_fields_and_pending_inputs() {
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
+    assert!(!draft.is_config_dirty());
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Whitespace-only pending site/exception/app text is clean, while any password text is dirty.
+    assert!(!draft.is_dirty("   ", " \t ", "\t\n", ""));
+    assert!(draft.is_dirty("reddit.com", "", "", ""));
+    assert!(draft.is_dirty("", "linkedin.com", "", ""));
+    assert!(draft.is_dirty("", "", "steam", ""));
+    assert!(draft.is_dirty("", "", "", "secret"));
+    assert!(draft.is_dirty("", "", "", " "));
+
+    // Editing and reverting a scalar config field toggles dirty state accurately.
+    let orig_name = draft.original.name.clone();
+    draft.config.name = "Deep Focus".into();
+    assert!(draft.is_config_dirty());
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.config.name = orig_name;
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    draft.config.color = "purple".into();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.config.color = draft.original.color.clone();
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    draft.config.schedule_enabled = true;
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.config.schedule_enabled = false;
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    draft.config.lists.push("social".into());
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.config.lists.clear();
+    assert!(!draft.is_dirty("", "", "", ""));
+}
+
+#[test]
+fn dirty_state_tracks_website_app_and_schedule_mutations() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["example.com".into()],
+            apps: vec!["steam".into()],
+            schedule: vec![[540, 720]],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Website add & remove back to original.
+    draft.add_sites("reddit.com").unwrap();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.remove_site("reddit.com");
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Website clear.
+    draft.clear_sites();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.add_sites("example.com").unwrap();
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Website mode switch & switch back restores original sites.
+    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.set_website_mode(WebsiteMode::Block));
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Website exception add & remove back to original.
+    draft.add_exceptions("linkedin.com").unwrap();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.remove_exception("linkedin.com");
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // App add & remove back to original.
+    draft.add_apps(&["discord".into()]).unwrap();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.remove_app("discord");
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // App mode switch & switch back restores original apps.
+    assert!(draft.set_app_mode(AppMode::Allow));
+    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.set_app_mode(AppMode::Block));
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Schedule add & remove back to original.
+    draft.add_schedule_ranges(&[1], 540, 720).unwrap();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.remove_schedule_range([1440 + 540, 1440 + 720]);
+    assert!(!draft.is_dirty("", "", "", ""));
+}
+
+#[test]
+fn from_baseline_preserves_unsaved_edits_after_unlock() {
+    let original = BlockConfig {
+        name: "Work".into(),
+        websites: vec!["locked.com".into()],
+        schedule_enabled: true,
+        schedule: vec![[540, 720]],
+        ..Default::default()
+    };
+    let mut edited = original.clone();
+    edited.websites.push("added.com".into());
+    edited.schedule.push([1440 + 540, 1440 + 720]);
+
+    let mut unlocked = BlockDraft::from_baseline(original.clone(), edited, false);
+    assert!(unlocked.is_dirty("", "", "", ""));
+    assert!(!unlocked.locked);
+    assert!(unlocked.removable_site("locked.com"));
+    assert!(unlocked.removable_site("added.com"));
+
+    // Unlocked draft can now remove previously locked items.
+    unlocked.remove_site("locked.com");
+    assert_eq!(unlocked.config.websites, ["added.com"]);
+    assert!(unlocked.is_dirty("", "", "", ""));
+
+    // Clean baseline with no edits stays clean.
+    let clean = BlockDraft::from_baseline(original.clone(), original, false);
+    assert!(!clean.is_dirty("", "", "", ""));
+    assert!(clean.is_dirty("pending.com", "", "", ""));
+    assert!(clean.is_dirty("", "pending-exc.com", "", ""));
+}
+
+#[test]
+fn has_removable_schedule_ranges_respects_empty_and_locked_schedules() {
+    let mut unlocked = BlockDraft::new(BlockConfig::default(), false);
+    assert!(!unlocked.has_removable_schedule_ranges());
+    unlocked.add_schedule_ranges(&[0], 540, 720).unwrap();
+    assert!(unlocked.has_removable_schedule_ranges());
+
+    let mut locked = BlockDraft::new(
+        BlockConfig {
+            schedule_enabled: true,
+            schedule: vec![[540, 720]],
+            ..Default::default()
+        },
+        true,
+    );
+    // Only locked original ranges exist, so Clear would remove nothing.
+    assert!(!locked.has_removable_schedule_ranges());
+    // Adding an extra range creates removable schedule time.
+    locked.add_schedule_ranges(&[0], 720, 1020).unwrap();
+    assert!(locked.has_removable_schedule_ranges());
+    // Clearing trims back to locked original range, leaving nothing removable.
+    assert_eq!(locked.set_schedule(vec![]), vec![[540, 720]]);
+    assert!(!locked.has_removable_schedule_ranges());
+}

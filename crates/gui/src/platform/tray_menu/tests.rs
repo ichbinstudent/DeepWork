@@ -235,6 +235,49 @@ fn accessible_desc_covers_all_six_icon_states() {
 }
 
 #[test]
+fn tray_menu_tracks_session_lock_independently_of_settings_protection() {
+    // Active protected block with session locked and settings unlocked: tray still shows Unlock.
+    let mut settings_unlocked = block(true, true);
+    settings_unlocked.id = "b_sess_locked".into();
+    settings_unlocked.protected = true;
+    settings_unlocked.session_locked = true;
+    settings_unlocked.settings_locked = false;
+    let (look, items) = compute(
+        Some(&status(vec![settings_unlocked])),
+        None,
+        0.0,
+        Some(true),
+    );
+    assert_eq!(look.icon, "locked");
+    let sub = items.iter().find(|i| i.label.contains("Social")).unwrap();
+    assert!(
+        sub.children
+            .iter()
+            .any(|c| c.action == Some(Action::Unlock("b_sess_locked".into())))
+    );
+    assert!(
+        !sub.children
+            .iter()
+            .any(|c| c.action == Some(Action::Stop("b_sess_locked".into())))
+    );
+
+    // Active protected block with session unlocked and settings still locked: tray shows Stop….
+    let mut session_unlocked = block(true, true);
+    session_unlocked.id = "b_sess_unlocked".into();
+    session_unlocked.protected = true;
+    session_unlocked.session_locked = false;
+    session_unlocked.settings_locked = true;
+    let (look, items) = compute(Some(&status(vec![session_unlocked])), None, 0.0, Some(true));
+    assert_eq!(look.icon, "active");
+    let sub = items.iter().find(|i| i.label.contains("Social")).unwrap();
+    assert!(
+        sub.children
+            .iter()
+            .any(|c| c.label == "Stop…" && c.action == Some(Action::Stop("b_sess_unlocked".into())))
+    );
+}
+
+#[test]
 fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
     let mut b = block(true, true);
     b.config.allowance_minutes = 10;
@@ -252,6 +295,71 @@ fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
         !sub.children
             .iter()
             .any(|item| matches!(item.action, Some(Action::Break(_))))
+    );
+}
+
+#[test]
+fn freeze_item_omitted_when_unsupported_on_windows() {
+    let mut s = status(vec![block(false, false)]);
+    s.capabilities = deepwork_core::protocol::Capabilities {
+        os: "Windows".into(),
+        websites: true,
+        website_allowlist: true,
+        browser_policies: true,
+        apps: true,
+        app_allowlist: true,
+        encrypted_dns: false,
+        https_filter: false,
+        tunnels: false,
+        freeze: false,
+        restart_lock: true,
+        hardcore: false,
+    };
+    let (_, items) = compute(Some(&s), None, 0.0, None);
+    assert!(
+        !items.iter().any(
+            |i| i.label == "Freeze computer…" || i.action == Some(Action::Open(Some("freeze")))
+        )
+    );
+}
+
+#[test]
+fn freeze_item_included_when_supported_or_legacy_daemon() {
+    // Explicit Linux capabilities with freeze supported.
+    let mut linux = status(vec![block(false, false)]);
+    linux.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
+    let (_, items) = compute(Some(&linux), None, 0.0, Some(true));
+    assert!(
+        items.iter().any(
+            |i| i.label == "Freeze computer…" && i.action == Some(Action::Open(Some("freeze")))
+        )
+    );
+
+    // Legacy daemon leaves capabilities.os empty (even with freeze == false).
+    let mut legacy = status(vec![block(false, false)]);
+    legacy.capabilities = deepwork_core::protocol::Capabilities::default();
+    assert!(legacy.capabilities.os.is_empty());
+    assert!(!legacy.capabilities.freeze);
+    let (_, items) = compute(Some(&legacy), None, 0.0, Some(true));
+    assert!(
+        items.iter().any(
+            |i| i.label == "Freeze computer…" && i.action == Some(Action::Open(Some("freeze")))
+        )
+    );
+}
+
+#[test]
+fn no_consecutive_separators_when_all_blocks_active_and_freeze_unsupported() {
+    let mut s = status(vec![block(true, false)]);
+    s.capabilities = deepwork_core::protocol::Capabilities {
+        os: "Windows".into(),
+        freeze: false,
+        ..Default::default()
+    };
+    let (_, items) = compute(Some(&s), None, 0.0, None);
+    assert!(
+        !items.windows(2).any(|w| w[0].separator && w[1].separator),
+        "found consecutive separators in {items:?}"
     );
 }
 

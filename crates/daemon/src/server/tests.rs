@@ -557,6 +557,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             &Request::Unlock {
                 id: id1,
                 response: "wrong-pass".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         );
         assert!(!resp.ok);
@@ -676,6 +677,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
             &Request::Unlock {
                 id: id.clone(),
                 response: "wrong".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         );
         assert_eq!(r.error.as_deref(), Some("Wrong password"));
@@ -699,6 +701,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
                 &Request::Unlock {
                     id,
                     response: "wrong".into(),
+                    scope: deepwork_core::protocol::UnlockScope::Session,
                 },
             )
         }));
@@ -728,6 +731,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
         &Request::Unlock {
             id,
             response: "right-password".into(),
+            scope: deepwork_core::protocol::UnlockScope::Session,
         },
     );
     assert!(!r.ok);
@@ -816,6 +820,7 @@ fn password_create_update_and_unlock_over_ipc() {
             &Request::Unlock {
                 id: id.clone(),
                 response: "pass-v1".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         )
         .ok
@@ -828,8 +833,195 @@ fn password_create_update_and_unlock_over_ipc() {
             &Request::Unlock {
                 id,
                 response: "pass-v2".into(),
+                scope: deepwork_core::protocol::UnlockScope::Session,
             },
         )
         .ok
     );
+}
+
+#[test]
+fn critical_ipc_mutations_commit_synchronously_before_reply() {
+    use deepwork_core::model::{BlockConfig, LockKind, Settings};
+    use deepwork_core::protocol::Capabilities;
+
+    let dir = std::env::temp_dir().join(format!("dw-server-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let backup_path = state_path.with_extension("json.bak");
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let saver = Arc::new(crate::persist::Saver::new(
+        state_path.clone(),
+        daemon.clone(),
+    ));
+
+    let send_sync = |req: &Request| -> Response {
+        let mut line = serde_json::to_vec(req).unwrap();
+        line.push(b'\n');
+        let mut out = Vec::new();
+        handle_conn_with_saver(
+            &line[..],
+            &mut out,
+            daemon.clone(),
+            saver.clone(),
+            Some(Caller::Admin),
+            true,
+        );
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    // CreateBlock commits immediately before reply.
+    let cfg = BlockConfig {
+        name: "Focus".into(),
+        websites: vec!["example.com".into()],
+        lock: LockKind::Password,
+        allowance_minutes: 10,
+        ..Default::default()
+    };
+    let created = send_sync(&Request::CreateBlock {
+        config: cfg.clone(),
+        password: Some("correct-horse".into()),
+    });
+    assert!(created.ok, "{:?}", created.error);
+    let id = created.data.as_str().unwrap().to_string();
+    assert!(state_path.exists());
+    assert!(backup_path.exists());
+    assert_eq!(crate::persist::load(&state_path).unwrap().blocks.len(), 1);
+
+    // StartBlock commits immediately before reply.
+    assert!(
+        send_sync(&Request::StartBlock {
+            id: id.clone(),
+            minutes: 30,
+        })
+        .ok
+    );
+    let after_start = crate::persist::load(&state_path).unwrap();
+    assert!(after_start.blocks[0].rt.session_until > 0.0);
+
+    // TakeBreak and EndBreak commit immediately before reply.
+    assert!(
+        send_sync(&Request::TakeBreak {
+            id: id.clone(),
+            minutes: 2,
+        })
+        .ok
+    );
+    assert!(
+        crate::persist::load(&state_path).unwrap().blocks[0]
+            .rt
+            .pause_until
+            > 0.0
+    );
+    assert!(send_sync(&Request::EndBreak { id: id.clone() }).ok);
+    assert_eq!(
+        crate::persist::load(&state_path).unwrap().blocks[0]
+            .rt
+            .pause_until,
+        0.0
+    );
+
+    // SetSettings commits immediately before reply.
+    let settings = Settings {
+        block_doh: true,
+        ..Default::default()
+    };
+    assert!(send_sync(&Request::SetSettings { settings }).ok);
+    assert!(
+        crate::persist::load(&state_path)
+            .unwrap()
+            .settings
+            .block_doh
+    );
+
+    // 5 failed password guesses commit backoff synchronously before each reply.
+    for _ in 0..5 {
+        let resp = send_sync(&Request::Unlock {
+            id: id.clone(),
+            response: "wrong-guess".into(),
+            scope: deepwork_core::protocol::UnlockScope::Session,
+        });
+        assert!(!resp.ok);
+    }
+    let persisted_after_guesses = crate::persist::load(&state_path).unwrap();
+    assert_eq!(persisted_after_guesses.guesses[&id].0, 5);
+
+    // Simulate immediate daemon restart from state.json: backoff is enforced on next attempt.
+    let mut restarted = Daemon::new(
+        persisted_after_guesses,
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    let blocked = restarted.handle(
+        Request::Unlock {
+            id,
+            response: "correct-horse".into(),
+            scope: deepwork_core::protocol::UnlockScope::Session,
+        },
+        deepwork_core::now(),
+    );
+    assert!(!blocked.ok);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Too many wrong passwords"),
+        "expected backoff after restart, got: {:?}",
+        blocked.error
+    );
+
+    // Freeze commits immediately before reply.
+    assert!(send_sync(&Request::Freeze { minutes: 5 }).ok);
+    assert!(crate::persist::load(&state_path).unwrap().frozen_until > 0.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_reports_error_when_synchronous_save_fails() {
+    use deepwork_core::protocol::Capabilities;
+
+    let missing_dir = std::env::temp_dir().join(format!(
+        "dw-server-sync-fail-{}/nonexistent",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(missing_dir.parent().unwrap());
+    let state_path = missing_dir.join("state.json");
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let saver = Arc::new(crate::persist::Saver::new(state_path, daemon.clone()));
+
+    let mut line = serde_json::to_vec(&Request::Freeze { minutes: 5 }).unwrap();
+    line.push(b'\n');
+    let mut out = Vec::new();
+    handle_conn_with_saver(
+        &line[..],
+        &mut out,
+        daemon.clone(),
+        saver,
+        Some(Caller::Admin),
+        true,
+    );
+    let resp: Response = serde_json::from_slice(&out).unwrap();
+    assert!(!resp.ok, "must not confirm unpersisted lock state");
+    assert!(
+        resp.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Could not save state"),
+        "unexpected error: {:?}",
+        resp.error
+    );
+    assert!(daemon.read().unwrap().dirty);
 }

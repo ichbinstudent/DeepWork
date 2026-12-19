@@ -10,6 +10,7 @@ use deepwork_core::model::{hash_password, pin_zone, system_zone, verify_password
 use deepwork_core::protocol::{ErrorCode, Request, Response};
 use serde::Deserialize;
 
+use crate::persist::Saver;
 use crate::state::{Daemon, UnlockStep};
 
 /// An entry of `allowed_users` in config.json: a Unix user id, or on
@@ -225,6 +226,7 @@ impl Drop for VerifyGuard<'_> {
 fn dispatch_request(
     req: Request,
     daemon: &RwLock<Daemon>,
+    saver: Option<&Saver>,
     caller: Option<&Caller>,
     limiter: &HashRateLimiter,
 ) -> Vec<u8> {
@@ -255,7 +257,7 @@ fn dispatch_request(
             .expect("read-only request handled under write lock");
     }
 
-    match req {
+    let wire = match req {
         Request::CreateBlock { config, password } => {
             let prehashed = match password.filter(|p| !p.is_empty()) {
                 Some(p) => {
@@ -313,11 +315,15 @@ fn dispatch_request(
                     now,
                 )
         }
-        Request::Unlock { id, response } => {
+        Request::Unlock {
+            id,
+            response,
+            scope,
+        } => {
             let step = daemon
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .begin_unlock(&id, &response, now);
+                .begin_unlock(&id, &response, scope, now);
             let resp = match step {
                 UnlockStep::Done(resp) => resp,
                 UnlockStep::VerifyPassword { hash } => {
@@ -327,7 +333,7 @@ fn dispatch_request(
                     daemon
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .finish_password_unlock(&id, &hash, matched, deepwork_core::now())
+                        .finish_password_unlock(&id, &hash, matched, scope, deepwork_core::now())
                 }
             };
             encode_wire(&resp)
@@ -336,11 +342,40 @@ fn dispatch_request(
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .handle_prehashed_to_wire(other, None, now),
+    };
+
+    if let Some(saver) = saver
+        && let Err(e) = saver.save_sync(daemon)
+    {
+        return encode_wire(&Response::err(format!("Could not save state: {e}")));
     }
+
+    wire
 }
 
-/// Answer newline-delimited JSON requests until the client disconnects.
+/// Answer newline-delimited JSON requests until the client disconnects,
+/// flushing critical mutations synchronously via `saver` before replying.
 /// Callers that aren't permitted get one refusal and are disconnected.
+pub fn handle_conn_with_saver(
+    reader: impl Read,
+    writer: impl Write,
+    daemon: Arc<RwLock<Daemon>>,
+    saver: Arc<Saver>,
+    caller: Option<Caller>,
+    permitted: bool,
+) {
+    handle_conn_inner(
+        reader,
+        writer,
+        daemon,
+        Some(saver.as_ref()),
+        caller,
+        permitted,
+        hash_limiter(),
+    );
+}
+
+#[cfg(test)]
 pub fn handle_conn(
     reader: impl Read,
     writer: impl Write,
@@ -348,13 +383,34 @@ pub fn handle_conn(
     caller: Option<Caller>,
     permitted: bool,
 ) {
-    handle_conn_with_limiter(reader, writer, daemon, caller, permitted, hash_limiter());
+    handle_conn_inner(
+        reader,
+        writer,
+        daemon,
+        None,
+        caller,
+        permitted,
+        hash_limiter(),
+    );
 }
 
+#[cfg(test)]
 fn handle_conn_with_limiter(
+    reader: impl Read,
+    writer: impl Write,
+    daemon: Arc<RwLock<Daemon>>,
+    caller: Option<Caller>,
+    permitted: bool,
+    limiter: &HashRateLimiter,
+) {
+    handle_conn_inner(reader, writer, daemon, None, caller, permitted, limiter);
+}
+
+fn handle_conn_inner(
     reader: impl Read,
     mut writer: impl Write,
     daemon: Arc<RwLock<Daemon>>,
+    saver: Option<&Saver>,
     caller: Option<Caller>,
     permitted: bool,
     limiter: &HashRateLimiter,
@@ -392,7 +448,7 @@ fn handle_conn_with_limiter(
             continue;
         }
         let out = match serde_json::from_str::<Request>(text) {
-            Ok(req) => dispatch_request(req, &daemon, caller.as_ref(), limiter),
+            Ok(req) => dispatch_request(req, &daemon, saver, caller.as_ref(), limiter),
             Err(e) => encode_wire(&Response::err(format!("Bad request: {e}"))),
         };
         if writer.write_all(&out).is_err() {

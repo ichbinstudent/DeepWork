@@ -258,7 +258,7 @@ pub fn compute(
             short_clock(back - now),
         )
     } else if enforcing {
-        let locked = active.iter().any(|b| b.locked);
+        let locked = active.iter().any(|b| b.session_locked);
         (
             if locked { "locked" } else { "active" },
             format!(
@@ -307,15 +307,9 @@ pub fn compute(
                 }
             }
             sub.push(Item::separator());
-            if !b.locked {
-                let label = if b.config.lock == LockKind::None {
-                    "Stop…"
-                } else {
-                    "Stop"
-                };
-                sub.push(Item::new(label, Action::Stop(b.id.clone())));
-            } else if !b.protected && matches!(b.config.lock, LockKind::Random | LockKind::Password)
-            {
+            if !b.session_locked {
+                sub.push(Item::new("Stop…", Action::Stop(b.id.clone())));
+            } else if matches!(b.config.lock, LockKind::Random | LockKind::Password) {
                 sub.push(Item::new("Unlock…", Action::Unlock(b.id.clone())));
             } else {
                 sub.push(Item::info(match b.config.lock {
@@ -330,13 +324,13 @@ pub fn compute(
             };
             let label = format_locked_block_label(
                 format!("{} — {state}", b.config.name),
-                b.locked.then(|| "Locked".to_string()),
+                b.session_locked.then(|| "Locked".to_string()),
             );
-            items.push(Item::submenu(label, sub).with_icon(b.locked.then_some(LOCK_ICON)));
+            items.push(Item::submenu(label, sub).with_icon(b.session_locked.then_some(LOCK_ICON)));
         }
     }
 
-    items.push(Item::separator());
+    let mut actions = vec![];
     if !idle.is_empty() {
         let blocks = idle
             .iter()
@@ -364,12 +358,17 @@ pub fn compute(
                     .with_icon((b.config.lock != LockKind::None).then_some(LOCK_ICON))
             })
             .collect();
-        items.push(Item::submenu("Start a block", blocks));
+        actions.push(Item::submenu("Start a block", blocks));
     } else if s.blocks.is_empty() {
-        items.push(Item::new("Create a block…", Action::Open(Some("blocks"))));
+        actions.push(Item::new("Create a block…", Action::Open(Some("blocks"))));
     }
-    if !frozen {
-        items.push(Item::new("Freeze computer…", Action::Open(Some("freeze"))));
+    let can_freeze = s.capabilities.os.is_empty() || s.capabilities.freeze;
+    if !frozen && can_freeze {
+        actions.push(Item::new("Freeze computer…", Action::Open(Some("freeze"))));
+    }
+    if !actions.is_empty() {
+        items.push(Item::separator());
+        items.extend(actions);
     }
     items.push(Item::separator());
     if let Some(on) = show_timer {
@@ -412,6 +411,8 @@ pub mod test_util {
             active,
             enforcing: active,
             locked,
+            session_locked: active && locked,
+            settings_locked: locked,
             on_break: false,
             paused: false,
             session_until: 0.0,
