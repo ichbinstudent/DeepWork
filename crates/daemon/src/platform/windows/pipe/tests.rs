@@ -18,14 +18,17 @@ use crate::state::Persisted;
 #[test]
 fn answers_over_the_pipe() {
     let name = format!(r"\\.\pipe\deepwork-test-{}", std::process::id());
+    let state_path =
+        std::env::temp_dir().join(format!("dw-pipe-test-{}-state.json", std::process::id()));
     let daemon = Arc::new(RwLock::new(Daemon::new(
         Persisted::default(),
         String::new(),
         Capabilities::all("Windows"),
     )));
+    let saver = Arc::new(Saver::new(state_path.clone(), daemon.clone()));
     {
         let name = name.clone();
-        std::thread::spawn(move || serve(Path::new(&name), daemon, None));
+        std::thread::spawn(move || serve(Path::new(&name), daemon, saver, None));
     }
     let client = Client::new(name.clone());
     let mut status = None;
@@ -45,16 +48,13 @@ fn answers_over_the_pipe() {
         client.status().unwrap();
     }
     // A second server can't take over the name.
-    let err = serve(
-        Path::new(&name),
-        Arc::new(RwLock::new(Daemon::new(
-            Persisted::default(),
-            String::new(),
-            Capabilities::all("Windows"),
-        ))),
-        None,
-    )
-    .unwrap_err();
+    let daemon2 = Arc::new(RwLock::new(Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("Windows"),
+    )));
+    let saver2 = Arc::new(Saver::new(state_path, daemon2.clone()));
+    let err = serve(Path::new(&name), daemon2, saver2, None).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(5), "{err}"); // ERROR_ACCESS_DENIED
 }
 
@@ -168,14 +168,19 @@ fn non_admin_token_is_classified_as_sid_and_checked_against_allowed_users() {
 #[test]
 fn anonymous_pipe_client_is_refused() {
     let name = format!(r"\\.\pipe\deepwork-test-anon-{}", std::process::id());
+    let state_path = std::env::temp_dir().join(format!(
+        "dw-pipe-test-anon-{}-state.json",
+        std::process::id()
+    ));
     let daemon = Arc::new(RwLock::new(Daemon::new(
         Persisted::default(),
         String::new(),
         Capabilities::all("Windows"),
     )));
+    let saver = Arc::new(Saver::new(state_path, daemon.clone()));
     {
         let name = name.clone();
-        std::thread::spawn(move || serve(Path::new(&name), daemon, None));
+        std::thread::spawn(move || serve(Path::new(&name), daemon, saver, None));
     }
 
     const ACCESS: u32 = 0x0012_008b;

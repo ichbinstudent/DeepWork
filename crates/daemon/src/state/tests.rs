@@ -169,8 +169,24 @@ fn hardcore_blocks() {
     // Strict: no stopping, no unlocking, no changing the lock.
     assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 2.0).ok);
     assert!(
-        !d.handle(Request::UnlockChallenge { id: id.clone() }, T + 2.0)
-            .ok
+        !d.handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 2.0
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 2.0
+        )
+        .ok
     );
     let r = d.handle(
         Request::UpdateBlock {
@@ -464,7 +480,13 @@ fn protection_date_follows_the_lock_type() {
     assert!(!d.handle(upd(off(&d)), T).ok);
     assert!(!d.handle(Request::DeleteBlock { id: id.clone() }, T).ok);
     let text = d
-        .handle(Request::UnlockChallenge { id: id.clone() }, T)
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T,
+        )
         .data
         .as_str()
         .unwrap()
@@ -473,7 +495,8 @@ fn protection_date_follows_the_lock_type() {
         d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: text
+                response: text,
+                scope: UnlockScope::Settings,
             },
             T + 1.0
         )
@@ -488,7 +511,13 @@ fn protection_date_follows_the_lock_type() {
     // Unlocking without changing anything: protection comes back.
     let (mut d, id) = daemon_with(protect(LockKind::Random), None);
     let text = d
-        .handle(Request::UnlockChallenge { id: id.clone() }, T)
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T,
+        )
         .data
         .as_str()
         .unwrap()
@@ -497,6 +526,7 @@ fn protection_date_follows_the_lock_type() {
         Request::Unlock {
             id: id.clone(),
             response: text,
+            scope: UnlockScope::Settings,
         },
         T,
     );
@@ -511,7 +541,8 @@ fn protection_date_follows_the_lock_type() {
         !d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: wrong
+                response: wrong,
+                scope: UnlockScope::Settings,
             },
             T
         )
@@ -521,7 +552,8 @@ fn protection_date_follows_the_lock_type() {
         d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: password
+                response: password,
+                scope: UnlockScope::Settings,
             },
             T
         )
@@ -531,7 +563,13 @@ fn protection_date_follows_the_lock_type() {
 
     // Strict: no way out until the date.
     let (mut d, id) = daemon_with(protect(LockKind::Strict), None);
-    let r = d.handle(Request::UnlockChallenge { id: id.clone() }, T);
+    let r = d.handle(
+        Request::UnlockChallenge {
+            id: id.clone(),
+            scope: UnlockScope::Settings,
+        },
+        T,
+    );
     assert!(!r.ok && r.error.unwrap().contains("protected until"));
     assert!(d.status(T + 7.0 * DAY - 1.0).blocks[0].locked);
     assert!(!d.status(T + 7.0 * DAY + 1.0).blocks[0].locked);
@@ -629,7 +667,13 @@ fn settings_follow_the_lock_type() {
         "turning things on is always allowed"
     );
     let text = d
-        .handle(Request::UnlockChallenge { id: id.clone() }, T + 2.0)
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 2.0,
+        )
         .data
         .as_str()
         .unwrap()
@@ -638,7 +682,8 @@ fn settings_follow_the_lock_type() {
         d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: text
+                response: text,
+                scope: UnlockScope::Session,
             },
             T + 3.0
         )
@@ -949,7 +994,13 @@ fn random_lock_flow() {
     );
 
     let text = d
-        .handle(Request::UnlockChallenge { id: id.clone() }, T + 6.0)
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 6.0,
+        )
         .data
         .as_str()
         .unwrap()
@@ -959,7 +1010,8 @@ fn random_lock_flow() {
         !d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: text[1..].to_string()
+                response: text[1..].to_string(),
+                scope: UnlockScope::Session,
             },
             T + 7.0
         )
@@ -969,7 +1021,8 @@ fn random_lock_flow() {
         d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: text
+                response: text,
+                scope: UnlockScope::Session,
             },
             T + 8.0
         )
@@ -1000,7 +1053,8 @@ fn password_lock_flow() {
         !d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: wrong
+                response: wrong,
+                scope: UnlockScope::Session,
             },
             T + 1.0
         )
@@ -1010,13 +1064,15 @@ fn password_lock_flow() {
         d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: password
+                response: password,
+                scope: UnlockScope::Session,
             },
             T + 1.0
         )
         .ok
     );
-    assert!(!d.status(T + 2.0).blocks[0].locked);
+    assert!(!d.status(T + 2.0).blocks[0].session_locked);
+    assert!(d.status(T + 2.0).blocks[0].settings_locked);
 }
 
 #[test]
@@ -1052,14 +1108,21 @@ fn strict_cannot_be_unlocked() {
         T,
     );
     assert!(
-        !d.handle(Request::UnlockChallenge { id: id.clone() }, T + 1.0)
-            .ok
+        !d.handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0
+        )
+        .ok
     );
     assert!(
         !d.handle(
             Request::Unlock {
                 id: id.clone(),
-                response: String::new()
+                response: String::new(),
+                scope: UnlockScope::Session,
             },
             T + 1.0
         )
@@ -1557,6 +1620,7 @@ fn guessing_passwords_gets_slow() {
             Request::Unlock {
                 id: id.clone(),
                 response: response.into(),
+                scope: UnlockScope::Session,
             },
             t,
         )
@@ -1580,14 +1644,14 @@ fn guessing_passwords_gets_slow() {
         "Wrong password. Try again in 10 seconds."
     );
     // Many guesses later, the wait stops growing.
-    d.guesses.insert(id.clone(), (40, 0.0));
+    d.p.guesses.insert(id.clone(), (40, 0.0));
     assert_eq!(
         unlock(&mut d, &wrong, T + 15.0),
         "Wrong password. Try again in 5 minutes."
     );
     // After the wait the right password works, and the count starts over.
     assert_eq!(unlock(&mut d, &password, T + 315.0), "");
-    assert!(d.guesses.is_empty());
+    assert!(d.p.guesses.is_empty());
 }
 
 #[test]
@@ -1905,13 +1969,13 @@ fn stale_password_verification_is_rejected_if_hash_changed() {
         )
         .ok
     );
-    let hash = match d.begin_unlock(&id, &password, T + 1.0) {
+    let hash = match d.begin_unlock(&id, &password, UnlockScope::Session, T + 1.0) {
         UnlockStep::VerifyPassword { hash } => hash,
         UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
     };
     // Simulate password hash changing while verification was in flight.
     d.p.blocks[0].password_hash = "pbkdf2$00$00".into();
-    let resp = d.finish_password_unlock(&id, &hash, true, T + 2.0);
+    let resp = d.finish_password_unlock(&id, &hash, true, UnlockScope::Session, T + 2.0);
     assert!(!resp.ok);
     assert!(d.status(T + 2.0).blocks[0].locked);
     assert!(!d.verifying.contains(&id));
@@ -2034,9 +2098,15 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(d.plan_generation, 8);
     assert!(!p_thawed.frozen);
 
-    // Unlock -> removes block from locked set and prunes lock_order on next tick.
+    // Unlock settings -> removes block from settings-locked set and prunes lock_order on next tick.
     let challenge = d
-        .handle(Request::UnlockChallenge { id: id.clone() }, T + 71.0)
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 71.0,
+        )
         .data
         .as_str()
         .unwrap()
@@ -2046,6 +2116,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
             Request::Unlock {
                 id: id.clone(),
                 response: challenge,
+                scope: UnlockScope::Settings,
             },
             T + 71.0
         )
@@ -2055,7 +2126,30 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert_eq!(d.plan_generation, 9);
     assert!(d.p.lock_order.is_empty());
 
-    // StopBlock -> stops enforcing on next tick.
+    // Unlock session, then StopBlock -> stops enforcing on next tick.
+    let session_challenge = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 71.5,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: session_challenge,
+                scope: UnlockScope::Session,
+            },
+            T + 71.5
+        )
+        .ok
+    );
     assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 72.0).ok);
     let p_stopped = d.tick(T + 72.0, 1.0, 1.0);
     assert_eq!(d.plan_generation, 10);
@@ -2790,12 +2884,13 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
             Request::Unlock {
                 id: id.clone(),
                 response: "wrong".into(),
+                scope: UnlockScope::Session,
             },
             late,
         );
         assert!(!r.ok);
     }
-    let (_, next_before) = d.guesses[&id];
+    let (_, next_before) = d.p.guesses[&id];
     assert!((next_before - (late + FIRST_GUESS_WAIT)).abs() < 1e-6);
 
     // Jump wall clock forward by +20 minutes (crossing midnight) while only 1s monotonic passes.
@@ -2803,13 +2898,13 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
     d.adjust_for_clock_jump(jumped, 1201.0, 1.0);
 
     // Password backoff deadline shifted so remaining wait is still ~4s.
-    let (_, next_after) = d.guesses[&id];
+    let (_, next_after) = d.p.guesses[&id];
     assert!(
         ((next_after - jumped) - (FIRST_GUESS_WAIT - 1.0)).abs() < 1e-6,
         "backoff remaining should be ~4s, got {}",
         next_after - jumped
     );
-    let locked_out = d.begin_unlock(&id, "secret", jumped);
+    let locked_out = d.begin_unlock(&id, "secret", UnlockScope::Session, jumped);
     match locked_out {
         UnlockStep::Done(resp) => {
             assert!(!resp.ok);
@@ -2835,6 +2930,456 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
     assert_eq!(d.p.blocks[0].allowance_left(back), 0.0);
 
     pin_zone(system_zone());
+}
+
+#[test]
+fn session_unlock_does_not_allow_weakening_or_deleting_protected_block() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        random_length: 10,
+        protect_until: T + 7.0 * DAY,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    block_doh: true,
+                    https_filter: true,
+                    ..Settings::default()
+                },
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text,
+                scope: UnlockScope::Session,
+            },
+            T + 2.0
+        )
+        .ok
+    );
+
+    let st = &d.status(T + 3.0).blocks[0];
+    assert!(!st.session_locked);
+    assert!(st.settings_locked);
+    assert!(st.locked);
+
+    // Weakening config, deleting block, and relaxing global settings are all still locked.
+    let mut weakened = cfg.clone();
+    weakened.websites.clear();
+    let r_upd = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weakened,
+            password: None,
+        },
+        T + 3.0,
+    );
+    assert!(!r_upd.ok && r_upd.error_code == Some(ErrorCode::Locked));
+
+    let r_del = d.handle(Request::DeleteBlock { id: id.clone() }, T + 3.0);
+    assert!(!r_del.ok && r_del.error_code == Some(ErrorCode::Locked));
+
+    let r_set = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                block_doh: false,
+                https_filter: false,
+                ..Settings::default()
+            },
+        },
+        T + 3.0,
+    );
+    assert!(!r_set.ok && r_set.error_code == Some(ErrorCode::Locked));
+
+    // Stopping the active session is allowed, and settings protection remains active afterwards.
+    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 4.0).ok);
+    let after = &d.status(T + 5.0).blocks[0];
+    assert!(!after.active);
+    assert!(!after.session_locked);
+    assert!(after.settings_locked);
+    assert!(after.protected);
+}
+
+#[test]
+fn settings_unlock_does_not_allow_stopping_active_session() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        random_length: 10,
+        protect_until: T + 7.0 * DAY,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text,
+                scope: UnlockScope::Settings,
+            },
+            T + 2.0
+        )
+        .ok
+    );
+
+    let st = &d.status(T + 3.0).blocks[0];
+    assert!(st.session_locked);
+    assert!(!st.settings_locked);
+    assert!(st.locked);
+
+    // Stopping is still refused while only settings are unlocked.
+    let r_stop = d.handle(Request::StopBlock { id: id.clone() }, T + 3.0);
+    assert!(!r_stop.ok && r_stop.error_code == Some(ErrorCode::Locked));
+
+    // Weakening settings is permitted during the 15-minute settings window.
+    let mut weakened = cfg.clone();
+    weakened.websites.clear();
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: weakened,
+                password: None,
+            },
+            T + 4.0
+        )
+        .ok
+    );
+
+    // Completing a session unlock now permits stopping the active session.
+    let s_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 5.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: s_text,
+                scope: UnlockScope::Session,
+            },
+            T + 6.0
+        )
+        .ok
+    );
+    assert!(d.handle(Request::StopBlock { id }, T + 7.0).ok);
+}
+
+#[test]
+fn unlock_grace_windows_are_capped_on_long_sessions_and_full_week_schedules() {
+    // 30-day session with Random lock.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: MAX_SESSION_MINUTES,
+            },
+            T
+        )
+        .ok
+    );
+
+    let s_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: s_text,
+                scope: UnlockScope::Session,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    assert!(!d.status(T + 1.0 + SESSION_UNLOCK_GRACE - 1.0).blocks[0].session_locked);
+    d.tick(T + 1.0 + SESSION_UNLOCK_GRACE + 1.0, 1.0, 1.0);
+    assert!(d.status(T + 1.0 + SESSION_UNLOCK_GRACE + 1.0).blocks[0].session_locked);
+
+    let cfg_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 10.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: cfg_text,
+                scope: UnlockScope::Settings,
+            },
+            T + 10.0
+        )
+        .ok
+    );
+    assert!(!d.status(T + 10.0 + UNLOCK_GRACE - 1.0).blocks[0].settings_locked);
+    d.tick(T + 10.0 + UNLOCK_GRACE + 1.0, 1.0, 1.0);
+    assert!(d.status(T + 10.0 + UNLOCK_GRACE + 1.0).blocks[0].settings_locked);
+
+    // Full-week schedule with Password lock.
+    let (password, _) = test_password();
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            schedule: vec![[0, WEEK_MINUTES]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        Some(&password),
+    );
+    assert!(
+        d2.handle(
+            Request::Unlock {
+                id: id2.clone(),
+                response: password.clone(),
+                scope: UnlockScope::Session,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(!d2.status(T + SESSION_UNLOCK_GRACE - 1.0).blocks[0].session_locked);
+    assert!(d2.status(T + SESSION_UNLOCK_GRACE + 1.0).blocks[0].session_locked);
+
+    assert!(
+        d2.handle(
+            Request::Unlock {
+                id: id2,
+                response: password,
+                scope: UnlockScope::Settings,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(!d2.status(T + UNLOCK_GRACE - 1.0).blocks[0].settings_locked);
+    assert!(d2.status(T + UNLOCK_GRACE + 1.0).blocks[0].settings_locked);
+}
+
+#[test]
+fn challenge_scope_isolation_and_cross_scope_password_backoff() {
+    // Random challenge issued for Session cannot unlock Settings.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    let s_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: s_text.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 2.0
+        )
+        .ok
+    );
+    // Requesting a Settings challenge invalidates the prior Session challenge.
+    let _cfg_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 3.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id,
+                response: s_text,
+                scope: UnlockScope::Session,
+            },
+            T + 4.0
+        )
+        .ok
+    );
+
+    // Password guess backoff triggered on Session also blocks Settings.
+    let (password, wrong) = test_password();
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            ..sites()
+        },
+        Some(&password),
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    for _ in 0..FREE_GUESSES {
+        assert!(
+            !d2.handle(
+                Request::Unlock {
+                    id: id2.clone(),
+                    response: wrong.clone(),
+                    scope: UnlockScope::Session,
+                },
+                T + 1.0
+            )
+            .ok
+        );
+    }
+    let blocked = d2.handle(
+        Request::Unlock {
+            id: id2,
+            response: password,
+            scope: UnlockScope::Settings,
+        },
+        T + 2.0,
+    );
+    assert!(!blocked.ok);
+    assert!(blocked.error.unwrap().contains("Too many wrong passwords"));
+}
+
+#[test]
+fn legacy_state_format_1_with_unlocked_until_loads_cleanly() {
+    let raw = r#"{
+        "format": 1,
+        "blocks": [{
+            "id": "legacy1",
+            "config": {
+                "name": "Focus",
+                "websites": ["reddit.com"],
+                "lock": "random",
+                "protect_until": 2000000000.0
+            },
+            "rt": {
+                "session_start": 1700000000.0,
+                "session_until": 1800000000.0,
+                "unlocked_until": 1900000000.0
+            }
+        }]
+    }"#;
+    let persisted: Persisted = serde_json::from_str(raw).unwrap();
+    let d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("test"));
+    let st = &d.status(1_750_000_000.0).blocks[0];
+    assert!(st.session_locked);
+    assert!(st.settings_locked);
+    assert!(st.locked);
 }
 
 #[test]
@@ -3150,6 +3695,195 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
     // When the Hardcore window ends, tunnel blocking stops too.
     let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
     assert!(!plan.block_tunnels);
+}
+
+#[test]
+fn failed_password_guess_marks_dirty_and_survives_restart() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // Each failed guess marks dirty even though Unlock returns an error.
+    for i in 0..5 {
+        d.dirty = false;
+        let resp = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+                scope: UnlockScope::Session,
+            },
+            T,
+        );
+        assert!(!resp.ok);
+        assert!(d.dirty, "failed guess #{i} must mark state dirty");
+    }
+
+    // Roundtrip Persisted through JSON (simulating daemon restart).
+    let json = serde_json::to_vec(&d.p).unwrap();
+    let reloaded: Persisted = serde_json::from_slice(&json).unwrap();
+    assert_eq!(reloaded.format, STATE_FORMAT);
+    let mut restarted = Daemon::new_at(
+        reloaded,
+        "boot-2".into(),
+        Capabilities::all("test"),
+        T + 1.0,
+    );
+
+    // Immediately after restart, even the right password is blocked by the 5s backoff.
+    let blocked = restarted.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: password.clone(),
+            scope: UnlockScope::Session,
+        },
+        T + 1.0,
+    );
+    assert!(!blocked.ok);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Too many wrong passwords"),
+        "unexpected error: {:?}",
+        blocked.error
+    );
+
+    // After the 5s window elapses, the right password unlocks and clears persisted guesses.
+    let ok = restarted.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: password,
+            scope: UnlockScope::Session,
+        },
+        T + 5.0,
+    );
+    assert!(ok.ok, "{:?}", ok.error);
+    assert!(restarted.p.guesses.is_empty());
+}
+
+#[test]
+fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), Some(&password));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+                scope: UnlockScope::Session,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(d.p.guesses.contains_key(&id));
+
+    // After session ends, changing the password clears backoff state.
+    let after = T + 700.0;
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: cfg.clone(),
+                password: Some("new-secret-password".into()),
+            },
+            after
+        )
+        .ok
+    );
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // Record another failed guess, then switch lock away from Password -> clears backoff.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            after
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+                scope: UnlockScope::Session,
+            },
+            after
+        )
+        .ok
+    );
+    assert!(d.p.guesses.contains_key(&id));
+    let after2 = after + 700.0;
+    let unlocked_cfg = BlockConfig {
+        lock: LockKind::None,
+        ..cfg
+    };
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: unlocked_cfg,
+                password: None,
+            },
+            after2
+        )
+        .ok
+    );
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // Deleting a block clears any remaining guess entry.
+    d.p.guesses.insert(id.clone(), (3, after2 + 10.0));
+    assert!(d.handle(Request::DeleteBlock { id: id.clone() }, after2).ok);
+    assert!(!d.p.guesses.contains_key(&id));
+}
+
+#[test]
+fn startup_clamps_future_guess_deadlines_on_clock_jump() {
+    let (password, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    d.p.guesses.insert(id.clone(), (10, T + 86_400.0));
+    d.p.guesses.insert("deleted-block".into(), (5, T + 100.0));
+
+    let clamped = Daemon::new_at(d.p.clone(), "boot-2".into(), Capabilities::all("test"), T);
+    assert!(!clamped.p.guesses.contains_key("deleted-block"));
+    let (count, next) = clamped.p.guesses[&id];
+    assert_eq!(count, 10);
+    assert_eq!(next, T + MAX_GUESS_WAIT);
 }
 
 #[test]
@@ -3753,6 +4487,130 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
     let reloaded_day = &reloaded.stats[&today_key(T)];
     assert_eq!(reloaded_day.blocked_websites, day.blocked_websites);
     assert_eq!(reloaded_day.websites, day.websites);
+}
+
+#[test]
+fn build_plan_attaches_block_metadata_per_domain() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let r1 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Morning Focus".into(),
+                websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
+                allowance_minutes: 10,
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    let id1: String = serde_json::from_value(r1.data).unwrap();
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Deep Sprint".into(),
+                websites: vec!["reddit.com".into()],
+                allowance_minutes: 0,
+                lock: LockKind::Strict,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    let id2: String = serde_json::from_value(r2.data).unwrap();
+
+    // Start only Morning Focus for 30 minutes: both domains have break_available = true.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1.clone(),
+                minutes: 30
+            },
+            T
+        )
+        .ok
+    );
+    let plan = d.tick(T, 1.0, 1.0);
+    let reddit = plan.domain_meta.get("reddit.com").unwrap();
+    assert_eq!(reddit.block_name, "Morning Focus");
+    assert_eq!(reddit.unblock_at, Some(T + 1800.0));
+    assert!(reddit.break_available);
+    let hn = plan.domain_meta.get("news.ycombinator.com").unwrap();
+    assert_eq!(hn.block_name, "Morning Focus");
+    assert!(hn.break_available);
+
+    // Start Deep Sprint for 90 minutes (no allowance): reddit.com now takes the later
+    // unblock timestamp and marks break_available = false, while news.ycombinator.com stays unaffected.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2,
+                minutes: 90
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let reddit = plan.domain_meta.get("reddit.com").unwrap();
+    assert_eq!(reddit.block_name, "Deep Sprint");
+    assert_eq!(reddit.unblock_at, Some(T + 1.0 + 5400.0));
+    assert!(!reddit.break_available);
+    let hn = plan.domain_meta.get("news.ycombinator.com").unwrap();
+    assert_eq!(hn.block_name, "Morning Focus");
+    assert!(hn.break_available);
+}
+
+#[test]
+fn record_site_blocks_emits_events_and_respects_max_events() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    d.record_site_blocks(
+        T,
+        vec![
+            SiteBlockEvent {
+                host: "reddit.com".into(),
+                meta: Some(BlockMeta {
+                    block_name: "Deep Focus".into(),
+                    unblock_at: Some(T + 1800.0),
+                    break_available: true,
+                }),
+            },
+            SiteBlockEvent {
+                host: "example.com".into(),
+                meta: None,
+            },
+        ],
+    );
+
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T).data).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "site_blocked");
+    assert_eq!(events[0].title, "reddit.com is blocked");
+    assert!(events[0].body.contains("Blocked by “Deep Focus”"));
+    assert!(events[0].body.contains("30 min"));
+    assert!(events[0].body.contains("break available"));
+    assert_eq!(events[1].kind, "site_blocked");
+    assert_eq!(events[1].title, "example.com is blocked");
+    assert_eq!(events[1].body, "Blocked by DeepWork.");
+
+    // Pushing beyond MAX_EVENTS keeps the queue bounded at MAX_EVENTS.
+    let burst: Vec<SiteBlockEvent> = (0..(MAX_EVENTS + 25))
+        .map(|i| SiteBlockEvent {
+            host: format!("site{i}.example"),
+            meta: None,
+        })
+        .collect();
+    d.record_site_blocks(T + 1.0, burst);
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T + 1.0).data).unwrap();
+    assert_eq!(events.len(), MAX_EVENTS);
+    assert_eq!(
+        events.last().unwrap().title,
+        format!("site{}.example is blocked", MAX_EVENTS + 24)
+    );
 }
 
 #[test]

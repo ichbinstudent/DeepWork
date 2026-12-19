@@ -48,34 +48,49 @@ fn load_style() {
     gtk::IconTheme::for_display(&display).add_resource_path(&format!("{RESOURCE_PREFIX}/icons"));
 }
 
-fn send(app: &adw::Application, id: &str, title: &str, body: &str) {
-    #[cfg(windows)]
-    if crate::platform::tray::notify(title, body) {
-        return;
-    }
-    let n = gio::Notification::new(title);
-    n.set_body(Some(body));
-    n.set_icon(&gio::ThemedIcon::new(APP_ID));
-    app.send_notification(Some(id), &n);
-}
-
 fn notification_id(ev: &deepwork_core::protocol::Event) -> Option<String> {
     match ev.kind.as_str() {
         // Distinct id per warning event so simultaneous warnings for different
         // blocks do not overwrite each other.
         "block_warning" => Some(format!("deepwork-block-warning-{}", ev.seq)),
-        // One id per kind so repeated "app blocked" messages replace each other.
-        "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock" => {
-            Some(format!("deepwork-{}", ev.kind))
-        }
+        // One id per kind so repeated "app blocked" / "site blocked" messages replace each other.
+        "app_blocked" | "site_blocked" | "block_started" | "block_ended" | "frozen" | "thawed"
+        | "clock" => Some(format!("deepwork-{}", ev.kind)),
         _ => None,
     }
 }
 
+fn notification_spec(
+    ev: &deepwork_core::protocol::Event,
+) -> Option<(String, Option<&'static str>)> {
+    let id = notification_id(ev)?;
+    let action = (ev.kind == "site_blocked").then_some("app.open-focus");
+    Some((id, action))
+}
+
+fn build_notification(title: &str, body: &str, default_action: Option<&str>) -> gio::Notification {
+    let n = gio::Notification::new(title);
+    n.set_body(Some(body));
+    n.set_icon(&gio::ThemedIcon::new(APP_ID));
+    if let Some(action) = default_action {
+        n.set_default_action(action);
+    }
+    n
+}
+
+fn send(app: &adw::Application, id: &str, title: &str, body: &str, default_action: Option<&str>) {
+    #[cfg(windows)]
+    if crate::platform::tray::notify(title, body) {
+        return;
+    }
+    let n = build_notification(title, body, default_action);
+    app.send_notification(Some(id), &n);
+}
+
 fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
     for ev in events {
-        if let Some(id) = notification_id(&ev) {
-            send(app, &id, &ev.title, &ev.body);
+        if let Some((id, action)) = notification_spec(&ev) {
+            send(app, &id, &ev.title, &ev.body, action);
         }
     }
 }
@@ -141,9 +156,24 @@ impl App {
                     "deepwork-error",
                     "DeepWork",
                     &crate::util::log_and_format_client_error(&e),
+                    None,
                 );
             }
         });
+    }
+
+    fn request_quit(&self) {
+        if let Some(ctx) = self.ui.borrow().as_ref().cloned()
+            && ctx.has_unsaved_editor_changes()
+        {
+            ctx.window.present();
+            let gapp = self.app.clone();
+            ctx.confirm_discard_editor(Rc::new(move || {
+                gapp.quit();
+            }));
+            return;
+        }
+        self.app.quit();
     }
 
     fn handle(&self, action: Action) {
@@ -174,6 +204,7 @@ impl App {
                                         "deepwork-error",
                                         "DeepWork",
                                         &util::log_and_format_client_error(&e),
+                                        None,
                                     ),
                                 },
                             );
@@ -193,20 +224,13 @@ impl App {
                     }
                 }
             }
-            Action::Stop(id) => with_block(&id, &|ctx, b| {
-                if b.config.lock == deepwork_core::model::LockKind::None {
-                    dialogs::confirm_stop(ctx, b);
-                } else {
-                    let id = b.id.clone();
-                    ctx.act(move |c| c.stop_block(&id), |_| {});
-                }
-            }),
+            Action::Stop(id) => with_block(&id, &|ctx, b| dialogs::confirm_stop(ctx, b)),
             Action::EndBreak(id) => self.report(move |c| c.end_break(&id)),
             Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b, None)),
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
             Action::Break(id) => with_block(&id, &|ctx, b| dialogs::take_break(ctx, b)),
             Action::ToggleTimer => self.store.refresh(),
-            Action::Quit => self.app.quit(),
+            Action::Quit => self.request_quit(),
         }
     }
 }
@@ -302,10 +326,21 @@ fn main() -> glib::ExitCode {
                     dialog.present(gapp.active_window().as_ref());
                 })
                 .build();
+            let quit_app = app.clone();
             let quit = gio::ActionEntry::builder("quit")
-                .activate(|gapp: &adw::Application, _, _| gapp.quit())
+                .activate(move |_: &adw::Application, _, _| quit_app.request_quit())
                 .build();
-            gapp.add_action_entries([blocking_limits, about, quit]);
+            let open_focus = {
+                let app = Rc::downgrade(&app);
+                gio::ActionEntry::builder("open-focus")
+                    .activate(move |_: &adw::Application, _, _| {
+                        if let Some(app) = app.upgrade() {
+                            app.show(Some("focus"));
+                        }
+                    })
+                    .build()
+            };
+            gapp.add_action_entries([blocking_limits, about, quit, open_focus]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
             gapp.set_accels_for_action("win.new-block", &["<Control>n"]);

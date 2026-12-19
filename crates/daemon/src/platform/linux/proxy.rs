@@ -17,7 +17,7 @@
 mod owner;
 mod sites;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{
@@ -35,7 +35,8 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use self::sites::{Names, ip_literal, is_name, local_network};
 use super::netfilter::FilterPorts;
 use crate::webfilter::{
-    HttpGate, Sites, Stop, WebRules, block_page, matched_domain, read_client_hello,
+    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, WebRules, block_page, matched_domain,
+    read_client_hello,
 };
 
 /// Mark set on the proxy's own outgoing connections so the firewall never
@@ -48,6 +49,12 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often a waiting relay checks whether its connection went idle.
 const POLL: Duration = Duration::from_secs(30);
+/// Per-domain cooldown between emitted blocked-site refusal events.
+const REFUSAL_COOLDOWN: Duration = Duration::from_secs(30);
+/// Maximum buffered refusal events waiting for the daemon loop to drain.
+const MAX_REFUSAL_EVENTS: usize = 64;
+/// Upper bound on tracked per-domain cooldown timestamps.
+const MAX_COOLDOWN_ENTRIES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -55,9 +62,83 @@ enum Kind {
     Http,
 }
 
+#[derive(Default)]
+struct BlockedState {
+    rules: WebRules,
+    meta: HashMap<String, BlockMeta>,
+}
+
+impl BlockedState {
+    fn is_active(&self) -> bool {
+        self.rules.is_active()
+    }
+
+    fn match_host(&self, host: &str) -> Option<(&str, Option<&BlockMeta>)> {
+        let rule = matched_domain(host, &self.rules.blocked)?;
+        Some((rule, self.meta.get(rule)))
+    }
+}
+
+impl Sites for BlockedState {
+    fn blocked(&self, host: &str) -> bool {
+        self.rules.is_blocked(host)
+    }
+}
+
+struct RefusalTracker {
+    cooldown: Duration,
+    last_emitted: HashMap<String, Instant>,
+    queue: VecDeque<SiteBlockEvent>,
+}
+
+impl RefusalTracker {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_emitted: HashMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn record_at(&mut self, now: Instant, key: &str, host: &str, meta: Option<BlockMeta>) {
+        if let Some(&last) = self.last_emitted.get(key)
+            && now.saturating_duration_since(last) < self.cooldown
+        {
+            return;
+        }
+        if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES {
+            self.last_emitted
+                .retain(|_, t| now.saturating_duration_since(*t) < self.cooldown);
+            if self.last_emitted.len() >= MAX_COOLDOWN_ENTRIES
+                && let Some(oldest_key) = self
+                    .last_emitted
+                    .iter()
+                    .min_by_key(|(_, t)| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_emitted.remove(&oldest_key);
+            }
+        }
+        self.last_emitted.insert(key.to_string(), now);
+        let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.queue.push_back(SiteBlockEvent {
+            host: normalized_host,
+            meta,
+        });
+        while self.queue.len() > MAX_REFUSAL_EVENTS {
+            self.queue.pop_front();
+        }
+    }
+
+    fn drain(&mut self) -> Vec<SiteBlockEvent> {
+        self.queue.drain(..).collect()
+    }
+}
+
 struct Shared {
-    rules: RwLock<Arc<WebRules>>,
+    blocked: RwLock<Arc<BlockedState>>,
     refused: AtomicU64,
+    refusals: Mutex<RefusalTracker>,
     /// Per-domain counts of matched blocklist refusals since the last drain.
     blocked_counts: Mutex<BTreeMap<String, u32>>,
     /// Our own listening ports (connections to them aren't relayed).
@@ -87,9 +168,14 @@ struct Relayed {
 
 impl Shared {
     fn new(ports: Vec<u16>, max: usize) -> Shared {
+        Self::with_cooldown(ports, max, REFUSAL_COOLDOWN)
+    }
+
+    fn with_cooldown(ports: Vec<u16>, max: usize, cooldown: Duration) -> Shared {
         Shared {
-            rules: RwLock::new(Arc::new(WebRules::default())),
+            blocked: RwLock::new(Arc::new(BlockedState::default())),
             refused: AtomicU64::new(0),
+            refusals: Mutex::new(RefusalTracker::new(cooldown)),
             blocked_counts: Mutex::new(BTreeMap::new()),
             ports,
             slots: Mutex::new(Slots::default()),
@@ -101,8 +187,24 @@ impl Shared {
         }
     }
 
-    fn rules(&self) -> Arc<WebRules> {
-        self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
+    fn blocked(&self) -> Arc<BlockedState> {
+        self.blocked
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_refusal(&self, host: &str, rule: &str, meta: Option<BlockMeta>) {
+        if let Ok(mut tracker) = self.refusals.lock() {
+            tracker.record_at(Instant::now(), rule, host, meta);
+        }
+    }
+
+    fn drain_refusals(&self) -> Vec<SiteBlockEvent> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
     }
 
     fn record_blocked(&self, domain: &str) {
@@ -173,7 +275,7 @@ impl Shared {
 /// The active website rules, and where a plain-HTTP connection goes.
 struct Route<'a> {
     shared: &'a Shared,
-    rules: Arc<WebRules>,
+    blocked: Arc<BlockedState>,
     dst: IpAddr,
 }
 
@@ -181,7 +283,7 @@ impl<'a> Route<'a> {
     fn new(shared: &'a Shared, dst: IpAddr) -> Self {
         Route {
             shared,
-            rules: shared.rules(),
+            blocked: shared.blocked(),
             dst,
         }
     }
@@ -189,7 +291,7 @@ impl<'a> Route<'a> {
 
 impl Sites for Route<'_> {
     fn blocked(&self, host: &str) -> bool {
-        self.rules.is_blocked(host)
+        self.blocked.rules.is_blocked(host)
     }
 
     fn reaches(&self, host: &str) -> bool {
@@ -281,11 +383,15 @@ impl Proxy {
 
     /// Also closes the connections being relayed for sites that are
     /// blocked now: cutting connections by address can miss some.
-    pub fn set_blocked(&self, rules: WebRules) {
-        *self.shared.rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
-        let rules = self.shared.rules();
+    pub fn set_blocked(&self, rules: WebRules, meta: HashMap<String, BlockMeta>) {
+        *self
+            .shared
+            .blocked
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockedState { rules, meta });
+        let blocked = self.shared.blocked();
         for relayed in self.shared.relays().values() {
-            if relayed.hosts.iter().any(|h| rules.is_blocked(h)) {
+            if relayed.hosts.iter().any(|h| blocked.rules.is_blocked(h)) {
                 for s in &relayed.sockets {
                     let _ = s.shutdown(Shutdown::Both);
                 }
@@ -295,6 +401,10 @@ impl Proxy {
 
     pub fn refused(&self) -> u64 {
         self.shared.refused.load(Ordering::Relaxed)
+    }
+
+    pub fn drain_refusals(&self) -> Vec<SiteBlockEvent> {
+        self.shared.drain_refusals()
     }
 
     pub fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
@@ -421,10 +531,11 @@ impl Read for Deadline<'_> {
     }
 }
 
-fn refuse(client: &TcpStream, shared: &Shared, page: Option<&str>) {
+fn refuse(client: &TcpStream, shared: &Shared, page: Option<(&str, Option<&BlockMeta>)>) {
     shared.refused.fetch_add(1, Ordering::Relaxed);
-    if let Some(host) = page {
-        let _ = (&*client).write_all(block_page(host).as_bytes());
+    if let Some((host, meta)) = page {
+        let html = block_page(host, meta, deepwork_core::now());
+        let _ = (&*client).write_all(html.as_bytes());
     }
     let _ = client.shutdown(Shutdown::Both);
 }
@@ -444,8 +555,8 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
             // Without a site name — or with Encrypted Client Hello hiding the
             // real one while blocking is active — the filter can't tell which
             // site this is.
-            let rules = shared.rules();
-            if info.has_ech && rules.is_active() {
+            let blocked = shared.blocked();
+            if info.has_ech && blocked.is_active() {
                 refuse(&client, shared, None);
                 return Ok(());
             }
@@ -453,8 +564,12 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 refuse(&client, shared, None);
                 return Ok(());
             };
-            if rules.is_blocked(&host) {
-                shared.record_blocked_host(&host, &rules);
+            if blocked.rules.is_blocked(&host) {
+                shared.record_blocked_host(&host, &blocked.rules);
+                let matched = blocked.match_host(&host);
+                let meta = matched.and_then(|(_, m)| m.cloned());
+                let rule = matched.map_or(host.as_str(), |(r, _)| r);
+                shared.record_refusal(&host, rule, meta);
                 refuse(&client, shared, None);
                 return Ok(());
             }
@@ -481,8 +596,12 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 match gate.feed(&buf[..n], &route, &mut out) {
                     Ok(()) => {}
                     Err(Stop::Blocked(host)) => {
-                        shared.record_blocked_host(&host, &route.rules);
-                        refuse(&client, shared, Some(&host));
+                        shared.record_blocked_host(&host, &route.blocked.rules);
+                        let matched = route.blocked.match_host(&host);
+                        let meta = matched.and_then(|(_, m)| m);
+                        let rule = matched.map_or(host.as_str(), |(r, _)| r);
+                        shared.record_refusal(&host, rule, meta.cloned());
+                        refuse(&client, shared, Some((&host, meta)));
                         return Ok(());
                     }
                     Err(Stop::Invalid) => {
@@ -585,14 +704,14 @@ fn pump_http(
     let mut out = Vec::new();
     loop {
         out.clear();
-        let (result, rules) = if gate.awaiting_upgrade() {
+        let (result, blocked) = if gate.awaiting_upgrade() {
             let switched = upgrade
                 .as_ref()
                 .and_then(|rx| rx.recv_timeout(IDLE).ok())
                 .ok_or(io::ErrorKind::TimedOut)?;
             let route = Route::new(shared, dst);
             let r = gate.upgrade_answered(switched, &route, &mut out);
-            (r, route.rules)
+            (r, route.blocked)
         } else {
             let n = read_some(client, &mut buf, activity)?;
             if n == 0 {
@@ -600,15 +719,19 @@ fn pump_http(
             }
             let route = Route::new(shared, dst);
             let r = gate.feed(&buf[..n], &route, &mut out);
-            (r, route.rules)
+            (r, route.blocked)
         };
         (&*upstream).write_all(&out)?;
         if let Err(stop) = result {
             // The client retries on a new connection, where it gets the
             // block page.
             if let Stop::Blocked(host) = stop {
-                shared.record_blocked_host(&host, &rules);
+                shared.record_blocked_host(&host, &blocked.rules);
                 shared.refused.fetch_add(1, Ordering::Relaxed);
+                let matched = blocked.match_host(&host);
+                let meta = matched.and_then(|(_, m)| m.cloned());
+                let rule = matched.map_or(host.as_str(), |(r, _)| r);
+                shared.record_refusal(&host, rule, meta);
             }
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -637,8 +760,8 @@ fn relay(
         },
     );
     // Blocked since it was checked, before it was registered.
-    let rules = shared.rules();
-    if hosts.iter().any(|h| rules.is_blocked(h)) {
+    let blocked = shared.blocked();
+    if hosts.iter().any(|h| blocked.rules.is_blocked(h)) {
         return;
     }
     for s in [&client, &upstream] {

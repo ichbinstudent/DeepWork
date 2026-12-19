@@ -56,6 +56,20 @@ fn load_for_cleanup_fails_closed_when_corrupt_without_backup() {
 }
 
 #[test]
+fn load_for_cleanup_handles_missing_primary_with_backup() {
+    let path = temp("cleanup-missing-primary");
+    fs::write(backup(&path), r#"{"blocks": [], "frozen_until": 12.0}"#).unwrap();
+    assert_eq!(load_for_cleanup(&path).unwrap().frozen_until, 12.0);
+    assert!(
+        !path.exists(),
+        "load_for_cleanup must not restore/write state.json"
+    );
+
+    fs::write(backup(&path), "{ broken").unwrap();
+    assert!(load_for_cleanup(&path).is_err());
+}
+
+#[test]
 fn refuses_state_from_a_newer_release() {
     let path = temp("newer");
     let known_good = br#"{"frozen_until":5.0}"#;
@@ -159,7 +173,7 @@ fn background_saver_persists_retries_and_flushes() {
     d.dirty = true;
     let daemon = Arc::new(RwLock::new(d));
 
-    let mut saver = Saver::new(path.clone(), daemon.clone());
+    let saver = Saver::new(path.clone(), daemon.clone());
     // First attempt fails because parent dir does not exist; worker re-marks dirty.
     saver.save_if_needed(&daemon);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -240,9 +254,9 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     assert_eq!(d1.p.blocks[0].allowance_left(t0), 0.0);
 
     // Save state.json to disk.
-    let d1_lock = RwLock::new(d1);
-    let mut last_save = Instant::now();
-    save_if_needed(&path, &d1_lock, &mut last_save).unwrap();
+    let d1_lock = Arc::new(RwLock::new(d1));
+    let saver = Saver::new(path.clone(), d1_lock.clone());
+    saver.save_sync(&d1_lock).unwrap();
 
     // Verify persisted baseline fields are written.
     let loaded = load(&path).unwrap();
@@ -280,4 +294,88 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     );
 
     pin_zone(system_zone());
+}
+
+#[test]
+fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
+    let path = temp("missing-primary");
+    // Both state.json and state.json.bak absent -> fresh default state.
+    let fresh = load(&path).unwrap();
+    assert!(fresh.blocks.is_empty());
+    assert_eq!(fresh.frozen_until, 0.0);
+
+    // Commit state via Saver::save_sync, which writes both state.json and state.json.bak.
+    let mut d = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    d.p.frozen_until = 123.0;
+    d.dirty = true;
+    let daemon = Arc::new(RwLock::new(d));
+    let saver = Saver::new(path.clone(), daemon.clone());
+    saver.save_sync(&daemon).unwrap();
+    assert!(path.exists());
+    assert!(backup(&path).exists());
+
+    // Delete primary state.json; load must recover from state.json.bak.
+    fs::remove_file(&path).unwrap();
+    let recovered = load(&path).unwrap();
+    assert_eq!(recovered.frozen_until, 123.0);
+    assert!(path.exists(), "primary state.json restored from backup");
+}
+
+#[test]
+fn rolling_backup_updates_on_every_commit_and_recovers_latest_on_corruption() {
+    let path = temp("rolling-backup");
+    let mut d = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    d.p.frozen_until = 10.0;
+    d.dirty = true;
+    let daemon = Arc::new(RwLock::new(d));
+    let saver = Saver::new(path.clone(), daemon.clone());
+
+    saver.save_sync(&daemon).unwrap();
+    assert_eq!(load(&path).unwrap().frozen_until, 10.0);
+
+    // Runtime mutation committed synchronously must also advance state.json.bak.
+    {
+        let mut st = daemon.write().unwrap();
+        st.p.frozen_until = 77.0;
+        st.dirty = true;
+    }
+    saver.save_sync(&daemon).unwrap();
+
+    // Corrupt primary state.json -> must recover latest committed value (77.0).
+    fs::write(&path, "{ corrupt json").unwrap();
+    let recovered = load(&path).unwrap();
+    assert_eq!(recovered.frozen_until, 77.0);
+    assert!(path.with_extension("json.corrupt").exists());
+}
+
+#[test]
+fn save_sync_reports_error_and_keeps_dirty_when_write_fails() {
+    let parent = temp("sync-err").with_file_name("no-such-dir");
+    let path = parent.join("state.json");
+    let mut d = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    d.p.frozen_until = 55.0;
+    d.dirty = true;
+    let daemon = Arc::new(RwLock::new(d));
+    let saver = Saver::new(path.clone(), daemon.clone());
+
+    assert!(saver.save_sync(&daemon).is_err());
+    assert!(daemon.read().unwrap().dirty);
+
+    // Once directory exists, subsequent save_sync succeeds.
+    fs::create_dir(&parent).unwrap();
+    saver.save_sync(&daemon).unwrap();
+    assert!(!daemon.read().unwrap().dirty);
+    assert_eq!(load(&path).unwrap().frozen_until, 55.0);
 }
