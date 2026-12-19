@@ -28,7 +28,7 @@ pub fn installed() -> Vec<AppEntry> {
     resolve_installed(scan_installed())
 }
 
-fn rules_for(info: &gio::AppInfo) -> Vec<String> {
+fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
     let mut rules = vec![];
     if let Some(id) = info.id() {
         rules.push(id.trim_end_matches(".desktop").to_string());
@@ -40,7 +40,7 @@ fn rules_for(info: &gio::AppInfo) -> Vec<String> {
     {
         rules.push(name);
     }
-    rules
+    (rules, None)
 }
 
 pub fn scan_running() -> RunningSnapshot {}

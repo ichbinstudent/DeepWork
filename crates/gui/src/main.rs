@@ -10,6 +10,7 @@ mod dialogs;
 mod editor;
 mod pages;
 mod platform;
+mod prefs;
 mod store;
 mod theme;
 mod util;
@@ -28,6 +29,9 @@ use crate::store::Store;
 use crate::window::Ctx;
 
 pub const APP_ID: &str = "io.github.ichbinstudent.DeepWork";
+pub const REPO_URL: &str = "https://github.com/ichbinstudent/deepwork";
+pub const TROUBLESHOOTING_URL: &str =
+    "https://github.com/ichbinstudent/deepwork/blob/main/docs/TROUBLESHOOTING.md";
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
 fn load_style() {
@@ -44,24 +48,24 @@ fn load_style() {
     gtk::IconTheme::for_display(&display).add_resource_path(&format!("{RESOURCE_PREFIX}/icons"));
 }
 
+fn notification_id(ev: &deepwork_core::protocol::Event) -> Option<String> {
+    match ev.kind.as_str() {
+        // Distinct id per warning event so simultaneous warnings for different
+        // blocks do not overwrite each other.
+        "block_warning" => Some(format!("deepwork-block-warning-{}", ev.seq)),
+        // One id per kind so repeated "app blocked" / "site blocked" messages replace each other.
+        "app_blocked" | "site_blocked" | "block_started" | "block_ended" | "frozen" | "thawed"
+        | "clock" => Some(format!("deepwork-{}", ev.kind)),
+        _ => None,
+    }
+}
+
 fn notification_spec(
     ev: &deepwork_core::protocol::Event,
 ) -> Option<(String, Option<&'static str>)> {
-    if matches!(
-        ev.kind.as_str(),
-        "app_blocked"
-            | "site_blocked"
-            | "block_started"
-            | "block_ended"
-            | "frozen"
-            | "thawed"
-            | "clock"
-    ) {
-        let action = (ev.kind == "site_blocked").then_some("app.open-focus");
-        Some((format!("deepwork-{}", ev.kind), action))
-    } else {
-        None
-    }
+    let id = notification_id(ev)?;
+    let action = (ev.kind == "site_blocked").then_some("app.open-focus");
+    Some((id, action))
 }
 
 fn build_notification(title: &str, body: &str, default_action: Option<&str>) -> gio::Notification {
@@ -86,7 +90,6 @@ fn send(app: &adw::Application, id: &str, title: &str, body: &str, default_actio
 fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
     for ev in events {
         if let Some((id, action)) = notification_spec(&ev) {
-            // One id per kind so repeated "app blocked" / "site blocked" messages replace each other.
             send(app, &id, &ev.title, &ev.body, action);
         }
     }
@@ -148,7 +151,13 @@ impl App {
         let app = self.app.clone();
         self.store.run_and_refresh(op, move |r| {
             if let Err(e) = r {
-                send(&app, "deepwork-error", "DeepWork", &e.to_string(), None);
+                send(
+                    &app,
+                    "deepwork-error",
+                    "DeepWork",
+                    &crate::util::log_and_format_client_error(&e),
+                    None,
+                );
             }
         });
     }
@@ -170,7 +179,21 @@ impl App {
                             dialogs::start(&self.show(Some("focus")), &b, Some(m));
                         }
                         TrayStartDecision::Execute(m) => {
-                            self.report(move |c| c.start_block(&id, m));
+                            let app = self.app.clone();
+                            let id_rpc = id.clone();
+                            self.store.run_and_refresh(
+                                move |c| c.start_block(&id_rpc, m),
+                                move |r| match r {
+                                    Ok(_) => prefs::save_last_start(&id, m),
+                                    Err(e) => send(
+                                        &app,
+                                        "deepwork-error",
+                                        "DeepWork",
+                                        &util::log_and_format_client_error(&e),
+                                        None,
+                                    ),
+                                },
+                            );
                         }
                     }
                 }
@@ -283,7 +306,7 @@ fn main() -> glib::ExitCode {
                             deepwork_core::VERSION.to_string()
                         })
                         .developer_name("DeepWork contributors")
-                        .website("https://github.com/ichbinstudent/deepwork")
+                        .website(REPO_URL)
                         .issue_url("https://github.com/ichbinstudent/deepwork/issues")
                         .license_type(gtk::License::Gpl30)
                         .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
@@ -307,6 +330,12 @@ fn main() -> glib::ExitCode {
             gapp.add_action_entries([about, quit, open_focus]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
+            gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
+            gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
+            gapp.set_accels_for_action("win.nav-blocks", &["<Control>2"]);
+            gapp.set_accels_for_action("win.nav-freeze", &["<Control>3"]);
+            gapp.set_accels_for_action("win.nav-stats", &["<Control>4"]);
+            gapp.set_accels_for_action("win.nav-settings", &["<Control>5"]);
 
             let store = app.store.clone();
             store.refresh();
@@ -364,78 +393,4 @@ fn main() -> glib::ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::platform::tray_menu::test_util::block;
-    use deepwork_core::model::LockKind;
-    use deepwork_core::protocol::Event;
-
-    fn sample_event(kind: &str) -> Event {
-        Event {
-            seq: 1,
-            ts: 1_700_000_000.0,
-            kind: kind.into(),
-            title: "reddit.com is blocked".into(),
-            body: "Blocked by “Focus” · unblocks in 30 min".into(),
-        }
-    }
-
-    #[test]
-    fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
-        let ev = sample_event("site_blocked");
-        let spec = notification_spec(&ev);
-        assert_eq!(
-            spec,
-            Some(("deepwork-site_blocked".to_string(), Some("app.open-focus")))
-        );
-
-        // Constructing the gio::Notification with the default action succeeds headlessly.
-        let (id, action) = spec.unwrap();
-        assert_eq!(id, "deepwork-site_blocked");
-        let _notification = build_notification(&ev.title, &ev.body, action);
-    }
-
-    #[test]
-    fn other_event_kinds_preserve_ids_and_ignore_unknown_kinds() {
-        assert_eq!(
-            notification_spec(&sample_event("app_blocked")),
-            Some(("deepwork-app_blocked".to_string(), None))
-        );
-        assert_eq!(
-            notification_spec(&sample_event("block_started")),
-            Some(("deepwork-block_started".to_string(), None))
-        );
-        assert_eq!(notification_spec(&sample_event("unknown_event")), None);
-    }
-
-    #[test]
-    fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
-        for lock in LockKind::ALL {
-            let mut idle = block(false, false);
-            idle.config.lock = lock;
-            let expected_start = if lock == LockKind::None {
-                TrayStartDecision::Execute(120)
-            } else {
-                TrayStartDecision::Confirm(120)
-            };
-            assert_eq!(tray_start_decision(&idle, 120, false), expected_start);
-
-            let mut active = block(true, lock != LockKind::None);
-            active.config.lock = lock;
-            let expected_add = if lock == LockKind::None {
-                TrayStartDecision::Execute(60)
-            } else {
-                TrayStartDecision::Confirm(60)
-            };
-            assert_eq!(tray_start_decision(&active, 60, true), expected_add);
-        }
-
-        // An active block marked locked requires confirmation even if lock is None.
-        let mut locked_none = block(true, true);
-        locked_none.config.lock = LockKind::None;
-        assert_eq!(
-            tray_start_decision(&locked_none, 15, true),
-            TrayStartDecision::Confirm(15)
-        );
-    }
-}
+mod tests;
