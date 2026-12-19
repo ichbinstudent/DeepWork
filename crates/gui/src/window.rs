@@ -595,7 +595,7 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
         match (std::env::var("DEEPWORK_DEBUG_OPEN").as_deref(), first) {
             (Ok("new"), _) => crate::editor::open(&ctx2, None),
             (Ok("edit"), Some(b)) => crate::editor::open(&ctx2, Some(&b)),
-            (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b),
+            (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b, None),
             (Ok("stop"), Some(b)) => crate::dialogs::confirm_stop(&ctx2, &b),
             (Ok("unlock"), Some(b)) => crate::dialogs::unlock(&ctx2, &b),
             (Ok("apps"), _) => {
@@ -726,6 +726,7 @@ mod tests {
         Capabilities {
             os: "Windows".into(),
             websites: true,
+            website_allowlist: true,
             browser_policies: true,
             apps: true,
             app_allowlist: true,
