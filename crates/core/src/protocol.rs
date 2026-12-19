@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::model::UnlockScope;
 use crate::model::{BlockConfig, LockKind, Settings};
+pub use crate::model::{ExitCooldownAction, UnlockScope};
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_SOCKET: &str = "/run/deepwork/deepwork.sock";
@@ -195,6 +195,9 @@ pub struct BlockStatus {
     pub undo_grace_until: f64,
     /// Pending exit cooldown deadline for an active unlocked block (0 = none).
     pub exit_cooldown_until: f64,
+    /// Action kind for the pending exit cooldown (`None` = no active exit cooldown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_cooldown_action: Option<ExitCooldownAction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

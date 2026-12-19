@@ -270,12 +270,12 @@ pub const STRICT_UNDO_GRACE: f64 = 60.0;
 pub const MAX_PROTECT_DAYS: u32 = 90;
 /// Maximum horizon (seconds) for `protect_until` dates.
 pub const MAX_PROTECT_SECONDS: f64 = MAX_PROTECT_DAYS as f64 * DAY;
-/// Daemon-enforced cooldown before stopping or deleting an active unlocked
-/// (`LockKind::None`) block.
+/// Daemon-enforced cooldown before stopping, deleting, weakening, or taking a
+/// break from an active unlocked (`LockKind::None`) block.
 pub const EXIT_COOLDOWN_SECONDS: f64 = 30.0;
 /// How long a completed exit cooldown stays ready before a fresh cooldown is
 /// required.
-pub const EXIT_COOLDOWN_GRACE: f64 = 5.0 * 60.0;
+pub const EXIT_COOLDOWN_GRACE: f64 = 60.0;
 
 /// User-editable settings of a block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -536,6 +536,17 @@ pub enum UnlockScope {
     Settings,
 }
 
+/// Which action on an active unlocked (`LockKind::None`) block an exit
+/// cooldown applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitCooldownAction {
+    Stop,
+    Delete,
+    Update,
+    Break,
+}
+
 /// State that only the daemon writes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -572,8 +583,9 @@ pub struct BlockRuntime {
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
-    /// Pending exit cooldown deadline for an active `LockKind::None` block (0 = none).
-    pub exit_cooldown_until: f64,
+    /// Per-action exit cooldown deadlines for an active `LockKind::None` block.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exit_cooldowns: BTreeMap<ExitCooldownAction, f64>,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
     pub allowance_used: BTreeMap<String, f64>,
 }

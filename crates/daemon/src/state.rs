@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_WARNING_MINUTES,
-    STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES, WebsiteMode, hash_password,
-    pin_zone, random_text, schedule_minutes, settings_weakening, system_zone, today_key,
-    today_key_in, validate_config_at, validate_settings, verify_password, weakening_reasons,
-    zones_differ,
+    EXIT_COOLDOWN_SECONDS, ExitCooldownAction, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS,
+    MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES,
+    WebsiteMode, hash_password, pin_zone, random_text, schedule_minutes, settings_weakening,
+    system_zone, today_key, today_key_in, validate_config_at, validate_settings, verify_password,
+    weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -369,7 +369,11 @@ impl Daemon {
                 {
                     b.rt.cooldown_unlock_at += skew;
                 }
-                shift(&mut b.rt.exit_cooldown_until);
+                for until in b.rt.exit_cooldowns.values_mut() {
+                    if *until > 0.0 && *until + EXIT_COOLDOWN_GRACE > now - skew {
+                        *until += skew;
+                    }
+                }
                 shift(&mut b.config.protect_until);
                 if let Some((start, end)) = window {
                     let real_now = prev + mono_dt;
@@ -435,14 +439,14 @@ impl Daemon {
                     || b.rt.session_until != 0.0
                     || b.rt.cycle_start != 0.0
                     || b.rt.undo_grace_until != 0.0
-                    || b.rt.exit_cooldown_until != 0.0
+                    || !b.rt.exit_cooldowns.is_empty()
                 {
                     b.rt.lock_boot_id.clear();
                     b.rt.session_until = 0.0;
                     b.rt.session_start = 0.0;
                     b.rt.cycle_start = 0.0;
                     b.rt.undo_grace_until = 0.0;
-                    b.rt.exit_cooldown_until = 0.0;
+                    b.rt.exit_cooldowns.clear();
                     self.dirty = true;
                 }
             }
@@ -466,11 +470,13 @@ impl Daemon {
                 b.rt.settings_unlocked_until = 0.0;
                 self.dirty = true;
             }
-            if b.rt.exit_cooldown_until != 0.0
-                && now > b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
-            {
-                b.rt.exit_cooldown_until = 0.0;
-                self.dirty = true;
+            if !b.rt.exit_cooldowns.is_empty() {
+                let before = b.rt.exit_cooldowns.len();
+                b.rt.exit_cooldowns
+                    .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+                if b.rt.exit_cooldowns.len() != before {
+                    self.dirty = true;
+                }
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
                 if has_break_cooldown(b.config.lock) {
@@ -1036,6 +1042,7 @@ impl Daemon {
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
+        let exit_cooldown = active_exit_cooldown(b, now);
         BlockStatus {
             id: b.id.clone(),
             config: b.config.clone(),
@@ -1074,7 +1081,8 @@ impl Daemon {
             } else {
                 0.0
             },
-            exit_cooldown_until: active_exit_cooldown(b, now),
+            exit_cooldown_until: exit_cooldown.map_or(0.0, |(_, until)| until),
+            exit_cooldown_action: exit_cooldown.map(|(action, _)| action),
         }
     }
 
@@ -1124,6 +1132,7 @@ impl Daemon {
                     let locked = session_locked || settings_locked;
                     let protected = b.protection_active(now, &self.boot_id);
                     let (effective_website_count, effective_app_count) = self.block_counts_for(b);
+                    let exit_cooldown = active_exit_cooldown(b, now);
                     BlockStatusWire {
                         id: &b.id,
                         config: (!omit_configs).then_some(&b.config),
@@ -1163,7 +1172,8 @@ impl Daemon {
                         } else {
                             0.0
                         },
-                        exit_cooldown_until: active_exit_cooldown(b, now),
+                        exit_cooldown_until: exit_cooldown.map_or(0.0, |(_, until)| until),
+                        exit_cooldown_action: exit_cooldown.map(|(action, _)| action),
                     }
                 })
                 .collect(),
@@ -1580,42 +1590,53 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
-        if b.settings_locked(now, &boot) {
-            let reasons = weakening_reasons(&b.config, &new, password_hash.is_some());
-            if !reasons.is_empty() {
-                let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
-                    (WebsiteMode::Block, AppMode::Block) => {
-                        "You can still add websites, apps or schedule time."
-                    }
-                    (WebsiteMode::Block, AppMode::Allow) => {
-                        "You can still add websites or schedule time, or remove allowed apps."
-                    }
-                    (WebsiteMode::Allow, AppMode::Block) => {
-                        "You can still add apps or schedule time, or remove allowed websites."
-                    }
-                    (WebsiteMode::Allow, AppMode::Allow) => {
-                        "You can still add schedule time, or remove allowed websites or apps."
-                    }
-                };
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "“{}” is locked, so you can't {}. {allowed_edits}",
-                        b.config.name,
-                        join_human(&reasons)
-                    ),
-                ));
-            }
+        let settings_locked = b.settings_locked(now, &boot);
+        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+        let reasons = if settings_locked || unlocked_active {
+            weakening_reasons(&b.config, &new, password_hash.is_some())
+        } else {
+            Vec::new()
+        };
+        if settings_locked && !reasons.is_empty() {
+            let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
+                (WebsiteMode::Block, AppMode::Block) => {
+                    "You can still add websites, apps or schedule time."
+                }
+                (WebsiteMode::Block, AppMode::Allow) => {
+                    "You can still add websites or schedule time, or remove allowed apps."
+                }
+                (WebsiteMode::Allow, AppMode::Block) => {
+                    "You can still add apps or schedule time, or remove allowed websites."
+                }
+                (WebsiteMode::Allow, AppMode::Allow) => {
+                    "You can still add schedule time, or remove allowed websites or apps."
+                }
+            };
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked, so you can't {}. {allowed_edits}",
+                    b.config.name,
+                    join_human(&reasons)
+                ),
+            ));
         }
         if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
+        if unlocked_active && !reasons.is_empty() {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
+        let b = self.block_mut(id)?;
         let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         if let Some(hash) = password_hash {
             b.password_hash = hash;
         }
         if new.lock != LockKind::Password {
             b.password_hash.clear();
+        }
+        if new.lock != LockKind::None {
+            b.rt.exit_cooldowns.clear();
         }
         // (Re)starting or extending a protection ties a restart lock to this boot.
         if new.protect_until > now && new.protect_until != b.config.protect_until {
@@ -1646,19 +1667,26 @@ impl Daemon {
         Ok(())
     }
 
-    fn require_exit_cooldown(&mut self, id: &str, verb: &str, now: f64) -> R<()> {
+    fn require_exit_cooldown(
+        &mut self,
+        id: &str,
+        action: ExitCooldownAction,
+        verb: &str,
+        now: f64,
+    ) -> R<()> {
         let b = self.block_mut(id)?;
         if b.config.lock != LockKind::None || !b.in_window(now) {
             return Ok(());
         }
-        let until = b.rt.exit_cooldown_until;
+        let until = b.rt.exit_cooldowns.get(&action).copied().unwrap_or(0.0);
         if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
-            b.rt.exit_cooldown_until = 0.0;
+            b.rt.exit_cooldowns.remove(&action);
             return Ok(());
         }
         let name = b.config.name.clone();
         if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
-            b.rt.exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
+            b.rt.exit_cooldowns
+                .insert(action, now + EXIT_COOLDOWN_SECONDS);
             self.dirty = true;
             return Err(RequestError::new(
                 ErrorCode::Cooldown,
@@ -1681,7 +1709,7 @@ impl Daemon {
 
     fn cancel_exit(&mut self, id: &str) -> R<()> {
         let b = self.block_mut(id)?;
-        b.rt.exit_cooldown_until = 0.0;
+        b.rt.exit_cooldowns.clear();
         Ok(())
     }
 
@@ -1697,7 +1725,7 @@ impl Daemon {
                 ),
             ));
         }
-        self.require_exit_cooldown(id, "Deleting", now)?;
+        self.require_exit_cooldown(id, ExitCooldownAction::Delete, "Deleting", now)?;
         self.p.blocks.retain(|b| b.id != id);
         self.block_counts.remove(id);
         self.challenges.remove(id);
@@ -1747,7 +1775,7 @@ impl Daemon {
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
-        b.rt.exit_cooldown_until = 0.0;
+        b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot;
         self.plan_dirty = true;
         Ok(())
@@ -1762,7 +1790,7 @@ impl Daemon {
                 format!("“{}” is locked. Unlock it first.", b.config.name),
             ));
         }
-        self.require_exit_cooldown(id, "Stopping", now)?;
+        self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
         let b = self.block_mut(id)?;
         if let Some((_, end)) = b.sched_window(now) {
             b.rt.skip_until = end.min(now + DAY);
@@ -1772,7 +1800,7 @@ impl Daemon {
         b.rt.undo_grace_until = 0.0;
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;
-        b.rt.exit_cooldown_until = 0.0;
+        b.rt.exit_cooldowns.clear();
         b.rt.pause_until = 0.0;
         b.rt.pause_grant = 0.0;
         b.rt.pause_key.clear();
@@ -2081,6 +2109,8 @@ impl Daemon {
         if left < MIN_BREAK_CHARGE {
             return Err("You've used today's allowance".into());
         }
+        self.require_exit_cooldown(id, ExitCooldownAction::Break, "Taking a break from", now)?;
+        let b = self.block_mut(id)?;
         let grant = (minutes.max(1) as f64 * 60.0).min(left);
         let key = today_key(now);
         b.rt.pause_until = now + grant;
@@ -2138,7 +2168,7 @@ impl Daemon {
                     ),
                 ));
             }
-            if let Some(b) = self.p.blocks.iter().find(|b| b.enforcing(now)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.in_window(now)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -2304,15 +2334,15 @@ fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {
     parts.join(" · ")
 }
 
-fn active_exit_cooldown(b: &Block, now: f64) -> f64 {
-    if b.in_window(now)
-        && b.rt.exit_cooldown_until > 0.0
-        && now <= b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
-    {
-        b.rt.exit_cooldown_until
-    } else {
-        0.0
+fn active_exit_cooldown(b: &Block, now: f64) -> Option<(ExitCooldownAction, f64)> {
+    if !b.in_window(now) {
+        return None;
     }
+    b.rt.exit_cooldowns
+        .iter()
+        .filter(|&(_, &until)| until > 0.0 && now <= until + EXIT_COOLDOWN_GRACE)
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(&action, &until)| (action, until))
 }
 
 #[derive(Serialize)]
@@ -2343,6 +2373,8 @@ struct BlockStatusWire<'a> {
     cooldown_claim_until: f64,
     undo_grace_until: f64,
     exit_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_cooldown_action: Option<ExitCooldownAction>,
 }
 
 #[derive(Serialize)]

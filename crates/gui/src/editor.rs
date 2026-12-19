@@ -2,14 +2,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::prelude::*;
+use deepwork_core::client::ClientError;
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, COLORS, LockKind, MAX_COOLDOWN_MINUTES, MAX_PROTECT_SECONDS,
-    MIN_COOLDOWN_MINUTES, WebsiteMode,
+    MIN_COOLDOWN_MINUTES, WebsiteMode, weakening_reasons,
 };
-use deepwork_core::protocol::{BlockStatus, UnlockScope};
+use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction, UnlockScope};
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
 
@@ -1289,14 +1291,51 @@ fn open_with_draft_and_return(
                     && let Some(id) = ed2.id.clone()
                 {
                     del_btn.set_sensitive(false);
-                    let (ed3, del_btn) = (ed2.clone(), del_btn.clone());
-                    ed2.ctx.act(
-                        move |c| c.delete_block(&id),
-                        move |res| {
-                            if res.is_some() {
+                    let block_name = ed2.draft.borrow().original.name.clone();
+                    let (ed3, del_btn, id_rpc, id_cd) =
+                        (ed2.clone(), del_btn.clone(), id.clone(), id);
+                    ed2.ctx.store.run_and_refresh(
+                        move |c| c.delete_block(&id_rpc),
+                        move |res| match res {
+                            Ok(()) => {
                                 ed3.ctx.blocks_nav.pop();
                                 ed3.ctx.toast("Block deleted");
-                            } else {
+                            }
+                            Err(ClientError::Refused {
+                                code: Some(ErrorCode::Cooldown),
+                                ..
+                            }) => {
+                                del_btn.set_sensitive(true);
+                                let id_op = id_cd.clone();
+                                let ctx_done = ed3.ctx.clone();
+                                dialogs::confirm_action_with_cooldown(
+                                    &ed3.ctx,
+                                    id_cd,
+                                    dialogs::CooldownDialogSpec {
+                                        action: ExitCooldownAction::Delete,
+                                        window_title: "Delete block".into(),
+                                        heading: format!("Delete “{block_name}”?"),
+                                        description: "Deleting an active block requires a short \
+                                                      cooldown to help you stick with your focus \
+                                                      session. You can cancel at any time to keep \
+                                                      it running."
+                                            .into(),
+                                        confirm_label: "Delete Block".into(),
+                                        ready_detail: "You can now delete the block, or keep it \
+                                                       running."
+                                            .into(),
+                                        destructive: true,
+                                        arm_on_open: false,
+                                    },
+                                    Arc::new(move |c| c.delete_block(&id_op)),
+                                    move || {
+                                        ctx_done.blocks_nav.pop();
+                                        ctx_done.toast("Block deleted");
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                ed3.ctx.toast(&crate::util::log_and_format_client_error(&e));
                                 del_btn.set_sensitive(true);
                             }
                         },
@@ -1452,10 +1491,11 @@ fn open_with_draft_and_return(
                 ed.add_app.grab_focus();
                 return;
             }
-            let (cfg, original_protect) = {
+            let (cfg, original) = {
                 let d = ed.draft.borrow();
-                (d.config.clone(), d.original.protect_until)
+                (d.config.clone(), d.original.clone())
             };
+            let original_protect = original.protect_until;
             if cfg.lock == LockKind::Password && ed.password.text().is_empty() && !has_password {
                 password_error.set("Enter a password for the password lock");
                 ed.password.grab_focus();
@@ -1466,33 +1506,93 @@ fn open_with_draft_and_return(
             let id_opt = ed.id.clone();
             let is_edit = id_opt.is_some();
             let do_save = {
-                let (ed, btn, cfg, pw, id_opt) = (
-                    ed.clone(),
-                    btn.clone(),
-                    cfg.clone(),
-                    pw.clone(),
-                    id_opt.clone(),
-                );
+                let (ed, btn, cfg) = (ed.clone(), btn.clone(), cfg.clone());
                 move || {
                     btn.set_sensitive(false);
-                    let (ed2, btn, cfg, pw, id_opt) = (
+                    let (ed2, btn, cfg_rpc, cfg_cd, original_cd, pw_rpc, pw_cd, id_rpc, id_cd) = (
                         ed.clone(),
                         btn.clone(),
                         cfg.clone(),
+                        cfg.clone(),
+                        original.clone(),
+                        pw.clone(),
                         pw.clone(),
                         id_opt.clone(),
+                        id_opt.clone(),
                     );
-                    ed.ctx.act(
-                        move |c| match &id_opt {
-                            Some(id) => c.update_block(id, cfg, pw),
-                            None => c.create_block(cfg, pw).map(|_| ()),
+                    ed.ctx.store.run_and_refresh(
+                        move |c| match &id_rpc {
+                            Some(id) => c.update_block(id, cfg_rpc, pw_rpc),
+                            None => c.create_block(cfg_rpc, pw_rpc).map(|_| ()),
                         },
                         move |res| {
                             btn.set_sensitive(true);
-                            if res.is_some() {
-                                ed2.ctx.blocks_nav.pop();
-                                ed2.ctx
-                                    .toast(if is_edit { "Saved" } else { "Block created" });
+                            match res {
+                                Ok(()) => {
+                                    ed2.ctx.blocks_nav.pop();
+                                    ed2.ctx
+                                        .toast(if is_edit { "Saved" } else { "Block created" });
+                                }
+                                Err(ClientError::Refused {
+                                    code: Some(ErrorCode::Cooldown),
+                                    ..
+                                }) => {
+                                    if let Some(id) = id_cd {
+                                        let reasons = weakening_reasons(
+                                            &original_cd,
+                                            &cfg_cd,
+                                            pw_cd.is_some(),
+                                        );
+                                        let description = if reasons.is_empty() {
+                                            "Weakening an active block requires a short cooldown \
+                                             to help you stick with your focus session. You can \
+                                             cancel at any time to keep it running."
+                                                .to_string()
+                                        } else {
+                                            format!(
+                                                "Saving changes that weaken an active block ({}) \
+                                                 requires a short cooldown to help you stick with \
+                                                 your focus session. You can cancel at any time \
+                                                 to keep it running.",
+                                                reasons.join(", ")
+                                            )
+                                        };
+                                        let id_op = id.clone();
+                                        let ctx_done = ed2.ctx.clone();
+                                        dialogs::confirm_action_with_cooldown(
+                                            &ed2.ctx,
+                                            id,
+                                            dialogs::CooldownDialogSpec {
+                                                action: ExitCooldownAction::Update,
+                                                window_title: "Save weakening changes".into(),
+                                                heading: format!("Weaken “{}”?", original_cd.name),
+                                                description,
+                                                confirm_label: "Save Changes".into(),
+                                                ready_detail: "You can now save your changes, or \
+                                                               keep the block running as it is."
+                                                    .into(),
+                                                destructive: true,
+                                                arm_on_open: false,
+                                            },
+                                            Arc::new(move |c| {
+                                                c.update_block(
+                                                    &id_op,
+                                                    cfg_cd.clone(),
+                                                    pw_cd.clone(),
+                                                )
+                                            }),
+                                            move || {
+                                                ctx_done.blocks_nav.pop();
+                                                ctx_done.toast("Saved");
+                                            },
+                                        );
+                                    } else {
+                                        ed2.ctx.toast("Cooldown active. Try again shortly.");
+                                    }
+                                }
+                                Err(e) => {
+                                    ed2.ctx.toast(&crate::util::log_and_format_client_error(&e));
+                                }
                             }
                         },
                     );
