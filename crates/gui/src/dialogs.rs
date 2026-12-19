@@ -504,6 +504,10 @@ pub struct CooldownDialogSpec {
     pub arm_on_open: bool,
 }
 
+/// Daemon RPC invoked by [`confirm_action_with_cooldown`] to arm and confirm
+/// the cooldown-gated action.
+pub type CooldownOp = Arc<dyn Fn(&Client) -> Result<(), ClientError> + Send + Sync + 'static>;
+
 /// Confirm a cooldown-gated action on an active unlocked (`LockKind::None`)
 /// block after the daemon-enforced per-action cooldown expires, allowing the
 /// user to cancel and keep the focus session running.
@@ -511,7 +515,7 @@ pub fn confirm_action_with_cooldown(
     ctx: &Rc<Ctx>,
     block_id: String,
     spec: CooldownDialogSpec,
-    op: Arc<dyn Fn(&Client) -> Result<(), ClientError> + Send + Sync + 'static>,
+    op: CooldownOp,
     on_success: impl Fn() + 'static,
 ) {
     let id = block_id;
@@ -1449,7 +1453,9 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
         ctx2.store.run_and_refresh(
             move |c| c.take_break(&id_rpc, m),
             move |res| match res {
-                Ok(()) => d2.close(),
+                Ok(()) => {
+                    d2.close();
+                }
                 Err(ClientError::Refused {
                     code: Some(ErrorCode::Cooldown),
                     ..
