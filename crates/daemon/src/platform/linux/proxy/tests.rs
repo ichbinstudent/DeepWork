@@ -6,9 +6,12 @@ const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 fn shared() -> Arc<Shared> {
     let shared = Shared::new(vec![], 4);
-    *shared.rules.write().unwrap() = Arc::new(WebRules {
-        blocked: ["reddit.com".to_string()].into(),
-        allowlists: vec![],
+    *shared.blocked.write().unwrap() = Arc::new(BlockedState {
+        rules: WebRules {
+            blocked: ["reddit.com".to_string()].into(),
+            allowlists: vec![],
+        },
+        meta: HashMap::new(),
     });
     Arc::new(shared)
 }
@@ -36,7 +39,7 @@ fn http_relay(first: &str) -> (TcpStream, TcpStream, Arc<Shared>) {
     let (upstream, server) = pair();
     let mut gate = HttpGate::default();
     let mut out = vec![];
-    gate.feed(first.as_bytes(), &*shared.rules(), &mut out)
+    gate.feed(first.as_bytes(), &*shared.blocked(), &mut out)
         .unwrap();
     (&upstream).write_all(&out).unwrap();
     let s = shared.clone();
@@ -367,10 +370,13 @@ fn relays_end_when_their_site_is_blocked() {
             v6: None,
         },
     };
-    proxy.set_blocked(WebRules {
-        blocked: ["reddit.com".into(), "example".into()].into(),
-        allowlists: vec![],
-    });
+    proxy.set_blocked(
+        WebRules {
+            blocked: ["reddit.com".into(), "example".into()].into(),
+            allowlists: vec![],
+        },
+        HashMap::new(),
+    );
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(shared.relays().is_empty());
@@ -506,10 +512,13 @@ fn relay_shares_sockets_without_duplicating_descriptors() {
             v6: None,
         },
     };
-    proxy.set_blocked(WebRules {
-        blocked: ["news.example".into()].into(),
-        allowlists: vec![],
-    });
+    proxy.set_blocked(
+        WebRules {
+            blocked: ["news.example".into()].into(),
+            allowlists: vec![],
+        },
+        HashMap::new(),
+    );
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(drain(&server).is_empty());
@@ -542,10 +551,13 @@ fn relays_end_when_allowlist_excludes_their_site() {
             v6: None,
         },
     };
-    proxy.set_blocked(WebRules {
-        blocked: HashSet::new(),
-        allowlists: vec![["docs.rs".into()].into()],
-    });
+    proxy.set_blocked(
+        WebRules {
+            blocked: HashSet::new(),
+            allowlists: vec![["docs.rs".into()].into()],
+        },
+        HashMap::new(),
+    );
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(shared.relays().is_empty());
@@ -592,16 +604,131 @@ fn max_connections_respects_rlimit_nofile() {
 }
 
 #[test]
+fn blocked_tls_and_http_enqueue_throttled_refusals() {
+    use crate::webfilter::tests::client_hello;
+
+    let meta = BlockMeta {
+        block_name: "Deep Focus".into(),
+        unblock_at: Some(deepwork_core::now() + 1800.0),
+        break_available: true,
+    };
+    let shared = Arc::new(Shared::with_cooldown(vec![], 4, Duration::from_secs(30)));
+    *shared.blocked.write().unwrap() = Arc::new(BlockedState {
+        rules: WebRules {
+            blocked: ["reddit.com".into(), "news.example".into()].into(),
+            allowlists: vec![],
+        },
+        meta: HashMap::from([
+            ("reddit.com".into(), meta.clone()),
+            ("news.example".into(), meta.clone()),
+        ]),
+    });
+
+    let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    // 1. Blocked TLS SNI closes the socket without sending a page and enqueues a refusal.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+    (&browser)
+        .write_all(&client_hello("old.reddit.com"))
+        .unwrap();
+    assert!(drain(&browser).is_empty());
+    done.join().unwrap().unwrap();
+
+    // Second request to another subdomain of reddit.com within the 30s cooldown is throttled.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+    (&browser)
+        .write_all(&client_hello("www.reddit.com"))
+        .unwrap();
+    assert!(drain(&browser).is_empty());
+    done.join().unwrap().unwrap();
+
+    let events = shared.drain_refusals();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "old.reddit.com");
+    assert_eq!(events[0].meta.as_ref(), Some(&meta));
+    assert!(shared.drain_refusals().is_empty());
+
+    // 2. Blocked HTTP serves the enriched 403 block page and enqueues a refusal for a new domain.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: news.example\r\n\r\n")
+        .unwrap();
+    let resp = String::from_utf8(drain(&browser)).unwrap();
+    done.join().unwrap().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(resp.contains("news.example"));
+    assert!(resp.contains("Deep Focus"));
+    assert!(resp.contains("break is available in DeepWork"));
+
+    let events = shared.drain_refusals();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "news.example");
+    assert_eq!(events[0].meta.as_ref(), Some(&meta));
+
+    // Repeat HTTP hit to news.example within cooldown is still throttled.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: news.example\r\n\r\n")
+        .unwrap();
+    let _ = drain(&browser);
+    done.join().unwrap().unwrap();
+    assert!(shared.drain_refusals().is_empty());
+}
+
+#[test]
+fn refusal_tracker_respects_cooldown_and_bounds_queue() {
+    let mut tracker = RefusalTracker::new(Duration::from_secs(30));
+    let t0 = Instant::now();
+    tracker.record_at(t0, "reddit.com", "www.reddit.com", None);
+    tracker.record_at(
+        t0 + Duration::from_secs(10),
+        "reddit.com",
+        "old.reddit.com",
+        None,
+    );
+    assert_eq!(tracker.drain().len(), 1);
+
+    // After cooldown expires, the same domain emits again.
+    tracker.record_at(
+        t0 + Duration::from_secs(31),
+        "reddit.com",
+        "reddit.com",
+        None,
+    );
+    assert_eq!(tracker.drain().len(), 1);
+
+    // Flood with many distinct domains: queue stays bounded at MAX_REFUSAL_EVENTS.
+    for i in 0..(MAX_REFUSAL_EVENTS + 40) {
+        let domain = format!("site{i}.example");
+        tracker.record_at(t0, &domain, &domain, None);
+    }
+    let drained = tracker.drain();
+    assert_eq!(drained.len(), MAX_REFUSAL_EVENTS);
+    assert_eq!(drained.first().unwrap().host, "site40.example");
+}
+
+#[test]
 fn tls_and_http_blocks_record_normalized_domains_and_exclude_doh_and_errors() {
     let shared = Arc::new(Shared::new(vec![], 8));
-    *shared.rules.write().unwrap() = Arc::new(WebRules {
-        blocked: [
-            "reddit.com".to_string(),
-            "youtube.com".to_string(),
-            DOH_HOSTS[0].to_string(),
-        ]
-        .into(),
-        allowlists: vec![],
+    *shared.blocked.write().unwrap() = Arc::new(BlockedState {
+        rules: WebRules {
+            blocked: [
+                "reddit.com".to_string(),
+                "youtube.com".to_string(),
+                DOH_HOSTS[0].to_string(),
+            ]
+            .into(),
+            allowlists: vec![],
+        },
+        meta: HashMap::new(),
     });
     let dst = SocketAddr::new(LOCAL, 443);
 
@@ -689,9 +816,12 @@ fn http_keepalive_later_blocked_request_records_normalized_domain() {
 #[test]
 fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
     let shared = Arc::new(Shared::new(vec![], 8));
-    *shared.rules.write().unwrap() = Arc::new(WebRules {
-        blocked: [DOH_HOSTS[0].to_string()].into(),
-        allowlists: vec![["docs.rs".to_string()].into()],
+    *shared.blocked.write().unwrap() = Arc::new(BlockedState {
+        rules: WebRules {
+            blocked: [DOH_HOSTS[0].to_string()].into(),
+            allowlists: vec![["docs.rs".to_string()].into()],
+        },
+        meta: HashMap::new(),
     });
     let tls_dst = SocketAddr::new(LOCAL, 443);
     let http_dst = SocketAddr::new(LOCAL, 80);

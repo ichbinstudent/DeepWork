@@ -3712,6 +3712,130 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
 }
 
 #[test]
+fn build_plan_attaches_block_metadata_per_domain() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let r1 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Morning Focus".into(),
+                websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
+                allowance_minutes: 10,
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    let id1: String = serde_json::from_value(r1.data).unwrap();
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Deep Sprint".into(),
+                websites: vec!["reddit.com".into()],
+                allowance_minutes: 0,
+                lock: LockKind::Strict,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    let id2: String = serde_json::from_value(r2.data).unwrap();
+
+    // Start only Morning Focus for 30 minutes: both domains have break_available = true.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1.clone(),
+                minutes: 30
+            },
+            T
+        )
+        .ok
+    );
+    let plan = d.tick(T, 1.0, 1.0);
+    let reddit = plan.domain_meta.get("reddit.com").unwrap();
+    assert_eq!(reddit.block_name, "Morning Focus");
+    assert_eq!(reddit.unblock_at, Some(T + 1800.0));
+    assert!(reddit.break_available);
+    let hn = plan.domain_meta.get("news.ycombinator.com").unwrap();
+    assert_eq!(hn.block_name, "Morning Focus");
+    assert!(hn.break_available);
+
+    // Start Deep Sprint for 90 minutes (no allowance): reddit.com now takes the later
+    // unblock timestamp and marks break_available = false, while news.ycombinator.com stays unaffected.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2,
+                minutes: 90
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    let reddit = plan.domain_meta.get("reddit.com").unwrap();
+    assert_eq!(reddit.block_name, "Deep Sprint");
+    assert_eq!(reddit.unblock_at, Some(T + 1.0 + 5400.0));
+    assert!(!reddit.break_available);
+    let hn = plan.domain_meta.get("news.ycombinator.com").unwrap();
+    assert_eq!(hn.block_name, "Morning Focus");
+    assert!(hn.break_available);
+}
+
+#[test]
+fn record_site_blocks_emits_events_and_respects_max_events() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    d.record_site_blocks(
+        T,
+        vec![
+            SiteBlockEvent {
+                host: "reddit.com".into(),
+                meta: Some(BlockMeta {
+                    block_name: "Deep Focus".into(),
+                    unblock_at: Some(T + 1800.0),
+                    break_available: true,
+                }),
+            },
+            SiteBlockEvent {
+                host: "example.com".into(),
+                meta: None,
+            },
+        ],
+    );
+
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T).data).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "site_blocked");
+    assert_eq!(events[0].title, "reddit.com is blocked");
+    assert!(events[0].body.contains("Blocked by “Deep Focus”"));
+    assert!(events[0].body.contains("30 min"));
+    assert!(events[0].body.contains("break available"));
+    assert_eq!(events[1].kind, "site_blocked");
+    assert_eq!(events[1].title, "example.com is blocked");
+    assert_eq!(events[1].body, "Blocked by DeepWork.");
+
+    // Pushing beyond MAX_EVENTS keeps the queue bounded at MAX_EVENTS.
+    let burst: Vec<SiteBlockEvent> = (0..(MAX_EVENTS + 25))
+        .map(|i| SiteBlockEvent {
+            host: format!("site{i}.example"),
+            meta: None,
+        })
+        .collect();
+    d.record_site_blocks(T + 1.0, burst);
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T + 1.0).data).unwrap();
+    assert_eq!(events.len(), MAX_EVENTS);
+    assert_eq!(
+        events.last().unwrap().title,
+        format!("site{}.example is blocked", MAX_EVENTS + 24)
+    );
+}
+
+#[test]
 fn website_allowlist_plan_intersection_and_network_protections() {
     let mut d = Daemon::new(
         Persisted::default(),
