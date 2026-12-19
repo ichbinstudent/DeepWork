@@ -258,7 +258,7 @@ pub fn compute(
             short_clock(back - now),
         )
     } else if enforcing {
-        let locked = active.iter().any(|b| b.locked);
+        let locked = active.iter().any(|b| b.session_locked);
         (
             if locked { "locked" } else { "active" },
             format!(
@@ -309,19 +309,12 @@ pub fn compute(
             sub.push(Item::separator());
             if b.undo_grace_until > now {
                 sub.push(Item::new("Undo start", Action::Stop(b.id.clone())));
-            } else if !b.locked {
-                let label = if b.config.lock == LockKind::None {
-                    "Stop…"
-                } else {
-                    "Stop"
-                };
-                sub.push(Item::new(label, Action::Stop(b.id.clone())));
-            } else if !b.protected
-                && matches!(
-                    b.config.lock,
-                    LockKind::Random | LockKind::Password | LockKind::Cooldown
-                )
-            {
+            } else if !b.session_locked {
+                sub.push(Item::new("Stop…", Action::Stop(b.id.clone())));
+            } else if matches!(
+                b.config.lock,
+                LockKind::Random | LockKind::Password | LockKind::Cooldown
+            ) {
                 let unlock_label = if b.config.lock == LockKind::Cooldown {
                     if b.cooldown_claim_until > now {
                         "Confirm unlock…"
@@ -347,9 +340,9 @@ pub fn compute(
             };
             let label = format_locked_block_label(
                 format!("{} — {state}", b.config.name),
-                b.locked.then(|| "Locked".to_string()),
+                b.session_locked.then(|| "Locked".to_string()),
             );
-            items.push(Item::submenu(label, sub).with_icon(b.locked.then_some(LOCK_ICON)));
+            items.push(Item::submenu(label, sub).with_icon(b.session_locked.then_some(LOCK_ICON)));
         }
     }
 
@@ -434,6 +427,8 @@ pub mod test_util {
             active,
             enforcing: active,
             locked,
+            session_locked: active && locked,
+            settings_locked: locked,
             on_break: false,
             paused: false,
             session_until: 0.0,

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::model::UnlockScope;
 use crate::model::{BlockConfig, LockKind, Settings};
 
 #[cfg(target_os = "linux")]
@@ -62,10 +63,14 @@ pub enum Request {
     },
     UnlockChallenge {
         id: String,
+        #[serde(default)]
+        scope: UnlockScope,
     },
     Unlock {
         id: String,
         response: String,
+        #[serde(default)]
+        scope: UnlockScope,
     },
     RequestCooldownUnlock {
         id: String,
@@ -160,6 +165,8 @@ pub struct BlockStatus {
     /// Actively blocking right now.
     pub enforcing: bool,
     pub locked: bool,
+    pub session_locked: bool,
+    pub settings_locked: bool,
     pub on_break: bool,
     pub paused: bool,
     pub session_until: f64,

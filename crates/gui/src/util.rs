@@ -275,7 +275,7 @@ pub fn set_control_name(widget: &impl IsA<gtk::Widget>, name: &str) {
     widget.set_widget_name(&format!("{CONTROL_NAME_PREFIX}{name}"));
 }
 
-fn row_key(row: &gtk::ListBoxRow) -> Option<String> {
+pub fn row_key(row: &gtk::ListBoxRow) -> Option<String> {
     row.widget_name()
         .as_str()
         .strip_prefix(ROW_KEY_PREFIX)
@@ -561,13 +561,16 @@ pub fn live_line(b: &BlockStatus, now: f64) -> String {
 pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
     if b.on_break {
         ("Break", "break")
-    } else if b.active && b.locked && b.config.lock == deepwork_core::model::LockKind::Hardcore {
+    } else if b.active
+        && b.session_locked
+        && b.config.lock == deepwork_core::model::LockKind::Hardcore
+    {
         ("Hardcore", "locked")
-    } else if b.active && b.locked {
+    } else if b.active && b.session_locked {
         ("Locked", "locked")
     } else if b.active {
         ("Active", "active")
-    } else if b.protected {
+    } else if b.protected && b.settings_locked {
         ("Protected", "locked")
     } else if b.config.schedule_enabled && !b.config.schedule.is_empty() {
         ("Scheduled", "")

@@ -7,7 +7,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::model::{AppMode, LockKind};
-use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
 use deepwork_core::{format_clock, format_duration, format_time};
 
 use crate::a11y;
@@ -420,29 +420,24 @@ fn explain(ctx: &Rc<Ctx>, heading: &str, body: &str) {
     d.present(Some(&ctx.window));
 }
 
-fn after_unlock(ctx: &Rc<Ctx>, id: &str, name: &str) {
-    if !ctx.store.block(id).is_some_and(|b| b.active) {
-        // Only the protection date was holding it.
-        return explain(
-            ctx,
-            "Unlocked for 15 minutes",
-            &format!(
-                "You can now change or delete “{name}”, or remove its protection date. \
-                 If you leave it as it is, the protection comes back on its own."
-            ),
-        );
+/// Ask for explicit confirmation before stopping a running block.
+/// Unlocked (`LockKind::None`) blocks go through the daemon-enforced exit
+/// cooldown dialog; session-unlocked blocks confirm via an alert dialog.
+pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
+    if block.config.lock == LockKind::None {
+        confirm_stop_with_cooldown(ctx, block);
+        return;
     }
     let d = adw::AlertDialog::new(
-        Some("Unlocked"),
-        Some(&format!(
-            "“{name}” is unlocked for the rest of this session. You can stop it or change its settings."
-        )),
+        Some(&format!("Stop “{}”?", block.config.name)),
+        Some("The current session will end and blocked websites and apps will be available again."),
     );
-    d.add_response("keep", "Keep It Running");
+    d.add_response("cancel", "Keep Running");
     d.add_response("stop", "Stop Block");
     d.set_response_appearance("stop", adw::ResponseAppearance::Destructive);
-    d.set_default_response(Some("keep"));
-    let (ctx2, id) = (ctx.clone(), id.to_string());
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    let (ctx2, id) = (ctx.clone(), block.id.clone());
     d.connect_response(None, move |_, resp| {
         if resp == "stop" {
             let id = id.clone();
@@ -452,10 +447,31 @@ fn after_unlock(ctx: &Rc<Ctx>, id: &str, name: &str) {
     d.present(Some(&ctx.window));
 }
 
+fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
+    match scope {
+        UnlockScope::Settings => explain(
+            ctx,
+            "Settings unlocked for 15 minutes",
+            &format!(
+                "You can change or delete “{name}” for the next 15 minutes. \
+                 If you leave it as it is, the lock comes back on its own."
+            ),
+        ),
+        UnlockScope::Session => explain(
+            ctx,
+            "Session unlocked for 5 minutes",
+            &format!(
+                "“{name}” stays unlocked for 5 minutes. You can stop it from Focus or the tray; \
+                 otherwise the lock comes back on its own."
+            ),
+        ),
+    }
+}
+
 /// Confirm stopping an active unlocked (`LockKind::None`) block after the
 /// daemon-enforced exit cooldown expires, allowing the user to cancel and
 /// keep the focus session running.
-pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
+fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let id = block.id.clone();
     let name = block.config.name.clone();
     let content = vbox(18);
@@ -709,14 +725,14 @@ fn block_paste(entry: &impl IsA<gtk::Widget>, on_paste: Rc<dyn Fn()>) {
 }
 
 pub fn unlock(ctx: &Rc<Ctx>, block: &BlockStatus) {
-    unlock_then(ctx, block, Rc::new(|| {}));
+    unlock_then(ctx, block, UnlockScope::Session, Rc::new(|| {}));
 }
 
-/// Unlock a running block or lift its protection date, the way its lock
+/// Unlock a running block's session or its protected settings, the way its lock
 /// type allows. `then` runs after a successful unlock.
-pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
+pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
     let name = block.config.name.clone();
-    let protected_only = block.protected && !block.active;
+    let protected_only = scope == UnlockScope::Settings && block.protected && !block.active;
     let until = format_time(block.config.protect_until);
     match block.config.lock {
         LockKind::Strict | LockKind::Hardcore => explain(
@@ -745,9 +761,9 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 )
             },
         ),
-        LockKind::Random => unlock_random(ctx, block, then),
-        LockKind::Password => unlock_password(ctx, block, then),
-        LockKind::Cooldown => unlock_cooldown(ctx, block, then),
+        LockKind::Random => unlock_random(ctx, block, scope, then),
+        LockKind::Password => unlock_password(ctx, block, scope, then),
+        LockKind::Cooldown => unlock_cooldown(ctx, block, scope, then),
         LockKind::None if block.protected => explain(
             ctx,
             "Settings are protected",
@@ -757,7 +773,7 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     }
 }
 
-fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
+fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
     let stack = gtk::Stack::builder()
         .hhomogeneous(false)
         .vhomogeneous(false)
@@ -838,7 +854,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     let name = block.config.name.clone();
     let ctx2 = ctx.clone();
     ctx.act(
-        move |c| c.unlock_challenge(&id_rpc),
+        move |c| c.unlock_challenge(&id_rpc, scope),
         move |res| {
             let Some(challenge) = res else {
                 dialog.close();
@@ -925,7 +941,6 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         entry_error,
                         go,
                         id_rpc,
-                        id_done,
                         name,
                         challenge,
                         in_flight,
@@ -937,14 +952,13 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         entry_error.clone(),
                         go.clone(),
                         id.clone(),
-                        id.clone(),
                         name.clone(),
                         challenge.clone(),
                         in_flight.clone(),
                         then.clone(),
                     );
                     ctx.store.run_and_refresh(
-                        move |c| c.unlock(&id_rpc, &response),
+                        move |c| c.unlock(&id_rpc, &response, scope),
                         move |res| {
                             in_flight.set(false);
                             match res {
@@ -952,7 +966,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                                     entry_error.clear();
                                     dialog.close();
                                     then();
-                                    after_unlock(&ctx2, &id_done, &name);
+                                    after_unlock(&ctx2, scope, &name);
                                 }
                                 Err(e) => {
                                     entry.set_sensitive(true);
@@ -982,7 +996,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     );
 }
 
-fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
+fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
     let content = vbox(14);
     content.append(
         &gtk::Label::builder()
@@ -1024,20 +1038,19 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
             go.set_sensitive(false);
             pw.set_sensitive(false);
             let text = pw.text().to_string();
-            let (ctx2, dialog, pw, pw_error, go, id_rpc, id_done, name, in_flight, then) = (
+            let (ctx2, dialog, pw, pw_error, go, id_rpc, name, in_flight, then) = (
                 ctx.clone(),
                 dialog.clone(),
                 pw.clone(),
                 pw_error.clone(),
                 go.clone(),
                 id.clone(),
-                id.clone(),
                 name.clone(),
                 in_flight.clone(),
                 then.clone(),
             );
             ctx.store.run_and_refresh(
-                move |c| c.unlock(&id_rpc, &text),
+                move |c| c.unlock(&id_rpc, &text, scope),
                 move |res| {
                     in_flight.set(false);
                     match res {
@@ -1045,7 +1058,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                             pw_error.clear();
                             dialog.close();
                             then();
-                            after_unlock(&ctx2, &id_done, &name);
+                            after_unlock(&ctx2, scope, &name);
                         }
                         Err(e) => {
                             pw.set_sensitive(true);
@@ -1067,7 +1080,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
     pw.grab_focus();
 }
 
-fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
+fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
     let content = vbox(14);
     let status_label = gtk::Label::builder().wrap(true).xalign(0.0).build();
     let timer_label = gtk::Label::builder()
@@ -1122,7 +1135,11 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 .store
                 .block(&id)
                 .unwrap_or_else(|| fallback_block.clone());
-            if !b.locked {
+            let still_locked = match scope {
+                UnlockScope::Session => b.session_locked,
+                UnlockScope::Settings => b.settings_locked,
+            };
+            if !still_locked {
                 dialog.close();
                 return;
             }
@@ -1219,10 +1236,9 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                 .block(&id)
                 .is_some_and(|b| b.cooldown_claim_until > now);
             if in_claim {
-                let (ctx2, dialog, id_rpc, id_done, name, in_flight, refresh, then) = (
+                let (ctx2, dialog, id_rpc, name, in_flight, refresh, then) = (
                     ctx.clone(),
                     dialog.clone(),
-                    id.clone(),
                     id.clone(),
                     name.clone(),
                     in_flight.clone(),
@@ -1230,14 +1246,14 @@ fn unlock_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                     then.clone(),
                 );
                 ctx.store.run_and_refresh(
-                    move |c| c.unlock(&id_rpc, ""),
+                    move |c| c.unlock(&id_rpc, "", scope),
                     move |res| {
                         in_flight.set(false);
                         match res {
                             Ok(_) => {
                                 dialog.close();
                                 then();
-                                after_unlock(&ctx2, &id_done, &name);
+                                after_unlock(&ctx2, scope, &name);
                             }
                             Err(e) => {
                                 ctx2.toast(&e.to_string());

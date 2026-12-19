@@ -13,8 +13,8 @@ use crate::dialogs;
 use crate::editor;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
-    pill, plural, rebuild_listbox, set_accessible_name, set_control_name, set_row_key,
-    short_duration, signature, text_button,
+    pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
+    signature, text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -191,12 +191,11 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
 
     let now = deepwork_core::now();
     let in_grace = b.undo_grace_until > now;
-    if b.locked && !in_grace {
-        let unlockable = !b.protected
-            && matches!(
-                b.config.lock,
-                LockKind::Random | LockKind::Password | LockKind::Cooldown
-            );
+    if b.session_locked && !in_grace {
+        let unlockable = matches!(
+            b.config.lock,
+            LockKind::Random | LockKind::Password | LockKind::Cooldown
+        );
         let claimable = b.config.lock == LockKind::Cooldown && b.cooldown_claim_until > now;
         if unlockable && claimable {
             let btn = text_button("Confirm Unlock", &["flat", "error"]);
@@ -235,15 +234,9 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         let stop = text_button(if in_grace { "Undo" } else { "Stop" }, &["flat", "error"]);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |btn| {
+        stop.connect_clicked(move |_| {
             if let Some(b) = ctx.store.block(&id) {
-                if b.config.lock == LockKind::None {
-                    dialogs::confirm_stop(&ctx, &b);
-                } else {
-                    btn.set_sensitive(false);
-                    let (btn, id) = (btn.clone(), id.clone());
-                    ctx.act(move |c| c.stop_block(&id), move |_| btn.set_sensitive(true));
-                }
+                dialogs::confirm_stop(&ctx, &b);
             }
         });
         actions.append(&stop);
@@ -261,7 +254,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     outer.append(&actions);
 
     let row = gtk::ListBoxRow::builder()
-        .activatable(false)
+        .activatable(true)
         .child(&outer)
         .build();
     set_row_key(&row, &b.id);
@@ -329,23 +322,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     info.append(&title);
     info.append(&subtitle);
 
-    let quick = adw::WrapBox::builder()
-        .child_spacing(8)
-        .line_spacing(8)
-        .margin_top(14)
-        .build();
-    let choices = gtk::StringList::new(&[]);
-    let dropdown = gtk::DropDown::builder()
-        .model(&choices)
-        .valign(gtk::Align::Center)
-        .build();
-    set_accessible_name(&dropdown, "Block to start");
-    let start_btn = text_button("Start…", &["pill", "suggested-action"]);
     let create_btn = text_button("Create Your First Block", &["pill", "suggested-action"]);
-    quick.append(&dropdown);
-    quick.append(&start_btn);
-    quick.append(&create_btn);
-    info.append(&quick);
+    create_btn.set_halign(gtk::Align::Start);
+    create_btn.set_margin_top(14);
+    info.append(&create_btn);
     hero.append(&info);
     ctx.narrow.add_setter(
         &hero,
@@ -354,16 +334,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     );
     content.append(&hero);
 
-    let choice_ids: Rc<RefCell<Vec<String>>> = Rc::default();
-    {
-        let (ctx, ids, dd) = (ctx.clone(), choice_ids.clone(), dropdown.clone());
-        start_btn.connect_clicked(move |_| {
-            let id = ids.borrow().get(dd.selected() as usize).cloned();
-            if let Some(b) = id.and_then(|id| ctx.store.block(&id)) {
-                dialogs::start(&ctx, &b, None);
-            }
-        });
-    }
     {
         let ctx = ctx.clone();
         create_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -377,6 +347,16 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     running_list.add_css_class("boxed-list");
+    {
+        let ctx = ctx.clone();
+        running_list.connect_row_activated(move |_, row| {
+            if let Some(id) = row_key(row)
+                && let Some(b) = ctx.store.block(&id)
+            {
+                editor::open(&ctx, Some(&b));
+            }
+        });
+    }
     running.add(&running_list);
     content.append(&running);
 
@@ -394,7 +374,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     struct DashboardBlockKey {
         id: String,
         active: bool,
-        locked: bool,
+        session_locked: bool,
         in_undo_grace: bool,
         cooldown_phase: u8,
         on_break: bool,
@@ -463,7 +443,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
                         k.id == b.id
                             && k.active == b.active
-                            && k.locked == b.locked
+                            && k.session_locked == b.session_locked
                             && k.in_undo_grace == (b.undo_grace_until > now)
                             && k.cooldown_phase == cooldown_phase(b, now)
                             && k.on_break == b.on_break
@@ -485,7 +465,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         .map(|b| DashboardBlockKey {
                             id: b.id.clone(),
                             active: b.active,
-                            locked: b.locked,
+                            session_locked: b.session_locked,
                             in_undo_grace: b.undo_grace_until > now,
                             cooldown_phase: cooldown_phase(b, now),
                             on_break: b.on_break,
@@ -496,30 +476,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         })
                         .collect();
                 }
-                let selected = choice_ids
-                    .borrow()
-                    .get(dropdown.selected() as usize)
-                    .cloned()
-                    .or_else(crate::prefs::last_block_id);
-                let ids: Vec<String> = idle.iter().map(|b| b.id.clone()).collect();
-                let names: Vec<&str> = idle.iter().map(|b| b.config.name.as_str()).collect();
-                choices.splice(0, choices.n_items(), &names);
-                if !ids.is_empty() {
-                    let pos = selected
-                        .and_then(|id| ids.iter().position(|i| *i == id))
-                        .unwrap_or(0);
-                    dropdown.set_selected(pos as u32);
-                }
-                *choice_ids.borrow_mut() = ids;
-                dropdown.set_visible(!idle.is_empty());
-                start_btn.set_visible(!idle.is_empty());
                 create_btn.set_visible(s.blocks.is_empty());
 
-                let fallbacks: [&gtk::Widget; 3] = [
-                    start_btn.upcast_ref(),
-                    create_btn.upcast_ref(),
-                    new_btn.upcast_ref(),
-                ];
+                let fallbacks: [&gtk::Widget; 2] = [create_btn.upcast_ref(), new_btn.upcast_ref()];
                 live_rows.borrow_mut().clear();
                 rebuild_listbox(&running_list, &fallbacks, |list| {
                     for b in &active {
@@ -723,7 +682,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     } else if app_count > 0 {
                         what.push(plural(app_count, "app", "apps"));
                     }
-                    let locked = active.iter().any(|b| b.locked);
+                    let locked = active.iter().any(|b| b.session_locked);
                     let until = format_time(end);
                     let (ui_suffix, spoken_suffix, lock_tag) = if s.hardcore.until > now {
                         (" · hardcore", ", hardcore", "hardcore")

@@ -8,7 +8,7 @@ use deepwork_core::model::{
     AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MIN_COOLDOWN_MINUTES, normalize_app_rule,
     normalize_domain,
 };
-use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
 use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
@@ -18,7 +18,9 @@ const USAGE: &str = "usage: deepworkctl <command>
                          start a block for <min> minutes (--yes skips Strict/Hardcore prompt)
   stop <block>           stop a block (unlocked active blocks require a cooldown;
                          Strict/Hardcore blocks can be undone within 60s)
-  unlock <block>         unlock a block with a random-text, password, or cooldown lock
+  unlock <block> [session|settings]
+                         unlock a block's session (default) or settings with a
+                         random-text, password, or cooldown lock
   cancel-unlock <block>  cancel a pending cooldown unlock request
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
@@ -507,13 +509,18 @@ fn main() {
                 Err(e) => fail(&e),
             }
         }
-        ["unlock", key] => {
+        ["unlock", key] | ["unlock", key, "session"] | ["unlock", key, "settings"] => {
+            let scope = if args.get(2).map(String::as_str) == Some("settings") {
+                UnlockScope::Settings
+            } else {
+                UnlockScope::Session
+            };
             let s = status();
             let t = now();
             let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
             if b.config.lock == LockKind::Cooldown {
                 if b.cooldown_claim_until > t {
-                    client.unlock(&b.id, "").unwrap_or_else(|e| fail(&e));
+                    client.unlock(&b.id, "", scope).unwrap_or_else(|e| fail(&e));
                     println!("Unlocked “{}”", b.config.name);
                 } else if b.cooldown_unlock_at > t {
                     println!(
@@ -540,7 +547,9 @@ fn main() {
                     );
                 }
             } else {
-                let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
+                let text = client
+                    .unlock_challenge(&b.id, scope)
+                    .unwrap_or_else(|e| fail(&e));
                 let answer = match unlock_prompt(b, &text) {
                     UnlockPrompt::Masked(prompt) => {
                         read_masked_line(&prompt).unwrap_or_else(|e| fail(&e))
@@ -555,7 +564,7 @@ fn main() {
                     }
                 };
                 client
-                    .unlock(&b.id, answer.trim_end_matches(['\r', '\n']))
+                    .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
                     .unwrap_or_else(|e| fail(&e));
                 println!("Unlocked “{}”", b.config.name);
             }
