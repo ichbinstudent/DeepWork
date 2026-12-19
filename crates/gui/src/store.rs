@@ -39,7 +39,7 @@ pub struct Store {
 
 /// What the background poller brings back.
 enum Polled {
-    Status(u64, Result<Status, ClientError>),
+    Status(u64, Box<Result<Status, ClientError>>),
     Events(Vec<Event>),
     Stats(Stats),
 }
@@ -219,7 +219,10 @@ impl Store {
                 let generation = generation.load(Ordering::SeqCst);
                 let known = known_config_version.load(Ordering::SeqCst);
                 let req_ver = (known != 0).then_some(known);
-                let mut out = vec![Polled::Status(generation, client.status_since(req_ver))];
+                let mut out = vec![Polled::Status(
+                    generation,
+                    Box::new(client.status_since(req_ver)),
+                )];
                 if tick % 2 == 0
                     && let Ok(events) = client.events(since.unwrap_or(0))
                 {
@@ -248,7 +251,7 @@ impl Store {
                 match msg {
                     Polled::Status(generation, r) => {
                         if generation == store.generation.load(Ordering::SeqCst) {
-                            store.apply_status(generation, r);
+                            store.apply_status(generation, *r);
                         }
                     }
                     Polled::Events(events) => on_events(events),
