@@ -37,7 +37,8 @@ fi
 # Installing pulls in the dependencies and records who installed it.
 SUDO_UID=4242 install || fail "install"
 for p in deepwork deepwork-daemon deepworkctl; do
-    "$p" --version | grep -q "$p 0" || fail "$p --version"
+    version_out=$("$p" --version) || fail "$p --version"
+    grep -q "$p 0" <<<"$version_out" || fail "$p --version"
 done
 ok "installed, programs run (libraries found)"
 grep -q 'ExecStart=/usr/bin/deepwork-daemon' /usr/lib/systemd/system/deepwork.service || fail "service unit"
@@ -92,7 +93,8 @@ ok "removal refused while a block is locked"
 
 reinstall || fail "update (reinstall)"
 deepworkctl locked || fail "lock kept through the update"
-deepworkctl status | grep -q Test || fail "blocks kept through the update"
+status_out=$(deepworkctl status) || fail "blocks kept through the update"
+grep -q Test <<<"$status_out" || fail "blocks kept through the update"
 ok "update keeps blocks and the lock"
 
 # Forget the locked block (the test can't wait for it), then remove.
