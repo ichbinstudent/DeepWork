@@ -60,16 +60,21 @@ pub(super) struct BlockDraft {
 }
 
 impl BlockDraft {
+    #[cfg(test)]
     pub(super) fn new(config: BlockConfig, locked: bool) -> Self {
+        Self::from_baseline(config.clone(), config, locked)
+    }
+
+    pub(super) fn from_baseline(original: BlockConfig, config: BlockConfig, locked: bool) -> Self {
         let site_set: HashSet<String> = config.websites.iter().cloned().collect();
         let original_site_set = if locked {
-            site_set.clone()
+            original.websites.iter().cloned().collect()
         } else {
             HashSet::new()
         };
         let exception_set: HashSet<String> = config.website_exceptions.iter().cloned().collect();
         Self {
-            original: config.clone(),
+            original,
             config,
             locked,
             other_sites: Vec::new(),
@@ -77,6 +82,36 @@ impl BlockDraft {
             site_set,
             original_site_set,
             exception_set,
+        }
+    }
+
+    pub(super) fn is_config_dirty(&self) -> bool {
+        self.config != self.original
+    }
+
+    pub(super) fn is_dirty(
+        &self,
+        pending_site: &str,
+        pending_exception: &str,
+        pending_app: &str,
+        pending_password: &str,
+    ) -> bool {
+        self.is_config_dirty()
+            || !pending_site.trim().is_empty()
+            || !pending_exception.trim().is_empty()
+            || !pending_app.trim().is_empty()
+            || !pending_password.is_empty()
+    }
+
+    pub(super) fn has_removable_schedule_ranges(&self) -> bool {
+        let current = normalize_schedule(&self.config.schedule);
+        if current.is_empty() {
+            return false;
+        }
+        if self.schedule_locked() {
+            current != normalize_schedule(&self.original.schedule)
+        } else {
+            true
         }
     }
 

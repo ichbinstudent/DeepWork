@@ -15,6 +15,14 @@ use crate::store::Store;
 use crate::util::{decorative_icon, set_accessible_name};
 
 type GoTo = Box<dyn Fn(&str)>;
+pub type DiscardAction = Rc<dyn Fn()>;
+pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
+
+struct EditorGuard {
+    page: adw::NavigationPage,
+    is_dirty: Rc<dyn Fn() -> bool>,
+    confirm_discard: ConfirmDiscardFn,
+}
 
 /// Everything pages need to talk to each other.
 pub struct Ctx {
@@ -27,6 +35,7 @@ pub struct Ctx {
     pub narrow: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
     announcer: RefCell<Announcer>,
+    editor_guards: RefCell<Vec<EditorGuard>>,
 }
 
 impl Ctx {
@@ -113,6 +122,51 @@ impl Ctx {
     pub fn go(&self, page: &str) {
         if let Some(f) = self.go_to.borrow().as_ref() {
             f(page);
+        }
+    }
+
+    /// Register a dirty-state guard for an open editor page.
+    pub fn register_editor_guard(
+        &self,
+        page: &adw::NavigationPage,
+        is_dirty: Rc<dyn Fn() -> bool>,
+        confirm_discard: ConfirmDiscardFn,
+    ) {
+        let mut guards = self.editor_guards.borrow_mut();
+        guards.retain(|g| g.page != *page);
+        guards.push(EditorGuard {
+            page: page.clone(),
+            is_dirty,
+            confirm_discard,
+        });
+    }
+
+    /// Returns true if any open editor page currently has unsaved changes.
+    pub fn has_unsaved_editor_changes(&self) -> bool {
+        let guards: Vec<_> = self
+            .editor_guards
+            .borrow()
+            .iter()
+            .map(|g| g.is_dirty.clone())
+            .collect();
+        guards.into_iter().any(|is_dirty| is_dirty())
+    }
+
+    /// If an open editor has unsaved changes, prompt to confirm discarding them
+    /// before invoking `on_discard`; otherwise run `on_discard` immediately.
+    pub fn confirm_discard_editor(&self, on_discard: DiscardAction) {
+        let confirm = {
+            let guards = self.editor_guards.borrow();
+            guards
+                .iter()
+                .rev()
+                .find(|g| (g.is_dirty)())
+                .map(|g| g.confirm_discard.clone())
+        };
+        if let Some(confirm) = confirm {
+            confirm(on_discard);
+        } else {
+            on_discard();
         }
     }
 }
@@ -561,7 +615,16 @@ pub fn build(
         narrow: narrow.clone(),
         go_to: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
+        editor_guards: RefCell::new(Vec::new()),
     });
+    {
+        let ctx_pop = Rc::downgrade(&ctx);
+        ctx.blocks_nav.connect_popped(move |_, popped| {
+            if let Some(ctx) = ctx_pop.upgrade() {
+                ctx.editor_guards.borrow_mut().retain(|g| g.page != *popped);
+            }
+        });
+    }
 
     // ---------------------------------------------------------------- content
     // Not homogeneous: the window's minimum size follows the visible page only.
@@ -710,7 +773,7 @@ pub fn build(
         let window = window.clone();
         mismatch.connect_button_clicked(move |_| {
             if let Some(app) = window.application() {
-                app.quit();
+                app.activate_action("quit", None);
             }
         });
     }
@@ -825,9 +888,21 @@ pub fn build(
 
     debug_hooks(&ctx);
 
+    let allow_close = Rc::new(Cell::new(false));
+    let ctx_close = ctx.clone();
     window.connect_close_request(move |w| {
         if keep_running.get() {
             w.set_visible(false);
+            gtk::glib::Propagation::Stop
+        } else if allow_close.get() {
+            gtk::glib::Propagation::Proceed
+        } else if ctx_close.has_unsaved_editor_changes() {
+            let w = w.clone();
+            let allow_close = allow_close.clone();
+            ctx_close.confirm_discard_editor(Rc::new(move || {
+                allow_close.set(true);
+                w.close();
+            }));
             gtk::glib::Propagation::Stop
         } else {
             gtk::glib::Propagation::Proceed
