@@ -105,6 +105,37 @@ fn visibility_gates_ui_subscribers_but_not_tray() {
 }
 
 #[test]
+fn exposes_typed_error_while_offline_and_clears_on_success() {
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-test.sock",
+    )));
+    assert_eq!(store.error(), None);
+
+    let errors = [
+        ClientError::ServiceNotRunning,
+        ClientError::PermissionDenied,
+        ClientError::SpoofedService,
+        ClientError::Protocol("invalid json".into()),
+        ClientError::Unavailable("connection reset".into()),
+    ];
+    for err in errors {
+        store.set_status(Err(err.clone()), true);
+        assert!(!store.online());
+        assert_eq!(store.error(), Some(err));
+    }
+
+    // Slim status with unknown config version when refetch is disabled records a Protocol error.
+    store.set_status(Ok(make_status(99, true, false, vec![])), false);
+    assert!(!store.online());
+    assert!(matches!(store.error(), Some(ClientError::Protocol(_))));
+
+    // Successful status clears the stored error.
+    store.set_status(Ok(make_status(1, false, false, vec!["a.com".into()])), true);
+    assert!(store.online());
+    assert_eq!(store.error(), None);
+}
+
+#[test]
 fn error_updates_and_clears_across_polls() {
     use deepwork_core::client::OfflineKind;
     use deepwork_core::protocol::ErrorCode;

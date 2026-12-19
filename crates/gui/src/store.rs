@@ -77,6 +77,10 @@ impl Store {
         self.status.borrow().clone()
     }
 
+    pub fn error(&self) -> Option<ClientError> {
+        self.error.borrow().clone()
+    }
+
     /// What the service supports on this OS. Until it has answered (or if
     /// it is too old to say), assume everything.
     pub fn capabilities(&self) -> deepwork_core::protocol::Capabilities {
@@ -98,10 +102,6 @@ impl Store {
 
     pub fn online(&self) -> bool {
         self.status.borrow().is_some()
-    }
-
-    pub fn error(&self) -> Option<ClientError> {
-        self.error.borrow().clone()
     }
 
     pub fn block(&self, id: &str) -> Option<BlockStatus> {
@@ -182,7 +182,7 @@ impl Store {
             // Invalidate any background poll that started while `op` was running.
             let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
             let status = match &result {
-                Err(ClientError::Unavailable(e)) => Err(ClientError::Unavailable(e.clone())),
+                Err(e) if e.is_connection_error() => Err(e.clone()),
                 _ => {
                     let known = known_config_version.load(Ordering::SeqCst);
                     let req_ver = (known != 0).then_some(known);

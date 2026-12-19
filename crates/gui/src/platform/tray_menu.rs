@@ -1,6 +1,7 @@
 //! What the tray shows, independent of how the OS displays it: the icon,
 //! tooltip, countdown and menu for a status.
 
+use deepwork_core::client::{ClientError, OfflineKind};
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
@@ -173,20 +174,52 @@ fn format_accessible_desc(headline: &str, countdown: &str) -> String {
 /// The tray's look and menu for a status. `show_timer` is the "show timer"
 /// menu toggle, where the tray can show text next to the icon (`None`: it
 /// can't, and the countdown goes in [`Look::label`] for the tooltip).
-pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (Look, Vec<Item>) {
+pub fn compute(
+    status: Option<&Status>,
+    error: Option<&ClientError>,
+    now: f64,
+    show_timer: Option<bool>,
+) -> (Look, Vec<Item>) {
     let mut items = vec![];
     let Some(s) = status else {
+        let (tooltip, menu_info, accessible_headline) = match error {
+            None | Some(ClientError::ServiceNotRunning) => (
+                "The DeepWork service isn't running",
+                "Service isn't running",
+                "Offline, the DeepWork service isn't running",
+            ),
+            Some(e) if e.offline_kind() == OfflineKind::PermissionDenied => (
+                "Access to the DeepWork service was denied",
+                "Access denied",
+                "Offline, access to the DeepWork service was denied",
+            ),
+            Some(e) if e.offline_kind() == OfflineKind::PipeSpoofed => (
+                "Security warning: unexpected DeepWork service",
+                "Security warning: unexpected service",
+                "Offline, another program is posing as the DeepWork service",
+            ),
+            Some(ClientError::Protocol(_)) => (
+                "Invalid response from the DeepWork service",
+                "Service protocol error",
+                "Offline, invalid response from the DeepWork service",
+            ),
+            Some(ClientError::Unavailable(_)) | Some(ClientError::Refused { .. }) => (
+                "Can't reach the DeepWork service",
+                "Service unavailable",
+                "Offline, can't reach the DeepWork service",
+            ),
+            Some(ClientError::PermissionDenied) | Some(ClientError::SpoofedService) => {
+                unreachable!()
+            }
+        };
         let look = Look {
             icon: "offline",
             title: "DeepWork".into(),
             label: String::new(),
-            tooltip: "The DeepWork service isn't running".into(),
-            accessible_desc: format_accessible_desc(
-                "Offline, the DeepWork service isn't running",
-                "",
-            ),
+            tooltip: tooltip.into(),
+            accessible_desc: format_accessible_desc(accessible_headline, ""),
         };
-        items.push(Item::info("Service isn't running"));
+        items.push(Item::info(menu_info));
         items.push(Item::separator());
         items.push(Item::new("Open DeepWork", Action::Open(None)));
         items.push(Item::new("Quit", Action::Quit));
