@@ -118,6 +118,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     content.append(&limits);
 
+    let help = adw::PreferencesGroup::builder().title("Help").build();
+    let troubleshooting = adw::ActionRow::builder()
+        .title("Troubleshooting guide")
+        .subtitle("Service status, access errors, and blocking checks")
+        .activatable(true)
+        .build();
+    troubleshooting.add_suffix(&crate::util::decorative_icon("adw-external-link-symbolic"));
+    {
+        let window = ctx.window.clone();
+        troubleshooting.connect_activated(move |_| {
+            gtk::UriLauncher::new(crate::TROUBLESHOOTING_URL).launch(
+                Some(&window),
+                gtk::gio::Cancellable::NONE,
+                |_| {},
+            );
+        });
+    }
+    help.add(&troubleshooting);
+    content.append(&help);
+
     // Programmatic updates must not be sent back to the daemon.
     let syncing = Rc::new(Cell::new(false));
     let in_flight = Rc::new(Cell::new(false));

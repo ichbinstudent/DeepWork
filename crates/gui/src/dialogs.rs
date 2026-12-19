@@ -97,7 +97,7 @@ pub fn effective_minutes(block: &BlockStatus, m: u32) -> u32 {
     }
 }
 
-pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
+pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let extending = block.active;
     let title = if extending { "Add time" } else { "Start block" };
     let content = vbox(18);
@@ -168,12 +168,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     let dialog = dialog_shell(title, 460, &content);
 
-    let initial_minutes = if extending {
-        crate::prefs::DEFAULT_DURATION_MINUTES
-    } else {
-        crate::prefs::last_duration_minutes()
-    };
-    let total = Rc::new(Cell::new(initial_minutes));
+    let initial = initial_minutes.unwrap_or_else(|| {
+        if extending {
+            crate::prefs::DEFAULT_DURATION_MINUTES
+        } else {
+            crate::prefs::last_duration_minutes()
+        }
+    });
+    let total = Rc::new(Cell::new(initial));
     let updating = Rc::new(Cell::new(false));
     let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
     let in_flight = Rc::new(Cell::new(false));
@@ -267,7 +269,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
         });
     }
-    set_total(initial_minutes, false, false);
+    set_total(initial, false, false);
 
     {
         let (ctx, dialog, id, name, total, in_flight) = (

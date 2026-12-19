@@ -20,7 +20,7 @@ pub struct Store {
     worker: async_channel::Sender<WorkerJob>,
     status: RefCell<Option<Rc<Status>>>,
     stats: RefCell<Stats>,
-    error: RefCell<Option<String>>,
+    error: RefCell<Option<ClientError>>,
     /// Always-active callbacks (e.g. system tray icon).
     listeners: RefCell<Vec<Box<dyn Fn()>>>,
     /// Window and page callbacks, skipped while the main window is hidden.
@@ -98,6 +98,10 @@ impl Store {
 
     pub fn online(&self) -> bool {
         self.status.borrow().is_some()
+    }
+
+    pub fn error(&self) -> Option<ClientError> {
+        self.error.borrow().clone()
     }
 
     pub fn block(&self, id: &str) -> Option<BlockStatus> {
@@ -277,9 +281,9 @@ impl Store {
                             return;
                         }
                         self.status.replace(None);
-                        self.error.replace(Some(
+                        self.error.replace(Some(ClientError::Protocol(
                             "Received slim status for unknown config version".into(),
-                        ));
+                        )));
                         self.notify_listeners();
                         return;
                     }
@@ -293,10 +297,7 @@ impl Store {
             Err(e) => {
                 self.known_config_version.store(0, Ordering::SeqCst);
                 self.status.replace(None);
-                self.error.replace(Some(match e {
-                    ClientError::Unavailable(m) => m,
-                    other => other.to_string(),
-                }));
+                self.error.replace(Some(e));
             }
         }
         self.notify_listeners();
