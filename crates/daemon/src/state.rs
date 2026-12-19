@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
+    AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE,
     EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_WARNING_MINUTES,
-    STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES, WebsiteMode, hash_password,
-    pin_zone, random_text, schedule_minutes, settings_weakening, system_zone, today_key,
-    today_key_in, validate_config_at, validate_settings, verify_password, weakening_reasons,
-    zones_differ,
+    STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES, WebsiteMode, current_zone,
+    hash_password, minute_of_week, minute_of_week_in, pin_zone, random_text, schedule_minutes,
+    settings_weakening, system_zone, today_key, today_key_in, validate_config_at,
+    validate_settings, verify_password, weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -179,6 +179,10 @@ pub struct Daemon {
     pub config_version: u64,
     /// Precomputed `(effective_website_count, effective_app_count)` per block id.
     block_counts: HashMap<String, (usize, usize)>,
+    /// Precomputed 3-week merged schedules per block id.
+    compiled_schedules: HashMap<String, CompiledSchedule>,
+    /// Reusable scratch buffer holding each block's active window during a tick.
+    tick_windows: Vec<Option<(f64, f64)>>,
 }
 
 #[derive(Debug)]
@@ -256,6 +260,12 @@ impl Daemon {
                 )
             })
             .collect();
+        let compiled_schedules = p
+            .blocks
+            .iter()
+            .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
+            .collect();
+        let tick_windows = Vec::with_capacity(p.blocks.len());
         Self {
             p,
             boot_id,
@@ -280,6 +290,8 @@ impl Daemon {
             caps,
             config_version: 1,
             block_counts,
+            compiled_schedules,
+            tick_windows,
         }
     }
 
@@ -294,6 +306,14 @@ impl Daemon {
                 b.config.effective_apps().len(),
             )
         })
+    }
+
+    fn block_window_at(&self, b: &Block, now: f64, mow: f64) -> Option<(f64, f64)> {
+        if let Some(compiled) = self.compiled_schedules.get(&b.id) {
+            b.window_at(now, compiled, mow)
+        } else {
+            b.window(now)
+        }
     }
 
     pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
@@ -329,9 +349,18 @@ impl Daemon {
     pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
         let clock_jumped = self.adjust_for_clock_jump(now, wall_dt, mono_dt);
         self.follow_zone(now);
-        self.advance_blocks(now);
-        let plan = self.build_plan(now);
-        self.emit_warnings(now, clock_jumped);
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        let mut windows = std::mem::take(&mut self.tick_windows);
+        windows.clear();
+        windows.reserve(self.p.blocks.len());
+        for b in &self.p.blocks {
+            windows.push(self.block_window_at(b, now, mow));
+        }
+        self.advance_blocks(now, &windows);
+        let plan = self.build_plan(now, &windows);
+        self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
+        self.tick_windows = windows;
         self.update_stats(now, mono_dt, plan.frozen);
         plan
     }
@@ -347,12 +376,18 @@ impl Daemon {
                 }
             };
             let prev = now - wall_dt;
+            let prev_mow = (skew > 0.0).then(|| minute_of_week(prev));
+            let compiled_schedules = &self.compiled_schedules;
             for b in &mut self.p.blocks {
                 // Schedules follow the wall clock, so a jump forward could
                 // skip the rest of a scheduled window. Keep it running for
                 // the time it had left by turning it into a session.
-                let window = if skew > 0.0 {
-                    b.sched_window(prev)
+                let window = if let Some(mow) = prev_mow {
+                    if let Some(compiled) = compiled_schedules.get(&b.id) {
+                        b.sched_window_at(prev, compiled, mow)
+                    } else {
+                        b.sched_window(prev)
+                    }
                 } else {
                     None
                 };
@@ -417,11 +452,12 @@ impl Daemon {
         false
     }
 
-    fn advance_blocks(&mut self, now: f64) {
+    fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
         let boot = &self.boot_id;
         let cutoff = today_key(now - 8.0 * DAY);
-        for b in &mut self.p.blocks {
-            if let Some((start, _)) = b.window(now) {
+        for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
+            let in_window = window.is_some();
+            if let Some((start, _)) = window {
                 if b.rt.lock_boot_id.is_empty() {
                     b.rt.lock_boot_id = boot.clone();
                     self.dirty = true;
@@ -451,13 +487,14 @@ impl Daemon {
                 self.dirty = true;
             }
             if b.rt.cooldown_unlock_at != 0.0
-                && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW || !b.locked(now, boot))
+                && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+                    || !b.locked_for_window(now, boot, in_window))
             {
                 b.rt.cooldown_unlock_at = 0.0;
                 self.dirty = true;
             }
             if b.rt.session_unlocked_until != 0.0
-                && (b.rt.session_unlocked_until <= now || !b.in_window(now))
+                && (b.rt.session_unlocked_until <= now || !in_window)
             {
                 b.rt.session_unlocked_until = 0.0;
                 self.dirty = true;
@@ -493,21 +530,21 @@ impl Daemon {
         }
     }
 
-    fn build_plan(&mut self, now: f64) -> Arc<Plan> {
+    fn build_plan(&mut self, now: f64, windows: &[Option<(f64, f64)>]) -> Arc<Plan> {
         let mut enforcing_now = HashSet::new();
         let mut locked_now = HashSet::new();
         let mut transitions = Vec::new();
         let mut hardcore_wanted: f64 = 0.0;
         let mut block_tunnels = false;
-        for b in &self.p.blocks {
-            if let Some(until) = b.hardcore_until(now) {
+        for (b, &window) in self.p.blocks.iter().zip(windows) {
+            if let Some(until) = b.hardcore_until_for_window(now, window) {
                 hardcore_wanted = hardcore_wanted.max(until);
                 block_tunnels = true;
             }
-            if b.settings_locked(now, &self.boot_id) {
+            if b.settings_locked_for_window(now, &self.boot_id, window.is_some()) {
                 locked_now.insert(b.id.clone());
             }
-            if b.enforcing(now) {
+            if b.enforcing_for_window(now, window) {
                 enforcing_now.insert(b.id.clone());
                 if !self.was_enforcing.contains(&b.id) {
                     transitions.push((true, b.config.name.clone()));
@@ -574,7 +611,7 @@ impl Daemon {
             } = &mut self.p;
             let mut locked_sites: HashSet<String> = HashSet::new();
             let mut new_locked: Vec<String> = Vec::new();
-            for b in blocks.iter() {
+            for (b, &window) in blocks.iter().zip(windows) {
                 let enforcing = self.was_enforcing.contains(&b.id);
                 let locked = self.was_locked.contains(&b.id);
                 if enforcing {
@@ -596,7 +633,7 @@ impl Daemon {
                 if enforcing || locked {
                     let meta = enforcing.then(|| BlockMeta {
                         block_name: b.config.name.clone(),
-                        unblock_at: b.window(now).map(|(_, end)| end),
+                        unblock_at: window.map(|(_, end)| end),
                         break_available: b.config.allowance_minutes > 0
                             && b.allowance_left(now) >= MIN_BREAK_CHARGE
                             && effective_break_cooldown_until(b, now) == 0.0,
@@ -702,7 +739,14 @@ impl Daemon {
         plan
     }
 
-    fn emit_warnings(&mut self, now: f64, clock_jumped: bool) {
+    fn emit_warnings(
+        &mut self,
+        now: f64,
+        clock_jumped: bool,
+        zone: &TimeZone,
+        mow: f64,
+        windows: &[Option<(f64, f64)>],
+    ) {
         if self.p.settings.warning_minutes.is_empty() {
             self.sent_warnings.clear();
             return;
@@ -717,8 +761,10 @@ impl Daemon {
 
         let leads = self.p.settings.warning_minutes.clone();
         let mut pending: Vec<(String, WarningKind, u32)> = Vec::new();
-        for b in &self.p.blocks {
-            let Some((kind, target)) = next_enforcement_start(b, now) else {
+        for (b, &window) in self.p.blocks.iter().zip(windows) {
+            let compiled = self.compiled_schedules.get(&b.id);
+            let Some((kind, target)) = next_enforcement_start(b, compiled, now, zone, mow, window)
+            else {
                 continue;
             };
             let remaining = target - now;
@@ -989,8 +1035,15 @@ impl Daemon {
         let mut carried = false;
         let old_key = today_key_in(now, old);
         let new_key = today_key(now);
+        let old_mow = minute_of_week_in(now, old);
+        let compiled_schedules = &self.compiled_schedules;
         for b in &mut self.p.blocks {
-            if let Some((start, end)) = b.sched_window_in(now, old)
+            let old_window = if let Some(compiled) = compiled_schedules.get(&b.id) {
+                b.sched_window_at(now, compiled, old_mow)
+            } else {
+                b.sched_window_in(now, old)
+            };
+            if let Some((start, end)) = old_window
                 && end > now
             {
                 if !b.session_active(now) || start < b.rt.session_start {
@@ -1030,23 +1083,34 @@ impl Daemon {
 
     #[cfg(test)]
     pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
-        let window = b.window(now);
-        let session_locked = b.session_locked(now, &self.boot_id);
-        let settings_locked = b.settings_locked(now, &self.boot_id);
+        let mow = minute_of_week_in(now, &current_zone());
+        self.block_status_at(b, now, mow)
+    }
+
+    #[cfg(test)]
+    fn block_status_at(&self, b: &Block, now: f64, mow: f64) -> BlockStatus {
+        let window = self.block_window_at(b, now, mow);
+        let in_window = window.is_some();
+        let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
+        let settings_locked = b.settings_locked_for_window(now, &self.boot_id, in_window);
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
+        let paused = b.paused(now);
+        let pomodoro = b.pomodoro_for_window(now, window);
+        let on_break = paused || pomodoro.is_some_and(|p| p.0);
+        let enforcing = in_window && !on_break;
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
         BlockStatus {
             id: b.id.clone(),
             config: b.config.clone(),
             has_password: !b.password_hash.is_empty(),
-            active: window.is_some(),
-            enforcing: b.enforcing(now),
+            active: in_window,
+            enforcing,
             locked,
             session_locked,
             settings_locked,
-            on_break: b.on_break(now),
-            paused: b.paused(now),
+            on_break,
+            paused,
             session_until: if b.session_active(now) {
                 b.rt.session_until
             } else {
@@ -1054,9 +1118,9 @@ impl Daemon {
             },
             window_start: window.map(|w| w.0),
             window_end: window.map(|w| w.1),
-            pause_until: if b.paused(now) { b.rt.pause_until } else { 0.0 },
+            pause_until: if paused { b.rt.pause_until } else { 0.0 },
             break_cooldown_until: effective_break_cooldown_until(b, now),
-            pomodoro: b.pomodoro(now),
+            pomodoro,
             allowance_left: b.allowance_left(now),
             lock_reason: locked.then_some(b.config.lock),
             protected,
@@ -1074,12 +1138,13 @@ impl Daemon {
             } else {
                 0.0
             },
-            exit_cooldown_until: active_exit_cooldown(b, now),
+            exit_cooldown_until: active_exit_cooldown_for_window(b, now, in_window),
         }
     }
 
     #[cfg(test)]
     pub fn status(&self, now: f64) -> Status {
+        let mow = minute_of_week_in(now, &current_zone());
         Status {
             version: deepwork_core::VERSION.into(),
             now,
@@ -1092,7 +1157,7 @@ impl Daemon {
                 .p
                 .blocks
                 .iter()
-                .map(|b| self.block_status(b, now))
+                .map(|b| self.block_status_at(b, now, mow))
                 .collect(),
             settings: self.p.settings.clone(),
             net: self.net.clone(),
@@ -1105,6 +1170,7 @@ impl Daemon {
 
     fn status_wire(&self, now: f64, known_config_version: Option<u64>) -> StatusWire<'_> {
         let omit_configs = known_config_version == Some(self.config_version);
+        let mow = minute_of_week_in(now, &current_zone());
         StatusWire {
             version: deepwork_core::VERSION,
             now,
@@ -1118,23 +1184,29 @@ impl Daemon {
                 .blocks
                 .iter()
                 .map(|b| {
-                    let window = b.window(now);
-                    let session_locked = b.session_locked(now, &self.boot_id);
-                    let settings_locked = b.settings_locked(now, &self.boot_id);
+                    let window = self.block_window_at(b, now, mow);
+                    let in_window = window.is_some();
+                    let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
+                    let settings_locked =
+                        b.settings_locked_for_window(now, &self.boot_id, in_window);
                     let locked = session_locked || settings_locked;
                     let protected = b.protection_active(now, &self.boot_id);
+                    let paused = b.paused(now);
+                    let pomodoro = b.pomodoro_for_window(now, window);
+                    let on_break = paused || pomodoro.is_some_and(|p| p.0);
+                    let enforcing = in_window && !on_break;
                     let (effective_website_count, effective_app_count) = self.block_counts_for(b);
                     BlockStatusWire {
                         id: &b.id,
                         config: (!omit_configs).then_some(&b.config),
                         has_password: !b.password_hash.is_empty(),
-                        active: window.is_some(),
-                        enforcing: b.enforcing(now),
+                        active: in_window,
+                        enforcing,
                         locked,
                         session_locked,
                         settings_locked,
-                        on_break: b.on_break(now),
-                        paused: b.paused(now),
+                        on_break,
+                        paused,
                         session_until: if b.session_active(now) {
                             b.rt.session_until
                         } else {
@@ -1142,9 +1214,9 @@ impl Daemon {
                         },
                         window_start: window.map(|w| w.0),
                         window_end: window.map(|w| w.1),
-                        pause_until: if b.paused(now) { b.rt.pause_until } else { 0.0 },
+                        pause_until: if paused { b.rt.pause_until } else { 0.0 },
                         break_cooldown_until: effective_break_cooldown_until(b, now),
-                        pomodoro: b.pomodoro(now),
+                        pomodoro,
                         allowance_left: b.allowance_left(now),
                         lock_reason: locked.then_some(b.config.lock),
                         protected,
@@ -1163,7 +1235,7 @@ impl Daemon {
                         } else {
                             0.0
                         },
-                        exit_cooldown_until: active_exit_cooldown(b, now),
+                        exit_cooldown_until: active_exit_cooldown_for_window(b, now, in_window),
                     }
                 })
                 .collect(),
@@ -1538,8 +1610,10 @@ impl Daemon {
             b.config.effective_websites().len(),
             b.config.effective_apps().len(),
         );
+        let compiled = CompiledSchedule::new(&b.config.schedule);
         self.p.blocks.push(b);
         self.block_counts.insert(id.clone(), counts);
+        self.compiled_schedules.insert(id.clone(), compiled);
         self.bump_config_version();
         self.plan_dirty = true;
         Ok(id)
@@ -1636,11 +1710,13 @@ impl Daemon {
             };
         }
         let counts = (new.effective_websites().len(), new.effective_apps().len());
+        let compiled = CompiledSchedule::new(&new.schedule);
         b.config = new;
         if clear_guesses {
             self.p.guesses.remove(id);
         }
         self.block_counts.insert(id.to_string(), counts);
+        self.compiled_schedules.insert(id.to_string(), compiled);
         self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
@@ -1700,6 +1776,7 @@ impl Daemon {
         self.require_exit_cooldown(id, "Deleting", now)?;
         self.p.blocks.retain(|b| b.id != id);
         self.block_counts.remove(id);
+        self.compiled_schedules.remove(id);
         self.challenges.remove(id);
         self.p.guesses.remove(id);
         self.verifying.remove(id);
@@ -2218,15 +2295,26 @@ fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
     }
 }
 
-fn next_enforcement_start(b: &Block, now: f64) -> Option<(WarningKind, f64)> {
-    if b.config.blocks_nothing() || b.enforcing(now) {
+fn next_enforcement_start(
+    b: &Block,
+    compiled: Option<&CompiledSchedule>,
+    now: f64,
+    zone: &TimeZone,
+    mow: f64,
+    window: Option<(f64, f64)>,
+) -> Option<(WarningKind, f64)> {
+    if b.config.blocks_nothing() {
         return None;
     }
-    if let Some((_, window_end)) = b.window(now) {
-        let pause_end = b.paused(now).then_some(b.rt.pause_until);
-        let pomo_end = b
-            .pomodoro(now)
-            .and_then(|(on_break, secs)| on_break.then_some(now + secs));
+    if let Some((_, window_end)) = window {
+        let paused = b.paused(now);
+        let pomo = b.pomodoro_for_window(now, window);
+        let on_break = paused || pomo.is_some_and(|p| p.0);
+        if !on_break {
+            return None;
+        }
+        let pause_end = paused.then_some(b.rt.pause_until);
+        let pomo_end = pomo.and_then(|(in_break, secs)| in_break.then_some(now + secs));
         let mut resume_at = match (pause_end, pomo_end) {
             (Some(a), Some(b)) => a.max(b),
             (Some(a), None) => a,
@@ -2234,7 +2322,7 @@ fn next_enforcement_start(b: &Block, now: f64) -> Option<(WarningKind, f64)> {
             (None, None) => return None,
         };
         if resume_at < window_end
-            && let Some((true, secs)) = b.pomodoro(resume_at)
+            && let Some((true, secs)) = b.pomodoro_for_window(resume_at, window)
             && secs > 0.0
         {
             resume_at += secs;
@@ -2242,13 +2330,19 @@ fn next_enforcement_start(b: &Block, now: f64) -> Option<(WarningKind, f64)> {
         if resume_at < window_end {
             return Some((WarningKind::BreakEnd, resume_at));
         }
-        let next = b.next_sched_start(window_end)?;
+        let next = match compiled {
+            Some(c) => b.next_sched_start_compiled_in(window_end, c, zone)?,
+            None => b.next_sched_start_in(window_end, zone)?,
+        };
         if b.rt.pause_until > next {
             return None;
         }
         return Some((WarningKind::Schedule, next));
     }
-    let next = b.next_sched_start(now)?;
+    let next = match compiled {
+        Some(c) => b.next_sched_start_at(now, c, mow, zone)?,
+        None => b.next_sched_start_in(now, zone)?,
+    };
     if b.rt.pause_until > next {
         return None;
     }
@@ -2304,8 +2398,8 @@ fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {
     parts.join(" · ")
 }
 
-fn active_exit_cooldown(b: &Block, now: f64) -> f64 {
-    if b.in_window(now)
+fn active_exit_cooldown_for_window(b: &Block, now: f64, in_window: bool) -> f64 {
+    if in_window
         && b.rt.exit_cooldown_until > 0.0
         && now <= b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
     {
