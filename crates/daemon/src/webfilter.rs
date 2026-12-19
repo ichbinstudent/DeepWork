@@ -11,13 +11,31 @@ use std::io::{self, Read};
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 
-/// Return the configured blocklist domain matching `host` (either `host`
+/// Active website filtering rules: a deny set plus zero or more allowlists
+/// (all of which must permit a host when non-empty).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WebRules {
+    pub blocked: HashSet<String>,
+    pub allowlists: Vec<HashSet<String>>,
+}
+
+impl WebRules {
+    pub fn is_active(&self) -> bool {
+        !self.blocked.is_empty() || !self.allowlists.is_empty()
+    }
+
+    pub fn is_blocked(&self, host: &str) -> bool {
+        is_blocked_with(host, &self.blocked, &self.allowlists)
+    }
+}
+
+/// Return the configured domain in `domains` matching `host` (either `host`
 /// itself or a parent domain), after normalizing case and trailing dots.
-pub fn matched_domain<'a>(host: &str, blocked: &'a HashSet<String>) -> Option<&'a str> {
+pub fn matched_domain<'a>(host: &str, domains: &'a HashSet<String>) -> Option<&'a str> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut s = host.as_str();
     loop {
-        if let Some(domain) = blocked.get(s) {
+        if let Some(domain) = domains.get(s) {
             return Some(domain.as_str());
         }
         let i = s.find('.')?;
@@ -28,6 +46,21 @@ pub fn matched_domain<'a>(host: &str, blocked: &'a HashSet<String>) -> Option<&'
 /// `example.com` blocks `example.com` and every subdomain.
 pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
     matched_domain(host, blocked).is_some()
+}
+
+/// Whether `host` is denied by `blocked` or excluded by any active allowlist
+/// in `allowlists` (fail-closed intersection across all allowlists).
+pub fn is_blocked_with(
+    host: &str,
+    blocked: &HashSet<String>,
+    allowlists: &[HashSet<String>],
+) -> bool {
+    if matched_domain(host, blocked).is_some() {
+        return true;
+    }
+    allowlists
+        .iter()
+        .any(|allowed| matched_domain(host, allowed).is_none())
 }
 
 // ----------------------------------------------------------------------------- TLS
@@ -161,6 +194,12 @@ pub trait Sites {
 impl Sites for HashSet<String> {
     fn blocked(&self, host: &str) -> bool {
         is_blocked(host, self)
+    }
+}
+
+impl Sites for WebRules {
+    fn blocked(&self, host: &str) -> bool {
+        self.is_blocked(host)
     }
 }
 

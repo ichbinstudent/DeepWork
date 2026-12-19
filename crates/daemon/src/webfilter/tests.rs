@@ -338,3 +338,40 @@ fn requests_must_reach_their_site() {
         Err(Stop::Invalid)
     );
 }
+
+#[test]
+fn webfilter_allowlist_and_intersection_rules() {
+    // Empty allowlist blocks everything.
+    let block_all = WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![HashSet::new()],
+    };
+    assert!(block_all.is_active());
+    assert!(block_all.is_blocked("docs.rs"));
+    assert!(block_all.is_blocked("example.org"));
+
+    // Single allowlist permits listed domains and subdomains, denies everything else.
+    let single = WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![["docs.rs".into(), "rust-lang.org".into()].into()],
+    };
+    assert!(!single.is_blocked("docs.rs"));
+    assert!(!single.is_blocked("api.docs.rs."));
+    assert!(!single.is_blocked("www.rust-lang.org"));
+    assert!(single.is_blocked("notdocs.rs"));
+    assert!(single.is_blocked("reddit.com"));
+
+    // Concurrent allowlists + deny set: fail-closed intersection.
+    let multi = WebRules {
+        blocked: ["ads.docs.rs".into(), "github.com".into()].into(),
+        allowlists: vec![
+            ["docs.rs".into(), "github.com".into()].into(),
+            ["sub.docs.rs".into(), "github.com".into()].into(),
+        ],
+    };
+    assert!(!multi.is_blocked("sub.docs.rs"));
+    assert!(!multi.is_blocked("a.sub.docs.rs"));
+    assert!(multi.is_blocked("docs.rs"), "not in second allowlist");
+    assert!(multi.is_blocked("ads.docs.rs"), "explicitly denied");
+    assert!(multi.is_blocked("github.com"), "deny overrides allowlist");
+}

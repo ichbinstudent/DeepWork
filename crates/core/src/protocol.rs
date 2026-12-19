@@ -205,6 +205,9 @@ pub struct Capabilities {
     pub os: String,
     /// Block websites through the hosts file.
     pub websites: bool,
+    /// Block every website except some ([`crate::model::WebsiteMode::Allow`]),
+    /// via browser policies or the HTTPS filter.
+    pub website_allowlist: bool,
     /// Browser policies (URL blocklists, DNS over HTTPS off).
     pub browser_policies: bool,
     /// Close blocked applications.
@@ -232,6 +235,7 @@ impl Capabilities {
         Capabilities {
             os: os.into(),
             websites: true,
+            website_allowlist: true,
             browser_policies: true,
             apps: true,
             app_allowlist: true,

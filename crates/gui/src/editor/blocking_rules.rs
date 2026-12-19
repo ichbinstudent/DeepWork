@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, MAX_WEBSITES};
+use deepwork_core::model::{AppMode, MAX_WEBSITES, WebsiteMode};
 use deepwork_core::protocol::Capabilities;
 use gtk::{gio, glib};
 
@@ -18,7 +18,7 @@ use crate::util::{
 
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
-    let (total, locked, visible) = {
+    let (total, mode, can_add, can_clear, visible) = {
         let draft = ed.draft.borrow();
         let total = draft.config.websites.len();
         let visible: Vec<_> = draft
@@ -29,13 +29,60 @@ fn render_sites(ed: &Rc<Editor>) {
             .take(MAX_ROWS)
             .map(|site| (site.clone(), draft.removable_site(site)))
             .collect();
-        (total, draft.locked, visible)
+        (
+            total,
+            draft.config.website_mode,
+            draft.can_add_sites(),
+            !draft.locked || draft.original.website_mode == WebsiteMode::Allow,
+            visible,
+        )
     };
+    let caps = ed.ctx.store.capabilities();
+    let (title, description, add_title) = match mode {
+        WebsiteMode::Block => (
+            "Websites",
+            "Blocked in every browser. Subdomains are included.".to_string(),
+            "Add website, e.g. reddit.com",
+        ),
+        WebsiteMode::Allow if caps.website_allowlist && caps.https_filter => (
+            "Allowed websites",
+            "Every other website is blocked while the block is on. Subdomains are included; \
+             websites of filter lists stay blocked."
+                .to_string(),
+            "Allow website, e.g. docs.rs",
+        ),
+        WebsiteMode::Allow if caps.website_allowlist => (
+            "Allowed websites",
+            format!(
+                "Every other website is blocked in supported browsers while the block is on. \
+                 Subdomains are included; websites of filter lists stay blocked. System-wide \
+                 HTTPS filtering isn't available on {}, so other apps aren't filtered.",
+                caps.os
+            ),
+            "Allow website, e.g. docs.rs",
+        ),
+        WebsiteMode::Allow => (
+            "Allowed websites",
+            format!(
+                "Blocking all websites except these isn't available on {} yet. \
+                 Websites of filter lists are still blocked.",
+                caps.os
+            ),
+            "Allow website, e.g. docs.rs",
+        ),
+    };
+    if ed.sites_group.is_sensitive() {
+        ed.sites_group.set_description(Some(&description));
+    }
+    ed.add_site.set_title(add_title);
+    ed.add_site.set_sensitive(can_add);
+    ed.import_sites.set_sensitive(can_add);
     ed.sites_group.set_title(&if total == 0 {
-        "Websites".to_string()
+        title.to_string()
     } else {
-        format!("Websites ({total})")
+        format!("{title} ({total})")
     });
+    ed.exceptions_group.set_visible(mode == WebsiteMode::Block);
     rebuild_listbox(&ed.sites, &[ed.add_site.upcast_ref()], |sites_box| {
         sites_box.set_visible(total > 0);
         for (site, removable) in visible {
@@ -65,7 +112,7 @@ fn render_sites(ed: &Rc<Editor>) {
             more.add_css_class("muted-text");
             sites_box.append(&more);
         }
-        if total > 10 && !locked {
+        if total > 10 && can_clear {
             let clear = adw::ButtonRow::builder()
                 .title("Remove All Websites")
                 .start_icon_name("edit-clear-all-symbolic")
@@ -100,6 +147,63 @@ fn render_sites(ed: &Rc<Editor>) {
             sites_box.append(&clear);
         }
     });
+}
+
+fn render_exceptions(ed: &Rc<Editor>) {
+    const MAX_ROWS: usize = 100;
+    let (total, can_add, visible) = {
+        let draft = ed.draft.borrow();
+        let total = draft.config.website_exceptions.len();
+        let visible: Vec<_> = draft
+            .config
+            .website_exceptions
+            .iter()
+            .rev()
+            .take(MAX_ROWS)
+            .map(|site| (site.clone(), draft.removable_exception(site)))
+            .collect();
+        (total, draft.can_add_exceptions(), visible)
+    };
+    ed.add_exception.set_sensitive(can_add);
+    ed.exceptions_group.set_title(&if total == 0 {
+        "Website exceptions".to_string()
+    } else {
+        format!("Website exceptions ({total})")
+    });
+    rebuild_listbox(
+        &ed.exceptions,
+        &[ed.add_exception.upcast_ref()],
+        |exceptions_box| {
+            exceptions_box.set_visible(total > 0);
+            for (site, removable) in visible {
+                let row = adw::ActionRow::builder().title(site.as_str()).build();
+                set_row_key(&row, &site);
+                row.add_prefix(&decorative_icon("dw-globe-symbolic"));
+                let rm = icon_button_labeled(
+                    "user-trash-symbolic",
+                    "Remove",
+                    &format!("Remove website exception {site}"),
+                );
+                set_control_name(&rm, "remove");
+                rm.set_sensitive(removable);
+                let ed2 = ed.clone();
+                rm.connect_clicked(move |_| {
+                    ed2.draft.borrow_mut().remove_exception(&site);
+                    render_exceptions(&ed2);
+                });
+                row.add_suffix(&rm);
+                exceptions_box.append(&row);
+            }
+            if total > MAX_ROWS {
+                let more = adw::ActionRow::builder()
+                    .title(format!("…and {} more", total - MAX_ROWS))
+                    .build();
+                set_row_key(&more, "__more__");
+                more.add_css_class("muted-text");
+                exceptions_box.append(&more);
+            }
+        },
+    );
 }
 
 fn import_sites(ed: &Rc<Editor>) {
@@ -237,19 +341,49 @@ fn render_apps(ed: &Rc<Editor>) {
     );
 }
 
-pub(super) fn build_website_group(ed: &Rc<Editor>) {
+pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
+    let (mode, locked) = {
+        let draft = ed.draft.borrow();
+        (draft.config.website_mode, draft.locked)
+    };
+    let allow_only = adw::SwitchRow::builder()
+        .title("Block all websites except these")
+        .subtitle(if caps.website_allowlist && caps.https_filter {
+            "Only the websites on the list may be reached".to_string()
+        } else if caps.website_allowlist {
+            format!(
+                "Only the websites on the list may be reached in supported browsers \
+                 (system-wide HTTPS filtering isn't available on {})",
+                caps.os
+            )
+        } else {
+            format!(
+                "Isn't available on {} yet — turn off to block specific websites instead",
+                caps.os
+            )
+        })
+        .active(mode == WebsiteMode::Allow)
+        .sensitive(!locked && (caps.website_allowlist || mode == WebsiteMode::Allow))
+        .visible(caps.website_allowlist || mode == WebsiteMode::Allow)
+        .build();
+    {
+        let ed = ed.clone();
+        allow_only.connect_active_notify(move |row| {
+            let mode = if row.is_active() {
+                WebsiteMode::Allow
+            } else {
+                WebsiteMode::Block
+            };
+            if ed.draft.borrow_mut().set_website_mode(mode) {
+                render_sites(&ed);
+            }
+        });
+    }
+    ed.sites_group.add(&allow_only);
     let add_site = ed.add_site.clone();
     let site_error = FormError::new(&add_site);
     site_error.clear_on_changed(&add_site);
-    let import = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .label("Import…")
-                .icon_name("document-open-symbolic")
-                .build(),
-        )
-        .tooltip_text("Import websites from a text, hosts or adblock list")
-        .build();
+    let import = ed.import_sites.clone();
     import.add_css_class("flat");
     {
         let ed = ed.clone();
@@ -284,7 +418,41 @@ pub(super) fn build_website_group(ed: &Rc<Editor>) {
     ed.sites_group.add(&add_site);
     ed.sites_group.add(site_error.widget());
     ed.sites_group.add(&ed.sites);
+
+    let add_exception = ed.add_exception.clone();
+    let exception_error = FormError::new(&add_exception);
+    exception_error.clear_on_changed(&add_exception);
+    let on_add_exception = {
+        let (ed, exception_error) = (ed.clone(), exception_error.clone());
+        move |row: &adw::EntryRow| {
+            let text = row.text().to_string();
+            if text.trim().is_empty() {
+                return;
+            }
+            let result = ed.draft.borrow_mut().add_exceptions(&text);
+            match result {
+                Ok(_) => {
+                    row.set_text("");
+                    exception_error.clear();
+                    render_exceptions(&ed);
+                }
+                Err(e) => {
+                    exception_error.set(&e);
+                }
+            }
+        }
+    };
+    {
+        let f = on_add_exception.clone();
+        add_exception.connect_apply(move |r| f(r));
+    }
+    add_exception.connect_entry_activated(move |r| on_add_exception(r));
+    ed.exceptions_group.add(&add_exception);
+    ed.exceptions_group.add(exception_error.widget());
+    ed.exceptions_group.add(&ed.exceptions);
+
     render_sites(ed);
+    render_exceptions(ed);
 }
 
 pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {

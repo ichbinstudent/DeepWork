@@ -11,7 +11,7 @@
 //! and add it to [`native`]. Start with [`System`] and [`ProcessTable`];
 //! the rest can stay `None` until it's ready.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,6 +20,7 @@ use deepwork_core::protocol::{Capabilities, NetStatus};
 
 use crate::browser::Layout;
 use crate::procs::Proc;
+use crate::webfilter::WebRules;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -127,8 +128,8 @@ pub trait NetGuard: Send {
     fn supported(&self) -> NetWant;
     /// Called every tick; should be cheap when nothing changed.
     fn apply(&mut self, want: NetWant);
-    /// Domains the web filter refuses (with all their subdomains).
-    fn set_blocked(&mut self, domains: HashSet<String>);
+    /// Website rules (deny set and active allowlists) enforced by the web filter.
+    fn set_blocked(&mut self, rules: WebRules);
     fn status(&self) -> NetStatus;
     /// Return and reset per-domain website block counts since the last drain.
     fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {
@@ -161,10 +162,12 @@ pub struct Platform {
 impl Platform {
     pub fn capabilities(&self) -> Capabilities {
         let net = self.net.as_ref().map(|n| n.supported()).unwrap_or_default();
+        let browser_policies = self.browsers.is_some();
         Capabilities {
             os: self.os.into(),
             websites: self.system.hosts_file().is_some(),
-            browser_policies: self.browsers.is_some(),
+            website_allowlist: browser_policies || net.filter,
+            browser_policies,
             apps: self.processes.is_some(),
             app_allowlist: self.processes.as_ref().is_some_and(|p| p.knows_apps()),
             encrypted_dns: net.doh,
