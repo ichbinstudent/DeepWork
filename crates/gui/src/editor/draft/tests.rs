@@ -88,6 +88,59 @@ fn locked_website_drafts_keep_original_sites_and_reject_invalid_batches() {
 }
 
 #[test]
+fn website_modes_and_exceptions_enforce_lock_rules() {
+    // Unlocked mode switching preserves separate drafts.
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert!(draft.config.websites.is_empty());
+    draft.add_sites("docs.rs").unwrap();
+    assert!(draft.set_website_mode(WebsiteMode::Block));
+    assert_eq!(draft.config.websites, ["reddit.com"]);
+    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert_eq!(draft.config.websites, ["docs.rs"]);
+
+    // Locked Allow mode: cannot switch mode or add allowed websites, can remove them.
+    let mut locked_allow = BlockDraft::new(
+        BlockConfig {
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(!locked_allow.set_website_mode(WebsiteMode::Block));
+    assert!(!locked_allow.can_add_sites());
+    assert!(locked_allow.add_sites("example.org").is_err());
+    assert_eq!(
+        locked_allow.import_sites(vec!["example.org".into()]),
+        (0, 0)
+    );
+    locked_allow.remove_site("docs.rs");
+    assert_eq!(locked_allow.config.websites, ["rust-lang.org"]);
+
+    // Locked Block mode: cannot switch mode or add exceptions, can remove exceptions.
+    let mut locked_block = BlockDraft::new(
+        BlockConfig {
+            website_mode: WebsiteMode::Block,
+            website_exceptions: vec!["linkedin.com".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    assert!(!locked_block.set_website_mode(WebsiteMode::Allow));
+    assert!(!locked_block.can_add_exceptions());
+    assert!(locked_block.add_exceptions("youtube.com").is_err());
+    locked_block.remove_exception("linkedin.com");
+    assert!(locked_block.config.website_exceptions.is_empty());
+}
+
+#[test]
 fn schedule_range_editor_validates_and_normalizes_ranges() {
     let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert!(draft.add_schedule_ranges(&[], 540, 1020).is_err());
@@ -278,37 +331,38 @@ fn import_sites_handles_max_websites_overflow_and_duplicates() {
 fn dirty_state_tracks_config_fields_and_pending_inputs() {
     let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert!(!draft.is_config_dirty());
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
-    // Whitespace-only pending site/app text is clean, while any password text is dirty.
-    assert!(!draft.is_dirty("   ", "\t\n", ""));
-    assert!(draft.is_dirty("reddit.com", "", ""));
-    assert!(draft.is_dirty("", "steam", ""));
-    assert!(draft.is_dirty("", "", "secret"));
-    assert!(draft.is_dirty("", "", " "));
+    // Whitespace-only pending site/exception/app text is clean, while any password text is dirty.
+    assert!(!draft.is_dirty("   ", " \t ", "\t\n", ""));
+    assert!(draft.is_dirty("reddit.com", "", "", ""));
+    assert!(draft.is_dirty("", "linkedin.com", "", ""));
+    assert!(draft.is_dirty("", "", "steam", ""));
+    assert!(draft.is_dirty("", "", "", "secret"));
+    assert!(draft.is_dirty("", "", "", " "));
 
     // Editing and reverting a scalar config field toggles dirty state accurately.
     let orig_name = draft.original.name.clone();
     draft.config.name = "Deep Focus".into();
     assert!(draft.is_config_dirty());
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.config.name = orig_name;
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     draft.config.color = "purple".into();
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.config.color = draft.original.color.clone();
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     draft.config.schedule_enabled = true;
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.config.schedule_enabled = false;
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     draft.config.lists.push("social".into());
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.config.lists.clear();
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 }
 
 #[test]
@@ -322,37 +376,49 @@ fn dirty_state_tracks_website_app_and_schedule_mutations() {
         },
         false,
     );
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     // Website add & remove back to original.
     draft.add_sites("reddit.com").unwrap();
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.remove_site("reddit.com");
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     // Website clear.
     draft.clear_sites();
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.add_sites("example.com").unwrap();
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Website mode switch & switch back restores original sites.
+    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.set_website_mode(WebsiteMode::Block));
+    assert!(!draft.is_dirty("", "", "", ""));
+
+    // Website exception add & remove back to original.
+    draft.add_exceptions("linkedin.com").unwrap();
+    assert!(draft.is_dirty("", "", "", ""));
+    draft.remove_exception("linkedin.com");
+    assert!(!draft.is_dirty("", "", "", ""));
 
     // App add & remove back to original.
     draft.add_apps(&["discord".into()]).unwrap();
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.remove_app("discord");
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     // App mode switch & switch back restores original apps.
     assert!(draft.set_app_mode(AppMode::Allow));
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     assert!(draft.set_app_mode(AppMode::Block));
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 
     // Schedule add & remove back to original.
     draft.add_schedule_ranges(&[1], 540, 720).unwrap();
-    assert!(draft.is_dirty("", "", ""));
+    assert!(draft.is_dirty("", "", "", ""));
     draft.remove_schedule_range([1440 + 540, 1440 + 720]);
-    assert!(!draft.is_dirty("", "", ""));
+    assert!(!draft.is_dirty("", "", "", ""));
 }
 
 #[test]
@@ -369,7 +435,7 @@ fn from_baseline_preserves_unsaved_edits_after_unlock() {
     edited.schedule.push([1440 + 540, 1440 + 720]);
 
     let mut unlocked = BlockDraft::from_baseline(original.clone(), edited, false);
-    assert!(unlocked.is_dirty("", "", ""));
+    assert!(unlocked.is_dirty("", "", "", ""));
     assert!(!unlocked.locked);
     assert!(unlocked.removable_site("locked.com"));
     assert!(unlocked.removable_site("added.com"));
@@ -377,12 +443,13 @@ fn from_baseline_preserves_unsaved_edits_after_unlock() {
     // Unlocked draft can now remove previously locked items.
     unlocked.remove_site("locked.com");
     assert_eq!(unlocked.config.websites, ["added.com"]);
-    assert!(unlocked.is_dirty("", "", ""));
+    assert!(unlocked.is_dirty("", "", "", ""));
 
     // Clean baseline with no edits stays clean.
     let clean = BlockDraft::from_baseline(original.clone(), original, false);
-    assert!(!clean.is_dirty("", "", ""));
-    assert!(clean.is_dirty("pending.com", "", ""));
+    assert!(!clean.is_dirty("", "", "", ""));
+    assert!(clean.is_dirty("pending.com", "", "", ""));
+    assert!(clean.is_dirty("", "pending-exc.com", "", ""));
 }
 
 #[test]

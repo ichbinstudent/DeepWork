@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind};
+use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind, WebsiteMode};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
@@ -24,7 +24,8 @@ mod blocking_rules;
 mod draft;
 
 use blocking_rules::{
-    build_app_group, build_website_group, commit_pending_app, commit_pending_site,
+    build_app_group, build_website_group, commit_pending_app, commit_pending_exception,
+    commit_pending_site,
 };
 use draft::{BlockDraft, RangeLockState, per_day_schedule_ranges};
 
@@ -121,13 +122,18 @@ struct Editor {
     id: Option<String>,
     draft: RefCell<BlockDraft>,
     sites: gtk::ListBox,
+    exceptions: gtk::ListBox,
     apps: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
+    exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
     add_site: adw::EntryRow,
+    import_sites: gtk::Button,
+    add_exception: adw::EntryRow,
     add_app: adw::EntryRow,
     password: adw::PasswordEntryRow,
     site_error: FormError,
+    exception_error: FormError,
     app_error: FormError,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
@@ -141,6 +147,7 @@ impl Editor {
     fn is_dirty(&self) -> bool {
         self.draft.borrow().is_dirty(
             self.add_site.text().as_str(),
+            self.add_exception.text().as_str(),
             self.add_app.text().as_str(),
             self.password.text().as_str(),
         )
@@ -150,6 +157,7 @@ impl Editor {
 struct PreservedDraft {
     config: BlockConfig,
     add_site: String,
+    add_exception: String,
     add_app: String,
     password: String,
 }
@@ -312,6 +320,10 @@ fn open_with_draft(
         .title("Add website, e.g. reddit.com")
         .show_apply_button(true)
         .build();
+    let add_exception = adw::EntryRow::builder()
+        .title("Add exception, e.g. linkedin.com")
+        .show_apply_button(true)
+        .build();
     let add_app = adw::EntryRow::builder().show_apply_button(true).build();
     let password = adw::PasswordEntryRow::builder()
         .title(if has_password {
@@ -322,10 +334,12 @@ fn open_with_draft(
         .build();
     if let Some(p) = &preserved {
         add_site.set_text(&p.add_site);
+        add_exception.set_text(&p.add_exception);
         add_app.set_text(&p.add_app);
         password.set_text(&p.password);
     }
     let site_error = FormError::new(&add_site);
+    let exception_error = FormError::new(&add_exception);
     let app_error = FormError::new(&add_app);
     let ed = Rc::new(Editor {
         ctx: ctx.clone(),
@@ -336,6 +350,7 @@ fn open_with_draft(
             locked,
         )),
         sites: boxed_list(),
+        exceptions: boxed_list(),
         apps: boxed_list(),
         lists: boxed_list(),
         lists_group: group(
@@ -346,11 +361,27 @@ fn open_with_draft(
             "Websites",
             "Blocked in every browser. Subdomains are included.",
         ),
+        exceptions_group: group(
+            "Website exceptions",
+            "Domains excluded from this block's filter lists. Subdomains are included; \
+             hardcore blocks still block VPNs.",
+        ),
         apps_group: group("Applications", ""),
         add_site,
+        import_sites: gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .label("Import…")
+                    .icon_name("document-open-symbolic")
+                    .build(),
+            )
+            .tooltip_text("Import websites from a text, hosts or adblock list")
+            .build(),
+        add_exception,
         add_app,
         password,
         site_error,
+        exception_error,
         app_error,
         choose_app: gtk::Button::builder()
             .child(
@@ -374,7 +405,12 @@ fn open_with_draft(
     // Features the service can't provide on this OS.
     let caps = ctx.store.capabilities();
     for (group, ok, what) in [
-        (&ed.sites_group, caps.websites, "Blocking websites"),
+        (
+            &ed.sites_group,
+            caps.websites || caps.website_allowlist,
+            "Blocking websites",
+        ),
+        (&ed.exceptions_group, caps.websites, "Website exceptions"),
         (&ed.apps_group, caps.apps, "Blocking applications"),
     ] {
         if !ok {
@@ -384,10 +420,18 @@ fn open_with_draft(
     }
 
     let page_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let locked_hint = match cfg.app_mode {
-        AppMode::Block => "You can add lists, websites, apps and times, but not remove anything.",
-        AppMode::Allow => {
+    let locked_hint = match (cfg.website_mode, cfg.app_mode) {
+        (WebsiteMode::Block, AppMode::Block) => {
+            "You can add lists, websites, apps and times, but not remove anything."
+        }
+        (WebsiteMode::Block, AppMode::Allow) => {
             "You can add lists, websites and times, or remove allowed apps, but not weaken the block."
+        }
+        (WebsiteMode::Allow, AppMode::Block) => {
+            "You can add lists, apps and times, or remove allowed websites, but not weaken the block."
+        }
+        (WebsiteMode::Allow, AppMode::Allow) => {
+            "You can add lists and times, or remove allowed websites or apps, but not weaken the block."
         }
     };
     let banner = adw::Banner::new(&match existing {
@@ -412,6 +456,7 @@ fn open_with_draft(
                 let preserved = PreservedDraft {
                     config: ed2.draft.borrow().config.clone(),
                     add_site: ed2.add_site.text().to_string(),
+                    add_exception: ed2.add_exception.text().to_string(),
                     add_app: ed2.add_app.text().to_string(),
                     password: ed2.password.text().to_string(),
                 };
@@ -506,8 +551,9 @@ fn open_with_draft(
     ed.lists_group.add(&ed.lists);
     prefs.add(&ed.lists_group);
 
-    build_website_group(&ed);
+    build_website_group(&ed, &caps);
     prefs.add(&ed.sites_group);
+    prefs.add(&ed.exceptions_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
 
@@ -1322,6 +1368,10 @@ fn open_with_draft(
         save.connect_clicked(move |btn| {
             if !commit_pending_site(&ed) {
                 ed.add_site.grab_focus();
+                return;
+            }
+            if !commit_pending_exception(&ed) {
+                ed.add_exception.grab_focus();
                 return;
             }
             if !commit_pending_app(&ed) {

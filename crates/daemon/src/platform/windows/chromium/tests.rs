@@ -26,7 +26,7 @@ fn registry_policies_round_trip() {
     key.write_list("URLBlocklist", &["example.net".into()])
         .unwrap();
     let s = store(&root, &dir);
-    s.apply(&domains(&["reddit.com"])).unwrap();
+    s.apply(&domains(&["reddit.com"]), None).unwrap();
     assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
     assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
     assert_eq!(
@@ -34,12 +34,12 @@ fn registry_policies_round_trip() {
         ["example.net", "reddit.com"]
     );
     // A second block keeps the original entries, not the first block's.
-    s.apply(&domains(&["youtube.com"])).unwrap();
+    s.apply(&domains(&["youtube.com"]), None).unwrap();
     assert_eq!(
         key.read_list("URLBlocklist").unwrap(),
         ["example.net", "youtube.com"]
     );
-    s.apply(&[]).unwrap();
+    s.apply(&[], None).unwrap();
     assert_eq!(
         key.get("DnsOverHttpsMode"),
         Some(Saved::Sz("automatic".into()))
@@ -52,19 +52,19 @@ fn registry_policies_round_trip() {
     // A browser without policies: everything we created goes away.
     let root2 = format!("{root}-new");
     let s = store(&root2, &dir);
-    s.apply(&domains(&["reddit.com"])).unwrap();
+    s.apply(&domains(&["reddit.com"]), None).unwrap();
     assert!(Key::open(hkcu, &format!(r"{root2}\Google\Chrome"), false).is_some());
-    s.apply(&[]).unwrap();
+    s.apply(&[], None).unwrap();
     assert!(Key::open(hkcu, &root2, false).is_none());
 
     // Policies somebody else set meanwhile stay where they are.
-    s.apply(&domains(&["reddit.com"])).unwrap();
+    s.apply(&domains(&["reddit.com"]), None).unwrap();
     let chrome2 = format!(r"{root2}\Google\Chrome");
     Key::open(hkcu, &chrome2, true)
         .unwrap()
         .set_sz("HomepageLocation", "https://example.org")
         .unwrap();
-    s.apply(&[]).unwrap();
+    s.apply(&[], None).unwrap();
     let kept = Key::open(hkcu, &chrome2, false).expect("key with foreign values kept");
     assert_eq!(
         kept.get("HomepageLocation"),
@@ -132,32 +132,32 @@ fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
     let s = store(&root, &dir);
 
     // Restoring when nothing was written is a no-op.
-    assert!(!s.write(&[]).unwrap());
+    assert!(!s.write(&[], None).unwrap());
 
     // First write populates registry and returns true.
-    assert!(s.write(&domains(&["reddit.com"])).unwrap());
+    assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
     // Repeated write with identical domains is skipped and returns false.
     let key = Key::open(hkcu, &chrome, true).unwrap();
     key.write_list("URLBlocklist", &["sentinel.example".into()])
         .unwrap();
-    assert!(!s.write(&domains(&["reddit.com"])).unwrap());
+    assert!(!s.write(&domains(&["reddit.com"]), None).unwrap());
     // Sentinel remains untouched because cached values matched and write was skipped.
     assert_eq!(key.read_list("URLBlocklist").unwrap(), ["sentinel.example"]);
 
     // Changing domains writes the updated list and returns true.
-    assert!(s.write(&domains(&["youtube.com"])).unwrap());
+    assert!(s.write(&domains(&["youtube.com"]), None).unwrap());
     assert_eq!(key.read_list("URLBlocklist").unwrap(), ["youtube.com"]);
     drop(key);
 
     // Restore returns true, cleans up keys and backup, and resets cache.
-    assert!(s.write(&[]).unwrap());
+    assert!(s.write(&[], None).unwrap());
     assert!(!s.backup.exists());
     assert!(Key::open(hkcu, &root, false).is_none());
-    assert!(!s.write(&[]).unwrap());
+    assert!(!s.write(&[], None).unwrap());
 
     // Re-applying after restore writes again cleanly.
-    assert!(s.write(&domains(&["reddit.com"])).unwrap());
-    assert!(s.write(&[]).unwrap());
+    assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
+    assert!(s.write(&[], None).unwrap());
 
     // SAFETY: valid path.
     unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
