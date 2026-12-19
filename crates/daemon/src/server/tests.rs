@@ -116,7 +116,10 @@ fn refuses_strangers_and_huge_requests() {
     // Not permitted: one refusal, without waiting for a request.
     let mut out = Vec::new();
     handle_conn(std::io::empty(), &mut out, daemon.clone(), None, false);
-    assert!(String::from_utf8_lossy(&out).contains("not allowed"));
+    let resp: Response = serde_json::from_slice(&out).unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Unauthorized));
+    assert!(resp.error.as_deref().unwrap_or("").contains("not allowed"));
 
     let mut out = Vec::new();
     let huge = vec![b'x'; MAX_REQUEST + 10];
