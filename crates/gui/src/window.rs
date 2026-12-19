@@ -666,7 +666,12 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
-                crate::dialogs::choose_app(&ctx2, &installed, |_| {});
+                crate::dialogs::choose_app(
+                    &ctx2,
+                    &installed,
+                    deepwork_core::model::AppMode::Block,
+                    |_| {},
+                );
             }
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})

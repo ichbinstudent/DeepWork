@@ -576,6 +576,61 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Canonical root-owned file resolves to itself.
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert_eq!(
+        resolve_linux_allow_path(root_bin_str).unwrap(),
+        root_bin_str
+    );
+
+    // Symlink to a root-owned file resolves to the canonical target.
+    let dir = std::env::temp_dir().join(format!("deepwork-resolve-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let link = dir.join("sh-link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&root_bin, &link).unwrap();
+    assert_eq!(
+        resolve_linux_allow_path(link.to_str().unwrap()).unwrap(),
+        root_bin_str
+    );
+
+    // Rejects missing paths, relative names, and directories.
+    assert!(resolve_linux_allow_path("/usr/bin/deepwork-definitely-missing-bin").is_err());
+    assert!(resolve_linux_allow_path("firefox").is_err());
+    assert!(resolve_linux_allow_path("./sh").is_err());
+    assert!(resolve_linux_allow_path("/usr/bin").is_err());
+
+    // Rejects non-root files and symlinks to non-root files (when test runs unprivileged).
+    let user_file = dir.join("user-bin");
+    std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
+    let user_canonical = std::fs::canonicalize(&user_file).unwrap();
+    if std::fs::metadata(&user_canonical).unwrap().uid() != 0 {
+        let err = resolve_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+        let user_link = dir.join("user-link");
+        let _ = std::fs::remove_file(&user_link);
+        std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
+        let err = resolve_linux_allow_path(user_link.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
     assert_eq!(BlockConfig::default().lock, LockKind::Random);

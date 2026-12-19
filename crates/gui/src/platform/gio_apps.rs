@@ -14,6 +14,7 @@ pub struct CachedApp {
     pub name: String,
     pub icon: Option<String>,
     pub rules: Vec<String>,
+    pub allow_path: Option<String>,
     pub detail: String,
 }
 
@@ -26,20 +27,23 @@ impl CachedApp {
                 .as_deref()
                 .and_then(|s| gio::Icon::for_string(s).ok()),
             rules: self.rules.clone(),
+            allow_path: self.allow_path.clone(),
             detail: self.detail.clone(),
         }
     }
 }
 
-/// The installed apps as `Send`-safe records, with the block rules `rules_for`
-/// gives each one.
-pub fn installed_raw(rules_for: impl Fn(&gio::AppInfo) -> Vec<String>) -> Vec<CachedApp> {
+/// The installed apps as `Send`-safe records, with the block rules and optional
+/// allow-only path `rules_for` gives each one.
+pub fn installed_raw(
+    rules_for: impl Fn(&gio::AppInfo) -> (Vec<String>, Option<String>),
+) -> Vec<CachedApp> {
     let mut by_id = BTreeMap::new();
     for info in gio::AppInfo::all() {
         if !info.should_show() {
             continue;
         }
-        let rules = rules_for(&info);
+        let (rules, allow_path) = rules_for(&info);
         if rules.is_empty()
             || rules
                 .iter()
@@ -57,14 +61,18 @@ pub fn installed_raw(rules_for: impl Fn(&gio::AppInfo) -> Vec<String>) -> Vec<Ca
             name,
             icon,
             rules,
+            allow_path,
         });
     }
     by_id.into_values().collect()
 }
 
-/// The installed apps, with the block rules `rules_for` gives each one.
+/// The installed apps, with the block rules and optional allow-only path
+/// `rules_for` gives each one.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
-pub fn installed(rules_for: impl Fn(&gio::AppInfo) -> Vec<String>) -> Vec<AppEntry> {
+pub fn installed(
+    rules_for: impl Fn(&gio::AppInfo) -> (Vec<String>, Option<String>),
+) -> Vec<AppEntry> {
     installed_raw(rules_for)
         .iter()
         .map(CachedApp::to_entry)
