@@ -17,6 +17,8 @@ pub struct AppEntry {
     pub icon: Option<gio::Icon>,
     /// Rules to add to a block for this app.
     pub rules: Vec<String>,
+    /// Canonical root-owned executable path for Linux allow-only mode, if available.
+    pub allow_path: Option<String>,
     pub detail: String,
 }
 
@@ -66,7 +68,26 @@ pub fn describe_rule(rule: &str, installed: &[AppEntry]) -> (String, Option<gio:
     }
     installed
         .iter()
-        .find(|a| a.rules.iter().any(|r| r.eq_ignore_ascii_case(rule)))
+        .find(|a| {
+            a.rules.iter().any(|r| r.eq_ignore_ascii_case(rule))
+                || a.allow_path.as_deref() == Some(rule)
+        })
         .map(|a| (a.name.clone(), a.icon.clone()))
         .unwrap_or_else(|| (rule.to_string(), None))
+}
+
+/// Friendly name for a built-in filter list app rule, preferring any matching
+/// installed app's display name and falling back to the list's human-readable
+/// label.
+pub fn describe_list_app(app: &deepwork_core::lists::AppRule, installed: &[AppEntry]) -> String {
+    if let Some(entry) = installed
+        .iter()
+        .find(|a| a.rules.iter().any(|r| r.eq_ignore_ascii_case(app.rule)))
+    {
+        return entry.name.clone();
+    }
+    if let Some(label) = app.label {
+        return label.to_string();
+    }
+    describe_rule(app.rule, installed).0
 }

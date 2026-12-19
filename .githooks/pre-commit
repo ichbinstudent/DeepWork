@@ -1,0 +1,120 @@
+#!/bin/sh
+# Pre-commit hook mirroring .github/workflows/ci.yml checks without Python or
+# external hook managers. Enable once per clone with:
+#   git config core.hooksPath .githooks
+
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+# 1. Rust formatting (matches ci.yml check job)
+if ! cargo fmt --all --check; then
+    echo "pre-commit: formatting check failed." >&2
+    echo "pre-commit: run 'cargo fmt --all' and re-stage your changes." >&2
+    exit 1
+fi
+
+# 2. Strict Clippy (full workspace when GTK4 >= 4.14 and libadwaita >= 1.7 are
+#    available; otherwise portable crates with a clear warning).
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'; then
+    if ! cargo clippy --workspace --all-targets --locked -- -D warnings; then
+        echo "pre-commit: workspace clippy failed." >&2
+        echo "pre-commit: fix the warnings and rerun 'cargo clippy --workspace --all-targets --locked -- -D warnings'." >&2
+        exit 1
+    fi
+else
+    echo "pre-commit: warning: GTK4 (>= 4.14) / libadwaita-1 (>= 1.7) dev libraries not found via pkg-config; skipping GUI crate 'deepwork' and running portable clippy." >&2
+    if ! cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings; then
+        echo "pre-commit: portable clippy failed." >&2
+        echo "pre-commit: fix the warnings and rerun 'cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings'." >&2
+        exit 1
+    fi
+fi
+
+# 3. PowerShell script ASCII-only check (and AST parse when pwsh is installed)
+staged_ps1=$(git diff --cached --name-only --diff-filter=ACMR -- '.github/scripts/*.ps1')
+if [ -n "$staged_ps1" ]; then
+    ps1_bad=0
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        non_ascii=$(git show ":$file" | LC_ALL=C tr -d '\000-\177' | wc -c)
+        if [ "$non_ascii" -gt 0 ]; then
+            echo "pre-commit: $file: contains non-ASCII bytes; use ASCII only (Windows PowerShell 5.1 misreads UTF-8 without a BOM)." >&2
+            ps1_bad=1
+        fi
+    done <<EOF
+$staged_ps1
+EOF
+
+    if command -v pwsh >/dev/null 2>&1; then
+        tmp_ps1=$(mktemp)
+        trap 'rm -f "$tmp_ps1"' EXIT HUP INT TERM
+        while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            git show ":$file" > "$tmp_ps1"
+            if ! pwsh -NoProfile -Command '
+                param($Path, $DisplayName)
+                $errors = $null
+                [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors) | Out-Null
+                if ($errors -and $errors.Count -gt 0) {
+                    foreach ($e in $errors) {
+                        [Console]::Error.WriteLine("${DisplayName}:$($e.Extent.StartLineNumber): $($e.Message)")
+                    }
+                    exit 1
+                }
+            ' -- "$tmp_ps1" "$file"; then
+                ps1_bad=1
+            fi
+        done <<EOF
+$staged_ps1
+EOF
+        rm -f "$tmp_ps1"
+        trap - EXIT HUP INT TERM
+    else
+        echo "pre-commit: warning: 'pwsh' not installed; skipping PowerShell AST syntax check for staged .github/scripts/*.ps1 files (ASCII check still ran)." >&2
+    fi
+
+    if [ "$ps1_bad" -ne 0 ]; then
+        echo "pre-commit: PowerShell script validation failed." >&2
+        exit 1
+    fi
+fi
+
+# 4. Linux desktop metadata validators when data/*.desktop or data/*.metainfo.xml are staged
+staged_desktop=$(git diff --cached --name-only --diff-filter=ACMR -- 'data/*.desktop')
+if [ -n "$staged_desktop" ]; then
+    if command -v desktop-file-validate >/dev/null 2>&1; then
+        if ! desktop-file-validate data/*.desktop; then
+            echo "pre-commit: desktop-file-validate failed. Fix data/*.desktop and rerun 'desktop-file-validate data/*.desktop'." >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: 'desktop-file-validate' not installed; skipping validation of data/*.desktop." >&2
+    fi
+fi
+
+staged_metainfo=$(git diff --cached --name-only --diff-filter=ACMR -- 'data/*.metainfo.xml')
+if [ -n "$staged_metainfo" ]; then
+    if command -v appstreamcli >/dev/null 2>&1; then
+        if ! appstreamcli validate --no-net data/*.metainfo.xml; then
+            echo "pre-commit: appstreamcli validation failed. Fix data/*.metainfo.xml and rerun 'appstreamcli validate --no-net data/*.metainfo.xml'." >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: 'appstreamcli' not installed; skipping validation of data/*.metainfo.xml." >&2
+    fi
+fi
+
+# 5. Dependency policy check when Cargo manifests, Cargo.lock, or deny.toml are staged
+staged_deps=$(git diff --cached --name-only --diff-filter=ACMR -- Cargo.toml Cargo.lock deny.toml 'crates/*/Cargo.toml')
+if [ -n "$staged_deps" ]; then
+    if cargo deny --version >/dev/null 2>&1; then
+        if ! cargo deny check advisories licenses sources bans; then
+            echo "pre-commit: cargo-deny failed. Fix dependency issues and rerun 'cargo deny check advisories licenses sources bans'." >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: 'cargo-deny' not installed; skipping 'cargo deny check advisories licenses sources bans'." >&2
+    fi
+fi

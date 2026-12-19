@@ -5,14 +5,16 @@
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`:
 
 1. Checks that the tag matches the version in `Cargo.toml`.
-2. Builds the Linux programs on Debian 13 (the oldest supported system) and packages them:
-   `.deb`, `.rpm`, the `.tar.gz` with `install.sh`, and the debug information.
+2. Builds the Linux programs on Debian 13 (the oldest supported system), packages them into
+   `.deb`, `.rpm`, the `.tar.gz` with `install.sh`, and the debug information, and validates the
+   desktop entries (`desktop-file-validate`), AppStream metadata (`appstreamcli validate --no-net`),
+   and `.deb` package (`lintian`) before uploading artifacts.
 3. Builds the Windows app natively for x64 and ARM64 (MSYS2), the service and `deepworkctl`
    (MSVC), stamps version information and manifests into them, and builds one installer per
    architecture, plus the debug symbols.
-4. Tests the exact files to be published: the `.deb` on Debian 13, the `.rpm` on Fedora 42, and
-   each installer on a Windows runner of its architecture (install, block, update with a locked
-   block, refused uninstall, uninstall).
+4. Tests and lints the exact files to be published: the `.deb` on Debian 13, the `.rpm` on
+   Fedora 42 (including `rpmlint`), and each installer on a Windows runner of its architecture
+   (install, block, update with a locked block, refused uninstall, uninstall).
 5. Writes `SHA256SUMS`, signed build provenance (once the repository is public), and a **draft**
    release with this version's section of `CHANGELOG.md`. The debug symbols (for reading crash
    reports) aren't published: they stay with the workflow run as the `debug-symbols-vX.Y.Z`

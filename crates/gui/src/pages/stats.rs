@@ -8,15 +8,20 @@ use adw::prelude::*;
 use deepwork_core::DAY_NAMES;
 use deepwork_core::model::{DAY, today_key};
 use deepwork_core::protocol::Stats;
+use gtk::gio;
 
 use crate::a11y;
-use crate::backup;
+use crate::apps;
 use crate::util::{
     icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
 };
 use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
+
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 struct Tile {
     value: gtk::Label,
@@ -27,8 +32,67 @@ fn tile(label: &str) -> (gtk::Box, Tile) {
     (b, Tile { value })
 }
 
+fn tile_with_subtitle(label: &str, subtitle: &str) -> (gtk::Box, Tile) {
+    let (b, value) = a11y::stat_tile_with_subtitle(label, subtitle);
+    (b, Tile { value })
+}
+
 fn day_key(offset: i64, now: f64) -> String {
     today_key(now - offset as f64 * DAY)
+}
+
+/// Format a `"YYYY-MM-DD"` key as a compact calendar date (e.g. `"Dec 5"`).
+pub(crate) fn format_compact_date(date_key: &str) -> String {
+    let mut parts = date_key.split('-');
+    let (_year, month, day) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d)) => (y, m, d),
+        _ => return date_key.to_string(),
+    };
+    let Ok(m) = month.parse::<usize>() else {
+        return date_key.to_string();
+    };
+    let Ok(d) = day.parse::<u32>() else {
+        return date_key.to_string();
+    };
+    let Some(month_name) = m.checked_sub(1).and_then(|i| MONTH_NAMES.get(i)) else {
+        return date_key.to_string();
+    };
+    format!("{month_name} {d}")
+}
+
+/// Format a full human-readable date for bar hover callouts (e.g. `"Wed, Dec 16"` or `"Today, Dec 16"`).
+pub(crate) fn format_full_date(weekday: &str, date_key: &str, is_today: bool) -> String {
+    let compact = format_compact_date(date_key);
+    if is_today {
+        format!("Today, {compact}")
+    } else {
+        format!("{weekday}, {compact}")
+    }
+}
+
+/// Build the 14 daily focus bars matching the 14-day bar chart order
+/// (oldest day first, ending with `"Today"`).
+pub(crate) fn build_focus_bars(stats: &Stats, now: f64) -> Vec<Bar> {
+    (0..14)
+        .rev()
+        .map(|i| {
+            let ts = now - i as f64 * DAY;
+            let key = today_key(ts);
+            let wd = deepwork_core::model::minute_of_week(ts) as usize / 1440;
+            let weekday = DAY_NAMES[wd.min(6)];
+            let focus_seconds = stats.get(&key).map(|d| d.focus_seconds).unwrap_or(0.0);
+            Bar {
+                label: if i == 0 {
+                    "Today".into()
+                } else {
+                    format_compact_date(&key)
+                },
+                date: format_full_date(weekday, &key, i == 0),
+                value: focus_seconds / 3600.0,
+                highlight: i == 0,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +100,7 @@ pub(crate) struct FocusTableRow {
     pub day_label: String,
     pub date_key: String,
     pub duration: String,
+    pub blocked_websites: u32,
 }
 
 /// Build the 14 daily focus rows matching the 14-day bar chart order
@@ -47,7 +112,9 @@ pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableR
             let ts = now - i as f64 * DAY;
             let key = today_key(ts);
             let wd = deepwork_core::model::minute_of_week(ts) as usize / 1440;
-            let focus_seconds = stats.get(&key).map(|d| d.focus_seconds).unwrap_or(0.0);
+            let day = stats.get(&key);
+            let focus_seconds = day.map(|d| d.focus_seconds).unwrap_or(0.0);
+            let blocked_websites = day.map(|d| d.blocked_websites).unwrap_or(0);
             FocusTableRow {
                 day_label: if i == 0 {
                     "Today".into()
@@ -56,48 +123,163 @@ pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableR
                 },
                 date_key: key,
                 duration: short_duration(focus_seconds),
+                blocked_websites,
             }
         })
         .collect()
 }
 
+pub(crate) fn format_table_row_value(row: &FocusTableRow, show_websites: bool) -> String {
+    if show_websites {
+        format!(
+            "{} · {} blocked",
+            row.duration,
+            plural(row.blocked_websites as usize, "site", "sites")
+        )
+    } else {
+        row.duration.clone()
+    }
+}
+
+pub(crate) fn top_blocked_websites(stats: &Stats, now: f64, limit: usize) -> Vec<(String, u32)> {
+    let mut sites: BTreeMap<String, u32> = BTreeMap::new();
+    for i in 0..30 {
+        if let Some(day) = stats.get(&day_key(i, now)) {
+            for (domain, &count) in &day.websites {
+                let entry = sites.entry(domain.clone()).or_default();
+                *entry = entry.saturating_add(count);
+            }
+        }
+    }
+    let mut sites: Vec<_> = sites.into_iter().collect();
+    sites.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    sites.truncate(limit);
+    sites
+}
+
+pub(crate) fn format_stats_json(stats: &Stats) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(stats)
+}
+
+fn export_stats(ctx: &Rc<Ctx>) {
+    let json_filter = gtk::FileFilter::new();
+    json_filter.set_name(Some("JSON files"));
+    json_filter.add_mime_type("application/json");
+    json_filter.add_pattern("*.json");
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&json_filter);
+    filters.append(&all);
+
+    let default_name = format!("deepwork-stats-{}.json", today_key(deepwork_core::now()));
+    let dialog = gtk::FileDialog::builder()
+        .title("Export Statistics")
+        .initial_name(&default_name)
+        .modal(true)
+        .filters(&filters)
+        .build();
+
+    let win = ctx.window.clone();
+    let ctx = ctx.clone();
+    dialog.save(Some(&win), gio::Cancellable::NONE, move |res| {
+        let file = match res {
+            Ok(file) => file,
+            Err(e) => {
+                if e.matches(gtk::DialogError::Dismissed) {
+                    return;
+                }
+                let msg = format!("Couldn't open export dialog: {e}");
+                ctx.toast(&msg);
+                ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                return;
+            }
+        };
+
+        let store = ctx.store.clone();
+        let ctx = ctx.clone();
+        store.fetch_stats(400, move |stats_res| {
+            let stats = match stats_res {
+                Ok(stats) => stats,
+                Err(e) => {
+                    let msg = format!("Couldn't load statistics for export: {e}");
+                    ctx.toast(&msg);
+                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    return;
+                }
+            };
+            let json = match format_stats_json(&stats) {
+                Ok(json) => json,
+                Err(e) => {
+                    let msg = format!("Couldn't format statistics JSON: {e}");
+                    ctx.toast(&msg);
+                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    return;
+                }
+            };
+            match file.replace_contents(
+                json.as_bytes(),
+                None,
+                false,
+                gio::FileCreateFlags::REPLACE_DESTINATION,
+                gio::Cancellable::NONE,
+            ) {
+                Ok(_) => {
+                    let name = file
+                        .basename()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| default_name.clone());
+                    let msg = format!("Exported statistics to {name}");
+                    ctx.toast(&msg);
+                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                }
+                Err(e) => {
+                    let msg = format!("Couldn't save statistics: {e}");
+                    ctx.toast(&msg);
+                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                }
+            }
+        });
+    });
+}
+
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
-    let refresh = icon_button_labeled("view-refresh-symbolic", "Refresh", "Refresh statistics");
-    let export_json = icon_button_labeled(
+    let export = icon_button_labeled(
         "document-save-symbolic",
-        "Export JSON",
-        "Export statistics and configuration as JSON",
+        "Export",
+        "Export statistics as JSON",
     );
-    {
-        let ctx = ctx.clone();
-        export_json.connect_clicked(move |_| {
-            backup::export_dialog(&ctx, true, "deepwork-stats-backup.json");
-        });
-    }
+    let refresh = icon_button_labeled("view-refresh-symbolic", "Refresh", "Refresh statistics");
     header.pack_end(&refresh);
-    header.pack_end(&export_json);
+    header.pack_end(&export);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
 
-    // Four tiles in a row; two rows of two when the window is narrow.
-    let tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
+    // Focus tiles on the first row, weekly blocking tiles on the second.
+    let tiles = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let focus_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
     let (t1, today) = tile("FOCUSED TODAY");
     let (t2, week) = tile("LAST 7 DAYS");
-    let (t3, streak) = tile("DAY STREAK");
-    let (t4, blocked) = tile("STOPPED THIS WEEK");
-    for pair in [[t1, t2], [t3, t4]] {
-        let row = gtk::Box::builder().spacing(12).homogeneous(true).build();
-        for t in pair {
-            row.append(&t);
-        }
-        tiles.append(&row);
+    let (t3, streak) = tile_with_subtitle("DAY STREAK", "10m+ daily focus");
+    for t in [t1, t2, t3] {
+        focus_tiles.append(&t);
     }
-    ctx.narrow.add_setter(
-        &tiles,
-        "orientation",
-        Some(&gtk::Orientation::Vertical.to_value()),
-    );
+    let blocked_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
+    let (t4, blocked_apps) = tile("APPS STOPPED (7D)");
+    let (t5, blocked_websites) = tile("WEBSITES BLOCKED (7D)");
+    blocked_tiles.append(&t4);
+    blocked_tiles.append(&t5);
+    tiles.append(&focus_tiles);
+    tiles.append(&blocked_tiles);
+    for row in [&focus_tiles, &blocked_tiles] {
+        ctx.narrow.add_setter(
+            row,
+            "orientation",
+            Some(&gtk::Orientation::Vertical.to_value()),
+        );
+    }
     content.append(&tiles);
 
     let chart = BarChart::new();
@@ -128,6 +310,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     chart_card.append(&table_expander);
     content.append(&chart_card);
 
+    let top_websites = adw::PreferencesGroup::builder()
+        .title("Most blocked websites")
+        .description("Times a blocked website was stopped in the last 30 days")
+        .build();
+    let top_websites_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    top_websites_list.add_css_class("boxed-list");
+    top_websites.add(&top_websites_list);
+    content.append(&top_websites);
+
     let top = adw::PreferencesGroup::builder()
         .title("Most blocked apps")
         .description("Times an app was closed in the last 30 days")
@@ -139,13 +332,25 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     top.add(&top_list);
     content.append(&top);
 
+    let installed: Rc<RefCell<Vec<apps::AppEntry>>> = Rc::default();
     let sig = Rc::new(RefCell::new(String::new()));
-    let update = {
+    let update: Rc<dyn Fn()> = {
         let ctx = ctx.clone();
         let refresh = refresh.clone();
-        move || {
+        let installed = installed.clone();
+        let sig = sig.clone();
+        let top = top.clone();
+        let top_list = top_list.clone();
+        let t5 = t5.clone();
+        Rc::new(move || {
             let stats: Stats = ctx.store.stats();
-            let s = signature(&stats);
+            let https_filter = ctx.store.capabilities().https_filter;
+            let installed_ref = installed.borrow();
+            let s = format!(
+                "{https_filter}:{}:{}",
+                signature(&stats),
+                installed_ref.len()
+            );
             if *sig.borrow() == s {
                 return;
             }
@@ -159,13 +364,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let last7: Vec<_> = (0..7).map(|i| get(&day_key(i, now))).collect();
             week.value
                 .set_label(&short_duration(last7.iter().map(|d| d.focus_seconds).sum()));
-            blocked.value.set_label(
+            blocked_apps.value.set_label(
                 &last7
                     .iter()
                     .map(|d| d.blocked_apps)
                     .sum::<u32>()
                     .to_string(),
             );
+            t5.set_visible(https_filter);
+            if https_filter {
+                blocked_websites.value.set_label(
+                    &last7
+                        .iter()
+                        .map(|d| d.blocked_websites)
+                        .sum::<u32>()
+                        .to_string(),
+                );
+            }
             // Streak: consecutive days with at least 10 minutes of focus (today counts if reached).
             let mut n = 0;
             for i in 0..365 {
@@ -178,23 +393,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             streak.value.set_label(&n.to_string());
 
-            let bars = (0..14)
-                .rev()
-                .map(|i| {
-                    let ts = now - i as f64 * DAY;
-                    let wd = deepwork_core::model::minute_of_week(ts) as usize / 1440;
-                    Bar {
-                        label: if i == 0 {
-                            "Today".into()
-                        } else {
-                            DAY_NAMES[wd.min(6)].into()
-                        },
-                        value: get(&day_key(i, now)).focus_seconds / 3600.0,
-                        highlight: i == 0,
-                    }
-                })
-                .collect();
-            chart.set(bars);
+            chart.set(build_focus_bars(&stats, now));
 
             rebuild_listbox(
                 &table_list,
@@ -206,31 +405,28 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             .subtitle(gtk::glib::markup_escape_text(&row_data.date_key).as_str())
                             .build();
                         set_row_key(&row, &row_data.date_key);
-                        let duration = gtk::Label::builder()
-                            .label(&row_data.duration)
+                        let value = gtk::Label::builder()
+                            .label(format_table_row_value(&row_data, https_filter))
                             .valign(gtk::Align::Center)
                             .css_classes(["numeric", "dim-label"])
                             .build();
-                        row.add_suffix(&duration);
+                        row.add_suffix(&value);
                         list.append(&row);
                     }
                 },
             );
 
-            let mut apps: BTreeMap<String, u32> = BTreeMap::new();
-            for i in 0..30 {
-                for (app, n) in get(&day_key(i, now)).apps {
-                    *apps.entry(app).or_default() += n;
-                }
-            }
-            let mut apps: Vec<_> = apps.into_iter().collect();
-            apps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-            rebuild_listbox(&top_list, &[refresh.upcast_ref()], |list| {
-                for (app, n) in apps.iter().take(8) {
+            let websites = if https_filter {
+                top_blocked_websites(&stats, now, 8)
+            } else {
+                Vec::new()
+            };
+            rebuild_listbox(&top_websites_list, &[refresh.upcast_ref()], |list| {
+                for (domain, n) in &websites {
                     let row = adw::ActionRow::builder()
-                        .title(gtk::glib::markup_escape_text(app).as_str())
+                        .title(gtk::glib::markup_escape_text(domain).as_str())
                         .build();
-                    set_row_key(&row, app);
+                    set_row_key(&row, domain);
                     row.add_suffix(&a11y::labeled_pill(
                         &n.to_string(),
                         "",
@@ -238,24 +434,100 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     ));
                     list.append(&row);
                 }
-                top.set_visible(!apps.is_empty());
+                top_websites.set_visible(https_filter && !websites.is_empty());
             });
-        }
+
+            let mut top_apps: BTreeMap<String, u32> = BTreeMap::new();
+            for i in 0..30 {
+                for (app, n) in get(&day_key(i, now)).apps {
+                    *top_apps.entry(app).or_default() += n;
+                }
+            }
+            let mut top_apps: Vec<_> = top_apps.into_iter().collect();
+            top_apps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+            rebuild_listbox(&top_list, &[refresh.upcast_ref()], |list| {
+                for (app, n) in top_apps.iter().take(8) {
+                    let (name, icon) = apps::describe_rule(app, &installed_ref);
+                    let row = adw::ActionRow::builder()
+                        .title(gtk::glib::markup_escape_text(&name).as_str())
+                        .build();
+                    set_row_key(&row, app);
+                    if name != *app {
+                        row.set_subtitle(&gtk::glib::markup_escape_text(app));
+                    }
+                    let img = match icon {
+                        Some(i) => gtk::Image::from_gicon(&i),
+                        None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
+                    };
+                    img.set_pixel_size(24);
+                    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+                    row.add_prefix(&img);
+                    row.add_suffix(&a11y::labeled_pill(
+                        &n.to_string(),
+                        "",
+                        &format!("Blocked {}", plural(*n as usize, "time", "times")),
+                    ));
+                    list.append(&row);
+                }
+                top.set_visible(!top_apps.is_empty());
+            });
+        })
     };
     update();
-    ctx.store.subscribe_ui(update);
+    {
+        let update = update.clone();
+        ctx.store.subscribe_ui(move || update());
+    }
+    // Discover installed apps off the GTK main thread so "Most blocked apps"
+    // resolves friendly names and icons without stalling UI rendering.
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let scanned = apps::scan_installed();
+            let _ = tx.send_blocking(scanned);
+        });
+        let top_weak = top_list.downgrade();
+        let installed = installed.clone();
+        let sig = sig.clone();
+        let update = update.clone();
+        gtk::glib::spawn_future_local(async move {
+            let Ok(scanned) = rx.recv().await else {
+                return;
+            };
+            if top_weak.upgrade().is_none() {
+                return;
+            }
+            let resolved = apps::resolve_installed(scanned);
+            *installed.borrow_mut() = resolved;
+            sig.borrow_mut().clear();
+            update();
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        export.connect_clicked(move |_| export_stats(&ctx));
+    }
     {
         let ctx = ctx.clone();
         refresh.connect_clicked(move |btn| {
             btn.set_sensitive(false);
             let btn = btn.clone();
             let ctx2 = ctx.clone();
-            ctx.store.refresh_stats_then(move || {
+            ctx.store.refresh_stats_then(move |res| {
                 btn.set_sensitive(true);
-                ctx2.announce(
-                    "Statistics refreshed.",
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                );
+                match res {
+                    Ok(()) => {
+                        ctx2.announce(
+                            "Statistics refreshed.",
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("Could not refresh statistics: {e}");
+                        ctx2.toast(&msg);
+                        ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    }
+                }
             });
         });
     }
@@ -323,5 +595,126 @@ mod tests {
         assert_eq!(rows[13].day_label, "Today");
         assert_eq!(rows[13].date_key, day_key(0, SAMPLE_NOW));
         assert_eq!(rows[13].duration, "10m");
+    }
+
+    #[test]
+    fn compact_and_full_date_formatting() {
+        assert_eq!(format_compact_date("2026-12-05"), "Dec 5");
+        assert_eq!(format_compact_date("2026-01-16"), "Jan 16");
+        assert_eq!(format_compact_date("invalid"), "invalid");
+        assert_eq!(format_full_date("Wed", "2026-12-16", false), "Wed, Dec 16");
+        assert_eq!(format_full_date("Wed", "2026-12-16", true), "Today, Dec 16");
+    }
+
+    #[test]
+    fn focus_bars_have_14_distinct_labels_and_full_dates() {
+        let mut stats = Stats::new();
+        stats.insert(day_key(0, SAMPLE_NOW), day_with_focus(3600.0));
+        let bars = build_focus_bars(&stats, SAMPLE_NOW);
+        assert_eq!(bars.len(), 14);
+        assert_eq!(bars[13].label, "Today");
+        assert!(bars[13].highlight);
+        assert!(bars[13].date.starts_with("Today, "));
+        let unique: std::collections::BTreeSet<&str> =
+            bars.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(unique.len(), 14, "all 14 X-axis labels must be distinct");
+        assert!(bars.iter().all(|b| !b.date.is_empty()));
+    }
+
+    #[test]
+    fn focus_table_row_formatting_with_and_without_websites() {
+        let mut stats = Stats::new();
+        stats.insert(
+            day_key(0, SAMPLE_NOW),
+            DayStats {
+                focus_seconds: 5400.0,
+                blocked_websites: 1,
+                ..Default::default()
+            },
+        );
+        stats.insert(
+            day_key(1, SAMPLE_NOW),
+            DayStats {
+                focus_seconds: 1800.0,
+                blocked_websites: 12,
+                ..Default::default()
+            },
+        );
+
+        let rows = build_focus_table_rows(&stats, SAMPLE_NOW);
+        assert_eq!(rows[13].blocked_websites, 1);
+        assert_eq!(rows[12].blocked_websites, 12);
+        assert_eq!(rows[11].blocked_websites, 0);
+
+        assert_eq!(format_table_row_value(&rows[13], false), "1h 30m");
+        assert_eq!(
+            format_table_row_value(&rows[13], true),
+            "1h 30m · 1 site blocked"
+        );
+        assert_eq!(
+            format_table_row_value(&rows[12], true),
+            "30m · 12 sites blocked"
+        );
+        assert_eq!(
+            format_table_row_value(&rows[11], true),
+            "0m · 0 sites blocked"
+        );
+    }
+
+    #[test]
+    fn top_blocked_websites_aggregates_last_30_days_and_sorts() {
+        let mut stats = Stats::new();
+        stats.insert(
+            day_key(0, SAMPLE_NOW),
+            DayStats {
+                websites: BTreeMap::from([("reddit.com".into(), 4), ("youtube.com".into(), 2)]),
+                ..Default::default()
+            },
+        );
+        stats.insert(
+            day_key(15, SAMPLE_NOW),
+            DayStats {
+                websites: BTreeMap::from([("youtube.com".into(), 7), ("x.com".into(), 4)]),
+                ..Default::default()
+            },
+        );
+        // Outside 30-day window: must be ignored.
+        stats.insert(
+            day_key(31, SAMPLE_NOW),
+            DayStats {
+                websites: BTreeMap::from([("old.example".into(), 99)]),
+                ..Default::default()
+            },
+        );
+
+        let top = top_blocked_websites(&stats, SAMPLE_NOW, 8);
+        assert_eq!(
+            top,
+            vec![
+                ("youtube.com".into(), 9),
+                ("reddit.com".into(), 4),
+                ("x.com".into(), 4),
+            ]
+        );
+        assert_eq!(top_blocked_websites(&stats, SAMPLE_NOW, 2).len(), 2);
+    }
+
+    #[test]
+    fn format_stats_json_produces_valid_pretty_json() {
+        let mut stats = Stats::new();
+        stats.insert(
+            day_key(0, SAMPLE_NOW),
+            DayStats {
+                focus_seconds: 1200.0,
+                blocked_apps: 2,
+                apps: BTreeMap::from([("steam".into(), 2)]),
+                blocked_websites: 5,
+                websites: BTreeMap::from([("reddit.com".into(), 5)]),
+            },
+        );
+        let json = format_stats_json(&stats).unwrap();
+        assert!(json.contains('\n'), "export JSON should be pretty-printed");
+        let parsed: Stats = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, stats);
     }
 }

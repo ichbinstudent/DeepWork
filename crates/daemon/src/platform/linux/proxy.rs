@@ -17,7 +17,7 @@
 mod owner;
 mod sites;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{
@@ -29,11 +29,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
+use deepwork_core::doh::DOH_HOSTS;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use self::sites::{Names, ip_literal, is_name, local_network};
 use super::netfilter::FilterPorts;
-use crate::webfilter::{HttpGate, Sites, Stop, WebRules, block_page, read_client_hello};
+use crate::webfilter::{
+    HttpGate, Sites, Stop, WebRules, block_page, matched_domain, read_client_hello,
+};
 
 /// Mark set on the proxy's own outgoing connections so the firewall never
 /// redirects them back to the proxy.
@@ -55,6 +58,8 @@ enum Kind {
 struct Shared {
     rules: RwLock<Arc<WebRules>>,
     refused: AtomicU64,
+    /// Per-domain counts of matched blocklist refusals since the last drain.
+    blocked_counts: Mutex<BTreeMap<String, u32>>,
     /// Our own listening ports (connections to them aren't relayed).
     ports: Vec<u16>,
     /// Connections being handled, and how many may be: in all, and per user
@@ -85,6 +90,7 @@ impl Shared {
         Shared {
             rules: RwLock::new(Arc::new(WebRules::default())),
             refused: AtomicU64::new(0),
+            blocked_counts: Mutex::new(BTreeMap::new()),
             ports,
             slots: Mutex::new(Slots::default()),
             max,
@@ -97,6 +103,38 @@ impl Shared {
 
     fn rules(&self) -> Arc<WebRules> {
         self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn record_blocked(&self, domain: &str) {
+        if DOH_HOSTS.contains(&domain) {
+            return;
+        }
+        let mut counts = self
+            .blocked_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(domain.to_string()).or_default();
+        *entry = entry.saturating_add(1);
+    }
+
+    fn record_blocked_host(&self, host: &str, rules: &WebRules) {
+        if let Some(domain) = matched_domain(host, &rules.blocked) {
+            self.record_blocked(domain);
+        } else {
+            let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+            if is_name(&normalized) {
+                self.record_blocked(&normalized);
+            }
+        }
+    }
+
+    fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
+        std::mem::take(
+            &mut *self
+                .blocked_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// Connections one user may have: most, but never all, so others can
@@ -258,6 +296,10 @@ impl Proxy {
     pub fn refused(&self) -> u64 {
         self.shared.refused.load(Ordering::Relaxed)
     }
+
+    pub fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
+        self.shared.drain_blocked_counts()
+    }
 }
 
 /// One of the [`Shared::max`] connections, optionally bound to a user;
@@ -407,10 +449,15 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 refuse(&client, shared, None);
                 return Ok(());
             }
-            let Some(host) = info.sni.filter(|h| !rules.is_blocked(h)) else {
+            let Some(host) = info.sni else {
                 refuse(&client, shared, None);
                 return Ok(());
             };
+            if rules.is_blocked(&host) {
+                shared.record_blocked_host(&host, &rules);
+                refuse(&client, shared, None);
+                return Ok(());
+            }
             if !shared.leads_to(&host, dst.ip(), false) {
                 refuse(&client, shared, None);
                 return Ok(());
@@ -430,9 +477,11 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 if n == 0 {
                     return Ok(());
                 }
-                match gate.feed(&buf[..n], &Route::new(shared, dst.ip()), &mut out) {
+                let route = Route::new(shared, dst.ip());
+                match gate.feed(&buf[..n], &route, &mut out) {
                     Ok(()) => {}
                     Err(Stop::Blocked(host)) => {
+                        shared.record_blocked_host(&host, &route.rules);
                         refuse(&client, shared, Some(&host));
                         return Ok(());
                     }
@@ -536,24 +585,29 @@ fn pump_http(
     let mut out = Vec::new();
     loop {
         out.clear();
-        let result = if gate.awaiting_upgrade() {
+        let (result, rules) = if gate.awaiting_upgrade() {
             let switched = upgrade
                 .as_ref()
                 .and_then(|rx| rx.recv_timeout(IDLE).ok())
                 .ok_or(io::ErrorKind::TimedOut)?;
-            gate.upgrade_answered(switched, &Route::new(shared, dst), &mut out)
+            let route = Route::new(shared, dst);
+            let r = gate.upgrade_answered(switched, &route, &mut out);
+            (r, route.rules)
         } else {
             let n = read_some(client, &mut buf, activity)?;
             if n == 0 {
                 return Ok(());
             }
-            gate.feed(&buf[..n], &Route::new(shared, dst), &mut out)
+            let route = Route::new(shared, dst);
+            let r = gate.feed(&buf[..n], &route, &mut out);
+            (r, route.rules)
         };
         (&*upstream).write_all(&out)?;
         if let Err(stop) = result {
             // The client retries on a new connection, where it gets the
             // block page.
-            if let Stop::Blocked(_) = stop {
+            if let Stop::Blocked(host) = stop {
+                shared.record_blocked_host(&host, &rules);
                 shared.refused.fetch_add(1, Ordering::Relaxed);
             }
             return Err(io::ErrorKind::PermissionDenied.into());
