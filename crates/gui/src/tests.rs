@@ -6,8 +6,8 @@ use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    TrayStartDecision, build_notification, event_urgency, notification_id, notification_priority,
-    toast_message, tray_start_decision,
+    TrayStartDecision, build_notification, event_urgency, notification_default_action,
+    notification_id, notification_priority, toast_message, tray_start_decision,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -32,6 +32,7 @@ fn event_urgency_allowlist_and_levels() {
 
     for kind in [
         "app_blocked",
+        "site_blocked",
         "block_started",
         "block_ended",
         "block_warning",
@@ -61,7 +62,7 @@ fn block_warning_events_use_distinct_notification_ids() {
 }
 
 #[test]
-fn notification_id_is_unique_for_lifecycle_and_shared_for_app_blocked() {
+fn notification_id_is_unique_for_lifecycle_and_shared_for_blocked_events() {
     assert_eq!(
         notification_id(&event(1, "block_started")),
         "deepwork-block_started-1"
@@ -90,6 +91,32 @@ fn notification_id_is_unique_for_lifecycle_and_shared_for_app_blocked() {
         notification_id(&event(11, "app_blocked")),
         "deepwork-app_blocked"
     );
+    assert_eq!(
+        notification_id(&event(12, "site_blocked")),
+        "deepwork-site_blocked"
+    );
+    assert_eq!(
+        notification_id(&event(13, "site_blocked")),
+        "deepwork-site_blocked"
+    );
+}
+
+#[test]
+fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
+    let ev = event(1, "site_blocked");
+    assert_eq!(event_urgency(&ev.kind), Some(NotificationUrgency::Info));
+    assert_eq!(notification_id(&ev), "deepwork-site_blocked");
+    assert_eq!(notification_default_action(&ev.kind), "app.open-focus");
+    assert_eq!(notification_default_action("app_blocked"), "app.show");
+    assert_eq!(notification_default_action("block_started"), "app.show");
+
+    // Constructing the gio::Notification with the default action succeeds headlessly.
+    let _notification = build_notification(
+        &ev.title,
+        &ev.body,
+        NotificationUrgency::Info,
+        notification_default_action(&ev.kind),
+    );
 }
 
 #[test]
@@ -107,9 +134,14 @@ fn notification_priority_and_build() {
         gio::NotificationPriority::High
     );
     // Verify constructing gio::Notification with default action & priority works headlessly.
-    let _ = build_notification("Title", "Body", NotificationUrgency::Info);
-    let _ = build_notification("Hardcore", "Recovery window", NotificationUrgency::Warning);
-    let _ = build_notification("DeepWork", "Error", NotificationUrgency::Error);
+    let _ = build_notification("Title", "Body", NotificationUrgency::Info, "app.show");
+    let _ = build_notification(
+        "Hardcore",
+        "Recovery window",
+        NotificationUrgency::Warning,
+        "app.show",
+    );
+    let _ = build_notification("DeepWork", "Error", NotificationUrgency::Error, "app.show");
 }
 
 #[test]
