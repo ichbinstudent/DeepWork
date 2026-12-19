@@ -205,6 +205,18 @@ fn render_exceptions(ed: &Rc<Editor>) {
     );
 }
 
+pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
+    let mut msg = format!("Imported {}", plural(added, "website", "websites"));
+    if over_limit > 0 {
+        msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
+    }
+    if skipped > 0 {
+        msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
+    }
+    msg.push_str(". Save to apply.");
+    msg
+}
+
 fn import_sites(ed: &Rc<Editor>) {
     let lists_filter = gtk::FileFilter::new();
     lists_filter.set_name(Some("Domain lists"));
@@ -231,20 +243,19 @@ fn import_sites(ed: &Rc<Editor>) {
             let Ok(file) = res else { return };
             let bytes = match file.load_contents(gio::Cancellable::NONE) {
                 Ok((bytes, _)) => bytes,
-                Err(e) => return ed.ctx.toast(&format!("Couldn't read the file: {e}")),
+                Err(e) => {
+                    ed.site_status.clear();
+                    ed.site_error
+                        .set_for(&ed.import_sites, &format!("Couldn't read the file: {e}"));
+                    return;
+                }
             };
             let (domains, skipped) = lists::parse_domain_list(&String::from_utf8_lossy(&bytes));
             let added = ed.draft.borrow_mut().import_sites(domains);
             render_sites(&ed);
-            let mut msg = format!("Imported {}", plural(added.0, "website", "websites"));
-            if added.1 > 0 {
-                msg.push_str(&format!(", {} over the limit of {MAX_WEBSITES}", added.1));
-            }
-            if skipped > 0 {
-                msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
-            }
-            msg.push_str(". Save to apply.");
-            ed.ctx.toast(&msg);
+            ed.site_error.clear();
+            let msg = format_import_summary(added.0, added.1, skipped);
+            ed.site_status.set(&msg);
         },
     );
 }
@@ -353,7 +364,7 @@ pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
             true
         }
         Err(e) => {
-            ed.site_error.set(&e);
+            ed.site_error.set_for(&ed.add_site, &e);
             false
         }
     }
@@ -477,6 +488,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     }
     ed.sites_group.add(&add_site);
     ed.sites_group.add(ed.site_error.widget());
+    ed.sites_group.add(ed.site_status.widget());
     ed.sites_group.add(&ed.sites);
 
     let add_exception = ed.add_exception.clone();
