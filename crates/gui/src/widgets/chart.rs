@@ -1,6 +1,6 @@
 //! A small bar chart of focus hours per day.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -12,16 +12,21 @@ use crate::theme::{
 use crate::util::{plural, short_duration};
 
 use super::{
-    a11y, accent, connect_theme_redraw, measure_text, on_font_change, rounded_rect,
-    set_source_alpha, set_source_opaque, text,
+    a11y, accent, clamp_callout_rect, connect_theme_redraw, draw_callout, measure_text,
+    on_font_change, rounded_rect, set_source_alpha, set_source_opaque, text,
 };
 
 const LABEL_SCALE: f64 = 7.5 / 11.0;
+const CALLOUT_SCALE: f64 = 8.0 / 11.0;
+const CALLOUT_PAD_X: f64 = 8.0;
+const CALLOUT_PAD_Y: f64 = 4.0;
 const MIN_PLOT_HEIGHT: f64 = 188.0;
 
 #[derive(Clone, Default)]
 pub struct Bar {
     pub label: String,
+    /// Full human-readable date for hover callouts (falls back to `label` if empty).
+    pub date: String,
     pub value: f64,
     pub highlight: bool,
 }
@@ -30,6 +35,8 @@ pub struct Bar {
 pub struct BarChart {
     pub area: gtk::DrawingArea,
     data: Rc<RefCell<Vec<Bar>>>,
+    hovered: Rc<Cell<Option<usize>>>,
+    metrics: Rc<Cell<ChartMetrics>>,
 }
 
 /// Build a concise screen-reader summary of the chart's bars, including total
@@ -85,24 +92,119 @@ pub fn summarize_bars(bars: &[Bar]) -> String {
     )
 }
 
-fn nice_max(v: f64) -> f64 {
-    for step in [0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0] {
-        if v <= step {
-            return step;
+/// Minute-aligned Y-axis scale with 4 equal intervals (5 ticks: `0..=4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct YAxisScale {
+    /// Interval between consecutive Y-axis ticks, in minutes.
+    pub step_minutes: u32,
+}
+
+impl YAxisScale {
+    /// Choose a clean minute or integer-hour step so 4 intervals cover `peak_hours`.
+    pub fn from_peak_hours(peak_hours: f64) -> Self {
+        let peak_minutes = if peak_hours.is_finite() && peak_hours > 0.0 {
+            peak_hours * 60.0
+        } else {
+            0.0
+        };
+        if peak_minutes == 0.0 {
+            // Default empty scale: 0m, 15m, 30m, 45m, 1h.
+            return Self { step_minutes: 15 };
+        }
+        // Candidate steps (in minutes) whose 4x ceiling produces clean minute/hour ticks.
+        const STEPS_MIN: &[u32] = &[5, 10, 15, 30, 60, 120, 180, 240, 360];
+        for &step in STEPS_MIN {
+            if peak_minutes <= (step * 4) as f64 {
+                return Self { step_minutes: step };
+            }
+        }
+        let step_hours = (peak_minutes / 240.0).ceil().max(1.0) as u32;
+        Self {
+            step_minutes: step_hours * 60,
         }
     }
-    v.ceil()
-}
 
-fn format_y_label(v: f64) -> String {
-    if v.fract() == 0.0 {
-        format!("{v:.0}h")
-    } else {
-        format!("{v:.1}h")
+    pub fn max_hours(self) -> f64 {
+        (self.step_minutes * 4) as f64 / 60.0
+    }
+
+    pub fn tick_minutes(self, index: u32) -> u32 {
+        self.step_minutes * index
+    }
+
+    pub fn format_tick(self, index: u32) -> String {
+        let mins = self.tick_minutes(index);
+        if mins == 0 {
+            return if self.step_minutes >= 60 {
+                "0h".into()
+            } else {
+                "0m".into()
+            };
+        }
+        if mins < 60 {
+            format!("{mins}m")
+        } else if mins.is_multiple_of(60) {
+            format!("{}h", mins / 60)
+        } else {
+            format!("{}h {}m", mins / 60, mins % 60)
+        }
     }
 }
 
-#[derive(Clone, Copy)]
+fn peak_hours(bars: &[Bar]) -> f64 {
+    bars.iter()
+        .map(|b| {
+            if b.value.is_finite() {
+                b.value.max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .fold(0.0, f64::max)
+}
+
+pub(crate) fn format_bar_callout(bar: &Bar) -> String {
+    let date = if bar.date.is_empty() {
+        bar.label.as_str()
+    } else {
+        bar.date.as_str()
+    };
+    let secs = if bar.value.is_finite() {
+        bar.value.max(0.0) * 3600.0
+    } else {
+        0.0
+    };
+    format!("{date} · {}", short_duration(secs))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_bar(
+    left: f64,
+    top: f64,
+    bottom: f64,
+    width: f64,
+    height: f64,
+    bar_count: usize,
+    x: f64,
+    y: f64,
+) -> Option<usize> {
+    if bar_count == 0 || width <= left || height <= top + bottom {
+        return None;
+    }
+    let plot_bottom = height - bottom;
+    if x < left || x > width || y < top || y > plot_bottom {
+        return None;
+    }
+    let slot = ((width - left) / bar_count as f64).max(1.0);
+    let idx = ((x - left) / slot).floor() as isize;
+    if idx < 0 {
+        None
+    } else {
+        Some((idx as usize).min(bar_count - 1))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct ChartMetrics {
     left: f64,
     top: f64,
@@ -114,11 +216,11 @@ struct ChartMetrics {
 
 impl ChartMetrics {
     fn measure(area: &gtk::DrawingArea, bars: &[Bar]) -> Self {
-        let max = nice_max(bars.iter().map(|b| b.value).fold(0.0, f64::max).max(0.5));
+        let scale = YAxisScale::from_peak_hours(peak_hours(bars));
         let mut max_y_w = 0.0_f64;
         let mut max_y_h = 0.0_f64;
         for i in 0..=4 {
-            let label = format_y_label(max * i as f64 / 4.0);
+            let label = scale.format_tick(i);
             let (w, h) = measure_text(area, &label, LABEL_SCALE, false);
             max_y_w = max_y_w.max(w);
             max_y_h = max_y_h.max(h);
@@ -160,104 +262,167 @@ impl BarChart {
         connect_theme_redraw(&area);
         a11y::set_description(&area, &summarize_bars(&[]));
         let data: Rc<RefCell<Vec<Bar>>> = Rc::default();
-        let d = data.clone();
-        area.set_draw_func(move |area, cr, w, h| {
-            let bars = d.borrow();
-            if bars.is_empty() {
-                return;
-            }
-            let fg = area.color();
-            let acc = accent();
-            let (w, h) = (w as f64, h as f64);
-            let m = ChartMetrics::measure(area, &bars);
-            let (left, bottom, top) = (m.left, m.bottom, m.top);
-            let plot_h = (h - bottom - top).max(1.0);
-            let max = nice_max(bars.iter().map(|b| b.value).fold(0.0, f64::max).max(0.5));
-
-            // grid lines + y labels
-            for i in 0..=4 {
-                let v = max * i as f64 / 4.0;
-                let y = top + plot_h - plot_h * i as f64 / 4.0;
-                if i == 0 {
-                    set_source_alpha(cr, &fg, BASELINE_ALPHA);
-                    cr.set_dash(&[], 0.0);
-                    cr.set_line_width(1.5);
-                } else {
-                    set_source_alpha(cr, &fg, GRIDLINE_ALPHA);
-                    cr.set_dash(&[3.0, 4.0], 0.0);
-                    cr.set_line_width(1.0);
+        let hovered: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+        let metrics: Rc<Cell<ChartMetrics>> = Rc::new(Cell::new(ChartMetrics::default()));
+        {
+            let d = data.clone();
+            let hov = hovered.clone();
+            let met = metrics.clone();
+            area.set_draw_func(move |area, cr, w, h| {
+                let bars = d.borrow();
+                if bars.is_empty() {
+                    return;
                 }
-                cr.move_to(left, y.round() + 0.5);
-                cr.line_to(w, y.round() + 0.5);
-                let _ = cr.stroke();
-                cr.set_dash(&[], 0.0);
-                set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
-                let label = format_y_label(v);
-                text(
-                    area,
-                    cr,
-                    &label,
-                    left - 8.0,
-                    y - m.y_label_h / 2.0,
-                    1.0,
-                    LABEL_SCALE,
-                    false,
-                );
-            }
+                let fg = area.color();
+                let acc = accent();
+                let (w, h) = (w as f64, h as f64);
+                let m = ChartMetrics::measure(area, &bars);
+                met.set(m);
+                let (left, bottom, top) = (m.left, m.bottom, m.top);
+                let plot_h = (h - bottom - top).max(1.0);
+                let scale = YAxisScale::from_peak_hours(peak_hours(&bars));
+                let max = scale.max_hours();
 
-            let slot = ((w - left) / bars.len() as f64).max(1.0);
-            let bar_w = (slot * 0.56).min(36.0);
-            let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
-            let last_idx = bars.len() - 1;
-            for (i, b) in bars.iter().enumerate() {
-                let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
-                let bh = (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
-                if bh > 0.0 {
-                    let y = top + plot_h - bh;
-                    let radius = 6.0_f64.min(bar_w / 2.0);
-                    set_source_opaque(cr, &acc);
-                    rounded_rect(cr, x, y, bar_w, bh, radius);
-                    let _ = cr.fill();
-                    if b.highlight && bar_w > 2.0 && bh > 2.0 {
-                        set_source_alpha(cr, &fg, BAR_HIGHLIGHT_BORDER_ALPHA);
-                        cr.set_line_width(2.0);
-                        rounded_rect(
-                            cr,
-                            x + 1.0,
-                            y + 1.0,
-                            bar_w - 2.0,
-                            bh - 2.0,
-                            (radius - 1.0).max(0.0),
-                        );
-                        let _ = cr.stroke();
+                // grid lines + y labels
+                for i in 0..=4 {
+                    let y = top + plot_h - plot_h * i as f64 / 4.0;
+                    if i == 0 {
+                        set_source_alpha(cr, &fg, BASELINE_ALPHA);
+                        cr.set_dash(&[], 0.0);
+                        cr.set_line_width(1.5);
+                    } else {
+                        set_source_alpha(cr, &fg, GRIDLINE_ALPHA);
+                        cr.set_dash(&[3.0, 4.0], 0.0);
+                        cr.set_line_width(1.0);
                     }
-                }
-                if (last_idx - i).is_multiple_of(step) {
-                    set_source_alpha(
-                        cr,
-                        &fg,
-                        if b.highlight {
-                            CAIRO_LABEL_HIGHLIGHT_ALPHA
-                        } else {
-                            CAIRO_LABEL_ALPHA
-                        },
-                    );
-                    let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, b.highlight);
-                    let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
+                    cr.move_to(left, y.round() + 0.5);
+                    cr.line_to(w, y.round() + 0.5);
+                    let _ = cr.stroke();
+                    cr.set_dash(&[], 0.0);
+                    set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
+                    let label = scale.format_tick(i);
                     text(
                         area,
                         cr,
-                        &b.label,
-                        cx,
-                        top + plot_h + 6.0,
-                        0.5,
+                        &label,
+                        left - 8.0,
+                        y - m.y_label_h / 2.0,
+                        1.0,
                         LABEL_SCALE,
-                        b.highlight,
+                        false,
                     );
                 }
-            }
-        });
-        let chart = Self { area, data };
+
+                let slot = ((w - left) / bars.len() as f64).max(1.0);
+                let bar_w = (slot * 0.56).min(36.0);
+                let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
+                let last_idx = bars.len() - 1;
+                let hovered_idx = hov.get().filter(|&idx| idx < bars.len());
+
+                // Subtle column highlight behind the hovered bar so even 0m days give clear feedback.
+                if let Some(hi) = hovered_idx {
+                    let col_x = left + slot * hi as f64;
+                    set_source_alpha(cr, &fg, 0.08);
+                    rounded_rect(cr, col_x + 1.0, top, (slot - 2.0).max(1.0), plot_h, 6.0);
+                    let _ = cr.fill();
+                }
+
+                let mut hovered_anchor: Option<(f64, f64)> = None;
+                for (i, b) in bars.iter().enumerate() {
+                    let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
+                    let bh = (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
+                    let is_hovered = hovered_idx == Some(i);
+                    if is_hovered {
+                        hovered_anchor = Some((x + bar_w / 2.0, top + plot_h - bh));
+                    }
+                    if bh > 0.0 {
+                        let y = top + plot_h - bh;
+                        let radius = 6.0_f64.min(bar_w / 2.0);
+                        set_source_opaque(cr, &acc);
+                        rounded_rect(cr, x, y, bar_w, bh, radius);
+                        let _ = cr.fill();
+                        if (b.highlight || is_hovered) && bar_w > 2.0 && bh > 2.0 {
+                            set_source_alpha(cr, &fg, BAR_HIGHLIGHT_BORDER_ALPHA);
+                            cr.set_line_width(2.0);
+                            rounded_rect(
+                                cr,
+                                x + 1.0,
+                                y + 1.0,
+                                bar_w - 2.0,
+                                bh - 2.0,
+                                (radius - 1.0).max(0.0),
+                            );
+                            let _ = cr.stroke();
+                        }
+                    }
+                    if (last_idx - i).is_multiple_of(step) {
+                        let emphasized = b.highlight || is_hovered;
+                        set_source_alpha(
+                            cr,
+                            &fg,
+                            if emphasized {
+                                CAIRO_LABEL_HIGHLIGHT_ALPHA
+                            } else {
+                                CAIRO_LABEL_ALPHA
+                            },
+                        );
+                        let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, emphasized);
+                        let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
+                        text(
+                            area,
+                            cr,
+                            &b.label,
+                            cx,
+                            top + plot_h + 6.0,
+                            0.5,
+                            LABEL_SCALE,
+                            emphasized,
+                        );
+                    }
+                }
+
+                // Draw hovered bar callout clamped inside the widget bounds.
+                if let (Some(hi), Some((anchor_x, bar_top_y))) = (hovered_idx, hovered_anchor) {
+                    let callout = format_bar_callout(&bars[hi]);
+                    let (tw, th) = measure_text(area, &callout, CALLOUT_SCALE, true);
+                    let box_w = tw + 2.0 * CALLOUT_PAD_X;
+                    let box_h = th + 2.0 * CALLOUT_PAD_Y;
+                    let preferred_y = bar_top_y - box_h - 6.0;
+                    let fallback_y = top + 4.0;
+                    let (cx, cy) = clamp_callout_rect(
+                        anchor_x,
+                        preferred_y,
+                        fallback_y,
+                        box_w,
+                        box_h,
+                        left,
+                        (w - 2.0).max(left),
+                        2.0,
+                        (top + plot_h - 2.0).max(2.0),
+                    );
+                    draw_callout(
+                        area,
+                        cr,
+                        &fg,
+                        &callout,
+                        cx,
+                        cy,
+                        box_w,
+                        box_h,
+                        CALLOUT_PAD_X,
+                        CALLOUT_PAD_Y,
+                        CALLOUT_SCALE,
+                    );
+                }
+            });
+        }
+        let chart = Self {
+            area,
+            data,
+            hovered,
+            metrics,
+        };
+        chart.setup_motion();
         {
             let c = chart.clone();
             on_font_change(&chart.area, move || c.update_height());
@@ -265,9 +430,48 @@ impl BarChart {
         chart
     }
 
+    fn setup_motion(&self) {
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let data = self.data.clone();
+            let hovered = self.hovered.clone();
+            let metrics = self.metrics.clone();
+            let area = self.area.clone();
+            motion.connect_motion(move |_, x, y| {
+                let count = data.borrow().len();
+                let m = metrics.get();
+                let next = hit_test_bar(
+                    m.left,
+                    m.top,
+                    m.bottom,
+                    area.width() as f64,
+                    area.height() as f64,
+                    count,
+                    x,
+                    y,
+                );
+                if hovered.get() != next {
+                    hovered.set(next);
+                    area.queue_draw();
+                }
+            });
+        }
+        {
+            let hovered = self.hovered.clone();
+            let area = self.area.clone();
+            motion.connect_leave(move |_| {
+                if hovered.take().is_some() {
+                    area.queue_draw();
+                }
+            });
+        }
+        self.area.add_controller(motion);
+    }
+
     fn update_height(&self) {
         let bars = self.data.borrow();
         let m = ChartMetrics::measure(&self.area, &bars);
+        self.metrics.set(m);
         if self.area.content_height() != m.content_height {
             self.area.set_content_height(m.content_height);
         }
@@ -277,6 +481,11 @@ impl BarChart {
     pub fn set(&self, bars: Vec<Bar>) {
         let summary = summarize_bars(&bars);
         a11y::set_description(&self.area, &summary);
+        if let Some(i) = self.hovered.get()
+            && i >= bars.len()
+        {
+            self.hovered.set(None);
+        }
         *self.data.borrow_mut() = bars;
         self.update_height();
     }
@@ -289,6 +498,7 @@ mod tests {
     fn bar(label: &str, value: f64) -> Bar {
         Bar {
             label: label.into(),
+            date: label.into(),
             value,
             highlight: label == "Today",
         }
@@ -338,5 +548,76 @@ mod tests {
             s,
             "17h 00m total across 14 days. Peak: 3h 15m on Thu. Expand the daily focus table below for daily values."
         );
+    }
+
+    #[test]
+    fn y_axis_scale_produces_even_minute_ticks_for_sub_hour_peaks() {
+        let ticks = |peak: f64| -> Vec<String> {
+            let s = YAxisScale::from_peak_hours(peak);
+            (0..=4).map(|i| s.format_tick(i)).collect()
+        };
+
+        // Zero / empty peak defaults to 0m..1h in 15m steps.
+        assert_eq!(ticks(0.0), vec!["0m", "15m", "30m", "45m", "1h"]);
+        // 15-minute peak -> 5m intervals up to 20m.
+        assert_eq!(ticks(0.25), vec!["0m", "5m", "10m", "15m", "20m"]);
+        // 30-minute peak -> 10m intervals up to 40m.
+        assert_eq!(ticks(0.5), vec!["0m", "10m", "20m", "30m", "40m"]);
+        // 50-minute peak -> 15m intervals up to 1h.
+        assert_eq!(ticks(50.0 / 60.0), vec!["0m", "15m", "30m", "45m", "1h"]);
+    }
+
+    #[test]
+    fn y_axis_scale_produces_even_hour_ticks_for_multi_hour_peaks() {
+        let ticks = |peak: f64| -> Vec<String> {
+            let s = YAxisScale::from_peak_hours(peak);
+            (0..=4).map(|i| s.format_tick(i)).collect()
+        };
+
+        assert_eq!(ticks(1.5), vec!["0m", "30m", "1h", "1h 30m", "2h"]);
+        assert_eq!(ticks(3.25), vec!["0h", "1h", "2h", "3h", "4h"]);
+        assert_eq!(ticks(5.5), vec!["0h", "2h", "4h", "6h", "8h"]);
+        assert_eq!(ticks(10.0), vec!["0h", "3h", "6h", "9h", "12h"]);
+        assert_eq!(ticks(20.0), vec!["0h", "6h", "12h", "18h", "24h"]);
+    }
+
+    #[test]
+    fn hit_test_and_callout_formatting() {
+        assert_eq!(
+            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 20.0, 100.0),
+            None
+        );
+        assert_eq!(
+            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 45.0, 100.0),
+            Some(0)
+        );
+        assert_eq!(
+            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 319.0, 100.0),
+            Some(13)
+        );
+        assert_eq!(
+            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 100.0, 210.0),
+            None
+        );
+
+        let b = Bar {
+            label: "Dec 16".into(),
+            date: "Wed, Dec 16".into(),
+            value: 1.5,
+            highlight: false,
+        };
+        assert_eq!(format_bar_callout(&b), "Wed, Dec 16 · 1h 30m");
+    }
+
+    #[test]
+    fn callout_clamps_inside_narrow_bounds() {
+        // Near left edge
+        let (x, y) = clamp_callout_rect(42.0, -10.0, 12.0, 140.0, 24.0, 40.0, 200.0, 2.0, 180.0);
+        assert_eq!(x, 40.0);
+        assert_eq!(y, 12.0);
+        // Near right edge
+        let (x, y) = clamp_callout_rect(198.0, 50.0, 12.0, 140.0, 24.0, 40.0, 200.0, 2.0, 180.0);
+        assert_eq!(x, 60.0);
+        assert_eq!(y, 50.0);
     }
 }

@@ -11,12 +11,17 @@ use deepwork_core::protocol::Stats;
 use gtk::gio;
 
 use crate::a11y;
+use crate::apps;
 use crate::util::{
     icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
 };
 use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
+
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 struct Tile {
     value: gtk::Label,
@@ -27,8 +32,67 @@ fn tile(label: &str) -> (gtk::Box, Tile) {
     (b, Tile { value })
 }
 
+fn tile_with_subtitle(label: &str, subtitle: &str) -> (gtk::Box, Tile) {
+    let (b, value) = a11y::stat_tile_with_subtitle(label, subtitle);
+    (b, Tile { value })
+}
+
 fn day_key(offset: i64, now: f64) -> String {
     today_key(now - offset as f64 * DAY)
+}
+
+/// Format a `"YYYY-MM-DD"` key as a compact calendar date (e.g. `"Dec 5"`).
+pub(crate) fn format_compact_date(date_key: &str) -> String {
+    let mut parts = date_key.split('-');
+    let (_year, month, day) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d)) => (y, m, d),
+        _ => return date_key.to_string(),
+    };
+    let Ok(m) = month.parse::<usize>() else {
+        return date_key.to_string();
+    };
+    let Ok(d) = day.parse::<u32>() else {
+        return date_key.to_string();
+    };
+    let Some(month_name) = m.checked_sub(1).and_then(|i| MONTH_NAMES.get(i)) else {
+        return date_key.to_string();
+    };
+    format!("{month_name} {d}")
+}
+
+/// Format a full human-readable date for bar hover callouts (e.g. `"Wed, Dec 16"` or `"Today, Dec 16"`).
+pub(crate) fn format_full_date(weekday: &str, date_key: &str, is_today: bool) -> String {
+    let compact = format_compact_date(date_key);
+    if is_today {
+        format!("Today, {compact}")
+    } else {
+        format!("{weekday}, {compact}")
+    }
+}
+
+/// Build the 14 daily focus bars matching the 14-day bar chart order
+/// (oldest day first, ending with `"Today"`).
+pub(crate) fn build_focus_bars(stats: &Stats, now: f64) -> Vec<Bar> {
+    (0..14)
+        .rev()
+        .map(|i| {
+            let ts = now - i as f64 * DAY;
+            let key = today_key(ts);
+            let wd = deepwork_core::model::minute_of_week(ts) as usize / 1440;
+            let weekday = DAY_NAMES[wd.min(6)];
+            let focus_seconds = stats.get(&key).map(|d| d.focus_seconds).unwrap_or(0.0);
+            Bar {
+                label: if i == 0 {
+                    "Today".into()
+                } else {
+                    format_compact_date(&key)
+                },
+                date: format_full_date(weekday, &key, i == 0),
+                value: focus_seconds / 3600.0,
+                highlight: i == 0,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +262,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let focus_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
     let (t1, today) = tile("FOCUSED TODAY");
     let (t2, week) = tile("LAST 7 DAYS");
-    let (t3, streak) = tile("DAY STREAK");
+    let (t3, streak) = tile_with_subtitle("DAY STREAK", "10m+ daily focus");
     for t in [t1, t2, t3] {
         focus_tiles.append(&t);
     }
@@ -268,15 +332,25 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     top.add(&top_list);
     content.append(&top);
 
+    let installed: Rc<RefCell<Vec<apps::AppEntry>>> = Rc::default();
     let sig = Rc::new(RefCell::new(String::new()));
-    let update = {
+    let update: Rc<dyn Fn()> = {
         let ctx = ctx.clone();
         let refresh = refresh.clone();
+        let installed = installed.clone();
+        let sig = sig.clone();
+        let top = top.clone();
+        let top_list = top_list.clone();
         let t5 = t5.clone();
-        move || {
+        Rc::new(move || {
             let stats: Stats = ctx.store.stats();
             let https_filter = ctx.store.capabilities().https_filter;
-            let s = format!("{https_filter}:{}", signature(&stats));
+            let installed_ref = installed.borrow();
+            let s = format!(
+                "{https_filter}:{}:{}",
+                signature(&stats),
+                installed_ref.len()
+            );
             if *sig.borrow() == s {
                 return;
             }
@@ -319,23 +393,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             streak.value.set_label(&n.to_string());
 
-            let bars = (0..14)
-                .rev()
-                .map(|i| {
-                    let ts = now - i as f64 * DAY;
-                    let wd = deepwork_core::model::minute_of_week(ts) as usize / 1440;
-                    Bar {
-                        label: if i == 0 {
-                            "Today".into()
-                        } else {
-                            DAY_NAMES[wd.min(6)].into()
-                        },
-                        value: get(&day_key(i, now)).focus_seconds / 3600.0,
-                        highlight: i == 0,
-                    }
-                })
-                .collect();
-            chart.set(bars);
+            chart.set(build_focus_bars(&stats, now));
 
             rebuild_listbox(
                 &table_list,
@@ -379,20 +437,31 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 top_websites.set_visible(https_filter && !websites.is_empty());
             });
 
-            let mut apps: BTreeMap<String, u32> = BTreeMap::new();
+            let mut top_apps: BTreeMap<String, u32> = BTreeMap::new();
             for i in 0..30 {
                 for (app, n) in get(&day_key(i, now)).apps {
-                    *apps.entry(app).or_default() += n;
+                    *top_apps.entry(app).or_default() += n;
                 }
             }
-            let mut apps: Vec<_> = apps.into_iter().collect();
-            apps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+            let mut top_apps: Vec<_> = top_apps.into_iter().collect();
+            top_apps.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
             rebuild_listbox(&top_list, &[refresh.upcast_ref()], |list| {
-                for (app, n) in apps.iter().take(8) {
+                for (app, n) in top_apps.iter().take(8) {
+                    let (name, icon) = apps::describe_rule(app, &installed_ref);
                     let row = adw::ActionRow::builder()
-                        .title(gtk::glib::markup_escape_text(app).as_str())
+                        .title(gtk::glib::markup_escape_text(&name).as_str())
                         .build();
                     set_row_key(&row, app);
+                    if name != *app {
+                        row.set_subtitle(&gtk::glib::markup_escape_text(app));
+                    }
+                    let img = match icon {
+                        Some(i) => gtk::Image::from_gicon(&i),
+                        None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
+                    };
+                    img.set_pixel_size(24);
+                    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+                    row.add_prefix(&img);
                     row.add_suffix(&a11y::labeled_pill(
                         &n.to_string(),
                         "",
@@ -400,12 +469,40 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     ));
                     list.append(&row);
                 }
-                top.set_visible(!apps.is_empty());
+                top.set_visible(!top_apps.is_empty());
             });
-        }
+        })
     };
     update();
-    ctx.store.subscribe_ui(update);
+    {
+        let update = update.clone();
+        ctx.store.subscribe_ui(move || update());
+    }
+    // Discover installed apps off the GTK main thread so "Most blocked apps"
+    // resolves friendly names and icons without stalling UI rendering.
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let scanned = apps::scan_installed();
+            let _ = tx.send_blocking(scanned);
+        });
+        let top_weak = top_list.downgrade();
+        let installed = installed.clone();
+        let sig = sig.clone();
+        let update = update.clone();
+        gtk::glib::spawn_future_local(async move {
+            let Ok(scanned) = rx.recv().await else {
+                return;
+            };
+            if top_weak.upgrade().is_none() {
+                return;
+            }
+            let resolved = apps::resolve_installed(scanned);
+            *installed.borrow_mut() = resolved;
+            sig.borrow_mut().clear();
+            update();
+        });
+    }
     {
         let ctx = ctx.clone();
         export.connect_clicked(move |_| export_stats(&ctx));
@@ -416,12 +513,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             btn.set_sensitive(false);
             let btn = btn.clone();
             let ctx2 = ctx.clone();
-            ctx.store.refresh_stats_then(move || {
+            ctx.store.refresh_stats_then(move |res| {
                 btn.set_sensitive(true);
-                ctx2.announce(
-                    "Statistics refreshed.",
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                );
+                match res {
+                    Ok(()) => {
+                        ctx2.announce(
+                            "Statistics refreshed.",
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("Could not refresh statistics: {e}");
+                        ctx2.toast(&msg);
+                        ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    }
+                }
             });
         });
     }
@@ -489,6 +595,30 @@ mod tests {
         assert_eq!(rows[13].day_label, "Today");
         assert_eq!(rows[13].date_key, day_key(0, SAMPLE_NOW));
         assert_eq!(rows[13].duration, "10m");
+    }
+
+    #[test]
+    fn compact_and_full_date_formatting() {
+        assert_eq!(format_compact_date("2026-12-05"), "Dec 5");
+        assert_eq!(format_compact_date("2026-01-16"), "Jan 16");
+        assert_eq!(format_compact_date("invalid"), "invalid");
+        assert_eq!(format_full_date("Wed", "2026-12-16", false), "Wed, Dec 16");
+        assert_eq!(format_full_date("Wed", "2026-12-16", true), "Today, Dec 16");
+    }
+
+    #[test]
+    fn focus_bars_have_14_distinct_labels_and_full_dates() {
+        let mut stats = Stats::new();
+        stats.insert(day_key(0, SAMPLE_NOW), day_with_focus(3600.0));
+        let bars = build_focus_bars(&stats, SAMPLE_NOW);
+        assert_eq!(bars.len(), 14);
+        assert_eq!(bars[13].label, "Today");
+        assert!(bars[13].highlight);
+        assert!(bars[13].date.starts_with("Today, "));
+        let unique: std::collections::BTreeSet<&str> =
+            bars.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(unique.len(), 14, "all 14 X-axis labels must be distinct");
+        assert!(bars.iter().all(|b| !b.date.is_empty()));
     }
 
     #[test]

@@ -19,6 +19,82 @@ use crate::util::{
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
+/// Tracks the denominator for the hero break countdown ring without requiring
+/// wire-protocol changes. Pomodoro breaks use `BlockConfig::break_length`;
+/// manual breaks use the initial observed duration of the active pause window.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct BreakRingTracker {
+    observed_until: Option<f64>,
+    initial_duration: f64,
+}
+
+impl BreakRingTracker {
+    pub fn reset(&mut self) {
+        self.observed_until = None;
+        self.initial_duration = 0.0;
+    }
+
+    pub fn progress(&mut self, active: &[&BlockStatus], now: f64) -> (f64, f64) {
+        let mut back = f64::MAX;
+        let mut known_total: Option<f64> = None;
+
+        for b in active {
+            let (b_back, b_total) = if b.paused {
+                (b.pause_until, None)
+            } else {
+                let rem = b.pomodoro.map(|p| p.1).unwrap_or(0.0);
+                let total = if b.config.break_length > 0 {
+                    Some(b.config.break_length as f64 * 60.0)
+                } else {
+                    None
+                };
+                (now + rem, total)
+            };
+            if b_back < back {
+                back = b_back;
+                known_total = b_total;
+            }
+        }
+
+        if back == f64::MAX {
+            self.reset();
+            return (now, 0.0);
+        }
+
+        let remaining = (back - now).max(0.0);
+        let denom = if let Some(total) = known_total {
+            self.observed_until = Some(back);
+            self.initial_duration = total.max(remaining);
+            self.initial_duration
+        } else {
+            let same_window = self
+                .observed_until
+                .is_some_and(|prev| (prev - back).abs() <= 2.0);
+            if same_window {
+                self.initial_duration = self.initial_duration.max(remaining);
+            } else {
+                self.observed_until = Some(back);
+                self.initial_duration = remaining;
+            }
+            self.initial_duration
+        };
+        let frac = if denom > 0.0 {
+            (remaining / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (back, frac)
+    }
+}
+
+pub(crate) fn format_focus_subtitle(what_text: &str, until: &str, ui_suffix: &str) -> String {
+    if what_text.is_empty() {
+        format!("Focus mode is on until {until}{ui_suffix}")
+    } else {
+        format!("Blocking {what_text} until {until}{ui_suffix}")
+    }
+}
+
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
     let title = gtk::Label::builder()
         .label(&b.config.name)
@@ -323,6 +399,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     let sig = Rc::new(RefCell::new(DashboardSig::default()));
     let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));
+    let break_tracker = Rc::new(RefCell::new(BreakRingTracker::default()));
     let live_rows: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::default();
     let update = {
         let ctx = ctx.clone();
@@ -447,6 +524,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let enforcing: Vec<&&BlockStatus> = active.iter().filter(|b| b.enforcing).collect();
             if frozen {
+                break_tracker.borrow_mut().reset();
                 let until = format_time(s.frozen_until);
                 title.set_label("Frozen");
                 subtitle.set_label(&format!("Your computer stays locked until {until}."));
@@ -476,21 +554,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 let start = primary.window_start.unwrap_or(now);
                 if enforcing.is_empty() {
                     title.set_label("On a break");
-                    let back = active
-                        .iter()
-                        .map(|b| {
-                            if b.paused {
-                                b.pause_until
-                            } else {
-                                now + b.pomodoro.map(|p| p.1).unwrap_or(0.0)
-                            }
-                        })
-                        .fold(f64::MAX, f64::min);
+                    let (back, frac) = break_tracker.borrow_mut().progress(&active, now);
                     let until = format_time(back);
                     subtitle
                         .set_label(&format!("Everything is unblocked until {until}. Enjoy it."));
                     ring.set(
-                        ((back - now) / 300.0).clamp(0.0, 1.0),
+                        frac,
                         RingColor::Named("green".into()),
                         &format_clock(back - now),
                         "BREAK",
@@ -505,6 +574,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         gtk::AccessibleAnnouncementPriority::Medium,
                     );
                 } else {
+                    break_tracker.borrow_mut().reset();
                     title.set_label("Focus mode is on");
                     let (site_count, allowed_site_count, app_count, allowed_count) = {
                         let cache_hit = {
@@ -627,7 +697,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         ("", "", "unlocked")
                     };
                     let what_text = what.join(" and ");
-                    subtitle.set_label(&format!("Blocking {what_text} until {until}{ui_suffix}"));
+                    subtitle.set_label(&format_focus_subtitle(&what_text, &until, ui_suffix));
                     let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
                     ring.set(
                         frac,
@@ -651,6 +721,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     );
                 }
             } else {
+                break_tracker.borrow_mut().reset();
                 title.set_label(if s.blocks.is_empty() {
                     "Welcome to DeepWork"
                 } else {
@@ -702,3 +773,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     crate::pages::page_shell(&content, &header).upcast()
 }
+
+#[cfg(test)]
+mod tests;
