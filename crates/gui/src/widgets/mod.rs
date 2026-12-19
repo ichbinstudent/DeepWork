@@ -138,3 +138,68 @@ pub fn on_font_change(widget: &impl IsA<gtk::Widget>, f: impl Fn() + 'static) {
 pub fn accent() -> gdk::RGBA {
     adw::StyleManager::default().accent_color_rgba()
 }
+
+/// Clamp a callout rectangle of size `(box_w, box_h)` centered horizontally on
+/// `anchor_x` and placed at `preferred_y` (or `fallback_y` if `preferred_y`
+/// would clip `min_y`) strictly inside `[min_x, max_x]` × `[min_y, max_y]`.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_callout_rect(
+    anchor_x: f64,
+    preferred_y: f64,
+    fallback_y: f64,
+    box_w: f64,
+    box_h: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+) -> (f64, f64) {
+    let max_left = (max_x - box_w).max(min_x);
+    let x = (anchor_x - box_w / 2.0).clamp(min_x, max_left);
+    let max_top = (max_y - box_h).max(min_y);
+    let y = if preferred_y >= min_y {
+        preferred_y.clamp(min_y, max_top)
+    } else {
+        fallback_y.clamp(min_y, max_top)
+    };
+    (x, y)
+}
+
+/// Draw a theme-aware, high-contrast rounded callout box containing `label` at `(x, y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_callout(
+    widget: &impl IsA<gtk::Widget>,
+    cr: &cairo::Context,
+    fg: &gdk::RGBA,
+    label: &str,
+    x: f64,
+    y: f64,
+    box_w: f64,
+    box_h: f64,
+    pad_x: f64,
+    pad_y: f64,
+    scale: f64,
+) {
+    if is_dark() {
+        cr.set_source_rgba(0.14, 0.14, 0.16, 0.96);
+    } else {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+    }
+    rounded_rect(cr, x, y, box_w, box_h, 6.0);
+    let _ = cr.fill();
+
+    set_source_alpha(cr, fg, crate::theme::CELL_BORDER_ALPHA);
+    cr.set_line_width(1.0);
+    rounded_rect(
+        cr,
+        x + 0.5,
+        y + 0.5,
+        (box_w - 1.0).max(1.0),
+        (box_h - 1.0).max(1.0),
+        5.5,
+    );
+    let _ = cr.stroke();
+
+    set_source_alpha(cr, fg, crate::theme::CAIRO_LABEL_HIGHLIGHT_ALPHA);
+    text(widget, cr, label, x + pad_x, y + pad_y, 0.0, scale, true);
+}

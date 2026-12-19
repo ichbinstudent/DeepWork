@@ -168,7 +168,13 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
 
     let dialog = dialog_shell(title, 460, &content);
 
-    let initial = initial_minutes.unwrap_or(60);
+    let initial = initial_minutes.unwrap_or_else(|| {
+        if extending {
+            crate::prefs::DEFAULT_DURATION_MINUTES
+        } else {
+            crate::prefs::last_duration_minutes()
+        }
+    });
     let total = Rc::new(Cell::new(initial));
     let updating = Rc::new(Cell::new(false));
     let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
@@ -280,11 +286,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             }
             in_flight.set(true);
             btn.set_sensitive(false);
+            let chosen_minutes = total.get();
             let minutes = ctx
                 .store
                 .block(&id)
-                .map(|b| effective_minutes(&b, total.get()))
-                .unwrap_or(total.get());
+                .map(|b| effective_minutes(&b, chosen_minutes))
+                .unwrap_or(chosen_minutes);
             let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
                 ctx.clone(),
                 dialog.clone(),
@@ -300,6 +307,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 move |res| {
                     in_flight.set(false);
                     if res.is_some() {
+                        if !extending {
+                            crate::prefs::save_last_start(&id_done, chosen_minutes);
+                        }
                         dialog.close();
                         let until = ctx2
                             .store
@@ -498,7 +508,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     refresh2();
                 }
                 Err(e) => {
-                    ctx2.toast(&e.to_string());
+                    ctx2.toast(&crate::util::log_and_format_client_error(&e));
                     dialog2.close();
                 }
             },
@@ -569,7 +579,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             refresh2();
                         }
                         Err(e) => {
-                            ctx2.toast(&e.to_string());
+                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
                             refresh2();
                         }
                     }
@@ -867,7 +877,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                                 Err(e) => {
                                     entry.set_sensitive(true);
                                     go.set_sensitive(entry.text().as_str() == challenge.as_str());
-                                    entry_error.set(&e.to_string());
+                                    entry_error.set(&crate::util::log_and_format_client_error(&e));
                                 }
                             }
                         },
@@ -960,7 +970,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         Err(e) => {
                             pw.set_sensitive(true);
                             go.set_sensitive(true);
-                            pw_error.set(&e.to_string());
+                            pw_error.set(&crate::util::log_and_format_client_error(&e));
                             pw.grab_focus();
                         }
                     }
@@ -1519,4 +1529,19 @@ pub fn choose_lists(
         .child(&tv)
         .build();
     dialog.present(Some(&ctx.window));
+}
+
+/// Show what DeepWork can't stop on this operating system.
+pub fn blocking_limits(parent: Option<&impl IsA<gtk::Widget>>) {
+    let content = vbox(12);
+    content.append(&crate::pages::settings::limits_group(Some(
+        "What can still get through",
+    )));
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&content)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .build();
+    let dialog = dialog_shell("Blocking limits", 480, &scroller);
+    dialog.present(parent);
 }

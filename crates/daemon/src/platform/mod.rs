@@ -11,6 +11,7 @@
 //! and add it to [`native`]. Start with [`System`] and [`ProcessTable`];
 //! the rest can stay `None` until it's ready.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -130,6 +131,10 @@ pub trait NetGuard: Send {
     /// Website rules (deny set and active allowlists) enforced by the web filter.
     fn set_blocked(&mut self, rules: WebRules);
     fn status(&self) -> NetStatus;
+    /// Return and reset per-domain website block counts since the last drain.
+    fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {
+        BTreeMap::new()
+    }
     /// Remove every rule (service stopping or uninstalling).
     fn cleanup(&mut self);
 }

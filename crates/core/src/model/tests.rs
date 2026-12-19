@@ -776,3 +776,161 @@ fn website_exceptions_validation_and_weakening_reasons() {
     removed_allow.websites.retain(|w| w != "rust-lang.org");
     assert!(weakening_reasons(&allow_cfg, &removed_allow, false).is_empty());
 }
+
+fn ts_in(y: i32, m: u32, d: u32, h: u32, min: u32, zone: &TimeZone) -> f64 {
+    jiff::civil::date(y as i16, m as i8, d as i8)
+        .at(h as i8, min as i8, 0, 0)
+        .to_zoned_datetime(zone.clone())
+        .unwrap()
+        .timestamp()
+        .as_second() as f64
+}
+
+#[test]
+fn next_schedule_start_normal_intervals() {
+    let utc = TimeZone::UTC;
+    // Monday 09:00-17:00, Tuesday 10:00-12:00
+    let sched = [[9 * 60, 17 * 60], [1440 + 10 * 60, 1440 + 12 * 60]];
+
+    // Before Monday's window
+    let now = ts_in(2026, 11, MON, 8, 55, &utc);
+    let next = next_schedule_start_in(&sched, now, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON, 9, 0, &utc)).abs() < 1e-6);
+
+    // Exactly at Monday 09:00 -> next start is Tuesday 10:00 (strictly after now)
+    let at_start = ts_in(2026, 11, MON, 9, 0, &utc);
+    let next = next_schedule_start_in(&sched, at_start, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON + 1, 10, 0, &utc)).abs() < 1e-6);
+
+    // Inside Monday's window -> next start is Tuesday 10:00
+    let inside = ts_in(2026, 11, MON, 12, 0, &utc);
+    let next = next_schedule_start_in(&sched, inside, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON + 1, 10, 0, &utc)).abs() < 1e-6);
+
+    // Empty and full-week schedules have no upcoming start
+    assert!(next_schedule_start_in(&[], now, &utc).is_none());
+    assert!(next_schedule_start_in(&[[0, WEEK_MINUTES]], now, &utc).is_none());
+}
+
+#[test]
+fn next_schedule_start_sunday_to_monday_wraparound() {
+    let utc = TimeZone::UTC;
+
+    // Schedule starting at Monday 00:00: on Sunday 23:55, next start is 5 minutes away.
+    let mon_midnight = [[0, 120]];
+    let sun_2355 = ts_in(2026, 11, MON - 1, 23, 55, &utc);
+    let next = next_schedule_start_in(&mon_midnight, sun_2355, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON, 0, 0, &utc)).abs() < 1e-6);
+
+    // Merged wraparound window: Sunday 22:00 -> Monday 02:00.
+    // On Sunday 21:55, next start is Sunday 22:00.
+    let wrapped = [[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]];
+    let sun_2155 = ts_in(2026, 11, MON - 1, 21, 55, &utc);
+    let next = next_schedule_start_in(&wrapped, sun_2155, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON - 1, 22, 0, &utc)).abs() < 1e-6);
+
+    // On Sunday 23:55 (already inside the merged window), Monday 00:00 is NOT a new start;
+    // the next start is next Sunday 22:00.
+    let next = next_schedule_start_in(&wrapped, sun_2355, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON + 6, 22, 0, &utc)).abs() < 1e-6);
+}
+
+#[test]
+fn next_sched_start_respects_skip_until_and_enabled() {
+    let utc = TimeZone::UTC;
+    let mut b = block(BlockConfig {
+        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
+        schedule_enabled: false,
+        ..Default::default()
+    });
+    let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
+    assert!(b.next_sched_start_in(mon_0855, &utc).is_none());
+
+    b.config.schedule_enabled = true;
+    let mon_0900 = ts_in(2026, 11, MON, 9, 0, &utc);
+    let mon_1000 = ts_in(2026, 11, MON, 10, 0, &utc);
+    let mon_1100 = ts_in(2026, 11, MON, 11, 0, &utc);
+
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_0900).abs() < 1e-6);
+
+    // skip_until ending exactly at 09:00 does NOT cover 09:00.
+    b.rt.skip_until = mon_0900;
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_0900).abs() < 1e-6);
+
+    // skip_until covering 09:00 (e.g. until 10:00) skips to 11:00.
+    b.rt.skip_until = mon_1000;
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_1100).abs() < 1e-6);
+
+    // skip_until ending exactly at 11:00 still returns 11:00.
+    b.rt.skip_until = mon_1100;
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_1100).abs() < 1e-6);
+}
+
+#[test]
+fn next_schedule_start_respects_timezone_boundaries() {
+    let utc = TimeZone::UTC;
+    let plus2 = fixed_zone(2 * 3600);
+    // Monday 09:00-10:00 in local time.
+    let sched = [[9 * 60, 10 * 60]];
+    // Instant is Monday 06:55 UTC = Monday 08:55 UTC+2.
+    let now = ts_in(2026, 11, MON, 6, 55, &utc);
+
+    let next_utc = next_schedule_start_in(&sched, now, &utc).unwrap();
+    let next_plus2 = next_schedule_start_in(&sched, now, &plus2).unwrap();
+
+    // In UTC, 09:00 is 2h05m away; in UTC+2, 09:00 is 5m away.
+    assert!(((next_utc - now) - (2.0 * 3600.0 + 300.0)).abs() < 1e-6);
+    assert!(((next_plus2 - now) - 300.0).abs() < 1e-6);
+}
+
+#[test]
+fn warning_minutes_validation_parsing_and_serde() {
+    assert_eq!(Settings::default().warning_minutes, vec![5, 1]);
+
+    // Backward compatibility: older JSON without warning_minutes uses default [5, 1].
+    let legacy: Settings =
+        serde_json::from_str(r#"{"block_doh":false,"https_filter":true}"#).unwrap();
+    assert!(!legacy.block_doh);
+    assert!(legacy.https_filter);
+    assert_eq!(legacy.warning_minutes, vec![5, 1]);
+
+    // Explicit empty array disables warnings.
+    let disabled: Settings =
+        serde_json::from_str(r#"{"block_doh":true,"https_filter":false,"warning_minutes":[]}"#)
+            .unwrap();
+    assert!(disabled.warning_minutes.is_empty());
+
+    // Normalization: deduplicated and sorted descending.
+    assert_eq!(
+        validate_warning_minutes(&[1, 5, 5, 10]).unwrap(),
+        vec![10, 5, 1]
+    );
+    assert_eq!(validate_warning_minutes(&[]).unwrap(), Vec::<u32>::new());
+    assert_eq!(
+        parse_warning_minutes(" 1 , 15, 5, 5 ").unwrap(),
+        vec![15, 5, 1]
+    );
+    assert_eq!(parse_warning_minutes("   ").unwrap(), Vec::<u32>::new());
+    assert_eq!(format_warning_minutes(&[15, 5, 1]), "15, 5, 1");
+    assert_eq!(format_warning_minutes(&[]), "");
+
+    // Invalid inputs rejected.
+    assert!(validate_warning_minutes(&[0]).is_err());
+    assert!(validate_warning_minutes(&[61]).is_err());
+    assert!(validate_warning_minutes(&[1, 2, 3, 4, 5, 6]).is_err());
+    assert!(parse_warning_minutes("abc").is_err());
+    assert!(parse_warning_minutes("-5").is_err());
+    assert!(parse_warning_minutes("5,,1").is_err());
+    assert!(parse_warning_minutes("5,").is_err());
+    assert!(parse_warning_minutes("0, 5").is_err());
+    assert!(parse_warning_minutes("65").is_err());
+    assert!(parse_warning_minutes("1, 2, 3, 4, 5, 6").is_err());
+
+    // Changing warning_minutes is never considered weakening.
+    let old = Settings::default();
+    let new = Settings {
+        warning_minutes: vec![],
+        ..old.clone()
+    };
+    assert!(settings_weakening(&old, &new).is_empty());
+}
