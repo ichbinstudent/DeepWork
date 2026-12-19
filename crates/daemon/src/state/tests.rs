@@ -1608,14 +1608,14 @@ fn guessing_passwords_gets_slow() {
         "Wrong password. Try again in 10 seconds."
     );
     // Many guesses later, the wait stops growing.
-    d.guesses.insert(id.clone(), (40, 0.0));
+    d.p.guesses.insert(id.clone(), (40, 0.0));
     assert_eq!(
         unlock(&mut d, &wrong, T + 15.0),
         "Wrong password. Try again in 5 minutes."
     );
     // After the wait the right password works, and the count starts over.
     assert_eq!(unlock(&mut d, &password, T + 315.0), "");
-    assert!(d.guesses.is_empty());
+    assert!(d.p.guesses.is_empty());
 }
 
 #[test]
@@ -3148,6 +3148,190 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
     // When the Hardcore window ends, tunnel blocking stops too.
     let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
     assert!(!plan.block_tunnels);
+}
+
+#[test]
+fn failed_password_guess_marks_dirty_and_survives_restart() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // Each failed guess marks dirty even though Unlock returns an error.
+    for i in 0..5 {
+        d.dirty = false;
+        let resp = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+            },
+            T,
+        );
+        assert!(!resp.ok);
+        assert!(d.dirty, "failed guess #{i} must mark state dirty");
+    }
+
+    // Roundtrip Persisted through JSON (simulating daemon restart).
+    let json = serde_json::to_vec(&d.p).unwrap();
+    let reloaded: Persisted = serde_json::from_slice(&json).unwrap();
+    assert_eq!(reloaded.format, STATE_FORMAT);
+    let mut restarted = Daemon::new_at(
+        reloaded,
+        "boot-2".into(),
+        Capabilities::all("test"),
+        T + 1.0,
+    );
+
+    // Immediately after restart, even the right password is blocked by the 5s backoff.
+    let blocked = restarted.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: password.clone(),
+        },
+        T + 1.0,
+    );
+    assert!(!blocked.ok);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Too many wrong passwords"),
+        "unexpected error: {:?}",
+        blocked.error
+    );
+
+    // After the 5s window elapses, the right password unlocks and clears persisted guesses.
+    let ok = restarted.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: password,
+        },
+        T + 5.0,
+    );
+    assert!(ok.ok, "{:?}", ok.error);
+    assert!(restarted.p.guesses.is_empty());
+}
+
+#[test]
+fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), Some(&password));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+            },
+            T
+        )
+        .ok
+    );
+    assert!(d.p.guesses.contains_key(&id));
+
+    // After session ends, changing the password clears backoff state.
+    let after = T + 700.0;
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: cfg.clone(),
+                password: Some("new-secret-password".into()),
+            },
+            after
+        )
+        .ok
+    );
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // Record another failed guess, then switch lock away from Password -> clears backoff.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            after
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+            },
+            after
+        )
+        .ok
+    );
+    assert!(d.p.guesses.contains_key(&id));
+    let after2 = after + 700.0;
+    let unlocked_cfg = BlockConfig {
+        lock: LockKind::None,
+        ..cfg
+    };
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: unlocked_cfg,
+                password: None,
+            },
+            after2
+        )
+        .ok
+    );
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // Deleting a block clears any remaining guess entry.
+    d.p.guesses.insert(id.clone(), (3, after2 + 10.0));
+    assert!(d.handle(Request::DeleteBlock { id: id.clone() }, after2).ok);
+    assert!(!d.p.guesses.contains_key(&id));
+}
+
+#[test]
+fn startup_clamps_future_guess_deadlines_on_clock_jump() {
+    let (password, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    d.p.guesses.insert(id.clone(), (10, T + 86_400.0));
+    d.p.guesses.insert("deleted-block".into(), (5, T + 100.0));
+
+    let clamped = Daemon::new_at(d.p.clone(), "boot-2".into(), Capabilities::all("test"), T);
+    assert!(!clamped.p.guesses.contains_key("deleted-block"));
+    let (count, next) = clamped.p.guesses[&id];
+    assert_eq!(count, 10);
+    assert_eq!(next, T + MAX_GUESS_WAIT);
 }
 
 #[test]

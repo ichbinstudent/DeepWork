@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::client::{self, ClientError, OfflineKind};
+use deepwork_core::protocol::{Capabilities, Status};
 use gtk::gio;
 
 use crate::a11y;
@@ -14,6 +15,14 @@ use crate::store::Store;
 use crate::util::{decorative_icon, set_accessible_name};
 
 type GoTo = Box<dyn Fn(&str)>;
+pub type DiscardAction = Rc<dyn Fn()>;
+pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
+
+struct EditorGuard {
+    page: adw::NavigationPage,
+    is_dirty: Rc<dyn Fn() -> bool>,
+    confirm_discard: ConfirmDiscardFn,
+}
 
 /// Everything pages need to talk to each other.
 pub struct Ctx {
@@ -26,6 +35,7 @@ pub struct Ctx {
     pub narrow: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
     announcer: RefCell<Announcer>,
+    editor_guards: RefCell<Vec<EditorGuard>>,
 }
 
 impl Ctx {
@@ -114,6 +124,51 @@ impl Ctx {
             f(page);
         }
     }
+
+    /// Register a dirty-state guard for an open editor page.
+    pub fn register_editor_guard(
+        &self,
+        page: &adw::NavigationPage,
+        is_dirty: Rc<dyn Fn() -> bool>,
+        confirm_discard: ConfirmDiscardFn,
+    ) {
+        let mut guards = self.editor_guards.borrow_mut();
+        guards.retain(|g| g.page != *page);
+        guards.push(EditorGuard {
+            page: page.clone(),
+            is_dirty,
+            confirm_discard,
+        });
+    }
+
+    /// Returns true if any open editor page currently has unsaved changes.
+    pub fn has_unsaved_editor_changes(&self) -> bool {
+        let guards: Vec<_> = self
+            .editor_guards
+            .borrow()
+            .iter()
+            .map(|g| g.is_dirty.clone())
+            .collect();
+        guards.into_iter().any(|is_dirty| is_dirty())
+    }
+
+    /// If an open editor has unsaved changes, prompt to confirm discarding them
+    /// before invoking `on_discard`; otherwise run `on_discard` immediately.
+    pub fn confirm_discard_editor(&self, on_discard: DiscardAction) {
+        let confirm = {
+            let guards = self.editor_guards.borrow();
+            guards
+                .iter()
+                .rev()
+                .find(|g| (g.is_dirty)())
+                .map(|g| g.confirm_discard.clone())
+        };
+        if let Some(confirm) = confirm {
+            confirm(on_discard);
+        } else {
+            on_discard();
+        }
+    }
 }
 
 struct NavItem {
@@ -167,23 +222,57 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&b).name(item.name).build()
 }
 
+fn page_visible(name: &str, caps: &Capabilities, status: Option<&Status>) -> bool {
+    match name {
+        "freeze" => caps.freeze,
+        "settings" => pages::settings::has_interactive_content(caps, status),
+        _ => NAV.iter().any(|i| i.name == name),
+    }
+}
+
+fn resolve_page(name: &str, caps: &Capabilities, status: Option<&Status>) -> &'static NavItem {
+    match NAV.iter().find(|i| i.name == name) {
+        Some(item) if page_visible(item.name, caps, status) => item,
+        _ => &NAV[0],
+    }
+}
+
 fn navigate_to(
     list: &gtk::ListBox,
     stack: &gtk::Stack,
     content: &adw::NavigationPage,
     split: &adw::NavigationSplitView,
+    store: &Store,
     name: &str,
 ) {
-    let Some(item) = NAV.iter().find(|i| i.name == name) else {
-        return;
-    };
+    let caps = store.capabilities();
+    let status = store.status();
+    let mut item = resolve_page(name, &caps, status.as_deref());
+    let mut target_row = None;
     let mut i = 0;
     while let Some(row) = list.row_at_index(i) {
         if row.widget_name() == item.name {
-            list.select_row(Some(&row));
+            if row.is_visible() {
+                target_row = Some(row);
+            } else {
+                item = &NAV[0];
+            }
             break;
         }
         i += 1;
+    }
+    if target_row.is_none() {
+        let mut j = 0;
+        while let Some(row) = list.row_at_index(j) {
+            if row.widget_name() == item.name {
+                target_row = Some(row);
+                break;
+            }
+            j += 1;
+        }
+    }
+    if let Some(row) = target_row {
+        list.select_row(Some(&row));
     }
     stack.set_visible_child_name(item.name);
     content.set_title(item.title);
@@ -526,7 +615,16 @@ pub fn build(
         narrow: narrow.clone(),
         go_to: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
+        editor_guards: RefCell::new(Vec::new()),
     });
+    {
+        let ctx_pop = Rc::downgrade(&ctx);
+        ctx.blocks_nav.connect_popped(move |_, popped| {
+            if let Some(ctx) = ctx_pop.upgrade() {
+                ctx.editor_guards.borrow_mut().retain(|g| g.page != *popped);
+            }
+        });
+    }
 
     // ---------------------------------------------------------------- content
     // Not homogeneous: the window's minimum size follows the visible page only.
@@ -561,6 +659,7 @@ pub fn build(
     service.append(&service_label);
 
     let menu = gio::Menu::new();
+    menu.append(Some("Blocking limits"), Some("app.blocking-limits"));
     menu.append(Some("About DeepWork"), Some("app.about"));
     menu.append(Some("Quit"), Some("app.quit"));
     let menu_btn = gtk::MenuButton::builder()
@@ -600,8 +699,16 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
+        let store = store.clone();
         list.connect_row_activated(move |list, row| {
-            navigate_to(list, &stack, &content, &split, row.widget_name().as_str());
+            navigate_to(
+                list,
+                &stack,
+                &content,
+                &split,
+                &store,
+                row.widget_name().as_str(),
+            );
         });
     }
     {
@@ -609,11 +716,12 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
+        let store = store.clone();
         *ctx.go_to.borrow_mut() = Some(Box::new(move |name: &str| {
-            navigate_to(&list, &stack, &content, &split, name);
+            navigate_to(&list, &stack, &content, &split, &store, name);
         }));
     }
-    navigate_to(&list, &stack, &content, &split, NAV[0].name);
+    navigate_to(&list, &stack, &content, &split, &store, NAV[0].name);
 
     // ---------------------------------------------------------------- shortcuts
     let mut actions = Vec::with_capacity(NAV.len() + 1);
@@ -638,7 +746,9 @@ pub fn build(
                     if !ctx.store.online() {
                         return;
                     }
-                    if page == "freeze" && !ctx.store.capabilities().freeze {
+                    let caps = ctx.store.capabilities();
+                    let status = ctx.store.status();
+                    if !page_visible(page, &caps, status.as_deref()) {
                         return;
                     }
                     ctx.go(page);
@@ -663,7 +773,7 @@ pub fn build(
         let window = window.clone();
         mismatch.connect_button_clicked(move |_| {
             if let Some(app) = window.application() {
-                app.quit();
+                app.activate_action("quit", None);
             }
         });
     }
@@ -680,6 +790,9 @@ pub fn build(
         let store = store.clone();
         let top = top.clone();
         let list = list.clone();
+        let stack = stack.clone();
+        let content = content.clone();
+        let split = split.clone();
         let mismatch = mismatch.clone();
         let offline = offline.clone();
         move || {
@@ -709,14 +822,18 @@ pub fn build(
                 );
                 // Pages for features this OS doesn't have stay out of the way.
                 let caps = store.capabilities();
+                let s = store.status().unwrap();
                 let mut i = 0;
                 while let Some(row) = list.row_at_index(i) {
-                    if row.widget_name() == "freeze" {
-                        row.set_visible(caps.freeze);
-                    }
+                    let visible = page_visible(row.widget_name().as_str(), &caps, Some(&s));
+                    row.set_visible(visible);
                     i += 1;
                 }
-                let s = store.status().unwrap();
+                if let Some(current) = stack.visible_child_name()
+                    && !page_visible(current.as_str(), &caps, Some(&s))
+                {
+                    navigate_to(&list, &stack, &content, &split, &store, NAV[0].name);
+                }
                 let banner = version_mismatch_banner(deepwork_core::VERSION, &s.version);
                 if let Some(banner) = &banner {
                     mismatch.set_title(&banner.title);
@@ -771,9 +888,21 @@ pub fn build(
 
     debug_hooks(&ctx);
 
+    let allow_close = Rc::new(Cell::new(false));
+    let ctx_close = ctx.clone();
     window.connect_close_request(move |w| {
         if keep_running.get() {
             w.set_visible(false);
+            gtk::glib::Propagation::Stop
+        } else if allow_close.get() {
+            gtk::glib::Propagation::Proceed
+        } else if ctx_close.has_unsaved_editor_changes() {
+            let w = w.clone();
+            let allow_close = allow_close.clone();
+            ctx_close.confirm_discard_editor(Rc::new(move || {
+                allow_close.set(true);
+                w.close();
+            }));
             gtk::glib::Propagation::Stop
         } else {
             gtk::glib::Propagation::Proceed
@@ -830,6 +959,7 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})
             }
+            (Ok("limits"), _) => crate::dialogs::blocking_limits(Some(&ctx2.window)),
             _ => {}
         }
     });
@@ -936,7 +1066,109 @@ fn measure_frames(window: &adw::ApplicationWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deepwork_core::client::ClientError;
+    use deepwork_core::protocol::HardcoreStatus;
+
+    fn windows_caps() -> Capabilities {
+        Capabilities {
+            os: "Windows".into(),
+            websites: true,
+            website_allowlist: true,
+            browser_policies: true,
+            apps: true,
+            app_allowlist: true,
+            encrypted_dns: false,
+            https_filter: false,
+            tunnels: false,
+            freeze: false,
+            restart_lock: true,
+            hardcore: false,
+        }
+    }
+
+    fn status_with_hardcore(now: f64, until: f64) -> Status {
+        Status {
+            now,
+            hardcore: HardcoreStatus {
+                until,
+                warnings: vec![],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
+        let caps = windows_caps();
+        let s = status_with_hardcore(1000.0, 0.0);
+
+        assert!(page_visible("focus", &caps, Some(&s)));
+        assert!(page_visible("blocks", &caps, Some(&s)));
+        assert!(page_visible("stats", &caps, Some(&s)));
+        assert!(!page_visible("freeze", &caps, Some(&s)));
+        assert!(!page_visible("settings", &caps, Some(&s)));
+
+        assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
+        assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "focus");
+        assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "blocks");
+        assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
+    }
+
+    #[test]
+    fn settings_visible_when_any_interactive_or_active_section_exists() {
+        let s_idle = status_with_hardcore(1000.0, 0.0);
+
+        // Windows with encrypted_dns enabled.
+        let mut caps = windows_caps();
+        caps.encrypted_dns = true;
+        assert!(page_visible("settings", &caps, Some(&s_idle)));
+        assert_eq!(
+            resolve_page("settings", &caps, Some(&s_idle)).name,
+            "settings"
+        );
+
+        // Windows with https_filter enabled.
+        let mut caps = windows_caps();
+        caps.https_filter = true;
+        assert!(page_visible("settings", &caps, Some(&s_idle)));
+        assert_eq!(
+            resolve_page("settings", &caps, Some(&s_idle)).name,
+            "settings"
+        );
+
+        // Windows with active hardcore mode.
+        let caps = windows_caps();
+        let s_hc = status_with_hardcore(1000.0, 2000.0);
+        assert!(page_visible("settings", &caps, Some(&s_hc)));
+        assert_eq!(
+            resolve_page("settings", &caps, Some(&s_hc)).name,
+            "settings"
+        );
+
+        // Linux even without encrypted_dns / https_filter (e.g. missing nftables).
+        let linux_no_nft = Capabilities {
+            os: "Linux".into(),
+            freeze: true,
+            ..Default::default()
+        };
+        assert!(page_visible("settings", &linux_no_nft, Some(&s_idle)));
+        assert!(page_visible("freeze", &linux_no_nft, Some(&s_idle)));
+    }
+
+    #[test]
+    fn linux_and_legacy_daemons_keep_freeze_and_settings_visible() {
+        let s = status_with_hardcore(1000.0, 0.0);
+        for caps in [Capabilities::all("Linux"), Capabilities::all("")] {
+            assert!(page_visible("freeze", &caps, Some(&s)));
+            assert!(page_visible("settings", &caps, Some(&s)));
+            assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "freeze");
+            assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
+        }
+    }
+
+    #[test]
+    fn platform_limits_are_non_empty() {
+        assert!(!pages::settings::LIMITS.is_empty());
+    }
 
     #[test]
     fn offline_presentation_tailors_copy_and_command_visibility() {

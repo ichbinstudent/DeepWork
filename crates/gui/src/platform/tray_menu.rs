@@ -353,7 +353,7 @@ pub fn compute(
         }
     }
 
-    items.push(Item::separator());
+    let mut actions = vec![];
     if !idle.is_empty() {
         let blocks = idle
             .iter()
@@ -381,12 +381,17 @@ pub fn compute(
                     .with_icon((b.config.lock != LockKind::None).then_some(LOCK_ICON))
             })
             .collect();
-        items.push(Item::submenu("Start a block", blocks));
+        actions.push(Item::submenu("Start a block", blocks));
     } else if s.blocks.is_empty() {
-        items.push(Item::new("Create a block…", Action::Open(Some("blocks"))));
+        actions.push(Item::new("Create a block…", Action::Open(Some("blocks"))));
     }
-    if !frozen {
-        items.push(Item::new("Freeze computer…", Action::Open(Some("freeze"))));
+    let can_freeze = s.capabilities.os.is_empty() || s.capabilities.freeze;
+    if !frozen && can_freeze {
+        actions.push(Item::new("Freeze computer…", Action::Open(Some("freeze"))));
+    }
+    if !actions.is_empty() {
+        items.push(Item::separator());
+        items.extend(actions);
     }
     items.push(Item::separator());
     if let Some(on) = show_timer {
