@@ -75,7 +75,8 @@ fn render_sites(ed: &Rc<Editor>) {
     }
     ed.add_site.set_title(add_title);
     ed.add_site.set_sensitive(can_add);
-    ed.import_sites.set_sensitive(can_add);
+    ed.import_sites
+        .set_sensitive(can_add && !ed.importing.get());
     ed.sites_group.set_title(&if total == 0 {
         title.to_string()
     } else {
@@ -205,7 +206,123 @@ fn render_exceptions(ed: &Rc<Editor>) {
     );
 }
 
+/// Maximum file size accepted by `Import…` (32 MiB) so accidentally picking
+/// a huge binary file cannot exhaust memory.
+const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+enum ReadImportError {
+    Cancelled,
+    TooLarge(usize),
+    Io(glib::Error),
+}
+
+fn classify_gio_error(err: glib::Error) -> ReadImportError {
+    if err.matches(gio::IOErrorEnum::Cancelled) {
+        ReadImportError::Cancelled
+    } else {
+        ReadImportError::Io(err)
+    }
+}
+
+async fn read_file_bounded_async(
+    file: &gio::File,
+    max_bytes: usize,
+    cancellable: &gio::Cancellable,
+) -> Result<Vec<u8>, ReadImportError> {
+    if cancellable.is_cancelled() {
+        return Err(ReadImportError::Cancelled);
+    }
+    let (tx, rx) = async_channel::bounded(1);
+    file.read_async(glib::Priority::DEFAULT, Some(cancellable), move |res| {
+        let _ = tx.send_blocking(res);
+    });
+    let stream = match rx.recv().await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(classify_gio_error(e)),
+        Err(_) => return Err(ReadImportError::Cancelled),
+    };
+
+    let mut buf = Vec::new();
+    loop {
+        if cancellable.is_cancelled() {
+            stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+            return Err(ReadImportError::Cancelled);
+        }
+        let remaining = max_bytes.saturating_sub(buf.len());
+        let chunk_len = READ_CHUNK_BYTES.min(remaining + 1);
+        let (tx, rx) = async_channel::bounded(1);
+        stream.read_bytes_async(
+            chunk_len,
+            glib::Priority::DEFAULT,
+            Some(cancellable),
+            move |res| {
+                let _ = tx.send_blocking(res);
+            },
+        );
+        let chunk = match rx.recv().await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+                return Err(classify_gio_error(e));
+            }
+            Err(_) => {
+                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+                return Err(ReadImportError::Cancelled);
+            }
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        if buf.len() + chunk.len() > max_bytes {
+            stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+            return Err(ReadImportError::TooLarge(max_bytes));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
+    Ok(buf)
+}
+
+async fn import_file_async(
+    file: gio::File,
+    max_bytes: usize,
+    cancellable: gio::Cancellable,
+) -> Result<(Vec<String>, usize), ReadImportError> {
+    let bytes = read_file_bounded_async(&file, max_bytes, &cancellable).await?;
+    if cancellable.is_cancelled() {
+        return Err(ReadImportError::Cancelled);
+    }
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let text = String::from_utf8_lossy(&bytes);
+        let parsed = lists::parse_domain_list(&text);
+        let _ = tx.send_blocking(parsed);
+    });
+    let Ok(parsed) = rx.recv().await else {
+        return Err(ReadImportError::Cancelled);
+    };
+    if cancellable.is_cancelled() {
+        return Err(ReadImportError::Cancelled);
+    }
+    Ok(parsed)
+}
+
+fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable) {
+    let mut slot = ed.import_cancellable.borrow_mut();
+    if slot.as_ref() == Some(cancellable) {
+        *slot = None;
+    }
+    ed.importing.set(false);
+    ed.import_sites
+        .set_sensitive(ed.draft.borrow().can_add_sites());
+}
+
 fn import_sites(ed: &Rc<Editor>) {
+    if ed.importing.get() || !ed.draft.borrow().can_add_sites() {
+        return;
+    }
     let lists_filter = gtk::FileFilter::new();
     lists_filter.set_name(Some("Domain lists"));
     lists_filter.add_mime_type("text/plain");
@@ -223,28 +340,74 @@ fn import_sites(ed: &Rc<Editor>) {
         .modal(true)
         .filters(&filters)
         .build();
-    let ed = ed.clone();
+
+    let cancellable = gio::Cancellable::new();
+    ed.importing.set(true);
+    ed.import_sites.set_sensitive(false);
+    *ed.import_cancellable.borrow_mut() = Some(cancellable.clone());
+
+    let ed_weak = Rc::downgrade(ed);
+    let sites_weak = ed.sites.downgrade();
+    let cancellable_cb = cancellable.clone();
     dialog.open(
         Some(&ed.ctx.window.clone()),
-        gio::Cancellable::NONE,
+        Some(&cancellable),
         move |res| {
-            let Ok(file) = res else { return };
-            let bytes = match file.load_contents(gio::Cancellable::NONE) {
-                Ok((bytes, _)) => bytes,
-                Err(e) => return ed.ctx.toast(&format!("Couldn't read the file: {e}")),
+            let Ok(file) = res else {
+                if !cancellable_cb.is_cancelled()
+                    && let Some(ed) = ed_weak.upgrade()
+                {
+                    finish_import_guard(&ed, &cancellable_cb);
+                }
+                return;
             };
-            let (domains, skipped) = lists::parse_domain_list(&String::from_utf8_lossy(&bytes));
-            let added = ed.draft.borrow_mut().import_sites(domains);
-            render_sites(&ed);
-            let mut msg = format!("Imported {}", plural(added.0, "website", "websites"));
-            if added.1 > 0 {
-                msg.push_str(&format!(", {} over the limit of {MAX_WEBSITES}", added.1));
-            }
-            if skipped > 0 {
-                msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
-            }
-            msg.push_str(". Save to apply.");
-            ed.ctx.toast(&msg);
+            let ed_weak = ed_weak.clone();
+            let sites_weak = sites_weak.clone();
+            let cancellable = cancellable_cb.clone();
+            glib::spawn_future_local(async move {
+                let result = import_file_async(file, MAX_IMPORT_BYTES, cancellable.clone()).await;
+                if cancellable.is_cancelled() {
+                    return;
+                }
+                let (Some(ed), Some(_sites)) = (ed_weak.upgrade(), sites_weak.upgrade()) else {
+                    return;
+                };
+                match result {
+                    Ok((domains, skipped)) => {
+                        finish_import_guard(&ed, &cancellable);
+                        let added = ed.draft.borrow_mut().import_unique_sites(domains);
+                        render_sites(&ed);
+                        let mut msg =
+                            format!("Imported {}", plural(added.0, "website", "websites"));
+                        if added.1 > 0 {
+                            msg.push_str(&format!(
+                                ", {} over the limit of {MAX_WEBSITES}",
+                                added.1
+                            ));
+                        }
+                        if skipped > 0 {
+                            msg.push_str(&format!(
+                                ", skipped {}",
+                                plural(skipped, "line", "lines")
+                            ));
+                        }
+                        msg.push_str(". Save to apply.");
+                        ed.ctx.toast(&msg);
+                    }
+                    Err(ReadImportError::Cancelled) => {}
+                    Err(ReadImportError::TooLarge(limit)) => {
+                        finish_import_guard(&ed, &cancellable);
+                        ed.ctx.toast(&format!(
+                            "Couldn't read the file: file exceeds the {} MiB import limit",
+                            limit / (1024 * 1024)
+                        ));
+                    }
+                    Err(ReadImportError::Io(e)) => {
+                        finish_import_guard(&ed, &cancellable);
+                        ed.ctx.toast(&format!("Couldn't read the file: {e}"));
+                    }
+                }
+            });
         },
     );
 }
@@ -583,3 +746,6 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     ed.apps_group.add(&ed.apps);
     render_apps(ed);
 }
+
+#[cfg(test)]
+mod tests;

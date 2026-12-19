@@ -11,7 +11,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use deepwork_core::{describe_schedule, format_time};
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 
 use crate::a11y;
 use crate::apps::{self, AppEntry};
@@ -144,6 +144,8 @@ struct Editor {
     add_lists: gtk::Button,
     installed: Vec<AppEntry>,
     discard_dialog_open: Cell<bool>,
+    importing: Cell<bool>,
+    import_cancellable: RefCell<Option<gio::Cancellable>>,
 }
 
 impl Editor {
@@ -154,6 +156,13 @@ impl Editor {
             self.add_app.text().as_str(),
             self.password.text().as_str(),
         )
+    }
+
+    pub(super) fn cancel_import(&self) {
+        if let Some(cancellable) = self.import_cancellable.borrow_mut().take() {
+            cancellable.cancel();
+        }
+        self.importing.set(false);
     }
 }
 
@@ -423,6 +432,8 @@ fn open_with_draft_and_return(
             .build(),
         installed: apps::installed(),
         discard_dialog_open: Cell::new(false),
+        importing: Cell::new(false),
+        import_cancellable: RefCell::new(None),
     });
     // Features the service can't provide on this OS.
     let caps = ctx.store.capabilities();
@@ -1334,6 +1345,22 @@ fn open_with_draft_and_return(
         .child(&tv)
         .can_pop(false)
         .build();
+    {
+        let ed_cancel = Rc::downgrade(&ed);
+        page.connect_hidden(move |_| {
+            if let Some(ed) = ed_cancel.upgrade() {
+                ed.cancel_import();
+            }
+        });
+    }
+    {
+        let ed_cancel = Rc::downgrade(&ed);
+        page.connect_destroy(move |_| {
+            if let Some(ed) = ed_cancel.upgrade() {
+                ed.cancel_import();
+            }
+        });
+    }
 
     let confirm_discard: ConfirmDiscardFn = {
         let (ed, prefs, name) = (ed.clone(), prefs.clone(), name.clone());

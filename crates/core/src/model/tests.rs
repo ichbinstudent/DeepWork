@@ -93,9 +93,23 @@ fn domains_are_normalized() {
         "news.ycombinator.com"
     );
     assert_eq!(normalize_domain("www.co").unwrap(), "www.co");
+    assert_eq!(
+        normalize_domain("  HTTPS://user:pass@WWW.Sub.Example.COM:8443/a?b=1#c  ").unwrap(),
+        "sub.example.com"
+    );
+    assert_eq!(
+        normalize_domain("..*.*.WWW.Example.ORG..").unwrap(),
+        "example.org"
+    );
     assert!(normalize_domain("localhost").is_err());
     assert!(normalize_domain("bad_domain.com").is_err());
     assert!(normalize_domain("1.2.3.4").is_err());
+    assert!(normalize_domain("example.123").is_err());
+    assert!(normalize_domain("-leading.example.com").is_err());
+    assert!(normalize_domain("trailing-.example.com").is_err());
+    assert!(normalize_domain("empty..label.com").is_err());
+    assert!(normalize_domain("").is_err());
+    assert!(normalize_domain(&format!("{}.com", "a".repeat(64))).is_err());
 }
 
 #[test]

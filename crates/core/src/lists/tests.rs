@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use super::*;
-use crate::model::normalize_app;
+use crate::model::{normalize_app, normalize_domain};
 
 #[test]
 fn builtin_lists_are_valid() {
@@ -100,4 +102,50 @@ not a domain
     );
     // localhost line, ip6-localhost line, allow rule, "not a domain"
     assert_eq!(skipped, 4);
+}
+
+#[test]
+fn parses_large_mixed_list_preserving_order_dedup_and_skipped() {
+    let mut text = String::new();
+    text.push_str("# header comment\n");
+    text.push_str("[Adblock Plus 2.0]\n");
+    text.push_str("! comment line\n");
+    for i in 0..25_000 {
+        if i % 5 == 0 {
+            text.push_str(&format!("0.0.0.0 Tracker-{i}.Example.COM\n"));
+        } else if i % 5 == 1 {
+            text.push_str(&format!("||tracker-{i}.example.com^$third-party\n"));
+        } else if i % 5 == 2 {
+            text.push_str(&format!(
+                "127.0.0.1 tracker-{i}.example.com duplicate-{}.example.com\n",
+                i / 5
+            ));
+        } else if i % 5 == 3 {
+            text.push_str(&format!("https://www.tracker-{i}.example.com/path?x=1\n"));
+        } else {
+            text.push_str(&format!("*.tracker-{i}.example.com # inline comment\n"));
+        }
+        // Interleave case-insensitive duplicates and skipped lines.
+        if i % 100 == 0 {
+            text.push_str(&format!("0.0.0.0 tracker-{i}.example.com\n"));
+            text.push_str("@@||allowed.example.com^\n");
+            text.push_str("0.0.0.0 localhost\n");
+            text.push_str("invalid_token_only\n");
+        }
+    }
+
+    let (domains, skipped) = parse_domain_list(&text);
+    // 25_000 unique tracker-* domains + 5_000 unique duplicate-* domains.
+    assert_eq!(domains.len(), 30_000);
+    assert_eq!(domains[0], "tracker-0.example.com");
+    assert_eq!(domains[1], "tracker-1.example.com");
+    assert_eq!(domains[2], "tracker-2.example.com");
+    assert_eq!(domains[3], "duplicate-0.example.com");
+    assert_eq!(domains[4], "tracker-3.example.com");
+    assert_eq!(domains[5], "tracker-4.example.com");
+    // 250 groups * 3 skipped lines each (allow rule, localhost, invalid_token_only)
+    assert_eq!(skipped, 750);
+    // All returned domains must be unique and already normalized.
+    let unique: BTreeSet<&str> = domains.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), domains.len());
 }
