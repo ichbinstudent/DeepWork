@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+use crate::a11y;
 use crate::theme::{
     BAR_HIGHLIGHT_BORDER_ALPHA, BASELINE_ALPHA, CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA,
     GRIDLINE_ALPHA,
@@ -12,8 +13,8 @@ use crate::theme::{
 use crate::util::{plural, short_duration};
 
 use super::{
-    a11y, accent, clamp_callout_rect, connect_theme_redraw, draw_callout, measure_text,
-    on_font_change, rounded_rect, set_source_alpha, set_source_opaque, text,
+    accent, clamp_callout_rect, connect_theme_redraw, draw_callout, measure_text, on_font_change,
+    rounded_rect, set_source_alpha, set_source_opaque, text,
 };
 
 const LABEL_SCALE: f64 = 7.5 / 11.0;

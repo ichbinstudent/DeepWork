@@ -6,11 +6,12 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
+use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, icon_button, pill,
-    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, signature, text_button,
+    rebuild_listbox, set_control_name, set_row_key, signature, text_button,
 };
 use crate::window::Ctx;
 
@@ -130,12 +131,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         let action = if b.active {
                             let btn = text_button("Add time", &[]);
                             set_control_name(&btn, "add-time");
-                            set_accessible_name(&btn, &format!("Add time to {}", b.config.name));
+                            a11y::set_label(&btn, &format!("Add time to {}", b.config.name));
                             btn
                         } else {
                             let btn = text_button("Start", &[]);
                             set_control_name(&btn, "start");
-                            set_accessible_name(&btn, &format!("Start {}", b.config.name));
+                            a11y::set_label(&btn, &format!("Start {}", b.config.name));
                             btn
                         };
                         {

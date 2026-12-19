@@ -15,9 +15,7 @@ use crate::announce::{
     count_search_matches, format_duration_announcement, format_search_announcement,
 };
 use crate::apps::{self, AppEntry};
-use crate::util::{
-    FormError, WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by,
-};
+use crate::util::{FormError, WrapToggleGroup, decorative_icon};
 use crate::window::Ctx;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -175,7 +173,10 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     content.append(&big_box);
 
     let toggles = WrapToggleGroup::new(PRESETS);
-    set_accessible_name(&toggles.widget, "Duration presets");
+    a11y::set_label(
+        toggles.widget.upcast_ref::<gtk::Widget>(),
+        "Duration presets",
+    );
     content.append(&toggles.widget);
 
     let hours = adw::SpinRow::with_range(0.0, 24.0 * 30.0, 1.0);
@@ -817,7 +818,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     shown.set_attributes(Some(&attrs));
     content.append(&shown);
     let entry = gtk::Entry::builder().placeholder_text("Type here…").build();
-    set_accessible_name(&entry, "Challenge text");
+    a11y::set_label(&entry, "Challenge text");
     entry.add_css_class("monospace");
     let entry_error = FormError::new(&entry);
     const PASTE_DISABLED_MSG: &str = "Pasting is disabled. Type one character at a time.";
@@ -839,7 +840,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
         .css_classes(["muted-text", "numeric", "caption"])
         .build();
     content.append(&progress);
-    set_described_by(&entry, &[&instruction, &progress]);
+    a11y::set_described_by(&entry, &[instruction.upcast_ref(), progress.upcast_ref()]);
     let go = big_button("Unlock", "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
@@ -1535,7 +1536,7 @@ pub fn choose_app(
         .placeholder_text("Search apps")
         .hexpand(true)
         .build();
-    set_accessible_name(&search, "Search apps");
+    a11y::set_label(&search, "Search apps");
     let stack = adw::ViewStack::new();
     let dialog = adw::Dialog::builder()
         .title("Choose an app")

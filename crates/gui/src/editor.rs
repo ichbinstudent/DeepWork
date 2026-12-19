@@ -18,7 +18,7 @@ use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
     FormError, decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill,
-    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
+    rebuild_listbox, set_control_name, set_row_key, text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
@@ -520,11 +520,11 @@ fn open_with_draft_and_return(
     let colors = a11y::radio_group(4, &color_row);
     colors.set_valign(gtk::Align::Center);
     colors.set_align(1.0);
-    set_accessible_name(&colors, "Color");
+    a11y::set_label(colors.upcast_ref::<gtk::Widget>(), "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
         let b = a11y::radio_toggle(&dot(c), c);
-        set_accessible_name(&b, &format!("Color: {c}"));
+        a11y::set_label(&b, &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));
@@ -978,7 +978,7 @@ fn open_with_draft_and_return(
     };
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
-    set_accessible_name(&cal, "Protect until date");
+    a11y::set_label(&cal, "Protect until date");
     let protect_error = FormError::new(&cal);
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
@@ -1017,7 +1017,7 @@ fn open_with_draft_and_return(
         .popover(&pop)
         .valign(gtk::Align::Center)
         .build();
-    set_accessible_name(&date_btn, "Choose protect-until date");
+    a11y::set_label(&date_btn, "Choose protect-until date");
     date_btn.add_css_class("flat");
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);

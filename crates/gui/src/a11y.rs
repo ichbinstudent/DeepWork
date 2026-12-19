@@ -1,8 +1,76 @@
 //! Shared GTK4 accessibility widget helpers (WCAG 2.2 SC 1.3.1).
 
 use adw::prelude::*;
+use gtk::accessible::{Property, Relation, State};
 
 use crate::util::pill;
+
+/// Create a keyboard-focusable `gtk::DrawingArea` with the given accessible
+/// role.
+///
+/// In GTK4, `accessible-role` is construct-only, so custom Cairo widgets must
+/// assign their role at construction time.
+pub fn drawing_area(role: gtk::AccessibleRole) -> gtk::DrawingArea {
+    gtk::DrawingArea::builder()
+        .accessible_role(role)
+        .focusable(true)
+        .build()
+}
+
+/// Set `AccessibleProperty::Label` on an accessible widget.
+pub fn set_label(widget: &impl IsA<gtk::Accessible>, label: &str) {
+    widget.update_property(&[Property::Label(label)]);
+}
+
+/// Set `AccessibleProperty::Description` on an accessible widget.
+pub fn set_description(widget: &impl IsA<gtk::Accessible>, description: &str) {
+    widget.update_property(&[Property::Description(description)]);
+}
+
+/// Link `widget` to one or more labelling widgets via
+/// `AccessibleRelation::LabelledBy`.
+pub fn set_labelled_by(widget: &impl IsA<gtk::Accessible>, labels: &[&gtk::Accessible]) {
+    widget.update_relation(&[Relation::LabelledBy(labels)]);
+}
+
+/// Link `widget` to one or more describing widgets via
+/// `AccessibleRelation::DescribedBy`.
+pub fn set_described_by(widget: &impl IsA<gtk::Accessible>, targets: &[&gtk::Accessible]) {
+    widget.update_relation(&[Relation::DescribedBy(targets)]);
+}
+
+/// Link `widget` to an extended description / data table widget via
+/// `AccessibleRelation::Details`.
+pub fn set_details(widget: &impl IsA<gtk::Accessible>, targets: &[&gtk::Accessible]) {
+    widget.update_relation(&[Relation::Details(targets)]);
+}
+
+/// Initialize numeric bounds (`ValueMin` and `ValueMax`) for a progress bar or
+/// range widget.
+pub fn set_progress_range(widget: &impl IsA<gtk::Accessible>, min: f64, max: f64) {
+    widget.update_property(&[Property::ValueMin(min), Property::ValueMax(max)]);
+}
+
+/// Update the accessible label, current numeric value, and human-readable value
+/// text for a progress bar or range widget.
+pub fn set_progress_value(
+    widget: &impl IsA<gtk::Accessible>,
+    label: &str,
+    now: f64,
+    value_text: &str,
+) {
+    widget.update_property(&[
+        Property::Label(label),
+        Property::ValueNow(now),
+        Property::ValueText(value_text),
+    ]);
+}
+
+/// Hide a purely decorative or duplicate overlaid widget from assistive
+/// technologies while keeping it visually rendered.
+pub fn hide_from_screen_reader(widget: &impl IsA<gtk::Accessible>) {
+    widget.update_state(&[State::Hidden(true)]);
+}
 
 /// Build a `gtk::Label` exposed as a heading at the given `level` (1..=6).
 pub fn heading_label(text: &str, level: i32, css_class: &str) -> gtk::Label {
@@ -128,7 +196,10 @@ pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> adw::Wr
         .line_spacing(spacing)
         .accessible_role(gtk::AccessibleRole::RadioGroup)
         .build();
-    crate::util::set_labelled_by(&group, &[labelled_by]);
+    set_labelled_by(
+        group.upcast_ref::<gtk::Widget>(),
+        &[labelled_by.upcast_ref::<gtk::Widget>().upcast_ref()],
+    );
     group
 }
 

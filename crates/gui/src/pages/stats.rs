@@ -15,7 +15,6 @@ use crate::apps;
 use crate::util::{
     icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration, signature,
 };
-use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
 
@@ -291,7 +290,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let chart_heading = a11y::heading_label("Focus time, last 14 days", 2, "heading");
     chart_heading.set_xalign(0.0);
     a11y::label_container(&chart_card, gtk::AccessibleRole::Group, &chart_heading);
-    widget_a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
+    a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
     chart_card.append(&chart_heading);
     chart_card.append(&chart.area);
 
@@ -300,13 +299,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .margin_top(8)
         .build();
     table_list.add_css_class("boxed-list");
-    widget_a11y::set_label(&table_list, "Daily focus time, last 14 days");
+    a11y::set_label(&table_list, "Daily focus time, last 14 days");
     let table_expander = gtk::Expander::builder()
         .label("Daily focus data (14 days)")
         .expanded(false)
         .child(&table_list)
         .build();
-    widget_a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
+    a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
     chart_card.append(&table_expander);
     content.append(&chart_card);
 
