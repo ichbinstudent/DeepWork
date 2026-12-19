@@ -171,6 +171,18 @@ fn confirm_hardcore(ed: &Rc<Editor>, row: &adw::ComboRow, previous: u32) {
     d.present(Some(&ed.ctx.window));
 }
 
+fn list_app_names_for(
+    l: &lists::FilterList,
+    os: lists::TargetOs,
+    installed: &[AppEntry],
+) -> Vec<String> {
+    l.apps_for(os)
+        .map(|a| apps::describe_list_app(a, installed))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn render_lists(ed: &Rc<Editor>) {
     let ids = ed.draft.borrow().config.lists.clone();
     ed.lists_group.set_title(&if ids.is_empty() {
@@ -210,14 +222,8 @@ fn render_lists(ed: &Rc<Editor>) {
                     .build();
                 row.add_row(&r);
             }
-            if !l.apps.is_empty() {
-                let names: Vec<String> = l
-                    .apps
-                    .iter()
-                    .map(|a| apps::describe_rule(a, &ed.installed).0)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+            let names = list_app_names_for(l, lists::TargetOs::current(), &ed.installed);
+            if !names.is_empty() {
                 let r = adw::ActionRow::builder()
                     .title("Applications")
                     .subtitle(glib::markup_escape_text(&names.join(", ")).as_str())
@@ -1172,6 +1178,24 @@ fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
         .child(&tv)
         .build();
     {
+        let shortcuts = gtk::ShortcutController::new();
+        shortcuts.set_scope(gtk::ShortcutScope::Managed);
+        let save_btn = save.clone();
+        let action = gtk::CallbackAction::new(move |_, _| {
+            if save_btn.is_sensitive() && save_btn.is_mapped() {
+                save_btn.emit_clicked();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        shortcuts.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>s"),
+            Some(action),
+        ));
+        page.add_controller(shortcuts);
+    }
+    {
         let (ed, password_error) = (ed.clone(), password_error.clone());
         save.connect_clicked(move |btn| {
             let cfg = ed.draft.borrow().config.clone();
@@ -1256,5 +1280,35 @@ mod tests {
                 expected_tomorrow.day_of_month()
             )
         );
+    }
+
+    #[test]
+    fn list_app_names_filters_by_os_and_prefers_installed_names() {
+        let social = lists::get("social").expect("social list");
+        let linux_names = list_app_names_for(social, lists::TargetOs::Linux, &[]);
+        assert_eq!(linux_names, vec!["Tokodon", "Tuba"]);
+
+        let mac_names = list_app_names_for(social, lists::TargetOs::MacOs, &[]);
+        assert!(mac_names.is_empty());
+
+        let win_names = list_app_names_for(social, lists::TargetOs::Windows, &[]);
+        assert_eq!(
+            win_names,
+            vec!["Facebook", "Instagram", "LinkedIn", "TikTok", "X (Twitter)"]
+        );
+        assert!(
+            win_names.iter().all(|n| !n.contains('_')),
+            "Windows preview should show friendly labels, not AppX IDs: {win_names:?}"
+        );
+
+        let installed = vec![AppEntry {
+            name: "Tokodon (Custom)".into(),
+            icon: None,
+            rules: vec!["org.kde.tokodon".into(), "tokodon".into()],
+            allow_path: None,
+            detail: "org.kde.tokodon".into(),
+        }];
+        let resolved = list_app_names_for(social, lists::TargetOs::Linux, &installed);
+        assert_eq!(resolved, vec!["Tokodon (Custom)", "Tuba"]);
     }
 }
