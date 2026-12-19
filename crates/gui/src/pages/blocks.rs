@@ -142,7 +142,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             let (ctx, id) = (ctx.clone(), b.id.clone());
                             action.connect_clicked(move |_| {
                                 if let Some(b) = ctx.store.block(&id) {
-                                    dialogs::start(&ctx, &b);
+                                    dialogs::start(&ctx, &b, None);
                                 }
                             });
                         }
