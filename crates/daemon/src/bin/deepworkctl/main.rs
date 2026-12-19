@@ -5,7 +5,7 @@ use std::io::{IsTerminal, Write};
 use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, BlockConfig, LockKind, normalize_app_rule, normalize_domain};
-use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
 use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
@@ -13,7 +13,9 @@ const USAGE: &str = "usage: deepworkctl <command>
   status                 show blocks and what's running
   start <block> <min>    start a block for <min> minutes
   stop <block>           stop a block (unlocked active blocks require a cooldown)
-  unlock <block>         unlock a block with a random-text or password lock
+  unlock <block> [session|settings]
+                         unlock a block's session (default) or settings with a
+                         random-text or password lock
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
@@ -409,10 +411,17 @@ fn main() {
                 Err(e) => fail(&e),
             }
         }
-        ["unlock", key] => {
+        ["unlock", key] | ["unlock", key, "session"] | ["unlock", key, "settings"] => {
+            let scope = if args.get(2).map(String::as_str) == Some("settings") {
+                UnlockScope::Settings
+            } else {
+                UnlockScope::Session
+            };
             let s = status();
             let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
-            let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
+            let text = client
+                .unlock_challenge(&b.id, scope)
+                .unwrap_or_else(|e| fail(&e));
             let answer = match unlock_prompt(b, &text) {
                 UnlockPrompt::Masked(prompt) => {
                     read_masked_line(&prompt).unwrap_or_else(|e| fail(&e))
@@ -427,7 +436,7 @@ fn main() {
                 }
             };
             client
-                .unlock(&b.id, answer.trim_end_matches(['\r', '\n']))
+                .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
                 .unwrap_or_else(|e| fail(&e));
             println!("Unlocked “{}”", b.config.name);
         }
