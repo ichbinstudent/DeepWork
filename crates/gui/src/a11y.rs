@@ -42,11 +42,13 @@ fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label)
         .label(label)
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["stat-label"])
         .build();
     let value = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["stat-value"])
         .build();
 
@@ -65,6 +67,7 @@ fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label)
             .label(sub)
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .css_classes(["caption", "muted-text"])
             .build();
         container.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
