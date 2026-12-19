@@ -1,4 +1,114 @@
-# Repository Agent Instructions
+# AGENTS.md
+
+Guidance for contributors and coding agents working in the DeepWork repository.
+
+## Workspace & Toolchain
+
+- **Workspace members** (`Cargo.toml`):
+  - `crates/core` (`deepwork-core`): data model, locking/weakening rules, schedules, and wire protocol.
+  - `crates/daemon` (`deepwork-daemon`, `deepworkctl`): privileged service and CLI.
+  - `crates/gui` (`deepwork`): GTK4 / libadwaita desktop app and tray indicator (requires GTK `>= 4.14` and libadwaita `>= 1.7`).
+- **Rust edition / MSRV** (`Cargo.toml`): edition `2024`, `rust-version = "1.92"`.
+- **Pinned Rust toolchain** (`rust-toolchain.toml`):
+  - `channel = "1.99.1"`
+  - `components = ["rustfmt", "clippy"]`
+  - `profile = "minimal"`
+  - `rustup` automatically selects this toolchain inside the repository (or run `rustup toolchain install`).
+
+## One-Time Git Hook Setup
+
+Enable the repository-tracked pre-commit hook once per clone (requires only POSIX `sh`, Git, and Rust—no Python or `pre-commit` framework):
+
+```sh
+git config core.hooksPath .githooks
+```
+
+On every commit, `.githooks/pre-commit` runs:
+
+1. `cargo fmt --all --check`
+2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`) with a warning when GTK4/libadwaita dev libraries are absent.
+3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing when `pwsh` is installed).
+4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`), printing a clear warning if a tool is absent.
+
+## Local CI Checks (Raw Commands)
+
+Run the exact checks enforced by `.github/workflows/ci.yml` before pushing or opening a pull request.
+
+### Full Linux Workspace (requires GTK4 >= 4.14 and libadwaita >= 1.7)
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+### Portable Crates (Windows or Linux without GTK4/libadwaita dev libraries)
+
+```sh
+cargo fmt --all --check
+cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
+cargo test -p deepwork-core -p deepwork-daemon --locked
+```
+
+### Dependency Policy (`deny.toml`)
+
+Checks security advisories, GPL-3.0-or-later compatible licenses, banned crates/wildcards, and dependency sources:
+
+```sh
+cargo deny check advisories licenses sources bans
+```
+
+### PowerShell Script Validation (`.github/scripts/*.ps1`)
+
+Windows PowerShell 5.1 reads UTF-8 files without a BOM as ANSI, so all `.github/scripts/*.ps1` files must be ASCII-only and free of syntax errors.
+
+With PowerShell (`pwsh`, matches `.github/workflows/ci.yml` AST + ASCII check):
+
+```powershell
+$bad = $false
+foreach ($f in Get-ChildItem .github/scripts/*.ps1) {
+  $errors = $null
+  [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+  foreach ($e in $errors) { Write-Host "$($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad = $true }
+  # Windows PowerShell 5.1 reads scripts without a BOM as ANSI.
+  if ((Get-Content $f -Raw -Encoding UTF8) -match '[^\x00-\x7F]') {
+    Write-Host "$($f.Name): use ASCII only (Windows PowerShell misreads other characters)"; $bad = $true
+  }
+}
+if ($bad) { exit 1 }
+```
+
+POSIX `sh` ASCII-only check (works without `pwsh`):
+
+```sh
+for f in .github/scripts/*.ps1; do
+  [ -e "$f" ] || continue
+  if [ "$(LC_ALL=C tr -d '\000-\177' < "$f" | wc -c)" -gt 0 ]; then
+    echo "$f: use ASCII only (Windows PowerShell misreads other characters)" >&2
+    exit 1
+  fi
+done
+```
+
+### Linux Desktop Metadata (`data/`)
+
+```sh
+desktop-file-validate data/*.desktop
+appstreamcli validate --no-net data/*.metainfo.xml
+```
+
+## Optional `justfile` Wrapper
+
+If [`just`](https://github.com/casey/just) is installed, the root `justfile` provides recipes matching the commands above:
+
+- `just fmt` — format check
+- `just clippy` / `just clippy-portable` — strict Clippy (full workspace / portable crates)
+- `just test` / `just test-portable` — tests (full workspace / portable crates)
+- `just deny` — `cargo-deny` check
+- `just check-ps1` — `.github/scripts/*.ps1` ASCII and AST check
+- `just check-linux-meta` — `desktop-file-validate` and `appstreamcli`
+- `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`
+- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `check-linux-meta`)
 
 ## Local Validation Commands
 
@@ -72,20 +182,7 @@ Runs the full suite including the Microsoft Defender custom scan (falling back t
 
 If you have a pre-built Win32 window helper (`windowed.exe` compiled from `.github/scripts/windowed.c`), pass `-WindowedExe <path>` to skip compiling the temporary `.NET` helper.
 
-## PowerShell Script Verification
+## Repository Conventions
 
-Before pushing edits to any `.github/scripts/*.ps1` file, run the same PowerShell AST parser and ASCII-only check enforced by `.github/workflows/ci.yml`:
-
-```powershell
-$bad = $false
-foreach ($f in Get-ChildItem .github/scripts/*.ps1) {
-  $errors = $null
-  [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
-  foreach ($e in $errors) { Write-Host "$($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad = $true }
-  # Windows PowerShell 5.1 reads scripts without a BOM as ANSI.
-  if ((Get-Content $f -Raw -Encoding UTF8) -match '[^\x00-\x7F]') {
-    Write-Host "$($f.Name): use ASCII only (Windows PowerShell misreads other characters)"; $bad = $true
-  }
-}
-if ($bad) { exit 1 }
-```
+- Put unit tests in a sibling `tests.rs` file (`#[cfg(test)] mod tests;`), not inline. CodeQL (`.github/workflows/codeql.yml`) skips `tests.rs` files.
+- Never weaken or disable Clippy lints, `deny.toml` policies, or CI checks to make local checks pass.
