@@ -18,8 +18,8 @@ use crate::theme::{
 };
 
 use super::{
-    accent, connect_theme_redraw, is_dark, measure_text, on_font_change, rounded_rect,
-    set_source_alpha, set_source_opaque, text,
+    accent, clamp_callout_rect, connect_theme_redraw, draw_callout, is_dark, measure_text,
+    on_font_change, rounded_rect, set_source_alpha, set_source_opaque, text,
 };
 
 pub const SLOT_MIN: u32 = 30;
@@ -28,6 +28,9 @@ pub const SLOTS: usize = 7 * SLOTS_PER_DAY;
 
 const HOUR_SCALE: f64 = 7.5 / 11.0;
 const DAY_SCALE: f64 = 8.5 / 11.0;
+const CALLOUT_SCALE: f64 = 8.0 / 11.0;
+const CALLOUT_PAD_X: f64 = 8.0;
+const CALLOUT_PAD_Y: f64 = 4.0;
 const MIN_LEFT: f64 = 40.0;
 const MIN_TOP: f64 = 20.0;
 const MIN_ROW_H: f64 = 26.0;
@@ -100,6 +103,20 @@ impl GridMetrics {
             .floor()
             .clamp(0.0, 6.0) as usize;
         (row, col)
+    }
+
+    pub(crate) fn cell_at_in_grid(&self, total_w: f64, x: f64, y: f64) -> Option<GridCell> {
+        let grid_bottom = self.top + 7.0 * (self.row_h + self.gap) - self.gap;
+        if x < self.left || x > total_w || y < self.top || y > grid_bottom {
+            return None;
+        }
+        let cw = self.cell_width(total_w);
+        let col = ((x - self.left) / cw).floor() as isize;
+        let row = ((y - self.top) / (self.row_h + self.gap)).floor() as isize;
+        if !(0..SLOTS_PER_DAY as isize).contains(&col) || !(0..7).contains(&row) {
+            return None;
+        }
+        Some((row as usize, col as usize))
     }
 }
 
@@ -212,6 +229,38 @@ pub(crate) fn format_slot_time(col: usize) -> String {
     )
 }
 
+pub(crate) fn format_slot_range(col_start: usize, col_end: usize) -> String {
+    let (c0, c1) = (col_start.min(col_end), col_start.max(col_end));
+    if c0 == c1 {
+        return format_slot_time(c0);
+    }
+    let start = c0 as u32 * SLOT_MIN;
+    let end = (c1 as u32 + 1) * SLOT_MIN;
+    format!(
+        "{:02}:{:02}–{:02}:{:02}",
+        start / 60,
+        start % 60,
+        end / 60,
+        end % 60
+    )
+}
+
+pub(crate) fn format_hover_readout(cell: GridCell) -> String {
+    format!("{} {}", DAY_NAMES[cell.0], format_slot_time(cell.1))
+}
+
+pub(crate) fn format_drag_readout(start: GridCell, current: GridCell, paint: bool) -> String {
+    let (r0, r1) = (start.0.min(current.0), start.0.max(current.0));
+    let days = if r0 == r1 {
+        DAY_NAMES[r0].to_string()
+    } else {
+        format!("{}–{}", DAY_NAMES[r0], DAY_NAMES[r1])
+    };
+    let time = format_slot_range(start.1, current.1);
+    let action = if paint { "Paint" } else { "Erase" };
+    format!("{action}: {days} {time}")
+}
+
 pub(crate) fn describe_slot(row: usize, col: usize, active: bool, locked: bool) -> String {
     let day = DAY_NAMES[row];
     let time = format_slot_time(col);
@@ -245,6 +294,7 @@ pub struct ScheduleGrid {
     /// Slots that can't be removed (block is locked).
     fixed: Rc<RefCell<Slots>>,
     drag: Rc<Cell<Option<Drag>>>,
+    hover: Rc<Cell<Option<GridCell>>>,
     cursor: Rc<Cell<GridCell>>,
     shift_anchor: Rc<Cell<Option<ShiftAnchor>>>,
     on_change: Rc<RefCell<Option<ChangeFn>>>,
@@ -302,6 +352,7 @@ impl ScheduleGrid {
             slots: Rc::new(RefCell::new([false; SLOTS])),
             fixed: Rc::new(RefCell::new([false; SLOTS])),
             drag: Rc::new(Cell::new(None)),
+            hover: Rc::new(Cell::new(None)),
             cursor: Rc::new(Cell::new((0, 0))),
             shift_anchor: Rc::new(Cell::new(None)),
             on_change: Rc::default(),
@@ -311,6 +362,7 @@ impl ScheduleGrid {
         connect_theme_redraw(&grid.area);
         grid.setup_draw();
         grid.setup_drag();
+        grid.setup_motion();
         grid.setup_keyboard();
         grid.setup_focus();
         {
@@ -353,18 +405,20 @@ impl ScheduleGrid {
         let slots = self.slots.clone();
         let fixed = self.fixed.clone();
         let drag = self.drag.clone();
+        let hover = self.hover.clone();
         let metrics = self.metrics.clone();
         let cursor = self.cursor.clone();
-        self.area.set_draw_func(move |area, cr, w, _h| {
+        self.area.set_draw_func(move |area, cr, w, h| {
             let m = GridMetrics::measure(area);
             metrics.set(m);
-            let w = w as f64;
+            let (w, h) = (w as f64, h as f64);
             let fg = area.color();
             let acc = accent();
             let cw = m.cell_width(w);
             let slots = slots.borrow();
             let fixed = fixed.borrow();
             let drag = drag.get();
+            let hover_cell = hover.get();
             let now_mow = minute_of_week(deepwork_core::now());
             let today = (now_mow / 1440.0) as usize;
 
@@ -507,6 +561,60 @@ impl ScheduleGrid {
                 rounded_rect(cr, fx - 1.0, fy - 1.0, fw + 2.0, m.row_h + 2.0, 4.0);
                 let _ = cr.stroke();
             }
+
+            // Subtle outline around the hovered cell when not dragging.
+            if drag.is_none()
+                && let Some((hr, hc)) = hover_cell
+            {
+                let hx = m.left + hc as f64 * cw + if hc % 2 == 0 { 1.0 } else { 0.0 };
+                let hy = m.top + hr as f64 * (m.row_h + m.gap);
+                let hw = (cw - 1.5).max(1.0);
+                cr.set_line_width(1.5);
+                set_source_alpha(cr, &fg, PREVIEW_BORDER_ALPHA);
+                rounded_rect(cr, hx, hy, hw, m.row_h, 3.0);
+                let _ = cr.stroke();
+            }
+
+            // Live hover or drag time readout pill, clamped strictly inside widget bounds.
+            let readout = if let Some(d) = drag {
+                Some((format_drag_readout(d.start, d.current, d.paint), d.current))
+            } else {
+                hover_cell.map(|c| (format_hover_readout(c), c))
+            };
+            if let Some((label, (ar, ac))) = readout {
+                let (tw, th) = measure_text(area, &label, CALLOUT_SCALE, true);
+                let box_w = tw + 2.0 * CALLOUT_PAD_X;
+                let box_h = th + 2.0 * CALLOUT_PAD_Y;
+                let anchor_x = m.left + (ac as f64 + 0.5) * cw;
+                let cell_y = m.top + ar as f64 * (m.row_h + m.gap);
+                let preferred_y = cell_y - box_h - 6.0;
+                let fallback_y = cell_y + m.row_h + 6.0;
+                let max_y = h.max(m.content_height() as f64);
+                let (cx, cy) = clamp_callout_rect(
+                    anchor_x,
+                    preferred_y,
+                    fallback_y,
+                    box_w,
+                    box_h,
+                    m.left,
+                    (w - 2.0).max(m.left),
+                    2.0,
+                    (max_y - 2.0).max(2.0),
+                );
+                draw_callout(
+                    area,
+                    cr,
+                    &fg,
+                    &label,
+                    cx,
+                    cy,
+                    box_w,
+                    box_h,
+                    CALLOUT_PAD_X,
+                    CALLOUT_PAD_Y,
+                    CALLOUT_SCALE,
+                );
+            }
         });
     }
 
@@ -589,6 +697,32 @@ impl ScheduleGrid {
             });
         }
         self.area.add_controller(gesture);
+    }
+
+    fn setup_motion(&self) {
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let hover = self.hover.clone();
+            let area = self.area.clone();
+            let metrics = self.metrics.clone();
+            motion.connect_motion(move |_, x, y| {
+                let next = metrics.get().cell_at_in_grid(area.width() as f64, x, y);
+                if hover.get() != next {
+                    hover.set(next);
+                    area.queue_draw();
+                }
+            });
+        }
+        {
+            let hover = self.hover.clone();
+            let area = self.area.clone();
+            motion.connect_leave(move |_| {
+                if hover.take().is_some() {
+                    area.queue_draw();
+                }
+            });
+        }
+        self.area.add_controller(motion);
     }
 
     fn setup_keyboard(&self) {
