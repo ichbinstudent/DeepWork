@@ -295,6 +295,11 @@ fn main() -> glib::ExitCode {
                 std::mem::forget(gapp.hold());
             }
 
+            let blocking_limits = gio::ActionEntry::builder("blocking-limits")
+                .activate(|gapp: &adw::Application, _, _| {
+                    dialogs::blocking_limits(gapp.active_window().as_ref());
+                })
+                .build();
             let about = gio::ActionEntry::builder("about")
                 .activate(|gapp: &adw::Application, _, _| {
                     let dialog = adw::AboutDialog::builder()
@@ -327,7 +332,7 @@ fn main() -> glib::ExitCode {
                     })
                     .build()
             };
-            gapp.add_action_entries([about, quit, open_focus]);
+            gapp.add_action_entries([blocking_limits, about, quit, open_focus]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
             gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
