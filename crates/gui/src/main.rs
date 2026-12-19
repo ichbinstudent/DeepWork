@@ -28,6 +28,9 @@ use crate::store::Store;
 use crate::window::Ctx;
 
 pub const APP_ID: &str = "io.github.ichbinstudent.DeepWork";
+pub const REPO_URL: &str = "https://github.com/ichbinstudent/deepwork";
+pub const TROUBLESHOOTING_URL: &str =
+    "https://github.com/ichbinstudent/deepwork/blob/main/docs/TROUBLESHOOTING.md";
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
 fn load_style() {
@@ -88,6 +91,26 @@ fn build_notification(title: &str, body: &str, urgency: NotificationUrgency) -> 
     n.set_default_action("app.show");
     n.set_priority(notification_priority(urgency));
     n
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayStartDecision {
+    Confirm(u32),
+    Execute(u32),
+}
+
+fn tray_start_decision(
+    block: &deepwork_core::protocol::BlockStatus,
+    minutes: u32,
+    add_time: bool,
+) -> TrayStartDecision {
+    if platform::tray_menu::needs_confirmation(block) {
+        TrayStartDecision::Confirm(minutes)
+    } else if add_time {
+        TrayStartDecision::Execute(dialogs::effective_minutes(block, minutes))
+    } else {
+        TrayStartDecision::Execute(minutes)
+    }
 }
 
 /// Everything the app-level callbacks share.
@@ -173,14 +196,29 @@ impl App {
             Action::Open(page) => {
                 self.show(page);
             }
-            Action::Start(id, m) => self.report(move |c| c.start_block(&id, m)),
+            Action::Start(id, m) => {
+                if let Some(b) = self.store.block(&id) {
+                    match tray_start_decision(&b, m, false) {
+                        TrayStartDecision::Confirm(m) => {
+                            dialogs::start(&self.show(Some("focus")), &b, Some(m));
+                        }
+                        TrayStartDecision::Execute(m) => {
+                            self.report(move |c| c.start_block(&id, m));
+                        }
+                    }
+                }
+            }
             Action::AddTime(id, m) => {
-                let m = self
-                    .store
-                    .block(&id)
-                    .map(|b| dialogs::effective_minutes(&b, m))
-                    .unwrap_or(m);
-                self.report(move |c| c.start_block(&id, m));
+                if let Some(b) = self.store.block(&id) {
+                    match tray_start_decision(&b, m, true) {
+                        TrayStartDecision::Confirm(m) => {
+                            dialogs::start(&self.show(Some("focus")), &b, Some(m));
+                        }
+                        TrayStartDecision::Execute(m) => {
+                            self.report(move |c| c.start_block(&id, m));
+                        }
+                    }
+                }
             }
             Action::Stop(id) => with_block(&id, &|ctx, b| {
                 if b.config.lock == deepwork_core::model::LockKind::None {
@@ -191,7 +229,7 @@ impl App {
                 }
             }),
             Action::EndBreak(id) => self.report(move |c| c.end_break(&id)),
-            Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b)),
+            Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b, None)),
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
             Action::Break(id) => with_block(&id, &|ctx, b| dialogs::take_break(ctx, b)),
             Action::ToggleTimer => self.store.refresh(),
@@ -288,7 +326,7 @@ fn main() -> glib::ExitCode {
                             deepwork_core::VERSION.to_string()
                         })
                         .developer_name("DeepWork contributors")
-                        .website("https://github.com/ichbinstudent/deepwork")
+                        .website(REPO_URL)
                         .issue_url("https://github.com/ichbinstudent/deepwork/issues")
                         .license_type(gtk::License::Gpl30)
                         .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
@@ -361,6 +399,8 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::tray_menu::test_util::block;
+    use deepwork_core::model::LockKind;
     use deepwork_core::protocol::Event;
 
     fn event(seq: u64, kind: &str) -> Event {
@@ -468,6 +508,37 @@ mod tests {
                 "Hardcore mode resumes after 15:00."
             ),
             "Administrator rights are back for an hour — Hardcore mode resumes after 15:00."
+        );
+    }
+
+    #[test]
+    fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
+        for lock in LockKind::ALL {
+            let mut idle = block(false, false);
+            idle.config.lock = lock;
+            let expected_start = if lock == LockKind::None {
+                TrayStartDecision::Execute(120)
+            } else {
+                TrayStartDecision::Confirm(120)
+            };
+            assert_eq!(tray_start_decision(&idle, 120, false), expected_start);
+
+            let mut active = block(true, lock != LockKind::None);
+            active.config.lock = lock;
+            let expected_add = if lock == LockKind::None {
+                TrayStartDecision::Execute(60)
+            } else {
+                TrayStartDecision::Confirm(60)
+            };
+            assert_eq!(tray_start_decision(&active, 60, true), expected_add);
+        }
+
+        // An active block marked locked requires confirmation even if lock is None.
+        let mut locked_none = block(true, true);
+        locked_none.config.lock = LockKind::None;
+        assert_eq!(
+            tray_start_decision(&locked_none, 15, true),
+            TrayStartDecision::Confirm(15)
         );
     }
 }

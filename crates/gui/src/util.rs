@@ -392,6 +392,13 @@ pub fn list_summary(l: &deepwork_core::lists::FilterList) -> String {
 }
 
 /// "all apps but 2" for a block that allows only some apps.
+pub fn all_websites_but(allowed: usize) -> String {
+    match allowed {
+        0 => "all websites".into(),
+        n => format!("all websites but {n}"),
+    }
+}
+
 pub fn all_apps_but(allowed: usize) -> String {
     match allowed {
         0 => "all apps".into(),
@@ -406,8 +413,10 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
         parts.push(plural(cfg.lists.len(), "list", "lists"));
     }
     let (sites, apps) = (cfg.effective_websites().len(), cfg.effective_apps().len());
-    if sites > 0 {
-        parts.push(plural(sites, "website", "websites"));
+    match cfg.allowed_websites() {
+        Some(allowed) => parts.push(all_websites_but(allowed.len())),
+        None if sites > 0 => parts.push(plural(sites, "website", "websites")),
+        None => {}
     }
     match cfg.allowed_apps() {
         Some(allowed) => parts.push(all_apps_but(allowed.len())),
