@@ -278,6 +278,15 @@ struct Gate {
     cvar: Condvar,
 }
 
+/// Releases a [`Gate`] on drop so panicking tests cannot leak blocked workers.
+struct GateGuard(Arc<Gate>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl Gate {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -286,15 +295,19 @@ impl Gate {
         })
     }
 
+    fn guard(self: &Arc<Self>) -> GateGuard {
+        GateGuard(Arc::clone(self))
+    }
+
     fn wait(&self) {
-        let mut open = self.open.lock().unwrap();
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         while !*open {
-            open = self.cvar.wait(open).unwrap();
+            open = self.cvar.wait(open).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     fn release(&self) {
-        *self.open.lock().unwrap() = true;
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.cvar.notify_all();
     }
 }
@@ -302,6 +315,7 @@ impl Gate {
 #[test]
 fn apply_does_not_block_on_slow_dns() {
     let gate = Gate::new();
+    let _gate_guard = gate.guard();
     let lookup_gate = Arc::clone(&gate);
     let lookup: LookupFn = Arc::new(move |_| {
         lookup_gate.wait();
@@ -318,13 +332,11 @@ fn apply_does_not_block_on_slow_dns() {
     let mut plan = plan_with_domains(&["example.com".into()]);
     plan.frozen = true;
 
-    let started = Instant::now();
+    // `gate` remains closed across `apply`, so returning proves DNS does not block it.
     h.enforcer.apply(&plan);
-    let elapsed = started.elapsed();
-
     assert!(
-        elapsed < Duration::from_millis(100),
-        "Enforcer::apply blocked on DNS for {elapsed:?}"
+        h.enforcer.deferred_hosts.is_some(),
+        "DNS lookup should still be in-flight while gate is closed"
     );
     // Freeze screen lock must run immediately even while DNS is in-flight.
     assert_eq!(h.locks.load(Ordering::SeqCst), 1);
@@ -334,10 +346,13 @@ fn apply_does_not_block_on_slow_dns() {
 
 #[test]
 fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
+    let gate = Gate::new();
+    let _gate_guard = gate.guard();
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
     let looked_up = Arc::new(Mutex::new(HashSet::new()));
 
+    let lookup_gate = Arc::clone(&gate);
     let lookup_in_flight = Arc::clone(&in_flight);
     let lookup_peak = Arc::clone(&peak_in_flight);
     let lookup_seen = Arc::clone(&looked_up);
@@ -345,7 +360,7 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
         let cur = lookup_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         lookup_peak.fetch_max(cur, Ordering::SeqCst);
         lookup_seen.lock().unwrap().insert(host.to_string());
-        std::thread::sleep(Duration::from_millis(20));
+        lookup_gate.wait();
         lookup_in_flight.fetch_sub(1, Ordering::SeqCst);
         let idx = host
             .trim_start_matches("www.")
@@ -367,13 +382,12 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     let domains: Vec<String> = (0..200).map(|i| format!("d{i:03}.example")).collect();
     let plan = plan_with_domains(&domains);
 
-    let started = Instant::now();
+    // Both the initial tick and a follow-up tick must return while the DNS gate is closed.
     h.enforcer.apply(&plan);
-    let first_tick = started.elapsed();
-
+    h.enforcer.apply(&plan);
     assert!(
-        first_tick < Duration::from_millis(100),
-        "200-domain apply tick took {first_tick:?} (expected < 100ms)"
+        h.enforcer.deferred_hosts.is_some(),
+        "in-flight batch should remain deferred while gate is closed"
     );
     assert_eq!(h.enforcer.resolver.spawned_workers, RESOLVER_WORKERS);
 
@@ -389,7 +403,8 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
         "domains beyond MAX_RESOLVE_DOMAINS should be written immediately"
     );
 
-    // Drive ticks until background resolution finishes.
+    // Release the gate and drive ticks until background resolution finishes.
+    gate.release();
     let poll_start = Instant::now();
     while h.enforcer.deferred_hosts.is_some() {
         assert!(
@@ -397,12 +412,7 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
             "background resolution did not complete in time"
         );
         std::thread::sleep(Duration::from_millis(25));
-        let tick_start = Instant::now();
         h.enforcer.apply(&plan);
-        assert!(
-            tick_start.elapsed() < Duration::from_millis(100),
-            "follow-up apply tick blocked"
-        );
     }
 
     assert!(
@@ -636,7 +646,7 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
 struct CountingStore(Arc<AtomicUsize>);
 
 impl crate::browser::PolicyStore for CountingStore {
-    fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -753,7 +763,7 @@ struct FlakyStore {
 }
 
 impl crate::browser::PolicyStore for FlakyStore {
-    fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let prev = self
             .fail_remaining
