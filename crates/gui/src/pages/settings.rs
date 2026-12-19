@@ -127,7 +127,7 @@ fn should_clear_settings_error(
 
 /// What DeepWork can't stop on this OS.
 #[cfg(not(windows))]
-const LIMITS: &[(&str, &str)] = &[
+pub const LIMITS: &[(&str, &str)] = &[
     (
         "Administrator access",
         "Anyone with sudo can stop the service, except while a hardcore block runs. Locks \
@@ -151,7 +151,7 @@ const LIMITS: &[(&str, &str)] = &[
 
 /// What DeepWork can't stop on this OS.
 #[cfg(windows)]
-const LIMITS: &[(&str, &str)] = &[
+pub const LIMITS: &[(&str, &str)] = &[
     (
         "Administrator access",
         "Any administrator can stop the service or edit the hosts file. Locks make giving up \
@@ -167,6 +167,32 @@ const LIMITS: &[(&str, &str)] = &[
         "Apps that tunnel all traffic elsewhere bypass the hosts file. Block those websites too.",
     ),
 ];
+
+/// Whether the Settings page has any interactive or active sections to show.
+pub fn has_interactive_content(
+    caps: &deepwork_core::protocol::Capabilities,
+    status: Option<&deepwork_core::protocol::Status>,
+) -> bool {
+    let website_blocking = caps.os == "Linux" || caps.encrypted_dns || caps.https_filter;
+    let hardcore_active = status.is_some_and(|s| s.hardcore.until > s.now);
+    website_blocking || hardcore_active
+}
+
+/// Build the "What can still get through" preferences group for the current OS.
+pub fn limits_group(title: Option<&str>) -> adw::PreferencesGroup {
+    let limits = adw::PreferencesGroup::new();
+    if let Some(title) = title {
+        limits.set_title(title);
+    }
+    for &(title, text) in LIMITS {
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(text)
+            .build();
+        limits.add(&row);
+    }
+    limits
+}
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
@@ -296,16 +322,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     backup_group.add(&import_row);
     content.append(&backup_group);
 
-    let limits = adw::PreferencesGroup::builder()
-        .title("What can still get through")
-        .build();
-    for &(title, text) in LIMITS {
-        let row = adw::ActionRow::builder()
-            .title(title)
-            .subtitle(text)
-            .build();
-        limits.add(&row);
-    }
+    let limits = limits_group(Some("What can still get through"));
     content.append(&limits);
 
     let help = adw::PreferencesGroup::builder().title("Help").build();
