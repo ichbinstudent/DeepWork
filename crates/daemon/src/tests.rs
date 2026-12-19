@@ -169,13 +169,13 @@ fn startup_enforcement_runs_immediately_without_waiting() {
         enforcer.boot_id(),
         enforcer.capabilities(),
     )));
-    let mut saver = persist::Saver::new(opts.state_dir.join("state.json"), Arc::clone(&daemon));
+    let saver = persist::Saver::new(opts.state_dir.join("state.json"), Arc::clone(&daemon));
 
     let started = Instant::now();
     run_enforcement_loop(
         &daemon,
         &mut enforcer,
-        &mut saver,
+        &saver,
         || applied.load(Ordering::SeqCst),
         Duration::from_millis(100),
     );

@@ -12,8 +12,7 @@ use super::Editor;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    FormError, decorative_icon, icon_button_labeled, plural, rebuild_listbox, set_control_name,
-    set_row_key,
+    decorative_icon, icon_button_labeled, plural, rebuild_listbox, set_control_name, set_row_key,
 };
 
 fn render_sites(ed: &Rc<Editor>) {
@@ -341,6 +340,81 @@ fn render_apps(ed: &Rc<Editor>) {
     );
 }
 
+pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
+    let text = ed.add_site.text().to_string();
+    if text.trim().is_empty() {
+        return true;
+    }
+    match ed.draft.borrow_mut().add_sites(&text) {
+        Ok(()) => {
+            ed.add_site.set_text("");
+            ed.site_error.clear();
+            render_sites(ed);
+            true
+        }
+        Err(e) => {
+            ed.site_error.set(&e);
+            false
+        }
+    }
+}
+
+pub(super) fn commit_pending_exception(ed: &Rc<Editor>) -> bool {
+    if ed.draft.borrow().config.website_mode != WebsiteMode::Block {
+        return true;
+    }
+    let text = ed.add_exception.text().to_string();
+    if text.trim().is_empty() {
+        return true;
+    }
+    match ed.draft.borrow_mut().add_exceptions(&text) {
+        Ok(()) => {
+            ed.add_exception.set_text("");
+            ed.exception_error.clear();
+            render_exceptions(ed);
+            true
+        }
+        Err(e) => {
+            ed.exception_error.set(&e);
+            false
+        }
+    }
+}
+
+pub(super) fn commit_pending_app(ed: &Rc<Editor>) -> bool {
+    let text = ed.add_app.text().trim().to_string();
+    if text.is_empty() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    let text = {
+        let allow_mode = ed.draft.borrow().config.app_mode == AppMode::Allow;
+        if allow_mode {
+            match deepwork_core::model::resolve_linux_allow_path(&text) {
+                Ok(canonical) => canonical,
+                Err(e) => {
+                    ed.app_error.set(&e.0);
+                    return false;
+                }
+            }
+        } else {
+            text
+        }
+    };
+    match ed.draft.borrow_mut().add_apps(&[text]) {
+        Ok(()) => {
+            ed.add_app.set_text("");
+            ed.app_error.clear();
+            render_apps(ed);
+            true
+        }
+        Err(e) => {
+            ed.app_error.set(&e);
+            false
+        }
+    }
+}
+
 pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     let (mode, locked) = {
         let draft = ed.draft.borrow();
@@ -381,8 +455,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     }
     ed.sites_group.add(&allow_only);
     let add_site = ed.add_site.clone();
-    let site_error = FormError::new(&add_site);
-    site_error.clear_on_changed(&add_site);
+    ed.site_error.clear_on_changed(&add_site);
     let import = ed.import_sites.clone();
     import.add_css_class("flat");
     {
@@ -390,65 +463,38 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
         import.connect_clicked(move |_| import_sites(&ed));
     }
     ed.sites_group.set_header_suffix(Some(&import));
-    let on_add_site = {
-        let (ed, site_error) = (ed.clone(), site_error.clone());
-        move |row: &adw::EntryRow| {
-            let text = row.text().to_string();
-            if text.trim().is_empty() {
-                return;
-            }
-            let result = ed.draft.borrow_mut().add_sites(&text);
-            match result {
-                Ok(_) => {
-                    row.set_text("");
-                    site_error.clear();
-                    render_sites(&ed);
-                }
-                Err(e) => {
-                    site_error.set(&e);
-                }
-            }
-        }
-    };
     {
-        let f = on_add_site.clone();
-        add_site.connect_apply(move |r| f(r));
+        let ed = ed.clone();
+        add_site.connect_apply(move |_| {
+            commit_pending_site(&ed);
+        });
     }
-    add_site.connect_entry_activated(move |r| on_add_site(r));
+    {
+        let ed = ed.clone();
+        add_site.connect_entry_activated(move |_| {
+            commit_pending_site(&ed);
+        });
+    }
     ed.sites_group.add(&add_site);
-    ed.sites_group.add(site_error.widget());
+    ed.sites_group.add(ed.site_error.widget());
     ed.sites_group.add(&ed.sites);
 
     let add_exception = ed.add_exception.clone();
-    let exception_error = FormError::new(&add_exception);
-    exception_error.clear_on_changed(&add_exception);
-    let on_add_exception = {
-        let (ed, exception_error) = (ed.clone(), exception_error.clone());
-        move |row: &adw::EntryRow| {
-            let text = row.text().to_string();
-            if text.trim().is_empty() {
-                return;
-            }
-            let result = ed.draft.borrow_mut().add_exceptions(&text);
-            match result {
-                Ok(_) => {
-                    row.set_text("");
-                    exception_error.clear();
-                    render_exceptions(&ed);
-                }
-                Err(e) => {
-                    exception_error.set(&e);
-                }
-            }
-        }
-    };
+    ed.exception_error.clear_on_changed(&add_exception);
     {
-        let f = on_add_exception.clone();
-        add_exception.connect_apply(move |r| f(r));
+        let ed = ed.clone();
+        add_exception.connect_apply(move |_| {
+            commit_pending_exception(&ed);
+        });
     }
-    add_exception.connect_entry_activated(move |r| on_add_exception(r));
+    {
+        let ed = ed.clone();
+        add_exception.connect_entry_activated(move |_| {
+            commit_pending_exception(&ed);
+        });
+    }
     ed.exceptions_group.add(&add_exception);
-    ed.exceptions_group.add(exception_error.widget());
+    ed.exceptions_group.add(ed.exception_error.widget());
     ed.exceptions_group.add(&ed.exceptions);
 
     render_sites(ed);
@@ -489,15 +535,14 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     }
     ed.apps_group.add(&allow_only);
     let add_app = ed.add_app.clone();
-    let app_error = FormError::new(&add_app);
-    app_error.clear_on_changed(&add_app);
+    ed.app_error.clear_on_changed(&add_app);
     let choose = ed.choose_app.clone();
     choose.add_css_class("flat");
     {
-        let (ed, app_error) = (ed.clone(), app_error.clone());
+        let ed = ed.clone();
         choose.connect_clicked(move |_| {
             let mode = ed.draft.borrow().config.app_mode;
-            let (ed2, app_error) = (ed.clone(), app_error.clone());
+            let ed2 = ed.clone();
             dialogs::choose_app(&ed.ctx, &ed.installed, mode, move |entry| {
                 let result = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                     match &entry.allow_path {
@@ -512,57 +557,29 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 };
                 match result {
                     Ok(_) => {
-                        app_error.clear();
+                        ed2.app_error.clear();
                         render_apps(&ed2);
                     }
-                    Err(e) => app_error.set(&e),
+                    Err(e) => ed2.app_error.set(&e),
                 }
             });
         });
     }
     ed.apps_group.set_header_suffix(Some(&choose));
-    let on_add_app = {
-        let (ed, app_error) = (ed.clone(), app_error.clone());
-        move |row: &adw::EntryRow| {
-            let text = row.text().trim().to_string();
-            if text.is_empty() {
-                return;
-            }
-            #[cfg(target_os = "linux")]
-            let text = {
-                let allow_mode = ed.draft.borrow().config.app_mode == AppMode::Allow;
-                if allow_mode {
-                    match deepwork_core::model::resolve_linux_allow_path(&text) {
-                        Ok(canonical) => canonical,
-                        Err(e) => {
-                            app_error.set(&e.0);
-                            return;
-                        }
-                    }
-                } else {
-                    text
-                }
-            };
-            let result = ed.draft.borrow_mut().add_apps(&[text]);
-            match result {
-                Ok(_) => {
-                    row.set_text("");
-                    app_error.clear();
-                    render_apps(&ed);
-                }
-                Err(e) => {
-                    app_error.set(&e);
-                }
-            }
-        }
-    };
     {
-        let f = on_add_app.clone();
-        add_app.connect_apply(move |r| f(r));
+        let ed = ed.clone();
+        add_app.connect_apply(move |_| {
+            commit_pending_app(&ed);
+        });
     }
-    add_app.connect_entry_activated(move |r| on_add_app(r));
+    {
+        let ed = ed.clone();
+        add_app.connect_entry_activated(move |_| {
+            commit_pending_app(&ed);
+        });
+    }
     ed.apps_group.add(&add_app);
-    ed.apps_group.add(app_error.widget());
+    ed.apps_group.add(ed.app_error.widget());
     ed.apps_group.add(&ed.apps);
     render_apps(ed);
 }
