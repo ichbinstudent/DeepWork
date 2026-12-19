@@ -11,6 +11,31 @@ pub mod windows;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Parse a `MAJOR.MINOR.PATCH` semantic version string into numeric components.
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let parse_part = |part: Option<&str>| -> Option<u64> {
+        let part = part?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let major = parse_part(parts.next())?;
+    let minor = parse_part(parts.next())?;
+    let patch = parse_part(parts.next())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Compare two `MAJOR.MINOR.PATCH` semantic version strings numerically.
+/// Returns `None` if either version cannot be parsed.
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
+}
+
 /// Current wall-clock time in unix seconds.
 pub fn now() -> f64 {
     std::time::SystemTime::now()

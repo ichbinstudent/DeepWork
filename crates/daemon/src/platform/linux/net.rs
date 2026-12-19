@@ -1,5 +1,6 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use deepwork_core::protocol::NetStatus;
@@ -158,6 +159,13 @@ impl NetGuard for LinuxNet {
                 .clone()
                 .or_else(|| self.proxy_error.clone()),
         }
+    }
+
+    fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {
+        self.proxy
+            .as_ref()
+            .map(Proxy::drain_blocked_counts)
+            .unwrap_or_default()
     }
 
     fn cleanup(&mut self) {
