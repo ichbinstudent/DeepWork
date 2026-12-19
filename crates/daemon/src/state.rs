@@ -8,9 +8,9 @@ use std::sync::Arc;
 use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK,
-    LockKind, MAX_HARDCORE_SECONDS, Settings, TimeZone, WEEK_MINUTES, hash_password, pin_zone,
-    random_text, schedule_minutes, settings_weakening, system_zone, today_key, today_key_in,
-    validate_config, verify_password, weakening_reasons, zones_differ,
+    LockKind, MAX_HARDCORE_SECONDS, Settings, TimeZone, WEEK_MINUTES, WebsiteMode, hash_password,
+    pin_zone, random_text, schedule_minutes, settings_weakening, system_zone, today_key,
+    today_key_in, validate_config, verify_password, weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -99,6 +99,14 @@ pub struct Plan {
     /// win, so adding websites to a locked block, which is allowed, can't
     /// push out ones it already blocked.
     pub priority: Vec<String>,
+    /// Active website allowlist sets (one per enforcing block with
+    /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
+    /// active: a site is allowed only when *every* set permits it and
+    /// `domains` does not deny it.
+    pub allow_domains: Vec<BTreeSet<String>>,
+    /// Effective allowed domains across `allow_domains` (excluding any domain
+    /// denied by `domains`), ordered by lock priority for browser policies.
+    pub allowed_priority: Vec<String>,
     pub apps: AppRules,
     pub frozen: bool,
     /// Block encrypted DNS servers (only while websites are blocked).
@@ -480,8 +488,8 @@ impl Daemon {
                 next_lock_order,
                 ..
             } = &mut self.p;
-            let mut locked_sites: HashSet<&str> = HashSet::new();
-            let mut new_locked: Vec<&str> = Vec::new();
+            let mut locked_sites: HashSet<String> = HashSet::new();
+            let mut new_locked: Vec<String> = Vec::new();
             for b in blocks.iter() {
                 let enforcing = self.was_enforcing.contains(&b.id);
                 let locked = self.was_locked.contains(&b.id);
@@ -497,6 +505,9 @@ impl Daemon {
                             .allow_only
                             .push((allowed.to_vec(), b.config.name.clone()));
                     }
+                    if let Some(allowed) = b.config.allowed_websites() {
+                        plan.allow_domains.push(allowed.iter().cloned().collect());
+                    }
                 }
                 if enforcing || locked {
                     new_locked.clear();
@@ -506,16 +517,24 @@ impl Daemon {
                         }
                         if locked {
                             if !lock_order.contains_key(site) {
-                                new_locked.push(site);
+                                new_locked.push(site.to_string());
                             }
-                            locked_sites.insert(site);
+                            locked_sites.insert(site.to_string());
                         }
                     });
+                    if locked && let Some(allowed) = b.config.allowed_websites() {
+                        for site in allowed {
+                            if !lock_order.contains_key(site.as_str()) {
+                                new_locked.push(site.clone());
+                            }
+                            locked_sites.insert(site.clone());
+                        }
+                    }
                     if !new_locked.is_empty() {
                         new_locked.sort_unstable();
                         new_locked.dedup();
                         for site in &new_locked {
-                            lock_order.insert((*site).to_string(), *next_lock_order);
+                            lock_order.insert(site.clone(), *next_lock_order);
                             *next_lock_order += 1;
                             self.dirty = true;
                         }
@@ -536,12 +555,34 @@ impl Daemon {
         // Stable: the rest stays in alphabetical order.
         plan.priority
             .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+        if !plan.allow_domains.is_empty() {
+            let candidates: BTreeSet<String> = plan
+                .allow_domains
+                .iter()
+                .flat_map(|s| s.iter().cloned())
+                .collect();
+            plan.allowed_priority = candidates
+                .into_iter()
+                .filter(|site| {
+                    !set_matches_domain(&plan.domains, site)
+                        && plan
+                            .allow_domains
+                            .iter()
+                            .all(|allow| set_matches_domain(allow, site))
+                })
+                .collect();
+            plan.allowed_priority
+                .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+        }
         plan.hardcore_until = hardcore_until;
         plan.frozen = frozen;
-        // Hardcore blocks always get the network protections.
-        let websites = !plan.domains.is_empty();
-        plan.block_doh = (self.p.settings.block_doh || plan.block_tunnels) && websites;
-        plan.https_filter = (self.p.settings.https_filter || plan.block_tunnels) && websites;
+        // Hardcore blocks and website allowlists always get the network protections.
+        let allowlist_active = !plan.allow_domains.is_empty();
+        let websites = !plan.domains.is_empty() || allowlist_active;
+        plan.block_doh =
+            (self.p.settings.block_doh || plan.block_tunnels || allowlist_active) && websites;
+        plan.https_filter =
+            (self.p.settings.https_filter || plan.block_tunnels || allowlist_active) && websites;
 
         let plan = Arc::new(plan);
         self.cached_plan = Some(Arc::clone(&plan));
@@ -674,8 +715,8 @@ impl Daemon {
             next_lock_order,
             ..
         } = &mut self.p;
-        let mut locked_sites: HashSet<&str> = HashSet::new();
-        let mut new_locked: Vec<&str> = Vec::new();
+        let mut locked_sites: HashSet<String> = HashSet::new();
+        let mut new_locked: Vec<String> = Vec::new();
         for b in blocks.iter() {
             if !b.locked(now, &self.boot_id) {
                 continue;
@@ -683,15 +724,23 @@ impl Daemon {
             new_locked.clear();
             visit_effective_websites(&b.config, |site| {
                 if !lock_order.contains_key(site) {
-                    new_locked.push(site);
+                    new_locked.push(site.to_string());
                 }
-                locked_sites.insert(site);
+                locked_sites.insert(site.to_string());
             });
+            if let Some(allowed) = b.config.allowed_websites() {
+                for site in allowed {
+                    if !lock_order.contains_key(site.as_str()) {
+                        new_locked.push(site.clone());
+                    }
+                    locked_sites.insert(site.clone());
+                }
+            }
             if !new_locked.is_empty() {
                 new_locked.sort_unstable();
                 new_locked.dedup();
                 for site in &new_locked {
-                    lock_order.insert((*site).to_string(), *next_lock_order);
+                    lock_order.insert(site.clone(), *next_lock_order);
                     *next_lock_order += 1;
                     self.dirty = true;
                 }
@@ -1097,6 +1146,7 @@ impl Daemon {
         &self,
         cfg: &BlockConfig,
         old_lock: Option<LockKind>,
+        old_website_mode: Option<WebsiteMode>,
         old_app_mode: Option<AppMode>,
     ) -> R<()> {
         if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
@@ -1105,6 +1155,18 @@ impl Daemon {
                 format!(
                     "The “{}” lock isn't available on {} yet",
                     cfg.lock.label(),
+                    self.caps.os
+                ),
+            ));
+        }
+        if cfg.website_mode == WebsiteMode::Allow
+            && !self.caps.website_allowlist
+            && old_website_mode != Some(WebsiteMode::Allow)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Blocking all websites except some isn't available on {} yet",
                     self.caps.os
                 ),
             ));
@@ -1130,7 +1192,10 @@ impl Daemon {
                 ),
             ));
         }
-        if !cfg.websites.is_empty() && !self.caps.websites {
+        if (!cfg.websites.is_empty() || !cfg.website_exceptions.is_empty())
+            && !self.caps.websites
+            && !(cfg.website_mode == WebsiteMode::Allow && self.caps.website_allowlist)
+        {
             return Err(RequestError::new(
                 ErrorCode::Unsupported,
                 format!("Blocking websites isn't available on {} yet", self.caps.os),
@@ -1171,7 +1236,7 @@ impl Daemon {
             };
             // Never block updates that keep or reduce a block's website count,
             // e.g. on an existing state file that already exceeds the cap.
-            if new_count <= old.config.websites.len() {
+            if new_count <= old.config.websites.len() + old.config.website_exceptions.len() {
                 return Ok(());
             }
         } else if new_count == 0 {
@@ -1182,7 +1247,7 @@ impl Daemon {
             .blocks
             .iter()
             .filter(|b| Some(b.id.as_str()) != id)
-            .map(|b| b.config.websites.len())
+            .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
             .sum();
         let total = other.saturating_add(new_count);
         if total > MAX_TOTAL_WEBSITES {
@@ -1205,9 +1270,12 @@ impl Daemon {
             return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
         let config = validate_config(config).map_err(|e| e.0)?;
-        self.check_total_websites(None, config.websites.len())?;
+        self.check_total_websites(
+            None,
+            config.websites.len() + config.website_exceptions.len(),
+        )?;
         check_protection(&config, now)?;
-        self.check_supported(&config, None, None)?;
+        self.check_supported(&config, None, None, None)?;
         self.check_hardcore(None, &config)?;
         let mut b = Block::new(config);
         if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
@@ -1244,15 +1312,16 @@ impl Daemon {
     ) -> R<()> {
         let boot = self.boot_id.clone();
         let new = validate_config(config).map_err(|e| e.0)?;
-        self.check_total_websites(Some(id), new.websites.len())?;
+        self.check_total_websites(Some(id), new.websites.len() + new.website_exceptions.len())?;
         check_protection(&new, now)?;
         // Websites this adds to a locked block go behind the ones it has,
         // even before the next tick.
         self.order_locked_sites(now);
         let old = self.p.blocks.iter().find(|b| b.id == id);
         let old_lock = old.map(|b| b.config.lock);
+        let old_website_mode = old.map(|b| b.config.website_mode);
         let old_app_mode = old.map(|b| b.config.app_mode);
-        self.check_supported(&new, old_lock, old_app_mode)?;
+        self.check_supported(&new, old_lock, old_website_mode, old_app_mode)?;
         self.check_hardcore(Some(id), &new)?;
         // Turning a running block hardcore, or making its window longer,
         // must stay within the hardcore limit too.
@@ -1272,10 +1341,18 @@ impl Daemon {
         if b.locked(now, &boot) {
             let reasons = weakening_reasons(&b.config, &new, password_hash.is_some());
             if !reasons.is_empty() {
-                let allowed_edits = match b.config.app_mode {
-                    AppMode::Block => "You can still add websites, apps or schedule time.",
-                    AppMode::Allow => {
+                let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
+                    (WebsiteMode::Block, AppMode::Block) => {
+                        "You can still add websites, apps or schedule time."
+                    }
+                    (WebsiteMode::Block, AppMode::Allow) => {
                         "You can still add websites or schedule time, or remove allowed apps."
+                    }
+                    (WebsiteMode::Allow, AppMode::Block) => {
+                        "You can still add apps or schedule time, or remove allowed websites."
+                    }
+                    (WebsiteMode::Allow, AppMode::Allow) => {
+                        "You can still add schedule time, or remove allowed websites or apps."
                     }
                 };
                 return Err(RequestError::new(
@@ -1735,11 +1812,33 @@ impl Daemon {
     }
 }
 
-/// Iterate a block's own websites and those of its effective filter lists
-/// without allocating an intermediate `BTreeSet<String>`.
-fn visit_effective_websites<'a>(cfg: &'a BlockConfig, mut f: impl FnMut(&'a str)) {
-    for w in &cfg.websites {
-        f(w.as_str());
+/// Whether `set` contains `domain` or any parent domain of `domain`.
+fn set_matches_domain(set: &BTreeSet<String>, domain: &str) -> bool {
+    let mut s = domain;
+    loop {
+        if set.contains(s) {
+            return true;
+        }
+        match s.find('.') {
+            Some(i) => s = &s[i + 1..],
+            None => return false,
+        }
+    }
+}
+
+/// Iterate a block's effective denied websites without allocating an
+/// intermediate `BTreeSet<String>` in the common case (no exceptions).
+fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
+    if cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty() {
+        for w in cfg.effective_websites() {
+            f(w.as_str());
+        }
+        return;
+    }
+    if cfg.website_mode == WebsiteMode::Block {
+        for w in &cfg.websites {
+            f(w.as_str());
+        }
     }
     for l in cfg.effective_lists() {
         for &w in l.websites {

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind};
+use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind, WebsiteMode};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
@@ -119,10 +119,14 @@ struct Editor {
     id: Option<String>,
     draft: RefCell<BlockDraft>,
     sites: gtk::ListBox,
+    exceptions: gtk::ListBox,
     apps: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
+    exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
     add_site: adw::EntryRow,
+    import_sites: gtk::Button,
+    add_exception: adw::EntryRow,
     add_app: adw::EntryRow,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
@@ -288,6 +292,7 @@ fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
         id: existing.map(|b| b.id.clone()),
         draft: RefCell::new(BlockDraft::new(cfg.clone(), locked)),
         sites: boxed_list(),
+        exceptions: boxed_list(),
         apps: boxed_list(),
         lists: boxed_list(),
         lists_group: group(
@@ -298,9 +303,27 @@ fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
             "Websites",
             "Blocked in every browser. Subdomains are included.",
         ),
+        exceptions_group: group(
+            "Website exceptions",
+            "Domains excluded from this block's filter lists. Subdomains are included; \
+             hardcore blocks still block VPNs.",
+        ),
         apps_group: group("Applications", ""),
         add_site: adw::EntryRow::builder()
             .title("Add website, e.g. reddit.com")
+            .show_apply_button(true)
+            .build(),
+        import_sites: gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .label("Import…")
+                    .icon_name("document-open-symbolic")
+                    .build(),
+            )
+            .tooltip_text("Import websites from a text, hosts or adblock list")
+            .build(),
+        add_exception: adw::EntryRow::builder()
+            .title("Add exception, e.g. linkedin.com")
             .show_apply_button(true)
             .build(),
         add_app: adw::EntryRow::builder().show_apply_button(true).build(),
@@ -325,7 +348,12 @@ fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
     // Features the service can't provide on this OS.
     let caps = ctx.store.capabilities();
     for (group, ok, what) in [
-        (&ed.sites_group, caps.websites, "Blocking websites"),
+        (
+            &ed.sites_group,
+            caps.websites || caps.website_allowlist,
+            "Blocking websites",
+        ),
+        (&ed.exceptions_group, caps.websites, "Website exceptions"),
         (&ed.apps_group, caps.apps, "Blocking applications"),
     ] {
         if !ok {
@@ -335,10 +363,18 @@ fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
     }
 
     let page_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let locked_hint = match cfg.app_mode {
-        AppMode::Block => "You can add lists, websites, apps and times, but not remove anything.",
-        AppMode::Allow => {
+    let locked_hint = match (cfg.website_mode, cfg.app_mode) {
+        (WebsiteMode::Block, AppMode::Block) => {
+            "You can add lists, websites, apps and times, but not remove anything."
+        }
+        (WebsiteMode::Block, AppMode::Allow) => {
             "You can add lists, websites and times, or remove allowed apps, but not weaken the block."
+        }
+        (WebsiteMode::Allow, AppMode::Block) => {
+            "You can add lists, apps and times, or remove allowed websites, but not weaken the block."
+        }
+        (WebsiteMode::Allow, AppMode::Allow) => {
+            "You can add lists and times, or remove allowed websites or apps, but not weaken the block."
         }
     };
     let banner = adw::Banner::new(&match existing {
@@ -450,8 +486,9 @@ fn open_inner(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>, cfg: BlockConfig) {
     ed.lists_group.add(&ed.lists);
     prefs.add(&ed.lists_group);
 
-    build_website_group(&ed);
+    build_website_group(&ed, &caps);
     prefs.add(&ed.sites_group);
+    prefs.add(&ed.exceptions_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
 
