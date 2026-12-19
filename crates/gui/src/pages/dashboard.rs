@@ -70,17 +70,30 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         });
         actions.append(&btn);
     } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
-        let btn = icon_button_labeled(
-            "dw-coffee-symbolic",
-            &format!(
-                "Take a break ({} left today)",
-                format_duration(b.allowance_left)
-            ),
-            &format!("Take a break from {}", b.config.name),
-        );
+        let now = deepwork_core::now();
+        let cooldown = (b.break_cooldown_until - now).max(0.0);
+        let (tooltip, accessible) = if cooldown > 0.0 {
+            (
+                format!("Break cooldown ({} left)", format_duration(cooldown)),
+                format!("Break cooldown for {}", b.config.name),
+            )
+        } else {
+            (
+                format!(
+                    "Take a break ({} left today)",
+                    format_duration(b.allowance_left)
+                ),
+                format!("Take a break from {}", b.config.name),
+            )
+        };
+        let btn = icon_button_labeled("dw-coffee-symbolic", &tooltip, &accessible);
         set_control_name(&btn, "break");
-        let (ctx, b2) = (ctx.clone(), b.clone());
-        btn.connect_clicked(move |_| dialogs::take_break(&ctx, &b2));
+        let (ctx, id) = (ctx.clone(), b.id.clone());
+        btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::take_break(&ctx, &b);
+            }
+        });
         actions.append(&btn);
     }
 
@@ -94,7 +107,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         let (ctx, id) = (ctx.clone(), b.id.clone());
         more.connect_clicked(move |_| {
             if let Some(b) = ctx.store.block(&id) {
-                dialogs::start(&ctx, &b);
+                dialogs::start(&ctx, &b, None);
             }
         });
     }
@@ -174,7 +187,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
     set_control_name(&start, "start");
     {
         let (ctx, b) = (ctx.clone(), b.clone());
-        start.connect_clicked(move |_| dialogs::start(&ctx, &b));
+        start.connect_clicked(move |_| dialogs::start(&ctx, &b, None));
     }
     row.add_suffix(&start);
     let (ctx, b) = (ctx.clone(), b.clone());
@@ -250,7 +263,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         start_btn.connect_clicked(move |_| {
             let id = ids.borrow().get(dd.selected() as usize).cloned();
             if let Some(b) = id.and_then(|id| ctx.store.block(&id)) {
-                dialogs::start(&ctx, &b);
+                dialogs::start(&ctx, &b, None);
             }
         });
     }
@@ -288,6 +301,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         on_break: bool,
         paused: bool,
         can_break: bool,
+        on_cooldown: bool,
         protected: bool,
     }
     #[derive(Default)]
@@ -303,6 +317,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         config_version: u64,
         enforcing_ids: Vec<String>,
         site_count: usize,
+        allowed_site_count: Option<usize>,
         app_count: usize,
         allowed_count: Option<usize>,
     }
@@ -343,6 +358,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             && k.on_break == b.on_break
                             && k.paused == b.paused
                             && k.can_break == (b.allowance_left >= 60.0)
+                            && k.on_cooldown == (b.break_cooldown_until > now)
                             && k.protected == b.protected
                     })
             };
@@ -362,6 +378,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             on_break: b.on_break,
                             paused: b.paused,
                             can_break: b.allowance_left >= 60.0,
+                            on_cooldown: b.break_cooldown_until > now,
                             protected: b.protected,
                         })
                         .collect();
@@ -369,11 +386,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 let selected = choice_ids
                     .borrow()
                     .get(dropdown.selected() as usize)
-                    .cloned();
+                    .cloned()
+                    .or_else(crate::prefs::last_block_id);
                 let ids: Vec<String> = idle.iter().map(|b| b.id.clone()).collect();
                 let names: Vec<&str> = idle.iter().map(|b| b.config.name.as_str()).collect();
                 choices.splice(0, choices.n_items(), &names);
-                if let Some(pos) = selected.and_then(|id| ids.iter().position(|i| *i == id)) {
+                if !ids.is_empty() {
+                    let pos = selected
+                        .and_then(|id| ids.iter().position(|i| *i == id))
+                        .unwrap_or(0);
                     dropdown.set_selected(pos as u32);
                 }
                 *choice_ids.borrow_mut() = ids;
@@ -485,7 +506,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     );
                 } else {
                     title.set_label("Focus mode is on");
-                    let (site_count, app_count, allowed_count) = {
+                    let (site_count, allowed_site_count, app_count, allowed_count) = {
                         let cache_hit = {
                             let c = counts_cache.borrow();
                             s.config_version != 0
@@ -499,55 +520,96 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         };
                         if cache_hit {
                             let c = counts_cache.borrow();
-                            (c.site_count, c.app_count, c.allowed_count)
+                            (
+                                c.site_count,
+                                c.allowed_site_count,
+                                c.app_count,
+                                c.allowed_count,
+                            )
                         } else {
-                            let (site_count, app_count, allowed_count) = if enforcing.len() == 1
-                                && s.config_version != 0
-                                && enforcing[0].config.allowed_apps().is_none()
-                            {
-                                (
-                                    enforcing[0].effective_website_count,
-                                    enforcing[0].effective_app_count,
-                                    None,
-                                )
-                            } else {
-                                let sites: std::collections::BTreeSet<String> = enforcing
-                                    .iter()
-                                    .flat_map(|b| b.config.effective_websites())
-                                    .collect();
-                                let apps: std::collections::BTreeSet<String> = enforcing
-                                    .iter()
-                                    .flat_map(|b| b.config.effective_apps())
-                                    .collect();
-                                let mut allow_lists =
-                                    enforcing.iter().filter_map(|b| b.config.allowed_apps());
-                                let allowed_count = allow_lists.next().map(|first| {
-                                    let mut common: std::collections::BTreeSet<String> =
-                                        first.iter().map(|a| a.to_lowercase()).collect();
-                                    for list in allow_lists {
-                                        let set: std::collections::BTreeSet<String> =
-                                            list.iter().map(|a| a.to_lowercase()).collect();
-                                        common.retain(|a| set.contains(a));
-                                    }
-                                    for blocked in &apps {
-                                        common.remove(&blocked.to_lowercase());
-                                    }
-                                    common.len()
-                                });
-                                (sites.len(), apps.len(), allowed_count)
-                            };
+                            let (site_count, allowed_site_count, app_count, allowed_count) =
+                                if enforcing.len() == 1
+                                    && s.config_version != 0
+                                    && enforcing[0].config.allowed_websites().is_none()
+                                    && enforcing[0].config.allowed_apps().is_none()
+                                {
+                                    (
+                                        enforcing[0].effective_website_count,
+                                        None,
+                                        enforcing[0].effective_app_count,
+                                        None,
+                                    )
+                                } else {
+                                    let sites: std::collections::BTreeSet<String> = enforcing
+                                        .iter()
+                                        .flat_map(|b| b.config.effective_websites())
+                                        .collect();
+                                    let allow_site_lists: Vec<std::collections::BTreeSet<String>> =
+                                        enforcing
+                                            .iter()
+                                            .filter_map(|b| b.config.allowed_websites())
+                                            .map(|list| list.iter().cloned().collect())
+                                            .collect();
+                                    let allowed_site_count =
+                                        (!allow_site_lists.is_empty()).then(|| {
+                                            let candidates: std::collections::BTreeSet<&str> =
+                                                allow_site_lists
+                                                    .iter()
+                                                    .flat_map(|s| s.iter().map(String::as_str))
+                                                    .collect();
+                                            candidates
+                                                .into_iter()
+                                                .filter(|site| {
+                                                    !sites.iter().any(|d| {
+                                                        deepwork_core::model::domain_matches(
+                                                            site, d,
+                                                        )
+                                                    }) && allow_site_lists.iter().all(|allow| {
+                                                        allow.iter().any(|a| {
+                                                            deepwork_core::model::domain_matches(
+                                                                site, a,
+                                                            )
+                                                        })
+                                                    })
+                                                })
+                                                .count()
+                                        });
+                                    let apps: std::collections::BTreeSet<String> = enforcing
+                                        .iter()
+                                        .flat_map(|b| b.config.effective_apps())
+                                        .collect();
+                                    let mut allow_lists =
+                                        enforcing.iter().filter_map(|b| b.config.allowed_apps());
+                                    let allowed_count = allow_lists.next().map(|first| {
+                                        let mut common: std::collections::BTreeSet<String> =
+                                            first.iter().map(|a| a.to_lowercase()).collect();
+                                        for list in allow_lists {
+                                            let set: std::collections::BTreeSet<String> =
+                                                list.iter().map(|a| a.to_lowercase()).collect();
+                                            common.retain(|a| set.contains(a));
+                                        }
+                                        for blocked in &apps {
+                                            common.remove(&blocked.to_lowercase());
+                                        }
+                                        common.len()
+                                    });
+                                    (sites.len(), allowed_site_count, apps.len(), allowed_count)
+                                };
                             let mut c = counts_cache.borrow_mut();
                             c.valid = s.config_version != 0;
                             c.config_version = s.config_version;
                             c.enforcing_ids = enforcing.iter().map(|b| b.id.clone()).collect();
                             c.site_count = site_count;
+                            c.allowed_site_count = allowed_site_count;
                             c.app_count = app_count;
                             c.allowed_count = allowed_count;
-                            (site_count, app_count, allowed_count)
+                            (site_count, allowed_site_count, app_count, allowed_count)
                         }
                     };
                     let mut what = vec![];
-                    if site_count > 0 {
+                    if let Some(n) = allowed_site_count {
+                        what.push(crate::util::all_websites_but(n));
+                    } else if site_count > 0 {
                         what.push(plural(site_count, "website", "websites"));
                     }
                     if let Some(n) = allowed_count {

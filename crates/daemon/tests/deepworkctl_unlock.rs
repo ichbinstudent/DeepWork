@@ -13,7 +13,9 @@ fn unlock_rejects_non_tty_piped_stdin() {
         .expect("spawn deepworkctl");
     {
         let stdin = child.stdin.as_mut().expect("piped stdin");
-        stdin.write_all(b"some-pasted-answer\n").unwrap();
+        // The child checks `is_terminal()` immediately and may exit before
+        // we write, producing `BrokenPipe`.
+        let _ = stdin.write_all(b"some-pasted-answer\n");
     }
     let output = child.wait_with_output().expect("wait for deepworkctl");
     assert!(

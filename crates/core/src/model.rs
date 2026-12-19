@@ -214,6 +214,19 @@ impl LockKind {
     }
 }
 
+/// What a block's own website rules mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebsiteMode {
+    /// Block the websites on the list (plus included filter lists, minus
+    /// non-hardcore exceptions).
+    #[default]
+    Block,
+    /// Block every website except those on the list. Websites of included
+    /// filter lists stay blocked even if the list allows them.
+    Allow,
+}
+
 /// What a block's own app rules mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -249,7 +262,12 @@ pub const EXIT_COOLDOWN_GRACE: f64 = 5.0 * 60.0;
 pub struct BlockConfig {
     pub name: String,
     pub color: String,
+    /// Websites to block, or with [`WebsiteMode::Allow`] the only ones allowed.
     pub websites: Vec<String>,
+    pub website_mode: WebsiteMode,
+    /// Domains excluded from this block's effective deny set in [`WebsiteMode::Block`].
+    /// Never excludes domains from [`HARDCORE_LIST`] on hardcore blocks.
+    pub website_exceptions: Vec<String>,
     /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
     pub apps: Vec<String>,
     pub app_mode: AppMode,
@@ -280,6 +298,8 @@ impl Default for BlockConfig {
             name: "New block".into(),
             color: "blue".into(),
             websites: vec![],
+            website_mode: WebsiteMode::Block,
+            website_exceptions: vec![],
             apps: vec![],
             app_mode: AppMode::Block,
             lists: vec![],
@@ -296,13 +316,38 @@ impl Default for BlockConfig {
 }
 
 impl BlockConfig {
-    /// Own websites plus those of every included filter list.
+    /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
+    /// those of every included filter list, minus non-hardcore
+    /// [`BlockConfig::website_exceptions`] in [`WebsiteMode::Block`].
     pub fn effective_websites(&self) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = self.websites.iter().cloned().collect();
+        let mut out: BTreeSet<String> = match self.website_mode {
+            WebsiteMode::Block => self.websites.iter().cloned().collect(),
+            WebsiteMode::Allow => BTreeSet::new(),
+        };
         for l in self.effective_lists() {
             out.extend(l.websites.iter().map(|w| w.to_string()));
         }
+        if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
+            out.retain(|d| {
+                !self
+                    .website_exceptions
+                    .iter()
+                    .any(|ex| domain_matches(d, ex))
+            });
+            if self.lock == LockKind::Hardcore
+                && let Some(hc) = crate::lists::get(HARDCORE_LIST)
+            {
+                out.extend(hc.websites.iter().map(|w| w.to_string()));
+            }
+        }
         out
+    }
+
+    /// With [`WebsiteMode::Allow`], the domains of the only websites that may
+    /// be reached (websites of [`BlockConfig::effective_websites`] stay blocked
+    /// all the same).
+    pub fn allowed_websites(&self) -> Option<&[String]> {
+        (self.website_mode == WebsiteMode::Allow).then_some(&self.websites[..])
     }
 
     /// Rules of the apps this block closes by name: its own (unless they are
@@ -339,13 +384,23 @@ impl BlockConfig {
 
     pub fn blocks_nothing(&self) -> bool {
         self.effective_websites().is_empty()
+            && self.allowed_websites().is_none()
             && self.effective_apps().is_empty()
             && self.allowed_apps().is_none()
     }
 }
 
-/// Global switches that make website blocking harder to get around.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Default advance warning lead times (in minutes) before a scheduled block
+/// starts or a break ends.
+pub const DEFAULT_WARNING_MINUTES: &[u32] = &[5, 1];
+/// Maximum number of distinct advance warning lead times.
+pub const MAX_WARNING_MINUTES_COUNT: usize = 5;
+/// Maximum advance warning lead time in minutes.
+pub const MAX_WARNING_MINUTES: u32 = 60;
+
+/// Global switches that make website blocking harder to get around, plus
+/// notification preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// While websites are blocked, stop apps from using encrypted DNS
@@ -354,6 +409,9 @@ pub struct Settings {
     /// While websites are blocked, route user web traffic through a local
     /// filter that checks the site name (TLS SNI / HTTP Host).
     pub https_filter: bool,
+    /// Lead times (in minutes, sorted descending) for advance desktop warnings
+    /// before a scheduled block starts or a break ends. Empty disables warnings.
+    pub warning_minutes: Vec<u32>,
 }
 
 impl Default for Settings {
@@ -361,8 +419,69 @@ impl Default for Settings {
         Self {
             block_doh: true,
             https_filter: false,
+            warning_minutes: DEFAULT_WARNING_MINUTES.to_vec(),
         }
     }
+}
+
+/// Validate and normalize advance warning lead times (1..=60 minutes, up to 5
+/// distinct values, sorted descending). An empty slice disables warnings.
+pub fn validate_warning_minutes(minutes: &[u32]) -> Result<Vec<u32>, ValidationError> {
+    let mut unique = BTreeSet::new();
+    for &m in minutes {
+        if m == 0 || m > MAX_WARNING_MINUTES {
+            return invalid(format!(
+                "Warning times must be between 1 and {MAX_WARNING_MINUTES} minutes"
+            ));
+        }
+        unique.insert(m);
+    }
+    if unique.len() > MAX_WARNING_MINUTES_COUNT {
+        return invalid(format!(
+            "Choose at most {MAX_WARNING_MINUTES_COUNT} warning times"
+        ));
+    }
+    Ok(unique.into_iter().rev().collect())
+}
+
+/// Parse comma-separated advance warning minutes (e.g. `"5, 1"`). An empty or
+/// whitespace-only string disables warnings.
+pub fn parse_warning_minutes(input: &str) -> Result<Vec<u32>, ValidationError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return invalid(
+                "Enter comma-separated whole numbers between 1 and 60 (for example, 5, 1)",
+            );
+        }
+        let mins = token.parse::<u32>().map_err(|_| {
+            ValidationError(format!(
+                "“{token}” is not a valid number of minutes (enter whole numbers between 1 and {MAX_WARNING_MINUTES})"
+            ))
+        })?;
+        parsed.push(mins);
+    }
+    validate_warning_minutes(&parsed)
+}
+
+/// Format advance warning lead times as a comma-separated string (e.g. `"5, 1"`).
+pub fn format_warning_minutes(minutes: &[u32]) -> String {
+    minutes
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Validate and normalize [`Settings`] coming from a client.
+pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationError> {
+    settings.warning_minutes = validate_warning_minutes(&settings.warning_minutes)?;
+    Ok(settings)
 }
 
 /// Changes that make blocking easier to bypass (refused while locked).
@@ -401,6 +520,9 @@ pub struct BlockRuntime {
     pub pause_grant: f64,
     /// Local date key (`YYYY-MM-DD`) where the active allowance break was debited.
     pub pause_key: String,
+    /// Cooldown deadline before another break may start on locked blocks.
+    #[serde(default)]
+    pub break_cooldown_until: f64,
     /// Where the pomodoro rhythm of the current window started: its start,
     /// or when the rhythm last changed. Moving the window's start (more
     /// schedule time, a time zone change) doesn't move the rhythm, so it
@@ -426,6 +548,15 @@ pub struct Block {
 }
 
 // --------------------------------------------------------------------------- validation
+
+/// Whether `domain` equals `rule` or is a subdomain of `rule` (both lowercase
+/// bare hostnames).
+pub fn domain_matches(domain: &str, rule: &str) -> bool {
+    domain == rule
+        || domain
+            .strip_suffix(rule)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
 
 pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
     let mut s = raw.trim().to_lowercase();
@@ -542,6 +673,51 @@ pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Resolve a user-entered Linux allow-only path (following symlinks via
+/// [`std::fs::canonicalize`]), verify that the target is an existing
+/// root-owned regular file, and return its canonical path string.
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_allow_path(path: &str) -> Result<String, ValidationError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let trimmed = path.trim();
+    if !trimmed.starts_with('/') || trimmed.contains('\0') || trimmed.contains('\n') {
+        return invalid(format!(
+            "“{trimmed}”: allow-only rules on Linux must be absolute executable paths (e.g. /usr/bin/firefox)"
+        ));
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|_| {
+        ValidationError(format!(
+            "“{trimmed}” does not exist or cannot be resolved; allow-only rules on Linux require a canonical root-owned executable path"
+        ))
+    })?;
+    let canonical_str = canonical
+        .to_str()
+        .filter(|s| is_canonical_linux_path(s))
+        .ok_or_else(|| {
+            ValidationError(format!(
+                "“{trimmed}” does not resolve to a valid UTF-8 canonical path"
+            ))
+        })?
+        .to_string();
+    let meta = std::fs::metadata(&canonical).map_err(|_| {
+        ValidationError(format!(
+            "“{trimmed}” cannot be inspected; allow-only rules on Linux require a canonical root-owned executable path"
+        ))
+    })?;
+    if !meta.is_file() {
+        return invalid(format!(
+            "“{trimmed}” is not a regular executable file; allow-only rules on Linux require a canonical root-owned executable path"
+        ));
+    }
+    if meta.uid() != 0 {
+        return invalid(format!(
+            "“{trimmed}” is not owned by root; allow-only rules on Linux require a canonical root-owned executable path"
+        ));
+    }
+    Ok(canonical_str)
+}
+
 /// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
 pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
     normalize_app_rule(raw, AppMode::Block)
@@ -634,6 +810,16 @@ pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationErro
         .filter(|w| seen.insert(w.clone()))
         .collect();
     let mut seen = BTreeSet::new();
+    c.website_exceptions = c
+        .website_exceptions
+        .iter()
+        .filter(|w| !w.trim().is_empty())
+        .map(|w| normalize_domain(w))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|w| seen.insert(w.clone()))
+        .collect();
+    let mut seen = BTreeSet::new();
     c.apps = c
         .apps
         .iter()
@@ -647,6 +833,12 @@ pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationErro
         return invalid(format!(
             "A block can hold at most {MAX_WEBSITES} websites (this one has {})",
             c.websites.len()
+        ));
+    }
+    if c.website_exceptions.len() > MAX_WEBSITES {
+        return invalid(format!(
+            "A block can hold at most {MAX_WEBSITES} website exceptions (this one has {})",
+            c.website_exceptions.len()
         ));
     }
     if c.apps.len() > MAX_APPS {
@@ -691,6 +883,28 @@ pub fn weakening_reasons(
         .is_subset(&new.effective_websites())
     {
         reasons.push("remove websites");
+    }
+    match (old.allowed_websites(), new.allowed_websites()) {
+        (None, None) => {}
+        (Some(old_allowed), Some(new_allowed)) => {
+            let old_allowed: BTreeSet<&str> = old_allowed.iter().map(String::as_str).collect();
+            if new_allowed
+                .iter()
+                .any(|w| !old_allowed.contains(w.as_str()))
+            {
+                reasons.push("allow more websites");
+            }
+        }
+        _ => reasons.push("switch between blocking and allowing websites"),
+    }
+    let old_exceptions: BTreeSet<&str> =
+        old.website_exceptions.iter().map(String::as_str).collect();
+    if new
+        .website_exceptions
+        .iter()
+        .any(|e| !old_exceptions.contains(e.as_str()))
+    {
+        reasons.push("add website exceptions");
     }
     let new_apps: BTreeSet<_> = new
         .effective_apps()
@@ -827,20 +1041,10 @@ pub fn today_key_in(ts: f64, zone: &TimeZone) -> String {
         .to_string()
 }
 
-/// `(start, end)` timestamps of the scheduled window containing `now`.
-///
-/// Ranges that touch across the Sunday→Monday wrap count as one window. A
-/// schedule covering the whole week reports a rolling one-week horizon.
-pub fn schedule_window(ranges: &[[u32; 2]], now: f64) -> Option<(f64, f64)> {
-    schedule_window_in(ranges, now, &current_zone())
-}
-
-/// [`schedule_window`] in the given time zone.
-pub fn schedule_window_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+fn merged_unrolled_schedule(ranges: &[[u32; 2]]) -> Vec<[f64; 2]> {
     if ranges.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let mow = minute_of_week_in(now, zone);
     let mut unrolled: Vec<[f64; 2]> = (0..3)
         .flat_map(|k| {
             ranges.iter().map(move |r| {
@@ -857,12 +1061,60 @@ pub fn schedule_window_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Opt
             _ => merged.push(r),
         }
     }
+    merged
+}
+
+/// `(start, end)` timestamps of the scheduled window containing `now`.
+///
+/// Ranges that touch across the Sunday→Monday wrap count as one window. A
+/// schedule covering the whole week reports a rolling one-week horizon.
+pub fn schedule_window(ranges: &[[u32; 2]], now: f64) -> Option<(f64, f64)> {
+    schedule_window_in(ranges, now, &current_zone())
+}
+
+/// [`schedule_window`] in the given time zone.
+pub fn schedule_window_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+    let merged = merged_unrolled_schedule(ranges);
+    if merged.is_empty() {
+        return None;
+    }
+    let mow = minute_of_week_in(now, zone);
     let pos = mow + WEEK_MINUTES as f64;
     let w = merged.iter().find(|r| r[0] <= pos && pos < r[1])?;
     if w[1] - w[0] >= (3 * WEEK_MINUTES) as f64 {
         return Some((now - DAY, now + 7.0 * DAY));
     }
     Some((now - (pos - w[0]) * 60.0, now + (w[1] - pos) * 60.0))
+}
+
+fn next_schedule_start_from(
+    ranges: &[[u32; 2]],
+    at: f64,
+    inclusive: bool,
+    zone: &TimeZone,
+) -> Option<f64> {
+    let merged = merged_unrolled_schedule(ranges);
+    if merged.is_empty() {
+        return None;
+    }
+    let pos = minute_of_week_in(at, zone) + WEEK_MINUTES as f64;
+    let w = merged
+        .iter()
+        .find(|r| if inclusive { r[0] >= pos } else { r[0] > pos })?;
+    Some(at + (w[0] - pos) * 60.0)
+}
+
+/// Timestamp of the next scheduled window start strictly after `now`.
+///
+/// Ranges that touch across the Sunday→Monday wrap count as one window, so a
+/// continuous full-week schedule has no upcoming start (`None`).
+pub fn next_schedule_start(ranges: &[[u32; 2]], now: f64) -> Option<f64> {
+    next_schedule_start_in(ranges, now, &current_zone())
+}
+
+/// [`next_schedule_start`] in the given time zone.
+pub fn next_schedule_start_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Option<f64> {
+    next_schedule_start_from(ranges, now, false, zone)
 }
 
 // --------------------------------------------------------------------------- secrets
@@ -949,6 +1201,24 @@ impl Block {
             return None;
         }
         schedule_window_in(&self.config.schedule, now, zone)
+    }
+
+    /// Timestamp of the next upcoming scheduled window start after `now`,
+    /// ignoring starts covered by `skip_until`.
+    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
+        self.next_sched_start_in(now, &current_zone())
+    }
+
+    /// [`Block::next_sched_start`] in the given time zone.
+    pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
+        if !self.config.schedule_enabled {
+            return None;
+        }
+        let start = next_schedule_start_in(&self.config.schedule, now, zone)?;
+        if self.rt.skip_until > start {
+            return next_schedule_start_from(&self.config.schedule, self.rt.skip_until, true, zone);
+        }
+        Some(start)
     }
 
     /// The enforcement window `(start, end)` covering `now`, if any.

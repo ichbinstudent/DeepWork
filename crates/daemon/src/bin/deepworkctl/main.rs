@@ -14,7 +14,7 @@ const USAGE: &str = "usage: deepworkctl <command>
   status                 show blocks and what's running
   start <block> <min>    start a block for <min> minutes
   stop <block>           stop a block (unlocked active blocks require a cooldown)
-  unlock <block>         unlock a block (random-text or password lock)
+  unlock <block>         unlock a block with a random-text or password lock
   freeze <min>           lock the whole computer for <min> minutes
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
@@ -24,6 +24,7 @@ const USAGE: &str = "usage: deepworkctl <command>
                          so (on Linux, a canonical root-owned executable path such as
                          /usr/bin/firefox)
   delete <block>         delete a block (unlocked active blocks require a cooldown)
+  --help, -h, help       show this help
   --version              show the version
 
 <block> is a block's name or id.";
@@ -70,12 +71,161 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
     Ok(cfg)
 }
 
-fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Option<&'a BlockStatus> {
-    blocks.iter().find(|b| b.id == key).or_else(|| {
-        blocks
-            .iter()
-            .find(|b| b.config.name.eq_ignore_ascii_case(key))
-    })
+fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Result<&'a BlockStatus, String> {
+    if let Some(b) = blocks.iter().find(|b| b.id == key) {
+        return Ok(b);
+    }
+    let matches: Vec<&BlockStatus> = blocks
+        .iter()
+        .filter(|b| b.config.name.eq_ignore_ascii_case(key))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!("no such block “{key}”")),
+        [one] => Ok(one),
+        many => {
+            let ids = many
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "multiple blocks match “{key}” (IDs: {ids}); specify a block ID instead"
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageOutput {
+    Stdout,
+    Stderr,
+}
+
+fn usage_exit(args: &[&str]) -> (i32, UsageOutput) {
+    match args {
+        ["--help"] | ["-h"] | ["help"] => (0, UsageOutput::Stdout),
+        _ => (2, UsageOutput::Stderr),
+    }
+}
+
+fn break_remaining(b: &BlockStatus, now: f64) -> Option<f64> {
+    let manual = (b.pause_until > now).then(|| (b.pause_until - now).max(0.0));
+    let pomo = b
+        .pomodoro
+        .and_then(|(on_break, secs)| on_break.then(|| secs.max(0.0)));
+    match (manual, pomo) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn lock_kind_label(lock: LockKind) -> Option<&'static str> {
+    match lock {
+        LockKind::None => None,
+        LockKind::Random => Some("random"),
+        LockKind::Password => Some("password"),
+        LockKind::Restart => Some("restart"),
+        LockKind::Strict => Some("strict"),
+        LockKind::Hardcore => Some("hardcore"),
+    }
+}
+
+fn format_status_line(b: &BlockStatus, now: f64) -> String {
+    let state = if b.on_break {
+        match break_remaining(b, now) {
+            Some(rem) => format!("on break, {} left", format_duration(rem)),
+            None => "on break".to_string(),
+        }
+    } else if let Some(end) = b.window_end.filter(|_| b.active) {
+        format!("active, {} left", format_duration(end - now))
+    } else {
+        "off".to_string()
+    };
+    let sites = match b.config.allowed_websites() {
+        Some([]) => "all sites".to_string(),
+        Some(allowed) => format!("all sites but {}", allowed.len()),
+        None => format!("{} sites", b.config.effective_websites().len()),
+    };
+    let apps = match b.config.allowed_apps() {
+        Some([]) => "all apps".to_string(),
+        Some(allowed) => format!("all apps but {}", allowed.len()),
+        None => format!("{} apps", b.config.effective_apps().len()),
+    };
+    let lock = if b.locked {
+        let kind = b
+            .lock_reason
+            .filter(|&k| k != LockKind::None)
+            .unwrap_or(b.config.lock);
+        match lock_kind_label(kind) {
+            Some(label) => format!("   (lock: {label})"),
+            None => "   (locked)".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "{} {:<24} {:<26} {sites}, {apps}{}{lock}   [{}]",
+        if b.locked { "🔒" } else { "  " },
+        b.config.name,
+        state,
+        if b.config.lists.is_empty() {
+            String::new()
+        } else {
+            format!(" (lists: {})", b.config.lists.join(", "))
+        },
+        b.id
+    )
+}
+
+fn format_start_message(
+    before: &BlockStatus,
+    after: Option<&BlockStatus>,
+    minutes: u32,
+    now: f64,
+) -> String {
+    if !before.active {
+        return format!(
+            "Started “{}” for {}",
+            before.config.name,
+            format_duration(minutes as f64 * 60.0)
+        );
+    }
+    let before_end = before.window_end.unwrap_or(before.session_until);
+    let after_end = after
+        .and_then(|a| a.window_end)
+        .unwrap_or_else(|| after.map_or(before_end, |a| a.session_until));
+    let remaining = format_duration((after_end - now).max(0.0));
+    if after_end > before_end {
+        format!("Extended “{}” ({remaining} left)", before.config.name)
+    } else {
+        format!(
+            "“{}” is already active ({remaining} left; unchanged)",
+            before.config.name
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnlockPrompt {
+    Masked(String),
+    Visible(String),
+}
+
+fn unlock_prompt(block: &BlockStatus, challenge: &str) -> UnlockPrompt {
+    let lock = block
+        .lock_reason
+        .filter(|&k| k != LockKind::None)
+        .unwrap_or(block.config.lock);
+    if lock == LockKind::Password {
+        UnlockPrompt::Masked(format!("Password to unlock “{}”: ", block.config.name))
+    } else {
+        UnlockPrompt::Visible(format!(
+            "Type this text to unlock “{}”:\n\n{challenge}\n",
+            block.config.name
+        ))
+    }
 }
 
 const PASTE_REJECTED_MSG: &str =
@@ -386,12 +536,8 @@ fn main() {
         std::process::exit(1)
     };
     let status = || client.status().unwrap_or_else(|e| fail(&e));
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    match argv.as_slice() {
         ["status"] | [] => {
             let s = status();
             let t = now();
@@ -402,49 +548,28 @@ fn main() {
                 println!("No blocks yet. Open DeepWork or use “deepworkctl add” to create one.");
             }
             for b in &s.blocks {
-                let state = if b.on_break {
-                    "on break".to_string()
-                } else if let Some(end) = b.window_end.filter(|_| b.active) {
-                    format!("active, {} left", format_duration(end - t))
-                } else {
-                    "off".to_string()
-                };
-                let apps = match b.config.allowed_apps() {
-                    Some([]) => "all apps".to_string(),
-                    Some(allowed) => format!("all apps but {}", allowed.len()),
-                    None => format!("{} apps", b.config.effective_apps().len()),
-                };
-                println!(
-                    "{} {:<24} {:<26} {} sites, {apps}{}   [{}]",
-                    if b.locked { "🔒" } else { "  " },
-                    b.config.name,
-                    state,
-                    b.config.effective_websites().len(),
-                    if b.config.lists.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (lists: {})", b.config.lists.join(", "))
-                    },
-                    b.id
-                );
+                println!("{}", format_status_line(b, t));
             }
         }
         ["start", key, mins] => {
             let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
+            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
             let m: u32 = mins
                 .parse()
                 .unwrap_or_else(|_| fail(&"minutes must be a number"));
             client.start_block(&b.id, m).unwrap_or_else(|e| fail(&e));
-            println!(
-                "Started “{}” for {}",
-                b.config.name,
-                format_duration(m as f64 * 60.0)
-            );
+            let after_status = status();
+            let after = after_status.blocks.iter().find(|x| x.id == b.id);
+            let t = if after_status.now > 0.0 {
+                after_status.now
+            } else {
+                now()
+            };
+            println!("{}", format_start_message(b, after, m, t));
         }
         ["stop", key] => {
             let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
+            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
             match client.stop_block(&b.id) {
                 Ok(()) => println!("Stopped “{}”", b.config.name),
                 Err(ClientError::Refused {
@@ -462,23 +587,24 @@ fn main() {
                 fail(&"unlock requires an interactive terminal on stdin");
             }
             let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
+            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
             let text = client.unlock_challenge(&b.id).unwrap_or_else(|e| fail(&e));
-            let answer = match b.config.lock {
-                LockKind::Password => {
-                    eprint!("Password to unlock “{}”: ", b.config.name);
+            let answer = match unlock_prompt(b, &text) {
+                UnlockPrompt::Masked(prompt) => {
+                    eprint!("{prompt}");
                     let _ = io::stderr().flush();
                     read_password_tty().unwrap_or_else(|e| fail(&e))
                 }
-                LockKind::Random => {
-                    println!("Type this text to unlock “{}”:\n\n{text}\n", b.config.name);
+                UnlockPrompt::Visible(prompt) => {
+                    println!("{prompt}");
                     print!("> ");
                     let _ = io::stdout().flush();
                     read_random_tty().unwrap_or_else(|e| fail(&e))
                 }
-                _ => fail(&"this block can't be unlocked from the command line"),
             };
-            client.unlock(&b.id, &answer).unwrap_or_else(|e| fail(&e));
+            client
+                .unlock(&b.id, answer.trim_end_matches(['\r', '\n']))
+                .unwrap_or_else(|e| fail(&e));
             println!("Unlocked “{}”", b.config.name);
         }
         ["lists"] => {
@@ -518,7 +644,7 @@ fn main() {
         }
         ["delete", key] => {
             let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|| fail(&"no such block"));
+            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
             match client.delete_block(&b.id) {
                 Ok(()) => println!("Deleted “{}”", b.config.name),
                 Err(ClientError::Refused {
@@ -541,8 +667,12 @@ fn main() {
         ["--version"] | ["version"] => println!("deepworkctl {}", deepwork_core::VERSION),
         ["locked"] => std::process::exit(locked_exit_code(client.status(), now())),
         _ => {
-            eprintln!("{USAGE}");
-            std::process::exit(2);
+            let (code, output) = usage_exit(&argv);
+            match output {
+                UsageOutput::Stdout => println!("{USAGE}"),
+                UsageOutput::Stderr => eprintln!("{USAGE}"),
+            }
+            std::process::exit(code);
         }
     }
 }

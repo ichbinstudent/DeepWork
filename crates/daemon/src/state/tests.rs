@@ -102,6 +102,7 @@ fn network_settings() {
     let on = Settings {
         block_doh: true,
         https_filter: true,
+        ..Settings::default()
     };
     assert!(d.handle(Request::SetSettings { settings: on }, T).ok);
     d.handle(Request::StartBlock { id, minutes: 30 }, T);
@@ -111,6 +112,7 @@ fn network_settings() {
     let off = Settings {
         block_doh: false,
         https_filter: false,
+        ..Settings::default()
     };
     let r = d.handle(Request::SetSettings { settings: off }, T + 2.0);
     assert!(!r.ok);
@@ -133,6 +135,7 @@ fn hardcore_blocks() {
     let off = Settings {
         block_doh: false,
         https_filter: false,
+        ..Settings::default()
     };
     assert!(d.handle(Request::SetSettings { settings: off }, T).ok);
     assert_eq!(d.tick(T, 1.0, 1.0).hardcore_until, 0.0);
@@ -182,13 +185,14 @@ fn hardcore_blocks() {
     );
     assert!(!r.ok);
 
-    // A break unblocks, but administrator rights stay away.
+    // A break unblocks websites and apps, while administrator rights and
+    // VPN tunnel blocking stay active.
     let mut b = d.p.blocks[0].clone();
     b.rt.pause_until = T + 600.0;
     d.p.blocks[0] = b;
     let plan = d.tick(T + 3.0, 1.0, 1.0);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
-    assert!(!plan.block_tunnels && plan.domains.is_empty());
+    assert!(plan.block_tunnels && plan.domains.is_empty());
 
     // Over: everything comes back.
     let plan = d.tick(T + 121.0 * 60.0, 1.0, 1.0);
@@ -552,13 +556,22 @@ fn settings_follow_the_lock_type() {
     let on = Settings {
         block_doh: true,
         https_filter: true,
+        ..Settings::default()
     };
     let off = Settings {
         block_doh: false,
         https_filter: false,
+        ..Settings::default()
     };
-    let set =
-        |d: &mut Daemon, s: Settings, t: f64| d.handle(Request::SetSettings { settings: s }, t).ok;
+    let set = |d: &mut Daemon, s: &Settings, t: f64| {
+        d.handle(
+            Request::SetSettings {
+                settings: s.clone(),
+            },
+            t,
+        )
+        .ok
+    };
 
     // No lock: protections cannot be weakened while actively enforcing,
     // and can be changed again once the block is stopped.
@@ -569,7 +582,7 @@ fn settings_follow_the_lock_type() {
         },
         None,
     );
-    set(&mut d, on, T);
+    set(&mut d, &on, T);
     d.handle(
         Request::StartBlock {
             id: id.clone(),
@@ -577,7 +590,12 @@ fn settings_follow_the_lock_type() {
         },
         T,
     );
-    let r = d.handle(Request::SetSettings { settings: off }, T + 1.0);
+    let r = d.handle(
+        Request::SetSettings {
+            settings: off.clone(),
+        },
+        T + 1.0,
+    );
     assert!(!r.ok);
     assert_eq!(r.error_code, Some(ErrorCode::Locked));
     assert_eq!(
@@ -589,7 +607,7 @@ fn settings_follow_the_lock_type() {
         d.handle(Request::StopBlock { id }, T + 2.0 + EXIT_COOLDOWN_SECONDS)
             .ok
     );
-    assert!(set(&mut d, off, T + 3.0 + EXIT_COOLDOWN_SECONDS));
+    assert!(set(&mut d, &off, T + 3.0 + EXIT_COOLDOWN_SECONDS));
 
     // Random text: locked until unlocked; still protected while enforcing, then free once stopped.
     let (mut d, id) = daemon_with(
@@ -600,7 +618,7 @@ fn settings_follow_the_lock_type() {
         },
         None,
     );
-    set(&mut d, on, T);
+    set(&mut d, &on, T);
     d.handle(
         Request::StartBlock {
             id: id.clone(),
@@ -608,9 +626,9 @@ fn settings_follow_the_lock_type() {
         },
         T,
     );
-    assert!(!set(&mut d, off, T + 1.0));
+    assert!(!set(&mut d, &off, T + 1.0));
     assert!(
-        set(&mut d, on, T + 1.0),
+        set(&mut d, &on, T + 1.0),
         "turning things on is always allowed"
     );
     let text = d
@@ -630,11 +648,11 @@ fn settings_follow_the_lock_type() {
         .ok
     );
     assert!(
-        !set(&mut d, off, T + 11.0),
+        !set(&mut d, &off, T + 11.0),
         "still enforcing even after unlock"
     );
     assert!(d.handle(Request::StopBlock { id }, T + 12.0).ok);
-    assert!(set(&mut d, off, T + 13.0));
+    assert!(set(&mut d, &off, T + 13.0));
 
     // Strict: locked until the block is over.
     let (mut d, id) = daemon_with(
@@ -644,11 +662,11 @@ fn settings_follow_the_lock_type() {
         },
         None,
     );
-    set(&mut d, on, T);
+    set(&mut d, &on, T);
     d.handle(Request::StartBlock { id, minutes: 30 }, T);
-    assert!(!set(&mut d, off, T + 60.0));
+    assert!(!set(&mut d, &off, T + 60.0));
     d.tick(T + 1801.0, 1.0, 1.0);
-    assert!(set(&mut d, off, T + 1801.0));
+    assert!(set(&mut d, &off, T + 1801.0));
 }
 
 /// A schedule window from one hour before `T` to one hour after.
@@ -1087,6 +1105,115 @@ fn restart_lock_survives_until_new_boot() {
     );
     d2.tick(T + 100.0, 1.0, 1.0);
     assert!(d2.handle(Request::StopBlock { id }, T + 101.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            schedule: vec![[0, WEEK_MINUTES]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot while the scheduled window is still active.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Starting a manual session on the new boot must rebind the restart lock.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot: the manual session is still active, but unlocked on the new boot.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Calling StartBlock on the reboot-unlocked manual session re-locks it to boot-2.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
 }
 
 #[test]
@@ -1900,7 +2027,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert!(p_resumed.domains.contains("reddit.com"));
 
     // SetSettings -> updates plan flags on next tick.
-    let mut settings = d.p.settings;
+    let mut settings = d.p.settings.clone();
     settings.https_filter = true;
     assert!(d.handle(Request::SetSettings { settings }, T + 5.0).ok);
     let p_settings = d.tick(T + 5.0, 1.0, 1.0);
@@ -2404,6 +2531,7 @@ fn config_version_increments_on_config_and_settings_mutations() {
                 settings: Settings {
                     block_doh: true,
                     https_filter: true,
+                    ..Settings::default()
                 },
             },
             T
@@ -2880,6 +3008,321 @@ fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
 }
 
 #[test]
+fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Ending a 10-minute break after 2 seconds still charges 60 seconds.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 2.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 2.0) - 540.0).abs() < 1e-6);
+
+    // Ending a 1-minute break after 2 seconds refunds nothing (full 60s grant charged).
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 12.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 12.0) - 480.0).abs() < 1e-6);
+
+    // Ending after more than 60 seconds keeps exact refund behavior.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 20.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 110.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 110.0) - 390.0).abs() < 1e-6);
+
+    // Less than 60 seconds of allowance left cannot start another break.
+    d.p.blocks[0]
+        .rt
+        .allowance_used
+        .insert(today_key(T + 120.0), 541.0);
+    assert!((d.p.blocks[0].allowance_left(T + 120.0) - 59.0).abs() < 1e-6);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 120.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
+    for lock in [LockKind::Strict, LockKind::Hardcore] {
+        let (mut d, id) = daemon_with(
+            BlockConfig {
+                lock,
+                allowance_minutes: 10,
+                ..sites()
+            },
+            None,
+        );
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 120,
+                },
+                T,
+            )
+            .ok
+        );
+
+        // Early end sets a 5-minute cooldown.
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 2,
+                },
+                T + 10.0,
+            )
+            .ok
+        );
+        assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 12.0).ok);
+        let status = d.status(T + 12.0);
+        assert!((status.blocks[0].break_cooldown_until - (T + 312.0)).abs() < 1e-6);
+
+        let rejected = d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 100.0,
+        );
+        assert!(!rejected.ok);
+        assert_eq!(rejected.error_code, Some(ErrorCode::Locked));
+        assert!(
+            rejected
+                .error
+                .as_deref()
+                .is_some_and(|m| m.contains("4 minutes")),
+            "expected remaining wait in error: {:?}",
+            rejected.error
+        );
+
+        // Once cooldown passes, another break is allowed.
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 312.0,
+            )
+            .ok
+        );
+
+        // Natural break expiry sets cooldown from pause_until + 300s, not now + 300s.
+        // Break ends at T + 372.0; tick arrives 20 seconds late at T + 392.0.
+        d.tick(T + 392.0, 1.0, 1.0);
+        assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 672.0)).abs() < 1e-6);
+        assert!(
+            !d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 671.0,
+            )
+            .ok
+        );
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 672.0,
+            )
+            .ok
+        );
+    }
+
+    // Unlocked blocks remain free of cooldown friction.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 5.0).ok);
+    assert_eq!(d.status(T + 5.0).blocks[0].break_cooldown_until, 0.0);
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 6.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn clock_jump_preserves_break_cooldown() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 10.0).ok);
+    // Cooldown ends at T + 310.0.
+    d.tick(T + 11.0, 1.0, 1.0);
+
+    // Wall clock jumps 10 minutes ahead in 1 monotonic second.
+    let jumped = T + 12.0 + 600.0;
+    d.tick(jumped, 601.0, 1.0);
+    assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 310.0 + 600.0)).abs() < 1.0);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            jumped + 1.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            allowance_minutes: 10,
+            websites: vec!["reddit.com".into()],
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(plan.block_tunnels);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
+
+    // Start an allowance break: websites and apps unblock, VPN tunnels stay blocked.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 11.0, 1.0, 1.0);
+    assert!(plan.block_tunnels);
+    assert!(plan.domains.is_empty());
+    assert!(plan.apps.block.is_empty());
+    assert!(!plan.block_doh && !plan.https_filter);
+
+    // When the Hardcore window ends, tunnel blocking stops too.
+    let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
+    assert!(!plan.block_tunnels);
+}
+
+#[test]
 fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
     let (mut d, id) = daemon_with(
         BlockConfig {
@@ -3025,14 +3468,17 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
     let on = Settings {
         block_doh: true,
         https_filter: true,
+        ..Settings::default()
     };
     let off_doh = Settings {
         block_doh: false,
         https_filter: true,
+        ..Settings::default()
     };
     let off_https = Settings {
         block_doh: true,
         https_filter: false,
+        ..Settings::default()
     };
     assert!(d.handle(Request::SetSettings { settings: on }, T).ok);
     assert!(
@@ -3053,7 +3499,7 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
 
     let r2 = d.handle(
         Request::SetSettings {
-            settings: off_https,
+            settings: off_https.clone(),
         },
         T + 1.0,
     );
@@ -3080,4 +3526,528 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
         )
         .ok
     );
+}
+
+fn warning_events(d: &Daemon) -> Vec<&Event> {
+    d.events
+        .iter()
+        .filter(|e| e.kind == "block_warning")
+        .collect()
+}
+
+#[test]
+fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
+    let start = T + 600.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    // Create a scheduled block with websites, plus an empty scheduled block that must not warn.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Deep Focus".into(),
+                websites: vec!["reddit.com".into()],
+                schedule: vec![[local_mow, local_mow + 60]],
+                schedule_enabled: true,
+                ..Default::default()
+            },
+            password: None,
+        },
+        start - 600.0,
+    );
+    assert!(r.ok);
+    let r_empty = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Empty Block".into(),
+                schedule: vec![[local_mow, local_mow + 60]],
+                schedule_enabled: true,
+                ..Default::default()
+            },
+            password: None,
+        },
+        start - 600.0,
+    );
+    assert!(r_empty.ok);
+
+    // 10 minutes before start -> no warning.
+    d.tick(start - 600.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // 5 minutes before start -> exactly one 5-minute warning for Deep Focus.
+    d.tick(start - 300.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+    assert!(warning_events(&d)[0].title.contains("Deep Focus"));
+    assert!(warning_events(&d)[0].body.contains("5 minutes"));
+
+    // Subsequent ticks within the 5-minute window do not duplicate.
+    d.tick(start - 299.0, 1.0, 1.0);
+    d.tick(start - 250.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+
+    // 1 minute before start -> 1-minute warning fires once.
+    d.tick(start - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(warning_events(&d)[1].body.contains("1 minute"));
+    d.tick(start - 59.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+
+    // At start -> enforcing begins, no extra warning.
+    d.tick(start, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(d.p.blocks[0].enforcing(start));
+}
+
+#[test]
+fn tick_skips_warning_when_skip_until_covers_scheduled_start() {
+    let start = T + 600.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    let (mut d, _) = daemon_with(
+        BlockConfig {
+            name: "Skipped".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.blocks[0].rt.skip_until = start + 3600.0;
+
+    d.tick(start - 300.0, 1.0, 1.0);
+    d.tick(start - 60.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+}
+
+#[test]
+fn tick_emits_block_warning_for_pomodoro_break_end() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Pomodoro".into(),
+            websites: vec!["reddit.com".into()],
+            break_every: 25,
+            break_length: 10,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60
+            },
+            T
+        )
+        .ok
+    );
+    // Focus runs [T, T + 1500), break runs [T + 1500, T + 2100).
+    let break_end = T + 2100.0;
+
+    // During focus (enforcing) -> no warning.
+    d.tick(T + 100.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // Enter break with 10 min left -> no warning yet.
+    d.tick(T + 1500.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // 5 minutes before break ends -> one 5-minute warning.
+    d.tick(break_end - 300.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+    assert!(warning_events(&d)[0].title.contains("Pomodoro"));
+    assert!(warning_events(&d)[0].body.contains("5 minutes"));
+    d.tick(break_end - 299.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+
+    // 1 minute before break ends -> one 1-minute warning.
+    d.tick(break_end - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(warning_events(&d)[1].body.contains("1 minute"));
+    d.tick(break_end - 59.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+
+    // Break ends -> enforcement resumes, no extra warning.
+    d.tick(break_end, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(d.p.blocks[0].enforcing(break_end));
+}
+
+#[test]
+fn tick_emits_block_warning_for_allowance_break_end() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Allowance".into(),
+            websites: vec!["reddit.com".into()],
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10
+            },
+            T + 10.0
+        )
+        .ok
+    );
+    let pause_until = T + 610.0;
+
+    // 5 minutes before allowance break ends -> 5-minute warning once.
+    d.tick(pause_until - 300.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+    assert!(warning_events(&d)[0].title.contains("Allowance"));
+    assert!(warning_events(&d)[0].body.contains("5 minutes"));
+    d.tick(pause_until - 299.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+
+    // 1 minute before allowance break ends -> 1-minute warning once.
+    d.tick(pause_until - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(warning_events(&d)[1].body.contains("1 minute"));
+    d.tick(pause_until - 59.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+
+    // Short 2-minute break must not emit a bogus 5-minute warning.
+    d.tick(pause_until, 1.0, 1.0);
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 2
+            },
+            pause_until + 10.0
+        )
+        .ok
+    );
+    let short_end = pause_until + 130.0;
+    d.tick(short_end - 119.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    d.tick(short_end - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 3);
+    assert!(warning_events(&d)[2].body.contains("1 minute"));
+}
+
+#[test]
+fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 30 }, T).ok);
+    d.tick(T + 1.0, 1.0, 1.0);
+    assert!(d.status(T + 1.0).blocks[0].locked);
+
+    // Updating warning_minutes succeeds while locked, normalizing descending & deduplicated.
+    let updated = Settings {
+        warning_minutes: vec![2, 10, 2],
+        ..d.p.settings.clone()
+    };
+    assert!(
+        d.handle(Request::SetSettings { settings: updated }, T + 2.0)
+            .ok
+    );
+    assert_eq!(d.status(T + 2.0).settings.warning_minutes, vec![10, 2]);
+
+    // Clearing warning_minutes (disabling warnings) also succeeds while locked.
+    let disabled = Settings {
+        warning_minutes: vec![],
+        ..d.p.settings.clone()
+    };
+    assert!(
+        d.handle(Request::SetSettings { settings: disabled }, T + 3.0)
+            .ok
+    );
+    assert!(d.status(T + 3.0).settings.warning_minutes.is_empty());
+
+    // Invalid inputs are rejected with InvalidInput.
+    for bad in [vec![0], vec![61], vec![1, 2, 3, 4, 5, 6]] {
+        let s = Settings {
+            warning_minutes: bad,
+            ..d.p.settings.clone()
+        };
+        let r = d.handle(Request::SetSettings { settings: s }, T + 4.0);
+        assert!(!r.ok);
+        assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+    }
+}
+
+#[test]
+fn clock_jump_does_not_trigger_duplicate_or_spurious_warnings() {
+    // Part 1: Allowance break warning already fired, then wall clock jumps +1 hour.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "BreakClock".into(),
+            websites: vec!["reddit.com".into()],
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10
+            },
+            T + 10.0
+        )
+        .ok
+    );
+    let pause_until = T + 610.0;
+
+    // 5-minute warning fires once at remaining = 300s.
+    d.tick(pause_until - 300.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+
+    // Wall clock jumps forward by 3600s (mono_dt = 1s). pause_until shifts by +3599s.
+    let jumped_now = (pause_until - 300.0) + 3600.0;
+    d.tick(jumped_now, 3600.0, 1.0);
+    // No duplicate 5-minute warning on the jump tick or the next tick.
+    assert_eq!(warning_events(&d).len(), 1);
+    d.tick(jumped_now + 1.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+
+    // 1-minute warning still fires normally when the shifted break reaches 60s left.
+    let shifted_end = d.p.blocks[0].rt.pause_until;
+    d.tick(shifted_end - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 2);
+    assert!(warning_events(&d)[1].body.contains("1 minute"));
+
+    // Part 2: Wall clock jumps forward directly into a scheduled block's 5-minute window.
+    let start = T + 1800.0;
+    let local_mow = deepwork_core::model::minute_of_week(start) as u32;
+    let (mut d2, _) = daemon_with(
+        BlockConfig {
+            name: "SchedClock".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[local_mow, local_mow + 60]],
+            schedule_enabled: true,
+            ..Default::default()
+        },
+        None,
+    );
+    d2.tick(start - 600.0, 1.0, 1.0);
+    assert!(warning_events(&d2).is_empty());
+
+    // Jump forward 330s into remaining = 270s (inside 5-minute window).
+    d2.tick(start - 270.0, 330.0, 1.0);
+    assert!(warning_events(&d2).is_empty());
+    // Next normal tick must also not emit a spurious 5-minute warning.
+    d2.tick(start - 269.0, 1.0, 1.0);
+    assert!(warning_events(&d2).is_empty());
+
+    // Naturally crossing the 1-minute lead time still emits the 1-minute warning.
+    d2.tick(start - 60.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d2).len(), 1);
+    assert!(warning_events(&d2)[0].body.contains("1 minute"));
+}
+
+#[test]
+fn persisted_state_without_warning_minutes_loads_with_defaults() {
+    let raw = r#"{"format":1,"blocks":[],"frozen_until":0.0,"stats":{},"settings":{"block_doh":true,"https_filter":false}}"#;
+    let p: Persisted = serde_json::from_str(raw).unwrap();
+    assert_eq!(p.format, STATE_FORMAT);
+    assert_eq!(p.settings.warning_minutes, vec![5, 1]);
+}
+
+#[test]
+fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    assert!(!d.dirty);
+    assert!(!d.stats_dirty);
+
+    // Zero counts are ignored and do not mark stats_dirty.
+    d.record_website_blocks(T, BTreeMap::from([("reddit.com".into(), 0)]));
+    assert!(!d.dirty);
+    assert!(!d.stats_dirty);
+    assert!(d.p.stats.is_empty());
+
+    // Fill up to the 100-domain per-day cap.
+    let mut batch = BTreeMap::new();
+    for i in 0..MAX_STATS_WEBSITES_PER_DAY {
+        batch.insert(format!("site-{i:03}.example"), 1);
+    }
+    d.record_website_blocks(T, batch);
+    assert!(!d.dirty, "website blocks should use stats_dirty, not dirty");
+    assert!(d.stats_dirty);
+
+    // 101st distinct domain still increments blocked_websites total, but does not grow map.
+    // Existing domain continues incrementing its per-domain tally.
+    d.record_website_blocks(
+        T,
+        BTreeMap::from([
+            ("overflow.example".into(), 5),
+            ("site-000.example".into(), 3),
+        ]),
+    );
+    let day = &d.p.stats[&today_key(T)];
+    assert_eq!(day.websites.len(), MAX_STATS_WEBSITES_PER_DAY);
+    assert!(!day.websites.contains_key("overflow.example"));
+    assert_eq!(day.websites["site-000.example"], 4);
+    assert_eq!(day.blocked_websites, MAX_STATS_WEBSITES_PER_DAY as u32 + 8);
+
+    // Persisted state round-trips through JSON (daemon restart).
+    let json = serde_json::to_vec_pretty(&d.p).unwrap();
+    let reloaded: Persisted = serde_json::from_slice(&json).unwrap();
+    let reloaded_day = &reloaded.stats[&today_key(T)];
+    assert_eq!(reloaded_day.blocked_websites, day.blocked_websites);
+    assert_eq!(reloaded_day.websites, day.websites);
+}
+
+#[test]
+fn website_allowlist_plan_intersection_and_network_protections() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "b1".into(),
+        Capabilities::all("Linux"),
+    );
+    // Even with settings off, enforcing an allowlist block turns on block_doh and https_filter.
+    d.p.settings = Settings {
+        block_doh: false,
+        https_filter: false,
+        ..Settings::default()
+    };
+
+    // Block 1: Allow docs.rs, rust-lang.org, github.com (locked).
+    let id1: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Research".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "docs.rs".into(),
+                        "rust-lang.org".into(),
+                        "github.com".into(),
+                    ],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 2: Allow sub.docs.rs, rust-lang.org, github.com (unlocked).
+    let id2: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "StrictResearch".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "sub.docs.rs".into(),
+                        "rust-lang.org".into(),
+                        "github.com".into(),
+                    ],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 3: Deny github.com.
+    let id3: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "NoGitHub".into(),
+                    website_mode: WebsiteMode::Block,
+                    websites: vec!["github.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    for id in [&id1, &id2, &id3] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T, 0.0, 0.0);
+    assert!(plan.block_doh);
+    assert!(plan.https_filter);
+    assert_eq!(plan.allow_domains.len(), 2);
+    assert!(plan.domains.contains("github.com"));
+    // Fail-closed intersection:
+    // - github.com is denied by Block 3 -> excluded
+    // - docs.rs is not permitted by Block 2 -> excluded
+    // - sub.docs.rs is permitted by Block 1 (via docs.rs) and Block 2 -> included
+    // - rust-lang.org is permitted by both -> included, and comes before unlocked sub.docs.rs!
+    assert_eq!(
+        plan.allowed_priority,
+        vec!["rust-lang.org".to_string(), "sub.docs.rs".to_string()]
+    );
+}
+
+#[test]
+fn website_allowlist_capability_is_enforced() {
+    let mut caps = Capabilities::all("TestOS");
+    caps.website_allowlist = false;
+    let mut d = Daemon::new(Persisted::default(), "b1".into(), caps);
+    let resp = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "AllowOnly".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec!["docs.rs".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
 }
