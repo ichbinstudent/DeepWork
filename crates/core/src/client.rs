@@ -13,6 +13,22 @@ type Stream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 type Stream = std::fs::File;
 
+const MSG_NOT_RUNNING: &str = "the service isn't running. Is DeepWork installed?";
+const MSG_PERMISSION_DENIED: &str = "you aren't allowed to connect to it";
+const MSG_PIPE_SPOOFED: &str = "another program is posing as it. Restart the computer, and if that \
+     doesn't help, ask an administrator to look for it.";
+const MSG_UNAUTHORIZED: &str = "You are not allowed to control DeepWork on this computer";
+
+/// Coarse classification of why the client cannot talk to the daemon, used by
+/// the GUI offline screen to show accurate diagnostics and remediation steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineKind {
+    ServiceStopped,
+    PermissionDenied,
+    PipeSpoofed,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
     /// The daemon isn't running or its socket/pipe does not exist.
@@ -43,24 +59,42 @@ impl ClientError {
                 | ClientError::Unavailable(_)
         )
     }
+
+    /// Classify why a daemon request failed when the service cannot be used.
+    pub fn offline_kind(&self) -> OfflineKind {
+        match self {
+            ClientError::ServiceNotRunning => OfflineKind::ServiceStopped,
+            ClientError::PermissionDenied => OfflineKind::PermissionDenied,
+            ClientError::SpoofedService => OfflineKind::PipeSpoofed,
+            ClientError::Unavailable(msg) if msg == MSG_NOT_RUNNING => OfflineKind::ServiceStopped,
+            ClientError::Unavailable(msg) if msg == MSG_PERMISSION_DENIED => {
+                OfflineKind::PermissionDenied
+            }
+            ClientError::Unavailable(msg) if msg == MSG_PIPE_SPOOFED => OfflineKind::PipeSpoofed,
+            ClientError::Refused {
+                code: Some(ErrorCode::Unauthorized),
+                ..
+            } => OfflineKind::PermissionDenied,
+            ClientError::Refused { message, .. } if message == MSG_UNAUTHORIZED => {
+                OfflineKind::PermissionDenied
+            }
+            _ => OfflineKind::Other,
+        }
+    }
 }
 
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ClientError::ServiceNotRunning => write!(
-                f,
-                "DeepWork service unavailable: the service isn't running. Is DeepWork installed?"
-            ),
-            ClientError::PermissionDenied => write!(
-                f,
-                "DeepWork service unavailable: you aren't allowed to connect to it"
-            ),
-            ClientError::SpoofedService => write!(
-                f,
-                "DeepWork service unavailable: another program is posing as it. Restart the \
-                 computer, and if that doesn't help, ask an administrator to look for it."
-            ),
+            ClientError::ServiceNotRunning => {
+                write!(f, "DeepWork service unavailable: {MSG_NOT_RUNNING}")
+            }
+            ClientError::PermissionDenied => {
+                write!(f, "DeepWork service unavailable: {MSG_PERMISSION_DENIED}")
+            }
+            ClientError::SpoofedService => {
+                write!(f, "DeepWork service unavailable: {MSG_PIPE_SPOOFED}")
+            }
             ClientError::Unavailable(e) => write!(f, "DeepWork service unavailable: {e}"),
             ClientError::Refused { message, .. } => f.write_str(message),
             ClientError::Protocol(e) => write!(f, "Protocol error: {e}"),
@@ -347,6 +381,74 @@ impl Client {
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_unit(&Request::Freeze { minutes })
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_io_errors() {
+        let not_found = unreachable(std::io::Error::new(ErrorKind::NotFound, "no such file"));
+        assert_eq!(not_found.offline_kind(), OfflineKind::ServiceStopped);
+        assert_eq!(
+            not_found.to_string(),
+            "DeepWork service unavailable: the service isn't running. Is DeepWork installed?"
+        );
+
+        let refused = unreachable(std::io::Error::new(
+            ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert_eq!(refused.offline_kind(), OfflineKind::ServiceStopped);
+
+        let denied = unreachable(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        assert_eq!(denied.offline_kind(), OfflineKind::PermissionDenied);
+        assert_eq!(
+            denied.to_string(),
+            "DeepWork service unavailable: you aren't allowed to connect to it"
+        );
+
+        let other = unreachable(std::io::Error::new(ErrorKind::TimedOut, "timed out"));
+        assert_eq!(other.offline_kind(), OfflineKind::Other);
+    }
+
+    #[test]
+    fn classifies_pipe_spoofing() {
+        let err = ClientError::Unavailable(MSG_PIPE_SPOOFED.into());
+        assert_eq!(err.offline_kind(), OfflineKind::PipeSpoofed);
+        assert_eq!(
+            err.to_string(),
+            format!("DeepWork service unavailable: {MSG_PIPE_SPOOFED}")
+        );
+    }
+
+    #[test]
+    fn classifies_unauthorized_refusals_and_legacy_fallback() {
+        let typed = ClientError::Refused {
+            message: "custom unauthorized message".into(),
+            code: Some(ErrorCode::Unauthorized),
+        };
+        assert_eq!(typed.offline_kind(), OfflineKind::PermissionDenied);
+
+        let legacy = ClientError::Refused {
+            message: "You are not allowed to control DeepWork on this computer".into(),
+            code: None,
+        };
+        assert_eq!(legacy.offline_kind(), OfflineKind::PermissionDenied);
+
+        let other_refused = ClientError::Refused {
+            message: "Already locked".into(),
+            code: Some(ErrorCode::Locked),
+        };
+        assert_eq!(other_refused.offline_kind(), OfflineKind::Other);
+
+        let proto = ClientError::Protocol("bad json".into());
+        assert_eq!(proto.offline_kind(), OfflineKind::Other);
     }
 }
 

@@ -135,6 +135,46 @@ fn exposes_typed_error_while_offline_and_clears_on_success() {
     assert_eq!(store.error(), None);
 }
 
+#[test]
+fn error_updates_and_clears_across_polls() {
+    use deepwork_core::client::OfflineKind;
+    use deepwork_core::protocol::ErrorCode;
+
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-test.sock",
+    )));
+    assert_eq!(store.error(), None);
+
+    // Stopped service error is recorded and classified.
+    let stopped =
+        ClientError::Unavailable("the service isn't running. Is DeepWork installed?".into());
+    store.set_status(Err(stopped.clone()), true);
+    assert!(!store.online());
+    assert_eq!(store.error(), Some(stopped));
+    assert_eq!(
+        store.error().unwrap().offline_kind(),
+        OfflineKind::ServiceStopped
+    );
+
+    // Changing to unauthorized refusal updates Store::error() immediately.
+    let denied = ClientError::Refused {
+        message: "You are not allowed to control DeepWork on this computer".into(),
+        code: Some(ErrorCode::Unauthorized),
+    };
+    store.set_status(Err(denied.clone()), true);
+    assert!(!store.online());
+    assert_eq!(store.error(), Some(denied));
+    assert_eq!(
+        store.error().unwrap().offline_kind(),
+        OfflineKind::PermissionDenied
+    );
+
+    // Successful status poll clears Store::error().
+    store.set_status(Ok(make_status(1, false, false, vec!["a.com".into()])), true);
+    assert!(store.online());
+    assert_eq!(store.error(), None);
+}
+
 #[cfg(unix)]
 mod unix_tests {
     use super::*;

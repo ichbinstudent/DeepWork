@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::client;
+use deepwork_core::client::{self, ClientError, OfflineKind};
 use gtk::gio;
 
 use crate::a11y;
@@ -190,63 +190,80 @@ const START_SERVICE: &str = "sudo systemctl enable --now deepwork";
 const OFFLINE_HELP: &str = "Blocking is done by a small background service that runs with \
     administrator rights. Install it with <b>./install.sh</b> from the DeepWork folder, or start \
     it with:";
+#[cfg(not(windows))]
+const PERMISSION_HELP: &str = "Only the user who installed DeepWork and administrators may \
+    control it. Add your user ID (<b>id -u</b>) to <b>allowed_users</b> in \
+    <b>/etc/deepwork/config.json</b>, then restart the service:";
+#[cfg(not(windows))]
+const PERMISSION_CMD: &str = "sudo systemctl restart deepwork";
+
 #[cfg(windows)]
 const START_SERVICE: &str = "sc start DeepWork";
 #[cfg(windows)]
 const OFFLINE_HELP: &str = "Blocking is done by a small background service that runs with \
     administrator rights. If DeepWork was installed, start the <b>DeepWork</b> service in \
     <i>Services</i>, or from an administrator terminal with:";
+#[cfg(windows)]
+const PERMISSION_HELP: &str = "Only the user who installed DeepWork and administrators may \
+    control it. In an administrator terminal, allow your user SID (from <b>whoami /user</b>) \
+    and restart the service:";
+#[cfg(windows)]
+const PERMISSION_CMD: &str =
+    "deepwork-daemon --allow-user <SID> && sc stop DeepWork && sc start DeepWork";
+
+const PIPE_SPOOFED_HELP: &str = "A program took the name of the DeepWork service connection while \
+    the service wasn't running, so the app won't talk to it. Your blocks are still enforced. \
+    Restart the computer, and if that doesn't help, ask an administrator to look for it.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OfflinePresentation {
     icon: &'static str,
     title: &'static str,
     description: String,
-    show_start_command: bool,
+    command: Option<&'static str>,
     sidebar_label: &'static str,
     alert_state: &'static str,
     alert_message: &'static str,
     retry_failed_toast: &'static str,
 }
 
-fn offline_presentation(error: Option<&client::ClientError>) -> OfflinePresentation {
+fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
     match error {
-        None | Some(client::ClientError::ServiceNotRunning) => OfflinePresentation {
+        None | Some(ClientError::ServiceNotRunning) => OfflinePresentation {
             icon: "dw-shield-symbolic",
             title: "The DeepWork service isn't running",
             description: OFFLINE_HELP.to_string(),
-            show_start_command: true,
+            command: Some(START_SERVICE),
             sidebar_label: "Service not running",
             alert_state: "offline:not_running",
             alert_message: "The DeepWork service isn't running.",
             retry_failed_toast: "Still can't connect: the DeepWork service isn't running.",
         },
-        Some(client::ClientError::PermissionDenied) => OfflinePresentation {
+        Some(e) if e.offline_kind() == OfflineKind::PermissionDenied => OfflinePresentation {
             icon: "changes-prevent-symbolic",
             title: "Access to the DeepWork service was denied",
-            description: "Your account does not have permission to connect to the DeepWork \
-                service. Check your account permissions or ask an administrator for help."
-                .to_string(),
-            show_start_command: false,
+            description: format!(
+                "Your account does not have permission to connect to the DeepWork service. \
+                 {PERMISSION_HELP}"
+            ),
+            command: Some(PERMISSION_CMD),
             sidebar_label: "Access denied",
             alert_state: "offline:permission_denied",
             alert_message: "Access to the DeepWork service was denied.",
             retry_failed_toast: "Still can't connect: access to the DeepWork service was denied.",
         },
-        Some(client::ClientError::SpoofedService) => OfflinePresentation {
+        Some(e) if e.offline_kind() == OfflineKind::PipeSpoofed => OfflinePresentation {
             icon: "dialog-warning-symbolic",
             title: "Security warning: unexpected service owner",
-            description: "Another program is posing as the DeepWork service. Restart the \
-                computer, and if that doesn't help, ask an administrator to investigate."
-                .to_string(),
-            show_start_command: false,
+            description: PIPE_SPOOFED_HELP.to_string(),
+            command: None,
             sidebar_label: "Security warning",
             alert_state: "offline:spoofed_service",
             alert_message: "Security warning: another program is posing as the DeepWork service.",
             retry_failed_toast: "Still can't connect: another program is posing as the DeepWork \
                 service.",
         },
-        Some(client::ClientError::Protocol(detail)) => {
+        Some(ClientError::Protocol(detail)) => {
             let description = if detail.trim().is_empty() {
                 "The app received an invalid or incompatible response from the service. Restart \
                  or update both the DeepWork app and the background service."
@@ -262,7 +279,7 @@ fn offline_presentation(error: Option<&client::ClientError>) -> OfflinePresentat
                 icon: "dialog-error-symbolic",
                 title: "Couldn't understand the DeepWork service",
                 description,
-                show_start_command: false,
+                command: None,
                 sidebar_label: "Protocol error",
                 alert_state: "offline:protocol",
                 alert_message: "Couldn't understand the response from the DeepWork service.",
@@ -270,8 +287,8 @@ fn offline_presentation(error: Option<&client::ClientError>) -> OfflinePresentat
                     service.",
             }
         }
-        Some(client::ClientError::Unavailable(detail))
-        | Some(client::ClientError::Refused {
+        Some(ClientError::Unavailable(detail))
+        | Some(ClientError::Refused {
             message: detail, ..
         }) => {
             let description = if detail.trim().is_empty() {
@@ -289,13 +306,14 @@ fn offline_presentation(error: Option<&client::ClientError>) -> OfflinePresentat
                 icon: "dialog-error-symbolic",
                 title: "Can't reach the DeepWork service",
                 description,
-                show_start_command: false,
+                command: None,
                 sidebar_label: "Service unavailable",
                 alert_state: "offline:unavailable",
                 alert_message: "Can't reach the DeepWork service.",
                 retry_failed_toast: "Still can't reach the DeepWork service.",
             }
         }
+        Some(ClientError::PermissionDenied) | Some(ClientError::SpoofedService) => unreachable!(),
     }
 }
 
@@ -353,7 +371,12 @@ impl OfflinePage {
         self.status_page.set_title(presentation.title);
         self.status_page
             .set_description(Some(&presentation.description));
-        self.cmd.set_visible(presentation.show_start_command);
+        if let Some(command) = presentation.command {
+            self.cmd.set_label(command);
+            self.cmd.set_visible(true);
+        } else {
+            self.cmd.set_visible(false);
+        }
     }
 
     fn clear_retry_status(&self) {
@@ -384,6 +407,11 @@ fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .css_classes(["caption", "muted-text"])
         .visible(false)
         .build();
+    let guide = gtk::LinkButton::builder()
+        .uri(crate::TROUBLESHOOTING_URL)
+        .label("Troubleshooting guide")
+        .halign(gtk::Align::Center)
+        .build();
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -392,6 +420,7 @@ fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
     inner.append(&cmd);
     inner.append(&retry);
     inner.append(&retry_status);
+    inner.append(&guide);
     let initial = offline_presentation(None);
     let status = adw::StatusPage::builder()
         .icon_name(initial.icon)
@@ -739,7 +768,7 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
         match (std::env::var("DEEPWORK_DEBUG_OPEN").as_deref(), first) {
             (Ok("new"), _) => crate::editor::open(&ctx2, None),
             (Ok("edit"), Some(b)) => crate::editor::open(&ctx2, Some(&b)),
-            (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b),
+            (Ok("start"), Some(b)) => crate::dialogs::start(&ctx2, &b, None),
             (Ok("stop"), Some(b)) => crate::dialogs::confirm_stop(&ctx2, &b),
             (Ok("unlock"), Some(b)) => crate::dialogs::unlock(&ctx2, &b),
             (Ok("apps"), _) => {
@@ -868,30 +897,30 @@ mod tests {
     #[test]
     fn offline_presentation_tailors_copy_and_command_visibility() {
         let not_running = offline_presentation(Some(&ClientError::ServiceNotRunning));
-        assert!(not_running.show_start_command);
+        assert_eq!(not_running.command, Some(START_SERVICE));
         assert_eq!(not_running.icon, "dw-shield-symbolic");
         assert!(not_running.title.contains("isn't running"));
 
         let perm = offline_presentation(Some(&ClientError::PermissionDenied));
-        assert!(!perm.show_start_command);
+        assert_eq!(perm.command, Some(PERMISSION_CMD));
         assert_eq!(perm.icon, "changes-prevent-symbolic");
         assert!(perm.title.contains("denied"));
         assert!(perm.description.contains("permission"));
 
         let spoofed = offline_presentation(Some(&ClientError::SpoofedService));
-        assert!(!spoofed.show_start_command);
+        assert_eq!(spoofed.command, None);
         assert_eq!(spoofed.icon, "dialog-warning-symbolic");
         assert!(spoofed.title.contains("Security warning"));
         assert!(spoofed.description.contains("Restart the computer"));
 
         let proto = offline_presentation(Some(&ClientError::Protocol("bad <json> & eof".into())));
-        assert!(!proto.show_start_command);
+        assert_eq!(proto.command, None);
         assert_eq!(proto.icon, "dialog-error-symbolic");
         assert!(proto.description.contains("&lt;json&gt; &amp; eof"));
         assert!(proto.description.contains("Restart or update"));
 
         let unavail = offline_presentation(Some(&ClientError::Unavailable("timed out".into())));
-        assert!(!unavail.show_start_command);
+        assert_eq!(unavail.command, None);
         assert!(unavail.description.contains("timed out"));
 
         let states: std::collections::BTreeSet<&str> = [

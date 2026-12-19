@@ -1,7 +1,7 @@
 //! What the tray shows, independent of how the OS displays it: the icon,
 //! tooltip, countdown and menu for a status.
 
-use deepwork_core::client::ClientError;
+use deepwork_core::client::{ClientError, OfflineKind};
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
@@ -163,6 +163,12 @@ fn block_left(b: &BlockStatus, now: f64) -> String {
     }
 }
 
+/// Whether starting or extending `block` from the tray menu must open the
+/// confirmation dialog instead of calling the daemon immediately.
+pub fn needs_confirmation(block: &BlockStatus) -> bool {
+    block.config.lock != LockKind::None || block.locked
+}
+
 fn format_locked_block_label(base: String, lock_suffix: Option<String>) -> String {
     match lock_suffix {
         Some(suffix) => format!("{base} ({suffix})"),
@@ -197,12 +203,12 @@ pub fn compute(
                 "Service isn't running",
                 "Offline, the DeepWork service isn't running",
             ),
-            Some(ClientError::PermissionDenied) => (
+            Some(e) if e.offline_kind() == OfflineKind::PermissionDenied => (
                 "Access to the DeepWork service was denied",
                 "Access denied",
                 "Offline, access to the DeepWork service was denied",
             ),
-            Some(ClientError::SpoofedService) => (
+            Some(e) if e.offline_kind() == OfflineKind::PipeSpoofed => (
                 "Security warning: unexpected DeepWork service",
                 "Security warning: unexpected service",
                 "Offline, another program is posing as the DeepWork service",
@@ -217,6 +223,9 @@ pub fn compute(
                 "Service unavailable",
                 "Offline, can't reach the DeepWork service",
             ),
+            Some(ClientError::PermissionDenied) | Some(ClientError::SpoofedService) => {
+                unreachable!()
+            }
         };
         let look = Look {
             icon: "offline",
@@ -283,9 +292,16 @@ pub fn compute(
     if !active.is_empty() {
         items.push(Item::separator());
         for b in &active {
+            let suffix = if needs_confirmation(b) { "…" } else { "" };
             let mut sub = vec![
-                Item::new("Add 15 minutes", Action::AddTime(b.id.clone(), 15)),
-                Item::new("Add 1 hour", Action::AddTime(b.id.clone(), 60)),
+                Item::new(
+                    format!("Add 15 minutes{suffix}"),
+                    Action::AddTime(b.id.clone(), 15),
+                ),
+                Item::new(
+                    format!("Add 1 hour{suffix}"),
+                    Action::AddTime(b.id.clone(), 60),
+                ),
             ];
             if b.paused {
                 sub.push(Item::new("End break", Action::EndBreak(b.id.clone())));
@@ -340,6 +356,7 @@ pub fn compute(
         let blocks = idle
             .iter()
             .map(|b| {
+                let suffix = if needs_confirmation(b) { "…" } else { "" };
                 let mut durations: Vec<Item> = [
                     (25, "25 minutes"),
                     (60, "1 hour"),
@@ -347,7 +364,7 @@ pub fn compute(
                     (240, "4 hours"),
                 ]
                 .iter()
-                .map(|(m, l)| Item::new(*l, Action::Start(b.id.clone(), *m)))
+                .map(|(m, l)| Item::new(format!("{l}{suffix}"), Action::Start(b.id.clone(), *m)))
                 .collect();
                 durations.push(Item::new(
                     "Other duration…",

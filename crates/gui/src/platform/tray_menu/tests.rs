@@ -298,3 +298,101 @@ fn offline_states_emit_distinct_tooltip_menu_and_accessible_desc() {
     assert_eq!(headers.len(), cases.len());
     assert_eq!(descs.len(), cases.len());
 }
+
+#[test]
+fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
+    let mut blocks = Vec::new();
+    for (idx, lock) in LockKind::ALL.into_iter().enumerate() {
+        let mut idle = block(false, false);
+        idle.id = format!("idle_{idx}");
+        idle.config.name = format!("Idle {idx}");
+        idle.config.lock = lock;
+        blocks.push(idle);
+
+        let mut active = block(true, lock != LockKind::None);
+        active.id = format!("active_{idx}");
+        active.config.name = format!("Active {idx}");
+        active.config.lock = lock;
+        blocks.push(active);
+    }
+
+    // Active block with LockKind::None but locked == true must still require confirmation.
+    let mut active_locked_none = block(true, true);
+    active_locked_none.id = "active_locked_none".into();
+    active_locked_none.config.name = "LockedNone".into();
+    active_locked_none.config.lock = LockKind::None;
+    blocks.push(active_locked_none);
+
+    let (_, items) = compute(Some(&status(blocks)), None, 0.0, Some(true));
+    let start_menu = items.iter().find(|i| i.label == "Start a block").unwrap();
+
+    for (idx, lock) in LockKind::ALL.into_iter().enumerate() {
+        let idle_sub = start_menu
+            .children
+            .iter()
+            .find(|i| i.label.starts_with(&format!("Idle {idx}")))
+            .unwrap();
+        let expected_idle: Vec<&str> = if lock == LockKind::None {
+            vec![
+                "25 minutes",
+                "1 hour",
+                "2 hours",
+                "4 hours",
+                "Other duration…",
+            ]
+        } else {
+            vec![
+                "25 minutes…",
+                "1 hour…",
+                "2 hours…",
+                "4 hours…",
+                "Other duration…",
+            ]
+        };
+        let actual_idle: Vec<&str> = idle_sub.children.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(actual_idle, expected_idle, "idle lock {lock:?}");
+
+        let active_sub = items
+            .iter()
+            .find(|i| i.label.starts_with(&format!("Active {idx} —")))
+            .unwrap();
+        let expected_add = if lock == LockKind::None {
+            ["Add 15 minutes", "Add 1 hour"]
+        } else {
+            ["Add 15 minutes…", "Add 1 hour…"]
+        };
+        assert_eq!(
+            [
+                active_sub.children[0].label.as_str(),
+                active_sub.children[1].label.as_str(),
+            ],
+            expected_add,
+            "active lock {lock:?}"
+        );
+    }
+
+    let locked_none_sub = items
+        .iter()
+        .find(|i| i.label.starts_with("LockedNone —"))
+        .unwrap();
+    assert_eq!(
+        [
+            locked_none_sub.children[0].label.as_str(),
+            locked_none_sub.children[1].label.as_str(),
+        ],
+        ["Add 15 minutes…", "Add 1 hour…"]
+    );
+
+    fn all(items: &[Item]) -> Vec<&Item> {
+        items
+            .iter()
+            .flat_map(|i| std::iter::once(i).chain(all(&i.children)))
+            .collect()
+    }
+    assert!(all(&items).iter().all(|i| {
+        i.label.is_ascii()
+            || i.label
+                .chars()
+                .all(|c| (c as u32) < 0x2000 || "—…".contains(c))
+    }));
+}
