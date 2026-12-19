@@ -1,0 +1,77 @@
+# Local task runner mirroring .github/workflows/ci.yml.
+# Every recipe runs under POSIX sh with strict mode (`set -eu`).
+# `just` is optional: AGENTS.md lists the exact underlying commands directly.
+
+set shell := ["sh", "-eu", "-c"]
+
+# List available recipes
+default:
+    @just --list
+
+# Check Rust formatting across the workspace (ci.yml: check -> Format)
+fmt:
+    cargo fmt --all --check
+
+# Run strict Clippy across all workspace crates including GUI (ci.yml: check -> Clippy)
+clippy:
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Run strict Clippy on portable crates without GTK4/libadwaita (ci.yml: portable -> Clippy)
+clippy-portable:
+    cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
+
+# Run all workspace tests including GUI (ci.yml: check -> Test)
+test:
+    cargo test --workspace --locked
+
+# Run portable crate tests without GTK4/libadwaita (ci.yml: portable -> Test)
+test-portable:
+    cargo test -p deepwork-core -p deepwork-daemon --locked
+
+# Check dependency advisories, licenses, sources, and bans (ci.yml: dependencies)
+deny:
+    cargo deny check advisories licenses sources bans
+
+# Validate .github/scripts/*.ps1 for ASCII-only bytes and PowerShell AST syntax (ci.yml: portable)
+check-ps1:
+    #!/bin/sh
+    set -eu
+    bad=0
+    for f in .github/scripts/*.ps1; do
+        [ -e "$f" ] || continue
+        non_ascii=$(LC_ALL=C tr -d '\000-\177' < "$f" | wc -c)
+        if [ "$non_ascii" -gt 0 ]; then
+            echo "$f: use ASCII only (Windows PowerShell misreads other characters)" >&2
+            bad=1
+        fi
+    done
+    if [ "$bad" -ne 0 ]; then
+        exit 1
+    fi
+    if command -v pwsh >/dev/null 2>&1; then
+        pwsh -NoProfile -Command '
+            $bad = $false
+            foreach ($f in Get-ChildItem .github/scripts/*.ps1) {
+                $errors = $null
+                [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+                foreach ($e in $errors) { Write-Host "$($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad = $true }
+                if ((Get-Content $f -Raw -Encoding UTF8) -match "[^\x00-\x7F]") {
+                    Write-Host "$($f.Name): use ASCII only (Windows PowerShell misreads other characters)"; $bad = $true
+                }
+            }
+            if ($bad) { exit 1 }
+        '
+    else
+        echo "warning: 'pwsh' not installed; skipping PowerShell AST syntax check (ASCII check passed)." >&2
+    fi
+
+# Validate Linux desktop entry and AppStream metadata (ci.yml: linux-packages -> Lint)
+check-linux-meta:
+    desktop-file-validate data/*.desktop
+    appstreamcli validate --no-net data/*.metainfo.xml
+
+# Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
+check-portable: fmt clippy-portable test-portable check-ps1
+
+# Run the full local CI suite
+check-all: fmt clippy test deny check-ps1 check-linux-meta

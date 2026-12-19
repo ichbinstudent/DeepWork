@@ -277,6 +277,37 @@ fn suffix_matching() {
     assert!(!is_blocked("com", &set));
 }
 
+#[test]
+fn matched_domain_normalizes_subdomains_case_and_trailing_dots() {
+    let set: HashSet<String> = [
+        "reddit.com".to_string(),
+        "news.ycombinator.com".to_string(),
+        "example.com".to_string(),
+        "sub.example.com".to_string(),
+    ]
+    .into();
+    assert_eq!(matched_domain("reddit.com", &set), Some("reddit.com"));
+    assert_eq!(
+        matched_domain("WWW.Old.Reddit.Com.", &set),
+        Some("reddit.com")
+    );
+    assert_eq!(
+        matched_domain("news.ycombinator.com", &set),
+        Some("news.ycombinator.com")
+    );
+    assert_eq!(matched_domain("ycombinator.com", &set), None);
+    // Most specific configured rule wins when both parent and subdomain are configured.
+    assert_eq!(
+        matched_domain("a.sub.example.com", &set),
+        Some("sub.example.com")
+    );
+    assert_eq!(
+        matched_domain("other.example.com", &set),
+        Some("example.com")
+    );
+    assert_eq!(matched_domain("notreddit.com", &set), None);
+}
+
 /// A request whose site doesn't lead where the connection goes is refused,
 /// on later requests too.
 #[test]
@@ -306,4 +337,41 @@ fn requests_must_reach_their_site() {
         g.feed(sneaky.as_bytes(), &OnlyExample, &mut vec![]),
         Err(Stop::Invalid)
     );
+}
+
+#[test]
+fn webfilter_allowlist_and_intersection_rules() {
+    // Empty allowlist blocks everything.
+    let block_all = WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![HashSet::new()],
+    };
+    assert!(block_all.is_active());
+    assert!(block_all.is_blocked("docs.rs"));
+    assert!(block_all.is_blocked("example.org"));
+
+    // Single allowlist permits listed domains and subdomains, denies everything else.
+    let single = WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![["docs.rs".into(), "rust-lang.org".into()].into()],
+    };
+    assert!(!single.is_blocked("docs.rs"));
+    assert!(!single.is_blocked("api.docs.rs."));
+    assert!(!single.is_blocked("www.rust-lang.org"));
+    assert!(single.is_blocked("notdocs.rs"));
+    assert!(single.is_blocked("reddit.com"));
+
+    // Concurrent allowlists + deny set: fail-closed intersection.
+    let multi = WebRules {
+        blocked: ["ads.docs.rs".into(), "github.com".into()].into(),
+        allowlists: vec![
+            ["docs.rs".into(), "github.com".into()].into(),
+            ["sub.docs.rs".into(), "github.com".into()].into(),
+        ],
+    };
+    assert!(!multi.is_blocked("sub.docs.rs"));
+    assert!(!multi.is_blocked("a.sub.docs.rs"));
+    assert!(multi.is_blocked("docs.rs"), "not in second allowlist");
+    assert!(multi.is_blocked("ads.docs.rs"), "explicitly denied");
+    assert!(multi.is_blocked("github.com"), "deny overrides allowlist");
 }

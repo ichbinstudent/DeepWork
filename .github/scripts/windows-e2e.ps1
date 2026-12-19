@@ -107,6 +107,36 @@ function ServiceUp {
     }
     $false
 }
+function Invoke-DefenderScan([string]$Path) {
+    try {
+        Start-MpScan -ScanType CustomScan -ScanPath $Path
+        return
+    } catch [Microsoft.Management.Infrastructure.CimException] {
+        Write-Host "note: Start-MpScan failed ($($_.Exception.Message)); falling back to MpCmdRun.exe"
+    }
+
+    $platformGlob = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform\*\MpCmdRun.exe'
+    $mpCmdRun = Get-ChildItem -Path $platformGlob -ErrorAction SilentlyContinue |
+        Sort-Object -Property LastWriteTimeUtc, FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $mpCmdRun) {
+        $fallback = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+        if (Test-Path $fallback) {
+            $mpCmdRun = $fallback
+        }
+    }
+    Check ([bool]$mpCmdRun) "MpCmdRun.exe is available for Defender scan of $Path"
+
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $mpCmdRun -Scan -ScanType 3 -File $Path 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = 'Stop'
+    }
+    Write-Host "> $mpCmdRun -Scan -ScanType 3 -File $Path`n$out"
+    Check ($code -eq 0) "Microsoft Defender scan of $Path (exit $code)"
+}
 
 Check ((Install $Setup 'install') -eq 0) 'the installer succeeds'
 Check (ServiceUp) 'the service runs and answers'
@@ -232,8 +262,8 @@ if ($Fast) {
     $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
     if ($defender -and $defender.AntivirusEnabled -and $defender.RealTimeProtectionEnabled) {
         Update-MpSignature -ErrorAction SilentlyContinue
-        Start-MpScan -ScanType CustomScan -ScanPath $dir
-        Start-MpScan -ScanType CustomScan -ScanPath $Setup
+        Invoke-DefenderScan $dir
+        Invoke-DefenderScan $Setup
         $found = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)
         $found | Format-List | Out-String | Write-Host
         Check ($found.Count -eq 0) 'Microsoft Defender finds nothing in DeepWork'

@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
-use deepwork_core::model::is_protected_process;
+use deepwork_core::model::{is_protected_process, verify_linux_allow_path};
 use deepwork_core::procinfo::app_id_from_cgroup;
 use gtk::gio;
 
@@ -32,6 +32,7 @@ pub type RunningSnapshot = Vec<RunningProcess>;
 pub struct RunningProcess {
     pub app_id: String,
     pub comm: String,
+    pub allow_path: Option<String>,
 }
 
 struct AppCache {
@@ -164,14 +165,15 @@ pub fn installed() -> Vec<AppEntry> {
     resolve_installed(scan_installed())
 }
 
-fn rules_for(info: &gio::AppInfo) -> Vec<String> {
+fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
     let mut rules = vec![];
+    let mut allow_path = None;
     if let Some(id) = info.id() {
         rules.push(id.trim_end_matches(".desktop").to_string());
     }
     // Also match the real binary so the app is caught when started from a terminal.
     let Some(exe) = info.executable() else {
-        return rules;
+        return (rules, allow_path);
     };
     let base = exe
         .file_name()
@@ -186,8 +188,13 @@ fn rules_for(info: &gio::AppInfo) -> Vec<String> {
         if !is_protected_process(&name) && !rules.iter().any(|r| r.eq_ignore_ascii_case(&name)) {
             rules.push(name);
         }
+        if let Some(path_str) = real.to_str()
+            && verify_linux_allow_path(path_str).is_ok()
+        {
+            allow_path = Some(path_str.to_string());
+        }
     }
-    rules
+    (rules, allow_path)
 }
 
 /// Scan `/proc` for graphical apps the current user is running right now.
@@ -226,8 +233,21 @@ pub fn scan_running() -> RunningSnapshot {
         {
             continue;
         }
+        let allow_path = fs::read_link(format!("{base}/exe"))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .filter(|p| verify_linux_allow_path(p).is_ok());
         seen.entry(app_id.clone())
-            .or_insert_with(|| RunningProcess { app_id, comm });
+            .and_modify(|p: &mut RunningProcess| {
+                if p.allow_path.is_none() {
+                    p.allow_path = allow_path.clone();
+                }
+            })
+            .or_insert_with(|| RunningProcess {
+                app_id,
+                comm,
+                allow_path,
+            });
     }
     seen.into_values().collect()
 }
@@ -241,18 +261,34 @@ pub fn resolve_running(scanned: RunningSnapshot, installed: &[AppEntry]) -> Vec<
                 .iter()
                 .find(|a| a.rules[0].eq_ignore_ascii_case(&proc.app_id));
             match known {
-                Some(a) => a.clone(),
+                Some(a) => {
+                    let mut entry = a.clone();
+                    if entry.allow_path.is_none() {
+                        entry.allow_path = proc.allow_path;
+                    }
+                    entry
+                }
                 None => AppEntry {
                     name: proc.comm.clone(),
                     icon: None,
                     rules: vec![proc.comm.clone()],
+                    allow_path: proc.allow_path,
                     detail: format!("process “{}”", proc.comm),
                 },
             }
         })
         .collect();
     v.sort_by_key(|a| a.name.to_lowercase());
-    v.dedup_by(|a, b| a.rules == b.rules);
+    v.dedup_by(|a, b| {
+        if a.rules == b.rules {
+            if b.allow_path.is_none() {
+                b.allow_path = a.allow_path.take();
+            }
+            true
+        } else {
+            false
+        }
+    });
     v
 }
 

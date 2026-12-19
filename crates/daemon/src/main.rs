@@ -698,11 +698,15 @@ fn run_enforcement_loop(
         last_mono = mono;
 
         let kills = enforcer.apply(&plan);
+        let website_blocks = enforcer.drain_blocked_websites();
 
         {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
             if !kills.is_empty() {
                 d.record_kills(wall, kills);
+            }
+            if !website_blocks.is_empty() {
+                d.record_website_blocks(wall, website_blocks);
             }
             d.net = enforcer.net_status();
             d.hardcore = enforcer.hardcore_status();

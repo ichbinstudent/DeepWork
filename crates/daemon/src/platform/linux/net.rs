@@ -1,6 +1,6 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use deepwork_core::protocol::NetStatus;
@@ -8,6 +8,7 @@ use deepwork_core::protocol::NetStatus;
 use super::netfilter::{self, FilterPorts};
 use super::proxy::Proxy;
 use crate::platform::{NetGuard, NetWant, Options};
+use crate::webfilter::WebRules;
 
 trait Firewall: Send {
     fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool;
@@ -39,7 +40,7 @@ pub struct LinuxNet {
     /// Why the web filter isn't running.
     proxy_error: Option<String>,
     last_proxy_try: Instant,
-    blocked: HashSet<String>,
+    rules: WebRules,
     applied: Option<NetWant>,
     applied_ports: Option<FilterPorts>,
     last_check: Instant,
@@ -61,7 +62,7 @@ impl LinuxNet {
             proxy: None,
             proxy_error: None,
             last_proxy_try: Instant::now(),
-            blocked: HashSet::new(),
+            rules: WebRules::default(),
             applied: None,
             applied_ports: None,
             last_check: Instant::now(),
@@ -75,7 +76,7 @@ impl LinuxNet {
         let (tls, http) = self.requested_ports;
         match Proxy::start(tls, http) {
             Ok(p) => {
-                p.set_blocked(self.blocked.clone());
+                p.set_blocked(self.rules.clone());
                 self.proxy = Some(p);
                 self.proxy_error = None;
             }
@@ -138,11 +139,11 @@ impl NetGuard for LinuxNet {
         }
     }
 
-    fn set_blocked(&mut self, domains: HashSet<String>) {
+    fn set_blocked(&mut self, rules: WebRules) {
         if let Some(p) = &self.proxy {
-            p.set_blocked(domains.clone());
+            p.set_blocked(rules.clone());
         }
-        self.blocked = domains;
+        self.rules = rules;
     }
 
     fn status(&self) -> NetStatus {
@@ -158,6 +159,13 @@ impl NetGuard for LinuxNet {
                 .clone()
                 .or_else(|| self.proxy_error.clone()),
         }
+    }
+
+    fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {
+        self.proxy
+            .as_ref()
+            .map(Proxy::drain_blocked_counts)
+            .unwrap_or_default()
     }
 
     fn cleanup(&mut self) {

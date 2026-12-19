@@ -327,6 +327,16 @@ unless a hardcore block is running. Other limits:
 
 ## Development
 
+Enable the repository pre-commit hook once per clone (POSIX `sh` + Git + Rust, no extra runtimes):
+
+```sh
+git config core.hooksPath .githooks
+```
+
+See [`AGENTS.md`](AGENTS.md) for the exact local CI commands (full Linux workspace, portable crates,
+`cargo-deny`, PowerShell script checks, and Linux desktop metadata validators) or use the optional
+[`justfile`](justfile) recipes (`just check-all` / `just check-portable`).
+
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
