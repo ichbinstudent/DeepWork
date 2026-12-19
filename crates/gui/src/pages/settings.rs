@@ -5,9 +5,124 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::{Settings, format_warning_minutes, parse_warning_minutes};
+use deepwork_core::protocol::{NetStatus, Status};
 
-use crate::util::{FormError, has_focus_within, rebuild_listbox, set_row_key};
+use crate::util::{
+    FormError, has_focus_within, log_and_format_client_error, rebuild_listbox, set_row_key,
+};
 use crate::window::Ctx;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FirewallStatusDisplay {
+    icon: &'static str,
+    text: String,
+    state_key: String,
+    spoken: String,
+    priority: gtk::AccessibleAnnouncementPriority,
+    alert: bool,
+}
+
+fn firewall_status_display(
+    net: &NetStatus,
+    settings: &Settings,
+    os: &str,
+) -> FirewallStatusDisplay {
+    if !net.firewall_available && os != "Linux" {
+        let text = format!("Not available on {os} yet");
+        FirewallStatusDisplay {
+            icon: "dialog-warning-symbolic",
+            text,
+            state_key: "unavailable_os".to_string(),
+            spoken: format!("Website protection is not available on {os} yet."),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    } else if !net.firewall_available {
+        FirewallStatusDisplay {
+            icon: "dialog-warning-symbolic",
+            text: "Not available: system firewall support isn't set up for the DeepWork service"
+                .to_string(),
+            state_key: "unavailable_firewall".to_string(),
+            spoken: "Website protection isn't available because system firewall support isn't \
+                     set up for the DeepWork service."
+                .to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+            alert: false,
+        }
+    } else if net.error.is_some() {
+        FirewallStatusDisplay {
+            icon: "dialog-warning-symbolic",
+            text: "Extra website protection couldn't be started. Check the DeepWork service logs \
+                   or restart the service."
+                .to_string(),
+            state_key: "error".to_string(),
+            spoken: "Firewall error: extra website protection couldn't be started. Check the \
+                     DeepWork service logs or restart the service."
+                .to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+            alert: true,
+        }
+    } else if net.filtering {
+        let doh_suffix = if net.doh_blocked {
+            " and blocking encrypted DNS"
+        } else {
+            ""
+        };
+        FirewallStatusDisplay {
+            icon: "security-high-symbolic",
+            text: format!(
+                "Filtering web traffic{doh_suffix} · {} connections refused so far",
+                net.filtered_connections
+            ),
+            state_key: format!("filtering:{}", net.doh_blocked),
+            spoken: format!("Filtering web traffic{doh_suffix}."),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    } else if net.doh_blocked {
+        FirewallStatusDisplay {
+            icon: "security-medium-symbolic",
+            text: "Blocking encrypted DNS".to_string(),
+            state_key: "doh".to_string(),
+            spoken: "Blocking encrypted DNS.".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    } else if settings.block_doh || settings.https_filter {
+        FirewallStatusDisplay {
+            icon: "security-low-symbolic",
+            text: "Waiting for the next website block".to_string(),
+            state_key: "waiting".to_string(),
+            spoken: "Waiting for the next website block.".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    } else {
+        FirewallStatusDisplay {
+            icon: "security-low-symbolic",
+            text: "Off".to_string(),
+            state_key: "off".to_string(),
+            spoken: "Website protection is off.".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    }
+}
+
+/// Whether a visible Settings refusal error should be cleared on a fresh
+/// daemon status update.
+fn should_clear_settings_error(
+    status: &Status,
+    prev_settings: Option<Settings>,
+    had_locked: bool,
+) -> bool {
+    let settings_changed = prev_settings.is_some_and(|prev| prev != status.settings);
+    let has_locked = status.blocks.iter().any(|b| b.locked);
+    let unlocked = had_locked && !has_locked;
+    let has_restriction =
+        has_locked || status.frozen_until > status.now || status.blocks.iter().any(|b| b.enforcing);
+    settings_changed || unlocked || !has_restriction
+}
 
 /// What DeepWork can't stop on this OS.
 #[cfg(not(windows))]
@@ -209,7 +324,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         syncing.set(false);
                     }
                     if let Err(e) = res {
-                        settings_error.set_for(&target, &e.to_string());
+                        settings_error.set_for(&target, &log_and_format_client_error(&e));
                     }
                 },
             );
@@ -276,7 +391,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             Some(s.settings.warning_minutes.clone());
                     }
                     if let Err(e) = res {
-                        warning_error.set(&e.to_string());
+                        warning_error.set(&log_and_format_client_error(&e));
                     }
                 },
             );
@@ -284,9 +399,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
 
     let prev_warnings: RefCell<Option<Vec<String>>> = RefCell::new(None);
+    let prev_settings: Cell<Option<Settings>> = Cell::new(None);
+    let prev_locked: Cell<bool> = Cell::new(false);
+    let prev_net_error: RefCell<Option<String>> = RefCell::new(None);
     let update = {
         let ctx = ctx.clone();
         let group = group.clone();
+        let settings_error = settings_error.clone();
         let warning_row = warning_row.clone();
         let warning_in_flight = warning_in_flight.clone();
         let last_synced_warnings = last_synced_warnings.clone();
@@ -315,85 +434,30 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 }
                 warning_row.set_sensitive(true);
             }
-            let net = &s.net;
-            // Nothing to switch on this OS: leave the section out. (On Linux
-            // it stays, to explain what's missing, e.g. nftables.)
-            group.set_visible(caps.os == "Linux" || caps.encrypted_dns || caps.https_filter);
-            let (icon, text, fw_state, fw_spoken, fw_priority, fw_alert) = if !net
-                .firewall_available
-                && caps.os != "Linux"
+            let last_settings = prev_settings.replace(Some(s.settings.clone()));
+            let had_locked = prev_locked.replace(s.blocks.iter().any(|b| b.locked));
+            if settings_error.widget().is_visible()
+                && should_clear_settings_error(&s, last_settings, had_locked)
             {
-                let msg = format!("Not available on {} yet", caps.os);
-                (
-                    "dialog-warning-symbolic",
-                    msg.clone(),
-                    "unavailable_os".to_string(),
-                    format!("Website protection is not available on {} yet.", caps.os),
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                    false,
-                )
-            } else if !net.firewall_available {
-                let msg = "Not available: the service needs the nft command (nftables) and must run as root".to_string();
-                (
-                        "dialog-warning-symbolic",
-                        msg,
-                        "unavailable_nft".to_string(),
-                        "Firewall error: website protection is not available because the service needs nftables and root privileges.".to_string(),
-                        gtk::AccessibleAnnouncementPriority::High,
-                        false,
-                    )
-            } else if let Some(e) = &net.error {
-                let first = e.lines().next().unwrap_or(e).to_string();
-                (
-                    "dialog-warning-symbolic",
-                    first.clone(),
-                    format!("error:{first}"),
-                    format!("Firewall error: {first}"),
-                    gtk::AccessibleAnnouncementPriority::High,
-                    true,
-                )
-            } else if net.filtering {
-                let doh_suffix = if net.doh_blocked {
-                    " and blocking encrypted DNS"
-                } else {
-                    ""
-                };
-                (
-                    "security-high-symbolic",
-                    format!(
-                        "Filtering web traffic{doh_suffix} · {} connections refused so far",
-                        net.filtered_connections
-                    ),
-                    format!("filtering:{}", net.doh_blocked),
-                    format!("Filtering web traffic{doh_suffix}."),
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                    false,
-                )
-            } else if net.doh_blocked {
-                (
-                    "security-medium-symbolic",
-                    "Blocking encrypted DNS".to_string(),
-                    "doh".to_string(),
-                    "Blocking encrypted DNS.".to_string(),
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                    false,
-                )
+                settings_error.clear();
+            }
+            let net = &s.net;
+            if *prev_net_error.borrow() != net.error {
+                if let Some(err) = &net.error {
+                    eprintln!("deepwork: firewall error: {err}");
+                }
+                *prev_net_error.borrow_mut() = net.error.clone();
+            }
+            // Nothing to switch on this OS: leave the section out. (On Linux
+            // it stays, to explain what's missing, e.g. system firewall support.)
+            group.set_visible(caps.os == "Linux" || caps.encrypted_dns || caps.https_filter);
+            let fw = firewall_status_display(net, &s.settings, &caps.os);
+            status_icon.set_icon_name(Some(fw.icon));
+            status.set_subtitle(&fw.text);
+            if fw.alert {
+                ctx.announce_alert("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
             } else {
-                (
-                    "security-low-symbolic",
-                    "Waiting for the next website block".to_string(),
-                    "waiting".to_string(),
-                    "Waiting for the next website block.".to_string(),
-                    gtk::AccessibleAnnouncementPriority::Medium,
-                    false,
-                )
-            };
-            status_icon.set_icon_name(Some(icon));
-            status.set_subtitle(&text);
-            if fw_alert {
-                ctx.announce_alert("firewall", &fw_state, Some(&fw_spoken), fw_priority);
-            } else {
-                ctx.announce_change("firewall", &fw_state, Some(&fw_spoken), fw_priority);
+                ctx.announce_change("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
             }
 
             let hc = &s.hardcore;
@@ -461,4 +525,150 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     ctx.store.subscribe_ui(update);
 
     crate::pages::page_shell(&content, &header).upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepwork_core::protocol::BlockStatus;
+
+    fn net_available() -> NetStatus {
+        NetStatus {
+            firewall_available: true,
+            ..Default::default()
+        }
+    }
+
+    fn status_with(settings: Settings, locked: bool, enforcing: bool, frozen: bool) -> Status {
+        let block = BlockStatus {
+            locked,
+            enforcing,
+            ..Default::default()
+        };
+        Status {
+            now: 100.0,
+            frozen_until: if frozen { 200.0 } else { 0.0 },
+            settings,
+            blocks: vec![block],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn firewall_status_shows_off_when_both_switches_disabled() {
+        let settings = Settings {
+            block_doh: false,
+            https_filter: false,
+            ..Default::default()
+        };
+        let fw = firewall_status_display(&net_available(), &settings, "Linux");
+        assert_eq!(fw.text, "Off");
+        assert_eq!(fw.state_key, "off");
+        assert_eq!(fw.spoken, "Website protection is off.");
+        assert!(!fw.alert);
+    }
+
+    #[test]
+    fn firewall_status_shows_waiting_when_any_switch_enabled() {
+        for settings in [
+            Settings {
+                block_doh: true,
+                https_filter: false,
+                ..Default::default()
+            },
+            Settings {
+                block_doh: false,
+                https_filter: true,
+                ..Default::default()
+            },
+            Settings {
+                block_doh: true,
+                https_filter: true,
+                ..Default::default()
+            },
+        ] {
+            let fw = firewall_status_display(&net_available(), &settings, "Linux");
+            assert_eq!(fw.text, "Waiting for the next website block");
+            assert_eq!(fw.state_key, "waiting");
+            assert!(!fw.alert);
+        }
+    }
+
+    #[test]
+    fn firewall_status_hides_nft_and_raw_net_error_jargon() {
+        let settings = Settings {
+            block_doh: true,
+            https_filter: false,
+            ..Default::default()
+        };
+        let unavailable = NetStatus {
+            firewall_available: false,
+            ..Default::default()
+        };
+        let fw = firewall_status_display(&unavailable, &settings, "Linux");
+        assert!(!fw.text.to_ascii_lowercase().contains("nft"));
+        assert!(!fw.spoken.to_ascii_lowercase().contains("nft"));
+
+        let errored = NetStatus {
+            firewall_available: true,
+            error: Some(
+                "nft: Error: Could not process rule: Operation not permitted\nline 2".into(),
+            ),
+            ..Default::default()
+        };
+        let fw = firewall_status_display(&errored, &settings, "Linux");
+        assert!(!fw.text.to_ascii_lowercase().contains("nft"));
+        assert!(!fw.text.contains("Operation not permitted"));
+        assert!(!fw.spoken.to_ascii_lowercase().contains("nft"));
+        assert!(fw.alert);
+    }
+
+    #[test]
+    fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
+        let s_on = Settings {
+            block_doh: true,
+            https_filter: false,
+            ..Default::default()
+        };
+        let s_off = Settings {
+            block_doh: false,
+            https_filter: false,
+            ..Default::default()
+        };
+
+        // Remains visible while a locked block is still active and settings haven't changed.
+        assert!(!should_clear_settings_error(
+            &status_with(s_on.clone(), true, true, false),
+            Some(s_on.clone()),
+            true,
+        ));
+
+        // Clears once the locked block unlocks (even if still enforcing).
+        assert!(should_clear_settings_error(
+            &status_with(s_on.clone(), false, true, false),
+            Some(s_on.clone()),
+            true,
+        ));
+
+        // Remains visible while a freeze is active.
+        assert!(!should_clear_settings_error(
+            &status_with(s_on.clone(), false, false, true),
+            Some(s_on.clone()),
+            false,
+        ));
+
+        // Clears once the freeze ends and no block is locked/enforcing.
+        assert!(should_clear_settings_error(
+            &status_with(s_on.clone(), false, false, false),
+            Some(s_on.clone()),
+            false,
+        ));
+
+        // Clears immediately when daemon settings change externally.
+        assert!(should_clear_settings_error(
+            &status_with(s_off, true, true, false),
+            Some(s_on),
+            true,
+        ));
+    }
 }
