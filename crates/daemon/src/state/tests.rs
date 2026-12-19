@@ -1080,6 +1080,115 @@ fn restart_lock_survives_until_new_boot() {
 }
 
 #[test]
+fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            schedule: vec![[0, WEEK_MINUTES]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot while the scheduled window is still active.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Starting a manual session on the new boot must rebind the restart lock.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot: the manual session is still active, but unlocked on the new boot.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Calling StartBlock on the reboot-unlocked manual session re-locks it to boot-2.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
+}
+
+#[test]
 fn allowance_breaks() {
     let (mut d, id) = daemon_with(
         BlockConfig {

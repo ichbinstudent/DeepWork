@@ -1496,9 +1496,7 @@ impl Daemon {
         b.rt.unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
         b.rt.exit_cooldown_until = 0.0;
-        if b.rt.lock_boot_id.is_empty() {
-            b.rt.lock_boot_id = boot;
-        }
+        b.rt.lock_boot_id = boot;
         Ok(())
     }
 
