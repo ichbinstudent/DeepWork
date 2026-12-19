@@ -3484,6 +3484,50 @@ fn persisted_state_without_warning_minutes_loads_with_defaults() {
 }
 
 #[test]
+fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    assert!(!d.dirty);
+    assert!(!d.stats_dirty);
+
+    // Zero counts are ignored and do not mark stats_dirty.
+    d.record_website_blocks(T, BTreeMap::from([("reddit.com".into(), 0)]));
+    assert!(!d.dirty);
+    assert!(!d.stats_dirty);
+    assert!(d.p.stats.is_empty());
+
+    // Fill up to the 100-domain per-day cap.
+    let mut batch = BTreeMap::new();
+    for i in 0..MAX_STATS_WEBSITES_PER_DAY {
+        batch.insert(format!("site-{i:03}.example"), 1);
+    }
+    d.record_website_blocks(T, batch);
+    assert!(!d.dirty, "website blocks should use stats_dirty, not dirty");
+    assert!(d.stats_dirty);
+
+    // 101st distinct domain still increments blocked_websites total, but does not grow map.
+    // Existing domain continues incrementing its per-domain tally.
+    d.record_website_blocks(
+        T,
+        BTreeMap::from([
+            ("overflow.example".into(), 5),
+            ("site-000.example".into(), 3),
+        ]),
+    );
+    let day = &d.p.stats[&today_key(T)];
+    assert_eq!(day.websites.len(), MAX_STATS_WEBSITES_PER_DAY);
+    assert!(!day.websites.contains_key("overflow.example"));
+    assert_eq!(day.websites["site-000.example"], 4);
+    assert_eq!(day.blocked_websites, MAX_STATS_WEBSITES_PER_DAY as u32 + 8);
+
+    // Persisted state round-trips through JSON (daemon restart).
+    let json = serde_json::to_vec_pretty(&d.p).unwrap();
+    let reloaded: Persisted = serde_json::from_slice(&json).unwrap();
+    let reloaded_day = &reloaded.stats[&today_key(T)];
+    assert_eq!(reloaded_day.blocked_websites, day.blocked_websites);
+    assert_eq!(reloaded_day.websites, day.websites);
+}
+
+#[test]
 fn website_allowlist_plan_intersection_and_network_protections() {
     let mut d = Daemon::new(
         Persisted::default(),
