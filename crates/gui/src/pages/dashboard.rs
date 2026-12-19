@@ -8,13 +8,14 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_clock, format_duration, format_time, model::today_key};
 
+use super::BlockListTracker;
 use crate::a11y;
 use crate::dialogs;
 use crate::editor;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
     pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
-    signature, text_button,
+    text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -393,13 +394,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         }
     };
     #[derive(Default)]
-    struct DashboardSig {
-        initialized: bool,
-        config_version: u64,
-        blocks: Vec<DashboardBlockKey>,
-        legacy_config_sig: String,
-    }
-    #[derive(Default)]
     struct EnforcingCountsCache {
         valid: bool,
         config_version: u64,
@@ -409,7 +403,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         app_count: usize,
         allowed_count: Option<usize>,
     }
-    let sig = Rc::new(RefCell::new(DashboardSig::default()));
+    let tracker = Rc::new(RefCell::new(
+        BlockListTracker::<DashboardBlockKey>::default(),
+    ));
     let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));
     let break_tracker = Rc::new(RefCell::new(BreakRingTracker::default()));
     let live_rows: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::default();
@@ -424,58 +420,34 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
 
             // Rebuild lists only when something structural changed.
-            let legacy_sig = (s.config_version == 0).then(|| {
-                signature(
-                    &s.blocks
-                        .iter()
-                        .map(|b| (&b.id, &b.config))
-                        .collect::<Vec<_>>(),
-                )
-            });
-            let unchanged = {
-                let prev = sig.borrow();
-                prev.initialized
-                    && prev.config_version == s.config_version
-                    && legacy_sig
-                        .as_deref()
-                        .is_none_or(|ls| prev.legacy_config_sig == ls)
-                    && prev.blocks.len() == s.blocks.len()
-                    && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
-                        k.id == b.id
-                            && k.active == b.active
-                            && k.session_locked == b.session_locked
-                            && k.in_undo_grace == (b.undo_grace_until > now)
-                            && k.cooldown_phase == cooldown_phase(b, now)
-                            && k.on_break == b.on_break
-                            && k.paused == b.paused
-                            && k.can_break == (b.allowance_left >= 60.0)
-                            && k.on_cooldown == (b.break_cooldown_until > now)
-                            && k.protected == b.protected
-                    })
-            };
-            if !unchanged {
-                {
-                    let mut prev = sig.borrow_mut();
-                    prev.initialized = true;
-                    prev.config_version = s.config_version;
-                    prev.legacy_config_sig = legacy_sig.unwrap_or_default();
-                    prev.blocks = s
-                        .blocks
-                        .iter()
-                        .map(|b| DashboardBlockKey {
-                            id: b.id.clone(),
-                            active: b.active,
-                            session_locked: b.session_locked,
-                            in_undo_grace: b.undo_grace_until > now,
-                            cooldown_phase: cooldown_phase(b, now),
-                            on_break: b.on_break,
-                            paused: b.paused,
-                            can_break: b.allowance_left >= 60.0,
-                            on_cooldown: b.break_cooldown_until > now,
-                            protected: b.protected,
-                        })
-                        .collect();
-                }
+            let changed = tracker.borrow_mut().changed(
+                &s,
+                |k, b| {
+                    k.id == b.id
+                        && k.active == b.active
+                        && k.session_locked == b.session_locked
+                        && k.in_undo_grace == (b.undo_grace_until > now)
+                        && k.cooldown_phase == cooldown_phase(b, now)
+                        && k.on_break == b.on_break
+                        && k.paused == b.paused
+                        && k.can_break == (b.allowance_left >= 60.0)
+                        && k.on_cooldown == (b.break_cooldown_until > now)
+                        && k.protected == b.protected
+                },
+                |b| DashboardBlockKey {
+                    id: b.id.clone(),
+                    active: b.active,
+                    session_locked: b.session_locked,
+                    in_undo_grace: b.undo_grace_until > now,
+                    cooldown_phase: cooldown_phase(b, now),
+                    on_break: b.on_break,
+                    paused: b.paused,
+                    can_break: b.allowance_left >= 60.0,
+                    on_cooldown: b.break_cooldown_until > now,
+                    protected: b.protected,
+                },
+            );
+            if changed {
                 create_btn.set_visible(s.blocks.is_empty());
 
                 let fallbacks: [&gtk::Widget; 2] = [create_btn.upcast_ref(), new_btn.upcast_ref()];
