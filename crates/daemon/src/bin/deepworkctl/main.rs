@@ -212,17 +212,21 @@ fn main() {
                         format_duration(b.cooldown_unlock_at - t)
                     ));
                 }
+                let sites = match b.config.allowed_websites() {
+                    Some([]) => "all sites".to_string(),
+                    Some(allowed) => format!("all sites but {}", allowed.len()),
+                    None => format!("{} sites", b.config.effective_websites().len()),
+                };
                 let apps = match b.config.allowed_apps() {
                     Some([]) => "all apps".to_string(),
                     Some(allowed) => format!("all apps but {}", allowed.len()),
                     None => format!("{} apps", b.config.effective_apps().len()),
                 };
                 println!(
-                    "{} {:<24} {:<26} {} sites, {apps}{}   [{}]",
+                    "{} {:<24} {:<26} {sites}, {apps}{}   [{}]",
                     if b.locked { "🔒" } else { "  " },
                     b.config.name,
                     state,
-                    b.config.effective_websites().len(),
                     if b.config.lists.is_empty() {
                         String::new()
                     } else {

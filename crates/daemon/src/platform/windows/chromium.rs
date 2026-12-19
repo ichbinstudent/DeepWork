@@ -92,8 +92,8 @@ struct Backup {
 }
 
 impl PolicyStore for RegistryPolicies {
-    fn apply(&self, domains: &[String]) -> io::Result<()> {
-        let changed = self.write(domains)?;
+    fn apply(&self, domains: &[String], allowed: Option<&[String]>) -> io::Result<()> {
+        let changed = self.write(domains, allowed)?;
         if changed && matches!(self.hive, Hive::Machine) {
             announce_policy_change();
         }
@@ -147,12 +147,13 @@ impl RegistryPolicies {
         }
     }
 
-    fn write(&self, domains: &[String]) -> io::Result<bool> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if domains.is_empty() {
-            return self.restore_locked(&mut cache);
+    fn write(&self, domains: &[String], allowed: Option<&[String]>) -> io::Result<bool> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = &mut *guard;
+        if domains.is_empty() && allowed.is_none() {
+            return self.restore_locked(cache);
         }
-        let policy = chromium_policy(domains);
+        let policy = chromium_policy(domains, allowed);
         let Some(policy) = policy.as_object() else {
             return Ok(false);
         };
@@ -201,6 +202,29 @@ impl RegistryPolicies {
             }
             let key = Key::create(self.hive.hkey(), path)?;
             let prev = cache.written.entry(path.clone()).or_default();
+            let removed: Vec<String> = prev
+                .keys()
+                .filter(|name| !desired.contains_key(*name))
+                .cloned()
+                .collect();
+            for name in removed {
+                let old = cache
+                    .backup
+                    .as_ref()
+                    .and_then(|b| b.values.get(path))
+                    .and_then(|m| m.get(&name));
+                match old {
+                    Some(Saved::Sz(v)) => key.set_sz(&name, v)?,
+                    Some(Saved::Dword(v)) => key.set_dword(&name, *v)?,
+                    Some(Saved::List(l)) => key.write_list(&name, l)?,
+                    Some(Saved::Missing) | None => {
+                        key.delete_value(&name);
+                        key.delete_tree(&name);
+                    }
+                }
+                prev.remove(&name);
+                any_changed = true;
+            }
             for (name, target) in desired {
                 if prev.get(&name) == Some(&target) {
                     continue;
@@ -234,7 +258,7 @@ impl RegistryPolicies {
                 }
             }
             let key = Key::open(self.hive.hkey(), path, false);
-            let saved = policy
+            let mut saved: BTreeMap<String, Saved> = policy
                 .iter()
                 .map(|(name, value)| {
                     let old = match (&key, value) {
@@ -245,6 +269,12 @@ impl RegistryPolicies {
                     (name.clone(), old.unwrap_or(Saved::Missing))
                 })
                 .collect();
+            saved.entry("URLAllowlist".to_string()).or_insert_with(|| {
+                key.as_ref()
+                    .and_then(|k| k.read_list("URLAllowlist"))
+                    .map(Saved::List)
+                    .unwrap_or(Saved::Missing)
+            });
             b.values.insert(path.clone(), saved);
         }
         b

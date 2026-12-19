@@ -151,37 +151,7 @@ pub fn confirm_strict_start(
     d.present(Some(&ctx.window));
 }
 
-/// Confirm and start/extend a Strict or Hardcore block (used by tray shortcuts).
-pub fn confirm_and_start(ctx: &Rc<Ctx>, block: &BlockStatus, minutes: u32, extending: bool) {
-    let (ctx2, id, name) = (ctx.clone(), block.id.clone(), block.config.name.clone());
-    confirm_strict_start(
-        ctx,
-        block,
-        minutes,
-        extending,
-        move || {
-            let (ctx3, id_rpc, id_done, name) =
-                (ctx2.clone(), id.clone(), id.clone(), name.clone());
-            ctx2.act(
-                move |c| c.start_block(&id_rpc, minutes),
-                move |res| {
-                    if res.is_some() {
-                        let until = ctx3
-                            .store
-                            .block(&id_done)
-                            .and_then(|b| b.window_end)
-                            .map(format_time)
-                            .unwrap_or_default();
-                        ctx3.toast(&format!("“{name}” is on until {until}"));
-                    }
-                },
-            );
-        },
-        || {},
-    );
-}
-
-pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
+pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let extending = block.active;
     let title = if extending { "Add time" } else { "Start block" };
     let content = vbox(18);
@@ -252,7 +222,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     let dialog = dialog_shell(title, 460, &content);
 
-    let total = Rc::new(Cell::new(60u32));
+    let initial = initial_minutes.unwrap_or(60);
+    let total = Rc::new(Cell::new(initial));
     let updating = Rc::new(Cell::new(false));
     let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
     let in_flight = Rc::new(Cell::new(false));
@@ -346,7 +317,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
         });
     }
-    set_total(60, false, false);
+    set_total(initial, false, false);
 
     {
         let (ctx, dialog, id, name, total, in_flight, block_snapshot) = (
