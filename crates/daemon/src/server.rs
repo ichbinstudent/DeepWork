@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use deepwork_core::model::{hash_password, pin_zone, system_zone, verify_password};
-use deepwork_core::protocol::{MAX_IPC_FRAME, Request, Response};
+use deepwork_core::protocol::{ErrorCode, MAX_IPC_FRAME, Request, Response};
 use serde::Deserialize;
 
 use crate::state::{Daemon, UnlockStep};
@@ -365,7 +365,10 @@ fn handle_conn_with_limiter(
     if !permitted {
         send(
             &mut writer,
-            &Response::err("You are not allowed to control DeepWork on this computer"),
+            &Response::refusal(
+                ErrorCode::Unauthorized,
+                "You are not allowed to control DeepWork on this computer",
+            ),
         );
         return;
     }
