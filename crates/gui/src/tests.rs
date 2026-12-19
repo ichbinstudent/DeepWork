@@ -3,7 +3,9 @@ use deepwork_core::protocol::Event;
 
 use crate::platform::tray_menu::test_util::block;
 
-use super::{TrayStartDecision, notification_id, tray_start_decision};
+use super::{
+    TrayStartDecision, build_notification, notification_id, notification_spec, tray_start_decision,
+};
 
 fn event(seq: u64, kind: &str) -> Event {
     Event {
@@ -25,20 +27,35 @@ fn block_warning_events_use_distinct_notification_ids() {
 }
 
 #[test]
+fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
+    let ev = event(1, "site_blocked");
+    let spec = notification_spec(&ev);
+    assert_eq!(
+        spec,
+        Some(("deepwork-site_blocked".to_string(), Some("app.open-focus")))
+    );
+
+    // Constructing the gio::Notification with the default action succeeds headlessly.
+    let (id, action) = spec.unwrap();
+    assert_eq!(id, "deepwork-site_blocked");
+    let _notification = build_notification(&ev.title, &ev.body, action);
+}
+
+#[test]
 fn existing_event_kinds_preserve_shared_notification_ids() {
     assert_eq!(
-        notification_id(&event(1, "app_blocked")).as_deref(),
-        Some("deepwork-app_blocked")
+        notification_spec(&event(1, "app_blocked")),
+        Some(("deepwork-app_blocked".to_string(), None))
     );
     assert_eq!(
-        notification_id(&event(2, "block_started")).as_deref(),
-        Some("deepwork-block_started")
+        notification_spec(&event(2, "block_started")),
+        Some(("deepwork-block_started".to_string(), None))
     );
     assert_eq!(
-        notification_id(&event(3, "block_ended")).as_deref(),
-        Some("deepwork-block_ended")
+        notification_spec(&event(3, "block_ended")),
+        Some(("deepwork-block_ended".to_string(), None))
     );
-    assert_eq!(notification_id(&event(4, "unknown_event")), None);
+    assert_eq!(notification_spec(&event(4, "unknown_event")), None);
 }
 
 #[test]

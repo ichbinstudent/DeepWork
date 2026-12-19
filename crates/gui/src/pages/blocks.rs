@@ -6,11 +6,12 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
+use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, icon_button, pill,
-    rebuild_listbox, set_row_key, signature,
+    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, signature, text_button,
 };
 use crate::window::Ctx;
 
@@ -80,6 +81,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     struct BlocksRowKey {
         id: String,
+        active: bool,
         badge: (&'static str, &'static str),
     }
     #[derive(Default)]
@@ -102,20 +104,19 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         .collect::<Vec<_>>(),
                 )
             });
-            let unchanged = {
-                let prev = sig.borrow();
-                prev.initialized
-                    && prev.config_version == s.config_version
-                    && legacy_sig
-                        .as_deref()
-                        .is_none_or(|ls| prev.legacy_config_sig == ls)
-                    && prev.blocks.len() == s.blocks.len()
-                    && prev
-                        .blocks
-                        .iter()
-                        .zip(&s.blocks)
-                        .all(|(k, b)| k.id == b.id && k.badge == badge(b))
-            };
+            let unchanged =
+                {
+                    let prev = sig.borrow();
+                    prev.initialized
+                        && prev.config_version == s.config_version
+                        && legacy_sig
+                            .as_deref()
+                            .is_none_or(|ls| prev.legacy_config_sig == ls)
+                        && prev.blocks.len() == s.blocks.len()
+                        && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
+                            k.id == b.id && k.active == b.active && k.badge == badge(b)
+                        })
+                };
             if unchanged {
                 return;
             }
@@ -129,6 +130,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .iter()
                     .map(|b| BlocksRowKey {
                         id: b.id.clone(),
+                        active: b.active,
                         badge: badge(b),
                     })
                     .collect();
@@ -151,6 +153,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         }
                         let (text, class) = badge(b);
                         row.add_suffix(&pill(text, class));
+                        let action = if b.active {
+                            let btn = text_button("Add time", &[]);
+                            set_control_name(&btn, "add-time");
+                            set_accessible_name(&btn, &format!("Add time to {}", b.config.name));
+                            btn
+                        } else {
+                            let btn = text_button("Start", &[]);
+                            set_control_name(&btn, "start");
+                            set_accessible_name(&btn, &format!("Start {}", b.config.name));
+                            btn
+                        };
+                        {
+                            let (ctx, id) = (ctx.clone(), b.id.clone());
+                            action.connect_clicked(move |_| {
+                                if let Some(b) = ctx.store.block(&id) {
+                                    dialogs::start(&ctx, &b, None);
+                                }
+                            });
+                        }
+                        row.add_suffix(&action);
                         row.add_suffix(&decorative_icon("go-next-symbolic"));
                         let (ctx, id) = (ctx.clone(), b.id.clone());
                         row.connect_activated(move |_| {

@@ -272,7 +272,7 @@ impl Store {
         self.set_status(r, true);
     }
 
-    fn set_status(self: &Rc<Self>, r: Result<Status, ClientError>, allow_refetch: bool) {
+    pub(crate) fn set_status(self: &Rc<Self>, r: Result<Status, ClientError>, allow_refetch: bool) {
         self.loaded.set(true);
         match r {
             Ok(mut s) => {

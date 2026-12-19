@@ -11,7 +11,7 @@
 //! and add it to [`native`]. Start with [`System`] and [`ProcessTable`];
 //! the rest can stay `None` until it's ready.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use deepwork_core::protocol::{Capabilities, NetStatus};
 
 use crate::browser::Layout;
 use crate::procs::Proc;
-use crate::webfilter::WebRules;
+use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -128,8 +128,13 @@ pub trait NetGuard: Send {
     fn supported(&self) -> NetWant;
     /// Called every tick; should be cheap when nothing changed.
     fn apply(&mut self, want: NetWant);
-    /// Website rules (deny set and active allowlists) enforced by the web filter.
-    fn set_blocked(&mut self, rules: WebRules);
+    /// Website rules (deny set and active allowlists) enforced by the web filter,
+    /// along with active block metadata for denied domains.
+    fn set_blocked(&mut self, rules: WebRules, meta: HashMap<String, BlockMeta>);
+    /// Drain throttled blocked-site refusal events recorded by the web filter.
+    fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {
+        Vec::new()
+    }
     fn status(&self) -> NetStatus;
     /// Return and reset per-domain website block counts since the last drain.
     fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {

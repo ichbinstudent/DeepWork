@@ -6,7 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind, WebsiteMode};
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
 
@@ -307,22 +307,32 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
 }
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    open_with_draft(ctx, existing, None);
+    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()));
 }
 
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    open_inner(ctx, None, cfg, None);
+    open_inner(ctx, None, cfg, None, Some(ctx.current_page()));
 }
 
-fn open_with_draft(
+#[cfg(test)]
+pub(crate) fn open_with_return(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    return_page: Option<String>,
+) {
+    open_with_draft_and_return(ctx, existing, None, return_page);
+}
+
+fn open_with_draft_and_return(
     ctx: &Rc<Ctx>,
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
+    return_page: Option<String>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
-    open_inner(ctx, existing, original, preserved);
+    open_inner(ctx, existing, original, preserved, return_page);
 }
 
 fn open_inner(
@@ -330,12 +340,13 @@ fn open_inner(
     existing: Option<&BlockStatus>,
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
+    return_page: Option<String>,
 ) {
     let cfg = preserved
         .as_ref()
         .map(|p| p.config.clone())
         .unwrap_or_else(|| original.clone());
-    let locked = existing.is_some_and(|b| b.locked);
+    let locked = existing.is_some_and(|b| b.settings_locked);
     let has_password = existing.is_some_and(|b| b.has_password);
     let add_site = adw::EntryRow::builder()
         .title("Add website, e.g. reddit.com")
@@ -456,23 +467,24 @@ fn open_inner(
         }
     };
     let banner = adw::Banner::new(&match existing {
-        Some(b) if b.locked && !b.active && b.protected => format!(
+        Some(b) if b.settings_locked && !b.active && b.protected => format!(
             "Protected until {}. {locked_hint}",
             format_time(b.config.protect_until)
         ),
         _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);
-    if let Some(b) = existing
-        .filter(|b| b.locked && matches!(b.config.lock, LockKind::Random | LockKind::Password))
-    {
+    if let Some(b) = existing.filter(|b| {
+        b.settings_locked && matches!(b.config.lock, LockKind::Random | LockKind::Password)
+    }) {
         banner.set_button_label(Some("Unlock…"));
         let (ctx, b, ed_unlock) = (ctx.clone(), b.clone(), ed.clone());
         banner.connect_button_clicked(move |_| {
             let ctx2 = ctx.clone();
             let id = b.id.clone();
             let ed2 = ed_unlock.clone();
-            // Reopen the editor so it reflects the unlocked state while keeping unsaved edits.
+            // Reopen the editor so it reflects the unlocked state while keeping
+            // unsaved edits and the original return page.
             let reopen: Rc<dyn Fn()> = Rc::new(move || {
                 let preserved = PreservedDraft {
                     config: ed2.draft.borrow().config.clone(),
@@ -481,12 +493,17 @@ fn open_inner(
                     add_app: ed2.add_app.text().to_string(),
                     password: ed2.password.text().to_string(),
                 };
+                let return_page = ctx2.take_editor_return_page();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
-                    open_with_draft(&ctx2, Some(&fresh), Some(preserved));
+                    open_with_draft_and_return(&ctx2, Some(&fresh), Some(preserved), return_page);
+                } else if let Some(target) = return_page
+                    && target != ctx2.current_page()
+                {
+                    ctx2.go(&target);
                 }
             });
-            dialogs::unlock_then(&ctx, &b, reopen);
+            dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);
         });
     }
     page_box.append(&banner);
@@ -1445,6 +1462,7 @@ fn open_inner(
             );
         });
     }
+    ctx.set_editor_return_page(return_page);
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
 }
