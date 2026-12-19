@@ -111,3 +111,176 @@ fn locked_exit_code_three_state_contract() {
         2
     );
 }
+
+fn sample_block(id: &str, name: &str) -> BlockStatus {
+    BlockStatus {
+        id: id.into(),
+        config: BlockConfig {
+            name: name.into(),
+            ..BlockConfig::default()
+        },
+        ..BlockStatus::default()
+    }
+}
+
+#[test]
+fn help_dispatch_and_usage_text() {
+    assert_eq!(usage_exit(&["--help"]), (0, UsageOutput::Stdout));
+    assert_eq!(usage_exit(&["-h"]), (0, UsageOutput::Stdout));
+    assert_eq!(usage_exit(&["help"]), (0, UsageOutput::Stdout));
+
+    assert_eq!(usage_exit(&["bogus"]), (2, UsageOutput::Stderr));
+    assert_eq!(usage_exit(&["start"]), (2, UsageOutput::Stderr));
+    assert_eq!(usage_exit(&["help", "extra"]), (2, UsageOutput::Stderr));
+
+    assert!(USAGE.contains("random-text or password lock"));
+    assert!(USAGE.contains("--help"));
+}
+
+#[test]
+fn unlock_prompt_selects_password_or_random_text() {
+    let mut pw = sample_block("b1", "Work");
+    pw.locked = true;
+    pw.config.lock = LockKind::Password;
+    pw.lock_reason = Some(LockKind::Password);
+    assert_eq!(
+        unlock_prompt(&pw, ""),
+        UnlockPrompt::Masked("Password to unlock “Work”: ".into())
+    );
+
+    let mut pw_fallback = sample_block("b2", "Focus");
+    pw_fallback.locked = true;
+    pw_fallback.config.lock = LockKind::Password;
+    pw_fallback.lock_reason = None;
+    assert_eq!(
+        unlock_prompt(&pw_fallback, ""),
+        UnlockPrompt::Masked("Password to unlock “Focus”: ".into())
+    );
+
+    let mut rand = sample_block("b3", "Social");
+    rand.locked = true;
+    rand.config.lock = LockKind::Random;
+    rand.lock_reason = Some(LockKind::Random);
+    assert_eq!(
+        unlock_prompt(&rand, "abc-123"),
+        UnlockPrompt::Visible("Type this text to unlock “Social”:\n\nabc-123\n".into())
+    );
+}
+
+#[test]
+fn start_feedback_messages() {
+    let now = 1_000.0;
+
+    // Newly started block.
+    let before = sample_block("b1", "Social");
+    let mut after = before.clone();
+    after.active = true;
+    after.session_until = now + 1800.0;
+    after.window_end = Some(now + 1800.0);
+    assert_eq!(
+        format_start_message(&before, Some(&after), 30, now),
+        "Started “Social” for 30 min"
+    );
+
+    // Already active block extended to a longer window.
+    let mut active_before = sample_block("b1", "Social");
+    active_before.active = true;
+    active_before.session_until = now + 1800.0;
+    active_before.window_end = Some(now + 1800.0);
+
+    let mut extended_after = active_before.clone();
+    extended_after.session_until = now + 5400.0;
+    extended_after.window_end = Some(now + 5400.0);
+    assert_eq!(
+        format_start_message(&active_before, Some(&extended_after), 90, now),
+        "Extended “Social” (1 h 30 min left)"
+    );
+
+    // Already active block requested with a shorter duration remains unchanged.
+    assert_eq!(
+        format_start_message(&active_before, Some(&active_before), 10, now),
+        "“Social” is already active (30 min left; unchanged)"
+    );
+}
+
+#[test]
+fn status_formatting_breaks_and_lock_kinds() {
+    let now = 1_000.0;
+
+    // Manual break shows remaining duration from pause_until.
+    let mut manual_break = sample_block("b1", "Work");
+    manual_break.active = true;
+    manual_break.on_break = true;
+    manual_break.paused = true;
+    manual_break.pause_until = now + 300.0;
+    let line = format_status_line(&manual_break, now);
+    assert!(line.contains("on break, 5 min left"), "got: {line}");
+    assert!(!line.contains("(lock:"), "got: {line}");
+
+    // Pomodoro break shows remaining duration from pomodoro tuple.
+    let mut pomo_break = sample_block("b2", "Study");
+    pomo_break.active = true;
+    pomo_break.on_break = true;
+    pomo_break.pomodoro = Some((true, 180.0));
+    let line = format_status_line(&pomo_break, now);
+    assert!(line.contains("on break, 3 min left"), "got: {line}");
+
+    // Overlapping manual + pomodoro break picks the longer remaining duration.
+    let mut both_breaks = sample_block("b3", "Deep");
+    both_breaks.active = true;
+    both_breaks.on_break = true;
+    both_breaks.paused = true;
+    both_breaks.pause_until = now + 600.0;
+    both_breaks.pomodoro = Some((true, 120.0));
+    let line = format_status_line(&both_breaks, now);
+    assert!(line.contains("on break, 10 min left"), "got: {line}");
+
+    // Every lock kind is displayed when locked.
+    for (kind, expected) in [
+        (LockKind::Random, "(lock: random)"),
+        (LockKind::Password, "(lock: password)"),
+        (LockKind::Restart, "(lock: restart)"),
+        (LockKind::Strict, "(lock: strict)"),
+        (LockKind::Hardcore, "(lock: hardcore)"),
+    ] {
+        let mut b = sample_block("b-lock", "Locked");
+        b.active = true;
+        b.locked = true;
+        b.window_end = Some(now + 900.0);
+        b.lock_reason = Some(kind);
+        let line = format_status_line(&b, now);
+        assert!(line.contains("🔒"), "got: {line}");
+        assert!(line.contains(expected), "expected {expected} in: {line}");
+
+        // Falls back to config.lock when lock_reason is None.
+        b.lock_reason = None;
+        b.config.lock = kind;
+        let line = format_status_line(&b, now);
+        assert!(line.contains(expected), "expected {expected} in: {line}");
+    }
+}
+
+#[test]
+fn find_matches_exact_id_and_rejects_duplicate_names() {
+    let blocks = vec![
+        sample_block("id-1", "Social"),
+        sample_block("id-2", "social"),
+        sample_block("id-3", "Work"),
+    ];
+
+    // Exact ID succeeds even when names are duplicated.
+    assert_eq!(find(&blocks, "id-1").unwrap().id, "id-1");
+    assert_eq!(find(&blocks, "id-2").unwrap().id, "id-2");
+
+    // Unique case-insensitive name succeeds.
+    assert_eq!(find(&blocks, "work").unwrap().id, "id-3");
+
+    // Ambiguous case-insensitive name returns an error listing all matching IDs.
+    let err = find(&blocks, "Social").unwrap_err();
+    assert!(err.contains("id-1"), "got: {err}");
+    assert!(err.contains("id-2"), "got: {err}");
+
+    // Unknown key returns an error.
+    let missing = find(&blocks, "nope").unwrap_err();
+    assert!(missing.contains("no such block"), "got: {missing}");
+}

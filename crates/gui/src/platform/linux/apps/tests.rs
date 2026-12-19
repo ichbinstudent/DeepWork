@@ -8,15 +8,17 @@ fn cached(name: &str, rule: &str) -> CachedApp {
         name: name.to_string(),
         icon: Some("application-x-executable".to_string()),
         rules: vec![rule.to_string()],
+        allow_path: None,
         detail: rule.to_string(),
     }
 }
 
-fn entry(name: &str, rules: &[&str]) -> AppEntry {
+fn entry(name: &str, rules: &[&str], allow_path: Option<&str>) -> AppEntry {
     AppEntry {
         name: name.to_string(),
         icon: gio::Icon::for_string("application-x-executable").ok(),
         rules: rules.iter().map(|r| r.to_string()).collect(),
+        allow_path: allow_path.map(str::to_string),
         detail: rules.join(", "),
     }
 }
@@ -83,27 +85,35 @@ fn cache_skips_duplicate_scans_within_ttl() {
 #[test]
 fn resolve_running_reuses_passed_installed_slice_and_sorts_and_dedups() {
     let installed = vec![
-        entry("Firefox", &["org.mozilla.firefox", "firefox"]),
-        entry("Discord", &["com.discordapp.Discord", "Discord"]),
+        entry(
+            "Firefox",
+            &["org.mozilla.firefox", "firefox"],
+            Some("/usr/lib/firefox/firefox"),
+        ),
+        entry("Discord", &["com.discordapp.Discord", "Discord"], None),
     ];
 
     let scanned = vec![
         RunningProcess {
             app_id: "ORG.MOZILLA.FIREFOX".into(),
             comm: "firefox-bin".into(),
+            allow_path: Some("/usr/lib/firefox/firefox-bin".into()),
         },
         RunningProcess {
             app_id: "com.discordapp.Discord".into(),
             comm: "Discord".into(),
+            allow_path: None,
         },
         // Two different unknown app_ids resolving to the same comm should dedup by rules.
         RunningProcess {
             app_id: "app-unknown-1".into(),
             comm: "alacritty".into(),
+            allow_path: None,
         },
         RunningProcess {
             app_id: "app-unknown-2".into(),
             comm: "alacritty".into(),
+            allow_path: Some("/usr/bin/alacritty".into()),
         },
     ];
 
@@ -111,14 +121,52 @@ fn resolve_running_reuses_passed_installed_slice_and_sorts_and_dedups() {
     let names: Vec<&str> = resolved.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, vec!["alacritty", "Discord", "Firefox"]);
 
-    // Unknown process fallback formatting.
+    // Unknown process fallback formatting and allow_path preservation across dedup.
     assert_eq!(resolved[0].rules, vec!["alacritty"]);
     assert_eq!(resolved[0].detail, "process “alacritty”");
     assert!(resolved[0].icon.is_none());
+    assert_eq!(
+        resolved[0].allow_path.as_deref(),
+        Some("/usr/bin/alacritty")
+    );
 
     // Known entries reuse the exact rules, detail, and icon from the passed installed slice.
     assert_eq!(resolved[1].rules, vec!["com.discordapp.Discord", "Discord"]);
     assert!(resolved[1].icon.is_some());
+    assert_eq!(resolved[1].allow_path, None);
     assert_eq!(resolved[2].rules, vec!["org.mozilla.firefox", "firefox"]);
     assert!(resolved[2].icon.is_some());
+    assert_eq!(
+        resolved[2].allow_path.as_deref(),
+        Some("/usr/lib/firefox/firefox")
+    );
+}
+
+#[test]
+fn resolve_running_populates_allow_path_from_proc_when_installed_has_none() {
+    // Wrapper-script desktop entry has allow_path: None when scanned statically,
+    // but the running process provides a verified /proc/<pid>/exe path.
+    let installed = vec![entry("Firefox", &["org.mozilla.firefox"], None)];
+    let scanned = vec![
+        RunningProcess {
+            app_id: "org.mozilla.firefox".into(),
+            comm: "firefox".into(),
+            allow_path: Some("/usr/lib/firefox/firefox".into()),
+        },
+        RunningProcess {
+            app_id: "unknown-user-app".into(),
+            comm: "my-tool".into(),
+            allow_path: None,
+        },
+    ];
+
+    let resolved = resolve_running(scanned, &installed);
+    let names: Vec<&str> = resolved.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, vec!["Firefox", "my-tool"]);
+
+    assert_eq!(
+        resolved[0].allow_path.as_deref(),
+        Some("/usr/lib/firefox/firefox")
+    );
+    assert_eq!(resolved[1].allow_path, None);
 }

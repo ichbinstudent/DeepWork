@@ -309,7 +309,42 @@ pub struct DayStats {
     pub focus_seconds: f64,
     pub blocked_apps: u32,
     pub apps: BTreeMap<String, u32>,
+    pub blocked_websites: u32,
+    pub websites: BTreeMap<String, u32>,
 }
 
 /// date (YYYY-MM-DD) -> stats
 pub type Stats = BTreeMap<String, DayStats>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_stats_deserializes_legacy_json_without_website_fields() {
+        let legacy = r#"{"focus_seconds": 1800.0, "blocked_apps": 3, "apps": {"steam": 3}}"#;
+        let parsed: DayStats = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.focus_seconds, 1800.0);
+        assert_eq!(parsed.blocked_apps, 3);
+        assert_eq!(parsed.apps.get("steam"), Some(&3));
+        assert_eq!(parsed.blocked_websites, 0);
+        assert!(parsed.websites.is_empty());
+    }
+
+    #[test]
+    fn day_stats_round_trips_website_fields() {
+        let mut websites = BTreeMap::new();
+        websites.insert("reddit.com".into(), 7);
+        websites.insert("youtube.com".into(), 2);
+        let original = DayStats {
+            focus_seconds: 3600.0,
+            blocked_apps: 1,
+            apps: BTreeMap::from([("discord".into(), 1)]),
+            blocked_websites: 9,
+            websites,
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        let parsed: DayStats = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+    }
+}
