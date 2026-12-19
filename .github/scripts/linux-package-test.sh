@@ -84,7 +84,9 @@ grep -q '0.0.0.0 example.com' /etc/hosts || {
 }
 ok "blocking example.com"
 
-deepworkctl add Locked --lock strict example.org >/dev/null
+# Use a random lock so the block locks immediately (strict blocks require
+# confirmation and wait out a 60s undo grace window before locking).
+deepworkctl add Locked --lock random example.org >/dev/null
 deepworkctl start Locked 5 >/dev/null
 if remove; then fail "removal goes ahead while a block is locked"; fi
 test -x /usr/bin/deepwork-daemon || fail "still installed"
