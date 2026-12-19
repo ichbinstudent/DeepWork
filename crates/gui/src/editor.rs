@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, COLORS, LockKind, WebsiteMode};
+use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind, WebsiteMode};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_time};
 use gtk::{gdk, glib};
@@ -18,12 +18,15 @@ use crate::util::{
     rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
-use crate::window::Ctx;
+use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
 
 mod blocking_rules;
 mod draft;
 
-use blocking_rules::{build_app_group, build_website_group};
+use blocking_rules::{
+    build_app_group, build_website_group, commit_pending_app, commit_pending_exception,
+    commit_pending_site,
+};
 use draft::{BlockDraft, RangeLockState, per_day_schedule_ranges};
 
 const FULL_DAY_NAMES: [&str; 7] = [
@@ -128,11 +131,35 @@ struct Editor {
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
     add_app: adw::EntryRow,
+    password: adw::PasswordEntryRow,
+    site_error: FormError,
+    exception_error: FormError,
+    app_error: FormError,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
     add_lists: gtk::Button,
     installed: Vec<AppEntry>,
+    discard_dialog_open: Cell<bool>,
+}
+
+impl Editor {
+    fn is_dirty(&self) -> bool {
+        self.draft.borrow().is_dirty(
+            self.add_site.text().as_str(),
+            self.add_exception.text().as_str(),
+            self.add_app.text().as_str(),
+            self.password.text().as_str(),
+        )
+    }
+}
+
+struct PreservedDraft {
+    config: BlockConfig,
+    add_site: String,
+    add_exception: String,
+    add_app: String,
+    password: String,
 }
 
 /// Hardcore takes administrator rights away, so make sure that's wanted.
@@ -280,13 +307,54 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
 }
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    let cfg = existing.map(|b| b.config.clone()).unwrap_or_default();
+    open_with_draft(ctx, existing, None);
+}
+
+fn open_with_draft(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    preserved: Option<PreservedDraft>,
+) {
+    let original = existing.map(|b| b.config.clone()).unwrap_or_default();
+    let cfg = preserved
+        .as_ref()
+        .map(|p| p.config.clone())
+        .unwrap_or_else(|| original.clone());
     let locked = existing.is_some_and(|b| b.locked);
     let has_password = existing.is_some_and(|b| b.has_password);
+    let add_site = adw::EntryRow::builder()
+        .title("Add website, e.g. reddit.com")
+        .show_apply_button(true)
+        .build();
+    let add_exception = adw::EntryRow::builder()
+        .title("Add exception, e.g. linkedin.com")
+        .show_apply_button(true)
+        .build();
+    let add_app = adw::EntryRow::builder().show_apply_button(true).build();
+    let password = adw::PasswordEntryRow::builder()
+        .title(if has_password {
+            "New password (leave empty to keep)"
+        } else {
+            "Password"
+        })
+        .build();
+    if let Some(p) = &preserved {
+        add_site.set_text(&p.add_site);
+        add_exception.set_text(&p.add_exception);
+        add_app.set_text(&p.add_app);
+        password.set_text(&p.password);
+    }
+    let site_error = FormError::new(&add_site);
+    let exception_error = FormError::new(&add_exception);
+    let app_error = FormError::new(&add_app);
     let ed = Rc::new(Editor {
         ctx: ctx.clone(),
         id: existing.map(|b| b.id.clone()),
-        draft: RefCell::new(BlockDraft::new(cfg.clone(), locked)),
+        draft: RefCell::new(BlockDraft::from_baseline(
+            original.clone(),
+            cfg.clone(),
+            locked,
+        )),
         sites: boxed_list(),
         exceptions: boxed_list(),
         apps: boxed_list(),
@@ -305,10 +373,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
              hardcore blocks still block VPNs.",
         ),
         apps_group: group("Applications", ""),
-        add_site: adw::EntryRow::builder()
-            .title("Add website, e.g. reddit.com")
-            .show_apply_button(true)
-            .build(),
+        add_site,
         import_sites: gtk::Button::builder()
             .child(
                 &adw::ButtonContent::builder()
@@ -318,11 +383,12 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             )
             .tooltip_text("Import websites from a text, hosts or adblock list")
             .build(),
-        add_exception: adw::EntryRow::builder()
-            .title("Add exception, e.g. linkedin.com")
-            .show_apply_button(true)
-            .build(),
-        add_app: adw::EntryRow::builder().show_apply_button(true).build(),
+        add_exception,
+        add_app,
+        password,
+        site_error,
+        exception_error,
+        app_error,
         choose_app: gtk::Button::builder()
             .child(
                 &adw::ButtonContent::builder()
@@ -340,6 +406,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             )
             .build(),
         installed: apps::installed(),
+        discard_dialog_open: Cell::new(false),
     });
     // Features the service can't provide on this OS.
     let caps = ctx.store.capabilities();
@@ -385,15 +452,23 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .filter(|b| b.locked && matches!(b.config.lock, LockKind::Random | LockKind::Password))
     {
         banner.set_button_label(Some("Unlock…"));
-        let (ctx, b) = (ctx.clone(), b.clone());
+        let (ctx, b, ed_unlock) = (ctx.clone(), b.clone(), ed.clone());
         banner.connect_button_clicked(move |_| {
             let ctx2 = ctx.clone();
             let id = b.id.clone();
-            // Reopen the editor so it reflects the unlocked state.
+            let ed2 = ed_unlock.clone();
+            // Reopen the editor so it reflects the unlocked state while keeping unsaved edits.
             let reopen: Rc<dyn Fn()> = Rc::new(move || {
+                let preserved = PreservedDraft {
+                    config: ed2.draft.borrow().config.clone(),
+                    add_site: ed2.add_site.text().to_string(),
+                    add_exception: ed2.add_exception.text().to_string(),
+                    add_app: ed2.add_app.text().to_string(),
+                    password: ed2.password.text().to_string(),
+                };
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
-                    open(&ctx2, Some(&fresh));
+                    open_with_draft(&ctx2, Some(&fresh), Some(preserved));
                 }
             });
             dialogs::unlock_then(&ctx, &b, reopen);
@@ -498,7 +573,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .title("Block on a schedule")
         .subtitle(schedule_subtitle(
             &cfg.schedule,
-            locked && cfg.schedule_enabled,
+            locked && original.schedule_enabled,
         ))
         .active(cfg.schedule_enabled)
         .build();
@@ -514,14 +589,14 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     sched_hint.add_prefix(&decorative_icon("dialog-information-symbolic"));
     sched_hint.set_visible(cfg.schedule_enabled && cfg.lock == LockKind::None);
     sched_group.add(&sched_hint);
-    if locked && cfg.schedule_enabled {
+    if locked && original.schedule_enabled {
         // The daemon refuses turning a locked schedule off, so don't offer it.
         sched_switch.set_sensitive(false);
     }
     let grid = ScheduleGrid::new();
     grid.set_ranges(&cfg.schedule);
-    if locked && cfg.schedule_enabled {
-        grid.set_fixed(&cfg.schedule);
+    if locked && original.schedule_enabled {
+        grid.set_fixed(&original.schedule);
     }
     let grid_card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -601,11 +676,53 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
             render_ranges.clone(),
         );
         b.connect_clicked(move |_| {
-            let mut merged = if label == "Clear" {
-                vec![]
-            } else {
-                ed.draft.borrow().config.schedule.clone()
-            };
+            if label == "Clear" {
+                let (has_removable, sched_locked) = {
+                    let draft = ed.draft.borrow();
+                    (
+                        draft.has_removable_schedule_ranges(),
+                        draft.schedule_locked(),
+                    )
+                };
+                if !has_removable {
+                    return;
+                }
+                let (heading, body) = if sched_locked {
+                    (
+                        "Clear added schedule times?",
+                        "This will remove all unlocked time ranges from this schedule. Locked \
+                         times will stay in place.",
+                    )
+                } else {
+                    (
+                        "Clear schedule?",
+                        "This will remove all scheduled times from this block.",
+                    )
+                };
+                let d = adw::AlertDialog::new(Some(heading), Some(body));
+                d.add_response("cancel", "Cancel");
+                d.add_response("clear", "Clear");
+                d.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+                d.set_default_response(Some("cancel"));
+                d.set_close_response("cancel");
+                let (ed2, grid2, sub2, render2) =
+                    (ed.clone(), grid.clone(), sub.clone(), render.clone());
+                d.connect_response(None, move |_, r| {
+                    if r == "clear" {
+                        let (merged, sched_locked) = {
+                            let mut draft = ed2.draft.borrow_mut();
+                            let m = draft.set_schedule(vec![]);
+                            (m, draft.schedule_locked())
+                        };
+                        grid2.set_ranges(&merged);
+                        sub2.set_subtitle(&schedule_subtitle(&merged, sched_locked));
+                        render2();
+                    }
+                });
+                d.present(Some(&ed.ctx.window));
+                return;
+            }
+            let mut merged = ed.draft.borrow().config.schedule.clone();
             merged.extend(ranges.iter().copied());
             let (merged, sched_locked) = {
                 let mut draft = ed.draft.borrow_mut();
@@ -759,13 +876,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     random_len.set_title("Characters to type");
     random_len.set_subtitle("Longer is harder to get through on a whim");
     random_len.set_value(cfg.random_length as f64);
-    let password = adw::PasswordEntryRow::builder()
-        .title(if has_password {
-            "New password (leave empty to keep)"
-        } else {
-            "Password"
-        })
-        .build();
+    let password = ed.password.clone();
     let password_error = FormError::new(&password);
     password_error.clear_on_changed(&password);
     let sync_lock_rows = {
@@ -1021,7 +1132,9 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         // Mirror the daemon's rules so the form only offers allowed changes.
         lock_row.set_sensitive(false);
         password.set_sensitive(false);
-        random_len.adjustment().set_lower(cfg.random_length as f64);
+        random_len
+            .adjustment()
+            .set_lower(original.random_length as f64);
     }
     lock_group.add(&lock_row);
     lock_group.add(&hardcore_row);
@@ -1093,7 +1206,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     if locked {
         allowance
             .adjustment()
-            .set_upper(cfg.allowance_minutes as f64);
+            .set_upper(original.allowance_minutes as f64);
         pomo.set_sensitive(false);
     }
     breaks.add(&pomo);
@@ -1154,6 +1267,9 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         .build();
     save.add_css_class("suggested-action");
     let header = adw::HeaderBar::new();
+    header.set_show_back_button(false);
+    let back_btn = icon_button("go-previous-symbolic", "Back");
+    header.pack_start(&back_btn);
     header.pack_end(&save);
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
@@ -1166,7 +1282,93 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let page = adw::NavigationPage::builder()
         .title(&title)
         .child(&tv)
+        .can_pop(false)
         .build();
+
+    let confirm_discard: ConfirmDiscardFn = {
+        let (ed, prefs, name) = (ed.clone(), prefs.clone(), name.clone());
+        Rc::new(move |on_discard: DiscardAction| {
+            if !ed.is_dirty() {
+                on_discard();
+                return;
+            }
+            if ed.discard_dialog_open.replace(true) {
+                return;
+            }
+            let prev_focus = gtk::prelude::GtkWindowExt::focus(&ed.ctx.window);
+            let d = adw::AlertDialog::new(
+                Some("Discard unsaved changes?"),
+                Some("Your changes to this block haven't been saved yet."),
+            );
+            d.add_response("keep", "Keep Editing");
+            d.add_response("discard", "Discard Changes");
+            d.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+            d.set_default_response(Some("keep"));
+            d.set_close_response("keep");
+            let (ed2, prefs, name) = (ed.clone(), prefs.clone(), name.clone());
+            d.connect_response(None, move |_, r| {
+                ed2.discard_dialog_open.set(false);
+                if r == "discard" {
+                    on_discard();
+                } else {
+                    ed2.ctx.go("blocks");
+                    if let Some(prev) = &prev_focus
+                        && prev.is_visible()
+                        && prev.is_sensitive()
+                        && prev.is_ancestor(prefs.upcast_ref::<gtk::Widget>())
+                    {
+                        prev.grab_focus();
+                    } else {
+                        name.grab_focus();
+                    }
+                }
+            });
+            d.present(Some(&ed.ctx.window));
+        })
+    };
+    let request_pop: Rc<dyn Fn()> = {
+        let (ed, confirm_discard) = (ed.clone(), confirm_discard.clone());
+        Rc::new(move || {
+            let ctx = ed.ctx.clone();
+            confirm_discard(Rc::new(move || {
+                ctx.blocks_nav.pop();
+            }));
+        })
+    };
+    {
+        let request_pop = request_pop.clone();
+        back_btn.connect_clicked(move |_| request_pop());
+    }
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let request_pop = request_pop.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let nav_mods = gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK;
+            let is_escape = key == gdk::Key::Escape && !mods.intersects(nav_mods);
+            let is_alt_left = key == gdk::Key::Left
+                && mods.contains(gdk::ModifierType::ALT_MASK)
+                && !mods
+                    .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK);
+            if is_escape || is_alt_left {
+                request_pop();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        page.add_controller(key_ctrl);
+    }
+    {
+        let ed_dirty = ed.clone();
+        ctx.register_editor_guard(
+            &page,
+            Rc::new(move || ed_dirty.is_dirty()),
+            confirm_discard.clone(),
+        );
+    }
+
     {
         let shortcuts = gtk::ShortcutController::new();
         shortcuts.set_scope(gtk::ShortcutScope::Managed);
@@ -1188,14 +1390,26 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     {
         let (ed, password_error) = (ed.clone(), password_error.clone());
         save.connect_clicked(move |btn| {
+            if !commit_pending_site(&ed) {
+                ed.add_site.grab_focus();
+                return;
+            }
+            if !commit_pending_exception(&ed) {
+                ed.add_exception.grab_focus();
+                return;
+            }
+            if !commit_pending_app(&ed) {
+                ed.add_app.grab_focus();
+                return;
+            }
             let cfg = ed.draft.borrow().config.clone();
-            if cfg.lock == LockKind::Password && password.text().is_empty() && !has_password {
+            if cfg.lock == LockKind::Password && ed.password.text().is_empty() && !has_password {
                 password_error.set("Enter a password for the password lock");
-                password.grab_focus();
+                ed.password.grab_focus();
                 return;
             }
             password_error.clear();
-            let pw = Some(password.text().to_string()).filter(|p| !p.is_empty());
+            let pw = Some(ed.password.text().to_string()).filter(|p| !p.is_empty());
             let id_opt = ed.id.clone();
             let is_edit = id_opt.is_some();
             btn.set_sensitive(false);

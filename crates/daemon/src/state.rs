@@ -91,6 +91,9 @@ pub struct Persisted {
     /// locked (see [`Plan::priority`]).
     pub lock_order: BTreeMap<String, u64>,
     pub next_lock_order: u64,
+    /// Block id -> wrong passwords in a row, and when the next guess may come.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guesses: BTreeMap<String, (u32, f64)>,
 }
 
 /// What the enforcer should do right now.
@@ -142,9 +145,9 @@ pub struct Daemon {
     pub boot_id: String,
     pub dirty: bool,
     pub stats_dirty: bool,
+    /// Monotonic counter incremented each time a persistence snapshot is taken.
+    pub(crate) save_seq: u64,
     challenges: HashMap<String, String>,
-    /// Block id -> wrong passwords in a row, and when the next guess may come.
-    guesses: HashMap<String, (u32, f64)>,
     /// Block ids with a password verification currently running outside the lock.
     verifying: HashSet<String>,
     events: VecDeque<Event>,
@@ -218,8 +221,22 @@ fn wrap<T: Serialize>(r: R<T>) -> Response {
 }
 
 impl Daemon {
-    pub fn new(mut p: Persisted, boot_id: String, caps: Capabilities) -> Self {
+    pub fn new(p: Persisted, boot_id: String, caps: Capabilities) -> Self {
+        Self::new_at(p, boot_id, caps, deepwork_core::now())
+    }
+
+    pub(crate) fn new_at(mut p: Persisted, boot_id: String, caps: Capabilities, now: f64) -> Self {
         p.format = STATE_FORMAT;
+        let block_ids: HashSet<&str> = p.blocks.iter().map(|b| b.id.as_str()).collect();
+        p.guesses.retain(|id, _| block_ids.contains(id.as_str()));
+        let max_deadline = now + MAX_GUESS_WAIT;
+        for (_, next) in p.guesses.values_mut() {
+            if !next.is_finite() || *next < 0.0 {
+                *next = 0.0;
+            } else if *next > max_deadline {
+                *next = max_deadline;
+            }
+        }
         let block_counts = p
             .blocks
             .iter()
@@ -238,8 +255,8 @@ impl Daemon {
             boot_id,
             dirty: false,
             stats_dirty: false,
+            save_seq: 0,
             challenges: HashMap::new(),
-            guesses: HashMap::new(),
             verifying: HashSet::new(),
             events: VecDeque::new(),
             next_seq: 1,
@@ -1501,6 +1518,7 @@ impl Daemon {
         if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
+        let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         if let Some(hash) = password_hash {
             b.password_hash = hash;
         }
@@ -1527,6 +1545,9 @@ impl Daemon {
         }
         let counts = (new.effective_websites().len(), new.effective_apps().len());
         b.config = new;
+        if clear_guesses {
+            self.p.guesses.remove(id);
+        }
         self.block_counts.insert(id.to_string(), counts);
         self.bump_config_version();
         self.plan_dirty = true;
@@ -1588,7 +1609,7 @@ impl Daemon {
         self.p.blocks.retain(|b| b.id != id);
         self.block_counts.remove(id);
         self.challenges.remove(id);
-        self.guesses.remove(id);
+        self.p.guesses.remove(id);
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
         self.bump_config_version();
@@ -1713,6 +1734,7 @@ impl Daemon {
             Err(e) => return UnlockStep::Done(wrap::<()>(Err(e))),
         };
         if !b.locked(now, &boot) {
+            self.p.guesses.remove(id);
             self.dirty = true;
             return UnlockStep::Done(Response::ok(()));
         }
@@ -1731,7 +1753,19 @@ impl Daemon {
             }
             LockKind::Password => {
                 let hash = b.password_hash.clone();
-                let (_, next) = self.guesses.get(id).copied().unwrap_or_default();
+                let mut next = self
+                    .p
+                    .guesses
+                    .get(id)
+                    .map(|(_, next)| *next)
+                    .unwrap_or_default();
+                if next > now + MAX_GUESS_WAIT {
+                    next = now + MAX_GUESS_WAIT;
+                    if let Some(entry) = self.p.guesses.get_mut(id) {
+                        entry.1 = next;
+                        self.dirty = true;
+                    }
+                }
                 if now < next {
                     return UnlockStep::Done(wrap::<()>(Err(format!(
                         "Too many wrong passwords. Try again in {}.",
@@ -1799,16 +1833,17 @@ impl Daemon {
             return Err("Wrong password".into());
         }
         if matched {
-            self.guesses.remove(id);
+            self.p.guesses.remove(id);
             // Unlocked for the rest of the running window, and at least a few
             // minutes so a protected block that isn't running can be edited.
             let b = self.block_mut(id)?;
             let window_end = b.window(now).map(|w| w.1).unwrap_or(now);
             b.rt.unlocked_until = window_end.max(now + UNLOCK_GRACE);
             self.challenges.remove(id);
+            self.dirty = true;
             return Ok(());
         }
-        let (wrong, _) = self.guesses.get(id).copied().unwrap_or_default();
+        let (wrong, _) = self.p.guesses.get(id).copied().unwrap_or_default();
         let wrong = wrong + 1;
         let wait = if wrong < FREE_GUESSES {
             0.0
@@ -1816,7 +1851,8 @@ impl Daemon {
             let doublings = (wrong - FREE_GUESSES).min(16) as i32;
             (FIRST_GUESS_WAIT * 2f64.powi(doublings)).min(MAX_GUESS_WAIT)
         };
-        self.guesses.insert(id.to_string(), (wrong, now + wait));
+        self.p.guesses.insert(id.to_string(), (wrong, now + wait));
+        self.dirty = true;
         let message = if wait > 0.0 {
             format!("Wrong password. Try again in {}.", seconds_text(wait))
         } else {
@@ -2266,8 +2302,15 @@ impl Daemon {
             .collect();
         if mode == ImportMode::Replace {
             self.challenges.clear();
-            self.guesses.clear();
+            self.p.guesses.clear();
             self.verifying.clear();
+        } else {
+            self.p.guesses.retain(|id, _| {
+                self.p
+                    .blocks
+                    .iter()
+                    .any(|b| b.id == *id && b.config.lock == LockKind::Password)
+            });
         }
         self.order_locked_sites(now);
         self.bump_config_version();
