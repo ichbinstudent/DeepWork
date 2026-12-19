@@ -162,6 +162,12 @@ fn block_left(b: &BlockStatus, now: f64) -> String {
     }
 }
 
+/// Whether starting or extending `block` from the tray menu must open the
+/// confirmation dialog instead of calling the daemon immediately.
+pub fn needs_confirmation(block: &BlockStatus) -> bool {
+    block.config.lock != LockKind::None || block.locked
+}
+
 fn format_locked_block_label(base: String, lock_suffix: Option<String>) -> String {
     match lock_suffix {
         Some(suffix) => format!("{base} ({suffix})"),
@@ -253,9 +259,16 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
     if !active.is_empty() {
         items.push(Item::separator());
         for b in &active {
+            let suffix = if needs_confirmation(b) { "…" } else { "" };
             let mut sub = vec![
-                Item::new("Add 15 minutes", Action::AddTime(b.id.clone(), 15)),
-                Item::new("Add 1 hour", Action::AddTime(b.id.clone(), 60)),
+                Item::new(
+                    format!("Add 15 minutes{suffix}"),
+                    Action::AddTime(b.id.clone(), 15),
+                ),
+                Item::new(
+                    format!("Add 1 hour{suffix}"),
+                    Action::AddTime(b.id.clone(), 60),
+                ),
             ];
             if b.paused {
                 sub.push(Item::new("End break", Action::EndBreak(b.id.clone())));
@@ -304,6 +317,7 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
         let blocks = idle
             .iter()
             .map(|b| {
+                let suffix = if needs_confirmation(b) { "…" } else { "" };
                 let mut durations: Vec<Item> = [
                     (25, "25 minutes"),
                     (60, "1 hour"),
@@ -311,7 +325,7 @@ pub fn compute(status: Option<&Status>, now: f64, show_timer: Option<bool>) -> (
                     (240, "4 hours"),
                 ]
                 .iter()
-                .map(|(m, l)| Item::new(*l, Action::Start(b.id.clone(), *m)))
+                .map(|(m, l)| Item::new(format!("{l}{suffix}"), Action::Start(b.id.clone(), *m)))
                 .collect();
                 durations.push(Item::new(
                     "Other duration…",

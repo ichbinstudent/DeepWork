@@ -3541,3 +3541,129 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
         .ok
     );
 }
+
+#[test]
+fn website_allowlist_plan_intersection_and_network_protections() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "b1".into(),
+        Capabilities::all("Linux"),
+    );
+    // Even with settings off, enforcing an allowlist block turns on block_doh and https_filter.
+    d.p.settings = Settings {
+        block_doh: false,
+        https_filter: false,
+    };
+
+    // Block 1: Allow docs.rs, rust-lang.org, github.com (locked).
+    let id1: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Research".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "docs.rs".into(),
+                        "rust-lang.org".into(),
+                        "github.com".into(),
+                    ],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 2: Allow sub.docs.rs, rust-lang.org, github.com (unlocked).
+    let id2: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "StrictResearch".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "sub.docs.rs".into(),
+                        "rust-lang.org".into(),
+                        "github.com".into(),
+                    ],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 3: Deny github.com.
+    let id3: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "NoGitHub".into(),
+                    website_mode: WebsiteMode::Block,
+                    websites: vec!["github.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    for id in [&id1, &id2, &id3] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T, 0.0, 0.0);
+    assert!(plan.block_doh);
+    assert!(plan.https_filter);
+    assert_eq!(plan.allow_domains.len(), 2);
+    assert!(plan.domains.contains("github.com"));
+    // Fail-closed intersection:
+    // - github.com is denied by Block 3 -> excluded
+    // - docs.rs is not permitted by Block 2 -> excluded
+    // - sub.docs.rs is permitted by Block 1 (via docs.rs) and Block 2 -> included
+    // - rust-lang.org is permitted by both -> included, and comes before unlocked sub.docs.rs!
+    assert_eq!(
+        plan.allowed_priority,
+        vec!["rust-lang.org".to_string(), "sub.docs.rs".to_string()]
+    );
+}
+
+#[test]
+fn website_allowlist_capability_is_enforced() {
+    let mut caps = Capabilities::all("TestOS");
+    caps.website_allowlist = false;
+    let mut d = Daemon::new(Persisted::default(), "b1".into(), caps);
+    let resp = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "AllowOnly".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec!["docs.rs".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
+}
