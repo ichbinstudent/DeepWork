@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::client;
+use deepwork_core::client::{self, ClientError, OfflineKind};
 use gtk::gio;
 
 use crate::a11y;
@@ -104,7 +104,7 @@ impl Ctx {
         self.store.run_and_refresh(op, move |r| match r {
             Ok(v) => on_done(Some(v)),
             Err(e) => {
-                ctx.toast(&e.to_string());
+                ctx.toast(&crate::util::log_and_format_client_error(&e));
                 on_done(None);
             }
         });
@@ -137,6 +137,7 @@ struct NavItem {
     name: &'static str,
     title: &'static str,
     icon: &'static str,
+    action: &'static str,
 }
 
 const NAV: &[NavItem] = &[
@@ -144,26 +145,31 @@ const NAV: &[NavItem] = &[
         name: "focus",
         title: "Focus",
         icon: "dw-focus-symbolic",
+        action: "nav-focus",
     },
     NavItem {
         name: "blocks",
         title: "Blocks",
         icon: "dw-shield-symbolic",
+        action: "nav-blocks",
     },
     NavItem {
         name: "freeze",
         title: "Freeze",
         icon: "weather-snow-symbolic",
+        action: "nav-freeze",
     },
     NavItem {
         name: "stats",
         title: "Statistics",
         icon: "dw-chart-symbolic",
+        action: "nav-stats",
     },
     NavItem {
         name: "settings",
         title: "Settings",
         icon: "emblem-system-symbolic",
+        action: "nav-settings",
     },
 ];
 
@@ -209,14 +215,202 @@ const START_SERVICE: &str = "sudo systemctl enable --now deepwork";
 const OFFLINE_HELP: &str = "Blocking is done by a small background service that runs with \
     administrator rights. Install it with <b>./install.sh</b> from the DeepWork folder, or start \
     it with:";
+#[cfg(not(windows))]
+const PERMISSION_HELP: &str = "Only the user who installed DeepWork and administrators may \
+    control it. Add your user ID (<b>id -u</b>) to <b>allowed_users</b> in \
+    <b>/etc/deepwork/config.json</b>, then restart the service:";
+#[cfg(not(windows))]
+const PERMISSION_CMD: &str = "sudo systemctl restart deepwork";
+
 #[cfg(windows)]
 const START_SERVICE: &str = "sc start DeepWork";
 #[cfg(windows)]
 const OFFLINE_HELP: &str = "Blocking is done by a small background service that runs with \
     administrator rights. If DeepWork was installed, start the <b>DeepWork</b> service in \
     <i>Services</i>, or from an administrator terminal with:";
+#[cfg(windows)]
+const PERMISSION_HELP: &str = "Only the user who installed DeepWork and administrators may \
+    control it. In an administrator terminal, allow your user SID (from <b>whoami /user</b>) \
+    and restart the service:";
+#[cfg(windows)]
+const PERMISSION_CMD: &str =
+    "deepwork-daemon --allow-user <SID> && sc stop DeepWork && sc start DeepWork";
 
-fn offline_page(store: &Rc<Store>) -> (gtk::Widget, gtk::Button) {
+const PIPE_SPOOFED_HELP: &str = "A program took the name of the DeepWork service connection while \
+    the service wasn't running, so the app won't talk to it. Your blocks are still enforced. \
+    Restart the computer, and if that doesn't help, ask an administrator to look for it.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OfflinePresentation {
+    icon: &'static str,
+    title: &'static str,
+    description: String,
+    command: Option<&'static str>,
+    sidebar_label: &'static str,
+    alert_state: &'static str,
+    alert_message: &'static str,
+    retry_failed_toast: &'static str,
+}
+
+fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
+    match error {
+        None | Some(ClientError::ServiceNotRunning) => OfflinePresentation {
+            icon: "dw-shield-symbolic",
+            title: "The DeepWork service isn't running",
+            description: OFFLINE_HELP.to_string(),
+            command: Some(START_SERVICE),
+            sidebar_label: "Service not running",
+            alert_state: "offline:not_running",
+            alert_message: "The DeepWork service isn't running.",
+            retry_failed_toast: "Still can't connect: the DeepWork service isn't running.",
+        },
+        Some(e) if e.offline_kind() == OfflineKind::PermissionDenied => OfflinePresentation {
+            icon: "changes-prevent-symbolic",
+            title: "Access to the DeepWork service was denied",
+            description: format!(
+                "Your account does not have permission to connect to the DeepWork service. \
+                 {PERMISSION_HELP}"
+            ),
+            command: Some(PERMISSION_CMD),
+            sidebar_label: "Access denied",
+            alert_state: "offline:permission_denied",
+            alert_message: "Access to the DeepWork service was denied.",
+            retry_failed_toast: "Still can't connect: access to the DeepWork service was denied.",
+        },
+        Some(e) if e.offline_kind() == OfflineKind::PipeSpoofed => OfflinePresentation {
+            icon: "dialog-warning-symbolic",
+            title: "Security warning: unexpected service owner",
+            description: PIPE_SPOOFED_HELP.to_string(),
+            command: None,
+            sidebar_label: "Security warning",
+            alert_state: "offline:spoofed_service",
+            alert_message: "Security warning: another program is posing as the DeepWork service.",
+            retry_failed_toast: "Still can't connect: another program is posing as the DeepWork \
+                service.",
+        },
+        Some(ClientError::Protocol(detail)) => {
+            let description = if detail.trim().is_empty() {
+                "The app received an invalid or incompatible response from the service. Restart \
+                 or update both the DeepWork app and the background service."
+                    .to_string()
+            } else {
+                format!(
+                    "The app received an invalid or incompatible response from the service ({}). \
+                     Restart or update both the DeepWork app and the background service.",
+                    gtk::glib::markup_escape_text(detail.trim())
+                )
+            };
+            OfflinePresentation {
+                icon: "dialog-error-symbolic",
+                title: "Couldn't understand the DeepWork service",
+                description,
+                command: None,
+                sidebar_label: "Protocol error",
+                alert_state: "offline:protocol",
+                alert_message: "Couldn't understand the response from the DeepWork service.",
+                retry_failed_toast: "Still can't connect: invalid response from the DeepWork \
+                    service.",
+            }
+        }
+        Some(ClientError::Unavailable(detail))
+        | Some(ClientError::Refused {
+            message: detail, ..
+        }) => {
+            let description = if detail.trim().is_empty() {
+                "The DeepWork service is currently unavailable. Try again in a moment, or check \
+                 that the service is running properly."
+                    .to_string()
+            } else {
+                format!(
+                    "The DeepWork service is currently unavailable ({}). Try again in a moment, \
+                     or check that the service is running properly.",
+                    gtk::glib::markup_escape_text(detail.trim())
+                )
+            };
+            OfflinePresentation {
+                icon: "dialog-error-symbolic",
+                title: "Can't reach the DeepWork service",
+                description,
+                command: None,
+                sidebar_label: "Service unavailable",
+                alert_state: "offline:unavailable",
+                alert_message: "Can't reach the DeepWork service.",
+                retry_failed_toast: "Still can't reach the DeepWork service.",
+            }
+        }
+        Some(ClientError::PermissionDenied) | Some(ClientError::SpoofedService) => unreachable!(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionMismatchBanner {
+    title: String,
+    show_quit_button: bool,
+}
+
+fn version_mismatch_banner(
+    app_version: &str,
+    service_version: &str,
+) -> Option<VersionMismatchBanner> {
+    if service_version.is_empty() || service_version == app_version {
+        return None;
+    }
+    match deepwork_core::compare_versions(app_version, service_version) {
+        Some(std::cmp::Ordering::Equal) => None,
+        Some(std::cmp::Ordering::Less) => Some(VersionMismatchBanner {
+            title: format!(
+                "This app is version {app_version}, the DeepWork service is {service_version}. \
+                 Quit and reopen the app after updating."
+            ),
+            show_quit_button: true,
+        }),
+        Some(std::cmp::Ordering::Greater) => Some(VersionMismatchBanner {
+            title: format!(
+                "This app is version {app_version}, the DeepWork service is {service_version}. \
+                 Update or restart the DeepWork service."
+            ),
+            show_quit_button: false,
+        }),
+        None => Some(VersionMismatchBanner {
+            title: format!(
+                "This app is version {app_version}, the DeepWork service is {service_version}. \
+                 Restart or update both the app and the service so their versions match."
+            ),
+            show_quit_button: false,
+        }),
+    }
+}
+
+#[derive(Clone)]
+struct OfflinePage {
+    root: gtk::Widget,
+    retry_btn: gtk::Button,
+    status_page: adw::StatusPage,
+    cmd: gtk::Label,
+    retry_status: gtk::Label,
+}
+
+impl OfflinePage {
+    fn apply(&self, presentation: &OfflinePresentation) {
+        self.status_page.set_icon_name(Some(presentation.icon));
+        self.status_page.set_title(presentation.title);
+        self.status_page
+            .set_description(Some(&presentation.description));
+        if let Some(command) = presentation.command {
+            self.cmd.set_label(command);
+            self.cmd.set_visible(true);
+        } else {
+            self.cmd.set_visible(false);
+        }
+    }
+
+    fn clear_retry_status(&self) {
+        self.retry_status.set_visible(false);
+        self.retry_status.set_label("");
+    }
+}
+
+fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
     let retry = gtk::Button::builder()
         .label("Try again")
         .halign(gtk::Align::Center)
@@ -232,6 +426,17 @@ fn offline_page(store: &Rc<Store>) -> (gtk::Widget, gtk::Button) {
         .margin_bottom(12)
         .build();
     cmd.set_margin_start(8);
+    let retry_status = gtk::Label::builder()
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .css_classes(["caption", "muted-text"])
+        .visible(false)
+        .build();
+    let guide = gtk::LinkButton::builder()
+        .uri(crate::TROUBLESHOOTING_URL)
+        .label("Troubleshooting guide")
+        .halign(gtk::Align::Center)
+        .build();
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -239,23 +444,51 @@ fn offline_page(store: &Rc<Store>) -> (gtk::Widget, gtk::Button) {
         .build();
     inner.append(&cmd);
     inner.append(&retry);
+    inner.append(&retry_status);
+    inner.append(&guide);
+    let initial = offline_presentation(None);
     let status = adw::StatusPage::builder()
-        .icon_name("dw-shield-symbolic")
-        .title("The DeepWork service isn't running")
-        .description(OFFLINE_HELP)
+        .icon_name(initial.icon)
+        .title(initial.title)
+        .description(&initial.description)
         .child(&inner)
         .vexpand(true)
         .build();
-    let s = store.clone();
-    retry.connect_clicked(move |btn| {
-        btn.set_sensitive(false);
-        let btn = btn.clone();
-        s.refresh_then(move || btn.set_sensitive(true));
-    });
+    {
+        let ctx = ctx.clone();
+        let retry_status = retry_status.clone();
+        retry.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn = btn.clone();
+            let ctx = ctx.clone();
+            let store = ctx.store.clone();
+            let retry_status = retry_status.clone();
+            store.refresh_then(move || {
+                btn.set_sensitive(true);
+                if !ctx.store.online() {
+                    let err = ctx.store.error();
+                    let msg = offline_presentation(err.as_ref()).retry_failed_toast;
+                    retry_status.set_label(msg);
+                    retry_status.set_visible(true);
+                    ctx.toast(msg);
+                    ctx.announce(msg, gtk::AccessibleAnnouncementPriority::High);
+                } else {
+                    retry_status.set_visible(false);
+                    retry_status.set_label("");
+                }
+            });
+        });
+    }
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     tv.set_content(Some(&status));
-    (tv.upcast(), retry)
+    OfflinePage {
+        root: tv.upcast(),
+        retry_btn: retry,
+        status_page: status,
+        cmd,
+        retry_status,
+    }
 }
 
 fn loading_page() -> gtk::Widget {
@@ -431,17 +664,50 @@ pub fn build(
         NAV[0].name,
     );
 
+    // ---------------------------------------------------------------- shortcuts
+    let mut actions = Vec::with_capacity(NAV.len() + 1);
+    {
+        let ctx = ctx.clone();
+        actions.push(
+            gio::ActionEntry::builder("new-block")
+                .activate(move |_, _, _| {
+                    if ctx.store.online() {
+                        crate::editor::open(&ctx, None);
+                    }
+                })
+                .build(),
+        );
+    }
+    for item in NAV {
+        let ctx = ctx.clone();
+        let page = item.name;
+        actions.push(
+            gio::ActionEntry::builder(item.action)
+                .activate(move |_, _, _| {
+                    if !ctx.store.online() {
+                        return;
+                    }
+                    if page == "freeze" && !ctx.store.capabilities().freeze {
+                        return;
+                    }
+                    ctx.go(page);
+                })
+                .build(),
+        );
+    }
+    window.add_action_entries(actions);
+
     // ---------------------------------------------------------------- online / offline
     let top = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
-    let (offline, retry_btn) = offline_page(&store);
+    let offline = offline_page(&ctx);
     top.add_named(&loading_page(), Some("loading"));
     top.add_named(&split, Some("main"));
-    top.add_named(&offline, Some("offline"));
+    top.add_named(&offline.root, Some("offline"));
     // App and service from different versions (e.g. the app was open during
     // an update): it works, but newer features may be missing.
-    let mismatch = adw::Banner::builder().button_label("Quit").build();
+    let mismatch = adw::Banner::builder().build();
     {
         let window = window.clone();
         mismatch.connect_button_clicked(move |_| {
@@ -465,7 +731,6 @@ pub fn build(
         let list = list.clone();
         let mismatch = mismatch.clone();
         let offline = offline.clone();
-        let retry_btn = retry_btn.clone();
         move || {
             if !store.loaded() {
                 top.set_visible_child_name("loading");
@@ -476,14 +741,15 @@ pub fn build(
             let online = store.online();
             let prev = was_online.replace(Some(online));
             let focus_in_offline =
-                prev == Some(false) && online && crate::util::has_focus_within(&offline);
+                prev == Some(false) && online && crate::util::has_focus_within(&offline.root);
             top.set_visible_child_name(if online { "main" } else { "offline" });
             if !online && prev != Some(false) {
-                retry_btn.grab_focus();
+                offline.retry_btn.grab_focus();
             } else if focus_in_offline && let Some(row) = list.selected_row() {
                 row.grab_focus();
             }
             if online {
+                offline.clear_retry_status();
                 ctx.announce_change(
                     "service",
                     "online",
@@ -500,25 +766,20 @@ pub fn build(
                     i += 1;
                 }
                 let s = store.status().unwrap();
-                let differs = !s.version.is_empty() && s.version != deepwork_core::VERSION;
-                if differs {
-                    let msg = format!(
-                        "This app is version {}, the DeepWork service {}. Quit and reopen the app \
-                         after updating.",
-                        deepwork_core::VERSION,
-                        s.version
-                    );
-                    mismatch.set_title(&msg);
+                let banner = version_mismatch_banner(deepwork_core::VERSION, &s.version);
+                if let Some(banner) = &banner {
+                    mismatch.set_title(&banner.title);
+                    mismatch.set_button_label(banner.show_quit_button.then_some("Quit"));
                     ctx.announce_alert(
                         "mismatch",
                         &format!("mismatch:{}", s.version),
-                        Some(&msg),
+                        Some(&banner.title),
                         gtk::AccessibleAnnouncementPriority::High,
                     );
                 } else {
                     ctx.record_announcement_state("mismatch", "ok");
                 }
-                mismatch.set_revealed(differs);
+                mismatch.set_revealed(banner.is_some());
                 let now = deepwork_core::now();
                 let n = s.blocks.iter().filter(|b| b.enforcing).count();
                 service_dot.remove_css_class("offline");
@@ -533,12 +794,15 @@ pub fn build(
                     "Service running".to_string()
                 });
             } else {
+                let err = store.error();
+                let presentation = offline_presentation(err.as_ref());
+                offline.apply(&presentation);
                 service_dot.add_css_class("offline");
-                service_label.set_label("Service offline");
+                service_label.set_label(presentation.sidebar_label);
                 ctx.announce_alert(
                     "service",
-                    "offline",
-                    Some("The DeepWork service isn't running."),
+                    presentation.alert_state,
+                    Some(presentation.alert_message),
                     gtk::AccessibleAnnouncementPriority::High,
                 );
             }
@@ -605,7 +869,12 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
-                crate::dialogs::choose_app(&ctx2, &installed, |_| {});
+                crate::dialogs::choose_app(
+                    &ctx2,
+                    &installed,
+                    deepwork_core::model::AppMode::Block,
+                    |_| {},
+                );
             }
             (Ok("lists"), Some(b)) => {
                 crate::dialogs::choose_lists(&ctx2, b.config.lists.clone(), vec![], |_| {})

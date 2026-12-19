@@ -114,3 +114,20 @@ fn status_request_is_backwards_compatible() {
     assert_eq!(legacy_status.blocks[0].effective_website_count, 0);
     assert_eq!(legacy_status.blocks[0].effective_app_count, 0);
 }
+
+#[test]
+fn compares_semantic_versions_numerically() {
+    use std::cmp::Ordering;
+
+    assert_eq!(compare_versions("0.3.0", "0.3.0"), Some(Ordering::Equal));
+    assert_eq!(compare_versions("0.2.9", "0.10.0"), Some(Ordering::Less));
+    assert_eq!(
+        compare_versions("1.0.0", "0.99.99"),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(compare_versions("0.3.1", "0.3.0"), Some(Ordering::Greater));
+    assert_eq!(compare_versions("0.3.0", "dev"), None);
+    assert_eq!(compare_versions("0.3", "0.3.0"), None);
+    assert_eq!(compare_versions("0.3.0.1", "0.3.0"), None);
+    assert_eq!(compare_versions("", "0.3.0"), None);
+}

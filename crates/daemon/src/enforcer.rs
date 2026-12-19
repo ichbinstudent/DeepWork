@@ -373,6 +373,14 @@ impl Enforcer {
             .unwrap_or_default()
     }
 
+    pub fn drain_blocked_websites(&mut self) -> std::collections::BTreeMap<String, u32> {
+        self.platform
+            .net
+            .as_mut()
+            .map(|n| n.drain_blocked_websites())
+            .unwrap_or_default()
+    }
+
     pub fn hardcore_status(&self) -> HardcoreStatus {
         HardcoreStatus {
             until: self.hardcore_until,

@@ -243,3 +243,75 @@ fn focus_page_omits_hero_dropdown_and_activates_running_rows() {
         assert_eq!(ctx.current_page(), "focus");
     });
 }
+
+#[test]
+fn offline_presentation_tailors_copy_and_command_visibility() {
+    let not_running = offline_presentation(Some(&ClientError::ServiceNotRunning));
+    assert_eq!(not_running.command, Some(START_SERVICE));
+    assert_eq!(not_running.icon, "dw-shield-symbolic");
+    assert!(not_running.title.contains("isn't running"));
+
+    let perm = offline_presentation(Some(&ClientError::PermissionDenied));
+    assert_eq!(perm.command, Some(PERMISSION_CMD));
+    assert_eq!(perm.icon, "changes-prevent-symbolic");
+    assert!(perm.title.contains("denied"));
+    assert!(perm.description.contains("permission"));
+
+    let spoofed = offline_presentation(Some(&ClientError::SpoofedService));
+    assert_eq!(spoofed.command, None);
+    assert_eq!(spoofed.icon, "dialog-warning-symbolic");
+    assert!(spoofed.title.contains("Security warning"));
+    assert!(spoofed.description.contains("Restart the computer"));
+
+    let proto = offline_presentation(Some(&ClientError::Protocol("bad <json> & eof".into())));
+    assert_eq!(proto.command, None);
+    assert_eq!(proto.icon, "dialog-error-symbolic");
+    assert!(proto.description.contains("&lt;json&gt; &amp; eof"));
+    assert!(proto.description.contains("Restart or update"));
+
+    let unavail = offline_presentation(Some(&ClientError::Unavailable("timed out".into())));
+    assert_eq!(unavail.command, None);
+    assert!(unavail.description.contains("timed out"));
+
+    let states: std::collections::BTreeSet<&str> = [
+        not_running.alert_state,
+        perm.alert_state,
+        spoofed.alert_state,
+        proto.alert_state,
+        unavail.alert_state,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(states.len(), 5);
+}
+
+#[test]
+fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
+    // Equal versions -> no banner.
+    assert_eq!(version_mismatch_banner("0.4.0", "0.4.0"), None);
+    // Empty service version -> no banner.
+    assert_eq!(version_mismatch_banner("0.4.0", ""), None);
+
+    // App older than service -> reopen app guidance with Quit button.
+    let app_older = version_mismatch_banner("0.3.0", "0.10.0").expect("app older banner");
+    assert!(app_older.show_quit_button);
+    assert!(app_older.title.contains("Quit and reopen the app"));
+
+    // Service older than app -> update/restart service guidance without Quit button.
+    let svc_older = version_mismatch_banner("0.10.0", "0.3.0").expect("service older banner");
+    assert!(!svc_older.show_quit_button);
+    assert!(
+        svc_older
+            .title
+            .contains("Update or restart the DeepWork service")
+    );
+
+    // Unparseable version -> neutral guidance without Quit button.
+    let unknown = version_mismatch_banner("0.4.0", "dev-build").expect("unparseable banner");
+    assert!(!unknown.show_quit_button);
+    assert!(
+        unknown
+            .title
+            .contains("Restart or update both the app and the service")
+    );
+}

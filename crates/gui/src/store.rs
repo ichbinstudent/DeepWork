@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gtk::glib;
 
-use deepwork_core::client::{Client, ClientError};
+use deepwork_core::client::{self, Client, ClientError};
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
 
@@ -20,7 +20,7 @@ pub struct Store {
     worker: async_channel::Sender<WorkerJob>,
     status: RefCell<Option<Rc<Status>>>,
     stats: RefCell<Stats>,
-    error: RefCell<Option<String>>,
+    error: RefCell<Option<ClientError>>,
     /// Always-active callbacks (e.g. system tray icon).
     listeners: RefCell<Vec<Box<dyn Fn()>>>,
     /// Window and page callbacks, skipped while the main window is hidden.
@@ -39,7 +39,7 @@ pub struct Store {
 
 /// What the background poller brings back.
 enum Polled {
-    Status(u64, Result<Status, ClientError>),
+    Status(u64, Box<Result<Status, ClientError>>),
     Events(Vec<Event>),
     Stats(Stats),
 }
@@ -75,6 +75,10 @@ impl Store {
 
     pub fn status(&self) -> Option<Rc<Status>> {
         self.status.borrow().clone()
+    }
+
+    pub fn error(&self) -> Option<ClientError> {
+        self.error.borrow().clone()
     }
 
     /// What the service supports on this OS. Until it has answered (or if
@@ -178,7 +182,7 @@ impl Store {
             // Invalidate any background poll that started while `op` was running.
             let worker_gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
             let status = match &result {
-                Err(ClientError::Unavailable(e)) => Err(ClientError::Unavailable(e.clone())),
+                Err(e) if e.is_connection_error() => Err(e.clone()),
                 _ => {
                     let known = known_config_version.load(Ordering::SeqCst);
                     let req_ver = (known != 0).then_some(known);
@@ -215,7 +219,10 @@ impl Store {
                 let generation = generation.load(Ordering::SeqCst);
                 let known = known_config_version.load(Ordering::SeqCst);
                 let req_ver = (known != 0).then_some(known);
-                let mut out = vec![Polled::Status(generation, client.status_since(req_ver))];
+                let mut out = vec![Polled::Status(
+                    generation,
+                    Box::new(client.status_since(req_ver)),
+                )];
                 if tick % 2 == 0
                     && let Ok(events) = client.events(since.unwrap_or(0))
                 {
@@ -244,7 +251,7 @@ impl Store {
                 match msg {
                     Polled::Status(generation, r) => {
                         if generation == store.generation.load(Ordering::SeqCst) {
-                            store.apply_status(generation, r);
+                            store.apply_status(generation, *r);
                         }
                     }
                     Polled::Events(events) => on_events(events),
@@ -277,9 +284,9 @@ impl Store {
                             return;
                         }
                         self.status.replace(None);
-                        self.error.replace(Some(
+                        self.error.replace(Some(ClientError::Protocol(
                             "Received slim status for unknown config version".into(),
-                        ));
+                        )));
                         self.notify_listeners();
                         return;
                     }
@@ -293,10 +300,7 @@ impl Store {
             Err(e) => {
                 self.known_config_version.store(0, Ordering::SeqCst);
                 self.status.replace(None);
-                self.error.replace(Some(match e {
-                    ClientError::Unavailable(m) => m,
-                    other => other.to_string(),
-                }));
+                self.error.replace(Some(e));
             }
         }
         self.notify_listeners();
@@ -388,25 +392,54 @@ impl Store {
     }
 
     pub fn refresh_stats(self: &Rc<Self>) {
-        self.refresh_stats_then(|| {});
+        self.refresh_stats_then(|_| {});
     }
 
-    pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce() + 'static) {
+    pub fn fetch_stats(
+        self: &Rc<Self>,
+        days: u32,
+        on_done: impl FnOnce(Result<Stats, ClientError>) + 'static,
+    ) {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {
-            let stats = client.stats(60);
-            let _ = tx.send_blocking(stats);
+            let _ = tx.send_blocking(client.stats(days));
         }));
+        glib::spawn_future_local(async move {
+            if let Ok(stats) = rx.recv().await {
+                on_done(stats);
+            }
+        });
+    }
+
+    pub fn refresh_stats_then(self: &Rc<Self>, on_done: impl FnOnce(client::Result<()>) + 'static) {
+        let (tx, rx) = async_channel::bounded(1);
+        if self
+            .worker
+            .send_blocking(Box::new(move |client| {
+                let stats = client.stats(60);
+                let _ = tx.send_blocking(stats);
+            }))
+            .is_err()
+        {
+            on_done(Err(ClientError::Unavailable(
+                "background worker stopped".into(),
+            )));
+            return;
+        }
         let store = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            if let Ok(stats) = rx.recv().await
-                && let Some(store) = store.upgrade()
-            {
-                if let Ok(s) = stats {
-                    store.stats.replace(s);
-                    store.notify_listeners();
+            match rx.recv().await {
+                Ok(Ok(s)) => {
+                    if let Some(store) = store.upgrade() {
+                        store.stats.replace(s);
+                        store.notify_listeners();
+                    }
+                    on_done(Ok(()));
                 }
-                on_done();
+                Ok(Err(e)) => on_done(Err(e)),
+                Err(_) => on_done(Err(ClientError::Unavailable(
+                    "statistics refresh cancelled".into(),
+                ))),
             }
         });
     }

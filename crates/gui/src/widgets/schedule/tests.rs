@@ -151,3 +151,48 @@ fn slot_descriptions_include_day_time_state_and_lock() {
         "Weekly schedule: Mon 09:00–17:00"
     );
 }
+
+#[test]
+fn cell_at_in_grid_returns_none_outside_grid_cells() {
+    let m = GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0);
+    let total_w = 520.0;
+    let cw = m.cell_width(total_w);
+    // In day label margin
+    assert_eq!(m.cell_at_in_grid(total_w, m.left - 2.0, m.top + 5.0), None);
+    // Above hour header
+    assert_eq!(m.cell_at_in_grid(total_w, m.left + cw, m.top - 2.0), None);
+    // Below Sunday row
+    let bottom = m.top + 7.0 * (m.row_h + m.gap);
+    assert_eq!(m.cell_at_in_grid(total_w, m.left + cw, bottom + 2.0), None);
+    // Valid cell (Wed 09:00)
+    assert_eq!(
+        m.cell_at_in_grid(
+            total_w,
+            m.left + 18.5 * cw,
+            m.top + 2.0 * (m.row_h + m.gap) + m.row_h / 2.0
+        ),
+        Some((2, 18))
+    );
+}
+
+#[test]
+fn hover_and_drag_readouts_format_days_times_and_mode() {
+    assert_eq!(format_hover_readout((2, 18)), "Wed 09:00–09:30");
+    assert_eq!(format_hover_readout((6, 47)), "Sun 23:30–24:00");
+
+    // Single-day paint drag
+    assert_eq!(
+        format_drag_readout((0, 18), (0, 22), true),
+        "Paint: Mon 09:00–11:30"
+    );
+    // Multi-day erase drag in reverse direction
+    assert_eq!(
+        format_drag_readout((4, 33), (2, 18), false),
+        "Erase: Wed–Fri 09:00–17:00"
+    );
+    // Single-cell drag
+    assert_eq!(
+        format_drag_readout((1, 20), (1, 20), true),
+        "Paint: Tue 10:00–10:30"
+    );
+}
