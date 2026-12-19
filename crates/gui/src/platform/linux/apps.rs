@@ -6,23 +6,21 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 
 use adw::prelude::*;
 use deepwork_core::model::{is_protected_process, verify_linux_allow_path};
 use deepwork_core::procinfo::app_id_from_cgroup;
 use gtk::gio;
 
-use crate::apps::AppEntry;
+use crate::apps::{AppEntry, LazyIcon};
+#[cfg(test)]
+use crate::platform::app_cache::AppCache as GenericAppCache;
+use crate::platform::app_cache::SyncedAppCache;
 use crate::platform::gio_apps::{self, CachedApp};
 
 #[cfg(test)]
 mod tests;
-
-/// How long cached installed-app entries stay fresh before a background
-/// refresh is triggered on the next read.
-const CACHE_TTL: Duration = Duration::from_secs(30);
 
 pub type InstalledSnapshot = Vec<CachedApp>;
 pub type RunningSnapshot = Vec<RunningProcess>;
@@ -35,59 +33,13 @@ pub struct RunningProcess {
     pub allow_path: Option<String>,
 }
 
-struct AppCache {
-    entries: Option<Vec<CachedApp>>,
-    updated_at: Option<Instant>,
-    refreshing: bool,
-}
+#[cfg(test)]
+type AppCache = GenericAppCache<CachedApp>;
 
-impl AppCache {
-    const fn new() -> Self {
-        Self {
-            entries: None,
-            updated_at: None,
-            refreshing: false,
-        }
-    }
+static APPS: OnceLock<SyncedAppCache<CachedApp>> = OnceLock::new();
 
-    fn is_cached(&self) -> bool {
-        self.entries.is_some()
-    }
-
-    fn is_fresh(&self, now: Instant, ttl: Duration) -> bool {
-        self.entries.is_some()
-            && self
-                .updated_at
-                .is_some_and(|t| now.saturating_duration_since(t) < ttl)
-    }
-
-    fn get_cached(&self, now: Instant, ttl: Duration) -> Option<(Vec<CachedApp>, bool)> {
-        let entries = self.entries.as_ref()?;
-        let stale = !self.is_fresh(now, ttl);
-        Some((entries.clone(), stale))
-    }
-
-    fn store(&mut self, entries: Vec<CachedApp>, now: Instant) {
-        self.entries = Some(entries);
-        self.updated_at = Some(now);
-        self.refreshing = false;
-    }
-
-    /// Begin a background refresh if one is not already running and the cache
-    /// is empty or stale. Returns `true` if the caller should spawn the worker.
-    fn begin_refresh(&mut self, now: Instant, ttl: Duration) -> bool {
-        if self.refreshing || self.is_fresh(now, ttl) {
-            return false;
-        }
-        self.refreshing = true;
-        true
-    }
-}
-
-static APPS: OnceLock<Mutex<AppCache>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<AppCache> {
-    APPS.get_or_init(|| Mutex::new(AppCache::new()))
+fn cache() -> &'static SyncedAppCache<CachedApp> {
+    APPS.get_or_init(SyncedAppCache::new)
 }
 
 fn scan_installed_uncached() -> Vec<CachedApp> {
@@ -96,46 +48,24 @@ fn scan_installed_uncached() -> Vec<CachedApp> {
 
 /// Start reading the installed apps on a background thread.
 pub fn preload() {
-    let should_spawn = {
-        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.begin_refresh(Instant::now(), CACHE_TTL)
-    };
-    if !should_spawn {
-        return;
-    }
-    std::thread::spawn(|| {
-        let apps = scan_installed_uncached();
-        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.store(apps, Instant::now());
-    });
+    cache().preload(scan_installed_uncached);
 }
 
 /// Whether the installed-apps cache has been populated at least once.
 pub fn is_cached() -> bool {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_cached()
+    cache().is_cached()
+}
+
+/// Return cached installed apps without blocking if already populated
+/// (triggering a guarded background refresh if stale), or `None` when cold.
+pub fn cached_installed() -> Option<InstalledSnapshot> {
+    cache().cached_installed(preload)
 }
 
 /// Return cached installed apps (triggering a background refresh if stale),
 /// or scan once and populate the cache if it is still empty.
 pub fn scan_installed() -> InstalledSnapshot {
-    let now = Instant::now();
-    let cached = {
-        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.get_cached(now, CACHE_TTL)
-    };
-    if let Some((entries, stale)) = cached {
-        if stale {
-            preload();
-        }
-        return entries;
-    }
-    let entries = scan_installed_uncached();
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.store(entries.clone(), Instant::now());
-    entries
+    cache().scan_installed(scan_installed_uncached, preload)
 }
 
 pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {
@@ -270,7 +200,7 @@ pub fn resolve_running(scanned: RunningSnapshot, installed: &[AppEntry]) -> Vec<
                 }
                 None => AppEntry {
                     name: proc.comm.clone(),
-                    icon: None,
+                    icon: LazyIcon::none(),
                     rules: vec![proc.comm.clone()],
                     allow_path: proc.allow_path,
                     detail: format!("process “{}”", proc.comm),

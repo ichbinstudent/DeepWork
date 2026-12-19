@@ -28,7 +28,7 @@ mod draft;
 
 use blocking_rules::{
     build_app_group, build_website_group, commit_pending_app, commit_pending_exception,
-    commit_pending_site,
+    commit_pending_site, render_apps,
 };
 use draft::{BlockDraft, RangeLockState, per_day_schedule_ranges};
 
@@ -142,7 +142,7 @@ struct Editor {
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
     add_lists: gtk::Button,
-    installed: Vec<AppEntry>,
+    installed: RefCell<Vec<AppEntry>>,
     discard_dialog_open: Cell<bool>,
 }
 
@@ -252,7 +252,7 @@ fn render_lists(ed: &Rc<Editor>) {
                     .build();
                 row.add_row(&r);
             }
-            let names = list_app_names_for(l, lists::TargetOs::current(), &ed.installed);
+            let names = list_app_names_for(l, lists::TargetOs::current(), &ed.installed.borrow());
             if !names.is_empty() {
                 let r = adw::ActionRow::builder()
                     .title("Applications")
@@ -312,8 +312,28 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
     }
 }
 
+fn attach_async_app_refresh(
+    page: &adw::NavigationPage,
+    ed: &Rc<Editor>,
+    rx: async_channel::Receiver<apps::InstalledSnapshot>,
+) {
+    let page_weak = page.downgrade();
+    let ed_weak = Rc::downgrade(ed);
+    glib::spawn_future_local(async move {
+        let Ok(scanned) = rx.recv().await else {
+            return;
+        };
+        let (Some(_page), Some(ed)) = (page_weak.upgrade(), ed_weak.upgrade()) else {
+            return;
+        };
+        *ed.installed.borrow_mut() = apps::resolve_installed(scanned);
+        render_apps(&ed);
+        render_lists(&ed);
+    });
+}
+
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()));
+    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()), None);
 }
 
 #[cfg(test)]
@@ -322,7 +342,22 @@ pub(crate) fn open_with_return(
     existing: Option<&BlockStatus>,
     return_page: Option<String>,
 ) {
-    open_with_draft_and_return(ctx, existing, None, return_page);
+    open_with_draft_and_return(ctx, existing, None, return_page, None);
+}
+
+#[cfg(test)]
+pub(crate) fn open_with_pending_apps(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    pending_apps: async_channel::Receiver<apps::InstalledSnapshot>,
+) {
+    open_with_draft_and_return(
+        ctx,
+        existing,
+        None,
+        Some(ctx.current_page()),
+        Some(pending_apps),
+    );
 }
 
 fn open_with_draft_and_return(
@@ -330,6 +365,7 @@ fn open_with_draft_and_return(
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
     let cfg = preserved
@@ -363,6 +399,16 @@ fn open_with_draft_and_return(
     let site_error = FormError::new(&add_site);
     let exception_error = FormError::new(&add_exception);
     let app_error = FormError::new(&add_app);
+    let (initial_installed, needs_app_scan) = if pending_apps.is_some() {
+        (Vec::new(), false)
+    } else {
+        let cached_apps = apps::cached_installed();
+        let needs_scan = cached_apps.is_none();
+        (
+            cached_apps.map(apps::resolve_installed).unwrap_or_default(),
+            needs_scan,
+        )
+    };
     let ed = Rc::new(Editor {
         ctx: ctx.clone(),
         id: existing.map(|b| b.id.clone()),
@@ -421,7 +467,7 @@ fn open_with_draft_and_return(
                     .build(),
             )
             .build(),
-        installed: apps::installed(),
+        installed: RefCell::new(initial_installed),
         discard_dialog_open: Cell::new(false),
     });
     // Features the service can't provide on this OS.
@@ -490,7 +536,13 @@ fn open_with_draft_and_return(
                 let return_page = ctx2.take_editor_return_page();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
-                    open_with_draft_and_return(&ctx2, Some(&fresh), Some(preserved), return_page);
+                    open_with_draft_and_return(
+                        &ctx2,
+                        Some(&fresh),
+                        Some(preserved),
+                        return_page,
+                        None,
+                    );
                 } else if let Some(target) = return_page
                     && target != ctx2.current_page()
                 {
@@ -1531,6 +1583,16 @@ fn open_with_draft_and_return(
     ctx.set_editor_return_page(return_page);
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
+
+    if let Some(rx) = pending_apps {
+        attach_async_app_refresh(&page, &ed, rx);
+    } else if needs_app_scan {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(apps::scan_installed());
+        });
+        attach_async_app_refresh(&page, &ed, rx);
+    }
 }
 
 #[cfg(test)]
@@ -1614,7 +1676,7 @@ mod tests {
 
         let installed = vec![AppEntry {
             name: "Tokodon (Custom)".into(),
-            icon: None,
+            icon: apps::LazyIcon::none(),
             rules: vec!["org.kde.tokodon".into(), "tokodon".into()],
             allow_path: None,
             detail: "org.kde.tokodon".into(),

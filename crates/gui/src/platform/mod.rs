@@ -9,6 +9,8 @@
 //! Features the service can't provide on an OS are reported in
 //! `Status::capabilities`; pages hide or disable them.
 
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) mod app_cache;
 #[cfg(not(windows))]
 pub(crate) mod gio_apps;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))] // no tray there

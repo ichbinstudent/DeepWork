@@ -15,6 +15,10 @@ pub fn is_cached() -> bool {
     true
 }
 
+pub fn cached_installed() -> Option<InstalledSnapshot> {
+    None
+}
+
 pub fn scan_installed() -> InstalledSnapshot {
     gio_apps::installed_raw(rules_for)
 }

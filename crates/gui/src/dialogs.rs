@@ -1442,8 +1442,8 @@ fn app_list(
             .subtitle(subtitle)
             .activatable(compatible)
             .build();
-        let img = match &e.icon {
-            Some(icon) => gtk::Image::from_gicon(icon),
+        let img = match e.icon() {
+            Some(icon) => gtk::Image::from_gicon(&icon),
             None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
         };
         img.set_pixel_size(32);
