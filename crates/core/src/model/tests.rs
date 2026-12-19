@@ -1064,3 +1064,47 @@ fn warning_minutes_validation_parsing_and_serde() {
     };
     assert!(settings_weakening(&old, &new).is_empty());
 }
+
+#[test]
+fn upgrading_from_no_lock_is_not_weakening() {
+    let old = validate_config(BlockConfig {
+        websites: vec!["example.com".into()],
+        lock: LockKind::None,
+        random_length: 40,
+        cooldown_minutes: 30,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for lock in [
+        LockKind::Random,
+        LockKind::Password,
+        LockKind::Cooldown,
+        LockKind::Restart,
+        LockKind::Strict,
+        LockKind::Hardcore,
+    ] {
+        let mut upgraded = old.clone();
+        upgraded.lock = lock;
+        if lock == LockKind::Random {
+            upgraded.random_length = 12;
+        }
+        if lock == LockKind::Cooldown {
+            upgraded.cooldown_minutes = MIN_COOLDOWN_MINUTES;
+        }
+        let upgraded = validate_config(upgraded).unwrap();
+        assert!(
+            weakening_reasons(&old, &upgraded, lock == LockKind::Password).is_empty(),
+            "upgrading from None to {lock:?} should not be weakening"
+        );
+    }
+
+    // Upgrading the lock while also removing a website is still weakening.
+    let mut mixed = old.clone();
+    mixed.lock = LockKind::Hardcore;
+    mixed.websites.clear();
+    assert_eq!(
+        weakening_reasons(&old, &mixed, false),
+        vec!["remove websites"]
+    );
+}

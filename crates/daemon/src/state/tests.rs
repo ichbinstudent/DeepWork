@@ -4941,3 +4941,271 @@ fn website_allowlist_capability_is_enforced() {
     assert!(!resp.ok);
     assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn weakening_active_unlocked_block_requires_exit_cooldown() {
+    let cfg = BlockConfig {
+        name: "Focus".into(),
+        websites: vec!["example.com".into(), "news.ycombinator.com".into()],
+        apps: vec!["steam".into()],
+        lists: vec!["social".into()],
+        schedule: vec![[0, WEEK_MINUTES]],
+        schedule_enabled: true,
+        lock: LockKind::None,
+        ..Default::default()
+    };
+    let (mut d, id) = daemon_with(cfg, None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // Removing websites requires exit cooldown, does not mutate config before expiry,
+    // does not reset the deadline on early retry, and respects CancelExit.
+    let mut now = T + 5.0;
+    let mut drop_site = d.p.blocks[0].config.clone();
+    drop_site.websites.retain(|w| w != "example.com");
+    let r1 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site.clone(),
+            password: None,
+        },
+        now,
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.error_code, Some(ErrorCode::Cooldown));
+    assert!(
+        d.p.blocks[0]
+            .config
+            .websites
+            .contains(&"example.com".to_string())
+    );
+    let expected_until = now + EXIT_COOLDOWN_SECONDS;
+    assert_eq!(d.status(now).blocks[0].exit_cooldown_until, expected_until);
+
+    let r2 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site.clone(),
+            password: None,
+        },
+        now + 10.0,
+    );
+    assert!(!r2.ok);
+    assert_eq!(r2.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.status(now + 10.0).blocks[0].exit_cooldown_until,
+        expected_until
+    );
+
+    assert!(
+        d.handle(Request::CancelExit { id: id.clone() }, now + 15.0)
+            .ok
+    );
+    assert_eq!(d.status(now + 15.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Fresh attempt after cancel starts a new cooldown and succeeds after EXIT_COOLDOWN_SECONDS.
+    now = expected_until + 1.0;
+    let r3 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site.clone(),
+            password: None,
+        },
+        now,
+    );
+    assert_eq!(r3.error_code, Some(ErrorCode::Cooldown));
+    now += EXIT_COOLDOWN_SECONDS;
+    let r4 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site,
+            password: None,
+        },
+        now,
+    );
+    assert!(r4.ok, "{:?}", r4.error);
+    assert!(
+        !d.p.blocks[0]
+            .config
+            .websites
+            .contains(&"example.com".to_string())
+    );
+
+    // Removing apps, filter lists, schedule coverage, or adding breaks/allowance
+    // each require the exit cooldown before applying.
+    let mut drop_app = d.p.blocks[0].config.clone();
+    drop_app.apps.clear();
+    let mut drop_list = drop_app.clone();
+    drop_list.lists.clear();
+    let mut drop_sched = drop_list.clone();
+    drop_sched.schedule_enabled = false;
+    let mut add_breaks = drop_sched.clone();
+    add_breaks.break_every = 25;
+    add_breaks.break_length = 5;
+    let mut add_allowance = add_breaks.clone();
+    add_allowance.allowance_minutes = 15;
+
+    for next in [drop_app, drop_list, drop_sched, add_breaks, add_allowance] {
+        now += 10.0;
+        let refused = d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: next.clone(),
+                password: None,
+            },
+            now,
+        );
+        assert!(!refused.ok);
+        assert_eq!(refused.error_code, Some(ErrorCode::Cooldown));
+
+        now += EXIT_COOLDOWN_SECONDS;
+        let allowed = d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: next,
+                password: None,
+            },
+            now,
+        );
+        assert!(allowed.ok, "{:?}", allowed.error);
+    }
+
+    assert!(d.p.blocks[0].config.apps.is_empty());
+    assert!(d.p.blocks[0].config.lists.is_empty());
+    assert!(!d.p.blocks[0].config.schedule_enabled);
+    assert_eq!(d.p.blocks[0].config.break_every, 25);
+    assert_eq!(d.p.blocks[0].config.break_length, 5);
+    assert_eq!(d.p.blocks[0].config.allowance_minutes, 15);
+}
+
+#[test]
+fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Unlocked".into(),
+            websites: vec!["example.com".into()],
+            apps: vec!["steam".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+
+    // Inactive unlocked block can be weakened immediately without cooldown.
+    let mut inactive_weak = d.p.blocks[0].config.clone();
+    inactive_weak.apps.clear();
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: inactive_weak,
+                password: None,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(d.p.blocks[0].config.apps.is_empty());
+
+    // Start the block.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+
+    // Cosmetic edits and adding websites/apps succeed immediately without cooldown.
+    let mut stronger = d.p.blocks[0].config.clone();
+    stronger.name = "Renamed".into();
+    stronger.websites.push("reddit.com".into());
+    stronger.apps.push("discord".into());
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: stronger,
+            password: None,
+        },
+        T + 2.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.status(T + 2.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Upgrading lock while also removing a website still requires exit cooldown.
+    let mut mixed = d.p.blocks[0].config.clone();
+    mixed.lock = LockKind::Hardcore;
+    mixed.websites.retain(|w| w != "example.com");
+    let r_mixed = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: mixed,
+            password: None,
+        },
+        T + 3.0,
+    );
+    assert!(!r_mixed.ok);
+    assert_eq!(r_mixed.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::None);
+
+    // Pure lock upgrade from LockKind::None to LockKind::Hardcore succeeds immediately
+    // and clears any pending unlocked exit cooldown.
+    let mut hardcore = d.p.blocks[0].config.clone();
+    hardcore.lock = LockKind::Hardcore;
+    let r_hc = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: hardcore,
+            password: None,
+        },
+        T + 4.0,
+    );
+    assert!(r_hc.ok, "{:?}", r_hc.error);
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::Hardcore);
+    assert_eq!(d.status(T + 4.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Upgrading LockKind::None to LockKind::Random with a shorter random_length also succeeds immediately.
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            name: "ToRandom".into(),
+            websites: vec!["example.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 30,
+            },
+            T
+        )
+        .ok
+    );
+    let mut to_random = d2.p.blocks[0].config.clone();
+    to_random.lock = LockKind::Random;
+    to_random.random_length = 12;
+    let r_rand = d2.handle(
+        Request::UpdateBlock {
+            id: id2,
+            config: to_random,
+            password: None,
+        },
+        T + 1.0,
+    );
+    assert!(r_rand.ok, "{:?}", r_rand.error);
+    assert_eq!(d2.p.blocks[0].config.lock, LockKind::Random);
+}
