@@ -34,6 +34,8 @@ pub struct Ctx {
     /// Fires when the window gets narrow, so pages can adapt.
     pub narrow: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
+    current_page: RefCell<String>,
+    editor_return_page: RefCell<Option<String>>,
     announcer: RefCell<Announcer>,
     editor_guards: RefCell<Vec<EditorGuard>>,
 }
@@ -123,6 +125,21 @@ impl Ctx {
         if let Some(f) = self.go_to.borrow().as_ref() {
             f(page);
         }
+    }
+
+    /// Name of the currently active sidebar page.
+    pub fn current_page(&self) -> String {
+        self.current_page.borrow().clone()
+    }
+
+    /// Record the sidebar page to return to when the block editor closes.
+    pub fn set_editor_return_page(&self, page: Option<String>) {
+        *self.editor_return_page.borrow_mut() = page;
+    }
+
+    /// Take and clear the recorded editor return page.
+    pub fn take_editor_return_page(&self) -> Option<String> {
+        self.editor_return_page.borrow_mut().take()
     }
 
     /// Register a dirty-state guard for an open editor page.
@@ -243,6 +260,7 @@ fn navigate_to(
     content: &adw::NavigationPage,
     split: &adw::NavigationSplitView,
     store: &Store,
+    current_page: &RefCell<String>,
     name: &str,
 ) {
     let caps = store.capabilities();
@@ -252,7 +270,7 @@ fn navigate_to(
     let mut i = 0;
     while let Some(row) = list.row_at_index(i) {
         if row.widget_name() == item.name {
-            if row.is_visible() {
+            if row.get_visible() {
                 target_row = Some(row);
             } else {
                 item = &NAV[0];
@@ -271,6 +289,7 @@ fn navigate_to(
             j += 1;
         }
     }
+    *current_page.borrow_mut() = item.name.to_string();
     if let Some(row) = target_row {
         list.select_row(Some(&row));
     }
@@ -614,6 +633,8 @@ pub fn build(
         blocks_nav: adw::NavigationView::new(),
         narrow: narrow.clone(),
         go_to: RefCell::new(None),
+        current_page: RefCell::new(NAV[0].name.to_string()),
+        editor_return_page: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
         editor_guards: RefCell::new(Vec::new()),
     });
@@ -622,6 +643,18 @@ pub fn build(
         ctx.blocks_nav.connect_popped(move |_, popped| {
             if let Some(ctx) = ctx_pop.upgrade() {
                 ctx.editor_guards.borrow_mut().retain(|g| g.page != *popped);
+            }
+        });
+    }
+
+    {
+        let ctx_pop = ctx.clone();
+        ctx.blocks_nav.connect_popped(move |nav, _| {
+            if nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list")
+                && let Some(target) = ctx_pop.take_editor_return_page()
+                && target != ctx_pop.current_page()
+            {
+                ctx_pop.go(&target);
             }
         });
     }
@@ -699,6 +732,7 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
+        let ctx = ctx.clone();
         let store = store.clone();
         list.connect_row_activated(move |list, row| {
             navigate_to(
@@ -707,6 +741,7 @@ pub fn build(
                 &content,
                 &split,
                 &store,
+                &ctx.current_page,
                 row.widget_name().as_str(),
             );
         });
@@ -716,12 +751,29 @@ pub fn build(
         let stack = stack.clone();
         let content = content.clone();
         let split = split.clone();
+        let ctx_nav = ctx.clone();
         let store = store.clone();
         *ctx.go_to.borrow_mut() = Some(Box::new(move |name: &str| {
-            navigate_to(&list, &stack, &content, &split, &store, name);
+            navigate_to(
+                &list,
+                &stack,
+                &content,
+                &split,
+                &store,
+                &ctx_nav.current_page,
+                name,
+            );
         }));
     }
-    navigate_to(&list, &stack, &content, &split, &store, NAV[0].name);
+    navigate_to(
+        &list,
+        &stack,
+        &content,
+        &split,
+        &store,
+        &ctx.current_page,
+        NAV[0].name,
+    );
 
     // ---------------------------------------------------------------- shortcuts
     let mut actions = Vec::with_capacity(NAV.len() + 1);
@@ -832,7 +884,15 @@ pub fn build(
                 if let Some(current) = stack.visible_child_name()
                     && !page_visible(current.as_str(), &caps, Some(&s))
                 {
-                    navigate_to(&list, &stack, &content, &split, &store, NAV[0].name);
+                    navigate_to(
+                        &list,
+                        &stack,
+                        &content,
+                        &split,
+                        &store,
+                        &ctx.current_page,
+                        NAV[0].name,
+                    );
                 }
                 let banner = version_mismatch_banner(deepwork_core::VERSION, &s.version);
                 if let Some(banner) = &banner {
@@ -1064,181 +1124,4 @@ fn measure_frames(window: &adw::ApplicationWindow) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use deepwork_core::protocol::HardcoreStatus;
-
-    fn windows_caps() -> Capabilities {
-        Capabilities {
-            os: "Windows".into(),
-            websites: true,
-            website_allowlist: true,
-            browser_policies: true,
-            apps: true,
-            app_allowlist: true,
-            encrypted_dns: false,
-            https_filter: false,
-            tunnels: false,
-            freeze: false,
-            restart_lock: true,
-            hardcore: false,
-        }
-    }
-
-    fn status_with_hardcore(now: f64, until: f64) -> Status {
-        Status {
-            now,
-            hardcore: HardcoreStatus {
-                until,
-                warnings: vec![],
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
-        let caps = windows_caps();
-        let s = status_with_hardcore(1000.0, 0.0);
-
-        assert!(page_visible("focus", &caps, Some(&s)));
-        assert!(page_visible("blocks", &caps, Some(&s)));
-        assert!(page_visible("stats", &caps, Some(&s)));
-        assert!(!page_visible("freeze", &caps, Some(&s)));
-        assert!(!page_visible("settings", &caps, Some(&s)));
-
-        assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
-        assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "focus");
-        assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "blocks");
-        assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
-    }
-
-    #[test]
-    fn settings_visible_when_any_interactive_or_active_section_exists() {
-        let s_idle = status_with_hardcore(1000.0, 0.0);
-
-        // Windows with encrypted_dns enabled.
-        let mut caps = windows_caps();
-        caps.encrypted_dns = true;
-        assert!(page_visible("settings", &caps, Some(&s_idle)));
-        assert_eq!(
-            resolve_page("settings", &caps, Some(&s_idle)).name,
-            "settings"
-        );
-
-        // Windows with https_filter enabled.
-        let mut caps = windows_caps();
-        caps.https_filter = true;
-        assert!(page_visible("settings", &caps, Some(&s_idle)));
-        assert_eq!(
-            resolve_page("settings", &caps, Some(&s_idle)).name,
-            "settings"
-        );
-
-        // Windows with active hardcore mode.
-        let caps = windows_caps();
-        let s_hc = status_with_hardcore(1000.0, 2000.0);
-        assert!(page_visible("settings", &caps, Some(&s_hc)));
-        assert_eq!(
-            resolve_page("settings", &caps, Some(&s_hc)).name,
-            "settings"
-        );
-
-        // Linux even without encrypted_dns / https_filter (e.g. missing nftables).
-        let linux_no_nft = Capabilities {
-            os: "Linux".into(),
-            freeze: true,
-            ..Default::default()
-        };
-        assert!(page_visible("settings", &linux_no_nft, Some(&s_idle)));
-        assert!(page_visible("freeze", &linux_no_nft, Some(&s_idle)));
-    }
-
-    #[test]
-    fn linux_and_legacy_daemons_keep_freeze_and_settings_visible() {
-        let s = status_with_hardcore(1000.0, 0.0);
-        for caps in [Capabilities::all("Linux"), Capabilities::all("")] {
-            assert!(page_visible("freeze", &caps, Some(&s)));
-            assert!(page_visible("settings", &caps, Some(&s)));
-            assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "freeze");
-            assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
-        }
-    }
-
-    #[test]
-    fn platform_limits_are_non_empty() {
-        assert!(!pages::settings::LIMITS.is_empty());
-    }
-
-    #[test]
-    fn offline_presentation_tailors_copy_and_command_visibility() {
-        let not_running = offline_presentation(Some(&ClientError::ServiceNotRunning));
-        assert_eq!(not_running.command, Some(START_SERVICE));
-        assert_eq!(not_running.icon, "dw-shield-symbolic");
-        assert!(not_running.title.contains("isn't running"));
-
-        let perm = offline_presentation(Some(&ClientError::PermissionDenied));
-        assert_eq!(perm.command, Some(PERMISSION_CMD));
-        assert_eq!(perm.icon, "changes-prevent-symbolic");
-        assert!(perm.title.contains("denied"));
-        assert!(perm.description.contains("permission"));
-
-        let spoofed = offline_presentation(Some(&ClientError::SpoofedService));
-        assert_eq!(spoofed.command, None);
-        assert_eq!(spoofed.icon, "dialog-warning-symbolic");
-        assert!(spoofed.title.contains("Security warning"));
-        assert!(spoofed.description.contains("Restart the computer"));
-
-        let proto = offline_presentation(Some(&ClientError::Protocol("bad <json> & eof".into())));
-        assert_eq!(proto.command, None);
-        assert_eq!(proto.icon, "dialog-error-symbolic");
-        assert!(proto.description.contains("&lt;json&gt; &amp; eof"));
-        assert!(proto.description.contains("Restart or update"));
-
-        let unavail = offline_presentation(Some(&ClientError::Unavailable("timed out".into())));
-        assert_eq!(unavail.command, None);
-        assert!(unavail.description.contains("timed out"));
-
-        let states: std::collections::BTreeSet<&str> = [
-            not_running.alert_state,
-            perm.alert_state,
-            spoofed.alert_state,
-            proto.alert_state,
-            unavail.alert_state,
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(states.len(), 5);
-    }
-
-    #[test]
-    fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
-        // Equal versions -> no banner.
-        assert_eq!(version_mismatch_banner("0.4.0", "0.4.0"), None);
-        // Empty service version -> no banner.
-        assert_eq!(version_mismatch_banner("0.4.0", ""), None);
-
-        // App older than service -> reopen app guidance with Quit button.
-        let app_older = version_mismatch_banner("0.3.0", "0.10.0").expect("app older banner");
-        assert!(app_older.show_quit_button);
-        assert!(app_older.title.contains("Quit and reopen the app"));
-
-        // Service older than app -> update/restart service guidance without Quit button.
-        let svc_older = version_mismatch_banner("0.10.0", "0.3.0").expect("service older banner");
-        assert!(!svc_older.show_quit_button);
-        assert!(
-            svc_older
-                .title
-                .contains("Update or restart the DeepWork service")
-        );
-
-        // Unparseable version -> neutral guidance without Quit button.
-        let unknown = version_mismatch_banner("0.4.0", "dev-build").expect("unparseable banner");
-        assert!(!unknown.show_quit_button);
-        assert!(
-            unknown
-                .title
-                .contains("Restart or update both the app and the service")
-        );
-    }
-}
+mod tests;

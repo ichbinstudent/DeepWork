@@ -13,8 +13,8 @@ use crate::dialogs;
 use crate::editor;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
-    pill, plural, rebuild_listbox, set_accessible_name, set_control_name, set_row_key,
-    short_duration, signature, text_button,
+    pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
+    signature, text_button,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -240,7 +240,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     outer.append(&actions);
 
     let row = gtk::ListBoxRow::builder()
-        .activatable(false)
+        .activatable(true)
         .child(&outer)
         .build();
     set_row_key(&row, &b.id);
@@ -308,23 +308,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     info.append(&title);
     info.append(&subtitle);
 
-    let quick = adw::WrapBox::builder()
-        .child_spacing(8)
-        .line_spacing(8)
-        .margin_top(14)
-        .build();
-    let choices = gtk::StringList::new(&[]);
-    let dropdown = gtk::DropDown::builder()
-        .model(&choices)
-        .valign(gtk::Align::Center)
-        .build();
-    set_accessible_name(&dropdown, "Block to start");
-    let start_btn = text_button("Start…", &["pill", "suggested-action"]);
     let create_btn = text_button("Create Your First Block", &["pill", "suggested-action"]);
-    quick.append(&dropdown);
-    quick.append(&start_btn);
-    quick.append(&create_btn);
-    info.append(&quick);
+    create_btn.set_halign(gtk::Align::Start);
+    create_btn.set_margin_top(14);
+    info.append(&create_btn);
     hero.append(&info);
     ctx.narrow.add_setter(
         &hero,
@@ -333,16 +320,6 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     );
     content.append(&hero);
 
-    let choice_ids: Rc<RefCell<Vec<String>>> = Rc::default();
-    {
-        let (ctx, ids, dd) = (ctx.clone(), choice_ids.clone(), dropdown.clone());
-        start_btn.connect_clicked(move |_| {
-            let id = ids.borrow().get(dd.selected() as usize).cloned();
-            if let Some(b) = id.and_then(|id| ctx.store.block(&id)) {
-                dialogs::start(&ctx, &b, None);
-            }
-        });
-    }
     {
         let ctx = ctx.clone();
         create_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -356,6 +333,16 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     running_list.add_css_class("boxed-list");
+    {
+        let ctx = ctx.clone();
+        running_list.connect_row_activated(move |_, row| {
+            if let Some(id) = row_key(row)
+                && let Some(b) = ctx.store.block(&id)
+            {
+                editor::open(&ctx, Some(&b));
+            }
+        });
+    }
     running.add(&running_list);
     content.append(&running);
 
@@ -460,30 +447,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         })
                         .collect();
                 }
-                let selected = choice_ids
-                    .borrow()
-                    .get(dropdown.selected() as usize)
-                    .cloned()
-                    .or_else(crate::prefs::last_block_id);
-                let ids: Vec<String> = idle.iter().map(|b| b.id.clone()).collect();
-                let names: Vec<&str> = idle.iter().map(|b| b.config.name.as_str()).collect();
-                choices.splice(0, choices.n_items(), &names);
-                if !ids.is_empty() {
-                    let pos = selected
-                        .and_then(|id| ids.iter().position(|i| *i == id))
-                        .unwrap_or(0);
-                    dropdown.set_selected(pos as u32);
-                }
-                *choice_ids.borrow_mut() = ids;
-                dropdown.set_visible(!idle.is_empty());
-                start_btn.set_visible(!idle.is_empty());
                 create_btn.set_visible(s.blocks.is_empty());
 
-                let fallbacks: [&gtk::Widget; 3] = [
-                    start_btn.upcast_ref(),
-                    create_btn.upcast_ref(),
-                    new_btn.upcast_ref(),
-                ];
+                let fallbacks: [&gtk::Widget; 2] = [create_btn.upcast_ref(), new_btn.upcast_ref()];
                 live_rows.borrow_mut().clear();
                 rebuild_listbox(&running_list, &fallbacks, |list| {
                     for b in &active {

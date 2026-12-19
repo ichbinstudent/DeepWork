@@ -275,7 +275,7 @@ pub fn set_control_name(widget: &impl IsA<gtk::Widget>, name: &str) {
     widget.set_widget_name(&format!("{CONTROL_NAME_PREFIX}{name}"));
 }
 
-fn row_key(row: &gtk::ListBoxRow) -> Option<String> {
+pub fn row_key(row: &gtk::ListBoxRow) -> Option<String> {
     row.widget_name()
         .as_str()
         .strip_prefix(ROW_KEY_PREFIX)
