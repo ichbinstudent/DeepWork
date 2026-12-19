@@ -370,13 +370,26 @@ impl Client {
     pub fn cancel_exit(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::CancelExit { id: id.into() })
     }
-    pub fn unlock_challenge(&self, id: &str) -> Result<String> {
-        self.call(&Request::UnlockChallenge { id: id.into() })
+    pub fn unlock_challenge(
+        &self,
+        id: &str,
+        scope: crate::protocol::UnlockScope,
+    ) -> Result<String> {
+        self.call(&Request::UnlockChallenge {
+            id: id.into(),
+            scope,
+        })
     }
-    pub fn unlock(&self, id: &str, response: &str) -> Result<()> {
+    pub fn unlock(
+        &self,
+        id: &str,
+        response: &str,
+        scope: crate::protocol::UnlockScope,
+    ) -> Result<()> {
         self.call_unit(&Request::Unlock {
             id: id.into(),
             response: response.into(),
+            scope,
         })
     }
     pub fn take_break(&self, id: &str, minutes: u32) -> Result<()> {

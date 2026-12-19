@@ -318,11 +318,15 @@ fn dispatch_request(
                     now,
                 )
         }
-        Request::Unlock { id, response } => {
+        Request::Unlock {
+            id,
+            response,
+            scope,
+        } => {
             let step = daemon
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .begin_unlock(&id, &response, now);
+                .begin_unlock(&id, &response, scope, now);
             let resp = match step {
                 UnlockStep::Done(resp) => resp,
                 UnlockStep::VerifyPassword { hash } => {
@@ -332,7 +336,7 @@ fn dispatch_request(
                     daemon
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .finish_password_unlock(&id, &hash, matched, deepwork_core::now())
+                        .finish_password_unlock(&id, &hash, matched, scope, deepwork_core::now())
                 }
             };
             encode_wire(&resp)

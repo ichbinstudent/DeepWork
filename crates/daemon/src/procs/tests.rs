@@ -61,9 +61,9 @@ impl ProcessTable for Fake {
     }
 }
 
-/// Construct a [`Killer`] backed by [`Fake`] with a sentinel `own_pid` that
-/// cannot collide with synthetic test PIDs when running inside a container PID
-/// namespace (where `std::process::id()` is often a small integer like 10–150).
+/// Build a [`Killer`] with a synthetic `own_pid` that cannot collide with the
+/// low fake PIDs used in unit tests (inside fresh containers the test runner's
+/// real PID is often in `10..=100`).
 fn fake_killer(table: Fake) -> Killer {
     let mut k = Killer::new(Box::new(table));
     k.own_pid = u32::MAX;
@@ -781,4 +781,25 @@ fn killer_caches_recompiles_and_clears_compiled_rules() {
     assert!(r4.is_empty());
     assert!(k.cached_rules.is_none());
     assert!(k.pending.is_empty());
+}
+
+#[test]
+fn killer_spares_own_pid() {
+    let own = std::process::id();
+    let other = own.checked_add(1).unwrap_or(own - 1);
+    let mk = |pid| Proc {
+        pid,
+        comm: "steam".into(),
+        exe: "/usr/bin/steam".into(),
+        start_time: 1,
+        ..Default::default()
+    };
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = Killer::new(Box::new(Fake(vec![mk(own), mk(other)], log.clone())));
+    let rules = AppRules {
+        block: vec![("steam".into(), "Games".into())],
+        ..Default::default()
+    };
+    k.enforce(&rules);
+    assert_eq!(*log.lock().unwrap(), vec![(other, false)]);
 }
