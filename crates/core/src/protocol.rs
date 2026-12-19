@@ -217,6 +217,17 @@ pub struct Status {
     pub configs_omitted: bool,
 }
 
+/// How thoroughly website allowlist mode is enforced on this platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebsiteAllowlistCoverage {
+    /// System-wide HTTPS filtering enforces the allowlist across all browsers and apps.
+    Full,
+    /// Only browser policies enforce the allowlist (no system-wide HTTPS filter).
+    BrowserOnly,
+    /// Website allowlist mode is not supported.
+    None,
+}
+
 /// What the service can do on this operating system. Features that are
 /// missing are refused by the service and hidden or disabled in the app.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,8 +240,15 @@ pub struct Capabilities {
     /// Block every website except some ([`crate::model::WebsiteMode::Allow`]),
     /// via browser policies or the HTTPS filter.
     pub website_allowlist: bool,
+    /// Website allowlist is enforced system-wide by the network HTTPS filter
+    /// (rather than browser policies alone).
+    pub website_allowlist_network: bool,
     /// Browser policies (URL blocklists, DNS over HTTPS off).
     pub browser_policies: bool,
+    /// Chromium-based browser policies (Chrome, Edge, Brave, Chromium) are active.
+    pub chromium_policies: bool,
+    /// Firefox `policies.json` policies are active.
+    pub firefox_policies: bool,
     /// Close blocked applications.
     pub apps: bool,
     /// Tell apps apart from the rest of the system, so a block can close
@@ -257,7 +275,10 @@ impl Capabilities {
             os: os.into(),
             websites: true,
             website_allowlist: true,
+            website_allowlist_network: true,
             browser_policies: true,
+            chromium_policies: true,
+            firefox_policies: true,
             apps: true,
             app_allowlist: true,
             encrypted_dns: true,
@@ -266,6 +287,16 @@ impl Capabilities {
             freeze: true,
             restart_lock: true,
             hardcore: true,
+        }
+    }
+
+    pub fn website_allowlist_coverage(&self) -> WebsiteAllowlistCoverage {
+        if !self.website_allowlist {
+            WebsiteAllowlistCoverage::None
+        } else if self.website_allowlist_network || self.https_filter {
+            WebsiteAllowlistCoverage::Full
+        } else {
+            WebsiteAllowlistCoverage::BrowserOnly
         }
     }
 

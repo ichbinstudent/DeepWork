@@ -4941,3 +4941,121 @@ fn website_allowlist_capability_is_enforced() {
     assert!(!resp.ok);
     assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
+    use std::collections::HashSet;
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "b1".into(),
+        Capabilities::all("Linux"),
+    );
+
+    // Block 1: Allow parent domain example.com and unrelated docs.rs.
+    let id1: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "AllowParent".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec!["example.com".into(), "docs.rs".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 2: Deny subdomain bad.example.com.
+    let id2: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "DenySubdomain".into(),
+                    website_mode: WebsiteMode::Block,
+                    websites: vec!["bad.example.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    for id in [&id1, &id2] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T + 1.0, 0.0, 0.0);
+    assert!(plan.domains.contains("bad.example.com"));
+    assert_eq!(plan.priority, vec!["bad.example.com".to_string()]);
+    assert_eq!(
+        plan.allowed_priority,
+        vec!["docs.rs".to_string(), "example.com".to_string()]
+    );
+
+    // Linux WebRules evaluates blocked before allowlists.
+    let rules = crate::webfilter::WebRules {
+        blocked: plan.domains.iter().cloned().collect::<HashSet<_>>(),
+        allowlists: plan
+            .allow_domains
+            .iter()
+            .map(|s| s.iter().cloned().collect::<HashSet<_>>())
+            .collect(),
+    };
+    assert!(!rules.is_blocked("example.com"));
+    assert!(!rules.is_blocked("good.example.com"));
+    assert!(rules.is_blocked("bad.example.com"));
+    assert!(rules.is_blocked("deep.bad.example.com"));
+    assert!(rules.is_blocked("other.org"));
+
+    // Chromium policy preserves "*" + denied subdomain in URLBlocklist and parent in URLAllowlist.
+    let chrome = crate::browser::chromium_policy(&plan.priority, Some(&plan.allowed_priority));
+    assert_eq!(
+        chrome["URLBlocklist"],
+        serde_json::json!(["*", "bad.example.com"])
+    );
+    assert_eq!(
+        chrome["URLAllowlist"],
+        serde_json::json!(["docs.rs", "example.com"])
+    );
+
+    // Firefox policy writes bad.example.com to Block and omits *://*.example.com/* from Exceptions.
+    let ff = crate::browser::firefox_policy(
+        &serde_json::json!({"policies": {}}),
+        &serde_json::json!({"policies": {}}),
+        &plan.priority,
+        Some(&plan.allowed_priority),
+    );
+    let block = ff
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let exceptions = ff
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block.contains(&serde_json::json!("<all_urls>")));
+    assert!(block.contains(&serde_json::json!("*://bad.example.com/*")));
+    assert!(block.contains(&serde_json::json!("*://*.bad.example.com/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://example.com/*")));
+    assert!(!exceptions.contains(&serde_json::json!("*://*.example.com/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://docs.rs/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://*.docs.rs/*")));
+}
