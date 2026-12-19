@@ -214,6 +214,19 @@ impl LockKind {
     }
 }
 
+/// What a block's own website rules mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebsiteMode {
+    /// Block the websites on the list (plus included filter lists, minus
+    /// non-hardcore exceptions).
+    #[default]
+    Block,
+    /// Block every website except those on the list. Websites of included
+    /// filter lists stay blocked even if the list allows them.
+    Allow,
+}
+
 /// What a block's own app rules mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -249,7 +262,12 @@ pub const EXIT_COOLDOWN_GRACE: f64 = 5.0 * 60.0;
 pub struct BlockConfig {
     pub name: String,
     pub color: String,
+    /// Websites to block, or with [`WebsiteMode::Allow`] the only ones allowed.
     pub websites: Vec<String>,
+    pub website_mode: WebsiteMode,
+    /// Domains excluded from this block's effective deny set in [`WebsiteMode::Block`].
+    /// Never excludes domains from [`HARDCORE_LIST`] on hardcore blocks.
+    pub website_exceptions: Vec<String>,
     /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
     pub apps: Vec<String>,
     pub app_mode: AppMode,
@@ -277,6 +295,8 @@ impl Default for BlockConfig {
             name: "New block".into(),
             color: "blue".into(),
             websites: vec![],
+            website_mode: WebsiteMode::Block,
+            website_exceptions: vec![],
             apps: vec![],
             app_mode: AppMode::Block,
             lists: vec![],
@@ -293,13 +313,38 @@ impl Default for BlockConfig {
 }
 
 impl BlockConfig {
-    /// Own websites plus those of every included filter list.
+    /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
+    /// those of every included filter list, minus non-hardcore
+    /// [`BlockConfig::website_exceptions`] in [`WebsiteMode::Block`].
     pub fn effective_websites(&self) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = self.websites.iter().cloned().collect();
+        let mut out: BTreeSet<String> = match self.website_mode {
+            WebsiteMode::Block => self.websites.iter().cloned().collect(),
+            WebsiteMode::Allow => BTreeSet::new(),
+        };
         for l in self.effective_lists() {
             out.extend(l.websites.iter().map(|w| w.to_string()));
         }
+        if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
+            out.retain(|d| {
+                !self
+                    .website_exceptions
+                    .iter()
+                    .any(|ex| domain_matches(d, ex))
+            });
+            if self.lock == LockKind::Hardcore
+                && let Some(hc) = crate::lists::get(HARDCORE_LIST)
+            {
+                out.extend(hc.websites.iter().map(|w| w.to_string()));
+            }
+        }
         out
+    }
+
+    /// With [`WebsiteMode::Allow`], the domains of the only websites that may
+    /// be reached (websites of [`BlockConfig::effective_websites`] stay blocked
+    /// all the same).
+    pub fn allowed_websites(&self) -> Option<&[String]> {
+        (self.website_mode == WebsiteMode::Allow).then_some(&self.websites[..])
     }
 
     /// Rules of the apps this block closes by name: its own (unless they are
@@ -336,6 +381,7 @@ impl BlockConfig {
 
     pub fn blocks_nothing(&self) -> bool {
         self.effective_websites().is_empty()
+            && self.allowed_websites().is_none()
             && self.effective_apps().is_empty()
             && self.allowed_apps().is_none()
     }
@@ -398,6 +444,9 @@ pub struct BlockRuntime {
     pub pause_grant: f64,
     /// Local date key (`YYYY-MM-DD`) where the active allowance break was debited.
     pub pause_key: String,
+    /// Cooldown deadline before another break may start on locked blocks.
+    #[serde(default)]
+    pub break_cooldown_until: f64,
     /// Where the pomodoro rhythm of the current window started: its start,
     /// or when the rhythm last changed. Moving the window's start (more
     /// schedule time, a time zone change) doesn't move the rhythm, so it
@@ -423,6 +472,15 @@ pub struct Block {
 }
 
 // --------------------------------------------------------------------------- validation
+
+/// Whether `domain` equals `rule` or is a subdomain of `rule` (both lowercase
+/// bare hostnames).
+pub fn domain_matches(domain: &str, rule: &str) -> bool {
+    domain == rule
+        || domain
+            .strip_suffix(rule)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
 
 pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
     let mut s = raw.trim().to_lowercase();
@@ -539,6 +597,51 @@ pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Resolve a user-entered Linux allow-only path (following symlinks via
+/// [`std::fs::canonicalize`]), verify that the target is an existing
+/// root-owned regular file, and return its canonical path string.
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_allow_path(path: &str) -> Result<String, ValidationError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let trimmed = path.trim();
+    if !trimmed.starts_with('/') || trimmed.contains('\0') || trimmed.contains('\n') {
+        return invalid(format!(
+            "“{trimmed}”: allow-only rules on Linux must be absolute executable paths (e.g. /usr/bin/firefox)"
+        ));
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|_| {
+        ValidationError(format!(
+            "“{trimmed}” does not exist or cannot be resolved; allow-only rules on Linux require a canonical root-owned executable path"
+        ))
+    })?;
+    let canonical_str = canonical
+        .to_str()
+        .filter(|s| is_canonical_linux_path(s))
+        .ok_or_else(|| {
+            ValidationError(format!(
+                "“{trimmed}” does not resolve to a valid UTF-8 canonical path"
+            ))
+        })?
+        .to_string();
+    let meta = std::fs::metadata(&canonical).map_err(|_| {
+        ValidationError(format!(
+            "“{trimmed}” cannot be inspected; allow-only rules on Linux require a canonical root-owned executable path"
+        ))
+    })?;
+    if !meta.is_file() {
+        return invalid(format!(
+            "“{trimmed}” is not a regular executable file; allow-only rules on Linux require a canonical root-owned executable path"
+        ));
+    }
+    if meta.uid() != 0 {
+        return invalid(format!(
+            "“{trimmed}” is not owned by root; allow-only rules on Linux require a canonical root-owned executable path"
+        ));
+    }
+    Ok(canonical_str)
+}
+
 /// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
 pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
     normalize_app_rule(raw, AppMode::Block)
@@ -631,6 +734,16 @@ pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationErro
         .filter(|w| seen.insert(w.clone()))
         .collect();
     let mut seen = BTreeSet::new();
+    c.website_exceptions = c
+        .website_exceptions
+        .iter()
+        .filter(|w| !w.trim().is_empty())
+        .map(|w| normalize_domain(w))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|w| seen.insert(w.clone()))
+        .collect();
+    let mut seen = BTreeSet::new();
     c.apps = c
         .apps
         .iter()
@@ -644,6 +757,12 @@ pub fn validate_config(mut c: BlockConfig) -> Result<BlockConfig, ValidationErro
         return invalid(format!(
             "A block can hold at most {MAX_WEBSITES} websites (this one has {})",
             c.websites.len()
+        ));
+    }
+    if c.website_exceptions.len() > MAX_WEBSITES {
+        return invalid(format!(
+            "A block can hold at most {MAX_WEBSITES} website exceptions (this one has {})",
+            c.website_exceptions.len()
         ));
     }
     if c.apps.len() > MAX_APPS {
@@ -688,6 +807,28 @@ pub fn weakening_reasons(
         .is_subset(&new.effective_websites())
     {
         reasons.push("remove websites");
+    }
+    match (old.allowed_websites(), new.allowed_websites()) {
+        (None, None) => {}
+        (Some(old_allowed), Some(new_allowed)) => {
+            let old_allowed: BTreeSet<&str> = old_allowed.iter().map(String::as_str).collect();
+            if new_allowed
+                .iter()
+                .any(|w| !old_allowed.contains(w.as_str()))
+            {
+                reasons.push("allow more websites");
+            }
+        }
+        _ => reasons.push("switch between blocking and allowing websites"),
+    }
+    let old_exceptions: BTreeSet<&str> =
+        old.website_exceptions.iter().map(String::as_str).collect();
+    if new
+        .website_exceptions
+        .iter()
+        .any(|e| !old_exceptions.contains(e.as_str()))
+    {
+        reasons.push("add website exceptions");
     }
     let new_apps: BTreeSet<_> = new
         .effective_apps()

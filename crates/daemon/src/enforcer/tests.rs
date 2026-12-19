@@ -630,7 +630,7 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
 struct CountingStore(Arc<AtomicUsize>);
 
 impl crate::browser::PolicyStore for CountingStore {
-    fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -687,6 +687,125 @@ fn toggling_doh_with_unchanged_priority_skips_browser_policies() {
     plan.priority.push("second.invalid".to_string());
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+struct FlakyStore {
+    calls: Arc<AtomicUsize>,
+    fail_remaining: Arc<AtomicUsize>,
+}
+
+impl crate::browser::PolicyStore for FlakyStore {
+    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let prev = self
+            .fail_remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if prev.is_ok() {
+            return Err(std::io::Error::other("injected policy I/O error"));
+        }
+        Ok(())
+    }
+}
+
+const ENFORCER_TEST_CHROMIUM: &[crate::browser::ChromiumFlavor] =
+    &[crate::browser::ChromiumFlavor {
+        dir: "/etc/opt/chrome/policies/managed",
+        markers: &[],
+    }];
+
+#[test]
+fn browser_policies_retry_after_error_and_recover_external_edits() {
+    let root = std::env::temp_dir().join(format!(
+        "dw-enforcer-policies-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("state")).unwrap();
+
+    let opts = Options {
+        root: root.clone(),
+        state_dir: root.join("state"),
+        sandbox: true,
+        force_net: false,
+        filter_uid_min: 1000,
+        filter_ports: (0, 0),
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail_remaining = Arc::new(AtomicUsize::new(1));
+    let mut plat = crate::platform::unsupported(&opts);
+    plat.browsers = Some(crate::browser::Layout {
+        chromium: ENFORCER_TEST_CHROMIUM,
+        chromium_store: Some(Box::new(FlakyStore {
+            calls: Arc::clone(&calls),
+            fail_remaining: Arc::clone(&fail_remaining),
+        })),
+        firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+    });
+    let resolver = Resolver::new(Arc::new(|_| vec![]), 1, Duration::from_secs(1));
+    let mut enforcer = Enforcer::with_resolver(plat, &opts, resolver, Duration::ZERO);
+
+    let chrome_file = root
+        .join("etc/opt/chrome/policies/managed")
+        .join(crate::browser::POLICY_FILE);
+    let firefox_file = root.join("etc/firefox/policies/policies.json");
+
+    let plan = plan_for(&["example.com"], false);
+
+    // Tick 1: PolicyStore fails, marking policies_dirty while Chromium & Firefox still write.
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(enforcer.policies_dirty);
+    assert!(
+        fs::read_to_string(&chrome_file)
+            .unwrap()
+            .contains("example.com")
+    );
+    assert!(
+        fs::read_to_string(&firefox_file)
+            .unwrap()
+            .contains("example.com")
+    );
+
+    // Tick 2: Same plan, before 5s interval — retries automatically because policies_dirty is set.
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!enforcer.policies_dirty);
+
+    // Tick 3: Steady state within 5s interval — does not invoke Policies::apply.
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Externally edit both Chromium and Firefox policy files, then trigger the 5s periodic check.
+    fs::write(&chrome_file, r#"{"URLBlocklist": []}"#).unwrap();
+    fs::write(&firefox_file, r#"{"policies": {}}"#).unwrap();
+    enforcer.last_policies_check = Instant::now() - Duration::from_secs(6);
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(
+        fs::read_to_string(&chrome_file)
+            .unwrap()
+            .contains("example.com")
+    );
+    assert!(
+        fs::read_to_string(&firefox_file)
+            .unwrap()
+            .contains("example.com")
+    );
+
+    // Externally delete Chromium policy file and verify next periodic check restores it.
+    fs::remove_file(&chrome_file).unwrap();
+    enforcer.last_policies_check = Instant::now() - Duration::from_secs(6);
+    enforcer.apply(&plan);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(
+        fs::read_to_string(&chrome_file)
+            .unwrap()
+            .contains("example.com")
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

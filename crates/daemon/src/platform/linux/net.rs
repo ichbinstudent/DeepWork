@@ -1,6 +1,5 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use deepwork_core::protocol::NetStatus;
@@ -8,6 +7,29 @@ use deepwork_core::protocol::NetStatus;
 use super::netfilter::{self, FilterPorts};
 use super::proxy::Proxy;
 use crate::platform::{NetGuard, NetWant, Options};
+use crate::webfilter::WebRules;
+
+trait Firewall: Send {
+    fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool;
+    fn apply(&self, cfg: &netfilter::Config, want: NetWant) -> Result<(), String>;
+    fn remove(&self);
+}
+
+struct NftFirewall;
+
+impl Firewall for NftFirewall {
+    fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool {
+        netfilter::matches(cfg, want)
+    }
+
+    fn apply(&self, cfg: &netfilter::Config, want: NetWant) -> Result<(), String> {
+        netfilter::apply(cfg, want)
+    }
+
+    fn remove(&self) {
+        netfilter::remove();
+    }
+}
 
 pub struct LinuxNet {
     uid_min: u32,
@@ -17,31 +39,35 @@ pub struct LinuxNet {
     /// Why the web filter isn't running.
     proxy_error: Option<String>,
     last_proxy_try: Instant,
-    blocked: HashSet<String>,
-    applied: NetWant,
+    rules: WebRules,
+    applied: Option<NetWant>,
     applied_ports: Option<FilterPorts>,
     last_check: Instant,
     firewall_error: Option<String>,
+    firewall: Box<dyn Firewall>,
 }
 
 impl LinuxNet {
     pub fn new(opts: &Options) -> Self {
-        // A table left behind by a crash would send traffic to a dead port.
-        netfilter::remove();
-        let mut net = LinuxNet {
+        let mut net = Self::with_firewall(opts, Box::new(NftFirewall));
+        net.start_proxy();
+        net
+    }
+
+    fn with_firewall(opts: &Options, firewall: Box<dyn Firewall>) -> Self {
+        LinuxNet {
             uid_min: opts.filter_uid_min,
             requested_ports: opts.filter_ports,
             proxy: None,
             proxy_error: None,
             last_proxy_try: Instant::now(),
-            blocked: HashSet::new(),
-            applied: NetWant::default(),
+            rules: WebRules::default(),
+            applied: None,
             applied_ports: None,
             last_check: Instant::now(),
             firewall_error: None,
-        };
-        net.start_proxy();
-        net
+            firewall,
+        }
     }
 
     fn start_proxy(&mut self) {
@@ -49,7 +75,7 @@ impl LinuxNet {
         let (tls, http) = self.requested_ports;
         match Proxy::start(tls, http) {
             Ok(p) => {
-                p.set_blocked(self.blocked.clone());
+                p.set_blocked(self.rules.clone());
                 self.proxy = Some(p);
                 self.proxy_error = None;
             }
@@ -84,47 +110,48 @@ impl NetGuard for LinuxNet {
             self.start_proxy();
         }
         let ports = self.proxy.as_ref().map(Proxy::ports);
-        // Somebody may have flushed the ruleset; check now and then.
+        // Somebody may have flushed or altered the ruleset; check now and then.
         let recheck = want.any() && self.last_check.elapsed() > Duration::from_secs(10);
-        let same = want == self.applied && (!want.filter || ports == self.applied_ports);
+        let same = self.applied == Some(want) && (!want.filter || ports == self.applied_ports);
         if same && !recheck {
             return;
         }
         self.last_check = Instant::now();
-        if same && netfilter::present() {
-            return;
-        }
         let cfg = netfilter::Config {
             uid_min: self.uid_min,
             filter: ports,
         };
-        match netfilter::apply(&cfg, want) {
+        if same && self.firewall.matches(&cfg, want) {
+            return;
+        }
+        match self.firewall.apply(&cfg, want) {
             Ok(()) => {
-                self.applied = want;
+                self.applied = Some(want);
                 self.applied_ports = ports;
                 self.firewall_error = None;
             }
             Err(e) => {
                 eprintln!("deepwork: firewall update failed: {e}");
                 self.firewall_error = Some(format!("Firewall rules could not be applied: {e}"));
-                self.applied = NetWant::default();
+                self.applied = None;
             }
         }
     }
 
-    fn set_blocked(&mut self, domains: HashSet<String>) {
+    fn set_blocked(&mut self, rules: WebRules) {
         if let Some(p) = &self.proxy {
-            p.set_blocked(domains.clone());
+            p.set_blocked(rules.clone());
         }
-        self.blocked = domains;
+        self.rules = rules;
     }
 
     fn status(&self) -> NetStatus {
+        let applied = self.applied.unwrap_or_default();
         NetStatus {
             firewall_available: true,
-            doh_blocked: self.applied.doh,
-            filtering: self.applied.filter,
-            tunnels_blocked: self.applied.tunnels,
+            doh_blocked: applied.doh,
+            filtering: applied.filter,
+            tunnels_blocked: applied.tunnels,
             filtered_connections: self.proxy.as_ref().map(|p| p.refused()).unwrap_or(0),
             error: self
                 .firewall_error
@@ -134,7 +161,10 @@ impl NetGuard for LinuxNet {
     }
 
     fn cleanup(&mut self) {
-        netfilter::remove();
-        self.applied = NetWant::default();
+        self.firewall.remove();
+        self.applied = Some(NetWant::default());
     }
 }
+
+#[cfg(test)]
+mod tests;
