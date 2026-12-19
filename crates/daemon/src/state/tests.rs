@@ -4023,6 +4023,76 @@ fn clock_jump_shifts_pending_exit_cooldown() {
 }
 
 #[test]
+fn extend_exit_extends_ready_window_repeatedly_and_rejects_early_or_expired() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120
+            },
+            T
+        )
+        .ok
+    );
+
+    // Calling ExtendExit before any cooldown starts is refused with Cooldown.
+    let early0 = d.handle(Request::ExtendExit { id: id.clone() }, T + 1.0);
+    assert!(!early0.ok);
+    assert_eq!(early0.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.status(T + 1.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Start the 30-second exit cooldown.
+    let start_resp = d.handle(Request::StopBlock { id: id.clone() }, T + 5.0);
+    assert!(!start_resp.ok);
+    assert_eq!(start_resp.error_code, Some(ErrorCode::Cooldown));
+    let expected_until = T + 5.0 + EXIT_COOLDOWN_SECONDS;
+
+    // Calling ExtendExit while the 30-second cooldown is still running is refused
+    // and does not bypass or alter the deadline.
+    let early1 = d.handle(Request::ExtendExit { id: id.clone() }, T + 15.0);
+    assert!(!early1.ok);
+    assert_eq!(early1.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.status(T + 15.0).blocks[0].exit_cooldown_until,
+        expected_until
+    );
+
+    // Once ready, ExtendExit can extend the grace window at least 10 times without
+    // restarting the 30-second cooldown.
+    let mut now = expected_until;
+    for i in 0..10 {
+        now += EXIT_COOLDOWN_GRACE - 30.0;
+        let ext = d.handle(Request::ExtendExit { id: id.clone() }, now);
+        assert!(ext.ok, "extension {i} should succeed: {:?}", ext.error);
+        assert_eq!(d.status(now).blocks[0].exit_cooldown_until, now);
+    }
+
+    // After the grace window expires past the last extension, ExtendExit is refused.
+    let expired_at = now + EXIT_COOLDOWN_GRACE + 1.0;
+    let late = d.handle(Request::ExtendExit { id: id.clone() }, expired_at);
+    assert!(!late.ok);
+    assert_eq!(late.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.status(expired_at).blocks[0].exit_cooldown_until, 0.0);
+
+    // Starting a new cooldown, reaching ready, extending once, and then stopping succeeds.
+    let restart = d.handle(Request::StopBlock { id: id.clone() }, expired_at + 1.0);
+    assert_eq!(restart.error_code, Some(ErrorCode::Cooldown));
+    let ready_at = expired_at + 1.0 + EXIT_COOLDOWN_SECONDS;
+    let ext_at = ready_at + EXIT_COOLDOWN_GRACE - 10.0;
+    assert!(d.handle(Request::ExtendExit { id: id.clone() }, ext_at).ok);
+    let stop_at = ext_at + EXIT_COOLDOWN_GRACE - 10.0;
+    assert!(d.handle(Request::StopBlock { id }, stop_at).ok);
+    assert!(!d.status(stop_at).blocks[0].active);
+}
+
+#[test]
 fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_break() {
     let (mut d, id) = daemon_with(
         BlockConfig {
