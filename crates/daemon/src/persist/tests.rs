@@ -1,6 +1,6 @@
 use super::*;
-use deepwork_core::model::LockKind;
-use deepwork_core::protocol::Capabilities;
+use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::protocol::{Capabilities, Request};
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dw-persist-{}-{name}", std::process::id()));
@@ -103,7 +103,7 @@ fn failed_save_stays_pending_and_retries_with_latest_state() {
         Capabilities::all("test"),
     );
     daemon.p.frozen_until = 5.0;
-    daemon.dirty = true;
+    daemon.runtime_dirty = true;
     let daemon = RwLock::new(daemon);
     let mut last_save = Instant::now();
     let before = last_save;
@@ -112,13 +112,13 @@ fn failed_save_stays_pending_and_retries_with_latest_state() {
     assert_eq!(last_save, before);
     {
         let mut state = daemon.write().unwrap();
-        assert!(state.dirty);
+        assert!(state.runtime_dirty);
         state.p.frozen_until = 10.0;
     }
 
     fs::create_dir(&parent).unwrap();
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(!daemon.read().unwrap().dirty);
+    assert!(!daemon.read().unwrap().runtime_dirty);
     assert_eq!(load(&path).unwrap().frozen_until, 10.0);
 }
 
@@ -134,7 +134,10 @@ fn clean_state_skips_writes_after_30_seconds() {
     let before = last_save;
 
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(!path.exists(), "clean daemon must not write state.json");
+    assert!(
+        !config_path(&path).exists() && !runtime_path(&path).exists() && !path.exists(),
+        "clean daemon must not write state files"
+    );
     assert_eq!(last_save, before);
 }
 
@@ -151,12 +154,19 @@ fn stats_dirty_saves_only_after_30_seconds() {
 
     let mut last_save = Instant::now();
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(!path.exists(), "stats_dirty should wait 30s");
+    assert!(!runtime_path(&path).exists(), "stats_dirty should wait 30s");
     assert!(daemon.read().unwrap().stats_dirty);
 
     last_save = Instant::now() - Duration::from_secs(31);
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
-    assert!(path.exists(), "stats_dirty should save after 30s");
+    assert!(
+        runtime_path(&path).exists(),
+        "stats_dirty should save runtime.json after 30s"
+    );
+    assert!(
+        !config_path(&path).exists(),
+        "stats_dirty must never write config.json"
+    );
     assert!(!daemon.read().unwrap().stats_dirty);
 }
 
@@ -170,28 +180,28 @@ fn background_saver_persists_retries_and_flushes() {
         Capabilities::all("test"),
     );
     d.p.frozen_until = 42.0;
-    d.dirty = true;
+    d.runtime_dirty = true;
     let daemon = Arc::new(RwLock::new(d));
 
     let saver = Saver::new(path.clone(), daemon.clone());
-    // First attempt fails because parent dir does not exist; worker re-marks dirty.
+    // First attempt fails because parent dir does not exist; worker re-marks runtime_dirty.
     saver.save_if_needed(&daemon);
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !daemon.read().unwrap().dirty && Instant::now() < deadline {
+    while !daemon.read().unwrap().runtime_dirty && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(daemon.read().unwrap().dirty);
+    assert!(daemon.read().unwrap().runtime_dirty);
 
     // Create parent dir, update state, and flush cleanly.
     fs::create_dir(&parent).unwrap();
     {
         let mut st = daemon.write().unwrap();
-        st.dirty = false;
+        st.runtime_dirty = false;
         st.stats_dirty = true;
         st.p.frozen_until = 99.0;
     }
     saver.flush(&daemon);
-    assert!(!daemon.read().unwrap().dirty);
+    assert!(!daemon.read().unwrap().runtime_dirty);
     assert!(!daemon.read().unwrap().stats_dirty);
     assert_eq!(load(&path).unwrap().frozen_until, 99.0);
 }
@@ -199,61 +209,66 @@ fn background_saver_persists_retries_and_flushes() {
 #[test]
 fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
     let path = temp("missing-primary");
-    // Both state.json and state.json.bak absent -> fresh default state.
+    let rt_file = runtime_path(&path);
+    // All state files absent -> fresh default state.
     let fresh = load(&path).unwrap();
     assert!(fresh.blocks.is_empty());
     assert_eq!(fresh.frozen_until, 0.0);
 
-    // Commit state via Saver::save_sync, which writes both state.json and state.json.bak.
+    // Commit runtime state via Saver::save_sync, which writes runtime.json and runtime.json.bak.
     let mut d = Daemon::new(
         Persisted::default(),
         String::new(),
         Capabilities::all("test"),
     );
     d.p.frozen_until = 123.0;
-    d.dirty = true;
+    d.runtime_dirty = true;
     let daemon = Arc::new(RwLock::new(d));
     let saver = Saver::new(path.clone(), daemon.clone());
     saver.save_sync(&daemon).unwrap();
-    assert!(path.exists());
-    assert!(backup(&path).exists());
+    assert!(rt_file.exists());
+    assert!(backup(&rt_file).exists());
 
-    // Delete primary state.json; load must recover from state.json.bak.
-    fs::remove_file(&path).unwrap();
+    // Delete primary runtime.json; load must recover from runtime.json.bak.
+    fs::remove_file(&rt_file).unwrap();
     let recovered = load(&path).unwrap();
     assert_eq!(recovered.frozen_until, 123.0);
-    assert!(path.exists(), "primary state.json restored from backup");
+    assert!(
+        rt_file.exists(),
+        "primary runtime.json restored from backup"
+    );
 }
 
 #[test]
 fn rolling_backup_updates_on_every_commit_and_recovers_latest_on_corruption() {
     let path = temp("rolling-backup");
+    let rt_file = runtime_path(&path);
     let mut d = Daemon::new(
         Persisted::default(),
         String::new(),
         Capabilities::all("test"),
     );
     d.p.frozen_until = 10.0;
-    d.dirty = true;
+    d.runtime_dirty = true;
     let daemon = Arc::new(RwLock::new(d));
     let saver = Saver::new(path.clone(), daemon.clone());
 
     saver.save_sync(&daemon).unwrap();
     assert_eq!(load(&path).unwrap().frozen_until, 10.0);
 
-    // Runtime mutation committed synchronously must also advance state.json.bak.
+    // Runtime mutation committed synchronously must also advance runtime.json.bak.
     {
         let mut st = daemon.write().unwrap();
         st.p.frozen_until = 77.0;
-        st.dirty = true;
+        st.runtime_dirty = true;
     }
     saver.save_sync(&daemon).unwrap();
 
-    // Corrupt primary state.json -> must recover latest committed value (77.0).
-    fs::write(&path, "{ corrupt json").unwrap();
+    // Corrupt primary runtime.json -> must recover latest committed value (77.0).
+    fs::write(&rt_file, "{ corrupt json").unwrap();
     let recovered = load(&path).unwrap();
     assert_eq!(recovered.frozen_until, 77.0);
-    assert!(path.with_extension("json.corrupt").exists());
+    assert!(rt_file.with_extension("json.corrupt").exists());
 }
 
 #[test]
@@ -266,16 +281,551 @@ fn save_sync_reports_error_and_keeps_dirty_when_write_fails() {
         Capabilities::all("test"),
     );
     d.p.frozen_until = 55.0;
-    d.dirty = true;
+    d.runtime_dirty = true;
     let daemon = Arc::new(RwLock::new(d));
     let saver = Saver::new(path.clone(), daemon.clone());
 
     assert!(saver.save_sync(&daemon).is_err());
-    assert!(daemon.read().unwrap().dirty);
+    assert!(daemon.read().unwrap().runtime_dirty);
 
     // Once directory exists, subsequent save_sync succeeds.
     fs::create_dir(&parent).unwrap();
     saver.save_sync(&daemon).unwrap();
-    assert!(!daemon.read().unwrap().dirty);
+    assert!(!daemon.read().unwrap().runtime_dirty);
     assert_eq!(load(&path).unwrap().frozen_until, 55.0);
+}
+
+#[test]
+fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
+    let path = temp("split-domain-writes");
+    let cfg_file = config_path(&path);
+    let rt_file = runtime_path(&path);
+    let now = 1_700_000_000.0;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        now,
+    )));
+    let saver = Saver::new(path.clone(), daemon.clone());
+
+    // CreateBlock writes config.json only.
+    let cfg = BlockConfig {
+        name: "Work".into(),
+        websites: vec!["example.com".into()],
+        lock: LockKind::None,
+        allowance_minutes: 10,
+        ..Default::default()
+    };
+    let created = daemon.write().unwrap().handle(
+        Request::CreateBlock {
+            config: cfg.clone(),
+            password: None,
+        },
+        now,
+    );
+    assert!(created.ok, "{:?}", created.error);
+    let id = created.data.as_str().unwrap().to_string();
+    saver.save_sync(&daemon).unwrap();
+    assert!(cfg_file.exists(), "CreateBlock must write config.json");
+    assert!(
+        !rt_file.exists(),
+        "CreateBlock without protect_until must not write runtime.json"
+    );
+
+    // UpdateBlock updates config.json only.
+    let mut updated_cfg = cfg;
+    updated_cfg.websites.push("news.ycombinator.com".into());
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(
+                Request::UpdateBlock {
+                    id: id.clone(),
+                    config: updated_cfg,
+                    password: None,
+                },
+                now,
+            )
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+    assert!(!rt_file.exists());
+    let cfg_seq_after_update = daemon.read().unwrap().config_save_seq;
+    let cfg_bytes_before = fs::read(&cfg_file).unwrap();
+    #[cfg(unix)]
+    let cfg_ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&cfg_file).unwrap().ino()
+    };
+
+    // StartBlock, TakeBreak, StopBlock (after exit cooldown), Freeze, and update_stats
+    // must update ONLY runtime.json and never rewrite config.json.
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 30,
+                },
+                now,
+            )
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+    assert!(rt_file.exists());
+
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 2,
+                },
+                now + 1.0,
+            )
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(Request::Freeze { minutes: 5 }, now + 2.0)
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+
+    // Advance stats via tick (enforcing or frozen) and flush after 30s.
+    daemon.write().unwrap().tick(now + 3.0, 1.0, 1.0);
+    assert!(daemon.read().unwrap().stats_dirty);
+    assert!(!daemon.read().unwrap().config_dirty);
+    let mut old_last = Instant::now() - Duration::from_secs(31);
+    save_if_needed(&path, &daemon, &mut old_last).unwrap();
+
+    // StopBlock (two calls because LockKind::None has a 30s exit cooldown).
+    let _ = daemon
+        .write()
+        .unwrap()
+        .handle(Request::StopBlock { id: id.clone() }, now + 4.0);
+    saver.save_sync(&daemon).unwrap();
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(Request::StopBlock { id: id.clone() }, now + 35.0)
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+
+    // Regression check: none of the runtime/stats mutations touched config.json.
+    assert_eq!(
+        daemon.read().unwrap().config_save_seq,
+        cfg_seq_after_update,
+        "runtime/stats mutations must not trigger config.json saves"
+    );
+    assert_eq!(fs::read(&cfg_file).unwrap(), cfg_bytes_before);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&cfg_file).unwrap().ino(),
+            cfg_ino_before,
+            "config.json must not be rewritten by runtime or stats saves"
+        );
+    }
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.websites.len(), 2);
+    assert!(loaded.frozen_until > now);
+    assert!(!loaded.stats.is_empty());
+}
+
+#[test]
+fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format() {
+    let path = temp("split-recovery");
+    let cfg_file = config_path(&path);
+    let rt_file = runtime_path(&path);
+    let now = 1_700_000_000.0;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        now,
+    )));
+    let saver = Saver::new(path.clone(), daemon.clone());
+    let created = daemon.write().unwrap().handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Deep".into(),
+                websites: vec!["example.com".into()],
+                lock: LockKind::Strict,
+                ..Default::default()
+            },
+            password: None,
+        },
+        now,
+    );
+    let id = created.data.as_str().unwrap().to_string();
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(Request::StartBlock { id, minutes: 20 }, now)
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+    let good_cfg = fs::read(&cfg_file).unwrap();
+    let good_rt = fs::read(&rt_file).unwrap();
+
+    // Corrupt config.json -> recovers from config.json.bak and writes config.json.corrupt.
+    fs::write(&cfg_file, "{ corrupt config").unwrap();
+    let recovered = load(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.blocks[0].config.name, "Deep");
+    assert!(recovered.blocks[0].rt.session_until > now);
+    assert!(cfg_file.with_extension("json.corrupt").exists());
+
+    // Missing config.json -> recovers from config.json.bak and restores config.json.
+    fs::remove_file(&cfg_file).unwrap();
+    let recovered = load(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert!(cfg_file.exists());
+
+    // Corrupt runtime.json -> recovers from runtime.json.bak and writes runtime.json.corrupt.
+    fs::write(&rt_file, "{ corrupt runtime").unwrap();
+    let recovered = load(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert!(recovered.blocks[0].rt.session_until > now);
+    assert!(rt_file.with_extension("json.corrupt").exists());
+
+    // Missing runtime.json -> recovers from runtime.json.bak and restores runtime.json.
+    fs::remove_file(&rt_file).unwrap();
+    let recovered = load(&path).unwrap();
+    assert!(recovered.blocks[0].rt.session_until > now);
+    assert!(rt_file.exists());
+
+    // Newer STATE_FORMAT in config.json is refused without overwriting config.json.bak.
+    fs::write(&cfg_file, format!(r#"{{"format": {}}}"#, STATE_FORMAT + 1)).unwrap();
+    assert!(load(&path).unwrap_err().contains("newer version"));
+    assert_eq!(fs::read(backup(&cfg_file)).unwrap(), good_cfg);
+    fs::write(&cfg_file, &good_cfg).unwrap();
+
+    // Newer STATE_FORMAT in runtime.json is refused without overwriting runtime.json.bak.
+    fs::write(&rt_file, format!(r#"{{"format": {}}}"#, STATE_FORMAT + 1)).unwrap();
+    assert!(load(&path).unwrap_err().contains("newer version"));
+    assert_eq!(fs::read(backup(&rt_file)).unwrap(), good_rt);
+}
+
+#[test]
+fn load_for_cleanup_fails_closed_for_split_files() {
+    let path = temp("split-cleanup");
+    let cfg_file = config_path(&path);
+    let rt_file = runtime_path(&path);
+
+    // Valid config + corrupt runtime without backup -> fail closed, no writes.
+    fs::write(&cfg_file, r#"{"format": 1, "blocks": []}"#).unwrap();
+    fs::write(&rt_file, "{ broken").unwrap();
+    assert!(load_for_cleanup(&path).is_err());
+    assert!(!rt_file.with_extension("json.corrupt").exists());
+
+    // Corrupt config without backup + valid runtime -> fail closed.
+    fs::write(&rt_file, r#"{"format": 1, "frozen_until": 0.0}"#).unwrap();
+    fs::write(&cfg_file, "{ broken").unwrap();
+    assert!(load_for_cleanup(&path).is_err());
+    assert!(!cfg_file.with_extension("json.corrupt").exists());
+
+    // Missing runtime.json with valid runtime.json.bak -> succeeds without restoring primary.
+    fs::write(&cfg_file, r#"{"format": 1, "blocks": []}"#).unwrap();
+    fs::remove_file(&rt_file).unwrap();
+    fs::write(backup(&rt_file), r#"{"format": 1, "frozen_until": 42.0}"#).unwrap();
+    assert_eq!(load_for_cleanup(&path).unwrap().frozen_until, 42.0);
+    assert!(!rt_file.exists());
+
+    // Missing runtime.json with corrupt runtime.json.bak -> fail closed.
+    fs::write(backup(&rt_file), "{ broken").unwrap();
+    assert!(load_for_cleanup(&path).is_err());
+}
+
+#[test]
+fn reconciles_orphan_runtime_and_missing_runtime_entries_on_load() {
+    let path = temp("reconcile");
+    let cfg_file = config_path(&path);
+    let rt_file = runtime_path(&path);
+
+    let cfg = PersistedConfig {
+        format: STATE_FORMAT,
+        blocks: vec![
+            BlockDef {
+                id: "b1".into(),
+                config: Arc::new(BlockConfig {
+                    name: "First".into(),
+                    ..Default::default()
+                }),
+                password_hash: String::new(),
+            },
+            BlockDef {
+                id: "b2".into(),
+                config: Arc::new(BlockConfig {
+                    name: "Second".into(),
+                    ..Default::default()
+                }),
+                password_hash: String::new(),
+            },
+        ],
+        ..Default::default()
+    };
+    let mut rt_blocks = BTreeMap::new();
+    rt_blocks.insert(
+        "b1".into(),
+        BlockRuntime {
+            session_until: 500.0,
+            ..Default::default()
+        },
+    );
+    rt_blocks.insert(
+        "orphan".into(),
+        BlockRuntime {
+            session_until: 999.0,
+            ..Default::default()
+        },
+    );
+    let rt = PersistedRuntime {
+        format: STATE_FORMAT,
+        blocks: rt_blocks,
+        frozen_until: 12.0,
+        ..Default::default()
+    };
+    fs::write(&cfg_file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    fs::write(&rt_file, serde_json::to_vec(&rt).unwrap()).unwrap();
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.blocks.len(), 2);
+    assert_eq!(loaded.blocks[0].id, "b1");
+    assert_eq!(loaded.blocks[0].rt.session_until, 500.0);
+    assert_eq!(loaded.blocks[1].id, "b2");
+    assert_eq!(loaded.blocks[1].rt, BlockRuntime::default());
+    assert_eq!(loaded.frozen_until, 12.0);
+}
+
+#[test]
+fn partial_migration_from_legacy_state_preserves_both_halves() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let path = temp("partial-migration");
+    fs::copy(dir.join("state-0.1.0.json"), &path).unwrap();
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.blocks.len(), 2);
+
+    // Perform a runtime-only mutation (Freeze) and commit: only runtime.json is written.
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        loaded,
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let saver = Saver::new(path.clone(), daemon.clone());
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(Request::Freeze { minutes: 5 }, 1_800_000_000.0)
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+    assert!(!config_path(&path).exists());
+    assert!(runtime_path(&path).exists());
+
+    // Reloading must preserve both the legacy blocks from state.json and the new freeze from runtime.json.
+    let reloaded = load(&path).unwrap();
+    assert_eq!(reloaded.blocks.len(), 2);
+    assert!(reloaded.frozen_until > 1_800_000_000.0);
+}
+
+#[test]
+fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_arcs() {
+    let path = temp("large-50k");
+    let cfg_file = config_path(&path);
+    let rt_file = runtime_path(&path);
+    let now = 1_700_000_000.0;
+
+    // 3 locked blocks totaling 50,000 domains (respecting MAX_WEBSITES = 20_000 per block).
+    let mut blocks = Vec::new();
+    let mut idx = 0usize;
+    for (b_i, count) in [20_000usize, 20_000, 10_000].into_iter().enumerate() {
+        let mut websites = Vec::with_capacity(count);
+        for _ in 0..count {
+            websites.push(format!("domain-{idx:05}.example.com"));
+            idx += 1;
+        }
+        let mut b = Block::new(BlockConfig {
+            name: format!("Block {b_i}"),
+            websites,
+            lock: LockKind::Strict,
+            allowance_minutes: 15,
+            ..Default::default()
+        });
+        b.rt.session_start = now - 120.0;
+        b.rt.session_until = now + 3600.0;
+        blocks.push(b);
+    }
+    let first_id = blocks[0].id.clone();
+
+    let persisted = Persisted {
+        format: STATE_FORMAT,
+        blocks,
+        ..Default::default()
+    };
+    let daemon = Arc::new(RwLock::new(Daemon::new_at(
+        persisted,
+        "boot-1".into(),
+        Capabilities::all("test"),
+        now,
+    )));
+
+    // Populate lock_order with all 50,000 locked domains.
+    daemon.write().unwrap().tick(now + 1.0, 1.0, 1.0);
+    {
+        let d = daemon.read().unwrap();
+        assert_eq!(d.p.lock_order.len(), 50_000);
+        // Verify snapshot_config shares Arc pointers without deep-cloning 50k domains.
+        let cfg_snap = snapshot_config(&d);
+        assert!(Arc::ptr_eq(&d.p.lock_order, &cfg_snap.lock_order));
+        for (orig, snap) in d.p.blocks.iter().zip(cfg_snap.blocks.iter()) {
+            assert!(Arc::ptr_eq(&orig.config, &snap.config));
+        }
+    }
+
+    // Initial commit writes both config.json and runtime.json.
+    let saver = Saver::new(path.clone(), daemon.clone());
+    saver.save_sync(&daemon).unwrap();
+    let cfg_len = fs::metadata(&cfg_file).unwrap().len();
+    assert!(
+        cfg_len > 1_000_000,
+        "expected multi-megabyte config.json at 50k domains, got {cfg_len} bytes"
+    );
+    let cfg_seq_before = daemon.read().unwrap().config_save_seq;
+
+    // 30-second stats_dirty flush must write < 64 KiB total across runtime.json + .bak
+    // and must not touch config.json.
+    daemon.write().unwrap().tick(now + 2.0, 1.0, 1.0);
+    let mut old_last = Instant::now() - Duration::from_secs(31);
+    save_if_needed(&path, &daemon, &mut old_last).unwrap();
+    let rt_total_bytes =
+        fs::metadata(&rt_file).unwrap().len() + fs::metadata(backup(&rt_file)).unwrap().len();
+    assert!(
+        rt_total_bytes < 64 * 1024,
+        "30s stats_dirty save wrote {rt_total_bytes} bytes (>= 64 KiB)"
+    );
+    assert_eq!(daemon.read().unwrap().config_save_seq, cfg_seq_before);
+
+    // Runtime save_sync mutations (StartBlock, TakeBreak, Freeze) must write < 64 KiB
+    // and must not trigger config.json writes.
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(
+                Request::StartBlock {
+                    id: first_id.clone(),
+                    minutes: 90,
+                },
+                now + 3.0,
+            )
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(
+                Request::TakeBreak {
+                    id: first_id,
+                    minutes: 2,
+                },
+                now + 4.0,
+            )
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(Request::Freeze { minutes: 5 }, now + 5.0)
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+
+    let rt_total_bytes =
+        fs::metadata(&rt_file).unwrap().len() + fs::metadata(backup(&rt_file)).unwrap().len();
+    assert!(
+        rt_total_bytes < 64 * 1024,
+        "runtime save_sync wrote {rt_total_bytes} bytes (>= 64 KiB)"
+    );
+    assert_eq!(daemon.read().unwrap().config_save_seq, cfg_seq_before);
+
+    // Measure take_snapshot write-lock time for both runtime-only and config-dirty at 50k domains.
+    {
+        let mut d = daemon.write().unwrap();
+        d.runtime_dirty = true;
+    }
+    let t0 = Instant::now();
+    let rt_snap = take_snapshot(&daemon, Instant::now(), false).unwrap();
+    let rt_snap_us = t0.elapsed().as_micros();
+    assert!(rt_snap.config.is_none());
+    assert!(rt_snap.runtime.is_some());
+
+    {
+        let mut d = daemon.write().unwrap();
+        d.config_dirty = true;
+    }
+    let t1 = Instant::now();
+    let cfg_snap = take_snapshot(&daemon, Instant::now(), false).unwrap();
+    let cfg_snap_us = t1.elapsed().as_micros();
+    assert!(cfg_snap.config.is_some());
+    assert!(cfg_snap.runtime.is_none());
+    eprintln!(
+        "50k-domain benchmark: config.json={} bytes, runtime+bak={} bytes, \
+         runtime take_snapshot={} us, config take_snapshot={} us",
+        cfg_len, rt_total_bytes, rt_snap_us, cfg_snap_us
+    );
+}
+
+#[test]
+fn config_write_failure_prevents_runtime_write_ahead_of_config() {
+    let path = temp("config-before-runtime");
+    let cfg_file = config_path(&path);
+    let rt_file = runtime_path(&path);
+    // Make config.json a directory so writing config.json fails.
+    fs::create_dir(&cfg_file).unwrap();
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    d.p.frozen_until = 999.0;
+    d.config_dirty = true;
+    d.runtime_dirty = true;
+    let daemon = Arc::new(RwLock::new(d));
+    let saver = Saver::new(path.clone(), daemon.clone());
+
+    assert!(saver.save_sync(&daemon).is_err());
+    assert!(
+        !rt_file.exists(),
+        "runtime.json must not be committed when config.json fails"
+    );
+    let st = daemon.read().unwrap();
+    assert!(st.config_dirty);
+    assert!(st.runtime_dirty);
 }

@@ -92,7 +92,8 @@ pub struct Persisted {
     pub hardcore_last: f64,
     /// Websites of locked blocks, numbered in the order they were first
     /// locked (see [`Plan::priority`]).
-    pub lock_order: BTreeMap<String, u64>,
+    #[serde(with = "deepwork_core::model::arc_serde")]
+    pub lock_order: Arc<BTreeMap<String, u64>>,
     pub next_lock_order: u64,
     /// Block id -> wrong passwords in a row, and when the next guess may come.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -149,10 +150,13 @@ struct WarningKey {
 pub struct Daemon {
     pub p: Persisted,
     pub boot_id: String,
-    pub dirty: bool,
+    pub config_dirty: bool,
+    pub runtime_dirty: bool,
     pub stats_dirty: bool,
-    /// Monotonic counter incremented each time a persistence snapshot is taken.
-    pub(crate) save_seq: u64,
+    /// Monotonic counter incremented each time a config snapshot is taken.
+    pub(crate) config_save_seq: u64,
+    /// Monotonic counter incremented each time a runtime snapshot is taken.
+    pub(crate) runtime_save_seq: u64,
     challenges: HashMap<String, (UnlockScope, String)>,
     /// Block ids with a password verification currently running outside the lock.
     verifying: HashSet<String>,
@@ -259,9 +263,11 @@ impl Daemon {
         Self {
             p,
             boot_id,
-            dirty: false,
+            config_dirty: false,
+            runtime_dirty: false,
             stats_dirty: false,
-            save_seq: 0,
+            config_save_seq: 0,
+            runtime_save_seq: 0,
             challenges: HashMap::new(),
             verifying: HashSet::new(),
             events: VecDeque::new(),
@@ -347,6 +353,7 @@ impl Daemon {
                 }
             };
             let prev = now - wall_dt;
+            let mut config_changed = false;
             for b in &mut self.p.blocks {
                 // Schedules follow the wall clock, so a jump forward could
                 // skip the rest of a scheduled window. Keep it running for
@@ -370,7 +377,10 @@ impl Daemon {
                     b.rt.cooldown_unlock_at += skew;
                 }
                 shift(&mut b.rt.exit_cooldown_until);
-                shift(&mut b.config.protect_until);
+                if b.config.protect_until > now - skew {
+                    Arc::make_mut(&mut b.config).protect_until += skew;
+                    config_changed = true;
+                }
                 if let Some((start, end)) = window {
                     let real_now = prev + mono_dt;
                     let remaining = end - real_now;
@@ -403,8 +413,11 @@ impl Daemon {
                 })
                 .collect();
             self.sent_warnings = shifted;
-            self.dirty = true;
-            self.bump_config_version();
+            self.runtime_dirty = true;
+            if config_changed {
+                self.config_dirty = true;
+                self.bump_config_version();
+            }
             self.plan_dirty = true;
             self.push_event(
                 now,
@@ -424,11 +437,11 @@ impl Daemon {
             if let Some((start, _)) = b.window(now) {
                 if b.rt.lock_boot_id.is_empty() {
                     b.rt.lock_boot_id = boot.clone();
-                    self.dirty = true;
+                    self.runtime_dirty = true;
                 }
                 if !(start..=now).contains(&b.rt.cycle_start) {
                     b.rt.cycle_start = start;
-                    self.dirty = true;
+                    self.runtime_dirty = true;
                 }
             } else {
                 if !b.rt.lock_boot_id.is_empty()
@@ -443,34 +456,34 @@ impl Daemon {
                     b.rt.cycle_start = 0.0;
                     b.rt.undo_grace_until = 0.0;
                     b.rt.exit_cooldown_until = 0.0;
-                    self.dirty = true;
+                    self.runtime_dirty = true;
                 }
             }
             if b.rt.undo_grace_until != 0.0 && b.rt.undo_grace_until <= now {
                 b.rt.undo_grace_until = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             if b.rt.cooldown_unlock_at != 0.0
                 && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW || !b.locked(now, boot))
             {
                 b.rt.cooldown_unlock_at = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             if b.rt.session_unlocked_until != 0.0
                 && (b.rt.session_unlocked_until <= now || !b.in_window(now))
             {
                 b.rt.session_unlocked_until = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             if b.rt.settings_unlocked_until != 0.0 && b.rt.settings_unlocked_until <= now {
                 b.rt.settings_unlocked_until = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             if b.rt.exit_cooldown_until != 0.0
                 && now > b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
             {
                 b.rt.exit_cooldown_until = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
                 if has_break_cooldown(b.config.lock) {
@@ -482,11 +495,11 @@ impl Daemon {
                 b.rt.pause_until = 0.0;
                 b.rt.pause_grant = 0.0;
                 b.rt.pause_key.clear();
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             if b.rt.break_cooldown_until != 0.0 && b.rt.break_cooldown_until <= now {
                 b.rt.break_cooldown_until = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
                 self.plan_dirty = true;
             }
             b.rt.allowance_used.retain(|k, _| *k > cutoff);
@@ -644,21 +657,28 @@ impl Daemon {
                     if !new_locked.is_empty() {
                         new_locked.sort_unstable();
                         new_locked.dedup();
+                        let map = Arc::make_mut(lock_order);
                         for site in &new_locked {
-                            lock_order.insert(site.clone(), *next_lock_order);
+                            map.insert(site.clone(), *next_lock_order);
                             *next_lock_order += 1;
-                            self.dirty = true;
                         }
+                        self.config_dirty = true;
                     }
                 }
             }
-            let before = lock_order.len();
-            lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
-            if lock_order.len() != before {
-                self.dirty = true;
-            }
-            if lock_order.is_empty() {
+            if lock_order
+                .keys()
+                .any(|site| !locked_sites.contains(site.as_str()))
+            {
+                let map = Arc::make_mut(lock_order);
+                map.retain(|site, _| locked_sites.contains(site.as_str()));
+                if map.is_empty() {
+                    *next_lock_order = 0;
+                }
+                self.config_dirty = true;
+            } else if lock_order.is_empty() && *next_lock_order != 0 {
                 *next_lock_order = 0;
+                self.config_dirty = true;
             }
         }
 
@@ -789,7 +809,7 @@ impl Daemon {
                 format!("{app} is blocked"),
                 format!("Blocked by “{block}”"),
             );
-            self.dirty = true;
+            self.runtime_dirty = true;
         }
     }
 
@@ -834,14 +854,14 @@ impl Daemon {
             if self.p.hardcore_since != 0.0 && !recent {
                 self.p.hardcore_since = 0.0;
                 self.p.hardcore_last = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
             }
             self.was_hardcore = false;
             return 0.0;
         }
         if !recent {
             self.p.hardcore_since = now;
-            self.dirty = true;
+            self.runtime_dirty = true;
         }
         let end = self.p.hardcore_since + MAX_HARDCORE_SECONDS;
         if now >= end {
@@ -936,20 +956,27 @@ impl Daemon {
             if !new_locked.is_empty() {
                 new_locked.sort_unstable();
                 new_locked.dedup();
+                let map = Arc::make_mut(lock_order);
                 for site in &new_locked {
-                    lock_order.insert(site.clone(), *next_lock_order);
+                    map.insert(site.clone(), *next_lock_order);
                     *next_lock_order += 1;
-                    self.dirty = true;
                 }
+                self.config_dirty = true;
             }
         }
-        let before = lock_order.len();
-        lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
-        if lock_order.len() != before {
-            self.dirty = true;
-        }
-        if lock_order.is_empty() {
+        if lock_order
+            .keys()
+            .any(|site| !locked_sites.contains(site.as_str()))
+        {
+            let map = Arc::make_mut(lock_order);
+            map.retain(|site, _| locked_sites.contains(site.as_str()));
+            if map.is_empty() {
+                *next_lock_order = 0;
+            }
+            self.config_dirty = true;
+        } else if lock_order.is_empty() && *next_lock_order != 0 {
             *next_lock_order = 0;
+            self.config_dirty = true;
         }
     }
 
@@ -1011,7 +1038,7 @@ impl Daemon {
             }
         }
         if kept || carried {
-            self.dirty = true;
+            self.runtime_dirty = true;
         }
         self.sent_warnings
             .retain(|k| k.kind != WarningKind::Schedule);
@@ -1038,7 +1065,7 @@ impl Daemon {
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
         BlockStatus {
             id: b.id.clone(),
-            config: b.config.clone(),
+            config: (*b.config).clone(),
             has_password: !b.password_hash.is_empty(),
             active: window.is_some(),
             enforcing: b.enforcing(now),
@@ -1126,7 +1153,7 @@ impl Daemon {
                     let (effective_website_count, effective_app_count) = self.block_counts_for(b);
                     BlockStatusWire {
                         id: &b.id,
-                        config: (!omit_configs).then_some(&b.config),
+                        config: (!omit_configs).then_some(b.config.as_ref()),
                         has_password: !b.password_hash.is_empty(),
                         active: window.is_some(),
                         enforcing: b.enforcing(now),
@@ -1265,9 +1292,6 @@ impl Daemon {
                         self.finish_password_unlock(&id, &hash, matched, scope, now)
                     }
                 };
-                if resp.ok {
-                    self.dirty = true;
-                }
                 let mut wire = serde_json::to_vec(&resp).unwrap_or_default();
                 wire.push(b'\n');
                 wire
@@ -1293,14 +1317,7 @@ impl Daemon {
         now: f64,
     ) -> Vec<u8> {
         self.follow_zone(now);
-        let mutating = !matches!(
-            req,
-            Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
-        );
-        let (ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
-        if mutating && ok {
-            self.dirty = true;
-        }
+        let (_ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
         wire.push(b'\n');
         wire
     }
@@ -1523,7 +1540,8 @@ impl Daemon {
         if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
             self.check_hardcore_length(&b.config.name, start, end, now)?;
         }
-        if b.config.protect_until > now {
+        let has_protect_boot = b.config.protect_until > now;
+        if has_protect_boot {
             b.rt.protect_boot_id = self.boot_id.clone();
         }
         match password_hash.filter(|h| !h.is_empty()) {
@@ -1541,6 +1559,10 @@ impl Daemon {
         self.p.blocks.push(b);
         self.block_counts.insert(id.clone(), counts);
         self.bump_config_version();
+        self.config_dirty = true;
+        if has_protect_boot {
+            self.runtime_dirty = true;
+        }
         self.plan_dirty = true;
         Ok(id)
     }
@@ -1571,7 +1593,7 @@ impl Daemon {
             && let Some(old) = self.p.blocks.iter().find(|b| b.id == id)
         {
             let mut probe = old.clone();
-            probe.config = new.clone();
+            probe.config = Arc::new(new.clone());
             if let Some((start, end)) = probe.window(now)
                 && end > old.hardcore_until(now).unwrap_or(0.0)
             {
@@ -1617,9 +1639,11 @@ impl Daemon {
         if new.lock != LockKind::Password {
             b.password_hash.clear();
         }
+        let mut runtime_changed = false;
         // (Re)starting or extending a protection ties a restart lock to this boot.
         if new.protect_until > now && new.protect_until != b.config.protect_until {
             b.rt.protect_boot_id = boot;
+            runtime_changed = true;
         }
         // Breaks keep the rhythm they had, even if the window now starts
         // earlier. A new rhythm starts now, with focus: picked up halfway, it
@@ -1627,21 +1651,29 @@ impl Daemon {
         if let Some((start, _)) = b.window(now) {
             let same = (b.config.break_every, b.config.break_length)
                 == (new.break_every, new.break_length);
-            b.rt.cycle_start = if !same {
+            let next_cycle_start = if !same {
                 now
             } else if (start..=now).contains(&b.rt.cycle_start) {
                 b.rt.cycle_start
             } else {
                 start
             };
+            if b.rt.cycle_start != next_cycle_start {
+                b.rt.cycle_start = next_cycle_start;
+                runtime_changed = true;
+            }
         }
         let counts = (new.effective_websites().len(), new.effective_apps().len());
-        b.config = new;
-        if clear_guesses {
-            self.p.guesses.remove(id);
+        b.config = Arc::new(new);
+        if clear_guesses && self.p.guesses.remove(id).is_some() {
+            runtime_changed = true;
         }
         self.block_counts.insert(id.to_string(), counts);
         self.bump_config_version();
+        self.config_dirty = true;
+        if runtime_changed {
+            self.runtime_dirty = true;
+        }
         self.plan_dirty = true;
         Ok(())
     }
@@ -1654,12 +1686,13 @@ impl Daemon {
         let until = b.rt.exit_cooldown_until;
         if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
             b.rt.exit_cooldown_until = 0.0;
+            self.runtime_dirty = true;
             return Ok(());
         }
         let name = b.config.name.clone();
         if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
             b.rt.exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
-            self.dirty = true;
+            self.runtime_dirty = true;
             return Err(RequestError::new(
                 ErrorCode::Cooldown,
                 format!(
@@ -1682,6 +1715,7 @@ impl Daemon {
     fn cancel_exit(&mut self, id: &str) -> R<()> {
         let b = self.block_mut(id)?;
         b.rt.exit_cooldown_until = 0.0;
+        self.runtime_dirty = true;
         Ok(())
     }
 
@@ -1705,6 +1739,8 @@ impl Daemon {
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
         self.bump_config_version();
+        self.config_dirty = true;
+        self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())
     }
@@ -1749,6 +1785,7 @@ impl Daemon {
         b.rt.skip_until = 0.0;
         b.rt.exit_cooldown_until = 0.0;
         b.rt.lock_boot_id = boot;
+        self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())
     }
@@ -1778,6 +1815,7 @@ impl Daemon {
         b.rt.pause_key.clear();
         b.rt.break_cooldown_until = 0.0;
         self.sent_warnings.retain(|k| k.block_id != id);
+        self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())
     }
@@ -1851,7 +1889,7 @@ impl Daemon {
             if !b.locked(now, &boot) {
                 self.p.guesses.remove(id);
             }
-            self.dirty = true;
+            self.runtime_dirty = true;
             return UnlockStep::Done(Response::ok(()));
         }
         match b.config.lock {
@@ -1870,7 +1908,7 @@ impl Daemon {
                     }
                 }
                 self.challenges.remove(id);
-                self.dirty = true;
+                self.runtime_dirty = true;
                 UnlockStep::Done(Response::ok(()))
             }
             LockKind::Password => {
@@ -1885,7 +1923,7 @@ impl Daemon {
                     next = now + MAX_GUESS_WAIT;
                     if let Some(entry) = self.p.guesses.get_mut(id) {
                         entry.1 = next;
-                        self.dirty = true;
+                        self.runtime_dirty = true;
                     }
                 }
                 if now < next {
@@ -1921,7 +1959,7 @@ impl Daemon {
                 }
                 if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
                     b.rt.cooldown_unlock_at = 0.0;
-                    self.dirty = true;
+                    self.runtime_dirty = true;
                     return UnlockStep::Done(wrap::<()>(Err(RequestError::new(
                         ErrorCode::Locked,
                         "The unlock claim window expired. Request a new cooldown to unlock.",
@@ -1936,7 +1974,7 @@ impl Daemon {
                     }
                 }
                 b.rt.cooldown_unlock_at = 0.0;
-                self.dirty = true;
+                self.runtime_dirty = true;
                 self.plan_dirty = true;
                 UnlockStep::Done(Response::ok(()))
             }
@@ -1965,6 +2003,7 @@ impl Daemon {
         }
         let unlock_at = now + b.config.cooldown_minutes as f64 * 60.0;
         b.rt.cooldown_unlock_at = unlock_at;
+        self.runtime_dirty = true;
         Ok(unlock_at)
     }
 
@@ -1974,6 +2013,7 @@ impl Daemon {
             return Err("This block doesn't use a cooldown lock".into());
         }
         b.rt.cooldown_unlock_at = 0.0;
+        self.runtime_dirty = true;
         Ok(())
     }
 
@@ -1991,7 +2031,7 @@ impl Daemon {
         self.follow_zone(now);
         let res = self.apply_password_unlock(id, expected_hash, matched, scope, now);
         if res.is_ok() {
-            self.dirty = true;
+            self.runtime_dirty = true;
         }
         wrap(res)
     }
@@ -2035,7 +2075,7 @@ impl Daemon {
                 }
             }
             self.challenges.remove(id);
-            self.dirty = true;
+            self.runtime_dirty = true;
             return Ok(());
         }
         let (wrong, _) = self.p.guesses.get(id).copied().unwrap_or_default();
@@ -2047,7 +2087,7 @@ impl Daemon {
             (FIRST_GUESS_WAIT * 2f64.powi(doublings)).min(MAX_GUESS_WAIT)
         };
         self.p.guesses.insert(id.to_string(), (wrong, now + wait));
-        self.dirty = true;
+        self.runtime_dirty = true;
         let message = if wait > 0.0 {
             format!("Wrong password. Try again in {}.", seconds_text(wait))
         } else {
@@ -2087,6 +2127,7 @@ impl Daemon {
         b.rt.pause_grant = grant;
         b.rt.pause_key = key.clone();
         *b.rt.allowance_used.entry(key).or_default() += grant;
+        self.runtime_dirty = true;
         self.plan_dirty = true;
         self.sent_warnings
             .retain(|k| !(k.block_id == id && k.kind == WarningKind::BreakEnd));
@@ -2116,6 +2157,7 @@ impl Daemon {
                 b.rt.break_cooldown_until =
                     b.rt.break_cooldown_until.max(now + LOCKED_BREAK_COOLDOWN);
             }
+            self.runtime_dirty = true;
             self.plan_dirty = true;
             self.sent_warnings
                 .retain(|k| !(k.block_id == id && k.kind == WarningKind::BreakEnd));
@@ -2157,6 +2199,7 @@ impl Daemon {
         }
         self.p.settings = settings;
         self.bump_config_version();
+        self.config_dirty = true;
         self.plan_dirty = true;
         Ok(())
     }
@@ -2172,6 +2215,7 @@ impl Daemon {
             return Err("Freeze for between 1 minute and 12 hours".into());
         }
         self.p.frozen_until = self.p.frozen_until.max(now + minutes as f64 * 60.0);
+        self.runtime_dirty = true;
         self.plan_dirty = true;
         self.push_event(
             now,

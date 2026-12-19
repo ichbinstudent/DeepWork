@@ -362,7 +362,7 @@ fn long_sessions_cant_become_hardcore() {
     );
     let hardcore = BlockConfig {
         lock: LockKind::Hardcore,
-        ..d.p.blocks[0].config.clone()
+        ..(*d.p.blocks[0].config).clone()
     };
     let update = |d: &mut Daemon, now| {
         d.handle(
@@ -410,7 +410,7 @@ fn long_sessions_cant_become_hardcore() {
     );
     assert!(update(&mut d, T + 240.0).ok, "a short one may");
     // Once hardcore, adding to it is fine.
-    let mut more = d.p.blocks[0].config.clone();
+    let mut more = (*d.p.blocks[0].config).clone();
     more.apps.push("lutris".into());
     let r = d.handle(
         Request::UpdateBlock {
@@ -469,7 +469,7 @@ fn protection_date_follows_the_lock_type() {
         ..sites()
     };
     let off = |d: &Daemon| {
-        let mut c = d.p.blocks[0].config.clone();
+        let mut c = (*d.p.blocks[0].config).clone();
         c.protect_until = 0.0;
         c
     };
@@ -748,7 +748,7 @@ fn locked_schedule_can_only_change_when_off() {
     };
     let (mut d, id) = daemon_with(cfg, None);
     d.tick(T, 1.0, 1.0);
-    let mut off = d.p.blocks[0].config.clone();
+    let mut off = (*d.p.blocks[0].config).clone();
     off.schedule_enabled = false;
     let upd = |off: &BlockConfig| Request::UpdateBlock {
         id: id.clone(),
@@ -759,7 +759,7 @@ fn locked_schedule_can_only_change_when_off() {
     assert!(!d.handle(upd(&off), T).ok);
     assert!(!d.handle(Request::StopBlock { id: id.clone() }, T).ok);
     assert!(!d.handle(Request::DeleteBlock { id: id.clone() }, T).ok);
-    let mut shorter = d.p.blocks[0].config.clone();
+    let mut shorter = (*d.p.blocks[0].config).clone();
     shorter.schedule[0][1] -= 30;
     assert!(!d.handle(upd(&shorter), T).ok);
     // after the window: anything goes
@@ -894,7 +894,7 @@ fn websites_of_locked_blocks_come_first() {
     assert_eq!(plan.priority.len(), plan.domains.len());
 
     // Add thousands of sites that sort before it to the locked block.
-    let mut cfg = d.p.blocks[1].config.clone();
+    let mut cfg = (*d.p.blocks[1].config).clone();
     cfg.websites
         .extend((0..3000).map(|i| format!("a{i:04}.earlier")));
     assert!(
@@ -940,7 +940,7 @@ fn websites_of_protected_blocks_keep_their_place() {
         },
         None,
     );
-    let mut cfg = d.p.blocks[0].config.clone();
+    let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites
         .extend((0..3000).map(|i| format!("a{i:04}.earlier")));
     let update = Request::UpdateBlock {
@@ -990,7 +990,7 @@ fn random_lock_flow() {
             .ok
     );
     // weakening edit refused, strengthening accepted
-    let mut cfg = d.p.blocks[0].config.clone();
+    let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.clear();
     assert!(
         !d.handle(
@@ -1003,7 +1003,7 @@ fn random_lock_flow() {
         )
         .ok
     );
-    let mut cfg = d.p.blocks[0].config.clone();
+    let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("youtube.com".into());
     assert!(
         d.handle(
@@ -1524,7 +1524,7 @@ fn time_zone_change_is_noticed_by_requests() {
     };
     let (mut d, id) = daemon_with(cfg, None);
     d.zone = Some(east);
-    let mut off = d.p.blocks[0].config.clone();
+    let mut off = (*d.p.blocks[0].config).clone();
     off.schedule_enabled = false;
     let r = d.handle(
         Request::UpdateBlock {
@@ -1569,7 +1569,7 @@ fn a_new_break_rhythm_starts_with_focus() {
     d.tick(t, 1.0, 1.0);
     assert!(d.p.blocks[0].enforcing(t));
     for (every, length) in [(30, 5), (30, 1)] {
-        let mut cfg = d.p.blocks[0].config.clone();
+        let mut cfg = (*d.p.blocks[0].config).clone();
         (cfg.break_every, cfg.break_length) = (every, length);
         let r = d.handle(
             Request::UpdateBlock {
@@ -1833,18 +1833,24 @@ fn time_zone_change_carries_over_break_allowance() {
     assert_eq!(d.p.blocks[0].allowance_left(t), 0.0);
 
     // Jump forward across midnight into tomorrow (UTC -> UTC+14).
-    d.dirty = false;
+    d.config_dirty = false;
+    d.runtime_dirty = false;
     pin_zone(east.clone());
     d.zone_changed(&utc, t + 601.0);
-    assert!(d.dirty, "carrying over allowance marks state dirty");
+    assert!(
+        d.runtime_dirty,
+        "carrying over allowance marks runtime state dirty"
+    );
+    assert!(!d.config_dirty);
     assert_eq!(d.p.blocks[0].allowance_left(t + 601.0), 0.0);
     assert!(d.take_break(&id, 1, t + 601.0).is_err());
 
     // Jump backward across two dates (UTC+14 -> UTC-12).
-    d.dirty = false;
+    d.runtime_dirty = false;
     pin_zone(west.clone());
     d.zone_changed(&east, t + 602.0);
-    assert!(d.dirty);
+    assert!(d.runtime_dirty);
+    assert!(!d.config_dirty);
     assert_eq!(d.p.blocks[0].allowance_left(t + 602.0), 0.0);
     assert!(d.take_break(&id, 1, t + 602.0).is_err());
 
@@ -1944,7 +1950,8 @@ fn update_stats_tracks_stats_dirty() {
         },
         None,
     );
-    d.dirty = false;
+    d.config_dirty = false;
+    d.runtime_dirty = false;
     d.stats_dirty = false;
 
     // Idle tick does not mark stats_dirty.
@@ -1953,11 +1960,13 @@ fn update_stats_tracks_stats_dirty() {
 
     // Active enforcing tick increments focus_seconds and marks stats_dirty.
     assert!(d.handle(Request::StartBlock { id, minutes: 10 }, T).ok);
-    d.dirty = false;
+    d.config_dirty = false;
+    d.runtime_dirty = false;
     d.stats_dirty = false;
     d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.stats_dirty);
-    assert!(!d.dirty);
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
 
     // Trimming old stats marks stats_dirty even when idle.
     let mut idle = Daemon::new(
@@ -2066,7 +2075,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
     assert!(p_start.domains.contains("reddit.com"));
 
     // UpdateBlock (adding a website while locked) -> rebuilds on next tick.
-    let mut updated_cfg = d.p.blocks[0].config.clone();
+    let mut updated_cfg = (*d.p.blocks[0].config).clone();
     updated_cfg.websites.push("news.ycombinator.com".into());
     assert!(
         d.handle(
@@ -2308,7 +2317,7 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
     let gen1 = d.plan_generation;
 
     // Add websites that sort alphabetically before the existing locked ones.
-    let mut cfg = d.p.blocks[0].config.clone();
+    let mut cfg = (*d.p.blocks[0].config).clone();
     cfg.websites.push("beta.example".into());
     cfg.websites.push("alpha.example".into());
     assert!(
@@ -3719,9 +3728,10 @@ fn failed_password_guess_marks_dirty_and_survives_restart() {
         .ok
     );
 
-    // Each failed guess marks dirty even though Unlock returns an error.
+    // Each failed guess marks runtime_dirty even though Unlock returns an error.
     for i in 0..5 {
-        d.dirty = false;
+        d.config_dirty = false;
+        d.runtime_dirty = false;
         let resp = d.handle(
             Request::Unlock {
                 id: id.clone(),
@@ -3731,7 +3741,11 @@ fn failed_password_guess_marks_dirty_and_survives_restart() {
             T,
         );
         assert!(!resp.ok);
-        assert!(d.dirty, "failed guess #{i} must mark state dirty");
+        assert!(
+            d.runtime_dirty,
+            "failed guess #{i} must mark runtime state dirty"
+        );
+        assert!(!d.config_dirty);
     }
 
     // Roundtrip Persisted through JSON (simulating daemon restart).
@@ -4466,12 +4480,14 @@ fn persisted_state_without_warning_minutes_loads_with_defaults() {
 #[test]
 fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
-    assert!(!d.dirty);
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
     assert!(!d.stats_dirty);
 
     // Zero counts are ignored and do not mark stats_dirty.
     d.record_website_blocks(T, BTreeMap::from([("reddit.com".into(), 0)]));
-    assert!(!d.dirty);
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
     assert!(!d.stats_dirty);
     assert!(d.p.stats.is_empty());
 
@@ -4481,7 +4497,10 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
         batch.insert(format!("site-{i:03}.example"), 1);
     }
     d.record_website_blocks(T, batch);
-    assert!(!d.dirty, "website blocks should use stats_dirty, not dirty");
+    assert!(
+        !d.config_dirty && !d.runtime_dirty,
+        "website blocks should use stats_dirty, not config_dirty/runtime_dirty"
+    );
     assert!(d.stats_dirty);
 
     // 101st distinct domain still increments blocked_websites total, but does not grow map.

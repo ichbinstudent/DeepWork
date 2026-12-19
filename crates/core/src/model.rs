@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -578,11 +579,35 @@ pub struct BlockRuntime {
     pub allowance_used: BTreeMap<String, f64>,
 }
 
+/// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.
+pub mod arc_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, T>(value: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        T::deserialize(deserializer).map(Arc::new)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Block {
     pub id: String,
-    pub config: BlockConfig,
+    #[serde(with = "arc_serde")]
+    pub config: Arc<BlockConfig>,
     pub password_hash: String,
     pub rt: BlockRuntime,
 }
@@ -1238,7 +1263,7 @@ impl Block {
         let id: String = random_text(12).to_lowercase();
         Self {
             id,
-            config,
+            config: Arc::new(config),
             ..Default::default()
         }
     }

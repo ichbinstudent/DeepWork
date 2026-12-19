@@ -101,8 +101,9 @@ ok "update keeps blocks and the lock"
 
 # Forget the locked block (the test can't wait for it), then remove.
 stop_service
-rm /var/lib/deepwork/state.json
-rm -f /var/lib/deepwork/state.json.bak
+rm /var/lib/deepwork/config.json /var/lib/deepwork/runtime.json
+rm -f /var/lib/deepwork/config.json.bak /var/lib/deepwork/runtime.json.bak \
+    /var/lib/deepwork/state.json /var/lib/deepwork/state.json.bak
 start_service
 remove || fail "remove"
 stop_service
