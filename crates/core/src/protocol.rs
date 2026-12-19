@@ -90,6 +90,7 @@ pub enum ErrorCode {
     Unsupported,
     InvalidInput,
     NotFound,
+    Unauthorized,
     #[serde(other)]
     Unknown,
 }
