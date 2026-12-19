@@ -29,23 +29,23 @@ impl WebRules {
     }
 }
 
-fn matches_domain_set(host: &str, set: &HashSet<String>) -> bool {
+/// Return the configured domain in `domains` matching `host` (either `host`
+/// itself or a parent domain), after normalizing case and trailing dots.
+pub fn matched_domain<'a>(host: &str, domains: &'a HashSet<String>) -> Option<&'a str> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut s = host.as_str();
     loop {
-        if set.contains(s) {
-            return true;
+        if let Some(domain) = domains.get(s) {
+            return Some(domain.as_str());
         }
-        match s.find('.') {
-            Some(i) => s = &s[i + 1..],
-            None => return false,
-        }
+        let i = s.find('.')?;
+        s = &s[i + 1..];
     }
 }
 
 /// `example.com` blocks `example.com` and every subdomain.
 pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
-    matches_domain_set(host, blocked)
+    matched_domain(host, blocked).is_some()
 }
 
 /// Whether `host` is denied by `blocked` or excluded by any active allowlist
@@ -55,12 +55,12 @@ pub fn is_blocked_with(
     blocked: &HashSet<String>,
     allowlists: &[HashSet<String>],
 ) -> bool {
-    if matches_domain_set(host, blocked) {
+    if matched_domain(host, blocked).is_some() {
         return true;
     }
     allowlists
         .iter()
-        .any(|allowed| !matches_domain_set(host, allowed))
+        .any(|allowed| matched_domain(host, allowed).is_none())
 }
 
 // ----------------------------------------------------------------------------- TLS

@@ -10,6 +10,7 @@ mod dialogs;
 mod editor;
 mod pages;
 mod platform;
+mod prefs;
 mod store;
 mod theme;
 mod util;
@@ -50,18 +51,20 @@ fn load_style() {
 fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
     match kind {
         "hardcore_break" => Some(NotificationUrgency::Warning),
-        "app_blocked" | "block_started" | "block_ended" | "break_started" | "break_ended"
-        | "frozen" | "thawed" | "clock" => Some(NotificationUrgency::Info),
+        "app_blocked" | "block_started" | "block_ended" | "block_warning" | "break_started"
+        | "break_ended" | "frozen" | "thawed" | "clock" => Some(NotificationUrgency::Info),
         _ => None,
     }
 }
 
 fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
-    if ev.kind == "app_blocked" {
+    match ev.kind.as_str() {
         // Shared id so repeated "app blocked" messages replace each other.
-        "deepwork-app_blocked".to_string()
-    } else {
-        format!("deepwork-{}-{}", ev.kind, ev.seq)
+        "app_blocked" => "deepwork-app_blocked".to_string(),
+        // Distinct id per warning event so simultaneous warnings for different
+        // blocks do not overwrite each other.
+        "block_warning" => format!("deepwork-block-warning-{}", ev.seq),
+        _ => format!("deepwork-{}-{}", ev.kind, ev.seq),
     }
 }
 
@@ -179,7 +182,7 @@ impl App {
                 app.send(
                     "deepwork-error",
                     "DeepWork",
-                    &e.to_string(),
+                    &crate::util::log_and_format_client_error(&e),
                     NotificationUrgency::Error,
                 );
             }
@@ -203,7 +206,24 @@ impl App {
                             dialogs::start(&self.show(Some("focus")), &b, Some(m));
                         }
                         TrayStartDecision::Execute(m) => {
-                            self.report(move |c| c.start_block(&id, m));
+                            let app = Rc::downgrade(self);
+                            let id_rpc = id.clone();
+                            self.store.run_and_refresh(
+                                move |c| c.start_block(&id_rpc, m),
+                                move |r| match r {
+                                    Ok(_) => prefs::save_last_start(&id, m),
+                                    Err(e) => {
+                                        if let Some(app) = app.upgrade() {
+                                            app.send(
+                                                "deepwork-error",
+                                                "DeepWork",
+                                                &util::log_and_format_client_error(&e),
+                                                NotificationUrgency::Error,
+                                            );
+                                        }
+                                    }
+                                },
+                            );
                         }
                     }
                 }
@@ -340,6 +360,12 @@ fn main() -> glib::ExitCode {
             gapp.add_action_entries([show, about, quit]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
+            gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
+            gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
+            gapp.set_accels_for_action("win.nav-blocks", &["<Control>2"]);
+            gapp.set_accels_for_action("win.nav-freeze", &["<Control>3"]);
+            gapp.set_accels_for_action("win.nav-stats", &["<Control>4"]);
+            gapp.set_accels_for_action("win.nav-settings", &["<Control>5"]);
 
             let store = app.store.clone();
             store.refresh();
@@ -397,148 +423,4 @@ fn main() -> glib::ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::platform::tray_menu::test_util::block;
-    use deepwork_core::model::LockKind;
-    use deepwork_core::protocol::Event;
-
-    fn event(seq: u64, kind: &str) -> Event {
-        Event {
-            seq,
-            ts: 1_700_000_000.0,
-            kind: kind.into(),
-            title: "Title".into(),
-            body: "Body".into(),
-        }
-    }
-
-    #[test]
-    fn event_urgency_allowlist_and_levels() {
-        assert_eq!(
-            event_urgency("hardcore_break"),
-            Some(NotificationUrgency::Warning)
-        );
-        assert!(NotificationUrgency::Warning.is_urgent());
-        assert!(NotificationUrgency::Error.is_urgent());
-        assert!(!NotificationUrgency::Info.is_urgent());
-
-        for kind in [
-            "app_blocked",
-            "block_started",
-            "block_ended",
-            "break_started",
-            "break_ended",
-            "frozen",
-            "thawed",
-            "clock",
-        ] {
-            assert_eq!(
-                event_urgency(kind),
-                Some(NotificationUrgency::Info),
-                "expected Info for {kind}"
-            );
-        }
-        assert_eq!(event_urgency("unknown"), None);
-    }
-
-    #[test]
-    fn notification_id_is_unique_for_lifecycle_and_shared_for_app_blocked() {
-        assert_eq!(
-            notification_id(&event(1, "block_started")),
-            "deepwork-block_started-1"
-        );
-        assert_eq!(
-            notification_id(&event(2, "block_started")),
-            "deepwork-block_started-2"
-        );
-        assert_eq!(
-            notification_id(&event(3, "break_started")),
-            "deepwork-break_started-3"
-        );
-        assert_eq!(
-            notification_id(&event(4, "break_ended")),
-            "deepwork-break_ended-4"
-        );
-        assert_eq!(
-            notification_id(&event(5, "hardcore_break")),
-            "deepwork-hardcore_break-5"
-        );
-        assert_eq!(
-            notification_id(&event(10, "app_blocked")),
-            "deepwork-app_blocked"
-        );
-        assert_eq!(
-            notification_id(&event(11, "app_blocked")),
-            "deepwork-app_blocked"
-        );
-    }
-
-    #[test]
-    fn notification_priority_and_build() {
-        assert_eq!(
-            notification_priority(NotificationUrgency::Info),
-            gio::NotificationPriority::Normal
-        );
-        assert_eq!(
-            notification_priority(NotificationUrgency::Warning),
-            gio::NotificationPriority::Urgent
-        );
-        assert_eq!(
-            notification_priority(NotificationUrgency::Error),
-            gio::NotificationPriority::High
-        );
-        // Verify constructing gio::Notification with default action & priority works headlessly.
-        let _ = build_notification("Title", "Body", NotificationUrgency::Info);
-        let _ = build_notification("Hardcore", "Recovery window", NotificationUrgency::Warning);
-        let _ = build_notification("DeepWork", "Error", NotificationUrgency::Error);
-    }
-
-    #[test]
-    fn toast_message_formats_errors_and_alerts() {
-        assert_eq!(
-            toast_message("DeepWork", "Block is locked"),
-            "Block is locked"
-        );
-        assert_eq!(toast_message("", "Block is locked"), "Block is locked");
-        assert_eq!(toast_message("Headline", ""), "Headline");
-        assert_eq!(
-            toast_message(
-                "Administrator rights are back for an hour",
-                "Hardcore mode resumes after 15:00."
-            ),
-            "Administrator rights are back for an hour — Hardcore mode resumes after 15:00."
-        );
-    }
-
-    #[test]
-    fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
-        for lock in LockKind::ALL {
-            let mut idle = block(false, false);
-            idle.config.lock = lock;
-            let expected_start = if lock == LockKind::None {
-                TrayStartDecision::Execute(120)
-            } else {
-                TrayStartDecision::Confirm(120)
-            };
-            assert_eq!(tray_start_decision(&idle, 120, false), expected_start);
-
-            let mut active = block(true, lock != LockKind::None);
-            active.config.lock = lock;
-            let expected_add = if lock == LockKind::None {
-                TrayStartDecision::Execute(60)
-            } else {
-                TrayStartDecision::Confirm(60)
-            };
-            assert_eq!(tray_start_decision(&active, 60, true), expected_add);
-        }
-
-        // An active block marked locked requires confirmation even if lock is None.
-        let mut locked_none = block(true, true);
-        locked_none.config.lock = LockKind::None;
-        assert_eq!(
-            tray_start_decision(&locked_none, 15, true),
-            TrayStartDecision::Confirm(15)
-        );
-    }
-}
+mod tests;

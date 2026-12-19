@@ -4,10 +4,72 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::client::ClientError;
+use deepwork_core::lists::{FilterList, TargetOs};
 use deepwork_core::model::{BlockConfig, LockKind};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_clock, format_time};
 use gtk::gdk;
+
+/// Convert a [`ClientError`] into plain-language copy suitable for desktop GUI
+/// surfaces (toasts, tray notifications, inline form errors).
+///
+/// Human-written daemon refusals (`ClientError::Refused`) are preserved as-is,
+/// while transport/OS and protocol errors are translated into actionable
+/// messages free of raw `std::io::Error` or `serde_json` details.
+pub fn format_client_error(err: &ClientError) -> String {
+    match err {
+        ClientError::Refused { message, .. } => {
+            if message.trim().is_empty() {
+                "The DeepWork service couldn't complete that request.".to_string()
+            } else {
+                message.clone()
+            }
+        }
+        ClientError::ServiceNotRunning => {
+            "Couldn't reach the DeepWork service. Check that it's running and try again."
+                .to_string()
+        }
+        ClientError::PermissionDenied => {
+            "You don't have permission to connect to the DeepWork service.".to_string()
+        }
+        ClientError::SpoofedService => {
+            "Another program is posing as the DeepWork service. Restart your computer, and if \
+             that doesn't help, ask an administrator to look for it."
+                .to_string()
+        }
+        ClientError::Unavailable(detail) => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("posing as") {
+                "Another program is posing as the DeepWork service. Restart your computer, and if \
+                 that doesn't help, ask an administrator to look for it."
+                    .to_string()
+            } else if lower.contains("aren't allowed")
+                || lower.contains("not allowed")
+                || lower.contains("permission")
+            {
+                "You don't have permission to connect to the DeepWork service.".to_string()
+            } else {
+                "Couldn't reach the DeepWork service. Check that it's running and try again."
+                    .to_string()
+            }
+        }
+        ClientError::Protocol(_) => {
+            "Received an unexpected reply from the DeepWork service. Try restarting the app or \
+             service."
+                .to_string()
+        }
+    }
+}
+
+/// Log raw transport/protocol failure details to stderr for troubleshooting and
+/// return the plain-language GUI message from [`format_client_error`].
+pub fn log_and_format_client_error(err: &ClientError) -> String {
+    if !matches!(err, ClientError::Refused { .. }) {
+        eprintln!("deepwork: {err}");
+    }
+    format_client_error(err)
+}
 
 /// Persistent inline form validation error bound to a GTK4 widget.
 ///
@@ -379,16 +441,27 @@ pub fn rebuild_listbox(
     }
 }
 
-/// "22 websites · 4 apps" for a filter list.
-pub fn list_summary(l: &deepwork_core::lists::FilterList) -> String {
+/// "22 websites · 2 apps" for a filter list on `os`, counting distinct
+/// OS-relevant applications.
+pub fn list_summary_for(l: &FilterList, os: TargetOs) -> String {
     let mut parts = vec![];
     if !l.websites.is_empty() {
         parts.push(plural(l.websites.len(), "website", "websites"));
     }
-    if !l.apps.is_empty() {
-        parts.push(plural(l.apps.len(), "app", "apps"));
+    let app_count = l
+        .apps_for(os)
+        .map(|a| a.label.unwrap_or(a.rule))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if app_count > 0 {
+        parts.push(plural(app_count, "app", "apps"));
     }
     parts.join(" · ")
+}
+
+/// "22 websites · 2 apps" for a filter list on the current OS.
+pub fn list_summary(l: &FilterList) -> String {
+    list_summary_for(l, TargetOs::current())
 }
 
 /// "all apps but 2" for a block that allows only some apps.
