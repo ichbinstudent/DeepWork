@@ -415,6 +415,15 @@ fn format_client_error_translates_transport_and_protocol_errors() {
         "“Work” is locked, so you can't turn off encrypted DNS blocking right now."
     );
 
+    let not_running = format_client_error(&ClientError::ServiceNotRunning);
+    assert!(not_running.contains("DeepWork service"));
+
+    let denied = format_client_error(&ClientError::PermissionDenied);
+    assert!(denied.to_ascii_lowercase().contains("permission"));
+
+    let spoofed = format_client_error(&ClientError::SpoofedService);
+    assert!(spoofed.contains("posing as"));
+
     let io_err = ClientError::Unavailable("Broken pipe (os error 32)".into());
     let io_msg = format_client_error(&io_err);
     assert!(!io_msg.contains("Broken pipe"));

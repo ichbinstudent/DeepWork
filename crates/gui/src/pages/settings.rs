@@ -4,10 +4,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::Settings;
+use deepwork_core::model::{Settings, format_warning_minutes, parse_warning_minutes};
 use deepwork_core::protocol::{NetStatus, Status};
 
-use crate::util::{FormError, log_and_format_client_error, rebuild_listbox, set_row_key};
+use crate::util::{
+    FormError, has_focus_within, log_and_format_client_error, rebuild_listbox, set_row_key,
+};
 use crate::window::Ctx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +205,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     group.add(settings_error.widget());
     content.append(&group);
 
+    let notifications = adw::PreferencesGroup::builder()
+        .title("Notifications")
+        .description(
+            "Desktop warnings before a scheduled block starts or a break ends. \
+             Enter comma-separated minutes (for example, 5, 1), or leave empty to turn off.",
+        )
+        .build();
+    let warning_row = adw::EntryRow::builder()
+        .title("Warn before blocking (minutes)")
+        .show_apply_button(true)
+        .build();
+    let warning_error = FormError::new(&warning_row);
+    warning_error.clear_on_changed(&warning_row);
+    notifications.add(&warning_row);
+    notifications.add(warning_error.widget());
+    content.append(&notifications);
+
     // Only shown while a hardcore block runs.
     let hardcore = adw::PreferencesGroup::builder()
         .title("Hardcore mode")
@@ -231,6 +250,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     content.append(&limits);
 
+    let help = adw::PreferencesGroup::builder().title("Help").build();
+    let troubleshooting = adw::ActionRow::builder()
+        .title("Troubleshooting guide")
+        .subtitle("Service status, access errors, and blocking checks")
+        .activatable(true)
+        .build();
+    troubleshooting.add_suffix(&crate::util::decorative_icon("adw-external-link-symbolic"));
+    {
+        let window = ctx.window.clone();
+        troubleshooting.connect_activated(move |_| {
+            gtk::UriLauncher::new(crate::TROUBLESHOOTING_URL).launch(
+                Some(&window),
+                gtk::gio::Cancellable::NONE,
+                |_| {},
+            );
+        });
+    }
+    help.add(&troubleshooting);
+    content.append(&help);
+
     // Programmatic updates must not be sent back to the daemon.
     let syncing = Rc::new(Cell::new(false));
     let in_flight = Rc::new(Cell::new(false));
@@ -251,9 +290,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             in_flight.set(true);
             doh.set_sensitive(false);
             filter.set_sensitive(false);
+            let current = ctx
+                .store
+                .status()
+                .map(|s| s.settings.clone())
+                .unwrap_or_default();
             let settings = Settings {
                 block_doh: doh.is_active(),
                 https_filter: filter.is_active(),
+                warning_minutes: current.warning_minutes,
             };
             let (ctx2, doh, filter, syncing, in_flight, settings_error, target) = (
                 ctx.clone(),
@@ -291,6 +336,68 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     filter.connect_active_notify(move |row| send(row));
 
+    let last_synced_warnings: Rc<RefCell<Option<Vec<u32>>>> = Rc::new(RefCell::new(None));
+    let warning_in_flight = Rc::new(Cell::new(false));
+    {
+        let (ctx, warning_row, warning_error, warning_in_flight, last_synced_warnings) = (
+            ctx.clone(),
+            warning_row.clone(),
+            warning_error.clone(),
+            warning_in_flight.clone(),
+            last_synced_warnings.clone(),
+        );
+        warning_row.connect_apply(move |row| {
+            if warning_in_flight.get() {
+                return;
+            }
+            warning_error.clear();
+            let parsed = match parse_warning_minutes(&row.text()) {
+                Ok(v) => v,
+                Err(e) => {
+                    warning_error.set(&e.0);
+                    return;
+                }
+            };
+            let current = ctx
+                .store
+                .status()
+                .map(|s| s.settings.clone())
+                .unwrap_or_default();
+            let settings = Settings {
+                block_doh: current.block_doh,
+                https_filter: current.https_filter,
+                warning_minutes: parsed,
+            };
+            warning_in_flight.set(true);
+            row.set_sensitive(false);
+            let (ctx2, row, warning_error, warning_in_flight, last_synced_warnings) = (
+                ctx.clone(),
+                row.clone(),
+                warning_error.clone(),
+                warning_in_flight.clone(),
+                last_synced_warnings.clone(),
+            );
+            ctx.store.run_and_refresh(
+                move |c| c.set_settings(settings),
+                move |res| {
+                    warning_in_flight.set(false);
+                    row.set_sensitive(true);
+                    if let Some(s) = ctx2.store.status() {
+                        let formatted = format_warning_minutes(&s.settings.warning_minutes);
+                        if row.text().as_str() != formatted {
+                            row.set_text(&formatted);
+                        }
+                        *last_synced_warnings.borrow_mut() =
+                            Some(s.settings.warning_minutes.clone());
+                    }
+                    if let Err(e) = res {
+                        warning_error.set(&log_and_format_client_error(&e));
+                    }
+                },
+            );
+        });
+    }
+
     let prev_warnings: RefCell<Option<Vec<String>>> = RefCell::new(None);
     let prev_settings: Cell<Option<Settings>> = Cell::new(None);
     let prev_locked: Cell<bool> = Cell::new(false);
@@ -299,6 +406,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let ctx = ctx.clone();
         let group = group.clone();
         let settings_error = settings_error.clone();
+        let warning_row = warning_row.clone();
+        let warning_in_flight = warning_in_flight.clone();
+        let last_synced_warnings = last_synced_warnings.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
             let caps = ctx.store.capabilities();
@@ -310,7 +420,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 doh.set_sensitive(caps.encrypted_dns);
                 filter.set_sensitive(caps.https_filter);
             }
-            let last_settings = prev_settings.replace(Some(s.settings));
+            if !warning_in_flight.get() {
+                let changed = last_synced_warnings.borrow().as_deref()
+                    != Some(s.settings.warning_minutes.as_slice());
+                if changed
+                    && (last_synced_warnings.borrow().is_none() || !has_focus_within(&warning_row))
+                {
+                    let formatted = format_warning_minutes(&s.settings.warning_minutes);
+                    if warning_row.text().as_str() != formatted {
+                        warning_row.set_text(&formatted);
+                    }
+                    *last_synced_warnings.borrow_mut() = Some(s.settings.warning_minutes.clone());
+                }
+                warning_row.set_sensitive(true);
+            }
+            let last_settings = prev_settings.replace(Some(s.settings.clone()));
             let had_locked = prev_locked.replace(s.blocks.iter().any(|b| b.locked));
             if settings_error.widget().is_visible()
                 && should_clear_settings_error(&s, last_settings, had_locked)
@@ -435,6 +559,7 @@ mod tests {
         let settings = Settings {
             block_doh: false,
             https_filter: false,
+            ..Default::default()
         };
         let fw = firewall_status_display(&net_available(), &settings, "Linux");
         assert_eq!(fw.text, "Off");
@@ -449,14 +574,17 @@ mod tests {
             Settings {
                 block_doh: true,
                 https_filter: false,
+                ..Default::default()
             },
             Settings {
                 block_doh: false,
                 https_filter: true,
+                ..Default::default()
             },
             Settings {
                 block_doh: true,
                 https_filter: true,
+                ..Default::default()
             },
         ] {
             let fw = firewall_status_display(&net_available(), &settings, "Linux");
@@ -471,6 +599,7 @@ mod tests {
         let settings = Settings {
             block_doh: true,
             https_filter: false,
+            ..Default::default()
         };
         let unavailable = NetStatus {
             firewall_available: false,
@@ -499,37 +628,39 @@ mod tests {
         let s_on = Settings {
             block_doh: true,
             https_filter: false,
+            ..Default::default()
         };
         let s_off = Settings {
             block_doh: false,
             https_filter: false,
+            ..Default::default()
         };
 
         // Remains visible while a locked block is still active and settings haven't changed.
         assert!(!should_clear_settings_error(
-            &status_with(s_on, true, true, false),
-            Some(s_on),
+            &status_with(s_on.clone(), true, true, false),
+            Some(s_on.clone()),
             true,
         ));
 
         // Clears once the locked block unlocks (even if still enforcing).
         assert!(should_clear_settings_error(
-            &status_with(s_on, false, true, false),
-            Some(s_on),
+            &status_with(s_on.clone(), false, true, false),
+            Some(s_on.clone()),
             true,
         ));
 
         // Remains visible while a freeze is active.
         assert!(!should_clear_settings_error(
-            &status_with(s_on, false, false, true),
-            Some(s_on),
+            &status_with(s_on.clone(), false, false, true),
+            Some(s_on.clone()),
             false,
         ));
 
         // Clears once the freeze ends and no block is locked/enforcing.
         assert!(should_clear_settings_error(
-            &status_with(s_on, false, false, false),
-            Some(s_on),
+            &status_with(s_on.clone(), false, false, false),
+            Some(s_on.clone()),
             false,
         ));
 

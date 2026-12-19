@@ -26,6 +26,18 @@ pub fn format_client_error(err: &ClientError) -> String {
                 message.clone()
             }
         }
+        ClientError::ServiceNotRunning => {
+            "Couldn't reach the DeepWork service. Check that it's running and try again."
+                .to_string()
+        }
+        ClientError::PermissionDenied => {
+            "You don't have permission to connect to the DeepWork service.".to_string()
+        }
+        ClientError::SpoofedService => {
+            "Another program is posing as the DeepWork service. Restart your computer, and if \
+             that doesn't help, ask an administrator to look for it."
+                .to_string()
+        }
         ClientError::Unavailable(detail) => {
             let lower = detail.to_ascii_lowercase();
             if lower.contains("posing as") {
@@ -453,6 +465,13 @@ pub fn list_summary(l: &FilterList) -> String {
 }
 
 /// "all apps but 2" for a block that allows only some apps.
+pub fn all_websites_but(allowed: usize) -> String {
+    match allowed {
+        0 => "all websites".into(),
+        n => format!("all websites but {n}"),
+    }
+}
+
 pub fn all_apps_but(allowed: usize) -> String {
     match allowed {
         0 => "all apps".into(),
@@ -467,8 +486,10 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
         parts.push(plural(cfg.lists.len(), "list", "lists"));
     }
     let (sites, apps) = (cfg.effective_websites().len(), cfg.effective_apps().len());
-    if sites > 0 {
-        parts.push(plural(sites, "website", "websites"));
+    match cfg.allowed_websites() {
+        Some(allowed) => parts.push(all_websites_but(allowed.len())),
+        None if sites > 0 => parts.push(plural(sites, "website", "websites")),
+        None => {}
     }
     match cfg.allowed_apps() {
         Some(allowed) => parts.push(all_apps_but(allowed.len())),

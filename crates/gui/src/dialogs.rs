@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
-use deepwork_core::model::LockKind;
+use deepwork_core::model::{AppMode, LockKind};
 use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use deepwork_core::{format_duration, format_time};
 
@@ -97,7 +97,7 @@ pub fn effective_minutes(block: &BlockStatus, m: u32) -> u32 {
     }
 }
 
-pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
+pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let extending = block.active;
     let title = if extending { "Add time" } else { "Start block" };
     let content = vbox(18);
@@ -168,7 +168,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     let dialog = dialog_shell(title, 460, &content);
 
-    let total = Rc::new(Cell::new(60u32));
+    let initial = initial_minutes.unwrap_or_else(|| {
+        if extending {
+            crate::prefs::DEFAULT_DURATION_MINUTES
+        } else {
+            crate::prefs::last_duration_minutes()
+        }
+    });
+    let total = Rc::new(Cell::new(initial));
     let updating = Rc::new(Cell::new(false));
     let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
     let in_flight = Rc::new(Cell::new(false));
@@ -262,7 +269,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
         });
     }
-    set_total(60, false, false);
+    set_total(initial, false, false);
 
     {
         let (ctx, dialog, id, name, total, in_flight) = (
@@ -279,11 +286,12 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
             in_flight.set(true);
             btn.set_sensitive(false);
+            let chosen_minutes = total.get();
             let minutes = ctx
                 .store
                 .block(&id)
-                .map(|b| effective_minutes(&b, total.get()))
-                .unwrap_or(total.get());
+                .map(|b| effective_minutes(&b, chosen_minutes))
+                .unwrap_or(chosen_minutes);
             let (ctx2, dialog, id_rpc, id_done, name, total, in_flight, btn) = (
                 ctx.clone(),
                 dialog.clone(),
@@ -299,6 +307,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 move |res| {
                     in_flight.set(false);
                     if res.is_some() {
+                        if !extending {
+                            crate::prefs::save_last_start(&id_done, chosen_minutes);
+                        }
                         dialog.close();
                         let until = ctx2
                             .store
@@ -1052,11 +1063,24 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
 // --------------------------------------------------------------------------- app chooser
 
-fn app_haystacks(entries: &[AppEntry]) -> Rc<Vec<String>> {
+fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
+    let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
     Rc::new(
         entries
             .iter()
-            .map(|e| format!("{} {}", e.name, e.detail).to_lowercase())
+            .map(|e| {
+                if linux_allow {
+                    format!(
+                        "{} {} {}",
+                        e.name,
+                        e.allow_path.as_deref().unwrap_or(""),
+                        e.detail
+                    )
+                    .to_lowercase()
+                } else {
+                    format!("{} {}", e.name, e.detail).to_lowercase()
+                }
+            })
             .collect(),
     )
 }
@@ -1064,19 +1088,32 @@ fn app_haystacks(entries: &[AppEntry]) -> Rc<Vec<String>> {
 fn app_list(
     entries: &[AppEntry],
     names: Rc<Vec<String>>,
+    mode: AppMode,
     on_pick: Rc<dyn Fn(&AppEntry)>,
     search: &gtk::SearchEntry,
 ) -> gtk::Widget {
+    let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .valign(gtk::Align::Start)
         .build();
     list.add_css_class("boxed-list");
     for e in entries {
+        let (subtitle, compatible) = if linux_allow {
+            match &e.allow_path {
+                Some(path) => (glib_escape(path), true),
+                None => (
+                    glib_escape("Requires a root-owned system executable for allow-only mode"),
+                    false,
+                ),
+            }
+        } else {
+            (glib_escape(&e.detail), true)
+        };
         let row = adw::ActionRow::builder()
             .title(glib_escape(&e.name))
-            .subtitle(glib_escape(&e.detail))
-            .activatable(true)
+            .subtitle(subtitle)
+            .activatable(compatible)
             .build();
         let img = match &e.icon {
             Some(icon) => gtk::Image::from_gicon(icon),
@@ -1084,9 +1121,13 @@ fn app_list(
         };
         img.set_pixel_size(32);
         row.add_prefix(&img);
-        row.add_suffix(&decorative_icon("list-add-symbolic"));
-        let (e, f) = (e.clone(), on_pick.clone());
-        row.connect_activated(move |_| f(&e));
+        if compatible {
+            row.add_suffix(&decorative_icon("list-add-symbolic"));
+            let (e, f) = (e.clone(), on_pick.clone());
+            row.connect_activated(move |_| f(&e));
+        } else {
+            row.set_sensitive(false);
+        }
         list.append(&row);
     }
     if entries.is_empty() {
@@ -1157,7 +1198,12 @@ fn glib_escape(s: &str) -> String {
     gtk::glib::markup_escape_text(s).to_string()
 }
 
-pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEntry) + 'static) {
+pub fn choose_app(
+    ctx: &Rc<Ctx>,
+    installed: &[AppEntry],
+    mode: AppMode,
+    on_pick: impl Fn(&AppEntry) + 'static,
+) {
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search apps")
         .hexpand(true)
@@ -1224,10 +1270,10 @@ pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEn
         .build();
 
     if !installed.is_empty() || apps::is_installed_cached() {
-        let installed_haystacks = app_haystacks(installed);
+        let installed_haystacks = app_haystacks(installed, mode);
         *installed_names.borrow_mut() = Some(installed_haystacks.clone());
         stack.add_titled_with_icon(
-            &app_list(installed, installed_haystacks, pick.clone(), &search),
+            &app_list(installed, installed_haystacks, mode, pick.clone(), &search),
             Some("installed"),
             "Installed",
             "view-app-grid-symbolic",
@@ -1262,9 +1308,15 @@ pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEn
                 return;
             };
             let running = apps::resolve_running(scanned, &installed_owned);
-            let running_haystacks = app_haystacks(&running);
+            let running_haystacks = app_haystacks(&running, mode);
             *running_names.borrow_mut() = Some(running_haystacks.clone());
-            running_bin.set_child(Some(&app_list(&running, running_haystacks, pick, &search)));
+            running_bin.set_child(Some(&app_list(
+                &running,
+                running_haystacks,
+                mode,
+                pick,
+                &search,
+            )));
             if !search.text().is_empty()
                 && stack_weak
                     .upgrade()
@@ -1322,20 +1374,22 @@ pub fn choose_app(ctx: &Rc<Ctx>, installed: &[AppEntry], on_pick: impl Fn(&AppEn
                 return;
             };
             let resolved_installed = apps::resolve_installed(scanned_installed);
-            let installed_haystacks = app_haystacks(&resolved_installed);
+            let installed_haystacks = app_haystacks(&resolved_installed, mode);
             *installed_names.borrow_mut() = Some(installed_haystacks.clone());
             installed_bin.set_child(Some(&app_list(
                 &resolved_installed,
                 installed_haystacks,
+                mode,
                 pick.clone(),
                 &search,
             )));
             let resolved_running = apps::resolve_running(scanned_running, &resolved_installed);
-            let running_haystacks = app_haystacks(&resolved_running);
+            let running_haystacks = app_haystacks(&resolved_running, mode);
             *running_names.borrow_mut() = Some(running_haystacks.clone());
             running_bin.set_child(Some(&app_list(
                 &resolved_running,
                 running_haystacks,
+                mode,
                 pick,
                 &search,
             )));

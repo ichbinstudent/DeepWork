@@ -3,7 +3,12 @@ use crate::platform::tray_menu::test_util::*;
 
 #[test]
 fn menu_layout_ids() {
-    let (_, items) = compute(Some(&status(vec![block(true, false)])), 0.0, Some(true));
+    let (_, items) = compute(
+        Some(&status(vec![block(true, false)])),
+        None,
+        0.0,
+        Some(true),
+    );
     let m = Menu::build(items);
     let (id, _, children) = m.layout(0, -1);
     assert_eq!(id, 0);
@@ -41,12 +46,30 @@ fn item_property_serves_icon_accessible_desc() {
     frozen_status.frozen_until = 1800.0;
 
     let cases = [
-        compute(None, 0.0, Some(true)).0,
-        compute(Some(&status(vec![block(false, false)])), 0.0, Some(true)).0,
-        compute(Some(&status(vec![block(true, false)])), 0.0, Some(true)).0,
-        compute(Some(&status(vec![block(true, true)])), 0.0, Some(true)).0,
-        compute(Some(&status(vec![on_break])), 0.0, Some(true)).0,
-        compute(Some(&frozen_status), 0.0, Some(true)).0,
+        compute(None, None, 0.0, Some(true)).0,
+        compute(
+            Some(&status(vec![block(false, false)])),
+            None,
+            0.0,
+            Some(true),
+        )
+        .0,
+        compute(
+            Some(&status(vec![block(true, false)])),
+            None,
+            0.0,
+            Some(true),
+        )
+        .0,
+        compute(
+            Some(&status(vec![block(true, true)])),
+            None,
+            0.0,
+            Some(true),
+        )
+        .0,
+        compute(Some(&status(vec![on_break])), None, 0.0, Some(true)).0,
+        compute(Some(&frozen_status), None, 0.0, Some(true)).0,
     ];
 
     for look in cases {
@@ -65,7 +88,12 @@ fn item_property_serves_icon_accessible_desc() {
 
 #[test]
 fn look_change_signals_emits_icon_and_tooltip_on_accessible_desc_change() {
-    let (old, _) = compute(Some(&status(vec![block(true, true)])), 0.0, Some(true));
+    let (old, _) = compute(
+        Some(&status(vec![block(true, true)])),
+        None,
+        0.0,
+        Some(true),
+    );
     let mut new = old.clone();
     assert_eq!(look_change_signals(&old, &new), LookSignals::default());
 
@@ -81,6 +109,7 @@ fn look_change_signals_emits_icon_and_tooltip_on_accessible_desc_change() {
 fn menu_props_includes_lock_label_and_icon() {
     let (_, items) = compute(
         Some(&status(vec![block(true, true), block(false, false)])),
+        None,
         0.0,
         Some(true),
     );

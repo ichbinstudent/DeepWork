@@ -10,6 +10,7 @@ mod dialogs;
 mod editor;
 mod pages;
 mod platform;
+mod prefs;
 mod store;
 mod theme;
 mod util;
@@ -28,6 +29,9 @@ use crate::store::Store;
 use crate::window::Ctx;
 
 pub const APP_ID: &str = "io.github.ichbinstudent.DeepWork";
+pub const REPO_URL: &str = "https://github.com/ichbinstudent/deepwork";
+pub const TROUBLESHOOTING_URL: &str =
+    "https://github.com/ichbinstudent/deepwork/blob/main/docs/TROUBLESHOOTING.md";
 const RESOURCE_PREFIX: &str = "/io/github/ichbinstudent/DeepWork";
 
 fn load_style() {
@@ -55,15 +59,44 @@ fn send(app: &adw::Application, id: &str, title: &str, body: &str) {
     app.send_notification(Some(id), &n);
 }
 
+fn notification_id(ev: &deepwork_core::protocol::Event) -> Option<String> {
+    match ev.kind.as_str() {
+        // Distinct id per warning event so simultaneous warnings for different
+        // blocks do not overwrite each other.
+        "block_warning" => Some(format!("deepwork-block-warning-{}", ev.seq)),
+        // One id per kind so repeated "app blocked" messages replace each other.
+        "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock" => {
+            Some(format!("deepwork-{}", ev.kind))
+        }
+        _ => None,
+    }
+}
+
 fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
     for ev in events {
-        if matches!(
-            ev.kind.as_str(),
-            "app_blocked" | "block_started" | "block_ended" | "frozen" | "thawed" | "clock"
-        ) {
-            // One id per kind so repeated "app blocked" messages replace each other.
-            send(app, &format!("deepwork-{}", ev.kind), &ev.title, &ev.body);
+        if let Some(id) = notification_id(&ev) {
+            send(app, &id, &ev.title, &ev.body);
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayStartDecision {
+    Confirm(u32),
+    Execute(u32),
+}
+
+fn tray_start_decision(
+    block: &deepwork_core::protocol::BlockStatus,
+    minutes: u32,
+    add_time: bool,
+) -> TrayStartDecision {
+    if platform::tray_menu::needs_confirmation(block) {
+        TrayStartDecision::Confirm(minutes)
+    } else if add_time {
+        TrayStartDecision::Execute(dialogs::effective_minutes(block, minutes))
+    } else {
+        TrayStartDecision::Execute(minutes)
     }
 }
 
@@ -123,14 +156,42 @@ impl App {
             Action::Open(page) => {
                 self.show(page);
             }
-            Action::Start(id, m) => self.report(move |c| c.start_block(&id, m)),
+            Action::Start(id, m) => {
+                if let Some(b) = self.store.block(&id) {
+                    match tray_start_decision(&b, m, false) {
+                        TrayStartDecision::Confirm(m) => {
+                            dialogs::start(&self.show(Some("focus")), &b, Some(m));
+                        }
+                        TrayStartDecision::Execute(m) => {
+                            let app = self.app.clone();
+                            let id_rpc = id.clone();
+                            self.store.run_and_refresh(
+                                move |c| c.start_block(&id_rpc, m),
+                                move |r| match r {
+                                    Ok(_) => prefs::save_last_start(&id, m),
+                                    Err(e) => send(
+                                        &app,
+                                        "deepwork-error",
+                                        "DeepWork",
+                                        &util::log_and_format_client_error(&e),
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             Action::AddTime(id, m) => {
-                let m = self
-                    .store
-                    .block(&id)
-                    .map(|b| dialogs::effective_minutes(&b, m))
-                    .unwrap_or(m);
-                self.report(move |c| c.start_block(&id, m));
+                if let Some(b) = self.store.block(&id) {
+                    match tray_start_decision(&b, m, true) {
+                        TrayStartDecision::Confirm(m) => {
+                            dialogs::start(&self.show(Some("focus")), &b, Some(m));
+                        }
+                        TrayStartDecision::Execute(m) => {
+                            self.report(move |c| c.start_block(&id, m));
+                        }
+                    }
+                }
             }
             Action::Stop(id) => with_block(&id, &|ctx, b| {
                 if b.config.lock == deepwork_core::model::LockKind::None {
@@ -141,7 +202,7 @@ impl App {
                 }
             }),
             Action::EndBreak(id) => self.report(move |c| c.end_break(&id)),
-            Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b)),
+            Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b, None)),
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
             Action::Break(id) => with_block(&id, &|ctx, b| dialogs::take_break(ctx, b)),
             Action::ToggleTimer => self.store.refresh(),
@@ -228,7 +289,7 @@ fn main() -> glib::ExitCode {
                             deepwork_core::VERSION.to_string()
                         })
                         .developer_name("DeepWork contributors")
-                        .website("https://github.com/ichbinstudent/deepwork")
+                        .website(REPO_URL)
                         .issue_url("https://github.com/ichbinstudent/deepwork/issues")
                         .license_type(gtk::License::Gpl30)
                         .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
@@ -242,6 +303,12 @@ fn main() -> glib::ExitCode {
             gapp.add_action_entries([about, quit]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
+            gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
+            gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
+            gapp.set_accels_for_action("win.nav-blocks", &["<Control>2"]);
+            gapp.set_accels_for_action("win.nav-freeze", &["<Control>3"]);
+            gapp.set_accels_for_action("win.nav-stats", &["<Control>4"]);
+            gapp.set_accels_for_action("win.nav-settings", &["<Control>5"]);
 
             let store = app.store.clone();
             store.refresh();
@@ -297,3 +364,6 @@ fn main() -> glib::ExitCode {
     // GTK doesn't know our flags; keep only the program name.
     adw_app.run_with_args(&["deepwork"])
 }
+
+#[cfg(test)]
+mod tests;
