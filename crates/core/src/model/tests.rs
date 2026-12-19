@@ -576,6 +576,61 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Canonical root-owned file resolves to itself.
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert_eq!(
+        resolve_linux_allow_path(root_bin_str).unwrap(),
+        root_bin_str
+    );
+
+    // Symlink to a root-owned file resolves to the canonical target.
+    let dir = std::env::temp_dir().join(format!("deepwork-resolve-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let link = dir.join("sh-link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&root_bin, &link).unwrap();
+    assert_eq!(
+        resolve_linux_allow_path(link.to_str().unwrap()).unwrap(),
+        root_bin_str
+    );
+
+    // Rejects missing paths, relative names, and directories.
+    assert!(resolve_linux_allow_path("/usr/bin/deepwork-definitely-missing-bin").is_err());
+    assert!(resolve_linux_allow_path("firefox").is_err());
+    assert!(resolve_linux_allow_path("./sh").is_err());
+    assert!(resolve_linux_allow_path("/usr/bin").is_err());
+
+    // Rejects non-root files and symlinks to non-root files (when test runs unprivileged).
+    let user_file = dir.join("user-bin");
+    std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
+    let user_canonical = std::fs::canonicalize(&user_file).unwrap();
+    if std::fs::metadata(&user_canonical).unwrap().uid() != 0 {
+        let err = resolve_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+        let user_link = dir.join("user-link");
+        let _ = std::fs::remove_file(&user_link);
+        std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
+        let err = resolve_linux_allow_path(user_link.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
     assert_eq!(BlockConfig::default().lock, LockKind::Random);
@@ -586,4 +641,296 @@ fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
 
     let legacy_omitted: BlockConfig = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
     assert_eq!(legacy_omitted.lock, LockKind::None);
+    assert_eq!(legacy_omitted.website_mode, WebsiteMode::Block);
+    assert!(legacy_omitted.website_exceptions.is_empty());
+}
+
+#[test]
+fn website_allowlist_and_exceptions_behavior() {
+    // Allowlist mode with empty domain list still blocks (does not count as empty).
+    let empty_allow = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec![],
+        ..Default::default()
+    };
+    assert!(!empty_allow.blocks_nothing());
+    assert!(empty_allow.effective_websites().is_empty());
+    assert_eq!(empty_allow.allowed_websites(), Some(&[][..]));
+
+    // Allowlist mode keeps included filter list websites in effective_websites (denied).
+    let allow_with_list = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+        lists: vec!["social".into()],
+        ..Default::default()
+    };
+    let eff = allow_with_list.effective_websites();
+    assert!(!eff.contains("docs.rs"));
+    assert!(eff.contains("instagram.com"));
+
+    // Block mode subtracts website_exceptions (including subdomains) from filter lists.
+    let social_with_exception = BlockConfig {
+        website_mode: WebsiteMode::Block,
+        lists: vec!["social".into()],
+        website_exceptions: vec!["instagram.com".into()],
+        ..Default::default()
+    };
+    let eff = social_with_exception.effective_websites();
+    assert!(!eff.contains("instagram.com"));
+    assert!(eff.contains("facebook.com"));
+
+    // Hardcore blocks never allow website_exceptions to exclude HARDCORE_LIST domains.
+    let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let hardcore = BlockConfig {
+        lock: LockKind::Hardcore,
+        website_mode: WebsiteMode::Block,
+        lists: vec!["social".into()],
+        website_exceptions: vec![vpn_domain.into(), "instagram.com".into()],
+        ..Default::default()
+    };
+    let eff = hardcore.effective_websites();
+    assert!(
+        eff.contains(vpn_domain),
+        "hardcore VPN domain must remain blocked"
+    );
+    assert!(
+        !eff.contains("instagram.com"),
+        "non-hardcore exception still applies"
+    );
+}
+
+#[test]
+fn website_exceptions_validation_and_weakening_reasons() {
+    // validate_config normalizes and deduplicates website_exceptions.
+    let cfg = validate_config(BlockConfig {
+        website_exceptions: vec![
+            " https://WWW.LinkedIn.com/feed ".into(),
+            "linkedin.com".into(),
+            "   ".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.website_exceptions, vec!["linkedin.com"]);
+
+    // Rejects invalid domain in website_exceptions.
+    assert!(
+        validate_config(BlockConfig {
+            website_exceptions: vec!["not a domain".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Rejects exceeding MAX_WEBSITES in website_exceptions.
+    let too_many: Vec<String> = (0..=MAX_WEBSITES)
+        .map(|i| format!("s{i}.example"))
+        .collect();
+    assert!(
+        validate_config(BlockConfig {
+            website_exceptions: too_many,
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Weakening rules: mode switch, adding allowed websites, and adding exceptions are refused.
+    let block_cfg = BlockConfig {
+        website_mode: WebsiteMode::Block,
+        websites: vec!["reddit.com".into()],
+        lists: vec!["social".into()],
+        website_exceptions: vec!["linkedin.com".into()],
+        ..Default::default()
+    };
+    let mut switched = block_cfg.clone();
+    switched.website_mode = WebsiteMode::Allow;
+    assert!(
+        weakening_reasons(&block_cfg, &switched, false)
+            .contains(&"switch between blocking and allowing websites")
+    );
+
+    let mut added_exception = block_cfg.clone();
+    added_exception
+        .website_exceptions
+        .push("youtube.com".into());
+    assert!(
+        weakening_reasons(&block_cfg, &added_exception, false).contains(&"add website exceptions")
+    );
+
+    // Removing an exception makes the block stricter and is allowed.
+    let mut removed_exception = block_cfg.clone();
+    removed_exception.website_exceptions.clear();
+    assert!(weakening_reasons(&block_cfg, &removed_exception, false).is_empty());
+
+    // In Allow mode: adding an allowed domain is refused; removing one is allowed.
+    let allow_cfg = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+        ..Default::default()
+    };
+    let mut added_allow = allow_cfg.clone();
+    added_allow.websites.push("example.org".into());
+    assert!(weakening_reasons(&allow_cfg, &added_allow, false).contains(&"allow more websites"));
+
+    let mut removed_allow = allow_cfg.clone();
+    removed_allow.websites.retain(|w| w != "rust-lang.org");
+    assert!(weakening_reasons(&allow_cfg, &removed_allow, false).is_empty());
+}
+
+fn ts_in(y: i32, m: u32, d: u32, h: u32, min: u32, zone: &TimeZone) -> f64 {
+    jiff::civil::date(y as i16, m as i8, d as i8)
+        .at(h as i8, min as i8, 0, 0)
+        .to_zoned_datetime(zone.clone())
+        .unwrap()
+        .timestamp()
+        .as_second() as f64
+}
+
+#[test]
+fn next_schedule_start_normal_intervals() {
+    let utc = TimeZone::UTC;
+    // Monday 09:00-17:00, Tuesday 10:00-12:00
+    let sched = [[9 * 60, 17 * 60], [1440 + 10 * 60, 1440 + 12 * 60]];
+
+    // Before Monday's window
+    let now = ts_in(2026, 11, MON, 8, 55, &utc);
+    let next = next_schedule_start_in(&sched, now, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON, 9, 0, &utc)).abs() < 1e-6);
+
+    // Exactly at Monday 09:00 -> next start is Tuesday 10:00 (strictly after now)
+    let at_start = ts_in(2026, 11, MON, 9, 0, &utc);
+    let next = next_schedule_start_in(&sched, at_start, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON + 1, 10, 0, &utc)).abs() < 1e-6);
+
+    // Inside Monday's window -> next start is Tuesday 10:00
+    let inside = ts_in(2026, 11, MON, 12, 0, &utc);
+    let next = next_schedule_start_in(&sched, inside, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON + 1, 10, 0, &utc)).abs() < 1e-6);
+
+    // Empty and full-week schedules have no upcoming start
+    assert!(next_schedule_start_in(&[], now, &utc).is_none());
+    assert!(next_schedule_start_in(&[[0, WEEK_MINUTES]], now, &utc).is_none());
+}
+
+#[test]
+fn next_schedule_start_sunday_to_monday_wraparound() {
+    let utc = TimeZone::UTC;
+
+    // Schedule starting at Monday 00:00: on Sunday 23:55, next start is 5 minutes away.
+    let mon_midnight = [[0, 120]];
+    let sun_2355 = ts_in(2026, 11, MON - 1, 23, 55, &utc);
+    let next = next_schedule_start_in(&mon_midnight, sun_2355, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON, 0, 0, &utc)).abs() < 1e-6);
+
+    // Merged wraparound window: Sunday 22:00 -> Monday 02:00.
+    // On Sunday 21:55, next start is Sunday 22:00.
+    let wrapped = [[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]];
+    let sun_2155 = ts_in(2026, 11, MON - 1, 21, 55, &utc);
+    let next = next_schedule_start_in(&wrapped, sun_2155, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON - 1, 22, 0, &utc)).abs() < 1e-6);
+
+    // On Sunday 23:55 (already inside the merged window), Monday 00:00 is NOT a new start;
+    // the next start is next Sunday 22:00.
+    let next = next_schedule_start_in(&wrapped, sun_2355, &utc).unwrap();
+    assert!((next - ts_in(2026, 11, MON + 6, 22, 0, &utc)).abs() < 1e-6);
+}
+
+#[test]
+fn next_sched_start_respects_skip_until_and_enabled() {
+    let utc = TimeZone::UTC;
+    let mut b = block(BlockConfig {
+        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
+        schedule_enabled: false,
+        ..Default::default()
+    });
+    let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
+    assert!(b.next_sched_start_in(mon_0855, &utc).is_none());
+
+    b.config.schedule_enabled = true;
+    let mon_0900 = ts_in(2026, 11, MON, 9, 0, &utc);
+    let mon_1000 = ts_in(2026, 11, MON, 10, 0, &utc);
+    let mon_1100 = ts_in(2026, 11, MON, 11, 0, &utc);
+
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_0900).abs() < 1e-6);
+
+    // skip_until ending exactly at 09:00 does NOT cover 09:00.
+    b.rt.skip_until = mon_0900;
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_0900).abs() < 1e-6);
+
+    // skip_until covering 09:00 (e.g. until 10:00) skips to 11:00.
+    b.rt.skip_until = mon_1000;
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_1100).abs() < 1e-6);
+
+    // skip_until ending exactly at 11:00 still returns 11:00.
+    b.rt.skip_until = mon_1100;
+    assert!((b.next_sched_start_in(mon_0855, &utc).unwrap() - mon_1100).abs() < 1e-6);
+}
+
+#[test]
+fn next_schedule_start_respects_timezone_boundaries() {
+    let utc = TimeZone::UTC;
+    let plus2 = fixed_zone(2 * 3600);
+    // Monday 09:00-10:00 in local time.
+    let sched = [[9 * 60, 10 * 60]];
+    // Instant is Monday 06:55 UTC = Monday 08:55 UTC+2.
+    let now = ts_in(2026, 11, MON, 6, 55, &utc);
+
+    let next_utc = next_schedule_start_in(&sched, now, &utc).unwrap();
+    let next_plus2 = next_schedule_start_in(&sched, now, &plus2).unwrap();
+
+    // In UTC, 09:00 is 2h05m away; in UTC+2, 09:00 is 5m away.
+    assert!(((next_utc - now) - (2.0 * 3600.0 + 300.0)).abs() < 1e-6);
+    assert!(((next_plus2 - now) - 300.0).abs() < 1e-6);
+}
+
+#[test]
+fn warning_minutes_validation_parsing_and_serde() {
+    assert_eq!(Settings::default().warning_minutes, vec![5, 1]);
+
+    // Backward compatibility: older JSON without warning_minutes uses default [5, 1].
+    let legacy: Settings =
+        serde_json::from_str(r#"{"block_doh":false,"https_filter":true}"#).unwrap();
+    assert!(!legacy.block_doh);
+    assert!(legacy.https_filter);
+    assert_eq!(legacy.warning_minutes, vec![5, 1]);
+
+    // Explicit empty array disables warnings.
+    let disabled: Settings =
+        serde_json::from_str(r#"{"block_doh":true,"https_filter":false,"warning_minutes":[]}"#)
+            .unwrap();
+    assert!(disabled.warning_minutes.is_empty());
+
+    // Normalization: deduplicated and sorted descending.
+    assert_eq!(
+        validate_warning_minutes(&[1, 5, 5, 10]).unwrap(),
+        vec![10, 5, 1]
+    );
+    assert_eq!(validate_warning_minutes(&[]).unwrap(), Vec::<u32>::new());
+    assert_eq!(
+        parse_warning_minutes(" 1 , 15, 5, 5 ").unwrap(),
+        vec![15, 5, 1]
+    );
+    assert_eq!(parse_warning_minutes("   ").unwrap(), Vec::<u32>::new());
+    assert_eq!(format_warning_minutes(&[15, 5, 1]), "15, 5, 1");
+    assert_eq!(format_warning_minutes(&[]), "");
+
+    // Invalid inputs rejected.
+    assert!(validate_warning_minutes(&[0]).is_err());
+    assert!(validate_warning_minutes(&[61]).is_err());
+    assert!(validate_warning_minutes(&[1, 2, 3, 4, 5, 6]).is_err());
+    assert!(parse_warning_minutes("abc").is_err());
+    assert!(parse_warning_minutes("-5").is_err());
+    assert!(parse_warning_minutes("5,,1").is_err());
+    assert!(parse_warning_minutes("5,").is_err());
+    assert!(parse_warning_minutes("0, 5").is_err());
+    assert!(parse_warning_minutes("65").is_err());
+    assert!(parse_warning_minutes("1, 2, 3, 4, 5, 6").is_err());
+
+    // Changing warning_minutes is never considered weakening.
+    let old = Settings::default();
+    let new = Settings {
+        warning_minutes: vec![],
+        ..old.clone()
+    };
+    assert!(settings_weakening(&old, &new).is_empty());
 }
