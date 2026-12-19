@@ -28,9 +28,10 @@ pub struct ChromiumFlavor {
 /// Chromium policies kept somewhere other than JSON files (the Windows
 /// registry), with the same contents as [`chromium_policy`].
 pub trait PolicyStore: Send {
-    /// Block these domains (most important first); none restores what was
-    /// there before.
-    fn apply(&self, domains: &[String]) -> std::io::Result<()>;
+    /// Enforce website policies (`domains` blocked, and when `allowed` is
+    /// `Some`, allowlist mode permitting only those domains). Both empty and
+    /// `allowed == None` restores what was there before.
+    fn apply(&self, domains: &[String], allowed: Option<&[String]>) -> std::io::Result<()>;
 }
 
 /// Where browsers look for policies on an OS. Paths are absolute.
@@ -49,33 +50,61 @@ pub const CHROMIUM_MAX_ENTRIES: usize = 1000;
 /// the hosts file still covers the rest.
 pub const FIREFOX_MAX_ENTRIES: usize = CHROMIUM_MAX_ENTRIES;
 
-/// The policy for `domains`, which come most important first: Chromium
-/// ignores entries beyond [`CHROMIUM_MAX_ENTRIES`], so domains added later
-/// can't push out those that were blocked already. The hosts file still
-/// covers the rest.
-pub fn chromium_policy(domains: &[String]) -> Value {
-    let first: BTreeSet<&String> = domains.iter().take(CHROMIUM_MAX_ENTRIES).collect();
-    json!({
-        "DnsOverHttpsMode": "off",
-        "BuiltInDnsClientEnabled": false,
-        "URLBlocklist": first,
-    })
+/// The policy for `domains` (most important first) and optional `allowed`
+/// domains when website allowlist mode is active. Chromium ignores entries
+/// beyond [`CHROMIUM_MAX_ENTRIES`], so domains added later can't push out
+/// those that were locked already.
+pub fn chromium_policy(domains: &[String], allowed: Option<&[String]>) -> Value {
+    match allowed {
+        None => {
+            let first: BTreeSet<&String> = domains.iter().take(CHROMIUM_MAX_ENTRIES).collect();
+            json!({
+                "DnsOverHttpsMode": "off",
+                "BuiltInDnsClientEnabled": false,
+                "URLBlocklist": first,
+            })
+        }
+        Some(allowed_domains) => {
+            let mut blocklist: Vec<String> =
+                Vec::with_capacity(1 + domains.len().min(CHROMIUM_MAX_ENTRIES.saturating_sub(1)));
+            blocklist.push("*".to_string());
+            let extra: BTreeSet<&String> = domains
+                .iter()
+                .take(CHROMIUM_MAX_ENTRIES.saturating_sub(1))
+                .collect();
+            blocklist.extend(extra.into_iter().cloned());
+            let allowlist: BTreeSet<&String> =
+                allowed_domains.iter().take(CHROMIUM_MAX_ENTRIES).collect();
+            json!({
+                "DnsOverHttpsMode": "off",
+                "BuiltInDnsClientEnabled": false,
+                "URLBlocklist": blocklist,
+                "URLAllowlist": allowlist,
+            })
+        }
+    }
 }
 
 /// Firefox's `policies.json` value with our settings merged into `current`,
 /// the file as it is now. Only `DNSOverHTTPS` and `WebsiteFilter` are ours,
 /// built on what `original` (the file before DeepWork touched it) had there.
-/// Without domains they are `original`'s again: encrypted DNS is only turned
-/// off while websites are blocked. Everything else stays as it is in
-/// `current`, so policies that change during a block are kept.
-pub fn firefox_policy(current: &Value, original: &Value, domains: &[String]) -> Value {
+/// Without domains (and without allowlist mode) they are `original`'s again:
+/// encrypted DNS is only turned off while websites are blocked. Everything
+/// else stays as it is in `current`, so policies that change during a block
+/// are kept.
+pub fn firefox_policy(
+    current: &Value,
+    original: &Value,
+    domains: &[String],
+    allowed: Option<&[String]>,
+) -> Value {
     let mut root = current.as_object().cloned().unwrap_or_default();
     let mut policies = root
         .get("policies")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_else(Map::new);
-    if domains.is_empty() {
+    if domains.is_empty() && allowed.is_none() {
         for name in ["DNSOverHTTPS", "WebsiteFilter"] {
             match original.pointer(&format!("/policies/{name}")) {
                 Some(v) => policies.insert(name.into(), v.clone()),
@@ -87,24 +116,48 @@ pub fn firefox_policy(current: &Value, original: &Value, domains: &[String]) -> 
             "DNSOverHTTPS".into(),
             json!({ "Enabled": false, "Locked": true }),
         );
-        let mut block: Vec<Value> = original
-            .pointer("/policies/WebsiteFilter/Block")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for d in domains
-            .iter()
-            .take(FIREFOX_MAX_ENTRIES)
-            .collect::<BTreeSet<_>>()
-        {
-            block.push(json!(format!("*://{d}/*")));
-            block.push(json!(format!("*://*.{d}/*")));
-        }
         let mut filter = original
             .pointer("/policies/WebsiteFilter")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let mut block: Vec<Value> = original
+            .pointer("/policies/WebsiteFilter/Block")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match allowed {
+            None => {
+                for d in domains
+                    .iter()
+                    .take(FIREFOX_MAX_ENTRIES)
+                    .collect::<BTreeSet<_>>()
+                {
+                    block.push(json!(format!("*://{d}/*")));
+                    block.push(json!(format!("*://*.{d}/*")));
+                }
+            }
+            Some(allowed_domains) => {
+                let all_urls = json!("<all_urls>");
+                if !block.contains(&all_urls) {
+                    block.push(all_urls);
+                }
+                let mut exceptions: Vec<Value> = original
+                    .pointer("/policies/WebsiteFilter/Exceptions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for d in allowed_domains
+                    .iter()
+                    .take(FIREFOX_MAX_ENTRIES)
+                    .collect::<BTreeSet<_>>()
+                {
+                    exceptions.push(json!(format!("*://{d}/*")));
+                    exceptions.push(json!(format!("*://*.{d}/*")));
+                }
+                filter.insert("Exceptions".into(), Value::Array(exceptions));
+            }
+        }
         filter.insert("Block".into(), Value::Array(block));
         policies.insert("WebsiteFilter".into(), Value::Object(filter));
     }
@@ -142,6 +195,7 @@ fn is_untrusted_symlink(path: &Path) -> bool {
 
 struct ChromiumCache {
     top_domains: Vec<String>,
+    top_allowed: Option<Vec<String>>,
     serialized: Vec<u8>,
     flavor_stamps: HashMap<PathBuf, FileStamp>,
 }
@@ -156,6 +210,7 @@ struct CachedBackup {
 struct FirefoxCache {
     backup: Option<CachedBackup>,
     last_domains: Option<Vec<String>>,
+    last_allowed: Option<Option<Vec<String>>>,
     last_policy_path: Option<PathBuf>,
     last_policy_stamp: Option<FileStamp>,
 }
@@ -203,14 +258,19 @@ impl Policies {
         self.sandbox || markers.iter().any(|m| Path::new(m).exists())
     }
 
-    /// Block `domains` (most important first); none takes our policies out.
-    pub fn apply(&self, domains: &[String]) -> std::io::Result<()> {
-        if domains.is_empty() {
+    /// Apply website policies (`domains` blocked, plus optional `allowed` for
+    /// allowlist mode). Empty `domains` and `None` `allowed` takes our policies out.
+    pub fn apply(&self, domains: &[String], allowed: Option<&[String]>) -> std::io::Result<()> {
+        let inactive = domains.is_empty() && allowed.is_none();
+        let mut errors = Vec::new();
+        if inactive {
             for flavor in self.layout.chromium {
                 let dir = self.path(flavor.dir);
                 let file = dir.join(POLICY_FILE);
-                if file.exists() {
-                    fs::remove_file(&file)?;
+                if file.exists()
+                    && let Err(e) = fs::remove_file(&file)
+                {
+                    errors.push(format!("{}: {e}", file.display()));
                 }
             }
             self.cache
@@ -218,28 +278,48 @@ impl Policies {
                 .unwrap_or_else(|e| e.into_inner())
                 .chromium = None;
         } else if !self.layout.chromium.is_empty() {
-            self.apply_chromium(domains)?;
+            self.apply_chromium(domains, allowed, &mut errors);
         }
         if let Some((policy, markers)) = self.layout.firefox {
-            if domains.is_empty() {
-                self.restore_firefox(policy)?;
-            } else if self.installed(markers) || self.path(policy).exists() {
-                self.apply_firefox(policy, domains)?;
+            if inactive {
+                if let Err(e) = self.restore_firefox(policy) {
+                    errors.push(format!("firefox: {e}"));
+                }
+            } else if (self.installed(markers) || self.path(policy).exists())
+                && let Err(e) = self.apply_firefox(policy, domains, allowed)
+            {
+                errors.push(format!("firefox: {e}"));
             }
         }
-        if let Some(store) = &self.layout.chromium_store {
-            store.apply(domains)?;
+        if let Some(store) = &self.layout.chromium_store
+            && let Err(e) = store.apply(domains, allowed)
+        {
+            errors.push(format!("chromium policy store: {e}"));
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(errors.join("; ")))
+        }
     }
 
-    fn apply_chromium(&self, domains: &[String]) -> std::io::Result<()> {
-        let top = &domains[..domains.len().min(CHROMIUM_MAX_ENTRIES)];
+    fn apply_chromium(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        errors: &mut Vec<String>,
+    ) {
+        let domain_cap = if allowed.is_some() {
+            CHROMIUM_MAX_ENTRIES.saturating_sub(1)
+        } else {
+            CHROMIUM_MAX_ENTRIES
+        };
+        let top = &domains[..domains.len().min(domain_cap)];
+        let top_allowed = allowed.map(|a| &a[..a.len().min(CHROMIUM_MAX_ENTRIES)]);
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let same_top = guard
-            .chromium
-            .as_ref()
-            .is_some_and(|c| c.top_domains.as_slice() == top);
+        let same_top = guard.chromium.as_ref().is_some_and(|c| {
+            c.top_domains.as_slice() == top && c.top_allowed.as_deref() == top_allowed
+        });
 
         if same_top {
             let cache = guard.chromium.as_mut().unwrap();
@@ -262,16 +342,32 @@ impl Policies {
                         continue;
                     }
                 }
-                fs::create_dir_all(&dir)?;
-                crate::write_atomic(&file, &cache.serialized, 0o644)?;
-                if let Some(stamp) = file_stamp(&file) {
-                    cache.flavor_stamps.insert(file, stamp);
+                let write_res = fs::create_dir_all(&dir)
+                    .and_then(|()| crate::write_atomic(&file, &cache.serialized, 0o644));
+                match write_res {
+                    Ok(()) => {
+                        if let Some(stamp) = file_stamp(&file) {
+                            cache.flavor_stamps.insert(file, stamp);
+                        } else {
+                            cache.flavor_stamps.remove(&file);
+                        }
+                    }
+                    Err(e) => {
+                        cache.flavor_stamps.remove(&file);
+                        errors.push(format!("{}: {e}", file.display()));
+                    }
                 }
             }
-            return Ok(());
+            return;
         }
 
-        let bytes = serde_json::to_string_pretty(&chromium_policy(domains))?.into_bytes();
+        let bytes = match serde_json::to_string_pretty(&chromium_policy(domains, allowed)) {
+            Ok(s) => s.into_bytes(),
+            Err(e) => {
+                errors.push(format!("chromium policy serialize: {e}"));
+                return;
+            }
+        };
         let mut flavor_stamps = HashMap::new();
         for flavor in self.layout.chromium {
             let dir = self.path(flavor.dir);
@@ -287,25 +383,37 @@ impl Policies {
                 }
                 continue;
             }
-            fs::create_dir_all(&dir)?;
-            crate::write_atomic(&file, &bytes, 0o644)?;
-            if let Some(stamp) = file_stamp(&file) {
-                flavor_stamps.insert(file, stamp);
+            let write_res =
+                fs::create_dir_all(&dir).and_then(|()| crate::write_atomic(&file, &bytes, 0o644));
+            match write_res {
+                Ok(()) => {
+                    if let Some(stamp) = file_stamp(&file) {
+                        flavor_stamps.insert(file, stamp);
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", file.display()));
+                }
             }
         }
         guard.chromium = Some(ChromiumCache {
             top_domains: top.to_vec(),
+            top_allowed: top_allowed.map(<[String]>::to_vec),
             serialized: bytes,
             flavor_stamps,
         });
-        Ok(())
     }
 
     fn firefox_backup(&self) -> PathBuf {
         self.state_dir.join("firefox-policies.orig.json")
     }
 
-    fn apply_firefox(&self, policy: &str, domains: &[String]) -> std::io::Result<()> {
+    fn apply_firefox(
+        &self,
+        policy: &str,
+        domains: &[String],
+        allowed: Option<&[String]>,
+    ) -> std::io::Result<()> {
         let file = self.path(policy);
         let dir = file.parent().unwrap_or(Path::new("/"));
         // Firefox can be installed where users may write (e.g. an app bundle
@@ -324,7 +432,9 @@ impl Policies {
         let ff = &mut guard.firefox;
 
         let top = &domains[..domains.len().min(FIREFOX_MAX_ENTRIES)];
+        let top_allowed = allowed.map(|a| &a[..a.len().min(FIREFOX_MAX_ENTRIES)]);
         if ff.last_domains.as_deref() == Some(top)
+            && ff.last_allowed.as_ref().map(|o| o.as_deref()) == Some(top_allowed)
             && ff.last_policy_path.as_deref() == Some(file.as_path())
             && !is_untrusted_symlink(&file)
             && let Some(policy_stamp) = file_stamp(&file)
@@ -363,12 +473,13 @@ impl Policies {
             }
         };
         let current = current.map_or(Value::Null, |(_, v)| v);
-        let new = firefox_policy(&current, &original, domains);
+        let new = firefox_policy(&current, &original, domains, allowed);
         if new != current {
             fs::create_dir_all(dir)?;
             crate::write_atomic(&file, serde_json::to_string_pretty(&new)?.as_bytes(), 0o644)?;
         }
         ff.last_domains = Some(top.to_vec());
+        ff.last_allowed = Some(top_allowed.map(<[String]>::to_vec));
         ff.last_policy_path = Some(file.clone());
         ff.last_policy_stamp = file_stamp(&file);
         Ok(())
@@ -382,6 +493,7 @@ impl Policies {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let ff = &mut guard.firefox;
         ff.last_domains = None;
+        ff.last_allowed = None;
         ff.last_policy_path = None;
         ff.last_policy_stamp = None;
 
@@ -408,7 +520,7 @@ impl Policies {
             other => other?,
         };
         if let Some((_, current)) = current {
-            let restored = firefox_policy(&current, &original, &[]);
+            let restored = firefox_policy(&current, &original, &[], None);
             if restored == original {
                 // Exactly as before, formatting included.
                 crate::write_atomic(&file, orig.as_bytes(), 0o644)?;
@@ -437,7 +549,7 @@ impl Policies {
             .unwrap_or_else(|e| e.into_inner())
             .chromium = None;
         if let Some(store) = &self.layout.chromium_store {
-            store.apply(&[])?;
+            store.apply(&[], None)?;
         }
         if let Some((policy, _)) = self.layout.firefox {
             self.restore_firefox(policy)?;

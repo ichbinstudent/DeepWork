@@ -1,10 +1,15 @@
+use std::collections::HashSet;
+
 use super::*;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 fn shared() -> Arc<Shared> {
     let shared = Shared::new(vec![], 4);
-    *shared.blocked.write().unwrap() = Arc::new(["reddit.com".to_string()].into());
+    *shared.rules.write().unwrap() = Arc::new(WebRules {
+        blocked: ["reddit.com".to_string()].into(),
+        allowlists: vec![],
+    });
     Arc::new(shared)
 }
 
@@ -31,7 +36,7 @@ fn http_relay(first: &str) -> (TcpStream, TcpStream, Arc<Shared>) {
     let (upstream, server) = pair();
     let mut gate = HttpGate::default();
     let mut out = vec![];
-    gate.feed(first.as_bytes(), &*shared.blocked(), &mut out)
+    gate.feed(first.as_bytes(), &*shared.rules(), &mut out)
         .unwrap();
     (&upstream).write_all(&out).unwrap();
     let s = shared.clone();
@@ -362,7 +367,10 @@ fn relays_end_when_their_site_is_blocked() {
             v6: None,
         },
     };
-    proxy.set_blocked(["reddit.com".into(), "example".into()].into());
+    proxy.set_blocked(WebRules {
+        blocked: ["reddit.com".into(), "example".into()].into(),
+        allowlists: vec![],
+    });
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(shared.relays().is_empty());
@@ -498,10 +506,48 @@ fn relay_shares_sockets_without_duplicating_descriptors() {
             v6: None,
         },
     };
-    proxy.set_blocked(["news.example".into()].into());
+    proxy.set_blocked(WebRules {
+        blocked: ["news.example".into()].into(),
+        allowlists: vec![],
+    });
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(drain(&server).is_empty());
+    assert!(shared.relays().is_empty());
+}
+
+#[test]
+fn relays_end_when_allowlist_excludes_their_site() {
+    let shared = Arc::new(Shared::new(vec![], 4));
+    let (browser, client) = pair();
+    let (upstream, server) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || {
+        relay(
+            client,
+            upstream,
+            None,
+            LOCAL,
+            vec!["news.example".into()],
+            &s,
+        )
+    });
+    (&browser).write_all(b"hello").unwrap();
+    let mut buf = [0u8; 5];
+    (&server).read_exact(&mut buf).unwrap();
+    let proxy = Proxy {
+        shared: shared.clone(),
+        ports: FilterPorts {
+            v4: (0, 0),
+            v6: None,
+        },
+    };
+    proxy.set_blocked(WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![["docs.rs".into()].into()],
+    });
+    done.join().unwrap();
+    assert!(drain(&browser).is_empty());
     assert!(shared.relays().is_empty());
 }
 

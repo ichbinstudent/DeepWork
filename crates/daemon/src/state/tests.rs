@@ -182,13 +182,14 @@ fn hardcore_blocks() {
     );
     assert!(!r.ok);
 
-    // A break unblocks, but administrator rights stay away.
+    // A break unblocks websites and apps, while administrator rights and
+    // VPN tunnel blocking stay active.
     let mut b = d.p.blocks[0].clone();
     b.rt.pause_until = T + 600.0;
     d.p.blocks[0] = b;
     let plan = d.tick(T + 3.0, 1.0, 1.0);
     assert_eq!(plan.hardcore_until, T + 120.0 * 60.0);
-    assert!(!plan.block_tunnels && plan.domains.is_empty());
+    assert!(plan.block_tunnels && plan.domains.is_empty());
 
     // Over: everything comes back.
     let plan = d.tick(T + 121.0 * 60.0, 1.0, 1.0);
@@ -1076,6 +1077,115 @@ fn restart_lock_survives_until_new_boot() {
     );
     d2.tick(T + 100.0, 1.0, 1.0);
     assert!(d2.handle(Request::StopBlock { id }, T + 101.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            schedule: vec![[0, WEEK_MINUTES]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot while the scheduled window is still active.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Starting a manual session on the new boot must rebind the restart lock.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot: the manual session is still active, but unlocked on the new boot.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Calling StartBlock on the reboot-unlocked manual session re-locks it to boot-2.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
 }
 
 #[test]
@@ -2482,6 +2592,321 @@ fn status_omits_configs_only_when_known_version_matches() {
 }
 
 #[test]
+fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Ending a 10-minute break after 2 seconds still charges 60 seconds.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 2.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 2.0) - 540.0).abs() < 1e-6);
+
+    // Ending a 1-minute break after 2 seconds refunds nothing (full 60s grant charged).
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 12.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 12.0) - 480.0).abs() < 1e-6);
+
+    // Ending after more than 60 seconds keeps exact refund behavior.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 20.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 110.0).ok);
+    assert!((d.p.blocks[0].allowance_left(T + 110.0) - 390.0).abs() < 1e-6);
+
+    // Less than 60 seconds of allowance left cannot start another break.
+    d.p.blocks[0]
+        .rt
+        .allowance_used
+        .insert(today_key(T + 120.0), 541.0);
+    assert!((d.p.blocks[0].allowance_left(T + 120.0) - 59.0).abs() < 1e-6);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 120.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
+    for lock in [LockKind::Strict, LockKind::Hardcore] {
+        let (mut d, id) = daemon_with(
+            BlockConfig {
+                lock,
+                allowance_minutes: 10,
+                ..sites()
+            },
+            None,
+        );
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 120,
+                },
+                T,
+            )
+            .ok
+        );
+
+        // Early end sets a 5-minute cooldown.
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 2,
+                },
+                T + 10.0,
+            )
+            .ok
+        );
+        assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 12.0).ok);
+        let status = d.status(T + 12.0);
+        assert!((status.blocks[0].break_cooldown_until - (T + 312.0)).abs() < 1e-6);
+
+        let rejected = d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 100.0,
+        );
+        assert!(!rejected.ok);
+        assert_eq!(rejected.error_code, Some(ErrorCode::Locked));
+        assert!(
+            rejected
+                .error
+                .as_deref()
+                .is_some_and(|m| m.contains("4 minutes")),
+            "expected remaining wait in error: {:?}",
+            rejected.error
+        );
+
+        // Once cooldown passes, another break is allowed.
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 312.0,
+            )
+            .ok
+        );
+
+        // Natural break expiry sets cooldown from pause_until + 300s, not now + 300s.
+        // Break ends at T + 372.0; tick arrives 20 seconds late at T + 392.0.
+        d.tick(T + 392.0, 1.0, 1.0);
+        assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 672.0)).abs() < 1e-6);
+        assert!(
+            !d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 671.0,
+            )
+            .ok
+        );
+        assert!(
+            d.handle(
+                Request::TakeBreak {
+                    id: id.clone(),
+                    minutes: 1,
+                },
+                T + 672.0,
+            )
+            .ok
+        );
+    }
+
+    // Unlocked blocks remain free of cooldown friction.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 5.0).ok);
+    assert_eq!(d.status(T + 5.0).blocks[0].break_cooldown_until, 0.0);
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 6.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn clock_jump_preserves_break_cooldown() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 10.0).ok);
+    // Cooldown ends at T + 310.0.
+    d.tick(T + 11.0, 1.0, 1.0);
+
+    // Wall clock jumps 10 minutes ahead in 1 monotonic second.
+    let jumped = T + 12.0 + 600.0;
+    d.tick(jumped, 601.0, 1.0);
+    assert!((d.p.blocks[0].rt.break_cooldown_until - (T + 310.0 + 600.0)).abs() < 1.0);
+    assert!(
+        !d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            jumped + 1.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            allowance_minutes: 10,
+            websites: vec!["reddit.com".into()],
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(plan.block_tunnels);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(plan.apps.block.iter().any(|(a, _)| a == "steam"));
+
+    // Start an allowance break: websites and apps unblock, VPN tunnels stay blocked.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 11.0, 1.0, 1.0);
+    assert!(plan.block_tunnels);
+    assert!(plan.domains.is_empty());
+    assert!(plan.apps.block.is_empty());
+    assert!(!plan.block_doh && !plan.https_filter);
+
+    // When the Hardcore window ends, tunnel blocking stops too.
+    let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
+    assert!(!plan.block_tunnels);
+}
+
+#[test]
 fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
     let (mut d, id) = daemon_with(
         BlockConfig {
@@ -2682,4 +3107,130 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
         )
         .ok
     );
+}
+
+#[test]
+fn website_allowlist_plan_intersection_and_network_protections() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "b1".into(),
+        Capabilities::all("Linux"),
+    );
+    // Even with settings off, enforcing an allowlist block turns on block_doh and https_filter.
+    d.p.settings = Settings {
+        block_doh: false,
+        https_filter: false,
+    };
+
+    // Block 1: Allow docs.rs, rust-lang.org, github.com (locked).
+    let id1: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Research".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "docs.rs".into(),
+                        "rust-lang.org".into(),
+                        "github.com".into(),
+                    ],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 2: Allow sub.docs.rs, rust-lang.org, github.com (unlocked).
+    let id2: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "StrictResearch".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "sub.docs.rs".into(),
+                        "rust-lang.org".into(),
+                        "github.com".into(),
+                    ],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 3: Deny github.com.
+    let id3: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "NoGitHub".into(),
+                    website_mode: WebsiteMode::Block,
+                    websites: vec!["github.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    for id in [&id1, &id2, &id3] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T, 0.0, 0.0);
+    assert!(plan.block_doh);
+    assert!(plan.https_filter);
+    assert_eq!(plan.allow_domains.len(), 2);
+    assert!(plan.domains.contains("github.com"));
+    // Fail-closed intersection:
+    // - github.com is denied by Block 3 -> excluded
+    // - docs.rs is not permitted by Block 2 -> excluded
+    // - sub.docs.rs is permitted by Block 1 (via docs.rs) and Block 2 -> included
+    // - rust-lang.org is permitted by both -> included, and comes before unlocked sub.docs.rs!
+    assert_eq!(
+        plan.allowed_priority,
+        vec!["rust-lang.org".to_string(), "sub.docs.rs".to_string()]
+    );
+}
+
+#[test]
+fn website_allowlist_capability_is_enforced() {
+    let mut caps = Capabilities::all("TestOS");
+    caps.website_allowlist = false;
+    let mut d = Daemon::new(Persisted::default(), "b1".into(), caps);
+    let resp = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "AllowOnly".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec!["docs.rs".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
 }

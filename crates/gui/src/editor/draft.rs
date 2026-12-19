@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use deepwork_core::model::{
-    AppMode, BlockConfig, MAX_WEBSITES, normalize_app_rule, normalize_domain, normalize_schedule,
+    AppMode, BlockConfig, MAX_WEBSITES, WebsiteMode, normalize_app_rule, normalize_domain,
+    normalize_schedule,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +52,11 @@ pub(super) struct BlockDraft {
     pub(super) original: BlockConfig,
     pub(super) config: BlockConfig,
     pub(super) locked: bool,
+    other_sites: Vec<String>,
     other_apps: Vec<String>,
     site_set: HashSet<String>,
     original_site_set: HashSet<String>,
+    exception_set: HashSet<String>,
 }
 
 impl BlockDraft {
@@ -64,13 +67,16 @@ impl BlockDraft {
         } else {
             HashSet::new()
         };
+        let exception_set: HashSet<String> = config.website_exceptions.iter().cloned().collect();
         Self {
             original: config.clone(),
             config,
             locked,
+            other_sites: Vec::new(),
             other_apps: Vec::new(),
             site_set,
             original_site_set,
+            exception_set,
         }
     }
 
@@ -138,7 +144,9 @@ impl BlockDraft {
     }
 
     pub(super) fn removable_site(&self, site: &str) -> bool {
-        !self.locked || !self.original_site_set.contains(site)
+        !self.locked
+            || self.original.website_mode == WebsiteMode::Allow
+            || !self.original_site_set.contains(site)
     }
 
     pub(super) fn remove_site(&mut self, site: &str) {
@@ -148,13 +156,20 @@ impl BlockDraft {
     }
 
     pub(super) fn clear_sites(&mut self) {
-        if !self.locked {
+        if !self.locked || self.original.website_mode == WebsiteMode::Allow {
             self.config.websites.clear();
             self.site_set.clear();
         }
     }
 
+    pub(super) fn can_add_sites(&self) -> bool {
+        !self.locked || self.original.website_mode == WebsiteMode::Block
+    }
+
     pub(super) fn add_sites(&mut self, input: &str) -> Result<(), String> {
+        if !self.can_add_sites() {
+            return Err("You can't add allowed websites while this block is locked.".into());
+        }
         let domains = input
             .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
             .filter(|s| !s.is_empty())
@@ -169,6 +184,9 @@ impl BlockDraft {
     }
 
     pub(super) fn import_sites(&mut self, domains: Vec<String>) -> (usize, usize) {
+        if !self.can_add_sites() {
+            return (0, 0);
+        }
         let mut room = MAX_WEBSITES.saturating_sub(self.config.websites.len());
         let mut added = 0;
         let mut dropped = 0;
@@ -187,6 +205,56 @@ impl BlockDraft {
             }
         }
         (added, dropped)
+    }
+
+    pub(super) fn set_website_mode(&mut self, mode: WebsiteMode) -> bool {
+        if self.locked || self.config.website_mode == mode {
+            return false;
+        }
+        self.config.website_mode = mode;
+        std::mem::swap(&mut self.config.websites, &mut self.other_sites);
+        self.site_set = self.config.websites.iter().cloned().collect();
+        true
+    }
+
+    pub(super) fn can_add_exceptions(&self) -> bool {
+        !self.locked
+    }
+
+    pub(super) fn removable_exception(&self, _site: &str) -> bool {
+        true
+    }
+
+    pub(super) fn add_exceptions(&mut self, input: &str) -> Result<(), String> {
+        if !self.can_add_exceptions() {
+            return Err("You can't add website exceptions while this block is locked.".into());
+        }
+        let domains = input
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .filter(|s| !s.is_empty())
+            .map(|site| normalize_domain(site).map_err(|e| e.0))
+            .collect::<Result<Vec<_>, _>>()?;
+        let new_count = domains
+            .iter()
+            .filter(|s| !self.exception_set.contains(*s))
+            .count();
+        if self.config.website_exceptions.len() + new_count > MAX_WEBSITES {
+            return Err(format!(
+                "A block can hold at most {MAX_WEBSITES} website exceptions"
+            ));
+        }
+        for site in domains {
+            if self.exception_set.insert(site.clone()) {
+                self.config.website_exceptions.push(site);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_exception(&mut self, site: &str) {
+        if self.removable_exception(site) && self.exception_set.remove(site) {
+            self.config.website_exceptions.retain(|w| w != site);
+        }
     }
 
     pub(super) fn removable_app(&self, rule: &str) -> bool {
