@@ -18,10 +18,55 @@ fn builtin_lists_are_valid() {
         }
         let mut seen = BTreeSet::new();
         for a in l.apps {
-            assert_eq!(normalize_app(a).as_deref(), Ok(*a), "{}: {a}", l.id);
-            assert!(seen.insert(a.to_lowercase()), "{}: duplicate {a}", l.id);
+            assert_eq!(
+                normalize_app(a.rule).as_deref(),
+                Ok(a.rule),
+                "{}: {}",
+                l.id,
+                a.rule
+            );
+            assert!(
+                seen.insert(a.rule.to_lowercase()),
+                "{}: duplicate {}",
+                l.id,
+                a.rule
+            );
+            let label = a.label.expect("built-in app rule should have a label");
+            assert!(!label.trim().is_empty(), "{}: empty label", l.id);
+            assert!(
+                !label.contains('_'),
+                "{}: label should not be an AppX family ID: {label}",
+                l.id
+            );
         }
     }
+}
+
+#[test]
+fn windows_appx_ids_are_only_targeted_at_windows() {
+    for l in LISTS {
+        for os in [TargetOs::Linux, TargetOs::MacOs] {
+            for a in l.apps_for(os) {
+                // Windows Store package family names end in `_<13-char publisher id>`.
+                let is_appx = a
+                    .rule
+                    .rsplit_once('_')
+                    .is_some_and(|(prefix, suffix)| prefix.contains('.') && suffix.len() == 13);
+                assert!(
+                    !is_appx,
+                    "{} exposes Windows AppX ID {} on {os:?}",
+                    l.id, a.rule
+                );
+            }
+        }
+    }
+    let social = get("social").expect("social list");
+    let linux_rules: Vec<&str> = social.apps_for(TargetOs::Linux).map(|a| a.rule).collect();
+    assert!(linux_rules.contains(&"tokodon"));
+    assert!(!linux_rules.contains(&"BytedancePte.Ltd.TikTok_6yccndn6064se"));
+    let win_rules: Vec<&str> = social.apps_for(TargetOs::Windows).map(|a| a.rule).collect();
+    assert!(win_rules.contains(&"BytedancePte.Ltd.TikTok_6yccndn6064se"));
+    assert!(!win_rules.contains(&"org.kde.tokodon"));
 }
 
 #[test]

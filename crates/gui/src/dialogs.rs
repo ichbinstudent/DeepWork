@@ -508,7 +508,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     refresh2();
                 }
                 Err(e) => {
-                    ctx2.toast(&e.to_string());
+                    ctx2.toast(&crate::util::log_and_format_client_error(&e));
                     dialog2.close();
                 }
             },
@@ -579,7 +579,7 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             refresh2();
                         }
                         Err(e) => {
-                            ctx2.toast(&e.to_string());
+                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
                             refresh2();
                         }
                     }
@@ -905,7 +905,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                                 after_unlock(&ctx2, &id_done, &name);
                             }
                             Err(e) => {
-                                let err_msg = e.to_string();
+                                let err_msg = crate::util::log_and_format_client_error(&e);
                                 entry_error.set(&err_msg);
                                 let id_refresh = id_done.clone();
                                 ctx2.store.run_and_refresh(
@@ -1027,7 +1027,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, then: Rc<dyn Fn()>) {
                         Err(e) => {
                             pw.set_sensitive(true);
                             go.set_sensitive(true);
-                            pw_error.set(&e.to_string());
+                            pw_error.set(&crate::util::log_and_format_client_error(&e));
                             pw.grab_focus();
                         }
                     }
@@ -1586,4 +1586,19 @@ pub fn choose_lists(
         .child(&tv)
         .build();
     dialog.present(Some(&ctx.window));
+}
+
+/// Show what DeepWork can't stop on this operating system.
+pub fn blocking_limits(parent: Option<&impl IsA<gtk::Widget>>) {
+    let content = vbox(12);
+    content.append(&crate::pages::settings::limits_group(Some(
+        "What can still get through",
+    )));
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&content)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .build();
+    let dialog = dialog_shell("Blocking limits", 480, &scroller);
+    dialog.present(parent);
 }

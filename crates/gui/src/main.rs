@@ -136,7 +136,12 @@ impl App {
         let app = self.app.clone();
         self.store.run_and_refresh(op, move |r| {
             if let Err(e) = r {
-                send(&app, "deepwork-error", "DeepWork", &e.to_string());
+                send(
+                    &app,
+                    "deepwork-error",
+                    "DeepWork",
+                    &crate::util::log_and_format_client_error(&e),
+                );
             }
         });
     }
@@ -164,9 +169,12 @@ impl App {
                                 move |c| c.start_block(&id_rpc, m),
                                 move |r| match r {
                                     Ok(_) => prefs::save_last_start(&id, m),
-                                    Err(e) => {
-                                        send(&app, "deepwork-error", "DeepWork", &e.to_string())
-                                    }
+                                    Err(e) => send(
+                                        &app,
+                                        "deepwork-error",
+                                        "DeepWork",
+                                        &util::log_and_format_client_error(&e),
+                                    ),
                                 },
                             );
                         }
@@ -270,6 +278,11 @@ fn main() -> glib::ExitCode {
                 std::mem::forget(gapp.hold());
             }
 
+            let blocking_limits = gio::ActionEntry::builder("blocking-limits")
+                .activate(|gapp: &adw::Application, _, _| {
+                    dialogs::blocking_limits(gapp.active_window().as_ref());
+                })
+                .build();
             let about = gio::ActionEntry::builder("about")
                 .activate(|gapp: &adw::Application, _, _| {
                     let dialog = adw::AboutDialog::builder()
@@ -292,7 +305,7 @@ fn main() -> glib::ExitCode {
             let quit = gio::ActionEntry::builder("quit")
                 .activate(|gapp: &adw::Application, _, _| gapp.quit())
                 .build();
-            gapp.add_action_entries([about, quit]);
+            gapp.add_action_entries([blocking_limits, about, quit]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
             gapp.set_accels_for_action("win.new-block", &["<Control>n"]);

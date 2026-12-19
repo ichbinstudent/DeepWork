@@ -423,4 +423,72 @@ mod unix_tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn refresh_stats_then_propagates_errors_and_success() {
+        let main_ctx = glib::MainContext::new();
+        main_ctx
+            .with_thread_default(|| {
+                let sock = TempSocket::new("stats-err");
+                let listener = UnixListener::bind(&sock.path).expect("bind socket");
+                let fail_next = Arc::new(AtomicBool::new(true));
+                let fail_srv = fail_next.clone();
+                std::thread::spawn(move || {
+                    while let Ok((stream, _)) = listener.accept() {
+                        let fail_srv = fail_srv.clone();
+                        std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                            let mut writer = stream;
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                                let resp = if fail_srv.swap(false, Ordering::SeqCst) {
+                                    Response::err("stats storage unavailable")
+                                } else {
+                                    Response::ok(serde_json::to_value(Stats::new()).unwrap())
+                                };
+                                let mut out = serde_json::to_vec(&resp).unwrap();
+                                out.push(b'\n');
+                                if writer.write_all(&out).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
+                let err_seen: Rc<RefCell<Option<client::Result<()>>>> = Rc::default();
+                {
+                    let slot = err_seen.clone();
+                    store.refresh_stats_then(move |res| *slot.borrow_mut() = Some(res));
+                }
+                run_until(
+                    &main_ctx,
+                    || err_seen.borrow().is_some(),
+                    Duration::from_secs(2),
+                );
+                let err = err_seen.borrow_mut().take().unwrap().unwrap_err();
+                assert!(
+                    err.to_string().contains("stats storage unavailable"),
+                    "expected daemon error message, got: {err}"
+                );
+
+                let ok_seen: Rc<RefCell<Option<client::Result<()>>>> = Rc::default();
+                {
+                    let slot = ok_seen.clone();
+                    store.refresh_stats_then(move |res| *slot.borrow_mut() = Some(res));
+                }
+                run_until(
+                    &main_ctx,
+                    || ok_seen.borrow().is_some(),
+                    Duration::from_secs(2),
+                );
+                assert!(ok_seen.borrow_mut().take().unwrap().is_ok());
+            })
+            .unwrap();
+    }
 }
