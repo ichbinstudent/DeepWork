@@ -120,6 +120,7 @@ struct NavItem {
     name: &'static str,
     title: &'static str,
     icon: &'static str,
+    action: &'static str,
 }
 
 const NAV: &[NavItem] = &[
@@ -127,26 +128,31 @@ const NAV: &[NavItem] = &[
         name: "focus",
         title: "Focus",
         icon: "dw-focus-symbolic",
+        action: "nav-focus",
     },
     NavItem {
         name: "blocks",
         title: "Blocks",
         icon: "dw-shield-symbolic",
+        action: "nav-blocks",
     },
     NavItem {
         name: "freeze",
         title: "Freeze",
         icon: "weather-snow-symbolic",
+        action: "nav-freeze",
     },
     NavItem {
         name: "stats",
         title: "Statistics",
         icon: "dw-chart-symbolic",
+        action: "nav-stats",
     },
     NavItem {
         name: "settings",
         title: "Settings",
         icon: "emblem-system-symbolic",
+        action: "nav-settings",
     },
 ];
 
@@ -490,6 +496,39 @@ pub fn build(
         }));
     }
     navigate_to(&list, &stack, &content, &split, NAV[0].name);
+
+    // ---------------------------------------------------------------- shortcuts
+    let mut actions = Vec::with_capacity(NAV.len() + 1);
+    {
+        let ctx = ctx.clone();
+        actions.push(
+            gio::ActionEntry::builder("new-block")
+                .activate(move |_, _, _| {
+                    if ctx.store.online() {
+                        crate::editor::open(&ctx, None);
+                    }
+                })
+                .build(),
+        );
+    }
+    for item in NAV {
+        let ctx = ctx.clone();
+        let page = item.name;
+        actions.push(
+            gio::ActionEntry::builder(item.action)
+                .activate(move |_, _, _| {
+                    if !ctx.store.online() {
+                        return;
+                    }
+                    if page == "freeze" && !ctx.store.capabilities().freeze {
+                        return;
+                    }
+                    ctx.go(page);
+                })
+                .build(),
+        );
+    }
+    window.add_action_entries(actions);
 
     // ---------------------------------------------------------------- online / offline
     let top = gtk::Stack::builder()
