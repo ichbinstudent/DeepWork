@@ -45,6 +45,21 @@ fn load_style() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+
+    let style = adw::StyleManager::default();
+    let dot_provider = gtk::CssProvider::new();
+    dot_provider.load_from_string(&theme::dot_stylesheet(style.is_dark()));
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &dot_provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    // Keep `dot_provider` alive inside the signal handler so GTK retains the
+    // stylesheet and refreshes `.dot.<color>` swatches on live theme switches.
+    style.connect_dark_notify(move |sm| {
+        dot_provider.load_from_string(&theme::dot_stylesheet(sm.is_dark()));
+    });
+
     gtk::IconTheme::for_display(&display).add_resource_path(&format!("{RESOURCE_PREFIX}/icons"));
 }
 

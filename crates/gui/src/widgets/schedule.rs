@@ -14,7 +14,7 @@ use gtk::{gdk, glib};
 
 use crate::theme::{
     CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, ERASE_BORDER_ALPHA,
-    PREVIEW_BORDER_ALPHA, now_marker_colors,
+    FILLED_CELL_STROKE_ALPHA, PREVIEW_BORDER_ALPHA, now_marker_colors,
 };
 
 use super::{
@@ -472,7 +472,7 @@ impl ScheduleGrid {
                             let _ = cr.save();
                             rounded_rect(cr, x, y, cell_w, m.row_h, 3.0);
                             cr.clip();
-                            set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
+                            set_source_alpha(cr, &fg, FILLED_CELL_STROKE_ALPHA);
                             cr.set_line_width(1.25);
                             let step = 5.0;
                             let mut offset = -m.row_h;
@@ -493,7 +493,7 @@ impl ScheduleGrid {
                             let _ = cr.stroke();
                             cr.set_dash(&[], 0.0);
                         } else if cell_w > 1.5 {
-                            set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
+                            set_source_alpha(cr, &fg, FILLED_CELL_STROKE_ALPHA);
                             cr.set_line_width(1.25);
                             rounded_rect(
                                 cr,

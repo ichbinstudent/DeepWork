@@ -13,14 +13,7 @@
   border-radius: 999px;
 }
 .dot.large { min-width: 16px; min-height: 16px; }
-.dot.blue { background: var(--blue-3); }
-.dot.teal { background: #2190a4; }
-.dot.green { background: var(--green-4); }
-.dot.yellow { background: var(--yellow-4); }
-.dot.orange { background: var(--orange-3); }
-.dot.red { background: var(--red-3); }
-.dot.pink { background: #e64b9d; }
-.dot.purple { background: var(--purple-3); }
+/* Theme-aware .dot.<color> fills are loaded dynamically from theme::dot_stylesheet. */
 
 .color-choice {
   padding: 4px;
