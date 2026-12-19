@@ -315,3 +315,105 @@ fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
             .contains("Restart or update both the app and the service")
     );
 }
+
+fn windows_caps() -> Capabilities {
+    Capabilities {
+        os: "Windows".into(),
+        websites: true,
+        website_allowlist: true,
+        browser_policies: true,
+        apps: true,
+        app_allowlist: true,
+        encrypted_dns: false,
+        https_filter: false,
+        tunnels: false,
+        freeze: false,
+        restart_lock: true,
+        hardcore: false,
+    }
+}
+
+fn status_with_hardcore(now: f64, until: f64) -> Status {
+    Status {
+        now,
+        hardcore: HardcoreStatus {
+            until,
+            warnings: vec![],
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
+    let caps = windows_caps();
+    let s = status_with_hardcore(1000.0, 0.0);
+
+    assert!(page_visible("focus", &caps, Some(&s)));
+    assert!(page_visible("blocks", &caps, Some(&s)));
+    assert!(page_visible("stats", &caps, Some(&s)));
+    assert!(!page_visible("freeze", &caps, Some(&s)));
+    assert!(!page_visible("settings", &caps, Some(&s)));
+
+    assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
+    assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "focus");
+    assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "blocks");
+    assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
+}
+
+#[test]
+fn settings_visible_when_any_interactive_or_active_section_exists() {
+    let s_idle = status_with_hardcore(1000.0, 0.0);
+
+    // Windows with encrypted_dns enabled.
+    let mut caps = windows_caps();
+    caps.encrypted_dns = true;
+    assert!(page_visible("settings", &caps, Some(&s_idle)));
+    assert_eq!(
+        resolve_page("settings", &caps, Some(&s_idle)).name,
+        "settings"
+    );
+
+    // Windows with https_filter enabled.
+    let mut caps = windows_caps();
+    caps.https_filter = true;
+    assert!(page_visible("settings", &caps, Some(&s_idle)));
+    assert_eq!(
+        resolve_page("settings", &caps, Some(&s_idle)).name,
+        "settings"
+    );
+
+    // Windows with active hardcore mode.
+    let caps = windows_caps();
+    let s_hc = status_with_hardcore(1000.0, 2000.0);
+    assert!(page_visible("settings", &caps, Some(&s_hc)));
+    assert_eq!(
+        resolve_page("settings", &caps, Some(&s_hc)).name,
+        "settings"
+    );
+
+    // Linux even without encrypted_dns / https_filter (e.g. missing nftables).
+    let linux_no_nft = Capabilities {
+        os: "Linux".into(),
+        freeze: true,
+        ..Default::default()
+    };
+    assert!(page_visible("settings", &linux_no_nft, Some(&s_idle)));
+    assert!(page_visible("freeze", &linux_no_nft, Some(&s_idle)));
+}
+
+#[test]
+fn linux_and_legacy_daemons_keep_freeze_and_settings_visible() {
+    let s = status_with_hardcore(1000.0, 0.0);
+    for caps in [Capabilities::all("Linux"), Capabilities::all("")] {
+        assert!(page_visible("freeze", &caps, Some(&s)));
+        assert!(page_visible("settings", &caps, Some(&s)));
+        assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "freeze");
+        assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
+    }
+}
+
+#[test]
+fn platform_limits_are_non_empty() {
+    assert!(!pages::settings::LIMITS.is_empty());
+}
