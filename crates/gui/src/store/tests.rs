@@ -279,6 +279,75 @@ mod unix_tests {
     }
 
     #[test]
+    fn stale_refetch_full_status_does_not_overwrite_newer_generation() {
+        let main_ctx = glib::MainContext::new();
+        main_ctx
+            .with_thread_default(|| {
+                let sock = TempSocket::new("stale-refetch");
+                let listener = UnixListener::bind(&sock.path).unwrap();
+                let (req_tx, req_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+                let server = std::thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), r#"{"cmd":"status"}"#);
+                    req_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                    let stale = make_status(9, false, true, vec!["stale.example.com".into()]);
+                    let mut out = serde_json::to_vec(&Response::typed_ok(stale)).unwrap();
+                    out.push(b'\n');
+                    let mut writer = stream;
+                    writer.write_all(&out).unwrap();
+                });
+
+                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
+                // Trigger refetch_full_status via slim status with unknown config version.
+                store.set_status(Ok(make_status(9, true, true, vec![])), true);
+                req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // While the refetch is in flight, a newer generation is applied.
+                let newer_gen = store.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                store.apply_status(
+                    newer_gen,
+                    Ok(make_status(
+                        10,
+                        false,
+                        false,
+                        vec!["fresh.example.com".into()],
+                    )),
+                );
+                assert_eq!(store.applied_generation.get(), newer_gen);
+                assert_eq!(store.status().unwrap().config_version, 10);
+
+                // Release the stale refetch response and wait for the worker to finish sending it.
+                release_tx.send(()).unwrap();
+                server.join().unwrap();
+
+                let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
+                store
+                    .worker
+                    .send_blocking(Box::new(move |_| {
+                        let _ = worker_done_tx.send(());
+                    }))
+                    .unwrap();
+                worker_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // Drain pending GLib main context tasks so the refetch future runs to completion.
+                while main_ctx.iteration(false) {}
+
+                let s = store.status().unwrap();
+                assert_eq!(store.applied_generation.get(), newer_gen);
+                assert_eq!(s.config_version, 10);
+                assert_eq!(s.blocks[0].config.websites, vec!["fresh.example.com"]);
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn dispatch_does_not_block_main_thread_when_daemon_is_slow() {
         let main_ctx = glib::MainContext::new();
         main_ctx
