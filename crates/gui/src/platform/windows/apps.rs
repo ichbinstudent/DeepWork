@@ -52,6 +52,7 @@ pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {
                 icon: app.icon.as_deref().map(icon),
                 detail: app.rules.join(", "),
                 rules: app.rules,
+                allow_path: None,
             });
     }
     by_rule.into_values().collect()
@@ -105,6 +106,7 @@ pub fn resolve_running(scanned: RunningSnapshot, installed: &[AppEntry]) -> Vec<
             icon: None,
             detail: format!("process “{}”", rules[0]),
             rules,
+            allow_path: None,
         });
         apps.insert(entry.rules[0].to_lowercase(), entry);
     }

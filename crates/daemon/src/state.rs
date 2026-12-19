@@ -8,10 +8,10 @@ use std::sync::Arc;
 use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, STRICT_UNDO_GRACE,
-    Settings, TimeZone, WEEK_MINUTES, WebsiteMode, hash_password, pin_zone, random_text,
-    schedule_minutes, settings_weakening, system_zone, today_key, today_key_in, validate_config_at,
-    verify_password, weakening_reasons, zones_differ,
+    EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_WARNING_MINUTES,
+    STRICT_UNDO_GRACE, Settings, TimeZone, WEEK_MINUTES, WebsiteMode, hash_password, pin_zone,
+    random_text, schedule_minutes, settings_weakening, system_zone, today_key, today_key_in,
+    validate_config_at, validate_settings, verify_password, weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -30,6 +30,8 @@ const MAX_BLOCKS: usize = 500;
 /// Upper limit on websites across all blocks combined; keeps the state file
 /// and generated `/etc/hosts` bounded.
 pub(crate) const MAX_TOTAL_WEBSITES: usize = 50_000;
+/// Maximum distinct blocked domains recorded per day in `DayStats.websites`.
+pub(crate) const MAX_STATS_WEBSITES_PER_DAY: usize = 100;
 /// How long an unlock lasts for a block that isn't running (protected only).
 const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 /// Wrong passwords for a block in a row before the service makes everyone
@@ -120,6 +122,20 @@ pub struct Plan {
     pub hardcore_until: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WarningKind {
+    Schedule,
+    BreakEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WarningKey {
+    block_id: String,
+    kind: WarningKind,
+    target_sec: i64,
+    lead_minutes: u32,
+}
+
 pub struct Daemon {
     pub p: Persisted,
     pub boot_id: String,
@@ -136,6 +152,8 @@ pub struct Daemon {
     was_locked: HashSet<String>,
     was_frozen: bool,
     was_hardcore: bool,
+    /// Already-emitted advance warnings keyed by `(block_id, kind, target_sec, lead_minutes)`.
+    sent_warnings: HashSet<WarningKey>,
     cached_plan: Option<Arc<Plan>>,
     plan_dirty: bool,
     #[allow(dead_code)]
@@ -228,6 +246,7 @@ impl Daemon {
             was_locked: HashSet::new(),
             was_frozen: false,
             was_hardcore: false,
+            sent_warnings: HashSet::new(),
             cached_plan: None,
             plan_dirty: true,
             plan_generation: 0,
@@ -284,15 +303,16 @@ impl Daemon {
     /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
     /// the last tick according to the wall clock and the monotonic clock.
     pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
-        self.adjust_for_clock_jump(now, wall_dt, mono_dt);
+        let clock_jumped = self.adjust_for_clock_jump(now, wall_dt, mono_dt);
         self.follow_zone(now);
         self.advance_blocks(now);
         let plan = self.build_plan(now);
+        self.emit_warnings(now, clock_jumped);
         self.update_stats(now, mono_dt, plan.frozen);
         plan
     }
 
-    fn adjust_for_clock_jump(&mut self, now: f64, wall_dt: f64, mono_dt: f64) {
+    fn adjust_for_clock_jump(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> bool {
         // Clock tamper protection: if the wall clock jumped, shift every
         // timer so the remaining durations stay the same.
         let skew = wall_dt - mono_dt;
@@ -344,6 +364,20 @@ impl Daemon {
                     *t += skew;
                 }
             }
+            // Break timers shifted by `skew`, so shift deduplication keys for
+            // break-end warnings by the same amount to avoid duplicate alerts.
+            let skew_sec = skew.round() as i64;
+            let shifted = self
+                .sent_warnings
+                .drain()
+                .map(|mut k| {
+                    if k.kind == WarningKind::BreakEnd {
+                        k.target_sec = k.target_sec.saturating_add(skew_sec);
+                    }
+                    k
+                })
+                .collect();
+            self.sent_warnings = shifted;
             self.dirty = true;
             self.bump_config_version();
             self.plan_dirty = true;
@@ -353,7 +387,9 @@ impl Daemon {
                 "Clock change detected".into(),
                 "Timers were adjusted so the clock change doesn't end any blocks early.".into(),
             );
+            return true;
         }
+        false
     }
 
     fn advance_blocks(&mut self, now: f64) {
@@ -610,6 +646,64 @@ impl Daemon {
         plan
     }
 
+    fn emit_warnings(&mut self, now: f64, clock_jumped: bool) {
+        if self.p.settings.warning_minutes.is_empty() {
+            self.sent_warnings.clear();
+            return;
+        }
+        let now_sec = now.round() as i64;
+        let live_ids: HashSet<&str> = self.p.blocks.iter().map(|b| b.id.as_str()).collect();
+        self.sent_warnings.retain(|k| {
+            live_ids.contains(k.block_id.as_str())
+                && k.target_sec > now_sec
+                && k.target_sec - now_sec <= k.lead_minutes as i64 * 60 + 60
+        });
+
+        let leads = self.p.settings.warning_minutes.clone();
+        let mut pending: Vec<(String, WarningKind, u32)> = Vec::new();
+        for b in &self.p.blocks {
+            let Some((kind, target)) = next_enforcement_start(b, now) else {
+                continue;
+            };
+            let remaining = target - now;
+            if remaining <= 0.0 {
+                continue;
+            }
+            let target_sec = target.round() as i64;
+            for &lead in &leads {
+                if lead == 0 || lead > MAX_WARNING_MINUTES {
+                    continue;
+                }
+                let lead_secs = lead as f64 * 60.0;
+                if remaining <= lead_secs && remaining > (lead_secs - 60.0).max(0.0) {
+                    let key = WarningKey {
+                        block_id: b.id.clone(),
+                        kind,
+                        target_sec,
+                        lead_minutes: lead,
+                    };
+                    if self.sent_warnings.insert(key) && !clock_jumped {
+                        pending.push((b.config.name.clone(), kind, lead));
+                    }
+                }
+            }
+        }
+        for (name, kind, lead) in pending {
+            let mins = minutes_text(lead);
+            let (title, body) = match kind {
+                WarningKind::Schedule => (
+                    format!("{name} starts soon"),
+                    format!("Starting in {mins}. Save your work."),
+                ),
+                WarningKind::BreakEnd => (
+                    format!("{name} resumes soon"),
+                    format!("Break ends in {mins}. Save your work."),
+                ),
+            };
+            self.push_event(now, "block_warning", title, body);
+        }
+    }
+
     fn update_stats(&mut self, now: f64, mono_dt: f64, frozen: bool) {
         if !self.was_enforcing.is_empty() || frozen {
             let dt = mono_dt.clamp(0.0, 5.0);
@@ -640,6 +734,26 @@ impl Daemon {
                 format!("Blocked by “{block}”"),
             );
             self.dirty = true;
+        }
+    }
+
+    pub fn record_website_blocks(&mut self, now: f64, blocks: BTreeMap<String, u32>) {
+        let mut recorded = false;
+        for (domain, count) in blocks {
+            if count == 0 {
+                continue;
+            }
+            let day = self.day(now);
+            day.blocked_websites = day.blocked_websites.saturating_add(count);
+            if let Some(existing) = day.websites.get_mut(&domain) {
+                *existing = existing.saturating_add(count);
+            } else if day.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
+                day.websites.insert(domain, count);
+            }
+            recorded = true;
+        }
+        if recorded {
+            self.stats_dirty = true;
         }
     }
 
@@ -835,6 +949,8 @@ impl Daemon {
         if kept || carried {
             self.dirty = true;
         }
+        self.sent_warnings
+            .retain(|k| k.kind != WarningKind::Schedule);
         self.plan_dirty = true;
         if kept {
             self.push_event(
@@ -910,7 +1026,7 @@ impl Daemon {
                 .iter()
                 .map(|b| self.block_status(b, now))
                 .collect(),
-            settings: self.p.settings,
+            settings: self.p.settings.clone(),
             net: self.net.clone(),
             hardcore: self.hardcore.clone(),
             capabilities: self.caps.clone(),
@@ -979,7 +1095,7 @@ impl Daemon {
                     }
                 })
                 .collect(),
-            settings: self.p.settings,
+            settings: &self.p.settings,
             net: &self.net,
             hardcore: &self.hardcore,
             capabilities: &self.caps,
@@ -1503,6 +1619,7 @@ impl Daemon {
         self.challenges.remove(id);
         self.guesses.remove(id);
         self.verifying.remove(id);
+        self.sent_warnings.retain(|k| k.block_id != id);
         self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
@@ -1547,9 +1664,7 @@ impl Daemon {
         b.rt.unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
         b.rt.exit_cooldown_until = 0.0;
-        if b.rt.lock_boot_id.is_empty() {
-            b.rt.lock_boot_id = boot;
-        }
+        b.rt.lock_boot_id = boot;
         self.plan_dirty = true;
         Ok(())
     }
@@ -1578,6 +1693,7 @@ impl Daemon {
         b.rt.pause_grant = 0.0;
         b.rt.pause_key.clear();
         b.rt.break_cooldown_until = 0.0;
+        self.sent_warnings.retain(|k| k.block_id != id);
         self.plan_dirty = true;
         Ok(())
     }
@@ -1845,6 +1961,8 @@ impl Daemon {
         b.rt.pause_grant = grant;
         b.rt.pause_key = key.clone();
         *b.rt.allowance_used.entry(key).or_default() += grant;
+        self.sent_warnings
+            .retain(|k| !(k.block_id == id && k.kind == WarningKind::BreakEnd));
         Ok(grant)
     }
 
@@ -1871,11 +1989,14 @@ impl Daemon {
                 b.rt.break_cooldown_until =
                     b.rt.break_cooldown_until.max(now + LOCKED_BREAK_COOLDOWN);
             }
+            self.sent_warnings
+                .retain(|k| !(k.block_id == id && k.kind == WarningKind::BreakEnd));
         }
         Ok(())
     }
 
     fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
+        let settings = validate_settings(settings).map_err(|e| e.0)?;
         let boot = self.boot_id.clone();
         let reasons = settings_weakening(&self.p.settings, &settings);
         if !reasons.is_empty() {
@@ -1969,6 +2090,51 @@ fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
     }
 }
 
+fn next_enforcement_start(b: &Block, now: f64) -> Option<(WarningKind, f64)> {
+    if b.config.blocks_nothing() || b.enforcing(now) {
+        return None;
+    }
+    if let Some((_, window_end)) = b.window(now) {
+        let pause_end = b.paused(now).then_some(b.rt.pause_until);
+        let pomo_end = b
+            .pomodoro(now)
+            .and_then(|(on_break, secs)| on_break.then_some(now + secs));
+        let mut resume_at = match (pause_end, pomo_end) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        if resume_at < window_end
+            && let Some((true, secs)) = b.pomodoro(resume_at)
+            && secs > 0.0
+        {
+            resume_at += secs;
+        }
+        if resume_at < window_end {
+            return Some((WarningKind::BreakEnd, resume_at));
+        }
+        let next = b.next_sched_start(window_end)?;
+        if b.rt.pause_until > next {
+            return None;
+        }
+        return Some((WarningKind::Schedule, next));
+    }
+    let next = b.next_sched_start(now)?;
+    if b.rt.pause_until > next {
+        return None;
+    }
+    Some((WarningKind::Schedule, next))
+}
+
+fn minutes_text(minutes: u32) -> String {
+    if minutes == 1 {
+        "1 minute".into()
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
 /// "5 seconds", "1 minute", "5 minutes".
 fn seconds_text(secs: f64) -> String {
     let secs = secs.ceil().max(1.0) as u64;
@@ -2035,7 +2201,7 @@ struct StatusWire<'a> {
     now: f64,
     frozen_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
-    settings: Settings,
+    settings: &'a Settings,
     net: &'a NetStatus,
     hardcore: &'a HardcoreStatus,
     capabilities: &'a Capabilities,

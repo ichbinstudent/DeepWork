@@ -266,9 +266,9 @@ fn render_apps(ed: &Rc<Editor>) {
             "Allowed applications",
             if cfg!(target_os = "linux") {
                 "Every other app is closed while the block is on. On Linux, allowed apps \
-                 must be canonical root-owned executable paths (e.g. /usr/bin/firefox). \
-                 Your desktop and system services keep running; apps of filter lists stay \
-                 blocked."
+                 must be root-owned system executables (symlinks resolve automatically; \
+                 Flatpak and user-installed apps cannot be added). Your desktop and system \
+                 services keep running; apps of filter lists stay blocked."
             } else {
                 "Every other app is closed while the block is on. Your desktop and system \
                  services keep running; apps of filter lists stay blocked."
@@ -496,9 +496,20 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     {
         let (ed, app_error) = (ed.clone(), app_error.clone());
         choose.connect_clicked(move |_| {
+            let mode = ed.draft.borrow().config.app_mode;
             let (ed2, app_error) = (ed.clone(), app_error.clone());
-            dialogs::choose_app(&ed.ctx, &ed.installed, move |entry| {
-                let result = ed2.draft.borrow_mut().add_apps(&entry.rules);
+            dialogs::choose_app(&ed.ctx, &ed.installed, mode, move |entry| {
+                let result = if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                    match &entry.allow_path {
+                        Some(path) => ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path)),
+                        None => Err(
+                            "Allow-only mode on Linux requires a root-owned system executable."
+                                .into(),
+                        ),
+                    }
+                } else {
+                    ed2.draft.borrow_mut().add_apps(&entry.rules)
+                };
                 match result {
                     Ok(_) => {
                         app_error.clear();
@@ -518,13 +529,20 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 return;
             }
             #[cfg(target_os = "linux")]
-            {
+            let text = {
                 let allow_mode = ed.draft.borrow().config.app_mode == AppMode::Allow;
-                if allow_mode && let Err(e) = deepwork_core::model::verify_linux_allow_path(&text) {
-                    app_error.set(&e.0);
-                    return;
+                if allow_mode {
+                    match deepwork_core::model::resolve_linux_allow_path(&text) {
+                        Ok(canonical) => canonical,
+                        Err(e) => {
+                            app_error.set(&e.0);
+                            return;
+                        }
+                    }
+                } else {
+                    text
                 }
-            }
+            };
             let result = ed.draft.borrow_mut().add_apps(&[text]);
             match result {
                 Ok(_) => {
