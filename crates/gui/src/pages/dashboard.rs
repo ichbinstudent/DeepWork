@@ -14,7 +14,7 @@ use crate::editor;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
     pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
-    signature, text_button,
+    signature, text_button, text_button_labeled,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -136,7 +136,11 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     actions.append(&pill(text, class));
 
     if b.paused {
-        let btn = text_button("End Break", &["flat"]);
+        let btn = text_button_labeled(
+            "End Break",
+            &["flat"],
+            &format!("End break for {}", b.config.name),
+        );
         set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |b| {
@@ -198,7 +202,11 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         );
         let claimable = b.config.lock == LockKind::Cooldown && b.cooldown_claim_until > now;
         if unlockable && claimable {
-            let btn = text_button("Confirm Unlock", &["flat", "error"]);
+            let btn = text_button_labeled(
+                "Confirm Unlock",
+                &["flat", "error"],
+                &format!("Confirm unlock for {}", b.config.name),
+            );
             set_control_name(&btn, "unlock");
             let (ctx, id) = (ctx.clone(), b.id.clone());
             btn.connect_clicked(move |_| {
@@ -231,7 +239,12 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
             actions.append(&btn);
         }
     } else {
-        let stop = text_button(if in_grace { "Undo" } else { "Stop" }, &["flat", "error"]);
+        let (label, accessible) = if in_grace {
+            ("Undo", format!("Undo {}", b.config.name))
+        } else {
+            ("Stop", format!("Stop {}", b.config.name))
+        };
+        let stop = text_button_labeled(label, &["flat", "error"], &accessible);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         stop.connect_clicked(move |_| {
@@ -273,7 +286,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
-    let start = text_button("Start", &[]);
+    let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
     set_control_name(&start, "start");
     {
         let (ctx, b) = (ctx.clone(), b.clone());
