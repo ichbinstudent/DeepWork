@@ -586,4 +586,138 @@ fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
 
     let legacy_omitted: BlockConfig = serde_json::from_str(r#"{"name":"Legacy"}"#).unwrap();
     assert_eq!(legacy_omitted.lock, LockKind::None);
+    assert_eq!(legacy_omitted.website_mode, WebsiteMode::Block);
+    assert!(legacy_omitted.website_exceptions.is_empty());
+}
+
+#[test]
+fn website_allowlist_and_exceptions_behavior() {
+    // Allowlist mode with empty domain list still blocks (does not count as empty).
+    let empty_allow = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec![],
+        ..Default::default()
+    };
+    assert!(!empty_allow.blocks_nothing());
+    assert!(empty_allow.effective_websites().is_empty());
+    assert_eq!(empty_allow.allowed_websites(), Some(&[][..]));
+
+    // Allowlist mode keeps included filter list websites in effective_websites (denied).
+    let allow_with_list = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+        lists: vec!["social".into()],
+        ..Default::default()
+    };
+    let eff = allow_with_list.effective_websites();
+    assert!(!eff.contains("docs.rs"));
+    assert!(eff.contains("instagram.com"));
+
+    // Block mode subtracts website_exceptions (including subdomains) from filter lists.
+    let social_with_exception = BlockConfig {
+        website_mode: WebsiteMode::Block,
+        lists: vec!["social".into()],
+        website_exceptions: vec!["instagram.com".into()],
+        ..Default::default()
+    };
+    let eff = social_with_exception.effective_websites();
+    assert!(!eff.contains("instagram.com"));
+    assert!(eff.contains("facebook.com"));
+
+    // Hardcore blocks never allow website_exceptions to exclude HARDCORE_LIST domains.
+    let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let hardcore = BlockConfig {
+        lock: LockKind::Hardcore,
+        website_mode: WebsiteMode::Block,
+        lists: vec!["social".into()],
+        website_exceptions: vec![vpn_domain.into(), "instagram.com".into()],
+        ..Default::default()
+    };
+    let eff = hardcore.effective_websites();
+    assert!(
+        eff.contains(vpn_domain),
+        "hardcore VPN domain must remain blocked"
+    );
+    assert!(
+        !eff.contains("instagram.com"),
+        "non-hardcore exception still applies"
+    );
+}
+
+#[test]
+fn website_exceptions_validation_and_weakening_reasons() {
+    // validate_config normalizes and deduplicates website_exceptions.
+    let cfg = validate_config(BlockConfig {
+        website_exceptions: vec![
+            " https://WWW.LinkedIn.com/feed ".into(),
+            "linkedin.com".into(),
+            "   ".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.website_exceptions, vec!["linkedin.com"]);
+
+    // Rejects invalid domain in website_exceptions.
+    assert!(
+        validate_config(BlockConfig {
+            website_exceptions: vec!["not a domain".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Rejects exceeding MAX_WEBSITES in website_exceptions.
+    let too_many: Vec<String> = (0..=MAX_WEBSITES)
+        .map(|i| format!("s{i}.example"))
+        .collect();
+    assert!(
+        validate_config(BlockConfig {
+            website_exceptions: too_many,
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Weakening rules: mode switch, adding allowed websites, and adding exceptions are refused.
+    let block_cfg = BlockConfig {
+        website_mode: WebsiteMode::Block,
+        websites: vec!["reddit.com".into()],
+        lists: vec!["social".into()],
+        website_exceptions: vec!["linkedin.com".into()],
+        ..Default::default()
+    };
+    let mut switched = block_cfg.clone();
+    switched.website_mode = WebsiteMode::Allow;
+    assert!(
+        weakening_reasons(&block_cfg, &switched, false)
+            .contains(&"switch between blocking and allowing websites")
+    );
+
+    let mut added_exception = block_cfg.clone();
+    added_exception
+        .website_exceptions
+        .push("youtube.com".into());
+    assert!(
+        weakening_reasons(&block_cfg, &added_exception, false).contains(&"add website exceptions")
+    );
+
+    // Removing an exception makes the block stricter and is allowed.
+    let mut removed_exception = block_cfg.clone();
+    removed_exception.website_exceptions.clear();
+    assert!(weakening_reasons(&block_cfg, &removed_exception, false).is_empty());
+
+    // In Allow mode: adding an allowed domain is refused; removing one is allowed.
+    let allow_cfg = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+        ..Default::default()
+    };
+    let mut added_allow = allow_cfg.clone();
+    added_allow.websites.push("example.org".into());
+    assert!(weakening_reasons(&allow_cfg, &added_allow, false).contains(&"allow more websites"));
+
+    let mut removed_allow = allow_cfg.clone();
+    removed_allow.websites.retain(|w| w != "rust-lang.org");
+    assert!(weakening_reasons(&allow_cfg, &removed_allow, false).is_empty());
 }
