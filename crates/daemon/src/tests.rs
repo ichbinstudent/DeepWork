@@ -123,7 +123,7 @@ fn startup_enforcement_runs_immediately_without_waiting() {
     struct StopOnApply(Arc<AtomicBool>);
 
     impl browser::PolicyStore for StopOnApply {
-        fn apply(&self, _domains: &[String]) -> std::io::Result<()> {
+        fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
             self.0.store(true, Ordering::SeqCst);
             Ok(())
         }

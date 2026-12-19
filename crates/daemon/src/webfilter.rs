@@ -11,12 +11,29 @@ use std::io::{self, Read};
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 
-/// `example.com` blocks `example.com` and every subdomain.
-pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
+/// Active website filtering rules: a deny set plus zero or more allowlists
+/// (all of which must permit a host when non-empty).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WebRules {
+    pub blocked: HashSet<String>,
+    pub allowlists: Vec<HashSet<String>>,
+}
+
+impl WebRules {
+    pub fn is_active(&self) -> bool {
+        !self.blocked.is_empty() || !self.allowlists.is_empty()
+    }
+
+    pub fn is_blocked(&self, host: &str) -> bool {
+        is_blocked_with(host, &self.blocked, &self.allowlists)
+    }
+}
+
+fn matches_domain_set(host: &str, set: &HashSet<String>) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut s = host.as_str();
     loop {
-        if blocked.contains(s) {
+        if set.contains(s) {
             return true;
         }
         match s.find('.') {
@@ -24,6 +41,26 @@ pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
             None => return false,
         }
     }
+}
+
+/// `example.com` blocks `example.com` and every subdomain.
+pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
+    matches_domain_set(host, blocked)
+}
+
+/// Whether `host` is denied by `blocked` or excluded by any active allowlist
+/// in `allowlists` (fail-closed intersection across all allowlists).
+pub fn is_blocked_with(
+    host: &str,
+    blocked: &HashSet<String>,
+    allowlists: &[HashSet<String>],
+) -> bool {
+    if matches_domain_set(host, blocked) {
+        return true;
+    }
+    allowlists
+        .iter()
+        .any(|allowed| !matches_domain_set(host, allowed))
 }
 
 // ----------------------------------------------------------------------------- TLS
@@ -157,6 +194,12 @@ pub trait Sites {
 impl Sites for HashSet<String> {
     fn blocked(&self, host: &str) -> bool {
         is_blocked(host, self)
+    }
+}
+
+impl Sites for WebRules {
+    fn blocked(&self, host: &str) -> bool {
+        self.is_blocked(host)
     }
 }
 
