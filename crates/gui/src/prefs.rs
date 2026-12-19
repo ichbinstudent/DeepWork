@@ -79,10 +79,6 @@ pub fn save_show_timer(on: bool) {
     update(|p| p.show_timer = on);
 }
 
-pub fn last_block_id() -> Option<String> {
-    load().last_block_id
-}
-
 pub fn last_duration_minutes() -> u32 {
     clamp_duration(load().last_duration_minutes)
 }
