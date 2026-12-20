@@ -41,7 +41,7 @@ const USAGE: &str = "usage: deepworkctl <command>
   export [--include-stats] [FILE|-]
                          export blocks, settings (and optionally stats) as JSON
   import [--mode merge|replace] [--include-stats] <FILE|->
-                         import a JSON backup (defaults to --mode merge)
+                         import a JSON backup, Cold Turkey .ctb, or LeechBlock export (defaults to --mode merge)
   --help, -h, help       show this help
   --version              show the version
 
@@ -197,7 +197,63 @@ fn parse_import_args(args: &[&str]) -> Result<ImportArgs, String> {
     })
 }
 
-fn read_bounded_bundle(mut reader: impl Read) -> Result<ExportBundle, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompetitorSummary {
+    format: lists::CompetitorFormat,
+    imported_domains: usize,
+    imported_exceptions: usize,
+    skipped_rules: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LoadedImport {
+    bundle: ExportBundle,
+    competitor: Option<CompetitorSummary>,
+}
+
+impl std::ops::Deref for LoadedImport {
+    type Target = ExportBundle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bundle
+    }
+}
+
+fn plural_word(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+fn format_competitor_import_note(summary: &CompetitorSummary) -> String {
+    let mut parts = vec![plural_word(summary.imported_domains, "domain", "domains")];
+    if summary.imported_exceptions > 0 {
+        parts.push(plural_word(
+            summary.imported_exceptions,
+            "exception",
+            "exceptions",
+        ));
+    }
+    if summary.skipped_rules > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural_word(
+                summary.skipped_rules,
+                "unsupported rule",
+                "unsupported rules"
+            )
+        ));
+    }
+    format!(
+        "Converted from {}: {}",
+        summary.format.label(),
+        parts.join(", ")
+    )
+}
+
+fn read_bounded_bundle(mut reader: impl Read) -> Result<LoadedImport, String> {
     let mut buf = Vec::new();
     reader
         .by_ref()
@@ -210,7 +266,30 @@ fn read_bounded_bundle(mut reader: impl Read) -> Result<ExportBundle, String> {
             MAX_IPC_FRAME >> 20
         ));
     }
-    serde_json::from_slice(&buf).map_err(|e| format!("invalid backup JSON: {e}"))
+    match serde_json::from_slice::<ExportBundle>(&buf) {
+        Ok(bundle) => Ok(LoadedImport {
+            bundle,
+            competitor: None,
+        }),
+        Err(json_err) => match lists::parse_competitor_import(&buf) {
+            Ok(comp) => Ok(LoadedImport {
+                bundle: comp.bundle,
+                competitor: Some(CompetitorSummary {
+                    format: comp.format,
+                    imported_domains: comp.imported_domains,
+                    imported_exceptions: comp.imported_exceptions,
+                    skipped_rules: comp.skipped_rules,
+                }),
+            }),
+            Err(comp_err) => {
+                if std::str::from_utf8(&buf).is_ok_and(|s| s.contains("\"format_version\"")) {
+                    Err(format!("invalid backup JSON: {json_err}"))
+                } else {
+                    Err(comp_err)
+                }
+            }
+        },
+    }
 }
 
 fn format_import_summary(report: &ImportReport) -> String {
@@ -1271,7 +1350,7 @@ fn cmd_export(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
 
 fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     let parsed = parse_import_args(rest).map_err(CliExit::fail)?;
-    let bundle = if parsed.input == "-" {
+    let loaded = if parsed.input == "-" {
         read_bounded_bundle(std::io::stdin().lock())
     } else {
         let file = std::fs::File::open(&parsed.input)
@@ -1280,8 +1359,11 @@ fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     }
     .map_err(CliExit::fail)?;
     let report = client
-        .import_config(bundle, parsed.mode, parsed.include_stats)
+        .import_config(loaded.bundle, parsed.mode, parsed.include_stats)
         .map_err(CliExit::fail)?;
+    if let Some(summary) = &loaded.competitor {
+        println!("{}", format_competitor_import_note(summary));
+    }
     println!("{}", format_import_summary(&report));
     for w in &report.warnings {
         eprintln!("warning: {w}");

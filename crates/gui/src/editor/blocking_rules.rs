@@ -353,15 +353,14 @@ async fn import_file_async(
     file: gio::File,
     max_bytes: usize,
     cancellable: gio::Cancellable,
-) -> Result<(Vec<String>, usize), ReadImportError> {
+) -> Result<lists::ParsedDomainList, ReadImportError> {
     let bytes = read_file_bounded_async(&file, max_bytes, &cancellable).await?;
     if cancellable.is_cancelled() {
         return Err(ReadImportError::Cancelled);
     }
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        let text = String::from_utf8_lossy(&bytes);
-        let parsed = lists::parse_domain_list(&text);
+        let parsed = lists::parse_website_import_bytes(&bytes);
         let _ = tx.send_blocking(parsed);
     });
     let Ok(parsed) = rx.recv().await else {
@@ -383,8 +382,28 @@ fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable) {
         .set_sensitive(ed.draft.borrow().can_add_sites());
 }
 
+#[cfg(test)]
 pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
-    let mut msg = format!("Imported {}", plural(added, "website", "websites"));
+    format_import_summary_with_exceptions(added, over_limit, 0, 0, skipped)
+}
+
+pub(crate) fn format_import_summary_with_exceptions(
+    added_sites: usize,
+    sites_over_limit: usize,
+    added_exceptions: usize,
+    exceptions_over_limit: usize,
+    skipped: usize,
+) -> String {
+    let mut msg = if added_exceptions > 0 {
+        format!(
+            "Imported {} and {}",
+            plural(added_sites, "website", "websites"),
+            plural(added_exceptions, "exception", "exceptions")
+        )
+    } else {
+        format!("Imported {}", plural(added_sites, "website", "websites"))
+    };
+    let over_limit = sites_over_limit + exceptions_over_limit;
     if over_limit > 0 {
         msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
     }
@@ -402,9 +421,11 @@ fn import_sites(ed: &Rc<Editor>) {
     let lists_filter = gtk::FileFilter::new();
     lists_filter.set_name(Some("Domain lists"));
     lists_filter.add_mime_type("text/plain");
+    lists_filter.add_mime_type("application/json");
     lists_filter.add_pattern("hosts*");
     lists_filter.add_pattern("*.txt");
     lists_filter.add_pattern("*.list");
+    lists_filter.add_pattern("*.ctb");
     let all = gtk::FileFilter::new();
     all.set_name(Some("All files"));
     all.add_pattern("*");
@@ -449,12 +470,34 @@ fn import_sites(ed: &Rc<Editor>) {
                     return;
                 };
                 match result {
-                    Ok((domains, skipped)) => {
+                    Ok(parsed) => {
                         finish_import_guard(&ed, &cancellable);
-                        let added = ed.draft.borrow_mut().import_unique_sites(domains);
+                        let (added_sites, sites_over, added_exc, exc_over, skipped) = {
+                            let mut draft = ed.draft.borrow_mut();
+                            let (added_sites, sites_over) =
+                                draft.import_unique_sites(parsed.domains);
+                            let mut skipped = parsed.skipped;
+                            let (added_exc, exc_over) = if draft.config.website_mode
+                                == WebsiteMode::Block
+                                && draft.can_add_exceptions()
+                            {
+                                draft.import_unique_exceptions(parsed.exceptions)
+                            } else {
+                                skipped += parsed.exceptions.len();
+                                (0, 0)
+                            };
+                            (added_sites, sites_over, added_exc, exc_over, skipped)
+                        };
                         render_sites(&ed);
+                        render_exceptions(&ed);
                         ed.site_error.clear();
-                        let msg = format_import_summary(added.0, added.1, skipped);
+                        let msg = format_import_summary_with_exceptions(
+                            added_sites,
+                            sites_over,
+                            added_exc,
+                            exc_over,
+                            skipped,
+                        );
                         ed.site_status.set(&msg);
                     }
                     Err(ReadImportError::Cancelled) => {}

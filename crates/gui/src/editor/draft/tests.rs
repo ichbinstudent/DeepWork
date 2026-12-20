@@ -136,8 +136,48 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
     assert!(!locked_block.set_website_mode(WebsiteMode::Allow));
     assert!(!locked_block.can_add_exceptions());
     assert!(locked_block.add_exceptions("youtube.com").is_err());
+    assert_eq!(
+        locked_block.import_unique_exceptions(vec!["youtube.com".into(), "docs.reddit.com".into()]),
+        (0, 0)
+    );
+    assert_eq!(locked_block.config.website_exceptions, ["linkedin.com"]);
     locked_block.remove_exception("linkedin.com");
     assert!(locked_block.config.website_exceptions.is_empty());
+}
+
+#[test]
+fn import_unique_exceptions_deduplicates_and_enforces_limit() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            website_exceptions: vec!["existing.example.com".into()],
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(
+        draft.import_unique_exceptions(vec![
+            "existing.example.com".into(),
+            "alpha.example.com".into(),
+            "beta.example.com".into(),
+        ]),
+        (2, 0)
+    );
+    assert_eq!(
+        draft.config.website_exceptions,
+        [
+            "existing.example.com",
+            "alpha.example.com",
+            "beta.example.com"
+        ]
+    );
+
+    // Enforce MAX_WEBSITES cap on empty exception list.
+    let mut empty = BlockDraft::new(BlockConfig::default(), false);
+    let oversized: Vec<String> = (0..MAX_WEBSITES + 5)
+        .map(|i| format!("exc-{i}.example.com"))
+        .collect();
+    assert_eq!(empty.import_unique_exceptions(oversized), (MAX_WEBSITES, 5));
+    assert_eq!(empty.config.website_exceptions.len(), MAX_WEBSITES);
 }
 
 #[test]

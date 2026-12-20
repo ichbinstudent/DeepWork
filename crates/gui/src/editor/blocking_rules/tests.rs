@@ -7,7 +7,10 @@ use deepwork_core::protocol::Capabilities;
 use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 
-use super::{ReadImportError, allow_only_subtitle, import_file_async, website_group_description};
+use super::{
+    ReadImportError, allow_only_subtitle, format_import_summary_with_exceptions, import_file_async,
+    website_group_description,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,7 +33,7 @@ fn import_file_async_reads_and_parses_off_main_thread() {
     let path = temp_file_path("hosts.txt");
     fs::write(
         &path,
-        "# comment\n0.0.0.0 ads.example.com\n||tracker.example.org^\nnot a domain\n",
+        "# comment\n0.0.0.0 ads.example.com\n||tracker.example.org^\n+docs.example.org\n@@allowed.example.com\nnot a domain\n",
     )
     .expect("write temp list");
 
@@ -39,9 +42,48 @@ fn import_file_async_reads_and_parses_off_main_thread() {
     let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
     let _ = fs::remove_file(&path);
 
-    let (domains, skipped) = result.expect("import should succeed");
-    assert_eq!(domains, vec!["ads.example.com", "tracker.example.org"]);
-    assert_eq!(skipped, 1);
+    let parsed = result.expect("import should succeed");
+    assert_eq!(
+        parsed.domains,
+        vec!["ads.example.com", "tracker.example.org"]
+    );
+    assert_eq!(
+        parsed.exceptions,
+        vec!["docs.example.org", "allowed.example.com"]
+    );
+    assert_eq!(parsed.skipped, 1);
+}
+
+#[test]
+fn import_file_async_parses_cold_turkey_ctb_files() {
+    let path = temp_file_path("cold-turkey.ctb");
+    fs::write(
+        &path,
+        r#"{"name":"Social","web":["reddit.com","@@docs.reddit.com","youtube.com/shorts"]}"#,
+    )
+    .expect("write temp ctb");
+
+    let file = gio::File::for_path(&path);
+    let cancellable = gio::Cancellable::new();
+    let result = block_on_isolated(import_file_async(file, 1024 * 1024, cancellable));
+    let _ = fs::remove_file(&path);
+
+    let parsed = result.expect("ctb import should succeed");
+    assert_eq!(parsed.domains, vec!["reddit.com"]);
+    assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
+    assert_eq!(parsed.skipped, 1);
+}
+
+#[test]
+fn format_import_summary_with_exceptions_includes_exception_and_skipped_counts() {
+    assert_eq!(
+        format_import_summary_with_exceptions(4, 0, 2, 0, 1),
+        "Imported 4 websites and 2 exceptions, skipped 1 line. Save to apply."
+    );
+    assert_eq!(
+        format_import_summary_with_exceptions(1, 0, 1, 0, 0),
+        "Imported 1 website and 1 exception. Save to apply."
+    );
 }
 
 #[test]
