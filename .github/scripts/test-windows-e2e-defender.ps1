@@ -152,6 +152,11 @@ exit `${DEEPWORK_MOCK_MP_EXIT:-0}
     if (-not $failedAsExpected) {
         throw 'Case 3 failed: non-zero MpCmdRun.exe exit code did not fail Check'
     }
+    # Case 3 intentionally triggers a non-zero native exit code (2). Reset
+    # $global:LASTEXITCODE so callers like GitHub Actions' `shell: pwsh`
+    # wrapper (`if (Test-Path variable:\LASTEXITCODE) { exit $LASTEXITCODE }`)
+    # do not treat the expected mock exit code as a step failure.
+    $global:LASTEXITCODE = 0
     Write-Host 'ok: non-zero MpCmdRun.exe exit code fails scan check'
 } finally {
     $env:ProgramData = $origProgramData
