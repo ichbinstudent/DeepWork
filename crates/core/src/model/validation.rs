@@ -2,7 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hash};
 
-use super::block::{AppMode, BlockConfig, COLORS, MAX_APPS, MAX_WEBSITES};
+use super::block::{AppMode, BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES};
 use super::lock::{
     LockKind, MAX_COOLDOWN_MINUTES, MAX_PROTECT_DAYS, MAX_PROTECT_SECONDS, MAX_RANDOM_LENGTH,
     MIN_COOLDOWN_MINUTES, MIN_RANDOM_LENGTH,
@@ -489,7 +489,7 @@ pub fn validate_config(c: BlockConfig) -> Result<BlockConfig, ValidationError> {
 
 /// Validate and normalize a config relative to `now` (unix seconds).
 pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, ValidationError> {
-    c.name = c.name.trim().chars().take(80).collect();
+    c.name = c.name.trim().chars().take(MAX_BLOCK_NAME_CHARS).collect();
     if c.name.is_empty() {
         c.name = "Untitled block".into();
     }

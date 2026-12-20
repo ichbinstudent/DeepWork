@@ -12,14 +12,33 @@ use gtk::{gdk, glib};
 
 use super::blocking_rules::{commit_pending_app, commit_pending_exception, commit_pending_site};
 use super::lock::confirm_hardcore;
-use super::{Editor, group, needs_hardcore_confirm};
+use super::{Editor, group, needs_hardcore_confirm, open_duplicate_with_return};
 use crate::dialogs;
 use crate::util::{AsyncFocusGuard, FormError, icon_button};
 use crate::window::{ConfirmDiscardFn, DiscardAction};
 
-pub(super) fn build_delete_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
+pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     let locked = ed.draft.borrow().locked;
-    let danger = group("", "");
+    let actions = group("", "");
+    let dup = adw::ButtonRow::builder()
+        .title("Duplicate Block")
+        .start_icon_name("edit-copy-symbolic")
+        .build();
+    {
+        let ed = ed.clone();
+        dup.connect_activated(move |_| {
+            let ctx = ed.ctx.clone();
+            let source = ed.draft.borrow().original.clone();
+            ed.ctx.confirm_discard_editor(Rc::new(move || {
+                let return_page = ctx.take_editor_return_page();
+                let return_target = ctx.take_editor_return_target();
+                ctx.blocks_nav.pop();
+                open_duplicate_with_return(&ctx, &source, return_page, return_target);
+            }));
+        });
+    }
+    actions.add(&dup);
+
     let del = adw::ButtonRow::builder()
         .title("Delete Block")
         .start_icon_name("user-trash-symbolic")
@@ -104,8 +123,8 @@ pub(super) fn build_delete_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         });
         d.present(Some(&ed.ctx.window));
     });
-    danger.add(&del);
-    danger
+    actions.add(&del);
+    actions
 }
 
 pub(super) fn build_editor_page(

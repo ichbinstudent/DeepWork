@@ -14,7 +14,7 @@ use crate::editor;
 use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, focus_listbox, icon_button,
-    pill, rebuild_listbox, set_control_name, set_row_key, text_button,
+    icon_button_labeled, pill, rebuild_listbox, set_control_name, set_row_key, text_button,
 };
 use crate::window::Ctx;
 
@@ -159,6 +159,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             });
                         }
                         row.add_suffix(&action);
+                        let duplicate = icon_button_labeled(
+                            "edit-copy-symbolic",
+                            "Duplicate block",
+                            &format!("Duplicate {}", b.config.name),
+                        );
+                        set_control_name(&duplicate, "duplicate");
+                        {
+                            let (ctx, id) = (ctx.clone(), b.id.clone());
+                            duplicate.connect_clicked(move |_| {
+                                if let Some(b) = ctx.store.block(&id) {
+                                    editor::open_duplicate(&ctx, &b.config);
+                                }
+                            });
+                        }
+                        row.add_suffix(&duplicate);
                         row.add_suffix(&decorative_icon("go-next-symbolic"));
                         let (ctx, id) = (ctx.clone(), b.id.clone());
                         row.connect_activated(move |_| {
