@@ -251,3 +251,80 @@ fn horizontal_scroll_keeps_focused_cell_and_outline_in_viewport() {
         0.0
     );
 }
+
+#[test]
+fn schedule_callout_shows_focus_cursor_when_no_drag_or_hover() {
+    let cursor = (2, 18); // Wed 09:00–09:30
+    assert_eq!(resolve_schedule_callout(None, None, false, cursor), None);
+
+    let (target, label, anchor) =
+        resolve_schedule_callout(None, None, true, cursor).expect("focus callout");
+    assert_eq!(target, ScheduleCalloutTarget::Focus(cursor));
+    assert_eq!(label, "Wed 09:00–09:30");
+    assert_eq!(anchor, cursor);
+
+    // Hover takes priority over keyboard focus.
+    let hover = (4, 20);
+    let (target, label, anchor) =
+        resolve_schedule_callout(None, Some(hover), true, cursor).expect("hover callout");
+    assert_eq!(target, ScheduleCalloutTarget::Hover(hover));
+    assert_eq!(label, "Fri 10:00–10:30");
+    assert_eq!(anchor, hover);
+
+    // Active drag takes priority over both hover and focus.
+    let (target, label, anchor) =
+        resolve_schedule_callout(Some(((0, 18), (0, 20), true)), Some(hover), true, cursor)
+            .expect("drag callout");
+    assert_eq!(target, ScheduleCalloutTarget::Drag((0, 18), (0, 20), true));
+    assert_eq!(label, "Paint: Mon 09:00–10:30");
+    assert_eq!(anchor, (0, 20));
+}
+
+#[test]
+fn schedule_hover_retains_cell_over_bridge_and_callout_until_dismissed() {
+    let cell = (2, 18);
+    let adjacent_row_cell = (1, 18);
+    let mut callout: CalloutState<ScheduleCalloutTarget> = CalloutState::default();
+    let trigger = CalloutRect::new(220.0, 76.0, 10.0, 26.0);
+    let pill = CalloutRect::new(170.0, 46.0, 110.0, 24.0);
+    callout.set_visible(ScheduleCalloutTarget::Hover(cell), pill, trigger);
+
+    // Pointer crossing the 6px gap above the cell stays on `cell` instead of switching to row 1.
+    assert_eq!(
+        resolve_schedule_hover(
+            Some(cell),
+            false,
+            &callout,
+            Some(adjacent_row_cell),
+            225.0,
+            73.0
+        ),
+        Some(cell)
+    );
+    // Pointer on the callout pill itself stays on `cell` even though the pill covers row 1.
+    assert_eq!(
+        resolve_schedule_hover(Some(cell), false, &callout, Some((1, 15)), 190.0, 56.0),
+        Some(cell)
+    );
+    // Pointer outside the pill and bridge switches to the hit-tested cell.
+    assert_eq!(
+        resolve_schedule_hover(Some(cell), false, &callout, Some((1, 5)), 90.0, 56.0),
+        Some((1, 5))
+    );
+    // Focus-only callout (when hover is None) does not block hover from starting.
+    assert_eq!(
+        resolve_schedule_hover(None, false, &callout, Some((1, 15)), 190.0, 56.0),
+        Some((1, 15))
+    );
+    // Escape dismisses the callout and stops retaining pointer over the old pill area.
+    assert!(callout.dismiss());
+    assert!(!callout.should_show(ScheduleCalloutTarget::Hover(cell)));
+    assert_eq!(
+        resolve_schedule_hover(Some(cell), false, &callout, Some((1, 15)), 190.0, 56.0),
+        Some((1, 15))
+    );
+    // Moving to a new target resets dismissal.
+    callout.on_target_changed(Some(ScheduleCalloutTarget::Hover((1, 15))));
+    assert!(callout.should_show(ScheduleCalloutTarget::Hover((1, 15))));
+    assert!(callout.should_show(ScheduleCalloutTarget::Hover(cell)));
+}
