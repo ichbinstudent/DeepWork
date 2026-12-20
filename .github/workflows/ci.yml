@@ -275,6 +275,20 @@ jobs:
           key: app-ci-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.app-cache-key.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*') }}
           restore-keys: |
             app-ci-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.app-cache-key.outputs.fingerprint }}-
+      - name: Clippy the app
+        if: matrix.arch == 'x64'
+        shell: msys2 {0}
+        env:
+          CARGO_TARGET_DIR: target-gnu
+          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
+        run: cargo clippy --locked -p deepwork --all-targets -- -D warnings
+      - name: Test the app
+        if: matrix.arch == 'x64'
+        shell: msys2 {0}
+        env:
+          CARGO_TARGET_DIR: target-gnu
+          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
+        run: cargo test --locked -p deepwork
       - name: Build the app
         shell: msys2 {0}
         env:

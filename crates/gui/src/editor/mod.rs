@@ -185,7 +185,7 @@ pub(crate) fn open_with_return(
     open_with_draft_and_return(ctx, existing, None, return_page, Some(return_target), None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn open_with_pending_apps(
     ctx: &Rc<Ctx>,
     existing: Option<&BlockStatus>,

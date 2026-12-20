@@ -50,6 +50,15 @@ cargo clippy -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D wa
 cargo test -p deepwork-core -p deepwork-daemon --locked
 ```
 
+### Windows GUI (MSYS2 `UCRT64`)
+
+Run from an MSYS2 `UCRT64` shell (with `cc:p pkgconf:p rust:p gtk4:p libadwaita:p librsvg:p adwaita-icon-theme:p` installed via `pacboy`). CI sets `CARGO_TARGET_DIR=target-gnu` to keep MSYS2 GNU build artifacts separate from MSVC `target/`:
+
+```sh
+cargo clippy --locked -p deepwork --all-targets -- -D warnings
+cargo test --locked -p deepwork
+```
+
 ### Dependency Policy (`deny.toml`)
 
 Checks security advisories, GPL-3.0-or-later compatible licenses, banned crates/wildcards, and dependency sources:
