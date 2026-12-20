@@ -434,12 +434,31 @@ fn offline_presentation_tailors_copy_and_command_visibility() {
     let proto = offline_presentation(Some(&ClientError::Protocol("bad <json> & eof".into())));
     assert_eq!(proto.command, None);
     assert_eq!(proto.icon, "dialog-error-symbolic");
-    assert!(proto.description.contains("&lt;json&gt; &amp; eof"));
+    assert!(!proto.description.contains("bad"));
+    assert!(!proto.description.contains("json"));
+    assert!(!proto.description.contains("eof"));
     assert!(proto.description.contains("Restart or update"));
 
-    let unavail = offline_presentation(Some(&ClientError::Unavailable("timed out".into())));
+    let unavail = offline_presentation(Some(&ClientError::Unavailable(
+        "Broken pipe (os error 32)".into(),
+    )));
     assert_eq!(unavail.command, None);
-    assert!(unavail.description.contains("timed out"));
+    assert!(!unavail.description.contains("Broken pipe"));
+    assert!(!unavail.description.contains("os error"));
+    assert!(unavail.description.contains("currently unavailable"));
+
+    let refused = offline_presentation(Some(&ClientError::Refused {
+        message: "The service is busy & locked.".into(),
+        code: None,
+    }));
+    assert_eq!(refused.command, None);
+    assert_eq!(refused.description, "The service is busy &amp; locked.");
+
+    let blank_refused = offline_presentation(Some(&ClientError::Refused {
+        message: "   ".into(),
+        code: None,
+    }));
+    assert!(blank_refused.description.contains("currently unavailable"));
 
     let states: std::collections::BTreeSet<&str> = [
         not_running.alert_state,

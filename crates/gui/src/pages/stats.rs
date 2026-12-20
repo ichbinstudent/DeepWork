@@ -241,7 +241,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                 if e.matches(gtk::DialogError::Dismissed) {
                     return;
                 }
-                let msg = format!("Couldn't open export dialog: {e}");
+                let msg = crate::util::log_and_format_export_dialog_error(&e);
                 ctx.toast(&msg);
                 ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                 return;
@@ -254,7 +254,10 @@ fn export_stats(ctx: &Rc<Ctx>) {
             let stats = match stats_res {
                 Ok(stats) => stats,
                 Err(e) => {
-                    let msg = format!("Couldn't load statistics for export: {e}");
+                    let msg = format!(
+                        "Couldn't load statistics for export. {}",
+                        crate::util::log_and_format_client_error(&e)
+                    );
                     ctx.toast(&msg);
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                     return;
@@ -263,7 +266,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
             let json = match format_stats_json(&stats) {
                 Ok(json) => json,
                 Err(e) => {
-                    let msg = format!("Couldn't format statistics JSON: {e}");
+                    let msg = crate::util::log_and_format_json_serialize_error(&e);
                     ctx.toast(&msg);
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                     return;
@@ -286,7 +289,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                 }
                 Err(e) => {
-                    let msg = format!("Couldn't save statistics: {e}");
+                    let msg = crate::util::log_and_format_file_save_error(&e);
                     ctx.toast(&msg);
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                 }
@@ -658,7 +661,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         );
                     }
                     Err(e) => {
-                        let msg = format!("Could not refresh statistics: {e}");
+                        let msg = format!(
+                            "Couldn't refresh statistics. {}",
+                            crate::util::log_and_format_client_error(&e)
+                        );
                         ctx2.toast(&msg);
                         ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                     }
