@@ -306,3 +306,111 @@ fn path_exceptions_keep_parent_domain_in_effective_websites_and_blocks_nothing_f
     assert!(excluded_path.effective_websites().is_empty());
     assert!(excluded_path.blocks_nothing());
 }
+
+#[test]
+fn unique_copy_name_handles_collisions_case_and_length_cap() {
+    assert_eq!(unique_copy_name("Social", ["Social"]), "Social (Copy)");
+    assert_eq!(
+        unique_copy_name("Social", ["Social", "Social (Copy)"]),
+        "Social (Copy 2)"
+    );
+    // Case-insensitive collision avoidance.
+    assert_eq!(
+        unique_copy_name("  Social  ", ["social", "SOCIAL (COPY)", "social (copy 2)"]),
+        "Social (Copy 3)"
+    );
+    // Empty or whitespace-only base name falls back to "Untitled block".
+    assert_eq!(
+        unique_copy_name("   ", ["Untitled block"]),
+        "Untitled block (Copy)"
+    );
+
+    // 80-character ASCII name: truncates prefix before suffix so repeated copies stay distinct.
+    let long = "a".repeat(MAX_BLOCK_NAME_CHARS);
+    let copy1 = unique_copy_name(&long, [long.as_str()]);
+    assert_eq!(copy1.chars().count(), MAX_BLOCK_NAME_CHARS);
+    assert!(copy1.ends_with(" (Copy)"));
+    let copy2 = unique_copy_name(&long, [long.as_str(), copy1.as_str()]);
+    assert_eq!(copy2.chars().count(), MAX_BLOCK_NAME_CHARS);
+    assert!(copy2.ends_with(" (Copy 2)"));
+    assert_ne!(copy1.to_lowercase(), copy2.to_lowercase());
+    // Validation preserves the generated copy names unchanged.
+    assert_eq!(
+        validate_config_at(
+            BlockConfig {
+                name: copy1.clone(),
+                ..Default::default()
+            },
+            1000.0
+        )
+        .unwrap()
+        .name,
+        copy1
+    );
+    assert_eq!(
+        validate_config_at(
+            BlockConfig {
+                name: copy2.clone(),
+                ..Default::default()
+            },
+            1000.0
+        )
+        .unwrap()
+        .name,
+        copy2
+    );
+
+    // Multi-byte UTF-8 name respects character limit without panicking.
+    let utf8_long = "🔥".repeat(MAX_BLOCK_NAME_CHARS);
+    let utf8_copy = unique_copy_name(&utf8_long, [utf8_long.as_str()]);
+    assert_eq!(utf8_copy.chars().count(), MAX_BLOCK_NAME_CHARS);
+    assert!(utf8_copy.ends_with(" (Copy)"));
+}
+
+#[test]
+fn duplicate_preserves_rules_and_resets_protect_until() {
+    let source = BlockConfig {
+        name: "Deep Work".into(),
+        color: "purple".into(),
+        websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
+        website_mode: WebsiteMode::Block,
+        website_exceptions: vec!["docs.rs".into()],
+        apps: vec!["steam".into()],
+        app_mode: AppMode::Block,
+        lists: vec!["social".into()],
+        schedule: vec![[540, 1020]],
+        schedule_enabled: true,
+        lock: LockKind::Password,
+        random_length: 48,
+        cooldown_minutes: 15,
+        allowance_minutes: 10,
+        break_every: 25,
+        break_length: 5,
+        protect_until: 2_000_000_000.0,
+    };
+
+    let copy = source.duplicate(["Deep Work"]);
+    assert_eq!(copy.name, "Deep Work (Copy)");
+    assert_eq!(copy.protect_until, 0.0);
+    assert_eq!(copy.color, source.color);
+    assert_eq!(copy.websites, source.websites);
+    assert_eq!(copy.website_mode, source.website_mode);
+    assert_eq!(copy.website_exceptions, source.website_exceptions);
+    assert_eq!(copy.apps, source.apps);
+    assert_eq!(copy.app_mode, source.app_mode);
+    assert_eq!(copy.lists, source.lists);
+    assert_eq!(copy.schedule, source.schedule);
+    assert_eq!(copy.schedule_enabled, source.schedule_enabled);
+    assert_eq!(copy.lock, source.lock);
+    assert_eq!(copy.random_length, source.random_length);
+    assert_eq!(copy.cooldown_minutes, source.cooldown_minutes);
+    assert_eq!(copy.allowance_minutes, source.allowance_minutes);
+    assert_eq!(copy.break_every, source.break_every);
+    assert_eq!(copy.break_length, source.break_length);
+
+    let renamed = source.duplicate_with_name("Weekend Work");
+    assert_eq!(renamed.name, "Weekend Work");
+    assert_eq!(renamed.protect_until, 0.0);
+    assert_eq!(renamed.websites, source.websites);
+    assert_eq!(renamed.lock, source.lock);
+}

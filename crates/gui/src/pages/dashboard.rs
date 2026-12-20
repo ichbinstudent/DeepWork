@@ -11,6 +11,7 @@ use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
 
 use crate::a11y;
+use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
 use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
@@ -28,57 +29,55 @@ pub(crate) use state::format_focus_subtitle;
 use state::{DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, derive_hero_state};
 
 fn break_action_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> Option<gtk::Button> {
-    if b.paused {
-        let btn = text_button_labeled(
-            "End Break",
-            &["flat"],
-            &format!("End break for {}", b.config.name),
-        );
+    let take_break_button = |tooltip: &str, accessible: &str| {
+        let btn = icon_button_labeled("dw-coffee-symbolic", tooltip, accessible);
         set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |b| {
-            let focus_guard = AsyncFocusGuard::capture(b);
-            b.set_sensitive(false);
-            let (b, id) = (b.clone(), id.clone());
-            ctx.act(
-                move |c| c.end_break(&id),
-                move |_| {
-                    b.set_sensitive(true);
-                    focus_guard.restore();
-                },
-            );
+        btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::take_break(&ctx, &b);
+            }
         });
-        return Some(btn);
-    }
-
-    if b.config.allowance_minutes == 0 || b.allowance_left < 60.0 {
-        return None;
-    }
-
-    let cooldown = (b.break_cooldown_until - now).max(0.0);
-    let (tooltip, accessible) = if cooldown > 0.0 {
-        (
-            format!("Break cooldown ({} left)", format_duration(cooldown)),
-            format!("Break cooldown for {}", b.config.name),
-        )
-    } else {
-        (
-            format!(
-                "Take a break ({} left today)",
-                format_duration(b.allowance_left)
-            ),
-            format!("Take a break from {}", b.config.name),
-        )
+        btn
     };
-    let btn = icon_button_labeled("dw-coffee-symbolic", &tooltip, &accessible);
-    set_control_name(&btn, "break");
-    let (ctx, id) = (ctx.clone(), b.id.clone());
-    btn.connect_clicked(move |_| {
-        if let Some(b) = ctx.store.block(&id) {
-            dialogs::take_break(&ctx, &b);
+    match break_action(b, now) {
+        BreakAction::EndBreak => {
+            let btn = text_button_labeled(
+                "End Break",
+                &["flat"],
+                &format!("End break for {}", b.config.name),
+            );
+            set_control_name(&btn, "break");
+            let (ctx, id) = (ctx.clone(), b.id.clone());
+            btn.connect_clicked(move |b| {
+                let focus_guard = AsyncFocusGuard::capture(b);
+                b.set_sensitive(false);
+                let (b, id) = (b.clone(), id.clone());
+                ctx.act(
+                    move |c| c.end_break(&id),
+                    move |_| {
+                        b.set_sensitive(true);
+                        focus_guard.restore();
+                    },
+                );
+            });
+            Some(btn)
         }
-    });
-    Some(btn)
+        BreakAction::Cooldown { remaining_secs } => Some(take_break_button(
+            &format!("Break cooldown ({} left)", format_duration(remaining_secs)),
+            &format!("Break cooldown for {}", b.config.name),
+        )),
+        BreakAction::Available {
+            allowance_left_secs,
+        } => Some(take_break_button(
+            &format!(
+                "Take a break ({} left today)",
+                format_duration(allowance_left_secs)
+            ),
+            &format!("Take a break from {}", b.config.name),
+        )),
+        BreakAction::None => None,
+    }
 }
 
 fn add_time_button(ctx: &Rc<Ctx>, b: &BlockStatus) -> gtk::Button {
@@ -98,14 +97,19 @@ fn add_time_button(ctx: &Rc<Ctx>, b: &BlockStatus) -> gtk::Button {
 }
 
 fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Button {
-    let in_grace = b.undo_grace_until > now;
-    if !b.session_locked || in_grace {
-        let (label, accessible) = if in_grace {
-            ("Undo", format!("Undo {}", b.config.name))
-        } else {
-            ("Stop", format!("Stop {}", b.config.name))
-        };
-        let stop = text_button_labeled(label, &["flat", "error"], &accessible);
+    let unlock_icon_button = |tooltip: &str, label: &str| {
+        let btn = icon_button_labeled("changes-prevent-symbolic", tooltip, label);
+        set_control_name(&btn, "unlock");
+        let (ctx, id) = (ctx.clone(), b.id.clone());
+        btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::unlock(&ctx, &b);
+            }
+        });
+        btn
+    };
+    let stop_button = |label: &str, accessible: &str| {
+        let stop = text_button_labeled(label, &["flat", "error"], accessible);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         stop.connect_clicked(move |_| {
@@ -113,43 +117,36 @@ fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Butto
                 dialogs::confirm_stop(&ctx, &b);
             }
         });
-        return stop;
-    }
-
-    let unlockable = matches!(
-        b.config.lock,
-        LockKind::Random | LockKind::Password | LockKind::Cooldown
-    );
-    let claimable = b.config.lock == LockKind::Cooldown && b.cooldown_claim_until > now;
-    let btn = if unlockable && claimable {
-        text_button_labeled(
-            "Confirm Unlock",
-            &["flat", "error"],
-            &format!("Confirm unlock for {}", b.config.name),
-        )
-    } else {
-        let label = if unlockable {
-            format!("Unlock {}", b.config.name)
-        } else {
-            format!("{} is locked", b.config.name)
-        };
-        let tooltip = if b.config.lock == LockKind::Cooldown && b.cooldown_unlock_at > now {
-            "Cooldown pending"
-        } else if unlockable {
-            "Unlock"
-        } else {
-            "Locked"
-        };
-        icon_button_labeled("changes-prevent-symbolic", tooltip, &label)
+        stop
     };
-    set_control_name(&btn, "unlock");
-    let (ctx, id) = (ctx.clone(), b.id.clone());
-    btn.connect_clicked(move |_| {
-        if let Some(b) = ctx.store.block(&id) {
-            dialogs::unlock(&ctx, &b);
+    match stop_action(b, now) {
+        StopAction::Unlock(UnlockActionState::CooldownClaim) => {
+            let btn = text_button_labeled(
+                "Confirm Unlock",
+                &["flat", "error"],
+                &format!("Confirm unlock for {}", b.config.name),
+            );
+            set_control_name(&btn, "unlock");
+            let (ctx, id) = (ctx.clone(), b.id.clone());
+            btn.connect_clicked(move |_| {
+                if let Some(b) = ctx.store.block(&id) {
+                    dialogs::unlock(&ctx, &b);
+                }
+            });
+            btn
         }
-    });
-    btn
+        StopAction::Unlock(UnlockActionState::CooldownPending) => {
+            unlock_icon_button("Cooldown pending", &format!("Unlock {}", b.config.name))
+        }
+        StopAction::Unlock(UnlockActionState::Ready) => {
+            unlock_icon_button("Unlock", &format!("Unlock {}", b.config.name))
+        }
+        StopAction::LockedUntilEnd { .. } => {
+            unlock_icon_button("Locked", &format!("{} is locked", b.config.name))
+        }
+        StopAction::UndoGrace => stop_button("Undo", &format!("Undo {}", b.config.name)),
+        StopAction::Stop => stop_button("Stop", &format!("Stop {}", b.config.name)),
+    }
 }
 
 fn active_row(

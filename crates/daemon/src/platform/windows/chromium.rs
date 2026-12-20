@@ -104,6 +104,26 @@ impl PolicyStore for RegistryPolicies {
         }
         Ok(())
     }
+
+    fn browser_names(&self) -> Vec<String> {
+        self.keys
+            .iter()
+            .map(|k| {
+                let lower = k.to_ascii_lowercase();
+                if lower.contains("chrome") {
+                    "Chrome".to_string()
+                } else if lower.contains("edge") {
+                    "Edge".to_string()
+                } else if lower.contains("brave") {
+                    "Brave".to_string()
+                } else if lower.contains("chromium") {
+                    "Chromium".to_string()
+                } else {
+                    k.rsplit('\\').next().unwrap_or(k).to_string()
+                }
+            })
+            .collect()
+    }
 }
 
 /// Tell running browsers to re-read their policies now. Runs in the

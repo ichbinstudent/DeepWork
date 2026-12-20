@@ -156,10 +156,12 @@ fn firefox_from_nothing() {
 
 const TEST_CHROMIUM: &[ChromiumFlavor] = &[
     ChromiumFlavor {
+        name: "Chrome",
         dir: "/etc/opt/chrome/policies/managed",
         markers: &[],
     },
     ChromiumFlavor {
+        name: "Chromium",
         dir: "/etc/chromium/policies/managed",
         markers: &[],
     },
@@ -601,4 +603,165 @@ fn url_path_wildcard_and_path_exception_policies_for_chromium_and_firefox() {
     assert!(block.contains(&json!("*://*.youtube.com/*")));
     assert!(ff_ex.contains(&json!("*://youtube.com/@mitocw*")));
     assert!(ff_ex.contains(&json!("*://*.youtube.com/@mitocw*")));
+}
+
+#[test]
+fn status_reports_truncation_counts_and_firefox_restart_lifecycle() {
+    let root = std::env::temp_dir().join(format!("dw-browser-status-trunc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let p = Policies::new(
+        Layout {
+            chromium: TEST_CHROMIUM,
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir,
+        true,
+    );
+
+    // Idle state: detected browsers are idle, no restart required, no truncations.
+    p.apply(&[], None, &[]).unwrap();
+    let idle = p.status();
+    assert_eq!(idle.browsers.len(), 3);
+    assert!(
+        idle.browsers
+            .iter()
+            .all(|b| b.state == BrowserEnforcementState::Idle)
+    );
+    assert!(!idle.firefox_restart_required);
+    assert!(!idle.firefox_skipped_non_admin);
+    assert_eq!(idle.chromium_blocked_truncated, 0);
+    assert_eq!(idle.chromium_allowed_truncated, 0);
+    assert_eq!(idle.firefox_blocked_truncated, 0);
+    assert_eq!(idle.firefox_allowed_truncated, 0);
+    assert!(idle.error.is_none());
+
+    // Normal blocklist mode exceeding 1,000 domains.
+    let blocked: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 12)
+        .map(|i| format!("b{i:04}.example"))
+        .collect();
+    p.apply(&blocked, None, &[]).unwrap();
+    let active = p.status();
+    assert!(active.firefox_restart_required);
+    assert_eq!(active.chromium_blocked_truncated, 12);
+    assert_eq!(active.chromium_allowed_truncated, 0);
+    assert_eq!(active.firefox_blocked_truncated, 12);
+    assert_eq!(active.firefox_allowed_truncated, 0);
+    assert_eq!(
+        active
+            .browsers
+            .iter()
+            .find(|b| b.name == "Chrome")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::Enforcing)
+    );
+    assert_eq!(
+        active
+            .browsers
+            .iter()
+            .find(|b| b.name == "Firefox")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::RestartRequired)
+    );
+
+    // Subsequent no-op apply while still active preserves firefox_restart_required.
+    p.apply(&blocked, None, &[]).unwrap();
+    let still_active = p.status();
+    assert!(still_active.firefox_restart_required);
+    assert_eq!(
+        still_active
+            .browsers
+            .iter()
+            .find(|b| b.name == "Firefox")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::RestartRequired)
+    );
+
+    // Allowlist mode reserves 1 slot for "*" in Chromium URLBlocklist (max 999 blocked).
+    let allowed: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 5)
+        .map(|i| format!("a{i:04}.example"))
+        .collect();
+    p.apply(&blocked, Some(&allowed), &[]).unwrap();
+    let allow_status = p.status();
+    assert_eq!(allow_status.chromium_blocked_truncated, 13);
+    assert_eq!(allow_status.chromium_allowed_truncated, 5);
+    assert_eq!(allow_status.firefox_blocked_truncated, 12);
+    assert_eq!(allow_status.firefox_allowed_truncated, 5);
+
+    // Returning to idle clears firefox_restart_required and truncation counts.
+    p.apply(&[], None, &[]).unwrap();
+    let restored = p.status();
+    assert!(!restored.firefox_restart_required);
+    assert_eq!(restored.chromium_blocked_truncated, 0);
+    assert_eq!(restored.chromium_allowed_truncated, 0);
+    assert_eq!(restored.firefox_blocked_truncated, 0);
+    assert_eq!(restored.firefox_allowed_truncated, 0);
+    assert!(
+        restored
+            .browsers
+            .iter()
+            .all(|b| b.state == BrowserEnforcementState::Idle)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_reports_skipped_non_admin_firefox_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("dw-browser-nonadmin-ff-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let ff_dir = root.join("firefox-dist");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&ff_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    // Make the directory world-writable so admin_only returns false even when
+    // unit tests execute as root (e.g. inside CI containers).
+    fs::set_permissions(&ff_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!crate::admin_only(&ff_dir));
+
+    let policy_path: &'static str = Box::leak(
+        ff_dir
+            .join("policies.json")
+            .to_string_lossy()
+            .into_owned()
+            .into_boxed_str(),
+    );
+    let marker_path: &'static str =
+        Box::leak(ff_dir.to_string_lossy().into_owned().into_boxed_str());
+    let markers: &'static [&'static str] = Box::leak(vec![marker_path].into_boxed_slice());
+
+    let p = Policies::new(
+        Layout {
+            chromium: &[],
+            chromium_store: None,
+            firefox: Some((policy_path, markers)),
+        },
+        PathBuf::from("/"),
+        state_dir,
+        false,
+    );
+
+    // Applying succeeds (skip is non-fatal) and reports firefox_skipped_non_admin.
+    p.apply(&["reddit.com".to_string()], None, &[]).unwrap();
+    let status = p.status();
+    assert!(status.firefox_skipped_non_admin);
+    assert!(!status.firefox_restart_required);
+    assert!(status.error.is_none());
+    assert_eq!(
+        status.browsers,
+        vec![BrowserEntry {
+            name: "Firefox".into(),
+            state: BrowserEnforcementState::SkippedNonAdmin,
+        }]
+    );
+    assert!(!Path::new(policy_path).exists());
+
+    let _ = fs::remove_dir_all(&root);
 }

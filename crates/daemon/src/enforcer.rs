@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use deepwork_core::doh::DOH_HOSTS;
-use deepwork_core::protocol::{Capabilities, HardcoreStatus, NetStatus};
+use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus};
 
 use crate::browser::Policies;
 use crate::hosts;
@@ -600,6 +600,14 @@ impl Enforcer {
             .net
             .as_ref()
             .map(|n| n.status())
+            .unwrap_or_default()
+    }
+
+    pub fn browser_policy_status(&self) -> BrowserPolicyStatus {
+        self.policies
+            .policies
+            .as_ref()
+            .map(Policies::status)
             .unwrap_or_default()
     }
 
