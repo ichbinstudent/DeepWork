@@ -559,19 +559,78 @@ enum UnlockPrompt {
     Visible(String),
 }
 
-fn unlock_prompt(block: &BlockStatus, challenge: &str) -> UnlockPrompt {
+fn unlock_prompt(block: &BlockStatus, scope: UnlockScope, challenge: &str) -> UnlockPrompt {
     let lock = block
         .lock_reason
         .filter(|&k| k != LockKind::None)
         .unwrap_or(block.config.lock);
     if lock == LockKind::Password {
-        UnlockPrompt::Masked(format!("Password to unlock “{}”: ", block.config.name))
+        UnlockPrompt::Masked(format!(
+            "Password to unlock {} for “{}” ({}): ",
+            scope.target_phrase(),
+            block.config.name,
+            scope.grace_label(),
+        ))
     } else {
         UnlockPrompt::Visible(format!(
-            "Type this text to unlock “{}”:\n\n{challenge}\n",
-            block.config.name
+            "Type this text to unlock {} for “{}” ({}):\n\n{challenge}\n",
+            scope.target_phrase(),
+            block.config.name,
+            scope.grace_label(),
         ))
     }
+}
+
+fn format_unlock_success(name: &str, scope: UnlockScope) -> String {
+    format!(
+        "Unlocked {} for “{name}” for {}",
+        scope.target_phrase(),
+        scope.grace_label(),
+    )
+}
+
+fn format_cooldown_command(key: &str, scope: UnlockScope) -> String {
+    format!("deepworkctl unlock {key} {}", scope.cli_arg())
+}
+
+fn format_cooldown_pending(b: &BlockStatus, key: &str, scope: UnlockScope, now: f64) -> String {
+    let wait_note = if b.active {
+        "Blocking stays active until you confirm during the claim window."
+    } else {
+        "Settings stay locked until you confirm during the claim window."
+    };
+    format!(
+        "Cooldown unlock for {} of “{}” is counting down ({} left, ready at {}).\n\
+         {wait_note}\n\
+         Run “{}” during the 5-minute claim window to confirm, or “deepworkctl cancel-unlock {key}” to abort.",
+        scope.target_phrase(),
+        b.config.name,
+        format_duration(b.cooldown_unlock_at - now),
+        format_time(b.cooldown_unlock_at),
+        format_cooldown_command(key, scope),
+    )
+}
+
+fn format_cooldown_requested(
+    b: &BlockStatus,
+    key: &str,
+    scope: UnlockScope,
+    unlock_at: f64,
+) -> String {
+    let wait_note = if b.active {
+        format!("Blocking stays active until {}.", format_time(unlock_at))
+    } else {
+        format!("Settings stay locked until {}.", format_time(unlock_at))
+    };
+    format!(
+        "Cooldown unlock requested for {} of “{}” ({}).\n\
+         {wait_note} Run “{}” during the \
+         5-minute claim window to confirm, or “deepworkctl cancel-unlock {key}” to abort.",
+        scope.target_phrase(),
+        b.config.name,
+        scope.grace_label(),
+        format_cooldown_command(key, scope),
+    )
 }
 
 const PASTE_REJECTED_MSG: &str =
@@ -1060,30 +1119,14 @@ fn unlock_cooldown(
 ) -> Result<(), CliExit> {
     if b.cooldown_claim_until > t {
         client.unlock(&b.id, "", scope).map_err(CliExit::fail)?;
-        println!("Unlocked “{}”", b.config.name);
+        println!("{}", format_unlock_success(&b.config.name, scope));
     } else if b.cooldown_unlock_at > t {
-        println!(
-            "Cooldown unlock for “{}” is counting down ({} left, ready at {}).\n\
-             Blocking stays active until you confirm during the claim window.\n\
-             Run “deepworkctl cancel-unlock {}” to abort.",
-            b.config.name,
-            format_duration(b.cooldown_unlock_at - t),
-            format_time(b.cooldown_unlock_at),
-            key,
-        );
+        println!("{}", format_cooldown_pending(b, key, scope, t));
     } else {
         let unlock_at = client
             .request_cooldown_unlock(&b.id)
             .map_err(CliExit::fail)?;
-        println!(
-            "Cooldown unlock requested for “{}”.\n\
-             Blocking stays active until {}. Run “deepworkctl unlock {}” during the \
-             5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
-            b.config.name,
-            format_time(unlock_at),
-            key,
-            key,
-        );
+        println!("{}", format_cooldown_requested(b, key, scope, unlock_at));
     }
     Ok(())
 }
@@ -1096,7 +1139,7 @@ fn unlock_with_challenge(
     let text = client
         .unlock_challenge(&b.id, scope)
         .map_err(CliExit::fail)?;
-    let answer = match unlock_prompt(b, &text) {
+    let answer = match unlock_prompt(b, scope, &text) {
         UnlockPrompt::Masked(prompt) => {
             eprint!("{prompt}");
             let _ = io::stderr().flush();
@@ -1112,7 +1155,7 @@ fn unlock_with_challenge(
     client
         .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
         .map_err(CliExit::fail)?;
-    println!("Unlocked “{}”", b.config.name);
+    println!("{}", format_unlock_success(&b.config.name, scope));
     Ok(())
 }
 

@@ -434,8 +434,14 @@ fn unlock_prompt_selects_password_or_random_text() {
     pw.config.lock = LockKind::Password;
     pw.lock_reason = Some(LockKind::Password);
     assert_eq!(
-        unlock_prompt(&pw, ""),
-        UnlockPrompt::Masked("Password to unlock “Work”: ".into())
+        unlock_prompt(&pw, UnlockScope::Session, ""),
+        UnlockPrompt::Masked(
+            "Password to unlock the running session for “Work” (5 minutes): ".into()
+        )
+    );
+    assert_eq!(
+        unlock_prompt(&pw, UnlockScope::Settings, ""),
+        UnlockPrompt::Masked("Password to unlock settings for “Work” (15 minutes): ".into())
     );
 
     let mut pw_fallback = sample_block("b2", "Focus");
@@ -443,8 +449,10 @@ fn unlock_prompt_selects_password_or_random_text() {
     pw_fallback.config.lock = LockKind::Password;
     pw_fallback.lock_reason = None;
     assert_eq!(
-        unlock_prompt(&pw_fallback, ""),
-        UnlockPrompt::Masked("Password to unlock “Focus”: ".into())
+        unlock_prompt(&pw_fallback, UnlockScope::Session, ""),
+        UnlockPrompt::Masked(
+            "Password to unlock the running session for “Focus” (5 minutes): ".into()
+        )
     );
 
     let mut rand = sample_block("b3", "Social");
@@ -452,8 +460,101 @@ fn unlock_prompt_selects_password_or_random_text() {
     rand.config.lock = LockKind::Random;
     rand.lock_reason = Some(LockKind::Random);
     assert_eq!(
-        unlock_prompt(&rand, "abc-123"),
-        UnlockPrompt::Visible("Type this text to unlock “Social”:\n\nabc-123\n".into())
+        unlock_prompt(&rand, UnlockScope::Session, "abc-123"),
+        UnlockPrompt::Visible(
+            "Type this text to unlock the running session for “Social” (5 minutes):\n\nabc-123\n"
+                .into()
+        )
+    );
+    assert_eq!(
+        unlock_prompt(&rand, UnlockScope::Settings, "abc-123"),
+        UnlockPrompt::Visible(
+            "Type this text to unlock settings for “Social” (15 minutes):\n\nabc-123\n".into()
+        )
+    );
+}
+
+#[test]
+fn unlock_messages_reflect_scope_grace_and_active_state() {
+    assert_eq!(
+        format_unlock_success("Focus", UnlockScope::Session),
+        "Unlocked the running session for “Focus” for 5 minutes"
+    );
+    assert_eq!(
+        format_unlock_success("Focus", UnlockScope::Settings),
+        "Unlocked settings for “Focus” for 15 minutes"
+    );
+
+    assert_eq!(
+        format_cooldown_command("Focus", UnlockScope::Session),
+        "deepworkctl unlock Focus session"
+    );
+    assert_eq!(
+        format_cooldown_command("Focus", UnlockScope::Settings),
+        "deepworkctl unlock Focus settings"
+    );
+
+    let now = 1_700_000_000.0;
+    let unlock_at = now + 15.0 * 60.0;
+
+    // Active block requesting session cooldown mentions blocking stays active and exact command.
+    let mut active_block = sample_block("b1", "Focus");
+    active_block.active = true;
+    active_block.cooldown_unlock_at = unlock_at;
+    let active_req =
+        format_cooldown_requested(&active_block, "Focus", UnlockScope::Session, unlock_at);
+    assert!(active_req.contains("the running session"), "{active_req}");
+    assert!(active_req.contains("5 minutes"), "{active_req}");
+    assert!(active_req.contains("Blocking stays active"), "{active_req}");
+    assert!(
+        active_req.contains("deepworkctl unlock Focus session"),
+        "{active_req}"
+    );
+
+    let active_pending = format_cooldown_pending(&active_block, "Focus", UnlockScope::Session, now);
+    assert!(
+        active_pending.contains("the running session"),
+        "{active_pending}"
+    );
+    assert!(
+        active_pending.contains("Blocking stays active"),
+        "{active_pending}"
+    );
+    assert!(
+        active_pending.contains("deepworkctl unlock Focus session"),
+        "{active_pending}"
+    );
+
+    // Idle block requesting settings cooldown does not claim blocking stays active and includes `settings`.
+    let mut idle_block = sample_block("b2", "Protected");
+    idle_block.active = false;
+    idle_block.protected = true;
+    idle_block.cooldown_unlock_at = unlock_at;
+    let idle_req =
+        format_cooldown_requested(&idle_block, "Protected", UnlockScope::Settings, unlock_at);
+    assert!(idle_req.contains("settings"), "{idle_req}");
+    assert!(idle_req.contains("15 minutes"), "{idle_req}");
+    assert!(idle_req.contains("Settings stay locked"), "{idle_req}");
+    assert!(!idle_req.contains("Blocking stays active"), "{idle_req}");
+    assert!(
+        idle_req.contains("deepworkctl unlock Protected settings"),
+        "{idle_req}"
+    );
+
+    let idle_pending =
+        format_cooldown_pending(&idle_block, "Protected", UnlockScope::Settings, now);
+    assert!(idle_pending.contains("settings"), "{idle_pending}");
+    assert!(
+        idle_pending.contains("Settings stay locked"),
+        "{idle_pending}"
+    );
+    assert!(
+        !idle_pending.contains("Blocking stays active"),
+        "{idle_pending}"
+    );
+    assert!(
+        idle_pending.contains("deepworkctl unlock Protected settings"),
+        "{idle_pending}"
     );
 }
 
