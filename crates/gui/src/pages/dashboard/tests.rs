@@ -1,7 +1,17 @@
-use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::BlockStatus;
+use std::collections::BTreeSet;
 
-use super::{BreakRingTracker, count_allowed_sites, format_focus_subtitle};
+use deepwork_core::model::{AppMode, BlockConfig, WebsiteMode};
+use deepwork_core::protocol::{BlockStatus, HardcoreStatus, Status};
+use deepwork_core::{format_clock, format_time};
+
+use crate::widgets::ring::{RingColor, RingMode};
+
+use super::state::{
+    DashboardSig, EnforcingCounts, EnforcingCountsCache, HeroAnnouncement, HeroClasses,
+    compute_enforcing_counts, cooldown_phase, count_allowed_apps, count_allowed_sites,
+    derive_hero_state,
+};
+use super::{BreakRingTracker, format_focus_subtitle};
 
 fn pomodoro_break_block(break_length_min: u32, remaining_secs: f64) -> BlockStatus {
     BlockStatus {
@@ -28,6 +38,24 @@ fn manual_break_block(pause_until: f64) -> BlockStatus {
         on_break: true,
         paused: true,
         pause_until,
+        ..Default::default()
+    }
+}
+
+fn enforcing_block(id: &str, config: BlockConfig) -> BlockStatus {
+    BlockStatus {
+        id: id.into(),
+        config,
+        active: true,
+        enforcing: true,
+        ..Default::default()
+    }
+}
+
+fn status_with(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
+    Status {
+        config_version,
+        blocks,
         ..Default::default()
     }
 }
@@ -100,8 +128,6 @@ fn focus_subtitle_omits_empty_what_text_without_double_spaces() {
 
 #[test]
 fn count_allowed_sites_intersects_allowlists_and_excludes_denied_domains() {
-    use std::collections::BTreeSet;
-
     let set = |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).into()).collect() };
 
     assert_eq!(count_allowed_sites(&set(&["example.com"]), &[]), None);
@@ -128,4 +154,517 @@ fn count_allowed_sites_intersects_allowlists_and_excludes_denied_domains() {
     // - rust-lang.org: allowed by both -> counted
     // - notgithub.com: not denied by github.com, allowed by both -> counted
     assert_eq!(count_allowed_sites(&denied, &[allow1, allow2]), Some(3));
+}
+
+#[test]
+fn count_allowed_apps_intersects_case_insensitively_and_excludes_blocked_apps() {
+    let blocked: BTreeSet<String> = ["Slack", "Discord"].iter().map(|s| (*s).into()).collect();
+    assert_eq!(count_allowed_apps(&blocked, &[]), None);
+
+    let allow1: Vec<String> = ["Firefox", "Code", "SLACK", "Alacritty"]
+        .iter()
+        .map(|s| (*s).into())
+        .collect();
+    let allow2: Vec<String> = ["firefox", "CODE", "slack", "Terminal"]
+        .iter()
+        .map(|s| (*s).into())
+        .collect();
+
+    // Intersection of allow1 & allow2 (case-insensitive): firefox, code, slack.
+    // Subtract blocked ("Slack"): leaves firefox, code -> 2.
+    assert_eq!(
+        count_allowed_apps(&blocked, &[&allow1[..], &allow2[..]]),
+        Some(2)
+    );
+}
+
+#[test]
+fn compute_enforcing_counts_combines_multi_block_allowlists_and_blocklists() {
+    let b1 = enforcing_block(
+        "b1",
+        BlockConfig {
+            websites: vec![
+                "github.com".into(),
+                "docs.rs".into(),
+                "rust-lang.org".into(),
+            ],
+            website_mode: WebsiteMode::Allow,
+            apps: vec!["Firefox".into(), "Code".into(), "Slack".into()],
+            app_mode: AppMode::Allow,
+            ..Default::default()
+        },
+    );
+    let b2 = enforcing_block(
+        "b2",
+        BlockConfig {
+            websites: vec!["sub.docs.rs".into(), "rust-lang.org".into()],
+            website_mode: WebsiteMode::Allow,
+            apps: vec!["firefox".into(), "slack".into()],
+            app_mode: AppMode::Allow,
+            ..Default::default()
+        },
+    );
+    let b3 = enforcing_block(
+        "b3",
+        BlockConfig {
+            websites: vec!["rust-lang.org".into()],
+            website_mode: WebsiteMode::Block,
+            apps: vec!["SLACK".into()],
+            app_mode: AppMode::Block,
+            ..Default::default()
+        },
+    );
+
+    let counts = compute_enforcing_counts(3, &[&b1, &b2, &b3]);
+    assert_eq!(
+        counts,
+        EnforcingCounts {
+            site_count: 1,
+            allowed_site_count: Some(1), // only sub.docs.rs survives
+            app_count: 1,
+            allowed_count: Some(1), // only firefox survives
+        }
+    );
+}
+
+#[test]
+fn enforcing_counts_cache_hits_on_matching_version_and_invalidates_on_changes() {
+    let mut cache = EnforcingCountsCache::default();
+    let mut single = enforcing_block(
+        "a",
+        BlockConfig {
+            websites: vec!["example.com".into()],
+            ..Default::default()
+        },
+    );
+    // Single-block fast path trusts effective_*_count when config_version != 0.
+    single.effective_website_count = 42;
+    single.effective_app_count = 7;
+
+    let first = cache.get_or_compute(1, &[&single]);
+    assert_eq!(
+        first,
+        EnforcingCounts {
+            site_count: 42,
+            allowed_site_count: None,
+            app_count: 7,
+            allowed_count: None,
+        }
+    );
+
+    // Mutate counts without bumping config_version or changing IDs -> cache hit.
+    single.effective_website_count = 99;
+    single.effective_app_count = 12;
+    let cached = cache.get_or_compute(1, &[&single]);
+    assert_eq!(cached, first);
+
+    // Bumping config_version invalidates the cache.
+    let refreshed = cache.get_or_compute(2, &[&single]);
+    assert_eq!(refreshed.site_count, 99);
+    assert_eq!(refreshed.app_count, 12);
+
+    // Changing enforcing block IDs invalidates the cache even with same version.
+    let second = enforcing_block(
+        "b",
+        BlockConfig {
+            websites: vec!["news.ycombinator.com".into()],
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+    );
+    let combined = cache.get_or_compute(2, &[&single, &second]);
+    assert_eq!(combined.site_count, 2);
+    assert_eq!(combined.app_count, 1);
+}
+
+#[test]
+fn enforcing_counts_cache_bypasses_cache_and_fast_path_when_config_version_is_zero() {
+    let mut cache = EnforcingCountsCache::default();
+    let mut single = enforcing_block(
+        "legacy",
+        BlockConfig {
+            websites: vec!["a.com".into(), "b.com".into()],
+            apps: vec!["discord".into()],
+            ..Default::default()
+        },
+    );
+    // Deliberately bogus effective_*_count to verify fast path is bypassed when version == 0.
+    single.effective_website_count = 999;
+    single.effective_app_count = 888;
+
+    let c1 = cache.get_or_compute(0, &[&single]);
+    assert_eq!(c1.site_count, 2);
+    assert_eq!(c1.app_count, 1);
+
+    // Adding a website with config_version == 0 must recompute (no stale cache hit).
+    single.config.websites.push("c.com".into());
+    let c2 = cache.get_or_compute(0, &[&single]);
+    assert_eq!(c2.site_count, 3);
+    assert_eq!(c2.app_count, 1);
+}
+
+#[test]
+fn cooldown_phase_distinguishes_idle_pending_and_claimable() {
+    let now = 1_000.0;
+    let mut b = BlockStatus::default();
+    assert_eq!(cooldown_phase(&b, now), 0);
+
+    b.cooldown_unlock_at = now + 30.0;
+    assert_eq!(cooldown_phase(&b, now), 1);
+
+    b.cooldown_claim_until = now + 60.0;
+    assert_eq!(cooldown_phase(&b, now), 2);
+}
+
+#[test]
+fn dashboard_sig_detects_structural_and_time_threshold_changes() {
+    let now = 2_000.0;
+    let mut sig = DashboardSig::default();
+    let mut b = enforcing_block("work", BlockConfig::default());
+    b.allowance_left = 120.0;
+    b.window_end = Some(now + 600.0);
+
+    // Initial poll always rebuilds, identical poll does not.
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now));
+    assert!(!sig.changed(&status_with(1, vec![b.clone()]), now));
+
+    // Non-structural countdown tick (window_end / allowance still >= 60s) does not rebuild.
+    b.window_end = Some(now + 590.0);
+    b.allowance_left = 90.0;
+    assert!(!sig.changed(&status_with(1, vec![b.clone()]), now));
+
+    // Crossing allowance_left < 60.0 triggers rebuild.
+    b.allowance_left = 59.0;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now));
+    assert!(!sig.changed(&status_with(1, vec![b.clone()]), now));
+
+    // Entering undo grace triggers rebuild, expiring undo grace triggers rebuild.
+    b.undo_grace_until = now + 10.0;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now));
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+
+    // Cooldown phase transition triggers rebuild.
+    b.cooldown_unlock_at = now + 30.0;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+    b.cooldown_claim_until = now + 60.0;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+
+    // Lock, pause, break cooldown, and protected flags trigger rebuilds.
+    b.session_locked = true;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+    b.paused = true;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+    b.break_cooldown_until = now + 100.0;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+    b.protected = true;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 15.0));
+}
+
+#[test]
+fn derive_hero_state_frozen_sets_ring_copy_and_resets_break_tracker() {
+    let now = 1_800_000_000.0;
+    let frozen_until = now + 300.0;
+    let mut break_tracker = BreakRingTracker::default();
+    let mut counts_cache = EnforcingCountsCache::default();
+
+    // Seed break_tracker to verify frozen resets it.
+    let paused = manual_break_block(now + 600.0);
+    break_tracker.progress(&[&paused], now);
+
+    let status = Status {
+        frozen_until,
+        blocks: vec![paused.clone()],
+        ..Default::default()
+    };
+    let hero = derive_hero_state(
+        &status,
+        &[&paused],
+        now,
+        0.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    let until = format_time(frozen_until);
+
+    assert_eq!(
+        hero.classes,
+        HeroClasses {
+            frozen: true,
+            active: false,
+        }
+    );
+    assert_eq!(hero.title, "Frozen");
+    assert_eq!(
+        hero.subtitle,
+        format!("Your computer stays locked until {until}.")
+    );
+    assert!((hero.ring.fraction - 1.0).abs() < 1e-6);
+    assert!(hero.ring.color == RingColor::Named("blue".into()));
+    assert_eq!(hero.ring.value, format_clock(300.0));
+    assert_eq!(hero.ring.caption, "FROZEN");
+    assert_eq!(hero.ring.mode, RingMode::Frozen);
+    assert_eq!(
+        hero.announcement,
+        HeroAnnouncement::Frozen {
+            freeze_state: format!("frozen:{until}"),
+            freeze_message: format!("Frozen until {until}. Your computer stays locked."),
+        }
+    );
+
+    // After frozen reset, starting a shorter manual break starts at 1.0.
+    let next_break = manual_break_block(now + 600.0);
+    let (_, frac) = break_tracker.progress(&[&next_break], now + 300.0);
+    assert!((frac - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn derive_hero_state_break_tracks_progress_and_emits_break_announcement() {
+    let now = 1_800_000_000.0;
+    let b = pomodoro_break_block(10, 300.0);
+    let status = status_with(1, vec![b.clone()]);
+    let mut break_tracker = BreakRingTracker::default();
+    let mut counts_cache = EnforcingCountsCache::default();
+
+    let hero = derive_hero_state(
+        &status,
+        &[&b],
+        now,
+        0.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    let until = format_time(now + 300.0);
+
+    assert_eq!(
+        hero.classes,
+        HeroClasses {
+            frozen: false,
+            active: true,
+        }
+    );
+    assert_eq!(hero.title, "On a break");
+    assert_eq!(
+        hero.subtitle,
+        format!("Everything is unblocked until {until}. Enjoy it.")
+    );
+    assert!((hero.ring.fraction - 0.5).abs() < 1e-6);
+    assert!(hero.ring.color == RingColor::Named("green".into()));
+    assert_eq!(hero.ring.value, format_clock(300.0));
+    assert_eq!(hero.ring.caption, "BREAK");
+    assert_eq!(hero.ring.mode, RingMode::Break);
+    assert_eq!(
+        hero.announcement,
+        HeroAnnouncement::Active {
+            hero_state: "break".into(),
+            hero_message: format!("On a break. Everything is unblocked until {until}."),
+        }
+    );
+}
+
+#[test]
+fn derive_hero_state_focus_handles_unlocked_locked_hardcore_and_allowlists() {
+    let now = 1_800_000_000.0;
+    let mut break_tracker = BreakRingTracker::default();
+    let mut counts_cache = EnforcingCountsCache::default();
+
+    let mut short = enforcing_block(
+        "short",
+        BlockConfig {
+            color: "red".into(),
+            websites: vec!["reddit.com".into(), "x.com".into()],
+            apps: vec!["discord".into()],
+            ..Default::default()
+        },
+    );
+    short.window_start = Some(now - 300.0);
+    short.window_end = Some(now + 300.0);
+    short.effective_website_count = 2;
+    short.effective_app_count = 1;
+
+    let mut primary = enforcing_block(
+        "primary",
+        BlockConfig {
+            color: "purple".into(),
+            websites: vec!["news.ycombinator.com".into()],
+            ..Default::default()
+        },
+    );
+    primary.window_start = Some(now - 600.0);
+    primary.window_end = Some(now + 600.0);
+
+    // Unlocked multi-block focus: picks `primary` (longest window_end).
+    let status = status_with(1, vec![short.clone(), primary.clone()]);
+    let hero = derive_hero_state(
+        &status,
+        &[&short, &primary],
+        now,
+        0.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    let until = format_time(now + 600.0);
+
+    assert_eq!(
+        hero.classes,
+        HeroClasses {
+            frozen: false,
+            active: true,
+        }
+    );
+    assert_eq!(hero.title, "Focus mode is on");
+    assert_eq!(
+        hero.subtitle,
+        format!("Blocking 3 websites and 1 app until {until}")
+    );
+    assert!((hero.ring.fraction - 0.5).abs() < 1e-6);
+    assert!(hero.ring.color == RingColor::Named("purple".into()));
+    assert_eq!(hero.ring.value, format_clock(600.0));
+    assert_eq!(hero.ring.caption, "REMAINING");
+    assert_eq!(hero.ring.mode, RingMode::Focus);
+    assert_eq!(
+        hero.announcement,
+        HeroAnnouncement::Active {
+            hero_state: format!("focus:3 websites and 1 app:{until}:unlocked"),
+            hero_message: format!("Focus mode is on. Blocking 3 websites and 1 app until {until}."),
+        }
+    );
+
+    // Locked focus (session_locked on any active block).
+    short.session_locked = true;
+    let locked_status = status_with(1, vec![short.clone(), primary.clone()]);
+    let locked_hero = derive_hero_state(
+        &locked_status,
+        &[&short, &primary],
+        now,
+        0.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    assert_eq!(
+        locked_hero.subtitle,
+        format!("Blocking 3 websites and 1 app until {until} · locked")
+    );
+    assert_eq!(
+        locked_hero.announcement,
+        HeroAnnouncement::Active {
+            hero_state: format!("focus:3 websites and 1 app:{until}:locked"),
+            hero_message: format!(
+                "Focus mode is on. Blocking 3 websites and 1 app until {until}, locked."
+            ),
+        }
+    );
+
+    // Hardcore takes precedence over locked and handles allowlist wording.
+    let mut allow_only = enforcing_block(
+        "allow",
+        BlockConfig {
+            color: "orange".into(),
+            websites: vec!["docs.rs".into()],
+            website_mode: WebsiteMode::Allow,
+            apps: vec!["firefox".into(), "code".into()],
+            app_mode: AppMode::Allow,
+            ..Default::default()
+        },
+    );
+    allow_only.window_start = Some(now);
+    allow_only.window_end = Some(now + 1200.0);
+    allow_only.session_locked = true;
+
+    let hardcore_status = Status {
+        config_version: 2,
+        hardcore: HardcoreStatus {
+            until: now + 1200.0,
+            ..Default::default()
+        },
+        blocks: vec![allow_only.clone()],
+        ..Default::default()
+    };
+    let hardcore_hero = derive_hero_state(
+        &hardcore_status,
+        &[&allow_only],
+        now,
+        0.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    let hc_until = format_time(now + 1200.0);
+    assert_eq!(
+        hardcore_hero.subtitle,
+        format!("Blocking all websites but 1 and all apps but 2 until {hc_until} · hardcore")
+    );
+    assert_eq!(
+        hardcore_hero.announcement,
+        HeroAnnouncement::Active {
+            hero_state: format!("focus:all websites but 1 and all apps but 2:{hc_until}:hardcore"),
+            hero_message: format!(
+                "Focus mode is on. Blocking all websites but 1 and all apps but 2 until {hc_until}, hardcore."
+            ),
+        }
+    );
+}
+
+#[test]
+fn derive_hero_state_idle_distinguishes_empty_and_populated_blocks() {
+    let now = 1_800_000_000.0;
+    let mut break_tracker = BreakRingTracker::default();
+    let mut counts_cache = EnforcingCountsCache::default();
+
+    let empty_status = status_with(1, vec![]);
+    let empty_hero = derive_hero_state(
+        &empty_status,
+        &[],
+        now,
+        0.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    assert_eq!(
+        empty_hero.classes,
+        HeroClasses {
+            frozen: false,
+            active: false,
+        }
+    );
+    assert_eq!(empty_hero.title, "Welcome to DeepWork");
+    assert_eq!(
+        empty_hero.subtitle,
+        "Make a block of the sites and apps that pull you away, then switch it on when you need to concentrate."
+    );
+    assert!((empty_hero.ring.fraction - 0.0).abs() < 1e-6);
+    assert!(empty_hero.ring.color == RingColor::Accent);
+    assert_eq!(empty_hero.ring.caption, "FOCUSED TODAY");
+    assert_eq!(empty_hero.ring.mode, RingMode::Idle);
+    assert_eq!(
+        empty_hero.announcement,
+        HeroAnnouncement::Idle {
+            hero_message: "No blocks running.",
+        }
+    );
+
+    let idle_block = BlockStatus {
+        id: "idle".into(),
+        active: false,
+        ..Default::default()
+    };
+    let ready_status = status_with(1, vec![idle_block]);
+    let ready_hero = derive_hero_state(
+        &ready_status,
+        &[],
+        now,
+        5400.0,
+        &mut break_tracker,
+        &mut counts_cache,
+    );
+    assert_eq!(ready_hero.title, "Ready to focus?");
+    assert_eq!(
+        ready_hero.subtitle,
+        "Pick a block and choose how long it should run."
+    );
+    assert_eq!(ready_hero.ring.value, "1h 30m");
+    assert_eq!(
+        ready_hero.announcement,
+        HeroAnnouncement::Idle {
+            hero_message: "Focus mode ended. Ready to focus.",
+        }
+    );
 }

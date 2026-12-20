@@ -13,8 +13,9 @@ use crate::theme::{
 use crate::util::{plural, short_duration};
 
 use super::{
-    accent, clamp_callout_rect, connect_theme_redraw, draw_callout, measure_text, on_font_change,
-    rounded_rect, set_source_alpha, set_source_opaque, text,
+    CalloutRect, CalloutState, accent, clamp_callout_rect, connect_escape_dismiss,
+    connect_theme_redraw, draw_callout, measure_text, on_font_change, rounded_rect,
+    set_source_alpha, set_source_opaque, text,
 };
 
 const LABEL_SCALE: f64 = 7.5 / 11.0;
@@ -37,6 +38,7 @@ pub struct BarChart {
     pub area: gtk::DrawingArea,
     data: Rc<RefCell<Vec<Bar>>>,
     hovered: Rc<Cell<Option<usize>>>,
+    callout: Rc<RefCell<CalloutState<usize>>>,
     metrics: Rc<Cell<ChartMetrics>>,
 }
 
@@ -205,6 +207,20 @@ pub(crate) fn hit_test_bar(
     }
 }
 
+pub(crate) fn resolve_bar_hover(
+    current: Option<usize>,
+    callout: &CalloutState<usize>,
+    hit: Option<usize>,
+    x: f64,
+    y: f64,
+) -> Option<usize> {
+    if current.is_some() && callout.contains_pointer(x, y) {
+        current
+    } else {
+        hit
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct ChartMetrics {
     left: f64,
@@ -264,10 +280,12 @@ impl BarChart {
         a11y::set_description(&area, &summarize_bars(&[]));
         let data: Rc<RefCell<Vec<Bar>>> = Rc::default();
         let hovered: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+        let callout: Rc<RefCell<CalloutState<usize>>> = Rc::default();
         let metrics: Rc<Cell<ChartMetrics>> = Rc::new(Cell::new(ChartMetrics::default()));
         {
             let d = data.clone();
             let hov = hovered.clone();
+            let call = callout.clone();
             let met = metrics.clone();
             area.set_draw_func(move |area, cr, w, h| {
                 let fg = area.color();
@@ -326,14 +344,18 @@ impl BarChart {
                         let _ = cr.fill();
                     }
 
-                    let mut hovered_anchor: Option<(f64, f64)> = None;
+                    let mut hovered_trigger: Option<(f64, CalloutRect)> = None;
                     for (i, b) in bars.iter().enumerate() {
                         let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
                         let bh =
                             (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
                         let is_hovered = hovered_idx == Some(i);
                         if is_hovered {
-                            hovered_anchor = Some((x + bar_w / 2.0, top + plot_h - bh));
+                            let bar_top_y = top + plot_h - bh;
+                            hovered_trigger = Some((
+                                x + bar_w / 2.0,
+                                CalloutRect::new(x, bar_top_y, bar_w, bh.max(1.0)),
+                            ));
                         }
                         if bh > 0.0 {
                             let y = top + plot_h - bh;
@@ -382,12 +404,14 @@ impl BarChart {
                     }
 
                     // Draw hovered bar callout clamped inside the widget bounds.
-                    if let (Some(hi), Some((anchor_x, bar_top_y))) = (hovered_idx, hovered_anchor) {
-                        let callout = format_bar_callout(&bars[hi]);
-                        let (tw, th) = measure_text(area, &callout, CALLOUT_SCALE, true);
+                    if let (Some(hi), Some((anchor_x, trigger))) = (hovered_idx, hovered_trigger)
+                        && call.borrow().should_show(hi)
+                    {
+                        let callout_text = format_bar_callout(&bars[hi]);
+                        let (tw, th) = measure_text(area, &callout_text, CALLOUT_SCALE, true);
                         let box_w = tw + 2.0 * CALLOUT_PAD_X;
                         let box_h = th + 2.0 * CALLOUT_PAD_Y;
-                        let preferred_y = bar_top_y - box_h - 6.0;
+                        let preferred_y = trigger.y - box_h - 6.0;
                         let fallback_y = top + 4.0;
                         let (cx, cy) = clamp_callout_rect(
                             anchor_x,
@@ -400,11 +424,16 @@ impl BarChart {
                             2.0,
                             (top + plot_h - 2.0).max(2.0),
                         );
+                        call.borrow_mut().set_visible(
+                            hi,
+                            CalloutRect::new(cx, cy, box_w, box_h),
+                            trigger,
+                        );
                         draw_callout(
                             area,
                             cr,
                             &fg,
-                            &callout,
+                            &callout_text,
                             cx,
                             cy,
                             box_w,
@@ -413,7 +442,11 @@ impl BarChart {
                             CALLOUT_PAD_Y,
                             CALLOUT_SCALE,
                         );
+                    } else {
+                        call.borrow_mut().clear_visible();
                     }
+                } else {
+                    call.borrow_mut().clear_visible();
                 }
 
                 if area.has_visible_focus() && w > FOCUS_RING_WIDTH && h > FOCUS_RING_WIDTH {
@@ -434,9 +467,11 @@ impl BarChart {
             area,
             data,
             hovered,
+            callout,
             metrics,
         };
         chart.setup_motion();
+        connect_escape_dismiss(&chart.area, chart.callout.clone());
         {
             let c = chart.clone();
             on_font_change(&chart.area, move || c.update_height());
@@ -449,32 +484,47 @@ impl BarChart {
         {
             let data = self.data.clone();
             let hovered = self.hovered.clone();
+            let callout = self.callout.clone();
             let metrics = self.metrics.clone();
             let area = self.area.clone();
             motion.connect_motion(move |_, x, y| {
-                let count = data.borrow().len();
-                let m = metrics.get();
-                let next = hit_test_bar(
-                    m.left,
-                    m.top,
-                    m.bottom,
-                    area.width() as f64,
-                    area.height() as f64,
-                    count,
-                    x,
-                    y,
-                );
-                if hovered.get() != next {
+                let current = hovered.get();
+                let next = {
+                    let callout_state = callout.borrow();
+                    if current.is_some() && callout_state.contains_pointer(x, y) {
+                        current
+                    } else {
+                        let count = data.borrow().len();
+                        let m = metrics.get();
+                        let hit = hit_test_bar(
+                            m.left,
+                            m.top,
+                            m.bottom,
+                            area.width() as f64,
+                            area.height() as f64,
+                            count,
+                            x,
+                            y,
+                        );
+                        resolve_bar_hover(current, &callout_state, hit, x, y)
+                    }
+                };
+                if current != next {
                     hovered.set(next);
+                    callout.borrow_mut().on_target_changed(next);
                     area.queue_draw();
                 }
             });
         }
         {
             let hovered = self.hovered.clone();
+            let callout = self.callout.clone();
             let area = self.area.clone();
             motion.connect_leave(move |_| {
-                if hovered.take().is_some() {
+                let had_hover = hovered.take().is_some();
+                let had_callout = callout.borrow().is_visible();
+                callout.borrow_mut().clear();
+                if had_hover || had_callout {
                     area.queue_draw();
                 }
             });
@@ -500,6 +550,7 @@ impl BarChart {
         {
             self.hovered.set(None);
         }
+        self.callout.borrow_mut().clear();
         *self.data.borrow_mut() = bars;
         self.update_height();
     }
@@ -633,5 +684,36 @@ mod tests {
         let (x, y) = clamp_callout_rect(198.0, 50.0, 12.0, 140.0, 24.0, 40.0, 200.0, 2.0, 180.0);
         assert_eq!(x, 60.0);
         assert_eq!(y, 50.0);
+    }
+
+    #[test]
+    fn bar_hover_retains_active_bar_across_bridge_and_callout() {
+        let mut callout = CalloutState::default();
+        let trigger = CalloutRect::new(100.0, 60.0, 16.0, 80.0);
+        let pill = CalloutRect::new(50.0, 30.0, 120.0, 24.0);
+        callout.set_visible(3, pill, trigger);
+
+        // Moving across the 6px gap above the bar retains bar 3 even if hit_test_bar returns None/another bar.
+        assert_eq!(
+            resolve_bar_hover(Some(3), &callout, None, 108.0, 57.0),
+            Some(3)
+        );
+        // Moving onto the callout pill over a neighboring column retains bar 3.
+        assert_eq!(
+            resolve_bar_hover(Some(3), &callout, Some(1), 65.0, 40.0),
+            Some(3)
+        );
+        // Moving outside both callout and bridge switches to the hit-tested bar.
+        assert_eq!(
+            resolve_bar_hover(Some(3), &callout, Some(5), 200.0, 100.0),
+            Some(5)
+        );
+
+        // After Escape dismissal, pointer is no longer retained by the hidden callout.
+        assert!(callout.dismiss());
+        assert_eq!(
+            resolve_bar_hover(Some(3), &callout, Some(1), 65.0, 40.0),
+            Some(1)
+        );
     }
 }
