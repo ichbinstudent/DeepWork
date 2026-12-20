@@ -8,8 +8,8 @@ use deepwork_core::model::{Settings, format_warning_minutes, parse_warning_minut
 use deepwork_core::protocol::{NetStatus, Status};
 
 use crate::util::{
-    AsyncFocusGuard, FormError, has_focus_within, log_and_format_client_error, rebuild_listbox,
-    set_row_key,
+    AsyncFocusGuard, FormError, decorative_icon, decorative_image, has_focus_within,
+    log_and_format_client_error, rebuild_listbox, set_row_key,
 };
 use crate::window::Ctx;
 
@@ -223,7 +223,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .build();
     let status = adw::ActionRow::builder().title("Status").build();
     status.add_css_class("property");
-    let status_icon = gtk::Image::new();
+    let status_icon = decorative_image();
     status.add_prefix(&status_icon);
     let settings_error = FormError::unbound();
     group.add(&doh);
@@ -256,7 +256,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let hc_row = adw::ActionRow::builder()
         .title("Administrator rights are off")
         .build();
-    hc_row.add_prefix(&gtk::Image::from_icon_name("changes-prevent-symbolic"));
+    hc_row.add_prefix(&decorative_icon("changes-prevent-symbolic"));
     hardcore.add(&hc_row);
     let hc_warnings = gtk::ListBox::new();
     hc_warnings.add_css_class("boxed-list");
@@ -274,7 +274,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .subtitle("Service status, access errors, and blocking checks")
         .activatable(true)
         .build();
-    troubleshooting.add_suffix(&crate::util::decorative_icon("adw-external-link-symbolic"));
+    troubleshooting.add_suffix(&decorative_icon("adw-external-link-symbolic"));
     {
         let window = ctx.window.clone();
         troubleshooting.connect_activated(move |_| {
@@ -523,7 +523,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                                 .subtitle(gtk::glib::markup_escape_text(w).as_str())
                                 .build();
                             set_row_key(&row, w);
-                            row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+                            row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
                             list.append(&row);
                         }
                     },

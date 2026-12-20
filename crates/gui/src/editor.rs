@@ -660,8 +660,7 @@ fn open_inner(
     set_accessible_name(&colors, "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
-        let b = a11y::radio_toggle(&dot(c), c);
-        set_accessible_name(&b, &format!("Color: {c}"));
+        let b = a11y::radio_toggle(&dot(c), &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));
@@ -914,7 +913,9 @@ fn open_inner(
     let day_box = adw::WrapBox::builder()
         .child_spacing(6)
         .line_spacing(6)
+        .accessible_role(gtk::AccessibleRole::Group)
         .build();
+    set_accessible_name(&day_box, "Days of week");
     let mut day_buttons = Vec::with_capacity(7);
     for (idx, short_name) in deepwork_core::DAY_NAMES.iter().enumerate() {
         let btn = gtk::ToggleButton::builder()

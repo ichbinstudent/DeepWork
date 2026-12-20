@@ -12,7 +12,8 @@ use super::Editor;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    decorative_icon, icon_button_labeled, plural, rebuild_listbox, set_control_name, set_row_key,
+    decorative_gicon, decorative_icon, icon_button_labeled, plural, rebuild_listbox,
+    set_control_name, set_row_key,
 };
 
 fn render_sites(ed: &Rc<Editor>) {
@@ -326,12 +327,11 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
                 if name != *rule {
                     row.set_subtitle(&glib::markup_escape_text(rule));
                 }
-                let img = match icon {
-                    Some(i) => gtk::Image::from_gicon(&i),
-                    None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-                };
-                img.set_pixel_size(24);
-                row.add_prefix(&img);
+                row.add_prefix(&decorative_gicon(
+                    icon.as_ref(),
+                    "application-x-executable-symbolic",
+                    24,
+                ));
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
                     "Remove",
