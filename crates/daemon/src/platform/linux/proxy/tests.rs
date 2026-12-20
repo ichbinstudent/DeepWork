@@ -294,6 +294,211 @@ fn names_must_lead_to_the_address() {
 }
 
 #[test]
+fn names_coalesces_concurrent_cold_lookups() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
+    let names = Arc::new(Names::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(16));
+    let target: IpAddr = "192.0.2.10".parse().unwrap();
+
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let names = Arc::clone(&names);
+            let calls = Arc::clone(&calls);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                names.has_with("cdn.example.org", target, |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(25));
+                    vec![target]
+                })
+            })
+        })
+        .collect();
+
+    let results: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results, vec![true; 16]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn names_resolves_distinct_hosts_in_parallel() {
+    use std::sync::Barrier;
+
+    let names = Arc::new(Names::default());
+    let in_resolve = Arc::new(Barrier::new(2));
+    let ip_a: IpAddr = "192.0.2.1".parse().unwrap();
+    let ip_b: IpAddr = "192.0.2.2".parse().unwrap();
+
+    let n1 = Arc::clone(&names);
+    let b1 = Arc::clone(&in_resolve);
+    let t1 = std::thread::spawn(move || {
+        n1.has_with("alpha.example.org", ip_a, |_| {
+            b1.wait();
+            vec![ip_a]
+        })
+    });
+
+    let n2 = Arc::clone(&names);
+    let b2 = Arc::clone(&in_resolve);
+    let t2 = std::thread::spawn(move || {
+        n2.has_with("beta.example.org", ip_b, |_| {
+            b2.wait();
+            vec![ip_b]
+        })
+    });
+
+    assert!(t1.join().unwrap());
+    assert!(t2.join().unwrap());
+}
+
+#[test]
+fn names_wakes_waiters_when_leader_panics() {
+    use std::sync::atomic::AtomicUsize;
+
+    let names = Arc::new(Names::default());
+    let target: IpAddr = "192.0.2.99".parse().unwrap();
+    let (leader_entered_tx, leader_entered_rx) = mpsc::channel();
+    let (release_panic_tx, release_panic_rx) = mpsc::channel();
+
+    let n_leader = Arc::clone(&names);
+    let leader = std::thread::spawn(move || {
+        n_leader.has_with("panic.example.org", target, |_| {
+            leader_entered_tx.send(()).unwrap();
+            release_panic_rx.recv().unwrap();
+            panic!("simulated resolver panic");
+        })
+    });
+
+    // Wait until the leader owns the in-flight entry for panic.example.org.
+    leader_entered_rx.recv().unwrap();
+
+    let recovery_calls = Arc::new(AtomicUsize::new(0));
+    let waiters: Vec<_> = (0..4)
+        .map(|_| {
+            let names = Arc::clone(&names);
+            let recovery_calls = Arc::clone(&recovery_calls);
+            std::thread::spawn(move || {
+                names.has_with("panic.example.org", target, |_| {
+                    recovery_calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    vec![target]
+                })
+            })
+        })
+        .collect();
+
+    // Give waiter threads a moment to block on the leader's Condvar, then panic.
+    std::thread::sleep(Duration::from_millis(20));
+    release_panic_tx.send(()).unwrap();
+
+    assert!(leader.join().is_err(), "leader thread should have panicked");
+    for waiter in waiters {
+        assert!(waiter.join().unwrap());
+    }
+    assert_eq!(recovery_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn names_evicts_lru_instead_of_clearing_on_overflow() {
+    use std::sync::atomic::AtomicUsize;
+
+    let names = Names::default();
+    let ip_for = |i: usize| IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
+
+    for i in 0..sites::MAX_NAMES {
+        let host = format!("host-{i}.example.org");
+        let ip = ip_for(i);
+        assert!(names.has_with(&host, ip, |_| vec![ip]));
+    }
+    assert_eq!(names.len(), sites::MAX_NAMES);
+
+    // Touch host-0 so it becomes the most recently used entry and host-1 becomes LRU.
+    let extra_calls = AtomicUsize::new(0);
+    assert!(names.has_with("host-0.example.org", ip_for(0), |_| {
+        extra_calls.fetch_add(1, Ordering::SeqCst);
+        vec![ip_for(0)]
+    }));
+    assert_eq!(extra_calls.load(Ordering::SeqCst), 0);
+
+    // Inserting entry 1,025 should evict only host-1 and keep cache size at MAX_NAMES.
+    let overflow_ip = ip_for(sites::MAX_NAMES);
+    assert!(names.has_with("host-1024.example.org", overflow_ip, |_| vec![overflow_ip]));
+    assert_eq!(names.len(), sites::MAX_NAMES);
+    assert!(!names.contains("host-1.example.org"));
+    assert!(names.contains("host-1024.example.org"));
+
+    // Hot entry host-0 and remaining entries stay cached with 0 extra resolver calls.
+    assert!(names.has_with("host-0.example.org", ip_for(0), |_| {
+        extra_calls.fetch_add(1, Ordering::SeqCst);
+        vec![ip_for(0)]
+    }));
+    assert_eq!(extra_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn names_prunes_expired_entries_before_evicting_active() {
+    use std::sync::atomic::AtomicUsize;
+
+    let names = Names::default();
+    let t0 = Instant::now();
+    let ip_for = |i: usize| IpAddr::V4(Ipv4Addr::new(10, 1, (i >> 8) as u8, (i & 0xff) as u8));
+
+    // Seed 4 entries at t0 that will expire past KEEP.
+    let stale_count = 4;
+    for i in 0..stale_count {
+        let host = format!("stale-{i}.example.org");
+        let ip = ip_for(i);
+        assert!(names.has_with_clock(&host, ip, || t0, |_| vec![ip]));
+    }
+
+    // Advance past KEEP (which also exceeds RETRY) and fill the rest of the cache.
+    let t1 = t0 + sites::KEEP + Duration::from_secs(1);
+    let active_count = sites::MAX_NAMES - stale_count;
+    for i in 0..active_count {
+        let host = format!("active-{i}.example.org");
+        let ip = ip_for(stale_count + i);
+        assert!(names.has_with_clock(&host, ip, || t1, |_| vec![ip]));
+    }
+    assert_eq!(names.len(), sites::MAX_NAMES);
+
+    // Insert one more entry at t1: all 4 expired entries should be pruned and
+    // zero active entries should be evicted.
+    let overflow_ip = ip_for(sites::MAX_NAMES);
+    assert!(names.has_with_clock(
+        "fresh.example.org",
+        overflow_ip,
+        || t1,
+        |_| vec![overflow_ip]
+    ));
+
+    for i in 0..stale_count {
+        assert!(!names.contains(&format!("stale-{i}.example.org")));
+    }
+    assert_eq!(names.len(), active_count + 1);
+    assert!(names.contains("fresh.example.org"));
+
+    let extra_calls = AtomicUsize::new(0);
+    for i in 0..active_count {
+        let host = format!("active-{i}.example.org");
+        let ip = ip_for(stale_count + i);
+        assert!(names.has_with_clock(
+            &host,
+            ip,
+            || t1,
+            |_| {
+                extra_calls.fetch_add(1, Ordering::SeqCst);
+                vec![ip]
+            }
+        ));
+    }
+    assert_eq!(extra_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn host_names_and_addresses() {
     for name in [
         "example.com",
@@ -847,4 +1052,482 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
         shared.drain_blocked_counts(),
         BTreeMap::from([("news.example".to_string(), 1)])
     );
+}
+
+fn build_inet_diag_msg(
+    seq: u32,
+    family: u8,
+    sport: u16,
+    dport: u16,
+    src: [u8; 16],
+    dst: [u8; 16],
+    uid: u32,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; 16 + 72];
+    let len = buf.len() as u32;
+    buf[0..4].copy_from_slice(&len.to_ne_bytes());
+    buf[4..6].copy_from_slice(&20u16.to_ne_bytes()); // SOCK_DIAG_BY_FAMILY
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    let msg = &mut buf[16..];
+    msg[0] = family;
+    msg[1] = 1; // TCP_ESTABLISHED
+    msg[4..6].copy_from_slice(&sport.to_be_bytes());
+    msg[6..8].copy_from_slice(&dport.to_be_bytes());
+    msg[8..24].copy_from_slice(&src);
+    msg[24..40].copy_from_slice(&dst);
+    msg[64..68].copy_from_slice(&uid.to_ne_bytes());
+    buf
+}
+
+fn build_nlmsg_error(seq: u32, err: i32) -> Vec<u8> {
+    let mut buf = vec![0u8; 20];
+    let len = buf.len() as u32;
+    buf[0..4].copy_from_slice(&len.to_ne_bytes());
+    buf[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+    buf[8..12].copy_from_slice(&seq.to_ne_bytes());
+    buf[16..20].copy_from_slice(&err.to_ne_bytes());
+    buf
+}
+
+#[test]
+fn diag_queries_match_tables_for_order() {
+    let v4_from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let v4_to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+    let v6_from: SocketAddr = "[::1]:52024".parse().unwrap();
+    let v6_to: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let mapped_from: SocketAddr = "[::ffff:10.0.0.5]:52024".parse().unwrap();
+    let mapped_to: SocketAddr = "[::ffff:192.168.0.1]:443".parse().unwrap();
+
+    // Native IPv6: AF_INET6 only.
+    let q_v6 = owner::diag_queries_for(v6_from, v6_to);
+    assert_eq!(q_v6[0].unwrap().family, libc::AF_INET6 as u8);
+    assert!(q_v6[1].is_none());
+
+    // Canonical IPv4: AF_INET first, then IPv4-mapped AF_INET6.
+    let q_v4 = owner::diag_queries_for(v4_from, v4_to);
+    assert_eq!(q_v4[0].unwrap().family, libc::AF_INET as u8);
+    assert_eq!(q_v4[1].unwrap().family, libc::AF_INET6 as u8);
+    assert_eq!(&q_v4[0].unwrap().src[..4], &[10, 0, 0, 5]);
+    assert_eq!(
+        q_v4[1].unwrap().src,
+        Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped().octets()
+    );
+
+    // IPv4-mapped IPv6: AF_INET6 first, then AF_INET.
+    let q_mapped = owner::diag_queries_for(mapped_from, mapped_to);
+    assert_eq!(q_mapped[0].unwrap().family, libc::AF_INET6 as u8);
+    assert_eq!(q_mapped[1].unwrap().family, libc::AF_INET as u8);
+
+    // Mixed canonical families: no queries.
+    let q_mixed = owner::diag_queries_for(v4_from, v6_to);
+    assert!(q_mixed[0].is_none() && q_mixed[1].is_none());
+}
+
+#[test]
+fn inet_diag_req_v2_serialization() {
+    let v4_from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let v4_to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+    let q4 = owner::diag_queries_for(v4_from, v4_to)[0].unwrap();
+    let raw = owner::encode_diag_req(&q4, 42);
+
+    assert_eq!(raw.len(), 72);
+    assert_eq!(u32::from_ne_bytes(raw[0..4].try_into().unwrap()), 72);
+    assert_eq!(u16::from_ne_bytes(raw[4..6].try_into().unwrap()), 20); // SOCK_DIAG_BY_FAMILY
+    assert_eq!(
+        u16::from_ne_bytes(raw[6..8].try_into().unwrap()),
+        libc::NLM_F_REQUEST as u16
+    );
+    assert_eq!(u32::from_ne_bytes(raw[8..12].try_into().unwrap()), 42);
+    assert_eq!(u32::from_ne_bytes(raw[12..16].try_into().unwrap()), 0);
+
+    // inet_diag_req_v2 header
+    assert_eq!(raw[16], libc::AF_INET as u8);
+    assert_eq!(raw[17], libc::IPPROTO_TCP as u8);
+    assert_eq!(raw[18], 0);
+    assert_eq!(raw[19], 0);
+    assert_eq!(
+        u32::from_ne_bytes(raw[20..24].try_into().unwrap()),
+        u32::MAX
+    );
+
+    // inet_diag_sockid (big-endian ports + network-order addresses + NOCOOKIE)
+    assert_eq!(u16::from_be_bytes(raw[24..26].try_into().unwrap()), 52024);
+    assert_eq!(u16::from_be_bytes(raw[26..28].try_into().unwrap()), 443);
+    assert_eq!(&raw[28..32], &[10, 0, 0, 5]);
+    assert_eq!(&raw[32..44], &[0u8; 12]);
+    assert_eq!(&raw[44..48], &[192, 168, 0, 1]);
+    assert_eq!(&raw[48..60], &[0u8; 12]);
+    assert_eq!(u32::from_ne_bytes(raw[60..64].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_ne_bytes(raw[64..68].try_into().unwrap()),
+        u32::MAX
+    );
+    assert_eq!(
+        u32::from_ne_bytes(raw[68..72].try_into().unwrap()),
+        u32::MAX
+    );
+
+    // Zero-state dump probe request
+    let probe = owner::encode_probe_req(libc::AF_INET as u8, 7);
+    assert_eq!(
+        u16::from_ne_bytes(probe[6..8].try_into().unwrap()),
+        (libc::NLM_F_REQUEST | libc::NLM_F_ROOT | libc::NLM_F_MATCH) as u16
+    );
+    assert_eq!(u32::from_ne_bytes(probe[20..24].try_into().unwrap()), 0);
+}
+
+#[test]
+fn inet_diag_msg_response_parsing() {
+    let v4_from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let v4_to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+    let q4 = owner::diag_queries_for(v4_from, v4_to)[0].unwrap();
+
+    // Exact IPv4 match (even with trailing netlink attributes).
+    let mut ok_msg = build_inet_diag_msg(9, libc::AF_INET as u8, 52024, 443, q4.src, q4.dst, 1000);
+    ok_msg.extend_from_slice(&[0u8; 16]);
+    let total_len = ok_msg.len() as u32;
+    ok_msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    assert_eq!(
+        owner::parse_diag_response(&ok_msg, 9, &q4),
+        Ok(owner::DiagResponse::Found(1000))
+    );
+
+    // Exact IPv6 match.
+    let v6_from: SocketAddr = "[::1]:52024".parse().unwrap();
+    let v6_to: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let q6 = owner::diag_queries_for(v6_from, v6_to)[0].unwrap();
+    let ok_v6 = build_inet_diag_msg(11, libc::AF_INET6 as u8, 52024, 443, q6.src, q6.dst, 1002);
+    assert_eq!(
+        owner::parse_diag_response(&ok_v6, 11, &q6),
+        Ok(owner::DiagResponse::Found(1002))
+    );
+
+    // Mismatched 4-tuple (port or address) must not return a UID.
+    let wrong_port = build_inet_diag_msg(9, libc::AF_INET as u8, 52025, 443, q4.src, q4.dst, 1000);
+    assert_eq!(
+        owner::parse_diag_response(&wrong_port, 9, &q4),
+        Ok(owner::DiagResponse::NotFound)
+    );
+    let mut wrong_dst = q4.dst;
+    wrong_dst[3] = 2;
+    let wrong_addr =
+        build_inet_diag_msg(9, libc::AF_INET as u8, 52024, 443, q4.src, wrong_dst, 1000);
+    assert_eq!(
+        owner::parse_diag_response(&wrong_addr, 9, &q4),
+        Ok(owner::DiagResponse::NotFound)
+    );
+
+    // Sequence mismatch and truncated messages are protocol desyncs.
+    assert_eq!(
+        owner::parse_diag_response(&ok_msg, 10, &q4),
+        Err(owner::DiagError::ProtocolDesync)
+    );
+    assert_eq!(
+        owner::parse_diag_response(&ok_msg[..12], 9, &q4),
+        Err(owner::DiagError::ProtocolDesync)
+    );
+    assert_eq!(
+        owner::parse_diag_response(&ok_msg[..40], 9, &q4),
+        Err(owner::DiagError::ProtocolDesync)
+    );
+
+    // NLMSG_ERROR carries negative errno; 0 is unexpected desync.
+    let enoent = build_nlmsg_error(9, -libc::ENOENT);
+    assert_eq!(
+        owner::parse_diag_response(&enoent, 9, &q4),
+        Ok(owner::DiagResponse::KernelError(libc::ENOENT))
+    );
+    let ack = build_nlmsg_error(9, 0);
+    assert_eq!(
+        owner::parse_diag_response(&ack, 9, &q4),
+        Err(owner::DiagError::ProtocolDesync)
+    );
+}
+
+#[test]
+fn diag_ipv4_mapped_ipv6_probing() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct DualStackBackend {
+        seen_families: Mutex<Vec<u8>>,
+        probes: AtomicUsize,
+    }
+
+    impl owner::DiagBackend for DualStackBackend {
+        fn query(&self, query: &owner::DiagQuery) -> Result<owner::DiagResponse, owner::DiagError> {
+            self.seen_families.lock().unwrap().push(query.family);
+            if query.family == libc::AF_INET as u8 {
+                Ok(owner::DiagResponse::KernelError(libc::ENOENT))
+            } else {
+                Ok(owner::DiagResponse::Found(1003))
+            }
+        }
+
+        fn probe(&self, _family: u8) -> Result<owner::DiagResponse, owner::DiagError> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            Ok(owner::DiagResponse::Done)
+        }
+    }
+
+    let backend = DualStackBackend {
+        seen_families: Mutex::new(Vec::new()),
+        probes: AtomicUsize::new(0),
+    };
+    let resolver = owner::OwnerResolver::new(backend);
+    let v4_from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let v4_to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+
+    let mut procfs_calls = 0;
+    let uid = resolver.resolve_with(v4_from, v4_to, |_, _| {
+        procfs_calls += 1;
+        Some(9999)
+    });
+    assert_eq!(uid, Some(1003));
+    assert_eq!(procfs_calls, 0);
+    assert!(resolver.is_available());
+
+    // Subsequent call skips capability probe since availability is now known.
+    let uid2 = resolver.resolve_with(v4_from, v4_to, |_, _| {
+        procfs_calls += 1;
+        Some(9999)
+    });
+    assert_eq!(uid2, Some(1003));
+    assert_eq!(procfs_calls, 0);
+}
+
+#[test]
+fn diag_fallback_and_latching_on_unavailable_errors() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ErrorBackend {
+        query_result: Result<owner::DiagResponse, owner::DiagError>,
+        probe_result: Result<owner::DiagResponse, owner::DiagError>,
+        query_calls: Arc<AtomicUsize>,
+        probe_calls: Arc<AtomicUsize>,
+    }
+
+    impl owner::DiagBackend for ErrorBackend {
+        fn query(
+            &self,
+            _query: &owner::DiagQuery,
+        ) -> Result<owner::DiagResponse, owner::DiagError> {
+            self.query_calls.fetch_add(1, Ordering::Relaxed);
+            self.query_result
+        }
+
+        fn probe(&self, _family: u8) -> Result<owner::DiagResponse, owner::DiagError> {
+            self.probe_calls.fetch_add(1, Ordering::Relaxed);
+            self.probe_result
+        }
+    }
+
+    let from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+
+    let cases = [
+        (
+            Ok(owner::DiagResponse::KernelError(libc::ENOENT)),
+            Ok(owner::DiagResponse::KernelError(libc::ENOENT)),
+            1usize,
+        ),
+        (
+            Ok(owner::DiagResponse::KernelError(libc::EACCES)),
+            Ok(owner::DiagResponse::Done),
+            0,
+        ),
+        (
+            Ok(owner::DiagResponse::KernelError(libc::EPERM)),
+            Ok(owner::DiagResponse::Done),
+            0,
+        ),
+        (
+            Ok(owner::DiagResponse::KernelError(libc::EPROTONOSUPPORT)),
+            Ok(owner::DiagResponse::Done),
+            0,
+        ),
+        (
+            Ok(owner::DiagResponse::KernelError(libc::EAFNOSUPPORT)),
+            Ok(owner::DiagResponse::Done),
+            0,
+        ),
+        (
+            Err(owner::DiagError::Open(libc::EACCES)),
+            Ok(owner::DiagResponse::Done),
+            0,
+        ),
+        (
+            Err(owner::DiagError::Open(libc::EPROTONOSUPPORT)),
+            Ok(owner::DiagResponse::Done),
+            0,
+        ),
+    ];
+
+    for (query_result, probe_result, expected_probes) in cases {
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = owner::OwnerResolver::new(ErrorBackend {
+            query_result,
+            probe_result,
+            query_calls: query_calls.clone(),
+            probe_calls: probe_calls.clone(),
+        });
+
+        let mut procfs_calls = 0;
+        let uid1 = resolver.resolve_with(from, to, |_, _| {
+            procfs_calls += 1;
+            Some(1000)
+        });
+        assert_eq!(uid1, Some(1000));
+        assert_eq!(procfs_calls, 1);
+        assert!(resolver.is_unavailable());
+        assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(probe_calls.load(Ordering::Relaxed), expected_probes);
+
+        // Second lookup must bypass netlink completely because fallback is latched.
+        let uid2 = resolver.resolve_with(from, to, |_, _| {
+            procfs_calls += 1;
+            Some(1000)
+        });
+        assert_eq!(uid2, Some(1000));
+        assert_eq!(procfs_calls, 2);
+        assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(probe_calls.load(Ordering::Relaxed), expected_probes);
+    }
+}
+
+#[test]
+fn diag_pool_recovers_after_socket_error_and_desync() {
+    use std::sync::atomic::AtomicUsize;
+
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_MODE: AtomicUsize = AtomicUsize::new(0);
+
+    struct FakeSocket {
+        id: usize,
+    }
+
+    impl Drop for FakeSocket {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl owner::DiagSocket for FakeSocket {
+        fn open() -> Result<Self, owner::DiagError> {
+            let id = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Self { id })
+        }
+
+        fn query(
+            &mut self,
+            _query: &owner::DiagQuery,
+        ) -> Result<owner::DiagResponse, owner::DiagError> {
+            match NEXT_MODE.load(Ordering::Relaxed) {
+                0 => Ok(owner::DiagResponse::Found(self.id as u32)),
+                1 => Err(owner::DiagError::Io(libc::EIO)),
+                _ => Err(owner::DiagError::ProtocolDesync),
+            }
+        }
+
+        fn probe(&mut self, _family: u8) -> Result<owner::DiagResponse, owner::DiagError> {
+            Ok(owner::DiagResponse::Done)
+        }
+    }
+
+    OPENED.store(0, Ordering::Relaxed);
+    DROPPED.store(0, Ordering::Relaxed);
+    NEXT_MODE.store(0, Ordering::Relaxed);
+
+    let pool = owner::DiagPool::<FakeSocket>::new(2);
+    let q = owner::diag_queries_for(
+        "10.0.0.5:52024".parse().unwrap(),
+        "192.168.0.1:443".parse().unwrap(),
+    )[0]
+    .unwrap();
+
+    // Two sequential healthy queries reuse the same socket (#1).
+    assert_eq!(
+        owner::DiagBackend::query(&pool, &q),
+        Ok(owner::DiagResponse::Found(1))
+    );
+    assert_eq!(pool.idle_len(), 1);
+    assert_eq!(
+        owner::DiagBackend::query(&pool, &q),
+        Ok(owner::DiagResponse::Found(1))
+    );
+    assert_eq!(OPENED.load(Ordering::Relaxed), 1);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 0);
+
+    // I/O error drops socket #1 instead of returning it to the pool.
+    NEXT_MODE.store(1, Ordering::Relaxed);
+    assert_eq!(
+        owner::DiagBackend::query(&pool, &q),
+        Err(owner::DiagError::Io(libc::EIO))
+    );
+    assert_eq!(pool.idle_len(), 0);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 1);
+
+    // Next healthy query opens a fresh socket (#2) and caches it.
+    NEXT_MODE.store(0, Ordering::Relaxed);
+    assert_eq!(
+        owner::DiagBackend::query(&pool, &q),
+        Ok(owner::DiagResponse::Found(2))
+    );
+    assert_eq!(pool.idle_len(), 1);
+
+    // Protocol desync drops socket #2, then a fresh socket (#3) recovers.
+    NEXT_MODE.store(2, Ordering::Relaxed);
+    assert_eq!(
+        owner::DiagBackend::query(&pool, &q),
+        Err(owner::DiagError::ProtocolDesync)
+    );
+    assert_eq!(pool.idle_len(), 0);
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 2);
+
+    NEXT_MODE.store(0, Ordering::Relaxed);
+    assert_eq!(
+        owner::DiagBackend::query(&pool, &q),
+        Ok(owner::DiagResponse::Found(3))
+    );
+    assert_eq!(pool.idle_len(), 1);
+}
+
+#[test]
+fn diag_enabled_does_not_scan_procfs_regression() {
+    struct EnabledBackend {
+        hit_port: u16,
+    }
+
+    impl owner::DiagBackend for EnabledBackend {
+        fn query(&self, query: &owner::DiagQuery) -> Result<owner::DiagResponse, owner::DiagError> {
+            if query.family == libc::AF_INET as u8 && query.sport == self.hit_port {
+                Ok(owner::DiagResponse::Found(1000))
+            } else {
+                Ok(owner::DiagResponse::KernelError(libc::ENOENT))
+            }
+        }
+
+        fn probe(&self, _family: u8) -> Result<owner::DiagResponse, owner::DiagError> {
+            Ok(owner::DiagResponse::Done)
+        }
+    }
+
+    let resolver = owner::OwnerResolver::new(EnabledBackend { hit_port: 52024 });
+    let hit_from: SocketAddr = "10.0.0.5:52024".parse().unwrap();
+    let miss_from: SocketAddr = "10.0.0.5:52025".parse().unwrap();
+    let to: SocketAddr = "192.168.0.1:443".parse().unwrap();
+
+    // Hit resolves via netlink without touching procfs.
+    let uid = resolver.resolve_with(hit_from, to, |_, _| {
+        panic!("procfs fallback must not run when NETLINK_SOCK_DIAG is enabled")
+    });
+    assert_eq!(uid, Some(1000));
+    assert!(resolver.is_available());
+
+    // Miss also stays on netlink and returns None (fail-closed) without scanning procfs.
+    let miss = resolver.resolve_with(miss_from, to, |_, _| {
+        panic!("procfs fallback must not run on miss when NETLINK_SOCK_DIAG is enabled")
+    });
+    assert_eq!(miss, None);
 }
