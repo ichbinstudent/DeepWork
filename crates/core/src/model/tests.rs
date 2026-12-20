@@ -432,7 +432,10 @@ fn passwords_roundtrip() {
     let password = random_text(12);
     let other = password[1..].to_string();
     let h = hash_password(&password);
+    let h2 = hash_password(&password);
+    assert_ne!(h, h2);
     assert!(verify_password(&password, &h));
+    assert!(verify_password(&password, &h2));
     assert!(!verify_password(&other, &h));
     assert!(!verify_password(&password, "garbage"));
 }
@@ -456,6 +459,7 @@ fn schedules_in_other_time_zones() {
 
 #[test]
 fn random_text_uses_alphabet() {
+    assert_eq!(random_text(0), "");
     let t = random_text(50);
     assert_eq!(t.len(), 50);
     assert!(t.bytes().all(|c| RANDOM_ALPHABET.contains(&c)));
