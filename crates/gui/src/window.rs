@@ -28,6 +28,20 @@ pub struct EditorReturnTarget {
     pub trigger: Option<gtk::glib::WeakRef<gtk::Widget>>,
 }
 
+/// Identifies what an open block editor page is editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorTarget {
+    New,
+    Draft,
+    Block(String),
+}
+
+struct ActiveEditor {
+    page: adw::NavigationPage,
+    target: EditorTarget,
+    focus: Rc<dyn Fn()>,
+}
+
 struct EditorGuard {
     page: adw::NavigationPage,
     is_dirty: Rc<dyn Fn() -> bool>,
@@ -50,6 +64,7 @@ pub struct Ctx {
     editor_return_target: RefCell<Option<EditorReturnTarget>>,
     announcer: RefCell<Announcer>,
     editor_guards: RefCell<Vec<EditorGuard>>,
+    active_editor: RefCell<Option<ActiveEditor>>,
 }
 
 impl Ctx {
@@ -173,6 +188,54 @@ impl Ctx {
                     trigger: None,
                 });
             }
+        }
+    }
+
+    /// Record the currently active editor page, its target, and a focus callback.
+    pub fn set_active_editor(
+        &self,
+        page: &adw::NavigationPage,
+        target: EditorTarget,
+        focus: Rc<dyn Fn()>,
+    ) {
+        *self.active_editor.borrow_mut() = Some(ActiveEditor {
+            page: page.clone(),
+            target,
+            focus,
+        });
+    }
+
+    /// Return the target of the currently active editor page, if any.
+    pub fn active_editor_target(&self) -> Option<EditorTarget> {
+        self.active_editor
+            .borrow()
+            .as_ref()
+            .map(|e| e.target.clone())
+    }
+
+    /// Returns true if an editor page is currently open on `blocks_nav`.
+    pub fn has_active_editor(&self) -> bool {
+        self.active_editor.borrow().is_some()
+            || self
+                .blocks_nav
+                .visible_page()
+                .and_then(|p| p.tag())
+                .as_deref()
+                != Some("list")
+    }
+
+    /// Switch to the Focus view and focus the currently active editor.
+    pub fn focus_active_editor(&self) {
+        let focus = self
+            .active_editor
+            .borrow()
+            .as_ref()
+            .map(|e| e.focus.clone());
+        if self.current_page() != "focus" {
+            self.go("focus");
+        }
+        if let Some(focus) = focus {
+            focus();
         }
     }
 
@@ -702,12 +765,20 @@ pub fn build(
         editor_return_target: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
         editor_guards: RefCell::new(Vec::new()),
+        active_editor: RefCell::new(None),
     });
     {
         let ctx_pop = Rc::downgrade(&ctx);
-        ctx.blocks_nav.connect_popped(move |_, popped| {
+        ctx.blocks_nav.connect_popped(move |nav, popped| {
             if let Some(ctx) = ctx_pop.upgrade() {
                 ctx.editor_guards.borrow_mut().retain(|g| g.page != *popped);
+                let mut active = ctx.active_editor.borrow_mut();
+                let popped_active = active.as_ref().is_some_and(|e| e.page == *popped);
+                let back_to_list =
+                    nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list");
+                if popped_active || back_to_list {
+                    *active = None;
+                }
             }
         });
     }

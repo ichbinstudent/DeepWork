@@ -1477,6 +1477,209 @@ fn editor_duplicates_locked_block_into_unlocked_draft() {
     });
 }
 
+fn find_name_entry(root: &gtk::Widget) -> adw::EntryRow {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
+            && entry.title() == "Name"
+        {
+            found = Some(entry.clone());
+        }
+    });
+    found.expect("Name entry row in editor")
+}
+
+fn activate_row_in_page(page: &gtk::Widget, key: &str) {
+    let row = find_row_by_key(page, key).expect("block row in page");
+    let list = row
+        .parent()
+        .and_then(|p| p.downcast::<gtk::ListBox>().ok())
+        .expect("row parent is ListBox");
+    list.emit_by_name::<()>("row-activated", &[&row]);
+}
+
+fn respond_discard_dialog(ctx: &Ctx, response: &str) {
+    let dialog = ctx
+        .window
+        .visible_dialog()
+        .expect("discard confirmation dialog should be visible");
+    let alert = dialog
+        .downcast::<adw::AlertDialog>()
+        .expect("discard dialog should be an AlertDialog");
+    assert_eq!(alert.heading().as_deref(), Some("Discard unsaved changes?"));
+    alert.emit_by_name::<()>("response", &[&response]);
+    alert.force_close();
+}
+
+#[test]
+fn single_editor_ctrl_n_reuses_clean_new_and_replaces_clean_existing() {
+    run_on_gtk_thread(|| {
+        let block = make_block("blk-1", "Social", false, false);
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 1);
+        assert_eq!(ctx.active_editor_target(), None);
+
+        // Open an existing block from Focus.
+        crate::editor::open(&ctx, Some(&block));
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(
+            ctx.active_editor_target(),
+            Some(EditorTarget::Block("blk-1".into()))
+        );
+
+        // Pressing Ctrl+N (win.new-block) inside a clean existing-block editor
+        // replaces it silently without stacking.
+        assert!(WidgetExt::activate_action(&ctx.window, "win.new-block", None).is_ok());
+        assert!(ctx.window.visible_dialog().is_none());
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(ctx.active_editor_target(), Some(EditorTarget::New));
+        let new_page = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("new-block editor page");
+        assert_eq!(new_page.title(), "New block");
+
+        // Pressing Ctrl+N again while the clean new-block editor is active reuses it.
+        assert!(WidgetExt::activate_action(&ctx.window, "win.new-block", None).is_ok());
+        assert!(ctx.window.visible_dialog().is_none());
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(ctx.blocks_nav.visible_page().as_ref(), Some(&new_page));
+
+        // Closing the editor returns to the Focus list and clears active_editor_target.
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 1);
+        assert_eq!(ctx.active_editor_target(), None);
+    });
+}
+
+#[test]
+fn single_editor_ctrl_n_guards_dirty_editor() {
+    run_on_gtk_thread(|| {
+        let block = make_block("blk-1", "Social", false, false);
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        assert_eq!(ctx.current_page(), "focus");
+        crate::editor::open(&ctx, Some(&block));
+        let orig_page = ctx.blocks_nav.visible_page().expect("editor page");
+        let name = find_name_entry(orig_page.upcast_ref());
+        name.set_text("Social Edited");
+        assert!(ctx.has_unsaved_editor_changes());
+
+        // Ctrl+N on a dirty editor prompts to discard. Choosing Keep Editing
+        // leaves the dirty draft active and intact.
+        assert!(WidgetExt::activate_action(&ctx.window, "win.new-block", None).is_ok());
+        respond_discard_dialog(&ctx, "keep");
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(ctx.blocks_nav.visible_page().as_ref(), Some(&orig_page));
+        assert_eq!(name.text().as_str(), "Social Edited");
+        assert!(ctx.has_unsaved_editor_changes());
+
+        // Ctrl+N again and choosing Discard Changes replaces the dirty editor
+        // with a clean new-block editor on a single-editor stack.
+        assert!(WidgetExt::activate_action(&ctx.window, "win.new-block", None).is_ok());
+        respond_discard_dialog(&ctx, "discard");
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(ctx.active_editor_target(), Some(EditorTarget::New));
+        assert!(!ctx.has_unsaved_editor_changes());
+        let new_page = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("replacement new-block page");
+        assert_eq!(new_page.title(), "New block");
+
+        // Closing the replacement editor returns to the Focus list.
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 1);
+        assert_eq!(ctx.active_editor_target(), None);
+    });
+}
+
+#[test]
+fn single_editor_same_block_reuses_dirty_draft_and_different_block_guards() {
+    run_on_gtk_thread(|| {
+        let b1 = make_block("blk-1", "Work", true, false);
+        let b2 = make_block("blk-2", "Social", false, false);
+        let (_app, _store, ctx) = build_test_ctx(vec![b1.clone(), b2.clone()]);
+        let focus_page =
+            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+
+        // Open blk-1 from Focus and make it dirty.
+        activate_row_in_page(&focus_page, "blk-1");
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        let b1_page = ctx.blocks_nav.visible_page().expect("blk-1 editor page");
+        let name = find_name_entry(b1_page.upcast_ref());
+        name.set_text("Work Draft");
+        assert!(ctx.has_unsaved_editor_changes());
+
+        // Switching to another sidebar page is allowed without a blocking dialog.
+        ctx.go("settings");
+        assert_eq!(ctx.current_page(), "settings");
+        assert!(ctx.window.visible_dialog().is_none());
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+
+        // Opening the same block (blk-1) switches back to Focus and reuses the
+        // existing dirty editor without stacking or discarding edits.
+        crate::editor::open(&ctx, Some(&b1));
+        assert!(ctx.window.visible_dialog().is_none());
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(ctx.blocks_nav.visible_page().as_ref(), Some(&b1_page));
+        assert_eq!(name.text().as_str(), "Work Draft");
+
+        // Switching away and opening a different block (blk-2) prompts because
+        // blk-1 is dirty; Keep Editing reveals blk-1 intact on Focus.
+        ctx.go("settings");
+        crate::editor::open(&ctx, Some(&b2));
+        respond_discard_dialog(&ctx, "keep");
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(ctx.blocks_nav.visible_page().as_ref(), Some(&b1_page));
+        assert_eq!(name.text().as_str(), "Work Draft");
+
+        // Opening blk-2 again and choosing Discard Changes replaces blk-1
+        // with blk-2 on a single-editor stack.
+        ctx.go("settings");
+        crate::editor::open(&ctx, Some(&b2));
+        respond_discard_dialog(&ctx, "discard");
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(
+            ctx.active_editor_target(),
+            Some(EditorTarget::Block("blk-2".into()))
+        );
+        let b2_page = ctx.blocks_nav.visible_page().expect("blk-2 editor page");
+        assert_eq!(b2_page.title(), "Social");
+        assert!(!ctx.has_unsaved_editor_changes());
+
+        // Switching away while blk-2 is clean and opening blk-1 replaces blk-2
+        // silently without stacking.
+        ctx.go("settings");
+        crate::editor::open(&ctx, Some(&b1));
+        assert!(ctx.window.visible_dialog().is_none());
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 2);
+        assert_eq!(
+            ctx.active_editor_target(),
+            Some(EditorTarget::Block("blk-1".into()))
+        );
+
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(ctx.blocks_nav.navigation_stack().n_items(), 1);
+        assert_eq!(ctx.active_editor_target(), None);
+    });
+}
+
 #[test]
 fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
     run_on_gtk_thread(|| {
