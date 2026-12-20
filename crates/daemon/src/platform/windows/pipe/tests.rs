@@ -207,3 +207,64 @@ fn anonymous_pipe_client_is_refused() {
         "expected refusal for anonymous client, got: {line}"
     );
 }
+
+#[test]
+fn idle_pre_auth_clients_time_out_and_free_pending_slots() {
+    let name = format!(r"\\.\pipe\deepwork-test-pending-{}", std::process::id());
+    let state_path = std::env::temp_dir().join(format!(
+        "dw-pipe-test-pending-{}-state.json",
+        std::process::id()
+    ));
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("Windows"),
+    )));
+    let saver = Arc::new(Saver::new(state_path, daemon.clone()));
+    {
+        let name = name.clone();
+        std::thread::spawn(move || serve(Path::new(&name), daemon, saver, None));
+    }
+
+    const ACCESS: u32 = 0x0012_008b;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut idle_handles = Vec::with_capacity(MAX_PENDING);
+    for _ in 0..MAX_PENDING {
+        let mut handle = None;
+        for _ in 0..100 {
+            match std::fs::OpenOptions::new().access_mode(ACCESS).open(&name) {
+                Ok(f) => {
+                    handle = Some(f);
+                    break;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(ERROR_PIPE_BUSY) =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("failed to open idle handle to test pipe: {e}"),
+            }
+        }
+        idle_handles.push(handle.expect("idle client could not open test pipe"));
+    }
+
+    // Hold all MAX_PENDING silent handles open past the handshake timeout so
+    // the server must cancel their reads, disconnect them, and release slots.
+    std::thread::sleep(HANDSHAKE_READ_TIMEOUT + Duration::from_millis(500));
+
+    let client = Client::new(name);
+    let mut status = None;
+    for _ in 0..40 {
+        match client.status() {
+            Ok(s) => {
+                status = Some(s);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let status = status.expect("client should succeed after idle pending slots time out");
+    assert_eq!(status.capabilities.os, "Windows");
+    drop(idle_handles);
+}

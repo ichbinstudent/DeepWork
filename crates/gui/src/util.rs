@@ -515,7 +515,7 @@ pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
         .accessible_role(gtk::AccessibleRole::Presentation)
         .tooltip_text(format!("Lock: {}", lock.label()))
         .build();
-    img.add_css_class("dim-label");
+    img.add_css_class("dimmed");
     img
 }
 
@@ -617,16 +617,6 @@ pub fn decorative_icon(icon_name: &str) -> gtk::Image {
         .icon_name(icon_name)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build()
-}
-
-#[allow(dead_code)]
-pub fn status_icon(icon_name: &str, label: &str) -> gtk::Image {
-    let img = gtk::Image::builder()
-        .icon_name(icon_name)
-        .tooltip_text(label)
-        .build();
-    set_accessible_name(&img, label);
-    img
 }
 
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
