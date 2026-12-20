@@ -131,3 +131,55 @@ fn compares_semantic_versions_numerically() {
     assert_eq!(compare_versions("0.3.0.1", "0.3.0"), None);
     assert_eq!(compare_versions("", "0.3.0"), None);
 }
+
+#[test]
+fn capabilities_deserialization_is_backwards_compatible() {
+    use crate::protocol::{Capabilities, WebsiteAllowlistCoverage};
+
+    // Older daemon payload omitting chromium_policies, firefox_policies,
+    // and website_allowlist_network must deserialize cleanly with defaults.
+    let legacy_win: Capabilities = serde_json::from_str(
+        r#"{"os":"Windows","websites":true,"website_allowlist":true,"browser_policies":true,"https_filter":false}"#,
+    )
+    .unwrap();
+    assert!(legacy_win.website_allowlist);
+    assert!(legacy_win.browser_policies);
+    assert!(!legacy_win.chromium_policies);
+    assert!(!legacy_win.firefox_policies);
+    assert!(!legacy_win.website_allowlist_network);
+    assert_eq!(
+        legacy_win.website_allowlist_coverage(),
+        WebsiteAllowlistCoverage::BrowserOnly
+    );
+
+    // Older Linux daemon payload with https_filter: true still reports Full coverage.
+    let legacy_linux: Capabilities = serde_json::from_str(
+        r#"{"os":"Linux","websites":true,"website_allowlist":true,"browser_policies":true,"https_filter":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_linux.website_allowlist_coverage(),
+        WebsiteAllowlistCoverage::Full
+    );
+
+    // Unsupported OS reports None coverage.
+    let none = Capabilities {
+        os: "Plan 9".into(),
+        websites: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        none.website_allowlist_coverage(),
+        WebsiteAllowlistCoverage::None
+    );
+
+    // Capabilities::all sets all new flags to true.
+    let all = Capabilities::all("Linux");
+    assert!(all.chromium_policies);
+    assert!(all.firefox_policies);
+    assert!(all.website_allowlist_network);
+    assert_eq!(
+        all.website_allowlist_coverage(),
+        WebsiteAllowlistCoverage::Full
+    );
+}
