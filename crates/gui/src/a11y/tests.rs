@@ -73,12 +73,41 @@ fn semantic_widget_helpers_expose_expected_roles() {
         let radio = radio_toggle(&swatch, "blue");
         assert_eq!(radio.accessible_role(), gtk::AccessibleRole::Radio);
         assert_eq!(radio.tooltip_text().as_deref(), Some("blue"));
+        crate::util::tests::assert_accessible_label(&radio, "blue");
+        crate::util::tests::assert_checked_state(&radio, gtk::AccessibleTristate::False);
 
         // exit cooldown status region
         let cooldown_box = crate::dialogs::exit_cooldown_status_box();
         assert_eq!(cooldown_box.accessible_role(), gtk::AccessibleRole::Status);
         assert_eq!(cooldown_box.orientation(), gtk::Orientation::Vertical);
         assert_eq!(cooldown_box.halign(), gtk::Align::Center);
+    });
+}
+
+#[test]
+fn radio_toggle_syncs_checked_state_with_active() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        let swatch1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let swatch2 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let radio1 = radio_toggle(&swatch1, "Color: blue");
+        let radio2 = radio_toggle(&swatch2, "Color: green");
+        radio2.set_group(Some(&radio1));
+
+        crate::util::tests::assert_accessible_label(&radio1, "Color: blue");
+        crate::util::tests::assert_accessible_label(&radio2, "Color: green");
+        crate::util::tests::assert_checked_state(&radio1, gtk::AccessibleTristate::False);
+        crate::util::tests::assert_checked_state(&radio2, gtk::AccessibleTristate::False);
+
+        radio1.set_active(true);
+        crate::util::tests::assert_checked_state(&radio1, gtk::AccessibleTristate::True);
+        crate::util::tests::assert_checked_state(&radio2, gtk::AccessibleTristate::False);
+
+        radio2.set_active(true);
+        crate::util::tests::assert_checked_state(&radio1, gtk::AccessibleTristate::False);
+        crate::util::tests::assert_checked_state(&radio2, gtk::AccessibleTristate::True);
+
+        radio2.set_active(false);
+        crate::util::tests::assert_checked_state(&radio2, gtk::AccessibleTristate::False);
     });
 }
 
