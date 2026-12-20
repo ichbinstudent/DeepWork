@@ -4,12 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::client::{self, ClientError, OfflineKind};
+use deepwork_core::client::{self, ClientError};
 use deepwork_core::protocol::{Capabilities, Status};
 use gtk::gio;
 
 use crate::a11y;
 use crate::announce::Announcer;
+use crate::block_actions::{OfflineCategory, classify_offline_error};
 use crate::pages;
 use crate::store::Store;
 use crate::util::{AsyncFocusGuard, decorative_icon};
@@ -384,8 +385,8 @@ struct OfflinePresentation {
 }
 
 fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
-    match error {
-        None | Some(ClientError::ServiceNotRunning) => OfflinePresentation {
+    match classify_offline_error(error) {
+        OfflineCategory::ServiceNotRunning => OfflinePresentation {
             icon: "dw-shield-symbolic",
             title: "The DeepWork service isn't running",
             description: OFFLINE_HELP.to_string(),
@@ -395,7 +396,7 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
             alert_message: "The DeepWork service isn't running.",
             retry_failed_toast: "Still can't connect: the DeepWork service isn't running.",
         },
-        Some(e) if e.offline_kind() == OfflineKind::PermissionDenied => OfflinePresentation {
+        OfflineCategory::PermissionDenied => OfflinePresentation {
             icon: "changes-prevent-symbolic",
             title: "Access to the DeepWork service was denied",
             description: format!(
@@ -408,7 +409,7 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
             alert_message: "Access to the DeepWork service was denied.",
             retry_failed_toast: "Still can't connect: access to the DeepWork service was denied.",
         },
-        Some(e) if e.offline_kind() == OfflineKind::PipeSpoofed => OfflinePresentation {
+        OfflineCategory::PipeSpoofed => OfflinePresentation {
             icon: "dialog-warning-symbolic",
             title: "Security warning: unexpected service owner",
             description: PIPE_SPOOFED_HELP.to_string(),
@@ -419,7 +420,7 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
             retry_failed_toast: "Still can't connect: another program is posing as the DeepWork \
                 service.",
         },
-        Some(ClientError::Protocol(detail)) => {
+        OfflineCategory::Protocol(detail) => {
             let description = if detail.trim().is_empty() {
                 "The app received an invalid or incompatible response from the service. Restart \
                  or update both the DeepWork app and the background service."
@@ -443,10 +444,7 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
                     service.",
             }
         }
-        Some(ClientError::Unavailable(detail))
-        | Some(ClientError::Refused {
-            message: detail, ..
-        }) => {
+        OfflineCategory::Unavailable(detail) => {
             let description = if detail.trim().is_empty() {
                 "The DeepWork service is currently unavailable. Try again in a moment, or check \
                  that the service is running properly."
@@ -469,7 +467,6 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
                 retry_failed_toast: "Still can't reach the DeepWork service.",
             }
         }
-        Some(ClientError::PermissionDenied) | Some(ClientError::SpoofedService) => unreachable!(),
     }
 }
 
