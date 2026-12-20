@@ -4355,7 +4355,8 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
         );
     }
 
-    // Unlocked blocks remain free of cooldown friction.
+    // Unlocked blocks do not get the 5-minute locked break cooldown,
+    // though each TakeBreak still requires the 30-second exit cooldown.
     let (mut d, id) = daemon_with(
         BlockConfig {
             lock: LockKind::None,
@@ -4374,7 +4375,7 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
         )
         .ok
     );
-    assert!(
+    assert_eq!(
         d.handle(
             Request::TakeBreak {
                 id: id.clone(),
@@ -4382,17 +4383,43 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
             },
             T + 1.0,
         )
-        .ok
+        .error_code,
+        Some(ErrorCode::Cooldown)
     );
-    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 5.0).ok);
-    assert_eq!(d.status(T + 5.0).blocks[0].break_cooldown_until, 0.0);
+    let t_break1 = T + 1.0 + EXIT_COOLDOWN_SECONDS;
     assert!(
         d.handle(
             Request::TakeBreak {
                 id: id.clone(),
                 minutes: 1,
             },
-            T + 6.0,
+            t_break1,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(Request::EndBreak { id: id.clone() }, t_break1 + 4.0)
+            .ok
+    );
+    assert_eq!(d.status(t_break1 + 4.0).blocks[0].break_cooldown_until, 0.0);
+    assert_eq!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            t_break1 + 5.0,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 1,
+            },
+            t_break1 + 5.0 + EXIT_COOLDOWN_SECONDS,
         )
         .ok
     );
@@ -5092,7 +5119,7 @@ fn extend_exit_extends_ready_window_repeatedly_and_rejects_early_or_expired() {
 }
 
 #[test]
-fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_break() {
+fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_break() {
     let (mut d, id) = daemon_with(
         BlockConfig {
             lock: LockKind::None,
@@ -5129,7 +5156,12 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
     );
 
     // Both block_doh and https_filter cannot be weakened while actively enforcing.
-    let r1 = d.handle(Request::SetSettings { settings: off_doh }, T + 1.0);
+    let r1 = d.handle(
+        Request::SetSettings {
+            settings: off_doh.clone(),
+        },
+        T + 1.0,
+    );
     assert!(!r1.ok);
     assert_eq!(r1.error_code, Some(ErrorCode::Locked));
 
@@ -5142,26 +5174,331 @@ fn set_settings_refuses_weakening_while_unlocked_block_enforces_but_allows_on_br
     assert!(!r2.ok);
     assert_eq!(r2.error_code, Some(ErrorCode::Locked));
 
-    // Taking a break pauses enforcement, allowing settings changes while not enforcing.
+    // Taking a break on an active unlocked block requires its own 30-second cooldown.
+    let br1 = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 5,
+        },
+        T + 2.0,
+    );
+    assert!(!br1.ok);
+    assert_eq!(br1.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.status(T + 2.0).blocks[0].exit_cooldown_action,
+        Some(ExitCooldownAction::Break)
+    );
+    let break_ready = T + 2.0 + EXIT_COOLDOWN_SECONDS;
     assert!(
         d.handle(
             Request::TakeBreak {
                 id: id.clone(),
-                minutes: 5
+                minutes: 5,
             },
-            T + 2.0
+            break_ready,
         )
         .ok
     );
+    assert!(d.status(break_ready + 1.0).blocks[0].on_break);
+    assert!(!d.status(break_ready + 1.0).blocks[0].enforcing);
+    assert!(d.status(break_ready + 1.0).blocks[0].active);
+
+    // Global network protections stay locked while the block is in its active window, even on break.
+    let r3 = d.handle(
+        Request::SetSettings { settings: off_doh },
+        break_ready + 1.0,
+    );
+    assert!(!r3.ok);
+    assert_eq!(r3.error_code, Some(ErrorCode::Locked));
+
+    let r4 = d.handle(
+        Request::SetSettings {
+            settings: off_https.clone(),
+        },
+        break_ready + 1.0,
+    );
+    assert!(!r4.ok);
+    assert_eq!(r4.error_code, Some(ErrorCode::Locked));
+
+    // Once the block is stopped (no longer in its active window), weakening settings succeeds.
+    let stop_arm = break_ready + 2.0;
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, stop_arm)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let stop_done = stop_arm + EXIT_COOLDOWN_SECONDS;
+    assert!(d.handle(Request::StopBlock { id }, stop_done).ok);
     assert!(
         d.handle(
             Request::SetSettings {
-                settings: off_https
+                settings: off_https,
             },
-            T + 3.0
+            stop_done + 1.0,
         )
         .ok
     );
+}
+
+#[test]
+fn unlocked_active_weakening_update_requires_cooldown_and_respects_grace_window() {
+    let base = BlockConfig {
+        lock: LockKind::None,
+        websites: vec!["reddit.com".into(), "news.ycombinator.com".into()],
+        allowance_minutes: 0,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(base.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Strengthening edits (adding a website) succeed immediately with no cooldown.
+    let mut stronger = base.clone();
+    stronger.websites.push("youtube.com".into());
+    let r_strong = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: stronger.clone(),
+            password: None,
+        },
+        T + 1.0,
+    );
+    assert!(r_strong.ok, "{:?}", r_strong.error);
+    assert_eq!(d.status(T + 1.0).blocks[0].exit_cooldown_until, 0.0);
+    assert_eq!(d.status(T + 1.0).blocks[0].exit_cooldown_action, None);
+
+    // Weakening edits (removing a website) require a 30-second Update cooldown.
+    let mut weaker = stronger.clone();
+    weaker.websites.retain(|w| w != "reddit.com");
+    let r1 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weaker.clone(),
+            password: None,
+        },
+        T + 5.0,
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.error_code, Some(ErrorCode::Cooldown));
+    let expected_until = T + 5.0 + EXIT_COOLDOWN_SECONDS;
+    let st = d.status(T + 5.0);
+    assert_eq!(st.blocks[0].exit_cooldown_until, expected_until);
+    assert_eq!(
+        st.blocks[0].exit_cooldown_action,
+        Some(ExitCooldownAction::Update)
+    );
+
+    // Waiting past the 60-second grace window expires the cooldown; advance_blocks clears it.
+    let expired_at = expected_until + EXIT_COOLDOWN_GRACE + 1.0;
+    d.tick(expired_at, 1.0, 1.0);
+    assert_eq!(d.status(expired_at).blocks[0].exit_cooldown_until, 0.0);
+    assert_eq!(d.status(expired_at).blocks[0].exit_cooldown_action, None);
+
+    // Retrying after grace expiry starts a fresh 30-second cooldown.
+    let r2 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weaker.clone(),
+            password: None,
+        },
+        expired_at,
+    );
+    assert!(!r2.ok);
+    assert_eq!(r2.error_code, Some(ErrorCode::Cooldown));
+    let new_until = expired_at + EXIT_COOLDOWN_SECONDS;
+
+    // Confirming within the 60-second grace window succeeds and applies the weakening edit.
+    let r3 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weaker.clone(),
+            password: None,
+        },
+        new_until + 10.0,
+    );
+    assert!(r3.ok, "{:?}", r3.error);
+    assert!(
+        !d.p.blocks[0]
+            .config
+            .websites
+            .contains(&"reddit.com".to_string())
+    );
+    assert_eq!(
+        d.status(new_until + 10.0).blocks[0].exit_cooldown_until,
+        0.0
+    );
+}
+
+#[test]
+fn per_action_exit_cooldowns_are_isolated() {
+    let base = BlockConfig {
+        lock: LockKind::None,
+        websites: vec!["reddit.com".into(), "youtube.com".into()],
+        allowance_minutes: 10,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(base.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm StopBlock at T + 1.0; it becomes ready at T + 31.0.
+    let r_stop = d.handle(Request::StopBlock { id: id.clone() }, T + 1.0);
+    assert_eq!(r_stop.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.status(T + 1.0).blocks[0].exit_cooldown_action,
+        Some(ExitCooldownAction::Stop)
+    );
+
+    let stop_ready = T + 1.0 + EXIT_COOLDOWN_SECONDS;
+
+    // Even though Stop is ready, Delete, weakening Update, and TakeBreak must each require their own cooldown.
+    let r_del = d.handle(Request::DeleteBlock { id: id.clone() }, stop_ready);
+    assert!(!r_del.ok);
+    assert_eq!(r_del.error_code, Some(ErrorCode::Cooldown));
+
+    let mut weaker = base.clone();
+    weaker.websites.retain(|w| w != "reddit.com");
+    let r_upd = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weaker,
+            password: None,
+        },
+        stop_ready + 1.0,
+    );
+    assert!(!r_upd.ok);
+    assert_eq!(r_upd.error_code, Some(ErrorCode::Cooldown));
+
+    let r_brk = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 5,
+        },
+        stop_ready + 2.0,
+    );
+    assert!(!r_brk.ok);
+    assert_eq!(r_brk.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.status(stop_ready + 2.0).blocks[0].exit_cooldown_action,
+        Some(ExitCooldownAction::Break)
+    );
+
+    // StopBlock itself still succeeds within its own grace window.
+    assert!(
+        d.handle(Request::StopBlock { id: id.clone() }, stop_ready + 3.0)
+            .ok
+    );
+    assert!(!d.status(stop_ready + 3.0).blocks[0].active);
+}
+
+#[test]
+fn clock_jump_shifts_all_per_action_exit_cooldowns() {
+    let base = BlockConfig {
+        lock: LockKind::None,
+        websites: vec!["reddit.com".into(), "youtube.com".into()],
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(base.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm both Stop and Update cooldowns.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, T + 1.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let mut weaker = base.clone();
+    weaker.websites.retain(|w| w != "reddit.com");
+    assert_eq!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: weaker.clone(),
+                password: None,
+            },
+            T + 2.0,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+
+    // Wall clock jumps forward by 120 seconds while only 1 monotonic second passes.
+    let jumped = T + 123.0;
+    d.tick(jumped, 121.0, 1.0);
+
+    // Both Stop and Update must remain refused at the jumped timestamp.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, jumped)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    assert_eq!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: weaker.clone(),
+                password: None,
+            },
+            jumped,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+
+    // After the shifted cooldowns elapse, Update succeeds and Stop also succeeds.
+    let shifted_update_until = d.status(jumped).blocks[0].exit_cooldown_until;
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: weaker,
+                password: None,
+            },
+            shifted_update_until,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::StopBlock { id }, shifted_update_until).ok);
+}
+
+#[test]
+fn legacy_block_runtime_with_exit_cooldown_until_deserializes() {
+    let legacy_json = r#"{
+        "format": 1,
+        "blocks": [{
+            "id": "legacy1",
+            "config": {"name": "Legacy", "lock": "none"},
+            "rt": {"exit_cooldown_until": 1800000100.0}
+        }]
+    }"#;
+    let p: Persisted = serde_json::from_str(legacy_json).expect("legacy persisted state loads");
+    assert_eq!(p.blocks.len(), 1);
+    assert!(p.blocks[0].rt.exit_cooldowns.is_empty());
 }
 
 fn warning_events(d: &Daemon) -> Vec<&Event> {
@@ -5610,6 +5947,17 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     // Start a 5-minute manual break: emits break_started with resume time, not block_ended.
     let break_start = T + 60.0;
     let resume_at = break_start + 5.0 * 60.0;
+    assert_eq!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            break_start - EXIT_COOLDOWN_SECONDS,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
     assert!(
         d.handle(
             Request::TakeBreak {
@@ -5643,7 +5991,19 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
     d.events.clear();
 
     // Take another break and let it expire naturally: emits break_started then break_ended.
-    let break2 = end_early + 10.0;
+    let break2_arm = end_early + 10.0;
+    assert_eq!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            break2_arm,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let break2 = break2_arm + EXIT_COOLDOWN_SECONDS;
     assert!(
         d.handle(
             Request::TakeBreak {
@@ -5761,6 +6121,17 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
         .ok
     );
     d.tick(T, 1.0, 1.0);
+    assert_eq!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 60.0 - EXIT_COOLDOWN_SECONDS,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
     assert!(
         d.handle(
             Request::TakeBreak {
@@ -5805,6 +6176,17 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
         .ok
     );
     d.tick(t2, 1.0, 1.0);
+    assert_eq!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            t2 + 60.0 - EXIT_COOLDOWN_SECONDS,
+        )
+        .error_code,
+        Some(ErrorCode::Cooldown)
+    );
     assert!(
         d.handle(Request::TakeBreak { id, minutes: 5 }, t2 + 60.0,)
             .ok
