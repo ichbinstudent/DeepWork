@@ -7,7 +7,7 @@ use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
-use crate::util::{all_apps_but, all_websites_but, plural, short_duration};
+use crate::util::{all_apps_but, all_websites_but, plural, short_duration, usage_quota_label};
 use crate::widgets::ring::{RingColor, RingMode};
 
 /// Tracks the denominator for the hero break countdown ring without requiring
@@ -108,6 +108,9 @@ pub(crate) struct DashboardBlockKey {
     pub can_break: bool,
     pub on_cooldown: bool,
     pub protected: bool,
+    pub usage_metering: bool,
+    pub usage_exhausted: bool,
+    pub usage_label: Option<String>,
 }
 
 impl DashboardBlockKey {
@@ -123,6 +126,9 @@ impl DashboardBlockKey {
             can_break: b.allowance_left >= 60.0,
             on_cooldown: b.break_cooldown_until > now,
             protected: b.protected,
+            usage_metering: b.usage_metering,
+            usage_exhausted: b.usage_exhausted,
+            usage_label: usage_quota_label(b),
         }
     }
 
@@ -137,6 +143,9 @@ impl DashboardBlockKey {
             && self.can_break == (b.allowance_left >= 60.0)
             && self.on_cooldown == (b.break_cooldown_until > now)
             && self.protected == b.protected
+            && self.usage_metering == b.usage_metering
+            && self.usage_exhausted == b.usage_exhausted
+            && self.usage_label == usage_quota_label(b)
     }
 }
 

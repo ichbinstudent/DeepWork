@@ -54,6 +54,13 @@ impl Daemon {
             break_cooldown_until: effective_break_cooldown_until(b, now),
             pomodoro,
             allowance_left: b.allowance_left(now),
+            usage_left: b.usage_left(now),
+            usage_metering: self.active_metered_blocks.contains(&b.id)
+                && b.usage_limit_active()
+                && !b.usage_exhausted(now)
+                && !enforcing
+                && !on_break,
+            usage_exhausted: b.usage_exhausted(now),
             lock_reason: locked.then_some(b.config.lock),
             protected,
             effective_website_count,
@@ -134,6 +141,10 @@ fn active_exit_cooldown_for_window(
         .map(|(&action, &until)| (action, until))
 }
 
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Serialize)]
 pub(super) struct BlockStatusWire<'a> {
     id: &'a str,
@@ -148,12 +159,22 @@ pub(super) struct BlockStatusWire<'a> {
     on_break: bool,
     paused: bool,
     session_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_end: Option<f64>,
     pause_until: f64,
     break_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pomodoro: Option<(bool, f64)>,
     allowance_left: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    usage_left: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usage_metering: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usage_exhausted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lock_reason: Option<LockKind>,
     protected: bool,
     effective_website_count: usize,
@@ -205,6 +226,9 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             break_cooldown_until,
             pomodoro,
             allowance_left,
+            usage_left,
+            usage_metering,
+            usage_exhausted,
             lock_reason,
             protected,
             effective_website_count,
@@ -233,6 +257,9 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             break_cooldown_until,
             pomodoro,
             allowance_left,
+            usage_left,
+            usage_metering,
+            usage_exhausted,
             lock_reason,
             protected,
             effective_website_count,

@@ -567,6 +567,8 @@ fn windows_caps() -> Capabilities {
         freeze: false,
         restart_lock: true,
         hardcore: false,
+        usage_limit_apps: true,
+        usage_limit_websites: false,
     }
 }
 
@@ -581,12 +583,15 @@ fn macos_caps() -> Capabilities {
         firefox_policies: true,
         apps: false,
         app_allowlist: false,
+        window_titles: false,
         encrypted_dns: false,
         https_filter: false,
         tunnels: false,
         freeze: false,
         restart_lock: true,
         hardcore: false,
+        usage_limit_apps: false,
+        usage_limit_websites: false,
     }
 }
 

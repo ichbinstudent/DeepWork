@@ -155,6 +155,21 @@ pub fn today_key_in(ts: f64, zone: &TimeZone) -> String {
         .to_string()
 }
 
+/// `(start, end)` Unix timestamps of the local calendar day containing `ts`
+/// in `zone`, where `end` is the next local midnight.
+pub fn local_day_bounds_in(ts: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+    let d = local_time_in(ts, zone)?;
+    let start = d.start_of_day().ok()?.timestamp().as_second() as f64;
+    let end = d
+        .tomorrow()
+        .ok()?
+        .start_of_day()
+        .ok()?
+        .timestamp()
+        .as_second() as f64;
+    (end > start).then_some((start, end))
+}
+
 fn merged_unrolled_schedule(ranges: &[[u32; 2]]) -> Vec<[f64; 2]> {
     SCHEDULE_COMPILATIONS.set(SCHEDULE_COMPILATIONS.get().wrapping_add(1));
     if ranges.is_empty() {

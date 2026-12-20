@@ -20,7 +20,7 @@ use crate::util::{
     AsyncFocusGuard, badge, block_summary, decorative_icon, decorative_lock_icon, dot,
     focus_listbox, glib_escape, icon_button, icon_button_labeled, live_line, pill, rebuild_listbox,
     row_key, set_control_name, set_row_key, set_visible_with_fallback, text_button,
-    text_button_labeled,
+    text_button_labeled, usage_quota_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
 use crate::window::Ctx;
@@ -224,7 +224,10 @@ fn active_row(
 }
 
 fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
-    let summary = block_summary(&b.config);
+    let mut summary = block_summary(&b.config);
+    if let Some(quota) = usage_quota_label(b) {
+        summary.push_str(&format!(" · {quota}"));
+    }
     let row = adw::ActionRow::builder()
         .title(glib_escape(&b.config.name))
         .subtitle(glib_escape(&summary))
@@ -232,6 +235,10 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
         .build();
     set_row_key(&row, &b.id);
     row.add_prefix(&dot(&b.config.color));
+    if b.usage_metering {
+        let (text, class) = badge(b);
+        row.add_suffix(&pill(text, class));
+    }
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
     }

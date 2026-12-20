@@ -27,8 +27,8 @@ use deepwork_core::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::procs::AppRules;
-use crate::webfilter::BlockMeta;
+use crate::procs::{AppRules, MeterAppRules};
+use crate::webfilter::{BlockMeta, WebRules};
 
 pub(crate) use requests::{encode_ok_wire, take_non_empty_password};
 
@@ -148,6 +148,10 @@ pub struct Plan {
     /// denied by `domains`), ordered by lock priority for browser policies.
     pub allowed_priority: Vec<String>,
     pub apps: AppRules,
+    /// Usage-limited block app rules to observe without terminating.
+    pub meter_apps: MeterAppRules,
+    /// Usage-limited block website rules to observe via the transparent proxy.
+    pub meter_websites: HashMap<String, WebRules>,
     /// Active `(pattern, block_name)` window-title rules to enforce.
     pub window_titles: Vec<(String, String)>,
     pub frozen: bool,
@@ -188,6 +192,10 @@ pub struct Daemon {
     was_hardcore: bool,
     /// Already-emitted advance warnings keyed by `(block_id, kind, target_sec, lead_minutes)`.
     sent_warnings: HashSet<WarningKey>,
+    /// Already-emitted low-quota usage warnings keyed by `(block_id, today_key, lead_minutes)`.
+    sent_usage_warnings: HashSet<(String, String, u32)>,
+    /// Usage-limited blocks with active app or website usage observed on the latest tick.
+    active_metered_blocks: HashSet<String>,
     /// Block id -> rounded `cooldown_unlock_at` timestamp already announced via `cooldown_ready`.
     announced_cooldowns: HashMap<String, i64>,
     cached_plan: Option<Arc<Plan>>,
@@ -334,6 +342,8 @@ impl Daemon {
             was_frozen: false,
             was_hardcore: false,
             sent_warnings: HashSet::new(),
+            sent_usage_warnings: HashSet::new(),
+            active_metered_blocks: HashSet::new(),
             announced_cooldowns: HashMap::new(),
             cached_plan: None,
             plan_dirty: true,
