@@ -329,3 +329,188 @@ fn structural_matches_json_detects_flushed_or_altered_rules() {
         want
     ));
 }
+
+#[test]
+fn matches_json_handles_idle_want() {
+    let c = cfg();
+    let idle = NetWant::default();
+
+    let empty = mock_nft_json(&c, idle);
+    assert!(matches_json(&empty.to_string(), &c, idle));
+
+    let with_our_table =
+        serde_json::json!({"nftables": [{"table": {"family": "inet", "name": TABLE}}]});
+    assert!(!matches_json(&with_our_table.to_string(), &c, idle));
+
+    let with_foreign_tables = serde_json::json!({
+        "nftables": [
+            {"table": {"family": "ip", "name": TABLE}},
+            {"table": {"family": "inet", "name": "other"}}
+        ]
+    });
+    assert!(matches_json(&with_foreign_tables.to_string(), &c, idle));
+}
+
+#[test]
+fn matches_json_handles_zero_uid_min() {
+    let want = NetWant {
+        doh: true,
+        filter: true,
+        tunnels: true,
+    };
+    let zero_uid = Config {
+        uid_min: 0,
+        ..cfg()
+    };
+    let json = mock_nft_json(&zero_uid, want);
+    assert!(matches_json(&json.to_string(), &zero_uid, want));
+
+    // Requiring uid_min > 0 fails when skuid rules are absent.
+    assert!(!matches_json(&json.to_string(), &cfg(), want));
+}
+
+#[test]
+fn matches_json_handles_filter_down_and_ipv4_only() {
+    let want = NetWant {
+        filter: true,
+        ..Default::default()
+    };
+
+    // cfg.filter == None: refuse both IPv4 and IPv6 in `guard`, no `web_redirect`.
+    let down = Config {
+        filter: None,
+        ..cfg()
+    };
+    let down_json = mock_nft_json(&down, want);
+    assert!(matches_json(&down_json.to_string(), &down, want));
+
+    let mut missing_v4_refuse = down_json.clone();
+    missing_v4_refuse["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| {
+            !e.pointer("/rule/expr")
+                .and_then(Value::as_array)
+                .is_some_and(|exprs| {
+                    exprs.iter().any(|x| {
+                        x.pointer("/match/op").and_then(Value::as_str) == Some("!=")
+                            && x.pointer("/match/left/payload/protocol")
+                                .and_then(Value::as_str)
+                                == Some("ip")
+                    })
+                })
+        });
+    assert!(!matches_json(&missing_v4_refuse.to_string(), &down, want));
+
+    let mut stray_redirect = down_json;
+    stray_redirect["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "chain": {
+                "family": "inet",
+                "table": TABLE,
+                "name": "web_redirect",
+                "type": "nat",
+                "hook": "output"
+            }
+        }));
+    assert!(!matches_json(&stray_redirect.to_string(), &down, want));
+
+    // IPv4-only FilterPorts { v6: None, .. }: refuse IPv6 in `guard`, redirect IPv4.
+    let v4_only = Config {
+        filter: Some(FilterPorts {
+            v4: (41443, 41080),
+            v6: None,
+        }),
+        ..cfg()
+    };
+    let v4_json = mock_nft_json(&v4_only, want);
+    assert!(matches_json(&v4_json.to_string(), &v4_only, want));
+
+    let mut missing_v6_refuse = v4_json.clone();
+    missing_v6_refuse["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| {
+            !e.pointer("/rule/expr")
+                .and_then(Value::as_array)
+                .is_some_and(|exprs| {
+                    exprs.iter().any(|x| {
+                        x.pointer("/match/op").and_then(Value::as_str) == Some("!=")
+                            && x.pointer("/match/left/payload/protocol")
+                                .and_then(Value::as_str)
+                                == Some("ip6")
+                    })
+                })
+        });
+    assert!(!matches_json(
+        &missing_v6_refuse.to_string(),
+        &v4_only,
+        want
+    ));
+    assert!(!matches_json(
+        &v4_json.to_string().replace("41080", "59998"),
+        &v4_only,
+        want
+    ));
+}
+
+#[test]
+fn matches_json_ignores_foreign_table_entries() {
+    use serde_json::json;
+
+    let c = cfg();
+    let want = NetWant {
+        doh: true,
+        filter: false,
+        tunnels: true,
+    };
+    let mut mixed = mock_nft_json(&c, want);
+    mixed["nftables"].as_array_mut().unwrap().extend([
+        json!({"table": {"family": "ip", "name": TABLE}}),
+        json!({"table": {"family": "inet", "name": "other"}}),
+        json!({
+            "set": {
+                "family": "inet",
+                "table": "other",
+                "name": "doh4",
+                "elem": []
+            }
+        }),
+        json!({
+            "chain": {
+                "family": "inet",
+                "table": "other",
+                "name": "web_redirect",
+                "type": "nat",
+                "hook": "output"
+            }
+        }),
+        json!({
+            "chain": {
+                "family": "ip",
+                "table": TABLE,
+                "name": "guard",
+                "type": "nat",
+                "hook": "input"
+            }
+        }),
+        json!({
+            "rule": {
+                "family": "ip",
+                "table": TABLE,
+                "chain": "guard",
+                "expr": []
+            }
+        }),
+    ]);
+    // Foreign entries must not override our sets/chains or trigger web_redirect presence failure.
+    assert!(matches_json(&mixed.to_string(), &c, want));
+
+    // Foreign entries alone cannot satisfy `inet deepwork`.
+    let foreign_only = mock_nft_json(&c, want)
+        .to_string()
+        .replace(r#""family":"inet""#, r#""family":"ip""#);
+    assert!(!matches_json(&foreign_only, &c, want));
+}

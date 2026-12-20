@@ -33,7 +33,7 @@ fn apply_does_not_block_on_slow_dns() {
     // `gate` remains closed across `apply`, so returning proves DNS does not block it.
     h.enforcer.apply(&plan);
     assert!(
-        h.enforcer.deferred_hosts.is_some(),
+        h.enforcer.dns_cut.deferred_hosts.is_some(),
         "DNS lookup should still be in-flight while gate is closed"
     );
     // Freeze screen lock must run immediately even while DNS is in-flight.
@@ -84,10 +84,13 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     h.enforcer.apply(&plan);
     h.enforcer.apply(&plan);
     assert!(
-        h.enforcer.deferred_hosts.is_some(),
+        h.enforcer.dns_cut.deferred_hosts.is_some(),
         "in-flight batch should remain deferred while gate is closed"
     );
-    assert_eq!(h.enforcer.resolver.spawned_workers, RESOLVER_WORKERS);
+    assert_eq!(
+        h.enforcer.dns_cut.resolver.spawned_workers,
+        RESOLVER_WORKERS
+    );
 
     // Coalescing defers the entire `/etc/hosts` write until background DNS
     // resolution completes or `hosts_defer_deadline` expires, avoiding two
@@ -110,7 +113,7 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     // Release the gate and drive ticks until background resolution finishes.
     gate.release();
     let poll_start = Instant::now();
-    while h.enforcer.deferred_hosts.is_some() {
+    while h.enforcer.dns_cut.deferred_hosts.is_some() {
         assert!(
             poll_start.elapsed() < Duration::from_secs(5),
             "background resolution did not complete in time"
@@ -184,14 +187,14 @@ fn incremental_partial_draining_and_ip_filtering() {
     let cut_after_wave1 = h.all_cut_ips();
     assert_eq!(cut_after_wave1, BTreeSet::from([fast_ip]));
     assert!(
-        h.enforcer.deferred_hosts.is_some(),
+        h.enforcer.dns_cut.deferred_hosts.is_some(),
         "hosts deferral should remain active while slow.example is in-flight"
     );
 
     // Release wave 2 and verify it is drained incrementally and flushes hosts.
     wave2_gate.release();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while h.enforcer.deferred_hosts.is_some() || !h.all_cut_ips().contains(&slow_ip) {
+    while h.enforcer.dns_cut.deferred_hosts.is_some() || !h.all_cut_ips().contains(&slow_ip) {
         assert!(Instant::now() < deadline, "wave 2 IP was not drained");
         std::thread::sleep(Duration::from_millis(10));
         h.enforcer.apply(&plan);
@@ -316,26 +319,26 @@ fn repeated_submissions_supersede_without_spawning_extra_threads() {
         domains.push(format!("batch{i}.example"));
         let plan = plan_with_domains(&domains);
         h.enforcer.apply(&plan);
-        assert!(h.enforcer.resolver.spawned_workers <= RESOLVER_WORKERS);
+        assert!(h.enforcer.dns_cut.resolver.spawned_workers <= RESOLVER_WORKERS);
     }
 
     domains.push("latest.example".into());
     let final_plan = plan_with_domains(&domains);
     h.enforcer.apply(&final_plan);
-    assert!(h.enforcer.resolver.spawned_workers <= RESOLVER_WORKERS);
+    assert!(h.enforcer.dns_cut.resolver.spawned_workers <= RESOLVER_WORKERS);
 
     let latest_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200));
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !h.all_cut_ips().contains(&latest_ip) || h.enforcer.deferred_hosts.is_some() {
+    while !h.all_cut_ips().contains(&latest_ip) || h.enforcer.dns_cut.deferred_hosts.is_some() {
         assert!(Instant::now() < deadline, "latest batch did not finish");
         std::thread::sleep(Duration::from_millis(10));
         h.enforcer.apply(&final_plan);
     }
 
     assert!(h.hosts_text().contains("0.0.0.0 latest.example"));
-    assert!(h.enforcer.resolver.spawned_workers <= RESOLVER_WORKERS);
+    assert!(h.enforcer.dns_cut.resolver.spawned_workers <= RESOLVER_WORKERS);
 
-    let live_workers = Arc::clone(&h.enforcer.resolver.live_workers);
+    let live_workers = Arc::clone(&h.enforcer.dns_cut.resolver.live_workers);
     assert!(live_workers.load(Ordering::SeqCst) > 0);
     drop(h);
 
@@ -374,7 +377,7 @@ fn unblock_during_active_deferral_cancels_and_updates_hosts_immediately() {
     h.enforcer.apply(&initial);
     gate.release();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while h.enforcer.deferred_hosts.is_some() {
+    while h.enforcer.dns_cut.deferred_hosts.is_some() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
         h.enforcer.apply(&initial);
@@ -385,7 +388,7 @@ fn unblock_during_active_deferral_cancels_and_updates_hosts_immediately() {
     let gate2 = Gate::new();
     let _gate2_guard = gate2.guard();
     let lookup_gate2 = Arc::clone(&gate2);
-    h.enforcer.resolver = Resolver::new(
+    h.enforcer.dns_cut.resolver = Resolver::new(
         Arc::new(move |_| {
             lookup_gate2.wait();
             vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 43))]
@@ -397,13 +400,13 @@ fn unblock_during_active_deferral_cancels_and_updates_hosts_immediately() {
     // Add a new domain: write is deferred while DNS is in-flight.
     h.enforcer
         .apply(&plan_for(&["keep.example", "new.example"], false));
-    assert!(h.enforcer.deferred_hosts.is_some());
+    assert!(h.enforcer.dns_cut.deferred_hosts.is_some());
     assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
 
     // Unblock `keep.example` while deferral is active: must cancel deferral
     // and strip/update `/etc/hosts` immediately on the same tick.
     h.enforcer.apply(&Plan::default());
-    assert!(h.enforcer.deferred_hosts.is_none());
+    assert!(h.enforcer.dns_cut.deferred_hosts.is_none());
     assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
     assert_eq!(fs::read(&h.hosts).unwrap(), original);
 
@@ -435,12 +438,12 @@ fn block_start_with_doh_coalesces_to_single_write() {
 
     // Tick 1: both new domains and block_doh = true; write must be coalesced.
     h.enforcer.apply(&plan);
-    assert!(h.enforcer.deferred_hosts.is_some());
+    assert!(h.enforcer.dns_cut.deferred_hosts.is_some());
     assert_eq!(h.flushes.load(Ordering::SeqCst), 0);
 
     gate.release();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while h.enforcer.deferred_hosts.is_some() {
+    while h.enforcer.dns_cut.deferred_hosts.is_some() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
         h.enforcer.apply(&plan);

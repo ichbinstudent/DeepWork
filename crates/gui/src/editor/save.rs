@@ -14,7 +14,7 @@ use super::blocking_rules::{commit_pending_app, commit_pending_exception, commit
 use super::lock::confirm_hardcore;
 use super::{Editor, group, needs_hardcore_confirm};
 use crate::dialogs;
-use crate::util::{AsyncFocusGuard, FormError};
+use crate::util::{AsyncFocusGuard, FormError, icon_button};
 use crate::window::{ConfirmDiscardFn, DiscardAction};
 
 pub(super) fn build_delete_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
@@ -108,7 +108,62 @@ pub(super) fn build_delete_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     danger
 }
 
-pub(super) fn wire_discard_guard(
+pub(super) fn build_editor_page(
+    ed: &Rc<Editor>,
+    page_box: &gtk::Box,
+    prefs: &adw::PreferencesPage,
+    name: &adw::EntryRow,
+    password_error: FormError,
+    has_password: bool,
+) -> adw::NavigationPage {
+    let is_edit = ed.id.is_some();
+    let save = gtk::Button::builder()
+        .label(if is_edit { "Save" } else { "Create" })
+        .build();
+    save.add_css_class("suggested-action");
+    let header = adw::HeaderBar::new();
+    header.set_show_back_button(false);
+    let back_btn = icon_button("go-previous-symbolic", "Back");
+    header.pack_start(&back_btn);
+    header.pack_end(&save);
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&header);
+    tv.set_content(Some(page_box));
+    let title = if is_edit {
+        ed.draft.borrow().config.name.clone()
+    } else {
+        "New block".into()
+    };
+    let page = adw::NavigationPage::builder()
+        .title(&title)
+        .child(&tv)
+        .can_pop(false)
+        .build();
+    {
+        let ed_cancel = Rc::downgrade(ed);
+        page.connect_hidden(move |_| {
+            if let Some(ed) = ed_cancel.upgrade() {
+                ed.cancel_import();
+                ed.cancel_search_announcements();
+            }
+        });
+    }
+    {
+        let ed_cancel = Rc::downgrade(ed);
+        page.connect_destroy(move |_| {
+            if let Some(ed) = ed_cancel.upgrade() {
+                ed.cancel_import();
+                ed.cancel_search_announcements();
+            }
+        });
+    }
+
+    wire_discard_guard(ed, &page, &back_btn, prefs, name);
+    wire_save_button(ed, &page, &save, password_error, has_password);
+    page
+}
+
+fn wire_discard_guard(
     ed: &Rc<Editor>,
     page: &adw::NavigationPage,
     back_btn: &gtk::Button,
@@ -200,7 +255,7 @@ pub(super) fn wire_discard_guard(
     }
 }
 
-pub(super) fn wire_save_button(
+fn wire_save_button(
     ed: &Rc<Editor>,
     page: &adw::NavigationPage,
     save: &gtk::Button,
