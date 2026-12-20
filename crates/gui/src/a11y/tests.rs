@@ -15,12 +15,15 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert!(tile.has_css_class("stat-tile"));
         assert!(value.has_css_class("stat-value"));
         assert!(value.wraps());
+        assert_eq!(value.wrap_mode(), gtk::pango::WrapMode::WordChar);
         let first = tile
             .first_child()
             .and_downcast::<gtk::Label>()
             .expect("stat tile label child");
         assert_eq!(first.label().as_str(), "FOCUSED TODAY");
         assert!(first.has_css_class("stat-label"));
+        assert!(first.wraps());
+        assert_eq!(first.wrap_mode(), gtk::pango::WrapMode::WordChar);
 
         // stat_tile_with_subtitle
         let (sub_tile, sub_value) = stat_tile_with_subtitle("DAY STREAK", "10m+ daily focus");
@@ -34,6 +37,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(last.label().as_str(), "10m+ daily focus");
         assert!(last.has_css_class("caption"));
         assert!(last.has_css_class("muted-text"));
+        assert_eq!(last.wrap_mode(), gtk::pango::WrapMode::WordChar);
 
         // label_container
         let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -190,7 +194,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     ));
 
     // Ready state: announces once at Medium priority with grace countdown and Extend button.
-    let v_ready1 = describe_exit_cooldown(until, 160.0, true);
+    let v_ready1 = describe_exit_cooldown(until, until + 15.0, true);
     assert_eq!(v_ready1.phase, ExitCooldownPhase::Ready);
     assert_eq!(
         v_ready1.priority,
@@ -198,26 +202,26 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     );
     assert!(v_ready1.can_stop);
     assert!(v_ready1.show_extend);
-    assert!(v_ready1.detail.contains("4m 30s"));
+    assert!(v_ready1.detail.contains("45s"));
     assert!(announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
         v_ready1.phase.state_key(),
         false
     ));
-    let v_ready2 = describe_exit_cooldown(until, 160.25, true);
+    let v_ready2 = describe_exit_cooldown(until, until + 15.25, true);
     assert!(!announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
         v_ready2.phase.state_key(),
         false
     ));
 
-    // Warning state (<= 60s remaining): announces once at High priority.
-    let v_warn = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 45.0, true);
+    // Warning state (<= 15s remaining): announces once at High priority.
+    let v_warn = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 10.0, true);
     assert_eq!(v_warn.phase, ExitCooldownPhase::Warning);
     assert_eq!(v_warn.priority, gtk::AccessibleAnnouncementPriority::High);
     assert!(v_warn.can_stop);
     assert!(v_warn.show_extend);
-    assert!(v_warn.detail.contains("45s"));
+    assert!(v_warn.detail.contains("10s"));
     assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
     assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
 

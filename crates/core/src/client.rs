@@ -6,7 +6,10 @@ use std::sync::Mutex;
 use serde::de::DeserializeOwned;
 
 use crate::model::BlockConfig;
-use crate::protocol::{ErrorCode, Event, Request, Response, Stats, Status, socket_path};
+use crate::protocol::{
+    ErrorCode, Event, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, Request, Response,
+    Stats, Status, socket_path,
+};
 
 #[cfg(unix)]
 type Stream = std::os::unix::net::UnixStream;
@@ -235,6 +238,15 @@ impl Client {
     fn call_response<T: DeserializeOwned + Default>(&self, req: &Request) -> Result<Response<T>> {
         let mut line = serde_json::to_vec(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
         line.push(b'\n');
+        if line.len() > MAX_IPC_FRAME {
+            return Err(ClientError::Refused {
+                message: format!(
+                    "Request exceeds the {} MiB transfer limit",
+                    MAX_IPC_FRAME >> 20
+                ),
+                code: Some(ErrorCode::InvalidInput),
+            });
+        }
 
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut reused = guard.is_some();
@@ -403,6 +415,21 @@ impl Client {
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_unit(&Request::Freeze { minutes })
+    }
+    pub fn export_config(&self, include_stats: bool) -> Result<ExportBundle> {
+        self.call(&Request::ExportConfig { include_stats })
+    }
+    pub fn import_config(
+        &self,
+        bundle: ExportBundle,
+        mode: ImportMode,
+        import_stats: bool,
+    ) -> Result<ImportReport> {
+        self.call(&Request::ImportConfig {
+            bundle,
+            mode,
+            import_stats,
+        })
     }
 }
 

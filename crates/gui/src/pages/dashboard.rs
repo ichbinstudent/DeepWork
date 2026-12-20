@@ -18,7 +18,7 @@ use crate::util::{
     icon_button_labeled, live_line, pill, plural, rebuild_listbox, row_key, set_control_name,
     set_row_key, set_visible_with_fallback, short_duration, text_button, text_button_labeled,
 };
-use crate::widgets::ring::{Ring, RingColor, RingMode};
+use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring, RingColor, RingMode};
 use crate::window::Ctx;
 
 /// Tracks the denominator for the hero break countdown ring without requiring
@@ -336,15 +336,22 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let title = a11y::heading_label("", 1, "hero-title");
     title.set_xalign(0.0);
     title.set_wrap(true);
+    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     let subtitle = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["hero-subtitle"])
         .build();
     info.append(&title);
     info.append(&subtitle);
 
     let create_btn = text_button("Create Your First Block", &["pill", "suggested-action"]);
+    if let Some(lbl) = create_btn.child().and_downcast::<gtk::Label>() {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        lbl.set_justify(gtk::Justification::Center);
+    }
     create_btn.set_halign(gtk::Align::Start);
     create_btn.set_margin_top(14);
     info.append(&create_btn);
@@ -354,6 +361,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         "orientation",
         Some(&gtk::Orientation::Vertical.to_value()),
     );
+    ctx.compact.add_setter(
+        &hero,
+        "orientation",
+        Some(&gtk::Orientation::Vertical.to_value()),
+    );
+    {
+        let ring_apply = ring.clone();
+        ctx.compact.connect_apply(move |_| {
+            ring_apply.set_max_diameter(Some(COMPACT_MAX_DIAMETER));
+        });
+        let ring_unapply = ring.clone();
+        ctx.compact.connect_unapply(move |_| {
+            ring_unapply.set_max_diameter(None);
+        });
+    }
     content.append(&hero);
 
     let starters = StarterSection::new(ctx);

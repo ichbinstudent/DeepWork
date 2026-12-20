@@ -2,12 +2,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use deepwork_core::client::ClientError;
+use deepwork_core::client::{Client, ClientError};
 use deepwork_core::model::{AppMode, EXIT_COOLDOWN_GRACE, LockKind};
-use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
+use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction, UnlockScope};
 use deepwork_core::{format_clock, format_duration, format_time};
 
 use crate::a11y;
@@ -439,7 +440,30 @@ fn explain(ctx: &Rc<Ctx>, heading: &str, body: &str) {
 /// cooldown dialog; session-unlocked blocks confirm via an alert dialog.
 pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
     if block.config.lock == LockKind::None {
-        confirm_stop_with_cooldown(ctx, block);
+        let id = block.id.clone();
+        let name = block.config.name.clone();
+        let id_op = id.clone();
+        let ctx_done = ctx.clone();
+        let name_done = name.clone();
+        confirm_action_with_cooldown(
+            ctx,
+            id,
+            CooldownDialogSpec {
+                action: ExitCooldownAction::Stop,
+                window_title: "Stop block".into(),
+                heading: format!("Stop “{name}”?"),
+                description: "Stopping an active block requires a short cooldown to help you \
+                              stick with your focus session. You can cancel at any time to keep \
+                              it running."
+                    .into(),
+                confirm_label: "Stop Block".into(),
+                ready_detail: "You can now stop the block, or keep it running.".into(),
+                destructive: true,
+                arm_on_open: true,
+            },
+            Arc::new(move |c| c.stop_block(&id_op)),
+            move || ctx_done.toast(&format!("Stopped “{name_done}”")),
+        );
         return;
     }
     let d = adw::AlertDialog::new(
@@ -482,7 +506,7 @@ fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
     }
 }
 
-const EXIT_COOLDOWN_WARNING_SECONDS: f64 = 60.0;
+const EXIT_COOLDOWN_WARNING_SECONDS: f64 = 15.0;
 pub(crate) const EXIT_COOLDOWN_ANNOUNCE_KEY: &str = "exit_cooldown";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -535,10 +559,27 @@ pub(crate) fn exit_cooldown_status_box() -> gtk::Box {
     timer_box
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn describe_exit_cooldown(
     exit_cooldown_until: f64,
     now: f64,
     saw_cooldown: bool,
+) -> ExitCooldownView {
+    describe_exit_cooldown_for(
+        exit_cooldown_until,
+        now,
+        saw_cooldown,
+        "Stop Block",
+        "Ready to stop.",
+    )
+}
+
+fn describe_exit_cooldown_for(
+    exit_cooldown_until: f64,
+    now: f64,
+    saw_cooldown: bool,
+    confirm_label: &str,
+    ready_detail: &str,
 ) -> ExitCooldownView {
     if exit_cooldown_until > now {
         let left = (exit_cooldown_until - now).ceil().max(1.0) as u64;
@@ -554,7 +595,7 @@ pub(crate) fn describe_exit_cooldown(
             can_stop: false,
             show_extend: false,
             announcement: Some(format!(
-                "Exit cooldown started. Wait {wait_text} before stopping."
+                "Exit cooldown started. Wait {wait_text} before confirming."
             )),
             priority: gtk::AccessibleAnnouncementPriority::Medium,
         }
@@ -579,11 +620,11 @@ pub(crate) fn describe_exit_cooldown(
                 ExitCooldownView {
                     phase: ExitCooldownPhase::Warning,
                     countdown: "Ready".to_string(),
-                    detail: format!("Ready to stop. Window expires in {remaining}."),
+                    detail: format!("{ready_detail} Window expires in {remaining}."),
                     can_stop: true,
                     show_extend: true,
                     announcement: Some(format!(
-                        "Ready window expires in {remaining}. Select Stop Block or Extend 5 min."
+                        "Ready window expires in {remaining}. Select {confirm_label} or Extend 1 min."
                     )),
                     priority: gtk::AccessibleAnnouncementPriority::High,
                 }
@@ -591,11 +632,11 @@ pub(crate) fn describe_exit_cooldown(
                 ExitCooldownView {
                     phase: ExitCooldownPhase::Ready,
                     countdown: "Ready".to_string(),
-                    detail: format!("Ready to stop. Window expires in {remaining}."),
+                    detail: format!("{ready_detail} Window expires in {remaining}."),
                     can_stop: true,
                     show_extend: true,
                     announcement: Some(format!(
-                        "Ready to stop. Window expires in {remaining}. You can stop the block or extend by 5 minutes."
+                        "{ready_detail} Window expires in {remaining}. You can select {confirm_label} or extend by 1 minute."
                     )),
                     priority: gtk::AccessibleAnnouncementPriority::Medium,
                 }
@@ -626,23 +667,45 @@ pub(crate) fn describe_exit_cooldown(
     }
 }
 
-/// Confirm stopping an active unlocked (`LockKind::None`) block after the
-/// daemon-enforced exit cooldown expires, allowing the user to cancel and
-/// keep the focus session running.
-fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
-    let id = block.id.clone();
-    let name = block.config.name.clone();
+/// Configuration for [`confirm_action_with_cooldown`].
+pub struct CooldownDialogSpec {
+    pub action: ExitCooldownAction,
+    pub window_title: String,
+    pub heading: String,
+    pub description: String,
+    pub confirm_label: String,
+    pub ready_detail: String,
+    pub destructive: bool,
+    pub arm_on_open: bool,
+}
+
+/// Daemon RPC invoked by [`confirm_action_with_cooldown`] to arm and confirm
+/// the cooldown-gated action.
+pub type CooldownOp = Arc<dyn Fn(&Client) -> Result<(), ClientError> + Send + Sync + 'static>;
+
+/// Confirm a cooldown-gated action on an active unlocked (`LockKind::None`)
+/// block after the daemon-enforced per-action cooldown expires, allowing the
+/// user to cancel and keep the focus session running.
+pub fn confirm_action_with_cooldown(
+    ctx: &Rc<Ctx>,
+    block_id: String,
+    spec: CooldownDialogSpec,
+    op: CooldownOp,
+    on_success: impl Fn() + 'static,
+) {
+    let id = block_id;
+    let action = spec.action;
+    let on_success: Rc<dyn Fn()> = Rc::new(on_success);
+    let confirm_label = Rc::new(spec.confirm_label.clone());
+    let ready_detail = Rc::new(spec.ready_detail);
     let content = vbox(18);
 
-    let heading = a11y::heading_label(&format!("Stop “{name}”?"), 2, "title-4");
+    let heading = a11y::heading_label(&spec.heading, 2, "title-4");
     heading.set_wrap(true);
     content.append(&heading);
 
     let desc = gtk::Label::builder()
-        .label(
-            "Stopping an active block requires a short cooldown to help you stick with your \
-             focus session. You can cancel at any time to keep it running.",
-        )
+        .label(&spec.description)
         .wrap(true)
         .xalign(0.0)
         .build();
@@ -663,7 +726,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&timer_box);
 
     let extend = gtk::Button::builder()
-        .label("Extend 5 min")
+        .label("Extend 1 min")
         .halign(gtk::Align::Center)
         .visible(false)
         .build();
@@ -679,22 +742,27 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let keep = gtk::Button::builder().label("Keep Running").build();
     keep.add_css_class("pill");
     keep.add_css_class("suggested-action");
-    let stop = gtk::Button::builder()
-        .label("Stop Block")
+    let confirm = gtk::Button::builder()
+        .label(&spec.confirm_label)
         .sensitive(false)
         .build();
-    stop.add_css_class("pill");
-    stop.add_css_class("destructive-action");
+    confirm.add_css_class("pill");
+    if spec.destructive {
+        confirm.add_css_class("destructive-action");
+    }
     buttons.append(&keep);
-    buttons.append(&stop);
+    buttons.append(&confirm);
     content.append(&buttons);
 
-    let dialog = dialog_shell("Stop block", 420, &content);
-    let stopped = Rc::new(Cell::new(false));
+    let dialog = dialog_shell(&spec.window_title, 420, &content);
+    let completed = Rc::new(Cell::new(false));
     let canceled = Rc::new(Cell::new(false));
     let in_flight = Rc::new(Cell::new(false));
     let extend_in_flight = Rc::new(Cell::new(false));
-    let saw_cooldown = Rc::new(Cell::new(block.exit_cooldown_until > 0.0));
+    let already_armed = ctx.store.block(&id).is_some_and(|b| {
+        b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == action)
+    });
+    let saw_cooldown = Rc::new(Cell::new(already_armed));
 
     ctx.record_announcement_state(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
@@ -708,22 +776,26 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
             dialog,
             countdown,
             detail,
-            stop,
+            confirm,
             extend,
             in_flight,
             extend_in_flight,
             saw_cooldown,
+            confirm_label,
+            ready_detail,
         ) = (
             ctx.clone(),
             id.clone(),
             dialog.clone(),
             countdown.clone(),
             detail.clone(),
-            stop.clone(),
+            confirm.clone(),
             extend.clone(),
             in_flight.clone(),
             extend_in_flight.clone(),
             saw_cooldown.clone(),
+            confirm_label.clone(),
+            ready_detail.clone(),
         );
         Rc::new(move || {
             let Some(b) = ctx.store.block(&id) else {
@@ -734,15 +806,28 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 dialog.close();
                 return;
             }
-            if b.exit_cooldown_until > 0.0 {
+            let matching_until = if b.exit_cooldown_until > 0.0
+                && b.exit_cooldown_action.is_none_or(|a| a == action)
+            {
+                b.exit_cooldown_until
+            } else {
+                0.0
+            };
+            if matching_until > 0.0 {
                 saw_cooldown.set(true);
             }
             let now = deepwork_core::now();
-            let view = describe_exit_cooldown(b.exit_cooldown_until, now, saw_cooldown.get());
+            let view = describe_exit_cooldown_for(
+                matching_until,
+                now,
+                saw_cooldown.get(),
+                confirm_label.as_str(),
+                ready_detail.as_str(),
+            );
             countdown.set_label(&view.countdown);
             detail.set_label(&view.detail);
             let busy = in_flight.get() || extend_in_flight.get();
-            stop.set_sensitive(view.can_stop && !busy);
+            confirm.set_sensitive(view.can_stop && !busy);
             extend.set_visible(view.show_extend);
             extend.set_sensitive(view.show_extend && !busy);
             ctx.announce_change(
@@ -756,23 +841,23 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
     refresh_ui();
 
-    // Initiate the daemon cooldown if one is not already active.
-    if block.exit_cooldown_until <= 0.0 {
-        let (ctx2, id_rpc, name2, dialog2, stopped2, refresh2) = (
+    // Initiate the daemon cooldown on open when requested and not already armed.
+    if spec.arm_on_open && !already_armed {
+        let (ctx2, dialog2, completed2, refresh2, on_success2, op_rpc) = (
             ctx.clone(),
-            id.clone(),
-            name.clone(),
             dialog.clone(),
-            stopped.clone(),
+            completed.clone(),
             refresh_ui.clone(),
+            on_success.clone(),
+            op.clone(),
         );
         ctx.store.run_and_refresh(
-            move |c| c.stop_block(&id_rpc),
+            move |c| op_rpc(c),
             move |res| match res {
                 Ok(()) => {
-                    stopped2.set(true);
+                    completed2.set(true);
                     dialog2.close();
-                    ctx2.toast(&format!("Stopped “{name2}”"));
+                    on_success2();
                 }
                 Err(ClientError::Refused {
                     code: Some(ErrorCode::Cooldown),
@@ -799,12 +884,12 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
-        let (ctx, id, extend_in_flight, in_flight, stop, keep, refresh_ui) = (
+        let (ctx, id, extend_in_flight, in_flight, confirm, keep, refresh_ui) = (
             ctx.clone(),
             id.clone(),
             extend_in_flight.clone(),
             in_flight.clone(),
-            stop.clone(),
+            confirm.clone(),
             keep.clone(),
             refresh_ui.clone(),
         );
@@ -815,12 +900,12 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let focus_guard = AsyncFocusGuard::capture(btn);
             extend_in_flight.set(true);
             btn.set_sensitive(false);
-            stop.set_sensitive(false);
-            let (ctx2, id_rpc, extend_in_flight2, stop2, keep2, refresh2) = (
+            confirm.set_sensitive(false);
+            let (ctx2, id_rpc, extend_in_flight2, confirm2, keep2, refresh2) = (
                 ctx.clone(),
                 id.clone(),
                 extend_in_flight.clone(),
-                stop.clone(),
+                confirm.clone(),
                 keep.clone(),
                 refresh_ui.clone(),
             );
@@ -835,7 +920,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
                                 ExitCooldownPhase::Ready.state_key(),
                             );
                             ctx2.announce(
-                                "Ready window extended by 5 minutes",
+                                "Ready window extended by 1 minute",
                                 gtk::AccessibleAnnouncementPriority::Medium,
                             );
                             refresh2();
@@ -845,7 +930,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             refresh2();
                         }
                     }
-                    if !focus_guard.restore() && !focus_guard.restore_to(&stop2) {
+                    if !focus_guard.restore() && !focus_guard.restore_to(&confirm2) {
                         focus_guard.restore_to(&keep2);
                     }
                 },
@@ -866,19 +951,17 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
-        let (ctx, id, name, dialog, stopped, in_flight, extend_in_flight, extend, refresh_ui, keep) = (
+        let (ctx, dialog, completed, in_flight, extend_in_flight, extend, refresh_ui, keep) = (
             ctx.clone(),
-            id.clone(),
-            name.clone(),
             dialog.clone(),
-            stopped.clone(),
+            completed.clone(),
             in_flight.clone(),
             extend_in_flight.clone(),
             extend.clone(),
             refresh_ui.clone(),
             keep.clone(),
         );
-        stop.connect_clicked(move |btn| {
+        confirm.connect_clicked(move |btn| {
             if in_flight.get() || extend_in_flight.get() {
                 return;
             }
@@ -886,25 +969,25 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
             in_flight.set(true);
             btn.set_sensitive(false);
             extend.set_sensitive(false);
-            let (ctx2, id_rpc, name2, dialog2, stopped2, in_flight2, refresh2, keep2) = (
+            let (ctx2, dialog2, completed2, in_flight2, refresh2, keep2, on_success2, op_rpc) = (
                 ctx.clone(),
-                id.clone(),
-                name.clone(),
                 dialog.clone(),
-                stopped.clone(),
+                completed.clone(),
                 in_flight.clone(),
                 refresh_ui.clone(),
                 keep.clone(),
+                on_success.clone(),
+                op.clone(),
             );
             ctx.store.run_and_refresh(
-                move |c| c.stop_block(&id_rpc),
+                move |c| op_rpc(c),
                 move |res| {
                     in_flight2.set(false);
                     match res {
                         Ok(()) => {
-                            stopped2.set(true);
+                            completed2.set(true);
                             dialog2.close();
-                            ctx2.toast(&format!("Stopped “{name2}”"));
+                            on_success2();
                         }
                         Err(ClientError::Refused {
                             code: Some(ErrorCode::Cooldown),
@@ -929,11 +1012,11 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
-        let (ctx, id, timer_id, stopped, canceled) = (
+        let (ctx, id, timer_id, completed, canceled) = (
             ctx.clone(),
             id.clone(),
             timer_id.clone(),
-            stopped.clone(),
+            completed.clone(),
             canceled.clone(),
         );
         dialog.connect_closed(move |_| {
@@ -941,7 +1024,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
             if let Some(src) = timer_id.borrow_mut().take() {
                 src.remove();
             }
-            if !stopped.get() && !canceled.get() {
+            if !completed.get() && !canceled.get() {
                 let id = id.clone();
                 ctx.store
                     .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
@@ -1654,7 +1737,13 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let dialog = dialog_shell("Take a break", 420, &content);
     bind_spin_activate(&mins, &go);
     dialog.set_default_widget(Some(&go));
-    let (ctx2, d2, id, mins2) = (ctx.clone(), dialog.clone(), block.id.clone(), mins.clone());
+    let (ctx2, d2, id, name, mins2) = (
+        ctx.clone(),
+        dialog.clone(),
+        block.id.clone(),
+        block.config.name.clone(),
+        mins.clone(),
+    );
     go.connect_clicked(move |btn| {
         let focus_guard = if crate::util::has_focus_within(&mins2) {
             AsyncFocusGuard::capture(&mins2)
@@ -1664,13 +1753,52 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
         btn.set_sensitive(false);
         mins2.set_sensitive(false);
         let m = mins2.value() as u32;
-        let (btn, mins2, d2, id) = (btn.clone(), mins2.clone(), d2.clone(), id.clone());
-        ctx2.act(
-            move |c| c.take_break(&id, m),
-            move |res| {
-                if res.is_some() {
+        let (ctx3, btn, mins2, d2, id_rpc, id_cd, name_cd) = (
+            ctx2.clone(),
+            btn.clone(),
+            mins2.clone(),
+            d2.clone(),
+            id.clone(),
+            id.clone(),
+            name.clone(),
+        );
+        ctx2.store.run_and_refresh(
+            move |c| c.take_break(&id_rpc, m),
+            move |res| match res {
+                Ok(()) => {
                     d2.close();
-                } else {
+                }
+                Err(ClientError::Refused {
+                    code: Some(ErrorCode::Cooldown),
+                    ..
+                }) => {
+                    d2.close();
+                    let id_op = id_cd.clone();
+                    let ctx_done = ctx3.clone();
+                    let name_done = name_cd.clone();
+                    confirm_action_with_cooldown(
+                        &ctx3,
+                        id_cd,
+                        CooldownDialogSpec {
+                            action: ExitCooldownAction::Break,
+                            window_title: "Take a break".into(),
+                            heading: format!("Start a break from “{name_cd}”?"),
+                            description: "Taking a break from an active block requires a short \
+                                          cooldown to help you stick with your focus session. You \
+                                          can cancel at any time to keep it running."
+                                .into(),
+                            confirm_label: "Start Break".into(),
+                            ready_detail:
+                                "You can now start your break, or keep the block running.".into(),
+                            destructive: true,
+                            arm_on_open: false,
+                        },
+                        Arc::new(move |c| c.take_break(&id_op, m)),
+                        move || ctx_done.toast(&format!("Break started for “{name_done}”")),
+                    );
+                }
+                Err(e) => {
+                    ctx3.toast(&crate::util::log_and_format_client_error(&e));
                     btn.set_sensitive(true);
                     mins2.set_sensitive(true);
                     focus_guard.restore();
