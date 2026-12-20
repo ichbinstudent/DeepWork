@@ -104,3 +104,72 @@ fn render_caps_domains_and_keeps_exact_hosts() {
     assert!(rendered.contains("0.0.0.0 dns.google\n"));
     assert!(rendered.contains(":: dns.google\n"));
 }
+
+#[test]
+fn byte_native_helpers_match_string_helpers_and_preserve_non_utf8() {
+    let domains = vec![
+        "reddit.com".to_string(),
+        "www.reddit.com".to_string(),
+        "m.reddit.com".to_string(),
+        "dns.google".to_string(),
+        "example.org".to_string(),
+    ];
+    let exact = ["dns.google", "www.dns.google", "one.one.one.one"];
+    let exact_set: BTreeSet<String> = exact.iter().map(|s| (*s).to_string()).collect();
+
+    assert!(render_section_bytes(&[], &[]).is_empty());
+
+    // Exact byte-for-byte parity with legacy BTreeSet<String> expansion order & dedup.
+    let mut legacy_all = expand(&domains);
+    legacy_all.extend(exact.iter().map(|h| (*h).to_string()));
+    let mut expected = String::new();
+    expected.push_str(BEGIN);
+    expected.push('\n');
+    for host in &legacy_all {
+        expected.push_str("0.0.0.0 ");
+        expected.push_str(host);
+        expected.push_str("\n:: ");
+        expected.push_str(host);
+        expected.push('\n');
+    }
+    expected.push_str(END);
+    expected.push('\n');
+
+    let section_bytes = render_section_bytes(&domains, &exact);
+    assert_eq!(section_bytes, expected.as_bytes());
+    assert_eq!(render_section(&domains, &exact).as_bytes(), section_bytes);
+
+    let latin1 = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9 # Latin-1 \xff\xfe\n";
+    let crlf_with_ws = format!(
+        "127.0.0.1 localhost\r\n\r\n{BEGIN}   \t\r\n0.0.0.0 stale.example\r\n{END}  \r\n10.0.0.9 nas\r\n"
+    );
+
+    for original in [
+        BASE.as_bytes(),
+        latin1.as_slice(),
+        crlf_with_ws.as_bytes(),
+        b"",
+    ] {
+        let text = from_bytes(original);
+        assert_eq!(has_section_bytes(original), has_section(&text));
+        assert_eq!(strip_bytes(original), to_bytes(&strip(&text)));
+
+        let applied_bytes = apply_section_bytes(original, &section_bytes);
+        let applied_legacy = to_bytes(&render(&text, &domains, &exact_set));
+        assert_eq!(applied_bytes, applied_legacy);
+        assert!(has_section_bytes(&applied_bytes));
+
+        // Roundtrip removal keeps every non-managed byte untouched.
+        let stripped_bytes = apply_section_bytes(&applied_bytes, &[]);
+        assert_eq!(
+            stripped_bytes,
+            to_bytes(&apply_section(&from_bytes(&applied_bytes), ""))
+        );
+        assert!(!has_section_bytes(&stripped_bytes));
+    }
+
+    // Confirm raw Latin-1 / invalid UTF-8 bytes survive add -> remove identically.
+    let blocked = apply_section_bytes(latin1, &section_bytes);
+    assert!(blocked.starts_with(latin1));
+    assert_eq!(apply_section_bytes(&blocked, &[]), latin1);
+}
