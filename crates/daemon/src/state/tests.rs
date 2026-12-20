@@ -5872,6 +5872,75 @@ fn website_allowlist_capability_is_enforced() {
 }
 
 #[test]
+fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptions() {
+    let vpn_domain = deepwork_core::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let cases = [
+        // Plain block without exceptions.
+        BlockConfig {
+            websites: vec!["reddit.com".into(), "sub.reddit.com".into()],
+            lists: vec!["social".into()],
+            ..Default::default()
+        },
+        // Block with exact, subdomain, and non-matching exceptions.
+        BlockConfig {
+            websites: vec![
+                "example.com".into(),
+                "a.b.example.com".into(),
+                "notexample.com".into(),
+                "keep.org".into(),
+            ],
+            lists: vec!["social".into()],
+            website_exceptions: vec!["example.com".into(), "instagram.com".into()],
+            ..Default::default()
+        },
+        // Hardcore block with exceptions targeting both HARDCORE_LIST and non-hardcore domains.
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            websites: vec![
+                "example.com".into(),
+                "sub.example.com".into(),
+                format!("sub.{vpn_domain}"),
+            ],
+            lists: vec!["social".into()],
+            website_exceptions: vec![
+                vpn_domain.into(),
+                "example.com".into(),
+                "instagram.com".into(),
+            ],
+            ..Default::default()
+        },
+        // Allowlist mode with filter lists and non-empty website_exceptions (ignored in Allow mode).
+        BlockConfig {
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            lists: vec!["social".into()],
+            website_exceptions: vec!["instagram.com".into()],
+            ..Default::default()
+        },
+        // Hardcore allowlist mode.
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            website_exceptions: vec![vpn_domain.into()],
+            ..Default::default()
+        },
+    ];
+
+    for (idx, cfg) in cases.iter().enumerate() {
+        let mut visited = BTreeSet::new();
+        visit_effective_websites(cfg, |site| {
+            visited.insert(site.to_string());
+        });
+        assert_eq!(
+            visited,
+            cfg.effective_websites(),
+            "case {idx}: visit_effective_websites diverged from BlockConfig::effective_websites"
+        );
+    }
+}
+
+#[test]
 fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
     let (mut d, id) = daemon_with(
         BlockConfig {
