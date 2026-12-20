@@ -349,7 +349,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    open_inner(ctx, None, cfg, None, Some(ctx.current_page()));
+    open_inner(ctx, None, cfg, None, Some(ctx.current_page()), None);
 }
 
 #[cfg(test)]
@@ -384,7 +384,14 @@ fn open_with_draft_and_return(
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
-    open_inner(ctx, existing, original, preserved, return_page);
+    open_inner(
+        ctx,
+        existing,
+        original,
+        preserved,
+        return_page,
+        pending_apps,
+    );
 }
 
 fn open_inner(
@@ -393,6 +400,7 @@ fn open_inner(
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let cfg = preserved
         .as_ref()
