@@ -21,6 +21,7 @@ mod blocks;
 mod breaks;
 mod clock;
 mod config_io;
+mod freeze_schedule;
 mod hardcore;
 mod locks;
 mod plan;

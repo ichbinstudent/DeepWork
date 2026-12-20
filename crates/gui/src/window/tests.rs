@@ -39,6 +39,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         version: deepwork_core::VERSION.into(),
         now: deepwork_core::now(),
         frozen_until: 0.0,
+        freeze_skip_until: 0.0,
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),

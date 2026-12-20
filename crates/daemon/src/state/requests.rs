@@ -169,6 +169,7 @@ impl Daemon {
             Request::TakeBreak { id, minutes } => wrap(self.take_break(&id, minutes, now)),
             Request::EndBreak { id } => wrap(self.end_break(&id, now)),
             Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
+            Request::SkipNextFreeze => wrap(self.skip_next_freeze(now)),
             Request::SetSettings { settings } => wrap(self.set_settings(settings, now)),
             Request::ImportConfig {
                 bundle,

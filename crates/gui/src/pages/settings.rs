@@ -826,7 +826,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let settings = Settings {
                 block_doh: doh.is_active(),
                 https_filter: filter.is_active(),
-                warning_minutes: current.warning_minutes,
+                ..current
             };
             let (ctx2, doh, filter, syncing, in_flight, settings_error, target) = (
                 ctx.clone(),
@@ -893,9 +893,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 .map(|s| s.settings.clone())
                 .unwrap_or_default();
             let settings = Settings {
-                block_doh: current.block_doh,
-                https_filter: current.https_filter,
                 warning_minutes: parsed,
+                ..current
             };
             let focus_guard = AsyncFocusGuard::capture(row);
             warning_in_flight.set(true);

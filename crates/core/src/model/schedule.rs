@@ -188,9 +188,9 @@ impl CompiledSchedule {
         self.window_at_mow(now, minute_of_week_in(now, zone))
     }
 
-    /// Timestamp of the next scheduled window start after (or at, if
-    /// `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
-    pub fn next_start_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<f64> {
+    /// `(start, end)` timestamps of the next scheduled window starting after
+    /// (or at, if `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
+    pub fn next_window_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<(f64, f64)> {
         if self.merged.is_empty() || !mow.is_finite() {
             return None;
         }
@@ -201,7 +201,26 @@ impl CompiledSchedule {
             self.merged.partition_point(|r| r[0] <= pos)
         };
         let w = self.merged.get(idx)?;
-        Some(at + (w[0] - pos) * 60.0)
+        Some((at + (w[0] - pos) * 60.0, at + (w[1] - pos) * 60.0))
+    }
+
+    /// [`Self::next_window_at_mow`] evaluated in `zone`.
+    pub fn next_window_from_in(
+        &self,
+        at: f64,
+        inclusive: bool,
+        zone: &TimeZone,
+    ) -> Option<(f64, f64)> {
+        if self.merged.is_empty() {
+            return None;
+        }
+        self.next_window_at_mow(at, minute_of_week_in(at, zone), inclusive)
+    }
+
+    /// Timestamp of the next scheduled window start after (or at, if
+    /// `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
+    pub fn next_start_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<f64> {
+        self.next_window_at_mow(at, mow, inclusive).map(|(s, _)| s)
     }
 
     /// [`Self::next_start_at_mow`] evaluated in `zone`.

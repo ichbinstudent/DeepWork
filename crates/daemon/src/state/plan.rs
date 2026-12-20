@@ -30,13 +30,26 @@ struct PlanSnapshot {
 }
 
 impl Daemon {
-    pub(super) fn build_plan(&mut self, now: f64, windows: &[Option<(f64, f64)>]) -> Arc<Plan> {
+    pub(super) fn build_plan(
+        &mut self,
+        now: f64,
+        mow: f64,
+        windows: &[Option<(f64, f64)>],
+    ) -> Arc<Plan> {
         let snap = self.collect_plan_snapshot(now, windows);
         self.emit_transitions(now, snap.transitions);
 
         let hardcore_until = self.hardcore_cap(now, snap.hardcore_wanted);
-        let frozen = self.p.frozen_until > now;
-        if self.was_frozen && !frozen {
+        let frozen_until = self.effective_frozen_until_at(now, mow);
+        let frozen = frozen_until > now;
+        if !self.was_frozen && frozen && self.p.frozen_until <= now {
+            self.push_event(
+                now,
+                "frozen",
+                "Scheduled freeze started".into(),
+                "Your computer will stay locked until the scheduled freeze ends.".into(),
+            );
+        } else if self.was_frozen && !frozen {
             self.push_event(
                 now,
                 "thawed",

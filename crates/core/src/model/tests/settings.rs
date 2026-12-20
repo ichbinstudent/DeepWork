@@ -51,3 +51,85 @@ fn warning_minutes_validation_parsing_and_serde() {
     };
     assert!(settings_weakening(&old, &new).is_empty());
 }
+
+#[test]
+fn freeze_schedule_serde_defaults_and_validation() {
+    // Legacy JSON without freeze schedule fields defaults to empty + disabled.
+    let legacy: Settings = serde_json::from_str(r#"{"block_doh":true}"#).unwrap();
+    assert!(legacy.freeze_schedule.is_empty());
+    assert!(!legacy.freeze_schedule_enabled);
+
+    // Valid overnight bedtime schedule (23:00-07:00 every night, 8h windows, 16h gaps).
+    let mut bedtime = Vec::new();
+    for d in 0..7 {
+        bedtime.push([d * 1440 + 23 * 60, (d + 1) * 1440]);
+        bedtime.push([d * 1440, d * 1440 + 7 * 60]);
+    }
+    let normalized = validate_freeze_schedule(&bedtime).unwrap();
+    assert!(!normalized.is_empty());
+
+    // Exact 12-hour window with 30-minute gap is valid.
+    assert!(validate_freeze_schedule(&[[0, 720], [750, 1470]]).is_ok());
+
+    // Continuous window > 12 hours is rejected.
+    assert!(validate_freeze_schedule(&[[0, 721]]).is_err());
+
+    // Wrap-around continuous window > 12 hours (Sun 18:00 -> Mon 07:00 = 13h) is rejected.
+    assert!(validate_freeze_schedule(&[[0, 420], [WEEK_MINUTES - 360, WEEK_MINUTES]]).is_err());
+
+    // Wrap-around continuous window == 12 hours (Sun 18:00 -> Mon 06:00) is allowed.
+    assert!(validate_freeze_schedule(&[[0, 360], [WEEK_MINUTES - 360, WEEK_MINUTES]]).is_ok());
+
+    // Full-week lockout is rejected.
+    assert!(validate_freeze_schedule(&[[0, WEEK_MINUTES]]).is_err());
+
+    // Gap < 30 minutes between consecutive windows is rejected.
+    assert!(validate_freeze_schedule(&[[60, 120], [140, 200]]).is_err());
+
+    // Wrap-around gap < 30 minutes is rejected.
+    assert!(
+        validate_freeze_schedule(&[[10, 120], [WEEK_MINUTES - 120, WEEK_MINUTES - 10]]).is_err()
+    );
+}
+
+#[test]
+fn freeze_schedule_weakening_rules() {
+    let old = Settings {
+        freeze_schedule_enabled: true,
+        freeze_schedule: vec![[60, 120]],
+        ..Settings::default()
+    };
+    // Disabling an enabled freeze schedule is weakening.
+    let disabled = Settings {
+        freeze_schedule_enabled: false,
+        ..old.clone()
+    };
+    assert!(!freeze_schedule_weakening(&old, &disabled).is_empty());
+
+    // Shrinking or clearing an enabled freeze schedule is weakening.
+    let shrunk = Settings {
+        freeze_schedule: vec![[60, 90]],
+        ..old.clone()
+    };
+    assert!(!freeze_schedule_weakening(&old, &shrunk).is_empty());
+
+    // Expanding an enabled freeze schedule is NOT weakening.
+    let expanded = Settings {
+        freeze_schedule: vec![[60, 180]],
+        ..old.clone()
+    };
+    assert!(freeze_schedule_weakening(&old, &expanded).is_empty());
+
+    // When disabled, changing the schedule is NOT weakening.
+    let old_off = Settings {
+        freeze_schedule_enabled: false,
+        freeze_schedule: vec![[60, 120]],
+        ..Settings::default()
+    };
+    let cleared = Settings {
+        freeze_schedule_enabled: false,
+        freeze_schedule: vec![],
+        ..old_off.clone()
+    };
+    assert!(freeze_schedule_weakening(&old_off, &cleared).is_empty());
+}

@@ -1251,3 +1251,42 @@ fn run_break_and_end_break_in_process() {
         },
     );
 }
+
+#[test]
+fn freeze_schedule_subcommands_parse_and_validate() {
+    assert_eq!(parse_freeze_cmd(&["show"]), Ok(FreezeCmd::Show));
+    assert_eq!(parse_freeze_cmd(&["enable"]), Ok(FreezeCmd::Enable));
+    assert_eq!(parse_freeze_cmd(&["disable"]), Ok(FreezeCmd::Disable));
+    assert_eq!(parse_freeze_cmd(&["clear"]), Ok(FreezeCmd::Clear));
+    assert_eq!(parse_freeze_cmd(&["skip"]), Ok(FreezeCmd::Skip));
+    assert_eq!(
+        parse_freeze_cmd(&["--yes", "30"]),
+        Ok(FreezeCmd::Now {
+            minutes: 30,
+            yes: true
+        })
+    );
+
+    // Overnight bedtime schedule on weekdays wraps onto the next day.
+    let set_cmd = parse_freeze_cmd(&["set", "--enable", "mon-fri:23:00-07:00"]).unwrap();
+    match set_cmd {
+        FreezeCmd::Set { ranges, enable } => {
+            assert!(enable);
+            assert!(!ranges.is_empty());
+            // Mon 23:00-24:00 -> [1380, 1440], Tue 00:00-07:00 -> [1440, 1860], merged as [1380, 1860].
+            assert!(ranges.contains(&[1380, 1860]), "got: {ranges:?}");
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // Invalid >12h window rejected at parse time.
+    assert!(parse_freeze_cmd(&["set", "mon:08:00-21:00"]).is_err());
+    // Invalid <30m gap rejected at parse time.
+    assert!(parse_freeze_cmd(&["set", "mon:08:00-10:00", "mon:10:15-12:00"]).is_err());
+    // Missing specs rejected.
+    assert!(parse_freeze_cmd(&["set"]).is_err());
+    // Extra args on simple subcommands rejected.
+    assert!(parse_freeze_cmd(&["skip", "extra"]).is_err());
+    assert!(USAGE.contains("freeze show"));
+    assert!(USAGE.contains("freeze skip"));
+}

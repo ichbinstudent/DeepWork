@@ -107,7 +107,15 @@ impl Daemon {
                 config_changed = true;
             }
         }
+        let active_scheduled_freeze_rem = jump.real_now_mow.and_then(|mow| {
+            self.scheduled_freeze_window_at(real_now, mow)
+                .map(|(_, end)| end - real_now)
+                .filter(|&rem| rem > 0.0)
+        });
         self.shift_daemon_timers_for_clock_jump(real_now, skew);
+        if let Some(remaining) = active_scheduled_freeze_rem {
+            self.p.frozen_until = self.p.frozen_until.max(now + remaining);
+        }
         self.runtime_dirty = true;
         if config_changed {
             self.config_dirty = true;
@@ -145,6 +153,7 @@ impl Daemon {
             }
         }
         shift(&mut self.p.frozen_until);
+        shift(&mut self.p.freeze_skip_until);
         // How long hardcore mode has been on stays the same.
         for t in [&mut self.p.hardcore_since, &mut self.p.hardcore_last] {
             if *t != 0.0 {
@@ -235,11 +244,17 @@ impl Daemon {
                 }
             }
         }
+        if let Some((_, end)) = self.scheduled_freeze_window_at(now, old_mow)
+            && end > now
+        {
+            self.p.frozen_until = self.p.frozen_until.max(end);
+            kept = true;
+        }
         if kept || carried {
             self.runtime_dirty = true;
         }
         self.sent_warnings
-            .retain(|k| k.kind != WarningKind::Schedule);
+            .retain(|k| !matches!(k.kind, WarningKind::Schedule | WarningKind::FreezeStarting));
         self.plan_dirty = true;
         if kept {
             self.push_event(
