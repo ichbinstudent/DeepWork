@@ -42,6 +42,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),
+        browser_policies: Default::default(),
         hardcore: HardcoreStatus::default(),
         capabilities: Capabilities::all("Linux"),
         config_version,
@@ -515,7 +516,7 @@ fn status_with_hardcore(now: f64, until: f64) -> Status {
 }
 
 #[test]
-fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
+fn windows_hides_freeze_keeps_settings_visible_and_falls_back_to_focus() {
     let caps = windows_caps();
     let s = status_with_hardcore(1000.0, 0.0);
 
@@ -523,10 +524,10 @@ fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
     assert!(page_visible("blocks", &caps, Some(&s)));
     assert!(page_visible("stats", &caps, Some(&s)));
     assert!(!page_visible("freeze", &caps, Some(&s)));
-    assert!(!page_visible("settings", &caps, Some(&s)));
+    assert!(page_visible("settings", &caps, Some(&s)));
 
     assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
-    assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "focus");
+    assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
     assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "blocks");
     assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
 }

@@ -10,6 +10,7 @@ use super::{CountingStore, FlakyStore, plan_for};
 
 const ENFORCER_TEST_CHROMIUM: &[crate::browser::ChromiumFlavor] =
     &[crate::browser::ChromiumFlavor {
+        name: "Chrome",
         dir: "/etc/opt/chrome/policies/managed",
         markers: &[],
     }];
@@ -114,6 +115,16 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(enforcer.policies.policies_dirty);
+    let err_status = enforcer.browser_policy_status();
+    assert!(
+        err_status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("injected policy I/O error")),
+        "expected captured policy write error, got {:?}",
+        err_status.error
+    );
+    assert!(err_status.firefox_restart_required);
     assert!(
         fs::read_to_string(&chrome_file)
             .unwrap()
@@ -129,6 +140,9 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(!enforcer.policies.policies_dirty);
+    let ok_status = enforcer.browser_policy_status();
+    assert!(ok_status.error.is_none());
+    assert!(ok_status.firefox_restart_required);
 
     // Tick 3: Steady state within 5s interval — does not invoke Policies::apply.
     enforcer.apply(&plan);
