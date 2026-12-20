@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
-use deepwork_core::model::{AppMode, LockKind};
+use deepwork_core::model::{AppMode, EXIT_COOLDOWN_GRACE, LockKind};
 use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
 use deepwork_core::{format_clock, format_duration, format_time};
 
@@ -16,7 +16,8 @@ use crate::announce::{
 };
 use crate::apps::{self, AppEntry};
 use crate::util::{
-    FormError, WrapToggleGroup, decorative_icon, set_accessible_name, set_described_by,
+    FormError, WrapToggleGroup, decorative_gicon, decorative_icon, set_accessible_name,
+    set_described_by,
 };
 use crate::window::Ctx;
 
@@ -44,24 +45,27 @@ fn vbox(spacing: i32) -> gtk::Box {
         .build()
 }
 
-fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button) {
-    fn walk(w: &gtk::Widget, btn: &gtk::Button) {
-        let mut child = w.first_child();
-        while let Some(c) = child {
-            if let Ok(text) = c.clone().downcast::<gtk::Text>() {
-                let btn = btn.clone();
-                text.connect_activate(move |_| {
-                    if btn.is_sensitive() {
-                        btn.emit_clicked();
-                    }
-                });
-            } else {
-                walk(&c, btn);
-            }
-            child = c.next_sibling();
+fn for_each_text_descendant(root: &gtk::Widget, f: &mut impl FnMut(gtk::Text)) {
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Ok(text) = c.clone().downcast::<gtk::Text>() {
+            f(text);
+        } else {
+            for_each_text_descendant(&c, f);
         }
+        child = c.next_sibling();
     }
-    walk(spin.upcast_ref(), default_btn);
+}
+
+fn bind_spin_activate(spin: &adw::SpinRow, default_btn: &gtk::Button) {
+    for_each_text_descendant(spin.upcast_ref(), &mut |text| {
+        let btn = default_btn.clone();
+        text.connect_activate(move |_| {
+            if btn.is_sensitive() {
+                btn.emit_clicked();
+            }
+        });
+    });
 }
 
 fn big_button(label: &str, class: &str) -> gtk::Button {
@@ -196,7 +200,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             lock.description()
         })
         .build();
-    lock_row.add_prefix(&gtk::Image::from_icon_name(if lock == LockKind::None {
+    lock_row.add_prefix(&decorative_icon(if lock == LockKind::None {
         "changes-allow-symbolic"
     } else {
         "changes-prevent-symbolic"
@@ -468,6 +472,150 @@ fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
     }
 }
 
+const EXIT_COOLDOWN_WARNING_SECONDS: f64 = 60.0;
+pub(crate) const EXIT_COOLDOWN_ANNOUNCE_KEY: &str = "exit_cooldown";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitCooldownPhase {
+    Starting,
+    Counting,
+    Ready,
+    Warning,
+    Expired,
+}
+
+impl ExitCooldownPhase {
+    pub(crate) fn state_key(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Counting => "counting",
+            Self::Ready => "ready",
+            Self::Warning => "warning",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+pub(crate) struct ExitCooldownView {
+    pub(crate) phase: ExitCooldownPhase,
+    pub(crate) countdown: String,
+    pub(crate) detail: String,
+    pub(crate) can_stop: bool,
+    pub(crate) show_extend: bool,
+    pub(crate) announcement: Option<String>,
+    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+}
+
+pub(crate) fn format_grace_remaining(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 && rem > 0 {
+        format!("{mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+pub(crate) fn exit_cooldown_status_box() -> gtk::Box {
+    let timer_box = a11y::status_region(4, "Exit cooldown status");
+    timer_box.set_orientation(gtk::Orientation::Vertical);
+    timer_box.set_halign(gtk::Align::Center);
+    timer_box
+}
+
+pub(crate) fn describe_exit_cooldown(
+    exit_cooldown_until: f64,
+    now: f64,
+    saw_cooldown: bool,
+) -> ExitCooldownView {
+    if exit_cooldown_until > now {
+        let left = (exit_cooldown_until - now).ceil().max(1.0) as u64;
+        let wait_text = if left == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{left} seconds")
+        };
+        ExitCooldownView {
+            phase: ExitCooldownPhase::Counting,
+            countdown: format!("{left}s"),
+            detail: format!("Wait {wait_text} before confirming"),
+            can_stop: false,
+            show_extend: false,
+            announcement: Some(format!(
+                "Exit cooldown started. Wait {wait_text} before stopping."
+            )),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        }
+    } else if exit_cooldown_until > 0.0 {
+        let grace_left = exit_cooldown_until + EXIT_COOLDOWN_GRACE - now;
+        if grace_left <= 0.0 {
+            ExitCooldownView {
+                phase: ExitCooldownPhase::Expired,
+                countdown: "Expired".to_string(),
+                detail: "Ready window expired. A new 30-second cooldown is required.".to_string(),
+                can_stop: false,
+                show_extend: false,
+                announcement: Some(
+                    "Ready window expired. A new 30-second cooldown is required.".to_string(),
+                ),
+                priority: gtk::AccessibleAnnouncementPriority::High,
+            }
+        } else {
+            let secs = grace_left.ceil().max(1.0) as u64;
+            let remaining = format_grace_remaining(secs);
+            if grace_left <= EXIT_COOLDOWN_WARNING_SECONDS {
+                ExitCooldownView {
+                    phase: ExitCooldownPhase::Warning,
+                    countdown: "Ready".to_string(),
+                    detail: format!("Ready to stop. Window expires in {remaining}."),
+                    can_stop: true,
+                    show_extend: true,
+                    announcement: Some(format!(
+                        "Ready window expires in {remaining}. Select Stop Block or Extend 5 min."
+                    )),
+                    priority: gtk::AccessibleAnnouncementPriority::High,
+                }
+            } else {
+                ExitCooldownView {
+                    phase: ExitCooldownPhase::Ready,
+                    countdown: "Ready".to_string(),
+                    detail: format!("Ready to stop. Window expires in {remaining}."),
+                    can_stop: true,
+                    show_extend: true,
+                    announcement: Some(format!(
+                        "Ready to stop. Window expires in {remaining}. You can stop the block or extend by 5 minutes."
+                    )),
+                    priority: gtk::AccessibleAnnouncementPriority::Medium,
+                }
+            }
+        }
+    } else if saw_cooldown {
+        ExitCooldownView {
+            phase: ExitCooldownPhase::Expired,
+            countdown: "Expired".to_string(),
+            detail: "Ready window expired. A new 30-second cooldown is required.".to_string(),
+            can_stop: false,
+            show_extend: false,
+            announcement: Some(
+                "Ready window expired. A new 30-second cooldown is required.".to_string(),
+            ),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+        }
+    } else {
+        ExitCooldownView {
+            phase: ExitCooldownPhase::Starting,
+            countdown: "Starting…".to_string(),
+            detail: "Starting exit cooldown…".to_string(),
+            can_stop: false,
+            show_extend: false,
+            announcement: None,
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        }
+    }
+}
+
 /// Confirm stopping an active unlocked (`LockKind::None`) block after the
 /// daemon-enforced exit cooldown expires, allowing the user to cancel and
 /// keep the focus session running.
@@ -499,14 +647,18 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
         .wrap(true)
         .css_classes(["muted-text"])
         .build();
-    let timer_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .halign(gtk::Align::Center)
-        .build();
+    let timer_box = exit_cooldown_status_box();
     timer_box.append(&countdown);
     timer_box.append(&detail);
     content.append(&timer_box);
+
+    let extend = gtk::Button::builder()
+        .label("Extend 5 min")
+        .halign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    extend.add_css_class("pill");
+    content.append(&extend);
 
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -531,16 +683,37 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let stopped = Rc::new(Cell::new(false));
     let canceled = Rc::new(Cell::new(false));
     let in_flight = Rc::new(Cell::new(false));
+    let extend_in_flight = Rc::new(Cell::new(false));
+    let saw_cooldown = Rc::new(Cell::new(block.exit_cooldown_until > 0.0));
+
+    ctx.record_announcement_state(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        ExitCooldownPhase::Starting.state_key(),
+    );
 
     let refresh_ui: Rc<dyn Fn()> = {
-        let (ctx, id, dialog, countdown, detail, stop, in_flight) = (
+        let (
+            ctx,
+            id,
+            dialog,
+            countdown,
+            detail,
+            stop,
+            extend,
+            in_flight,
+            extend_in_flight,
+            saw_cooldown,
+        ) = (
             ctx.clone(),
             id.clone(),
             dialog.clone(),
             countdown.clone(),
             detail.clone(),
             stop.clone(),
+            extend.clone(),
             in_flight.clone(),
+            extend_in_flight.clone(),
+            saw_cooldown.clone(),
         );
         Rc::new(move || {
             let Some(b) = ctx.store.block(&id) else {
@@ -551,28 +724,23 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 dialog.close();
                 return;
             }
-            let now = deepwork_core::now();
-            if b.exit_cooldown_until > now {
-                let left = (b.exit_cooldown_until - now).ceil().max(1.0) as u64;
-                countdown.set_label(&format!("{left}s"));
-                detail.set_label(&format!(
-                    "Wait {} before confirming",
-                    if left == 1 {
-                        "1 second".to_string()
-                    } else {
-                        format!("{left} seconds")
-                    }
-                ));
-                stop.set_sensitive(false);
-            } else if b.exit_cooldown_until > 0.0 {
-                countdown.set_label("Ready");
-                detail.set_label("You can now stop the block, or keep it running.");
-                stop.set_sensitive(!in_flight.get());
-            } else {
-                countdown.set_label("Starting…");
-                detail.set_label("Starting exit cooldown…");
-                stop.set_sensitive(false);
+            if b.exit_cooldown_until > 0.0 {
+                saw_cooldown.set(true);
             }
+            let now = deepwork_core::now();
+            let view = describe_exit_cooldown(b.exit_cooldown_until, now, saw_cooldown.get());
+            countdown.set_label(&view.countdown);
+            detail.set_label(&view.detail);
+            let busy = in_flight.get() || extend_in_flight.get();
+            stop.set_sensitive(view.can_stop && !busy);
+            extend.set_visible(view.show_extend);
+            extend.set_sensitive(view.show_extend && !busy);
+            ctx.announce_change(
+                EXIT_COOLDOWN_ANNOUNCE_KEY,
+                view.phase.state_key(),
+                view.announcement.as_deref(),
+                view.priority,
+            );
         })
     };
 
@@ -621,6 +789,54 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
+        let (ctx, id, extend_in_flight, in_flight, stop, refresh_ui) = (
+            ctx.clone(),
+            id.clone(),
+            extend_in_flight.clone(),
+            in_flight.clone(),
+            stop.clone(),
+            refresh_ui.clone(),
+        );
+        extend.connect_clicked(move |btn| {
+            if in_flight.get() || extend_in_flight.get() {
+                return;
+            }
+            extend_in_flight.set(true);
+            btn.set_sensitive(false);
+            stop.set_sensitive(false);
+            let (ctx2, id_rpc, extend_in_flight2, refresh2) = (
+                ctx.clone(),
+                id.clone(),
+                extend_in_flight.clone(),
+                refresh_ui.clone(),
+            );
+            ctx.store.run_and_refresh(
+                move |c| c.extend_exit(&id_rpc),
+                move |res| {
+                    extend_in_flight2.set(false);
+                    match res {
+                        Ok(()) => {
+                            ctx2.record_announcement_state(
+                                EXIT_COOLDOWN_ANNOUNCE_KEY,
+                                ExitCooldownPhase::Ready.state_key(),
+                            );
+                            ctx2.announce(
+                                "Ready window extended by 5 minutes",
+                                gtk::AccessibleAnnouncementPriority::Medium,
+                            );
+                            refresh2();
+                        }
+                        Err(e) => {
+                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
+                            refresh2();
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    {
         let (ctx, id, dialog, canceled) =
             (ctx.clone(), id.clone(), dialog.clone(), canceled.clone());
         keep.connect_clicked(move |_| {
@@ -633,21 +849,24 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
-        let (ctx, id, name, dialog, stopped, in_flight, refresh_ui) = (
+        let (ctx, id, name, dialog, stopped, in_flight, extend_in_flight, extend, refresh_ui) = (
             ctx.clone(),
             id.clone(),
             name.clone(),
             dialog.clone(),
             stopped.clone(),
             in_flight.clone(),
+            extend_in_flight.clone(),
+            extend.clone(),
             refresh_ui.clone(),
         );
         stop.connect_clicked(move |btn| {
-            if in_flight.get() {
+            if in_flight.get() || extend_in_flight.get() {
                 return;
             }
             in_flight.set(true);
             btn.set_sensitive(false);
+            extend.set_sensitive(false);
             let (ctx2, id_rpc, name2, dialog2, stopped2, in_flight2, refresh2) = (
                 ctx.clone(),
                 id.clone(),
@@ -692,6 +911,7 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
             canceled.clone(),
         );
         dialog.connect_closed(move |_| {
+            ctx.clear_announcement_state(EXIT_COOLDOWN_ANNOUNCE_KEY);
             if let Some(src) = timer_id.borrow_mut().take() {
                 src.remove();
             }
@@ -709,19 +929,13 @@ fn confirm_stop_with_cooldown(ctx: &Rc<Ctx>, block: &BlockStatus) {
 
 /// Find the `GtkText` inside an entry so we can intercept pastes.
 fn block_paste(entry: &impl IsA<gtk::Widget>, on_paste: Rc<dyn Fn()>) {
-    let mut child = entry.first_child();
-    while let Some(c) = child {
-        if let Ok(text) = c.clone().downcast::<gtk::Text>() {
-            let on_paste = on_paste.clone();
-            text.connect_paste_clipboard(move |t| {
-                t.stop_signal_emission_by_name("paste-clipboard");
-                on_paste();
-            });
-        } else {
-            block_paste(&c, on_paste.clone());
-        }
-        child = c.next_sibling();
-    }
+    for_each_text_descendant(entry.upcast_ref(), &mut |text| {
+        let on_paste = on_paste.clone();
+        text.connect_paste_clipboard(move |t| {
+            t.stop_signal_emission_by_name("paste-clipboard");
+            on_paste();
+        });
+    });
 }
 
 pub fn unlock(ctx: &Rc<Ctx>, block: &BlockStatus) {
@@ -773,29 +987,69 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
     }
 }
 
+struct UnlockSubmit {
+    ctx: Rc<Ctx>,
+    dialog: adw::Dialog,
+    input: gtk::Widget,
+    error: FormError,
+    go: gtk::Button,
+    id: String,
+    name: String,
+    scope: UnlockScope,
+    in_flight: Rc<Cell<bool>>,
+    then: Rc<dyn Fn()>,
+}
+
+impl UnlockSubmit {
+    fn run(&self, response: String, on_error: impl FnOnce(String) + 'static) {
+        if self.in_flight.get() {
+            return;
+        }
+        self.in_flight.set(true);
+        self.go.set_sensitive(false);
+        self.input.set_sensitive(false);
+        let (ctx, dialog, error, id, name, scope, in_flight, then) = (
+            self.ctx.clone(),
+            self.dialog.clone(),
+            self.error.clone(),
+            self.id.clone(),
+            self.name.clone(),
+            self.scope,
+            self.in_flight.clone(),
+            self.then.clone(),
+        );
+        self.ctx.store.run_and_refresh(
+            move |c| c.unlock(&id, &response, scope),
+            move |res| match res {
+                Ok(_) => {
+                    in_flight.set(false);
+                    error.clear();
+                    dialog.close();
+                    then();
+                    after_unlock(&ctx, scope, &name);
+                }
+                Err(e) => {
+                    let err_msg = crate::util::log_and_format_client_error(&e);
+                    error.set(&err_msg);
+                    on_error(err_msg);
+                }
+            },
+        );
+    }
+
+    fn finish_error(&self) {
+        self.in_flight.set(false);
+        self.input.set_sensitive(true);
+    }
+}
+
 fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
     let stack = gtk::Stack::builder()
         .hhomogeneous(false)
         .vhomogeneous(false)
         .build();
 
-    let loading_box = vbox(12);
-    loading_box.set_halign(gtk::Align::Center);
-    loading_box.set_valign(gtk::Align::Center);
-    loading_box.append(
-        &adw::Spinner::builder()
-            .width_request(28)
-            .height_request(28)
-            .halign(gtk::Align::Center)
-            .build(),
-    );
-    loading_box.append(
-        &gtk::Label::builder()
-            .label("Loading challenge…")
-            .css_classes(["muted-text"])
-            .build(),
-    );
-    stack.add_named(&loading_box, Some("loading"));
+    stack.add_named(&loading_view("Loading challenge…"), Some("loading"));
 
     let content = vbox(14);
     let instruction = gtk::Label::builder()
@@ -807,7 +1061,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     let shown = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::Char)
-        .selectable(false)
+        .selectable(true)
         .xalign(0.0)
         .css_classes(["challenge"])
         .build();
@@ -839,7 +1093,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
         .css_classes(["muted-text", "numeric", "caption"])
         .build();
     content.append(&progress);
-    set_described_by(&entry, &[&instruction, &progress]);
+    set_described_by(&entry, &[&instruction, &shown, &progress]);
     let go = big_button("Unlock", "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
@@ -919,122 +1173,71 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                     go.set_sensitive(!in_flight.get() && text.as_str() == challenge.as_str());
                 });
             }
-            let submit = {
-                let (
-                    ctx,
-                    dialog,
-                    shown,
-                    entry,
-                    entry_error,
-                    progress,
-                    go,
-                    id,
-                    name,
-                    current_challenge,
-                    last,
-                    guard,
-                    in_flight,
-                ) = (
-                    ctx2.clone(),
-                    dialog.clone(),
+            let submitter = Rc::new(UnlockSubmit {
+                ctx: ctx2.clone(),
+                dialog: dialog.clone(),
+                input: entry.clone().upcast(),
+                error: entry_error.clone(),
+                go: go.clone(),
+                id: id.clone(),
+                name: name.clone(),
+                scope,
+                in_flight,
+                then: then.clone(),
+            });
+            let submit: Rc<dyn Fn()> = {
+                let (submitter, shown, entry, progress, current_challenge, last, guard) = (
+                    submitter,
                     shown.clone(),
                     entry.clone(),
-                    entry_error.clone(),
                     progress.clone(),
-                    go.clone(),
-                    id.clone(),
-                    name.clone(),
                     current_challenge.clone(),
                     last.clone(),
                     guard.clone(),
-                    in_flight.clone(),
                 );
-                move || {
-                    if in_flight.get() {
-                        return;
-                    }
-                    in_flight.set(true);
-                    go.set_sensitive(false);
-                    entry.set_sensitive(false);
+                Rc::new(move || {
                     let response = entry.text().to_string();
-                    let (
-                        ctx2,
-                        dialog,
-                        shown,
-                        entry,
-                        entry_error,
-                        progress,
-                        go,
-                        id_rpc,
-                        id_refresh,
-                        name,
-                        current_challenge,
-                        last,
-                        guard,
-                        in_flight,
-                        then,
-                    ) = (
-                        ctx.clone(),
-                        dialog.clone(),
+                    let (submitter2, shown, entry, progress, current_challenge, last, guard) = (
+                        submitter.clone(),
                         shown.clone(),
                         entry.clone(),
-                        entry_error.clone(),
                         progress.clone(),
-                        go.clone(),
-                        id.clone(),
-                        id.clone(),
-                        name.clone(),
                         current_challenge.clone(),
                         last.clone(),
                         guard.clone(),
-                        in_flight.clone(),
-                        then.clone(),
                     );
-                    ctx.store.run_and_refresh(
-                        move |c| c.unlock(&id_rpc, &response, scope),
-                        move |res| match res {
-                            Ok(_) => {
-                                in_flight.set(false);
-                                entry_error.clear();
-                                dialog.close();
-                                then();
-                                after_unlock(&ctx2, scope, &name);
-                            }
-                            Err(e) => {
-                                let err_msg = crate::util::log_and_format_client_error(&e);
-                                entry_error.set(&err_msg);
-                                ctx2.store.run_and_refresh(
-                                    move |c| c.unlock_challenge(&id_refresh, scope),
-                                    move |refresh_res| {
-                                        in_flight.set(false);
-                                        if let Ok(next_challenge) = refresh_res {
-                                            *current_challenge.borrow_mut() =
-                                                next_challenge.clone();
-                                            shown.set_label(&next_challenge);
-                                            guard.set(true);
-                                            last.borrow_mut().clear();
-                                            entry.set_text("");
-                                            guard.set(false);
-                                            progress.set_label(&format!(
-                                                "0 / {} correct",
-                                                next_challenge.chars().count()
-                                            ));
-                                            go.set_sensitive(false);
-                                        } else {
-                                            go.set_sensitive(
-                                                entry.text().as_str()
-                                                    == current_challenge.borrow().as_str(),
-                                            );
-                                        }
-                                        entry.set_sensitive(true);
-                                        entry_error.set(&err_msg);
-                                        entry.grab_focus();
-                                    },
-                                );
-                            }
-                        },
-                    );
-                }
+                    submitter.run(response, move |err_msg| {
+                        let ctx = submitter2.ctx.clone();
+                        let id_refresh = submitter2.id.clone();
+                        let scope = submitter2.scope;
+                        ctx.store.run_and_refresh(
+                            move |c| c.unlock_challenge(&id_refresh, scope),
+                            move |refresh_res| {
+                                if let Ok(next_challenge) = refresh_res {
+                                    *current_challenge.borrow_mut() = next_challenge.clone();
+                                    shown.set_label(&next_challenge);
+                                    guard.set(true);
+                                    last.borrow_mut().clear();
+                                    entry.set_text("");
+                                    guard.set(false);
+                                    progress.set_label(&format!(
+                                        "0 / {} correct",
+                                        next_challenge.chars().count()
+                                    ));
+                                    submitter2.go.set_sensitive(false);
+                                } else {
+                                    submitter2.go.set_sensitive(
+                                        entry.text().as_str()
+                                            == current_challenge.borrow().as_str(),
+                                    );
+                                }
+                                submitter2.finish_error();
+                                submitter2.error.set(&err_msg);
+                                entry.grab_focus();
+                            },
+                        );
+                    });
+                })
             };
             {
                 let submit = submit.clone();
@@ -1076,58 +1279,29 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
     let go = big_button("Unlock", "destructive-action");
     content.append(&go);
     let dialog = dialog_shell("Unlock", 420, &content);
-    let in_flight = Rc::new(Cell::new(false));
-    let submit = {
-        let (ctx, dialog, pw, pw_error, go, id, name, in_flight) = (
-            ctx.clone(),
-            dialog.clone(),
-            pw.clone(),
-            pw_error.clone(),
-            go.clone(),
-            block.id.clone(),
-            block.config.name.clone(),
-            in_flight.clone(),
-        );
-        move || {
-            if in_flight.get() {
-                return;
-            }
-            in_flight.set(true);
-            go.set_sensitive(false);
-            pw.set_sensitive(false);
+    let submitter = Rc::new(UnlockSubmit {
+        ctx: ctx.clone(),
+        dialog: dialog.clone(),
+        input: pw.clone().upcast(),
+        error: pw_error,
+        go: go.clone(),
+        id: block.id.clone(),
+        name: block.config.name.clone(),
+        scope,
+        in_flight: Rc::new(Cell::new(false)),
+        then,
+    });
+    let submit: Rc<dyn Fn()> = {
+        let (submitter, pw) = (submitter, pw.clone());
+        Rc::new(move || {
             let text = pw.text().to_string();
-            let (ctx2, dialog, pw, pw_error, go, id_rpc, name, in_flight, then) = (
-                ctx.clone(),
-                dialog.clone(),
-                pw.clone(),
-                pw_error.clone(),
-                go.clone(),
-                id.clone(),
-                name.clone(),
-                in_flight.clone(),
-                then.clone(),
-            );
-            ctx.store.run_and_refresh(
-                move |c| c.unlock(&id_rpc, &text, scope),
-                move |res| {
-                    in_flight.set(false);
-                    match res {
-                        Ok(_) => {
-                            pw_error.clear();
-                            dialog.close();
-                            then();
-                            after_unlock(&ctx2, scope, &name);
-                        }
-                        Err(e) => {
-                            pw.set_sensitive(true);
-                            go.set_sensitive(true);
-                            pw_error.set(&crate::util::log_and_format_client_error(&e));
-                            pw.grab_focus();
-                        }
-                    }
-                },
-            );
-        }
+            let (submitter2, pw) = (submitter.clone(), pw.clone());
+            submitter.run(text, move |_| {
+                submitter2.finish_error();
+                submitter2.go.set_sensitive(true);
+                pw.grab_focus();
+            });
+        })
     };
     {
         let submit = submit.clone();
@@ -1500,12 +1674,11 @@ fn app_list(
             .subtitle(subtitle)
             .activatable(compatible)
             .build();
-        let img = match &e.icon {
-            Some(icon) => gtk::Image::from_gicon(icon),
-            None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-        };
-        img.set_pixel_size(32);
-        row.add_prefix(&img);
+        row.add_prefix(&decorative_gicon(
+            e.icon().as_ref(),
+            "application-x-executable-symbolic",
+            32,
+        ));
         if compatible {
             row.add_suffix(&decorative_icon("list-add-symbolic"));
             let (e, f) = (e.clone(), on_pick.clone());
@@ -1559,16 +1732,15 @@ fn app_list(
 }
 
 fn loading_view(label: &str) -> gtk::Widget {
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
+    let content = vbox(12);
+    content.set_halign(gtk::Align::Center);
+    content.set_valign(gtk::Align::Center);
+    content.set_vexpand(true);
+    let spinner = adw::Spinner::builder()
+        .width_request(32)
+        .height_request(32)
         .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .vexpand(true)
         .build();
-    let spinner = adw::Spinner::new();
-    spinner.set_width_request(32);
-    spinner.set_height_request(32);
     content.append(&spinner);
     content.append(
         &gtk::Label::builder()
@@ -1577,6 +1749,19 @@ fn loading_view(label: &str) -> gtk::Widget {
             .build(),
     );
     content.upcast()
+}
+
+fn populate_app_bin(
+    bin: &adw::Bin,
+    names: &Rc<RefCell<Option<Rc<Vec<String>>>>>,
+    entries: &[AppEntry],
+    mode: AppMode,
+    pick: Rc<dyn Fn(&AppEntry)>,
+    search: &gtk::SearchEntry,
+) {
+    let haystacks = app_haystacks(entries, mode);
+    *names.borrow_mut() = Some(haystacks.clone());
+    bin.set_child(Some(&app_list(entries, haystacks, mode, pick, search)));
 }
 
 fn glib_escape(s: &str) -> String {
@@ -1649,98 +1834,51 @@ pub fn choose_app(
         }
     };
 
+    let installed_cached = !installed.is_empty() || apps::is_installed_cached();
+    let installed_bin = adw::Bin::builder().vexpand(true).build();
+    if installed_cached {
+        populate_app_bin(
+            &installed_bin,
+            &installed_names,
+            installed,
+            mode,
+            pick.clone(),
+            &search,
+        );
+    } else {
+        installed_bin.set_child(Some(&loading_view("Loading installed apps…")));
+    }
     let running_bin = adw::Bin::builder()
         .vexpand(true)
         .child(&loading_view("Loading running apps…"))
         .build();
+    stack.add_titled_with_icon(
+        &installed_bin,
+        Some("installed"),
+        "Installed",
+        "view-app-grid-symbolic",
+    );
+    stack.add_titled_with_icon(
+        &running_bin,
+        Some("running"),
+        "Running",
+        "media-playback-start-symbolic",
+    );
 
-    if !installed.is_empty() || apps::is_installed_cached() {
-        let installed_haystacks = app_haystacks(installed, mode);
-        *installed_names.borrow_mut() = Some(installed_haystacks.clone());
-        stack.add_titled_with_icon(
-            &app_list(installed, installed_haystacks, mode, pick.clone(), &search),
-            Some("installed"),
-            "Installed",
-            "view-app-grid-symbolic",
-        );
-        stack.add_titled_with_icon(
-            &running_bin,
-            Some("running"),
-            "Running",
-            "media-playback-start-symbolic",
-        );
-
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(apps::scan_running());
-        });
-        let installed_owned = installed.to_vec();
-        let dialog_weak = dialog.downgrade();
-        let running_weak = running_bin.downgrade();
-        let search_weak = search.downgrade();
-        let stack_weak = stack.downgrade();
-        let running_names = running_names.clone();
-        let schedule_announce = schedule_announce.clone();
-        gtk::glib::spawn_future_local(async move {
-            let Ok(scanned) = rx.recv().await else {
-                return;
-            };
-            if dialog_weak.upgrade().is_none() {
-                return;
-            }
-            let (Some(running_bin), Some(search)) = (running_weak.upgrade(), search_weak.upgrade())
-            else {
-                return;
-            };
-            let running = apps::resolve_running(scanned, &installed_owned);
-            let running_haystacks = app_haystacks(&running, mode);
-            *running_names.borrow_mut() = Some(running_haystacks.clone());
-            running_bin.set_child(Some(&app_list(
-                &running,
-                running_haystacks,
-                mode,
-                pick,
-                &search,
-            )));
-            if !search.text().is_empty()
-                && stack_weak
-                    .upgrade()
-                    .and_then(|s| s.visible_child_name())
-                    .as_deref()
-                    == Some("running")
-            {
-                schedule_announce();
-            }
-        });
-    } else {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
         // Picker opened before startup preloading finished: load both off the UI thread.
-        let installed_bin = adw::Bin::builder()
-            .vexpand(true)
-            .child(&loading_view("Loading installed apps…"))
-            .build();
-        stack.add_titled_with_icon(
-            &installed_bin,
-            Some("installed"),
-            "Installed",
-            "view-app-grid-symbolic",
-        );
-        stack.add_titled_with_icon(
-            &running_bin,
-            Some("running"),
-            "Running",
-            "media-playback-start-symbolic",
-        );
-
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let installed = apps::scan_installed();
-            let running = apps::scan_running();
-            let _ = tx.send_blocking((installed, running));
-        });
+        let scanned_installed = (!installed_cached).then(apps::scan_installed);
+        let scanned_running = apps::scan_running();
+        let _ = tx.send_blocking((scanned_installed, scanned_running));
+    });
+    {
+        let cached_installed = installed_cached.then(|| installed.to_vec());
         let dialog_weak = dialog.downgrade();
         let installed_weak = installed_bin.downgrade();
         let running_weak = running_bin.downgrade();
         let search_weak = search.downgrade();
+        let stack_weak = stack.downgrade();
         let installed_names = installed_names.clone();
         let running_names = running_names.clone();
         let schedule_announce = schedule_announce.clone();
@@ -1751,34 +1889,45 @@ pub fn choose_app(
             if dialog_weak.upgrade().is_none() {
                 return;
             }
-            let (Some(installed_bin), Some(running_bin), Some(search)) = (
-                installed_weak.upgrade(),
-                running_weak.upgrade(),
-                search_weak.upgrade(),
-            ) else {
+            let (Some(running_bin), Some(search)) = (running_weak.upgrade(), search_weak.upgrade())
+            else {
                 return;
             };
-            let resolved_installed = apps::resolve_installed(scanned_installed);
-            let installed_haystacks = app_haystacks(&resolved_installed, mode);
-            *installed_names.borrow_mut() = Some(installed_haystacks.clone());
-            installed_bin.set_child(Some(&app_list(
-                &resolved_installed,
-                installed_haystacks,
-                mode,
-                pick.clone(),
-                &search,
-            )));
+            let resolved_installed = match scanned_installed {
+                Some(scanned) => {
+                    let Some(installed_bin) = installed_weak.upgrade() else {
+                        return;
+                    };
+                    let resolved = apps::resolve_installed(scanned);
+                    populate_app_bin(
+                        &installed_bin,
+                        &installed_names,
+                        &resolved,
+                        mode,
+                        pick.clone(),
+                        &search,
+                    );
+                    resolved
+                }
+                None => cached_installed.unwrap_or_default(),
+            };
             let resolved_running = apps::resolve_running(scanned_running, &resolved_installed);
-            let running_haystacks = app_haystacks(&resolved_running, mode);
-            *running_names.borrow_mut() = Some(running_haystacks.clone());
-            running_bin.set_child(Some(&app_list(
+            populate_app_bin(
+                &running_bin,
+                &running_names,
                 &resolved_running,
-                running_haystacks,
                 mode,
                 pick,
                 &search,
-            )));
-            if !search.text().is_empty() {
+            );
+            if !search.text().is_empty()
+                && (!installed_cached
+                    || stack_weak
+                        .upgrade()
+                        .and_then(|s| s.visible_child_name())
+                        .as_deref()
+                        == Some("running"))
+            {
                 schedule_announce();
             }
         });
@@ -1904,15 +2053,8 @@ pub fn choose_lists(
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    let tv = adw::ToolbarView::new();
-    tv.add_top_bar(&adw::HeaderBar::new());
-    tv.set_content(Some(&scroller));
-    let dialog = adw::Dialog::builder()
-        .title("Filter lists")
-        .content_width(560)
-        .content_height(680)
-        .child(&tv)
-        .build();
+    let dialog = dialog_shell("Filter lists", 560, &scroller);
+    dialog.set_content_height(680);
     dialog.present(Some(&ctx.window));
 }
 

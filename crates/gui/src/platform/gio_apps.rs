@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use adw::prelude::*;
 use gtk::gio;
 
-use crate::apps::AppEntry;
+use crate::apps::{AppEntry, LazyIcon};
 
 /// A `Send`-safe installed app record that can be cached across threads
-/// and turned into an [`AppEntry`] (with a [`gio::Icon`]) on the UI thread.
+/// and turned into an [`AppEntry`] (with a lazily constructed [`gio::Icon`]) on
+/// the UI thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedApp {
     pub name: String,
@@ -24,8 +25,9 @@ impl CachedApp {
             name: self.name.clone(),
             icon: self
                 .icon
-                .as_deref()
-                .and_then(|s| gio::Icon::for_string(s).ok()),
+                .clone()
+                .map(LazyIcon::from_gio_string)
+                .unwrap_or_else(LazyIcon::none),
             rules: self.rules.clone(),
             allow_path: self.allow_path.clone(),
             detail: self.detail.clone(),
