@@ -663,9 +663,12 @@ impl Daemon {
         }
 
         plan.priority = plan.domains.iter().cloned().collect();
-        // Stable: the rest stays in alphabetical order.
-        plan.priority
-            .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+        if !self.p.lock_order.is_empty() {
+            // Stable: the rest stays in alphabetical order.
+            plan.priority.sort_by_cached_key(|site| {
+                self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
+            });
+        }
         if !plan.allow_domains.is_empty() {
             let candidates: BTreeSet<String> = plan
                 .allow_domains
@@ -682,8 +685,11 @@ impl Daemon {
                             .all(|allow| set_matches_domain(allow, site))
                 })
                 .collect();
-            plan.allowed_priority
-                .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+            if !self.p.lock_order.is_empty() {
+                plan.allowed_priority.sort_by_cached_key(|site| {
+                    self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
+                });
+            }
         }
         plan.hardcore_until = hardcore_until;
         plan.frozen = frozen;
