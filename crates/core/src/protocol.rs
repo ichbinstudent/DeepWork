@@ -61,6 +61,9 @@ pub enum Request {
     CancelExit {
         id: String,
     },
+    ExtendExit {
+        id: String,
+    },
     UnlockChallenge {
         id: String,
         #[serde(default)]

@@ -160,6 +160,84 @@ fn editor_returns_to_originating_page_and_preserves_across_unlock() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-apps", "Focus", false, false);
+        block.config.apps = vec!["org.mozilla.firefox".into()];
+        block.config.lists = vec!["social".into()];
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        let (tx, rx) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, Some(&block), rx);
+
+        // Before background discovery completes, the app row shows the raw rule name.
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let row = find_row_by_key(page.upcast_ref(), "org.mozilla.firefox")
+            .and_then(|r| r.downcast::<adw::ActionRow>().ok())
+            .expect("app action row");
+        assert_eq!(row.title().as_str(), "org.mozilla.firefox");
+
+        // Deliver the background scan snapshot and pump the GLib main context.
+        let snapshot = vec![
+            crate::platform::gio_apps::CachedApp {
+                name: "Firefox".into(),
+                icon: Some("application-x-executable".into()),
+                rules: vec!["org.mozilla.firefox".into(), "firefox".into()],
+                allow_path: None,
+                detail: "org.mozilla.firefox, firefox".into(),
+            },
+            crate::platform::gio_apps::CachedApp {
+                name: "Tokodon (Custom)".into(),
+                icon: None,
+                rules: vec!["org.kde.tokodon".into(), "tokodon".into()],
+                allow_path: None,
+                detail: "org.kde.tokodon, tokodon".into(),
+            },
+        ];
+        tx.send_blocking(snapshot.clone()).unwrap();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.iteration(false) {}
+
+        // Open editor rows now show the resolved friendly name and filter list app name.
+        let updated_row = find_row_by_key(page.upcast_ref(), "org.mozilla.firefox")
+            .and_then(|r| r.downcast::<adw::ActionRow>().ok())
+            .expect("updated app action row");
+        assert_eq!(updated_row.title().as_str(), "Firefox");
+        assert_eq!(
+            updated_row.subtitle().as_deref(),
+            Some("org.mozilla.firefox")
+        );
+
+        let mut list_has_custom_name = false;
+        walk_widgets(page.upcast_ref(), &mut |w| {
+            if let Some(action_row) = w.downcast_ref::<adw::ActionRow>()
+                && action_row.title().as_str() == "Applications"
+                && action_row
+                    .subtitle()
+                    .is_some_and(|s| s.contains("Tokodon (Custom)"))
+            {
+                list_has_custom_name = true;
+            }
+        });
+        assert!(
+            list_has_custom_name,
+            "filter list Applications row should update with resolved installed app name"
+        );
+
+        assert!(ctx.blocks_nav.pop());
+
+        // Closing the editor before the worker finishes causes no warnings or panics.
+        let (tx2, rx2) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, Some(&block), rx2);
+        assert!(ctx.blocks_nav.pop());
+        while main_ctx.iteration(false) {}
+        tx2.send_blocking(snapshot).unwrap();
+        while main_ctx.iteration(false) {}
+    });
+}
+
 #[test]
 fn blocks_page_renders_start_and_add_time_and_updates_when_active_changes() {
     run_on_gtk_thread(|| {

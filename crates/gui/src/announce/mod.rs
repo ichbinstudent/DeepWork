@@ -39,6 +39,11 @@ impl Announcer {
     pub fn record(&mut self, key: &'static str, state: &str) {
         self.seen.insert(key, state.to_string());
     }
+
+    /// Clear any recorded state for `key` so a reopened view announces fresh transitions.
+    pub fn clear(&mut self, key: &'static str) {
+        self.seen.remove(key);
+    }
 }
 
 /// Count how many pre-lowercased haystacks match `query` (case-insensitive).

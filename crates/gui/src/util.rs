@@ -515,7 +515,7 @@ pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
         .accessible_role(gtk::AccessibleRole::Presentation)
         .tooltip_text(format!("Lock: {}", lock.label()))
         .build();
-    img.add_css_class("dim-label");
+    img.add_css_class("dimmed");
     img
 }
 

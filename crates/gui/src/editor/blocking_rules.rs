@@ -312,7 +312,7 @@ fn import_sites(ed: &Rc<Editor>) {
     );
 }
 
-fn render_apps(ed: &Rc<Editor>) {
+pub(super) fn render_apps(ed: &Rc<Editor>) {
     let (list, mode) = {
         let draft = ed.draft.borrow();
         (draft.config.apps.clone(), draft.config.app_mode)
@@ -370,7 +370,7 @@ fn render_apps(ed: &Rc<Editor>) {
         |apps_box| {
             apps_box.set_visible(!list.is_empty());
             for rule in list.iter().rev() {
-                let (name, icon) = apps::describe_rule(rule, &ed.installed);
+                let (name, icon) = apps::describe_rule(rule, &ed.installed.borrow());
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&name).as_str())
                     .build();
@@ -592,8 +592,14 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
             let mode = ed.draft.borrow().config.app_mode;
+            if ed.installed.borrow().is_empty()
+                && let Some(cached) = apps::cached_installed()
+            {
+                *ed.installed.borrow_mut() = apps::resolve_installed(cached);
+            }
             let ed2 = ed.clone();
-            dialogs::choose_app(&ed.ctx, &ed.installed, mode, move |entry| {
+            let installed = ed.installed.borrow();
+            dialogs::choose_app(&ed.ctx, &installed, mode, move |entry| {
                 let result = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                     match &entry.allow_path {
                         Some(path) => ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path)),

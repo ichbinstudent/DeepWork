@@ -73,5 +73,104 @@ fn semantic_widget_helpers_expose_expected_roles() {
         let radio = radio_toggle(&swatch, "blue");
         assert_eq!(radio.accessible_role(), gtk::AccessibleRole::Radio);
         assert_eq!(radio.tooltip_text().as_deref(), Some("blue"));
+
+        // exit cooldown status region
+        let cooldown_box = crate::dialogs::exit_cooldown_status_box();
+        assert_eq!(cooldown_box.accessible_role(), gtk::AccessibleRole::Status);
+        assert_eq!(cooldown_box.orientation(), gtk::Orientation::Vertical);
+        assert_eq!(cooldown_box.halign(), gtk::Align::Center);
     });
+}
+
+#[test]
+fn exit_cooldown_phase_transitions_announce_once_per_state() {
+    use crate::announce::Announcer;
+    use crate::dialogs::{
+        EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown,
+        format_grace_remaining,
+    };
+    use deepwork_core::model::EXIT_COOLDOWN_GRACE;
+
+    assert_eq!(format_grace_remaining(270), "4m 30s");
+    assert_eq!(format_grace_remaining(300), "5m");
+    assert_eq!(format_grace_remaining(45), "45s");
+
+    let mut announcer = Announcer::new();
+    announcer.record(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        ExitCooldownPhase::Starting.state_key(),
+    );
+
+    // Starting state stays silent.
+    let v_start = describe_exit_cooldown(0.0, 100.0, false);
+    assert_eq!(v_start.phase, ExitCooldownPhase::Starting);
+    assert!(!v_start.can_stop);
+    assert!(!v_start.show_extend);
+    assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_start.phase.state_key(), false));
+
+    // Cooldown starts: announces once at Medium priority, repeated 250ms ticks stay silent.
+    let until = 130.0;
+    let v_count1 = describe_exit_cooldown(until, 100.25, true);
+    assert_eq!(v_count1.phase, ExitCooldownPhase::Counting);
+    assert_eq!(
+        v_count1.priority,
+        gtk::AccessibleAnnouncementPriority::Medium
+    );
+    assert!(!v_count1.can_stop);
+    assert!(!v_count1.show_extend);
+    assert!(v_count1.announcement.is_some());
+    assert!(announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_count1.phase.state_key(),
+        false
+    ));
+
+    let v_count2 = describe_exit_cooldown(until, 100.50, true);
+    assert_eq!(v_count2.phase, ExitCooldownPhase::Counting);
+    assert!(!announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_count2.phase.state_key(),
+        false
+    ));
+
+    // Ready state: announces once at Medium priority with grace countdown and Extend button.
+    let v_ready1 = describe_exit_cooldown(until, 160.0, true);
+    assert_eq!(v_ready1.phase, ExitCooldownPhase::Ready);
+    assert_eq!(
+        v_ready1.priority,
+        gtk::AccessibleAnnouncementPriority::Medium
+    );
+    assert!(v_ready1.can_stop);
+    assert!(v_ready1.show_extend);
+    assert!(v_ready1.detail.contains("4m 30s"));
+    assert!(announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_ready1.phase.state_key(),
+        false
+    ));
+    let v_ready2 = describe_exit_cooldown(until, 160.25, true);
+    assert!(!announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_ready2.phase.state_key(),
+        false
+    ));
+
+    // Warning state (<= 60s remaining): announces once at High priority.
+    let v_warn = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 45.0, true);
+    assert_eq!(v_warn.phase, ExitCooldownPhase::Warning);
+    assert_eq!(v_warn.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert!(v_warn.can_stop);
+    assert!(v_warn.show_extend);
+    assert!(v_warn.detail.contains("45s"));
+    assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
+    assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
+
+    // Expired state (past grace or reset to 0.0 after cooldown started): High priority, hides Extend, disables Stop.
+    let v_exp = describe_exit_cooldown(0.0, until + EXIT_COOLDOWN_GRACE + 1.0, true);
+    assert_eq!(v_exp.phase, ExitCooldownPhase::Expired);
+    assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert!(!v_exp.can_stop);
+    assert!(!v_exp.show_extend);
+    assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+    assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
 }
