@@ -2818,6 +2818,192 @@ fn status_omits_configs_only_when_known_version_matches() {
 }
 
 #[test]
+fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    // 1. Strict block with websites, apps, and break allowance -> active undo grace,
+    //    session/settings lock, lock_reason, effective counts, and break cooldown.
+    let strict_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Strict".into(),
+                    websites: vec!["reddit.com".into(), "x.com".into()],
+                    apps: vec!["steam".into()],
+                    lock: LockKind::Strict,
+                    allowance_minutes: 15,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: strict_id.clone(),
+                minutes: 2,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::EndBreak {
+                id: strict_id.clone(),
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+
+    // 2. Cooldown-locked block with an active claim window -> cooldown_unlock_at
+    //    and cooldown_claim_until populated.
+    let cooldown_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Cooldown".into(),
+                    websites: vec!["youtube.com".into()],
+                    lock: LockKind::Cooldown,
+                    cooldown_minutes: 5,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: cooldown_id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::RequestCooldownUnlock {
+                id: cooldown_id.clone(),
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+
+    // 3. Unlocked block with pending exit cooldown -> exit_cooldown_until populated.
+    let exit_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "ExitCooldown".into(),
+                    websites: vec!["news.ycombinator.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: exit_id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    // First stop triggers the exit cooldown instead of stopping immediately.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: exit_id }, T + 2.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+
+    // At T + 3.0: strict block still in undo grace & break cooldown, cooldown block
+    // has pending cooldown_unlock_at, unlocked block has active exit_cooldown_until.
+    let check_pending = T + 3.0;
+    let wire_pending = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        check_pending,
+    );
+    let resp_pending: Response<Status> = serde_json::from_slice(&wire_pending).unwrap();
+    assert!(resp_pending.ok);
+    let expected_pending = d.status(check_pending);
+    assert_eq!(resp_pending.data, expected_pending);
+
+    let strict = &resp_pending.data.blocks[0];
+    assert!(strict.undo_grace_until > check_pending);
+    assert!(strict.break_cooldown_until > check_pending);
+    assert_eq!(strict.effective_website_count, 2);
+    assert_eq!(strict.effective_app_count, 1);
+
+    let cooldown = &resp_pending.data.blocks[1];
+    assert!(cooldown.locked);
+    assert!(cooldown.session_locked);
+    assert!(cooldown.settings_locked);
+    assert_eq!(cooldown.lock_reason, Some(LockKind::Cooldown));
+    assert!(cooldown.cooldown_unlock_at > check_pending);
+    assert_eq!(cooldown.cooldown_claim_until, 0.0);
+
+    let exit = &resp_pending.data.blocks[2];
+    assert!(!exit.locked);
+    assert!(exit.exit_cooldown_until > check_pending);
+    assert_eq!(exit.exit_cooldown_action, Some(ExitCooldownAction::Stop));
+
+    // After the undo grace window and 5-minute cooldown elapse, the strict block is
+    // locked and the cooldown block exposes both cooldown_unlock_at and cooldown_claim_until.
+    let check_claim = T + 2.0 + 5.0 * 60.0 + 1.0;
+    let wire_claim = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        check_claim,
+    );
+    let resp_claim: Response<Status> = serde_json::from_slice(&wire_claim).unwrap();
+    assert!(resp_claim.ok);
+    assert_eq!(resp_claim.data, d.status(check_claim));
+    let strict_after = &resp_claim.data.blocks[0];
+    assert!(strict_after.locked);
+    assert!(strict_after.session_locked);
+    assert!(strict_after.settings_locked);
+    assert_eq!(strict_after.lock_reason, Some(LockKind::Strict));
+    assert_eq!(strict_after.undo_grace_until, 0.0);
+    assert!(resp_claim.data.blocks[1].cooldown_unlock_at > 0.0);
+    assert!(resp_claim.data.blocks[1].cooldown_claim_until > check_claim);
+}
+
+#[test]
 fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     let mut d = Daemon::new(
         Persisted::default(),

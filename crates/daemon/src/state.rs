@@ -1302,14 +1302,13 @@ impl Daemon {
 
     // ------------------------------------------------------------------ status
 
-    #[cfg(test)]
-    pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
-        let mow = minute_of_week_in(now, &current_zone());
-        self.block_status_at(b, now, mow)
-    }
-
-    #[cfg(test)]
-    fn block_status_at(&self, b: &Block, now: f64, mow: f64) -> BlockStatus {
+    fn block_status_wire<'a>(
+        &'a self,
+        b: &'a Block,
+        now: f64,
+        mow: f64,
+        omit_config: bool,
+    ) -> BlockStatusWire<'a> {
         let window = self.block_window_at(b, now, mow);
         let in_window = window.is_some();
         let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
@@ -1322,9 +1321,9 @@ impl Daemon {
         let enforcing = in_window && !on_break;
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
         let exit_cooldown = active_exit_cooldown_for_window(b, now, in_window);
-        BlockStatus {
-            id: b.id.clone(),
-            config: b.config.clone(),
+        BlockStatusWire {
+            id: &b.id,
+            config: (!omit_config).then_some(&b.config),
             has_password: !b.password_hash.is_empty(),
             active: in_window,
             enforcing,
@@ -1366,29 +1365,14 @@ impl Daemon {
     }
 
     #[cfg(test)]
-    pub fn status(&self, now: f64) -> Status {
+    pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
         let mow = minute_of_week_in(now, &current_zone());
-        Status {
-            version: deepwork_core::VERSION.into(),
-            now,
-            frozen_until: if self.p.frozen_until > now {
-                self.p.frozen_until
-            } else {
-                0.0
-            },
-            blocks: self
-                .p
-                .blocks
-                .iter()
-                .map(|b| self.block_status_at(b, now, mow))
-                .collect(),
-            settings: self.p.settings.clone(),
-            net: self.net.clone(),
-            hardcore: self.hardcore.clone(),
-            capabilities: self.caps.clone(),
-            config_version: self.config_version,
-            configs_omitted: false,
-        }
+        BlockStatus::from(self.block_status_wire(b, now, mow, false))
+    }
+
+    #[cfg(test)]
+    pub fn status(&self, now: f64) -> Status {
+        Status::from(self.status_wire(now, None))
     }
 
     fn status_wire(&self, now: f64, known_config_version: Option<u64>) -> StatusWire<'_> {
@@ -1406,63 +1390,7 @@ impl Daemon {
                 .p
                 .blocks
                 .iter()
-                .map(|b| {
-                    let window = self.block_window_at(b, now, mow);
-                    let in_window = window.is_some();
-                    let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
-                    let settings_locked =
-                        b.settings_locked_for_window(now, &self.boot_id, in_window);
-                    let locked = session_locked || settings_locked;
-                    let protected = b.protection_active(now, &self.boot_id);
-                    let paused = b.paused(now);
-                    let pomodoro = b.pomodoro_for_window(now, window);
-                    let on_break = paused || pomodoro.is_some_and(|p| p.0);
-                    let enforcing = in_window && !on_break;
-                    let (effective_website_count, effective_app_count) = self.block_counts_for(b);
-                    let exit_cooldown = active_exit_cooldown_for_window(b, now, in_window);
-                    BlockStatusWire {
-                        id: &b.id,
-                        config: (!omit_configs).then_some(&b.config),
-                        has_password: !b.password_hash.is_empty(),
-                        active: in_window,
-                        enforcing,
-                        locked,
-                        session_locked,
-                        settings_locked,
-                        on_break,
-                        paused,
-                        session_until: if b.session_active(now) {
-                            b.rt.session_until
-                        } else {
-                            0.0
-                        },
-                        window_start: window.map(|w| w.0),
-                        window_end: window.map(|w| w.1),
-                        pause_until: if paused { b.rt.pause_until } else { 0.0 },
-                        break_cooldown_until: effective_break_cooldown_until(b, now),
-                        pomodoro,
-                        allowance_left: b.allowance_left(now),
-                        lock_reason: locked.then_some(b.config.lock),
-                        protected,
-                        effective_website_count,
-                        effective_app_count,
-                        cooldown_unlock_at: if b.cooldown_pending(now)
-                            || b.cooldown_claim_until(now).is_some()
-                        {
-                            b.rt.cooldown_unlock_at
-                        } else {
-                            0.0
-                        },
-                        cooldown_claim_until: b.cooldown_claim_until(now).unwrap_or(0.0),
-                        undo_grace_until: if b.in_undo_grace(now) {
-                            b.rt.undo_grace_until
-                        } else {
-                            0.0
-                        },
-                        exit_cooldown_until: exit_cooldown.map_or(0.0, |(_, until)| until),
-                        exit_cooldown_action: exit_cooldown.map(|(action, _)| action),
-                    }
-                })
+                .map(|b| self.block_status_wire(b, now, mow, omit_configs))
                 .collect(),
             settings: &self.p.settings,
             net: &self.net,
@@ -3392,6 +3320,98 @@ struct StatusWire<'a> {
     config_version: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     configs_omitted: bool,
+}
+
+#[cfg(test)]
+impl From<BlockStatusWire<'_>> for BlockStatus {
+    fn from(wire: BlockStatusWire<'_>) -> Self {
+        let BlockStatusWire {
+            id,
+            config,
+            has_password,
+            active,
+            enforcing,
+            locked,
+            session_locked,
+            settings_locked,
+            on_break,
+            paused,
+            session_until,
+            window_start,
+            window_end,
+            pause_until,
+            break_cooldown_until,
+            pomodoro,
+            allowance_left,
+            lock_reason,
+            protected,
+            effective_website_count,
+            effective_app_count,
+            cooldown_unlock_at,
+            cooldown_claim_until,
+            undo_grace_until,
+            exit_cooldown_until,
+            exit_cooldown_action,
+        } = wire;
+        Self {
+            id: id.to_owned(),
+            config: config.cloned().unwrap_or_default(),
+            has_password,
+            active,
+            enforcing,
+            locked,
+            session_locked,
+            settings_locked,
+            on_break,
+            paused,
+            session_until,
+            window_start,
+            window_end,
+            pause_until,
+            break_cooldown_until,
+            pomodoro,
+            allowance_left,
+            lock_reason,
+            protected,
+            effective_website_count,
+            effective_app_count,
+            cooldown_unlock_at,
+            cooldown_claim_until,
+            undo_grace_until,
+            exit_cooldown_until,
+            exit_cooldown_action,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<StatusWire<'_>> for Status {
+    fn from(wire: StatusWire<'_>) -> Self {
+        let StatusWire {
+            version,
+            now,
+            frozen_until,
+            blocks,
+            settings,
+            net,
+            hardcore,
+            capabilities,
+            config_version,
+            configs_omitted,
+        } = wire;
+        Self {
+            version: version.into(),
+            now,
+            frozen_until,
+            blocks: blocks.into_iter().map(BlockStatus::from).collect(),
+            settings: settings.clone(),
+            net: net.clone(),
+            hardcore: hardcore.clone(),
+            capabilities: capabilities.clone(),
+            config_version,
+            configs_omitted,
+        }
+    }
 }
 
 #[cfg(test)]
