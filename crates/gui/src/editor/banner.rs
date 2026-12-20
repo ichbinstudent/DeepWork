@@ -47,7 +47,7 @@ pub(super) fn build_locked_banner(
             let id = b.id.clone();
             let ed2 = ed_unlock.clone();
             // Reopen the editor so it reflects the unlocked state while keeping
-            // unsaved edits and the original return page.
+            // unsaved edits.
             let reopen: Rc<dyn Fn()> = Rc::new(move || {
                 let preserved = PreservedDraft {
                     config: ed2.draft.borrow().config.clone(),
@@ -56,7 +56,6 @@ pub(super) fn build_locked_banner(
                     add_app: ed2.add_app.text().to_string(),
                     password: ed2.password.text().to_string(),
                 };
-                let return_page = ctx2.take_editor_return_page();
                 let return_target = ctx2.take_editor_return_target();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
@@ -64,14 +63,9 @@ pub(super) fn build_locked_banner(
                         &ctx2,
                         Some(&fresh),
                         Some(preserved),
-                        return_page,
                         return_target,
                         None,
                     );
-                } else if let Some(target) = return_page
-                    && target != ctx2.current_page()
-                {
-                    ctx2.go(&target);
                 }
             });
             dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);

@@ -7,7 +7,11 @@ use deepwork_core::protocol::Capabilities;
 use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 
-use super::{ReadImportError, allow_only_subtitle, import_file_async, website_group_description};
+use super::{
+    PAGE_SIZE, ReadImportError, allow_only_subtitle, filter_and_paginate, format_count,
+    format_domain_search_announcement, format_group_title, format_show_more_label,
+    import_file_async, website_group_description,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -190,4 +194,111 @@ fn legacy_daemon_allowlist_copy_falls_back_gracefully() {
     assert!(desc.contains("Restart already-open Firefox windows"));
     assert!(sub.contains("unmanaged browsers"));
     assert!(sub.contains("restart"));
+}
+
+#[test]
+fn format_count_and_labels_include_thousands_separators() {
+    assert_eq!(format_count(0), "0");
+    assert_eq!(format_count(42), "42");
+    assert_eq!(format_count(999), "999");
+    assert_eq!(format_count(1_000), "1,000");
+    assert_eq!(format_count(2_400), "2,400");
+    assert_eq!(format_count(20_000), "20,000");
+
+    assert_eq!(
+        format_show_more_label(2_400),
+        "Show 100 more (2,400 remaining)"
+    );
+    assert_eq!(format_show_more_label(37), "Show 37 more (37 remaining)");
+
+    assert_eq!(format_group_title("Websites", 0, 0, false), "Websites");
+    assert_eq!(
+        format_group_title("Websites", 2_500, 2_500, false),
+        "Websites (2,500)"
+    );
+    assert_eq!(
+        format_group_title("Websites", 3, 2_500, true),
+        "Websites (3 of 2,500)"
+    );
+    assert_eq!(
+        format_group_title("Website exceptions", 0, 150, true),
+        "Website exceptions (0 of 150)"
+    );
+}
+
+#[test]
+fn format_domain_search_announcement_covers_zero_one_many_and_cleared() {
+    assert_eq!(
+        format_domain_search_announcement(0, 2_500, "website", "websites", true),
+        "No matching websites out of 2,500"
+    );
+    assert_eq!(
+        format_domain_search_announcement(1, 2_500, "website", "websites", true),
+        "1 matching website out of 2,500"
+    );
+    assert_eq!(
+        format_domain_search_announcement(12, 2_500, "website", "websites", true),
+        "12 matching websites out of 2,500"
+    );
+    assert_eq!(
+        format_domain_search_announcement(2_500, 2_500, "website", "websites", false),
+        "Showing all 2,500 websites"
+    );
+    assert_eq!(
+        format_domain_search_announcement(1, 1, "website exception", "website exceptions", false),
+        "Showing all 1 website exception"
+    );
+}
+
+#[test]
+fn filter_and_paginate_handles_pagination_search_and_20k_domains() {
+    let items: Vec<String> = (0..20_000)
+        .map(|i| {
+            if i == 5 {
+                "example.org".to_string()
+            } else {
+                format!("site-{i:05}.test")
+            }
+        })
+        .collect();
+
+    // Unfiltered first page shows newest 100 entries in reverse order.
+    let page1 = filter_and_paginate(&items, "", PAGE_SIZE);
+    assert!(!page1.filtering);
+    assert_eq!(page1.total, 20_000);
+    assert_eq!(page1.matched, 20_000);
+    assert_eq!(page1.visible.len(), 100);
+    assert_eq!(page1.visible[0], "site-19999.test");
+    assert_eq!(page1.visible[99], "site-19900.test");
+    assert_eq!(page1.remaining, 19_900);
+
+    // Increasing limit reveals the next 100 entries.
+    let page2 = filter_and_paginate(&items, "   ", PAGE_SIZE * 2);
+    assert!(!page2.filtering);
+    assert_eq!(page2.visible.len(), 200);
+    assert_eq!(page2.visible[100], "site-19899.test");
+    assert_eq!(page2.remaining, 19_800);
+
+    // Case-insensitive trimmed search finds an entry beyond the 100th row.
+    let found = filter_and_paginate(&items, "  EXAMPLE.ORG ", PAGE_SIZE);
+    assert!(found.filtering);
+    assert_eq!(found.total, 20_000);
+    assert_eq!(found.matched, 1);
+    assert_eq!(found.visible, vec!["example.org"]);
+    assert_eq!(found.remaining, 0);
+
+    // Broad search paginates matching subset without exceeding the page limit.
+    let broad = filter_and_paginate(&items, "site-00", PAGE_SIZE);
+    assert!(broad.filtering);
+    assert_eq!(broad.matched, 999);
+    assert_eq!(broad.visible.len(), 100);
+    assert_eq!(broad.remaining, 899);
+
+    // Zero matches reports empty visible list with filtering=true.
+    let none = filter_and_paginate(&items, "no-such-domain", PAGE_SIZE);
+    assert!(none.filtering);
+    assert_eq!(none.total, 20_000);
+    assert_eq!(none.matched, 0);
+    assert!(none.visible.is_empty());
+    assert_eq!(none.remaining, 0);
 }

@@ -15,6 +15,14 @@ fn idle_and_offline() {
     assert_eq!(look.icon, "idle");
     assert_eq!(look.label, "");
     assert!(items.iter().any(|i| i.label == "Start a block"));
+
+    let (look, items) = compute(Some(&status(vec![])), None, 0.0, Some(true));
+    assert_eq!(look.icon, "idle");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.label == "Create a block…" && i.action == Some(Action::Open(Some("focus"))))
+    );
 }
 
 #[test]

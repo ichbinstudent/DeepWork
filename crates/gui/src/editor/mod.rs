@@ -25,7 +25,7 @@ mod schedule;
 use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
-use blocking_rules::{build_app_group, build_website_group, render_apps};
+use blocking_rules::{PAGE_SIZE, build_app_group, build_website_group, render_apps};
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
@@ -45,6 +45,12 @@ struct Editor {
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    sites_search: gtk::SearchEntry,
+    exceptions_search: gtk::SearchEntry,
+    sites_limit: Cell<usize>,
+    exceptions_limit: Cell<usize>,
+    sites_announce_debounce: RefCell<Option<glib::SourceId>>,
+    exceptions_announce_debounce: RefCell<Option<glib::SourceId>>,
     add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
@@ -78,6 +84,16 @@ impl Editor {
         let add_site = adw::EntryRow::builder()
             .title("Add website, e.g. reddit.com")
             .show_apply_button(true)
+            .build();
+        let sites_search = gtk::SearchEntry::builder()
+            .placeholder_text("Search websites")
+            .hexpand(true)
+            .margin_top(12)
+            .build();
+        let exceptions_search = gtk::SearchEntry::builder()
+            .placeholder_text("Search website exceptions")
+            .hexpand(true)
+            .margin_top(12)
             .build();
         let add_exception = adw::EntryRow::builder()
             .title("Add exception, e.g. linkedin.com")
@@ -143,6 +159,12 @@ impl Editor {
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
+            sites_search,
+            exceptions_search,
+            sites_limit: Cell::new(PAGE_SIZE),
+            exceptions_limit: Cell::new(PAGE_SIZE),
+            sites_announce_debounce: RefCell::new(None),
+            exceptions_announce_debounce: RefCell::new(None),
             add_site,
             import_sites,
             add_exception,
@@ -190,6 +212,15 @@ impl Editor {
             cancellable.cancel();
         }
         self.importing.set(false);
+    }
+
+    pub(super) fn cancel_search_announcements(&self) {
+        if let Some(id) = self.sites_announce_debounce.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
+            id.remove();
+        }
     }
 }
 
@@ -263,30 +294,26 @@ fn attach_async_app_refresh(
 fn replace_or_open(
     ctx: &Rc<Ctx>,
     existing: Option<&BlockStatus>,
-    open_fn: impl Fn(&Rc<Ctx>, Option<String>, Option<EditorReturnTarget>) + 'static,
+    open_fn: impl Fn(&Rc<Ctx>, Option<EditorReturnTarget>) + 'static,
 ) {
-    let invoked_page = ctx.current_page();
+    let existing_is_some = existing.is_some();
     let invoked_target = capture_return_target(ctx, existing);
     if !ctx.has_active_editor() {
-        open_fn(ctx, Some(invoked_page), Some(invoked_target));
+        open_fn(ctx, Some(invoked_target));
         return;
     }
     let ctx_replace = ctx.clone();
     ctx.confirm_discard_editor(Rc::new(move || {
-        // Clear return state before popping so `blocks_nav.connect_popped`
-        // does not trigger an unwanted page jump mid-replacement.
-        let prev_return_page = ctx_replace.take_editor_return_page();
+        // Clear return target before popping so `blocks_nav.connect_popped`
+        // does not consume it mid-replacement.
         let prev_return_target = ctx_replace.take_editor_return_target();
         ctx_replace.blocks_nav.pop_to_tag("list");
-        let (return_page, return_target) = if invoked_page == "blocks" {
-            (
-                prev_return_page.or_else(|| Some("blocks".into())),
-                prev_return_target.or_else(|| Some(invoked_target.clone())),
-            )
+        let return_target = if existing_is_some {
+            Some(invoked_target.clone())
         } else {
-            (Some(invoked_page.clone()), Some(invoked_target.clone()))
+            prev_return_target.or_else(|| Some(invoked_target.clone()))
         };
-        open_fn(&ctx_replace, return_page, return_target);
+        open_fn(&ctx_replace, return_target);
     }));
 }
 
@@ -300,20 +327,16 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
         _ => false,
     };
     if reuse_active {
-        if ctx.current_page() != "blocks" {
-            ctx.set_editor_return_page(Some(ctx.current_page()));
-            ctx.set_editor_return_target(Some(capture_return_target(ctx, existing)));
-        }
         ctx.focus_active_editor();
         return;
     }
 
     let existing_owned = existing.cloned();
-    replace_or_open(ctx, existing, move |ctx, return_page, return_target| {
+    replace_or_open(ctx, existing, move |ctx, return_target| {
         let fresh = existing_owned
             .as_ref()
             .map(|b| ctx.store.block(&b.id).unwrap_or_else(|| b.clone()));
-        open_with_draft_and_return(ctx, fresh.as_ref(), None, return_page, return_target, None);
+        open_with_draft_and_return(ctx, fresh.as_ref(), None, return_target, None);
     });
 }
 
@@ -322,7 +345,6 @@ struct OpenRequest<'a> {
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
     target: EditorTarget,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 }
@@ -330,7 +352,7 @@ struct OpenRequest<'a> {
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    replace_or_open(ctx, None, move |ctx, return_page, return_target| {
+    replace_or_open(ctx, None, move |ctx, return_target| {
         open_inner(
             ctx,
             OpenRequest {
@@ -338,7 +360,6 @@ pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
                 original: cfg.clone(),
                 preserved: None,
                 target: EditorTarget::Draft,
-                return_page,
                 return_target,
                 pending_apps: None,
             },
@@ -346,19 +367,9 @@ pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
     });
 }
 
-/// Open the block editor for a new unlocked block pre-populated as a duplicate
-/// of `source`, with `protect_until` reset and a unique copy name.
-pub fn open_duplicate(ctx: &Rc<Ctx>, source: &BlockConfig) {
-    let source = source.clone();
-    replace_or_open(ctx, None, move |ctx, return_page, return_target| {
-        open_duplicate_with_return(ctx, &source, return_page, return_target);
-    });
-}
-
 pub(super) fn open_duplicate_with_return(
     ctx: &Rc<Ctx>,
     source: &BlockConfig,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
 ) {
     let status = ctx.store.status();
@@ -373,21 +384,10 @@ pub(super) fn open_duplicate_with_return(
             original: cfg,
             preserved: None,
             target: EditorTarget::Draft,
-            return_page,
             return_target,
             pending_apps: None,
         },
     );
-}
-
-#[cfg(test)]
-pub(crate) fn open_with_return(
-    ctx: &Rc<Ctx>,
-    existing: Option<&BlockStatus>,
-    return_page: Option<String>,
-) {
-    let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(ctx, existing, None, return_page, Some(return_target), None);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -397,21 +397,13 @@ pub(crate) fn open_with_pending_apps(
     pending_apps: async_channel::Receiver<apps::InstalledSnapshot>,
 ) {
     let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(
-        ctx,
-        existing,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        Some(pending_apps),
-    );
+    open_with_draft_and_return(ctx, existing, None, Some(return_target), Some(pending_apps));
 }
 
 fn open_with_draft_and_return(
     ctx: &Rc<Ctx>,
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
@@ -426,7 +418,6 @@ fn open_with_draft_and_return(
             original,
             preserved,
             target,
-            return_page,
             return_target,
             pending_apps,
         },
@@ -439,7 +430,6 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
         original,
         preserved,
         target,
-        return_page,
         return_target,
         pending_apps,
     } = req;
@@ -526,10 +516,11 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
         })
     };
 
-    ctx.set_editor_return_page(return_page);
     ctx.set_editor_return_target(return_target);
     ctx.set_active_editor(&page, target, focus_editor.clone());
-    ctx.go("blocks");
+    if ctx.current_page() != "focus" {
+        ctx.go("focus");
+    }
     ctx.blocks_nav.push(&page);
     focus_editor();
 

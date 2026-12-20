@@ -42,6 +42,7 @@ fn make_status(
         capabilities: Capabilities::all("Linux"),
         config_version,
         configs_omitted,
+        state_recovery: None,
     }
 }
 
@@ -303,6 +304,7 @@ mod unix_tests {
             version: version.to_string(),
             config_version: 1,
             configs_omitted: false,
+            state_recovery: None,
         }
     }
 

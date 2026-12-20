@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-use deepwork_core::model::is_canonical_linux_path;
 use deepwork_core::model::{CMD_PREFIX, is_protected_process};
+#[cfg(target_os = "linux")]
+use deepwork_core::model::{LinuxAllowRule, parse_linux_allow_rule};
 
 use crate::platform::ProcessTable;
 
@@ -38,6 +38,11 @@ pub struct Proc {
     /// processes, services, and parts of the system started at login. Blocks
     /// that allow only some apps close the others by this.
     pub app_unit: Option<String>,
+    /// Kernel-verified sandbox allow rule on Linux (`flatpak:<app_id>` or
+    /// `snap:<pkg>_<app>`), populated only after confirming cgroup scope,
+    /// sandbox metadata, and root-owned backing mounts.
+    #[cfg(target_os = "linux")]
+    pub verified_sandbox_id: Option<String>,
     /// Tells a reused pid apart from the original process.
     pub start_time: u64,
 }
@@ -235,8 +240,8 @@ impl CompiledBlockRules {
 
 /// Pre-compiled allow-only rules. Ignores self-modifiable `comm` and `argv0`
 /// so another program can't borrow an allowed app's name. On Linux, requires
-/// a root-owned executable whose canonical `/proc/<pid>/exe` path exactly
-/// matches the rule.
+/// either a root-owned executable whose canonical `/proc/<pid>/exe` path
+/// matches the rule, or a kernel-verified system Flatpak / Snap sandbox ID.
 #[derive(Default)]
 struct CompiledAllowRules {
     #[cfg(not(target_os = "linux"))]
@@ -244,6 +249,8 @@ struct CompiledAllowRules {
     #[cfg(not(target_os = "linux"))]
     app_ids: HashSet<String>,
     paths_exact: HashSet<String>,
+    #[cfg(target_os = "linux")]
+    sandbox_ids: HashSet<String>,
     #[cfg(not(target_os = "linux"))]
     paths_ci: HashSet<String>,
     #[cfg(not(target_os = "linux"))]
@@ -253,12 +260,19 @@ struct CompiledAllowRules {
 impl CompiledAllowRules {
     #[cfg(target_os = "linux")]
     fn compile(rules: &[String]) -> Self {
-        let paths_exact = rules
-            .iter()
-            .filter(|rule| is_canonical_linux_path(rule))
-            .cloned()
-            .collect();
-        Self { paths_exact }
+        let mut compiled = Self::default();
+        for rule in rules {
+            match parse_linux_allow_rule(rule) {
+                Some(LinuxAllowRule::Path(path)) => {
+                    compiled.paths_exact.insert(path.to_string());
+                }
+                Some(LinuxAllowRule::Flatpak(_) | LinuxAllowRule::Snap { .. }) => {
+                    compiled.sandbox_ids.insert(rule.clone());
+                }
+                None => {}
+            }
+        }
+        compiled
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -288,7 +302,11 @@ impl CompiledAllowRules {
 
     #[cfg(target_os = "linux")]
     fn matches(&self, p: &Proc, _norm: &NormalizedProc) -> bool {
-        p.system_exe && !self.paths_exact.is_empty() && self.paths_exact.contains(&p.exe)
+        (p.system_exe && !self.paths_exact.is_empty() && self.paths_exact.contains(&p.exe))
+            || (!self.sandbox_ids.is_empty()
+                && p.verified_sandbox_id
+                    .as_deref()
+                    .is_some_and(|id| self.sandbox_ids.contains(id)))
     }
 
     #[cfg(not(target_os = "linux"))]
