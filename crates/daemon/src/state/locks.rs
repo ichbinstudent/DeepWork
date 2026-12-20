@@ -350,6 +350,7 @@ impl Daemon {
         }
         if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
             b.rt.cooldown_unlock_at = 0.0;
+            self.announced_cooldowns.remove(id);
             self.runtime_dirty = true;
             return Err(RequestError::new(
                 ErrorCode::Locked,
@@ -358,6 +359,7 @@ impl Daemon {
         }
         grant_unlock_grace(b, scope, now);
         b.rt.cooldown_unlock_at = 0.0;
+        self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())
@@ -392,6 +394,7 @@ impl Daemon {
             return Err("This block doesn't use a cooldown lock".into());
         }
         b.rt.cooldown_unlock_at = 0.0;
+        self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         Ok(())
     }

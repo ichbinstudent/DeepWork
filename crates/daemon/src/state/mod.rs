@@ -188,6 +188,8 @@ pub struct Daemon {
     was_hardcore: bool,
     /// Already-emitted advance warnings keyed by `(block_id, kind, target_sec, lead_minutes)`.
     sent_warnings: HashSet<WarningKey>,
+    /// Block id -> rounded `cooldown_unlock_at` timestamp already announced via `cooldown_ready`.
+    announced_cooldowns: HashMap<String, i64>,
     cached_plan: Option<Arc<Plan>>,
     plan_dirty: bool,
     #[allow(dead_code)]
@@ -332,6 +334,7 @@ impl Daemon {
             was_frozen: false,
             was_hardcore: false,
             sent_warnings: HashSet::new(),
+            announced_cooldowns: HashMap::new(),
             cached_plan: None,
             plan_dirty: true,
             plan_generation: 0,
