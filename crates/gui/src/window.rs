@@ -39,7 +39,7 @@ pub struct Ctx {
     pub store: Rc<Store>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
-    /// Navigation stack of the "Blocks" page (the editor is pushed here).
+    /// Navigation stack of the "Focus" page (the block editor is pushed here).
     pub blocks_nav: adw::NavigationView,
     /// Fires when the window gets narrow, so pages can adapt.
     pub narrow: adw::Breakpoint,
@@ -47,7 +47,6 @@ pub struct Ctx {
     pub compact: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
     current_page: RefCell<String>,
-    editor_return_page: RefCell<Option<String>>,
     editor_return_target: RefCell<Option<EditorReturnTarget>>,
     announcer: RefCell<Announcer>,
     editor_guards: RefCell<Vec<EditorGuard>>,
@@ -146,16 +145,6 @@ impl Ctx {
         self.current_page.borrow().clone()
     }
 
-    /// Record the sidebar page to return to when the block editor closes.
-    pub fn set_editor_return_page(&self, page: Option<String>) {
-        *self.editor_return_page.borrow_mut() = page;
-    }
-
-    /// Take and clear the recorded editor return page.
-    pub fn take_editor_return_page(&self) -> Option<String> {
-        self.editor_return_page.borrow_mut().take()
-    }
-
     /// Record the focus target to restore when the block editor closes.
     pub fn set_editor_return_target(&self, target: Option<EditorReturnTarget>) {
         *self.editor_return_target.borrow_mut() = target;
@@ -240,12 +229,6 @@ const NAV: &[NavItem] = &[
         title: "Focus",
         icon: "dw-focus-symbolic",
         action: "nav-focus",
-    },
-    NavItem {
-        name: "blocks",
-        title: "Blocks",
-        icon: "dw-shield-symbolic",
-        action: "nav-blocks",
     },
     NavItem {
         name: "freeze",
@@ -670,7 +653,6 @@ pub fn build(
         compact: compact.clone(),
         go_to: RefCell::new(None),
         current_page: RefCell::new(NAV[0].name.to_string()),
-        editor_return_page: RefCell::new(None),
         editor_return_target: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
         editor_guards: RefCell::new(Vec::new()),
@@ -684,31 +666,6 @@ pub fn build(
         });
     }
 
-    {
-        let ctx_pop = ctx.clone();
-        ctx.blocks_nav.connect_popped(move |nav, _| {
-            if nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list")
-                && let Some(target) = ctx_pop.take_editor_return_page()
-                && target != ctx_pop.current_page()
-            {
-                ctx_pop.go(&target);
-                if let Some(return_target) = ctx_pop.take_editor_return_target()
-                    && let Some(trigger_weak) = return_target.trigger
-                {
-                    gtk::glib::idle_add_local_once(move || {
-                        if let Some(trigger) = trigger_weak.upgrade()
-                            && trigger.is_visible()
-                            && trigger.is_sensitive()
-                            && trigger.is_mapped()
-                        {
-                            let _ = trigger.grab_focus();
-                        }
-                    });
-                }
-            }
-        });
-    }
-
     // ---------------------------------------------------------------- content
     // Not homogeneous: the window's minimum size follows the visible page only.
     let stack = gtk::Stack::builder()
@@ -717,7 +674,6 @@ pub fn build(
         .vhomogeneous(false)
         .build();
     stack.add_named(&pages::dashboard::build(&ctx), Some("focus"));
-    stack.add_named(&pages::blocks::build(&ctx), Some("blocks"));
     stack.add_named(&pages::freeze::build(&ctx), Some("freeze"));
     stack.add_named(&pages::stats::build(&ctx), Some("stats"));
     stack.add_named(&pages::settings::build(&ctx), Some("settings"));

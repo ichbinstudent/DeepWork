@@ -399,7 +399,7 @@ pub fn compute(
     if !idle.is_empty() {
         actions.push(idle_preset_menu(&idle));
     } else if s.blocks.is_empty() {
-        actions.push(Item::new("Create a block…", Action::Open(Some("blocks"))));
+        actions.push(Item::new("Create a block…", Action::Open(Some("focus"))));
     }
     let can_freeze = s.capabilities.os.is_empty() || s.capabilities.freeze;
     if !frozen && can_freeze {
