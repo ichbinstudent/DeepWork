@@ -26,6 +26,8 @@ pub struct ApplyOutcome {
     pub kills: Vec<(String, String)>,
     /// Throttled blocked-site refusals drained from the web filter.
     pub site_blocks: Vec<SiteBlockEvent>,
+    /// Usage-limited block ids with active app or website usage on this tick.
+    pub active_metered_blocks: HashSet<String>,
     /// Throttled window-title close events produced by the platform window guard.
     pub window_closes: Vec<WindowClose>,
 }
@@ -74,6 +76,7 @@ struct PlanDiff {
     allowed_priority_changed: bool,
     doh_changed: bool,
     meta_changed: bool,
+    meter_websites_changed: bool,
     changed: bool,
     unblocked: bool,
 }
@@ -90,6 +93,7 @@ struct PlanSnapshot {
     last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
     last_allow_domains: Option<Vec<PlanAllowlist>>,
+    last_meter_websites: Option<HashMap<String, WebRules>>,
     last_doh: bool,
 }
 
@@ -319,6 +323,8 @@ impl Enforcer {
         caps.website_allowlist_network = caps.https_filter;
         caps.apps = self.killer.is_some();
         caps.app_allowlist = self.killer.as_ref().is_some_and(Killer::knows_apps);
+        caps.usage_limit_apps = caps.apps;
+        caps.usage_limit_websites = caps.https_filter;
         caps
     }
 
@@ -352,6 +358,8 @@ impl Enforcer {
             self.policies.last_allowed_priority.as_ref() != Some(&plan.allowed_priority);
         let doh_changed = self.plan_snapshot.last_doh != plan.block_doh;
         let meta_changed = self.plan_snapshot.last_domain_meta.as_ref() != Some(&plan.domain_meta);
+        let meter_websites_changed =
+            self.plan_snapshot.last_meter_websites.as_ref() != Some(&plan.meter_websites);
         let changed = priority_changed || doh_changed;
         let unblocked = changed
             && self
@@ -366,6 +374,7 @@ impl Enforcer {
             allowed_priority_changed,
             doh_changed,
             meta_changed,
+            meter_websites_changed,
             changed,
             unblocked,
         }
@@ -502,6 +511,12 @@ impl Enforcer {
                 );
             }
         }
+        if diff.meter_websites_changed {
+            self.plan_snapshot.last_meter_websites = Some(plan.meter_websites.clone());
+            if let Some(net) = self.platform.net.as_mut() {
+                net.set_metered(plan.meter_websites.clone());
+            }
+        }
     }
 
     fn reconcile_browser_policies(&mut self, plan: &Plan, diff: PlanDiff) {
@@ -548,15 +563,21 @@ impl Enforcer {
     }
 
     fn apply_platform_guards(&mut self, plan: &Plan) -> ApplyOutcome {
-        let site_blocks = if let Some(net) = self.platform.net.as_mut() {
+        let (site_blocks, mut active_metered_blocks) = if let Some(net) = self.platform.net.as_mut()
+        {
             net.apply(NetWant {
                 doh: plan.block_doh,
                 filter: plan.https_filter,
                 tunnels: plan.block_tunnels,
             });
-            net.drain_site_blocks()
+            let active = if plan.meter_websites.is_empty() {
+                HashSet::new()
+            } else {
+                net.active_metered_blocks()
+            };
+            (net.drain_site_blocks(), active)
         } else {
-            Vec::new()
+            (Vec::new(), HashSet::new())
         };
         if let Some(admin) = self.platform.admin.as_mut() {
             admin.apply(plan.hardcore_until);
@@ -579,14 +600,16 @@ impl Enforcer {
             self.last_lock_error = None;
         }
 
-        let kills = match self.killer.as_mut() {
-            Some(k) => k.enforce(&plan.apps),
-            None => vec![],
+        let (kills, active_app_blocks) = match self.killer.as_mut() {
+            Some(k) => k.enforce_and_meter(&plan.apps, &plan.meter_apps),
+            None => (vec![], HashSet::new()),
         };
+        active_metered_blocks.extend(active_app_blocks);
         let window_closes = self.enforce_window_titles(&plan.window_titles);
         ApplyOutcome {
             kills,
             site_blocks,
+            active_metered_blocks,
             window_closes,
         }
     }

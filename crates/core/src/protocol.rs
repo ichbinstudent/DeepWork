@@ -146,9 +146,20 @@ pub enum Request {
     EndBreak {
         id: String,
     },
+    PauseSchedule {
+        id: String,
+        until: f64,
+    },
+    SkipNextSchedule {
+        id: String,
+    },
+    ResumeSchedule {
+        id: String,
+    },
     Freeze {
         minutes: u32,
     },
+    SkipNextFreeze,
     SetSettings {
         settings: Settings,
     },
@@ -225,6 +236,10 @@ impl Response {
     }
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// What a client gets to see about a block (never the password hash).
 /// Fields missing from an older service's answer take their defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -245,6 +260,13 @@ pub struct BlockStatus {
     pub session_until: f64,
     pub window_start: Option<f64>,
     pub window_end: Option<f64>,
+    /// Effective schedule pause or skip deadline (`0.0` when inactive).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub schedule_paused_until: f64,
+    /// Timestamp of the next upcoming scheduled window start after `now`,
+    /// respecting any active schedule pause or skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_sched_start: Option<f64>,
     pub pause_until: f64,
     /// Cooldown deadline before another break may start (0 = none).
     #[serde(default)]
@@ -252,6 +274,12 @@ pub struct BlockStatus {
     /// `(on_break, seconds_until_switch)` for pomodoro blocks.
     pub pomodoro: Option<(bool, f64)>,
     pub allowance_left: f64,
+    /// Remaining daily usage seconds before automatic enforcement activates.
+    pub usage_left: f64,
+    /// Whether the daemon is actively metering app or website usage for this block right now.
+    pub usage_metering: bool,
+    /// Whether this block has exhausted its daily usage quota today.
+    pub usage_exhausted: bool,
     /// Why the lock is held, e.g. "random" or "protected".
     pub lock_reason: Option<LockKind>,
     pub protected: bool,
@@ -278,6 +306,8 @@ pub struct Status {
     pub version: String,
     pub now: f64,
     pub frozen_until: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub freeze_skip_until: f64,
     pub blocks: Vec<BlockStatus>,
     #[serde(default)]
     pub settings: Settings,
@@ -377,6 +407,10 @@ pub struct Capabilities {
     pub restart_lock: bool,
     /// Take administrator rights away (needed by the "Hardcore" lock).
     pub hardcore: bool,
+    /// Automatically meter running applications for daily usage limits.
+    pub usage_limit_apps: bool,
+    /// Automatically meter website visits via the HTTPS filter for daily usage limits.
+    pub usage_limit_websites: bool,
 }
 
 impl Capabilities {
@@ -399,6 +433,8 @@ impl Capabilities {
             freeze: true,
             restart_lock: true,
             hardcore: true,
+            usage_limit_apps: true,
+            usage_limit_websites: true,
         }
     }
 

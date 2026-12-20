@@ -410,11 +410,26 @@ impl Client {
     pub fn end_break(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::EndBreak { id: id.into() })
     }
+    pub fn pause_schedule(&self, id: &str, until: f64) -> Result<()> {
+        self.call_unit(&Request::PauseSchedule {
+            id: id.into(),
+            until,
+        })
+    }
+    pub fn skip_next_schedule(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::SkipNextSchedule { id: id.into() })
+    }
+    pub fn resume_schedule(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::ResumeSchedule { id: id.into() })
+    }
     pub fn set_settings(&self, settings: crate::model::Settings) -> Result<()> {
         self.call_unit(&Request::SetSettings { settings })
     }
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_unit(&Request::Freeze { minutes })
+    }
+    pub fn skip_next_freeze(&self) -> Result<f64> {
+        self.call(&Request::SkipNextFreeze)
     }
     pub fn export_config(&self, include_stats: bool) -> Result<ExportBundle> {
         self.call(&Request::ExportConfig { include_stats })

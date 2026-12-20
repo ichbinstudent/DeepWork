@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
-    ExitCooldownAction, LockKind, STRICT_UNDO_GRACE, Settings, WebsiteMode, settings_weakening,
-    validate_config_at, validate_settings, weakening_reasons,
+    ExitCooldownAction, LockKind, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS,
+    STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone, minute_of_week_in, schedule_window_in,
+    settings_weakening, validate_config_at, validate_settings, weakening_reasons,
 };
 use deepwork_core::protocol::ErrorCode;
 
+use super::warnings::WarningKind;
 use super::{
     Daemon, MAX_BLOCKS, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, MAX_TOTAL_WEBSITES, R,
     RequestError, join_human, seconds_text,
@@ -53,6 +55,7 @@ impl Daemon {
         old_lock: Option<LockKind>,
         old_website_mode: Option<WebsiteMode>,
         old_app_mode: Option<AppMode>,
+        old_usage_limit_enabled: Option<bool>,
         old_window_titles: Option<&[String]>,
     ) -> R<()> {
         if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
@@ -125,6 +128,41 @@ impl Daemon {
                 format!("Blocking websites isn't available on {} yet", self.caps.os),
             ));
         }
+        if cfg.usage_limit_enabled
+            && cfg.usage_limit_minutes > 0
+            && old_usage_limit_enabled != Some(true)
+        {
+            let has_websites =
+                !cfg.effective_websites().is_empty() || cfg.allowed_websites().is_some();
+            let has_apps = !cfg.effective_apps().is_empty() || cfg.allowed_apps().is_some();
+            if !self.caps.apps && !self.caps.https_filter {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Automatic daily usage limits aren't available on {} yet",
+                        self.caps.os
+                    ),
+                ));
+            }
+            if has_websites && !has_apps && !self.caps.https_filter {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Automatic website usage limits require the HTTPS filter, which isn't available on {} yet",
+                        self.caps.os
+                    ),
+                ));
+            }
+            if has_apps && !has_websites && !self.caps.apps {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Automatic app usage limits aren't available on {} yet",
+                        self.caps.os
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -174,7 +212,7 @@ impl Daemon {
             config.websites.len() + config.website_exceptions.len(),
         )?;
         check_protection(&config, now)?;
-        self.check_supported(&config, None, None, None, None)?;
+        self.check_supported(&config, None, None, None, None, None)?;
         self.check_hardcore(None, &config)?;
         let mut b = Block::new(config);
         if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
@@ -228,12 +266,14 @@ impl Daemon {
         let old_lock = old.map(|b| b.config.lock);
         let old_website_mode = old.map(|b| b.config.website_mode);
         let old_app_mode = old.map(|b| b.config.app_mode);
+        let old_usage_limit_enabled = old.map(|b| b.config.usage_limit_enabled);
         let old_window_titles = old.map(|b| b.config.window_titles.as_slice());
         self.check_supported(
             &new,
             old_lock,
             old_website_mode,
             old_app_mode,
+            old_usage_limit_enabled,
             old_window_titles,
         )?;
         self.check_hardcore(Some(id), &new)?;
@@ -470,6 +510,8 @@ impl Daemon {
         self.challenge_requests.remove(id);
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
+        self.sent_usage_warnings.retain(|(bid, _, _)| bid != id);
+        self.active_metered_blocks.remove(id);
         self.announced_cooldowns.remove(id);
         self.bump_config_version();
         self.config_dirty = true;
@@ -537,7 +579,10 @@ impl Daemon {
         self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
         let b = self.block_mut(id)?;
         if let Some((_, end)) = b.sched_window(now) {
-            b.rt.skip_until = end.min(now + DAY);
+            b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+        }
+        if let Some((_, end)) = b.usage_window(now) {
+            b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
         }
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;
@@ -556,8 +601,158 @@ impl Daemon {
         Ok(())
     }
 
+    pub(super) fn pause_schedule(&mut self, id: &str, until: f64, now: f64) -> R<()> {
+        if !until.is_finite() || until <= now {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Pick a future date and time to pause the schedule until",
+            ));
+        }
+        if until > now + MAX_SCHEDULE_PAUSE_SECONDS {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!("Schedules can be paused for at most {MAX_SCHEDULE_PAUSE_DAYS} days"),
+            ));
+        }
+        self.check_not_frozen(now)?;
+        let boot = self.boot_id.clone();
+        let b = self.block_mut(id)?;
+        if !b.config.schedule_enabled || b.config.schedule.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!("“{}” does not have an active schedule", b.config.name),
+            ));
+        }
+        if b.settings_locked(now, &boot) || b.session_locked(now, &boot) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("“{}” is locked. Unlock it first.", b.config.name),
+            ));
+        }
+        self.require_exit_cooldown(
+            id,
+            ExitCooldownAction::SchedulePause,
+            "Pausing the schedule for",
+            now,
+        )?;
+        let b = self.block_mut(id)?;
+        b.rt.schedule_paused_until = until;
+        self.sent_warnings
+            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn skip_next_schedule(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        let target_end = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            if !b.config.schedule_enabled || b.config.schedule.is_empty() {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    format!("“{}” does not have an active schedule", b.config.name),
+                ));
+            }
+            if b.settings_locked(now, &boot) || b.session_locked(now, &boot) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("“{}” is locked. Unlock it first.", b.config.name),
+                ));
+            }
+            let compiled = self.compiled_schedules.get(id);
+            let current_sched = match compiled {
+                Some(c) => b.sched_window_at(now, c, mow),
+                None => b.sched_window_in(now, &zone),
+            };
+            if let Some((_, end)) = current_sched {
+                end
+            } else {
+                let next_start = match compiled {
+                    Some(c) => b.next_sched_start_at(now, c, mow, &zone),
+                    None => b.next_sched_start_in(now, &zone),
+                };
+                let Some(start) = next_start else {
+                    return Err(RequestError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "“{}” has no upcoming scheduled window to skip",
+                            b.config.name
+                        ),
+                    ));
+                };
+                // Probe 1 second inside the window (every normalized range is >= 60s)
+                // to avoid floating-point boundary rounding at the exact start edge.
+                let probe = start + 1.0;
+                let window = match compiled {
+                    Some(c) => c.window_in(probe, &zone),
+                    None => schedule_window_in(&b.config.schedule, probe, &zone),
+                };
+                let Some((_, end)) = window else {
+                    return Err(RequestError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "“{}” has no upcoming scheduled window to skip",
+                            b.config.name
+                        ),
+                    ));
+                };
+                end
+            }
+        };
+        let target_end = target_end.min(now + MAX_SCHEDULE_PAUSE_SECONDS);
+        if !target_end.is_finite() || target_end <= now {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Could not determine the end of the next scheduled window",
+            ));
+        }
+        self.require_exit_cooldown(
+            id,
+            ExitCooldownAction::SchedulePause,
+            "Skipping the schedule for",
+            now,
+        )?;
+        let b = self.block_mut(id)?;
+        b.rt.schedule_paused_until = b.rt.schedule_paused_until.max(target_end);
+        self.sent_warnings
+            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn resume_schedule(&mut self, id: &str) -> R<()> {
+        let b = self.block_mut(id)?;
+        b.rt.schedule_paused_until = 0.0;
+        b.rt.skip_until = 0.0;
+        self.sent_warnings
+            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
     pub(super) fn check_settings_change(&self, settings: &Settings, now: f64) -> R<()> {
+        if !self.caps.freeze
+            && (settings.freeze_schedule_enabled
+                || settings.freeze_schedule != self.p.settings.freeze_schedule)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
+        }
         let boot = &self.boot_id;
+        let frozen = self.is_frozen(now);
         let reasons = settings_weakening(&self.p.settings, settings);
         if !reasons.is_empty() {
             if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, boot)) {
@@ -580,10 +775,20 @@ impl Daemon {
                     ),
                 ));
             }
-            if self.p.frozen_until > now {
+            if frozen {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     "Settings can't be relaxed during a freeze",
+                ));
+            }
+        }
+        if frozen {
+            let freeze_reasons =
+                deepwork_core::model::freeze_schedule_weakening(&self.p.settings, settings);
+            if !freeze_reasons.is_empty() {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("You can't {} during a freeze.", join_human(&freeze_reasons)),
                 ));
             }
         }
@@ -593,7 +798,21 @@ impl Daemon {
     pub(super) fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
         let settings = validate_settings(settings).map_err(|e| e.0)?;
         self.check_settings_change(&settings, now)?;
+        let schedule_changed = settings.freeze_schedule != self.p.settings.freeze_schedule
+            || settings.freeze_schedule_enabled != self.p.settings.freeze_schedule_enabled;
         self.p.settings = settings;
+        if schedule_changed {
+            self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
+            self.sent_warnings
+                .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
+            if (!self.p.settings.freeze_schedule_enabled
+                || self.p.settings.freeze_schedule.is_empty())
+                && self.p.freeze_skip_until != 0.0
+            {
+                self.p.freeze_skip_until = 0.0;
+                self.runtime_dirty = true;
+            }
+        }
         self.bump_config_version();
         self.config_dirty = true;
         self.plan_dirty = true;
@@ -620,5 +839,46 @@ impl Daemon {
             "Your computer will stay locked until the timer ends.".into(),
         );
         Ok(())
+    }
+
+    pub(super) fn skip_next_freeze(&mut self, now: f64) -> R<f64> {
+        if !self.caps.freeze {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
+        }
+        if self.is_frozen(now) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Can't skip a freeze that is already active",
+            ));
+        }
+        if !self.p.settings.freeze_schedule_enabled || self.compiled_freeze_schedule.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "No scheduled freeze is enabled",
+            ));
+        }
+        if self.p.freeze_skip_until > now {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "The next scheduled freeze is already skipped",
+            ));
+        }
+        let zone = deepwork_core::model::current_zone();
+        let mow = deepwork_core::model::minute_of_week_in(now, &zone);
+        let Some((_, end)) = self.next_scheduled_freeze_window(now, &zone, mow) else {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "No upcoming scheduled freeze found",
+            ));
+        };
+        self.p.freeze_skip_until = end;
+        self.sent_warnings
+            .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(end)
     }
 }

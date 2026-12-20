@@ -138,3 +138,62 @@ fn glib_escape_escapes_pango_markup_characters() {
         "Focus &amp; &lt;Work&gt; &quot;Now&quot; &apos;1&apos;"
     );
 }
+
+#[test]
+fn schedule_paused_pill_and_idle_summary() {
+    let now = 1_794_214_500.0;
+    let mut b = BlockStatus::default();
+    b.config.name = "Work".into();
+    b.config.websites = vec!["reddit.com".into()];
+    b.config.schedule = vec![[540, 1020]];
+    b.config.schedule_enabled = true;
+
+    assert_eq!(schedule_paused_pill_text(&b, now), None);
+
+    b.schedule_paused_until = now + 7200.0;
+    b.next_sched_start = Some(now + 10_800.0);
+    let pill_text = schedule_paused_pill_text(&b, now).expect("paused pill");
+    assert!(pill_text.starts_with("Paused until "), "got: {pill_text}");
+
+    let summary = idle_block_summary(&b, now);
+    assert!(summary.contains("Next: "), "got: {summary}");
+}
+
+#[test]
+fn usage_limit_summary_quota_label_and_badge() {
+    let cfg = BlockConfig {
+        name: "Social".into(),
+        websites: vec!["reddit.com".into()],
+        lock: LockKind::None,
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
+        ..Default::default()
+    };
+    assert_eq!(block_summary(&cfg), "1 website · 30m/day limit");
+
+    let mut st = BlockStatus {
+        id: "b1".into(),
+        config: cfg,
+        usage_left: 1200.0,
+        usage_metering: false,
+        usage_exhausted: false,
+        ..Default::default()
+    };
+    assert_eq!(usage_quota_label(&st).as_deref(), Some("20m left today"));
+    assert_eq!(badge(&st).0, "Off");
+
+    st.usage_metering = true;
+    assert_eq!(usage_quota_label(&st).as_deref(), Some("20m left today"));
+    assert_eq!(badge(&st).0, "Tracking");
+
+    st.usage_metering = false;
+    st.usage_left = 0.0;
+    st.usage_exhausted = true;
+    st.active = true;
+    st.enforcing = true;
+    assert_eq!(
+        usage_quota_label(&st).as_deref(),
+        Some("Daily limit reached")
+    );
+    assert_eq!(badge(&st).0, "Limit reached");
+}

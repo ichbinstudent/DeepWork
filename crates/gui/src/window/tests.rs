@@ -39,6 +39,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         version: deepwork_core::VERSION.into(),
         now: deepwork_core::now(),
         frozen_until: 0.0,
+        freeze_skip_until: 0.0,
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),
@@ -567,6 +568,8 @@ fn windows_caps() -> Capabilities {
         freeze: false,
         restart_lock: true,
         hardcore: false,
+        usage_limit_apps: true,
+        usage_limit_websites: false,
     }
 }
 
@@ -588,6 +591,8 @@ fn macos_caps() -> Capabilities {
         freeze: false,
         restart_lock: true,
         hardcore: false,
+        usage_limit_apps: false,
+        usage_limit_websites: false,
     }
 }
 
@@ -1469,6 +1474,163 @@ fn editor_duplicates_locked_block_into_unlocked_draft() {
         assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
         assert_eq!(banner_revealed, Some(false));
         ctx.blocks_nav.pop();
+    });
+}
+
+#[test]
+fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let make_app = |name: &str, rule: &str| crate::apps::AppEntry {
+            name: name.into(),
+            icon: crate::apps::LazyIcon::none(),
+            rules: vec![rule.into()],
+            allow_path: None,
+            detail: rule.into(),
+        };
+        let installed = vec![
+            make_app("Firefox", "firefox"),
+            make_app("Discord", "discord"),
+            make_app("Steam", "steam"),
+        ];
+        let running = vec![
+            make_app("Firefox", "firefox"),
+            make_app("Discord", "discord"),
+        ];
+
+        let state = Rc::new(std::cell::RefCell::new(vec!["steam".to_string()]));
+        let state_cb = state.clone();
+        let dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &running,
+            deepwork_core::model::AppMode::Block,
+            vec!["steam".into()],
+            vec!["steam".into()],
+            move |entry, active| {
+                let mut list = state_cb.borrow_mut();
+                if active {
+                    for r in &entry.rules {
+                        if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                            list.push(r.clone());
+                        }
+                    }
+                } else {
+                    list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+                }
+                Ok(list.clone())
+            },
+        );
+
+        let mut search: Option<gtk::SearchEntry> = None;
+        let mut stack: Option<adw::ViewStack> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if search.is_none()
+                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search = Some(s.clone());
+            }
+            if stack.is_none()
+                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
+            {
+                stack = Some(st.clone());
+            }
+        });
+        let search = search.expect("search entry in choose_app");
+        let stack = stack.expect("view stack in choose_app");
+
+        let find_tab_list = |tab: &str| -> gtk::ListBox {
+            let page = stack.child_by_name(tab).expect("tab page");
+            let mut found = None;
+            walk_widgets(page.upcast_ref(), &mut |w| {
+                if found.is_none()
+                    && let Some(lb) = w.downcast_ref::<gtk::ListBox>()
+                {
+                    found = Some(lb.clone());
+                }
+            });
+            found.expect("listbox in tab")
+        };
+
+        let find_row_check =
+            |list: &gtk::ListBox, title: &str| -> (adw::ActionRow, gtk::CheckButton) {
+                let mut i = 0;
+                while let Some(row) = list.row_at_index(i) {
+                    if let Ok(action) = row.downcast::<adw::ActionRow>()
+                        && action.title().as_str() == title
+                    {
+                        let check = action
+                            .activatable_widget()
+                            .and_then(|w| w.downcast::<gtk::CheckButton>().ok())
+                            .expect("check button suffix");
+                        return (action, check);
+                    }
+                    i += 1;
+                }
+                panic!("row {title} not found");
+            };
+
+        let installed_list = find_tab_list("installed");
+        let running_list = find_tab_list("running");
+
+        // 1. Locked app ("Steam") starts checked, insensitive, and has a lock tooltip.
+        let (steam_row, steam_check) = find_row_check(&installed_list, "Steam");
+        assert!(steam_check.is_active());
+        assert!(!steam_check.is_sensitive());
+        assert!(
+            steam_row
+                .tooltip_text()
+                .is_some_and(|t| t.contains("locked"))
+        );
+
+        // 2. Toggling Firefox in Installed updates state live without closing dialog and syncs Running tab.
+        let (_ff_inst_row, ff_inst_check) = find_row_check(&installed_list, "Firefox");
+        let (_ff_run_row, ff_run_check) = find_row_check(&running_list, "Firefox");
+        let (_disc_inst_row, disc_inst_check) = find_row_check(&installed_list, "Discord");
+        let (_disc_run_row, disc_run_check) = find_row_check(&running_list, "Discord");
+
+        assert!(!ff_inst_check.is_active());
+        assert!(!ff_run_check.is_active());
+        ff_inst_check.set_active(true);
+        assert!(ff_run_check.is_active());
+        assert!(state.borrow().iter().any(|r| r == "firefox"));
+
+        // Toggling Discord in Running syncs back to Installed without closing dialog.
+        disc_run_check.set_active(true);
+        assert!(disc_inst_check.is_active());
+        assert_eq!(state.borrow().len(), 3);
+
+        // Unchecking Firefox in Running unchecks Installed and removes it from state.
+        ff_run_check.set_active(false);
+        assert!(!ff_inst_check.is_active());
+        assert!(!state.borrow().iter().any(|r| r == "firefox"));
+
+        let find_placeholder = |list: &gtk::ListBox| -> gtk::Label {
+            let mut child = list.first_child();
+            while let Some(c) = child {
+                if let Ok(label) = c.clone().downcast::<gtk::Label>() {
+                    return label;
+                }
+                child = c.next_sibling();
+            }
+            panic!("placeholder label not found on listbox");
+        };
+
+        // 3. Non-matching search updates placeholders on both Installed and Running tabs.
+        search.set_text("zzzz-no-match");
+        search.emit_by_name::<()>("search-changed", &[]);
+        let installed_ph = find_placeholder(&installed_list);
+        let running_ph = find_placeholder(&running_list);
+        assert_eq!(installed_ph.label().as_str(), "No matching installed apps");
+        assert_eq!(running_ph.label().as_str(), "No matching running apps");
+
+        // Clearing search restores empty-list placeholder text.
+        search.set_text("");
+        search.emit_by_name::<()>("search-changed", &[]);
+        assert_eq!(installed_ph.label().as_str(), "Nothing here");
+        assert_eq!(running_ph.label().as_str(), "Nothing here");
+
+        dialog.close();
     });
 }
 

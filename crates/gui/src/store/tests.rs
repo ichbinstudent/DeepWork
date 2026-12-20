@@ -19,6 +19,7 @@ fn make_status(
         version: deepwork_core::VERSION.into(),
         now: 1_800_000_000.0,
         frozen_until: 0.0,
+        freeze_skip_until: 0.0,
         blocks: vec![BlockStatus {
             id: "blk-1".into(),
             config: if configs_omitted {
@@ -297,6 +298,7 @@ mod unix_tests {
             blocks: vec![],
             settings: deepwork_core::model::Settings::default(),
             frozen_until: 0.0,
+            freeze_skip_until: 0.0,
             net: NetStatus::default(),
             browser_policies: Default::default(),
             hardcore: HardcoreStatus::default(),

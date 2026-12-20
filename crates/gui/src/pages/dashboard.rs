@@ -17,10 +17,10 @@ use crate::editor;
 use crate::prefs;
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, badge, block_summary, decorative_icon, decorative_lock_icon, dot,
-    focus_listbox, glib_escape, icon_button, icon_button_labeled, live_line, pill, rebuild_listbox,
-    row_key, set_control_name, set_row_key, set_visible_with_fallback, text_button,
-    text_button_labeled,
+    AsyncFocusGuard, badge, decorative_icon, decorative_lock_icon, dot, focus_listbox, glib_escape,
+    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
+    row_key, schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
+    text_button, text_button_labeled, usage_quota_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
 use crate::window::Ctx;
@@ -223,8 +223,11 @@ fn active_row(
     (row, subtitle, b.clone())
 }
 
-fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
-    let summary = block_summary(&b.config);
+fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
+    let mut summary = idle_block_summary(b, now);
+    if let Some(quota) = usage_quota_label(b) {
+        summary.push_str(&format!(" · {quota}"));
+    }
     let row = adw::ActionRow::builder()
         .title(glib_escape(&b.config.name))
         .subtitle(glib_escape(&summary))
@@ -232,8 +235,64 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
         .build();
     set_row_key(&row, &b.id);
     row.add_prefix(&dot(&b.config.color));
+    if b.usage_metering {
+        let (text, class) = badge(b);
+        row.add_suffix(&pill(text, class));
+    }
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
+    }
+    if b.config.schedule_enabled && !b.config.schedule.is_empty() {
+        if let Some(paused_text) = schedule_paused_pill_text(b, now) {
+            row.add_suffix(&pill(&paused_text, "break"));
+            let resume = text_button_labeled(
+                "Resume schedule",
+                &["flat"],
+                &format!("Resume schedule for {}", b.config.name),
+            );
+            set_control_name(&resume, "resume-schedule");
+            {
+                let (ctx, id) = (ctx.clone(), b.id.clone());
+                resume.connect_clicked(move |_| {
+                    if let Some(b) = ctx.store.block(&id) {
+                        dialogs::resume_schedule(&ctx, &b);
+                    }
+                });
+            }
+            row.add_suffix(&resume);
+        } else {
+            let skip = text_button_labeled(
+                "Skip next",
+                &["flat"],
+                &format!("Skip next scheduled window for {}", b.config.name),
+            );
+            set_control_name(&skip, "skip-next");
+            {
+                let (ctx, id) = (ctx.clone(), b.id.clone());
+                skip.connect_clicked(move |_| {
+                    if let Some(b) = ctx.store.block(&id) {
+                        dialogs::skip_next_schedule(&ctx, &b);
+                    }
+                });
+            }
+            row.add_suffix(&skip);
+
+            let pause = icon_button_labeled(
+                "media-playback-pause-symbolic",
+                "Pause schedule",
+                &format!("Pause schedule for {}", b.config.name),
+            );
+            set_control_name(&pause, "pause-schedule");
+            {
+                let (ctx, id) = (ctx.clone(), b.id.clone());
+                pause.connect_clicked(move |_| {
+                    if let Some(b) = ctx.store.block(&id) {
+                        dialogs::pause_schedule(&ctx, &b);
+                    }
+                });
+            }
+            row.add_suffix(&pause);
+        }
     }
     let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
     set_control_name(&start, "start");
@@ -362,7 +421,7 @@ impl ListWidgets {
         });
         rebuild_listbox(&self.others_list, &idle_fallbacks, |list| {
             for b in idle {
-                list.append(&idle_row(ctx, b));
+                list.append(&idle_row(ctx, b, now));
             }
             self.others.set_visible(!idle.is_empty());
         });

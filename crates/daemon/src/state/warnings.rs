@@ -2,10 +2,13 @@ use deepwork_core::model::{Block, CompiledSchedule, MAX_WARNING_MINUTES, TimeZon
 
 use super::{Daemon, minutes_text};
 
+const FREEZE_WARNING_ID: &str = "__freeze__";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum WarningKind {
     Schedule,
     BreakEnd,
+    FreezeStarting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -34,8 +37,10 @@ impl Daemon {
             let blocks = &self.p.blocks;
             let block_counts = &self.block_counts;
             self.sent_warnings.retain(|k| {
-                (block_counts.contains_key(&k.block_id)
-                    || blocks.iter().any(|b| b.id == k.block_id))
+                let owner_exists = k.kind == WarningKind::FreezeStarting
+                    || block_counts.contains_key(&k.block_id)
+                    || blocks.iter().any(|b| b.id == k.block_id);
+                owner_exists
                     && k.target_sec > now_sec
                     && k.target_sec - now_sec <= k.lead_minutes as i64 * 60 + 60
             });
@@ -81,6 +86,31 @@ impl Daemon {
                 }
             }
         }
+        if !self.was_frozen
+            && let Some((target, _)) = self.next_scheduled_freeze_window(now, zone, mow)
+        {
+            let remaining = target - now;
+            if remaining > 0.0 {
+                let target_sec = target.round() as i64;
+                for &lead in &self.p.settings.warning_minutes {
+                    if lead == 0 || lead > MAX_WARNING_MINUTES {
+                        continue;
+                    }
+                    let lead_secs = lead as f64 * 60.0;
+                    if remaining <= lead_secs && remaining > (lead_secs - 60.0).max(0.0) {
+                        let key = WarningKey {
+                            block_id: FREEZE_WARNING_ID.to_string(),
+                            kind: WarningKind::FreezeStarting,
+                            target_sec,
+                            lead_minutes: lead,
+                        };
+                        if self.sent_warnings.insert(key) && !clock_jumped {
+                            pending.push(("Freeze".into(), WarningKind::FreezeStarting, lead));
+                        }
+                    }
+                }
+            }
+        }
         for (name, kind, lead) in pending {
             let mins = minutes_text(lead);
             let (title, body) = match kind {
@@ -91,6 +121,10 @@ impl Daemon {
                 WarningKind::BreakEnd => (
                     format!("{name} resumes soon"),
                     format!("Break ends in {mins}. Save your work."),
+                ),
+                WarningKind::FreezeStarting => (
+                    "Freeze starts soon".into(),
+                    format!("Screen locks in {mins}. Save your work."),
                 ),
             };
             self.push_event(now, "block_warning", title, body);

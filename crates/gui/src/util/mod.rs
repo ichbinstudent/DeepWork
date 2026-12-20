@@ -10,14 +10,15 @@ pub use focus::{
     AsyncFocusGuard, has_focus_within, present_dialog_with_focus, set_visible_with_fallback,
 };
 pub use format::{
-    all_apps_but, all_websites_but, badge, block_summary, glib_escape, list_summary, live_line,
-    log_and_format_client_error, log_and_format_export_dialog_error,
+    all_apps_but, all_websites_but, badge, glib_escape, idle_block_summary, list_summary,
+    live_line, log_and_format_client_error, log_and_format_export_dialog_error,
     log_and_format_file_read_error, log_and_format_file_save_error,
-    log_and_format_json_serialize_error, plural, short_duration,
+    log_and_format_json_serialize_error, plural, schedule_paused_pill_text, short_duration,
+    usage_quota_label,
 };
 // Preserved as public `crate::util` exports even though current callers go through wrappers.
 #[allow(unused_imports)]
-pub use format::{format_client_error, list_summary_for};
+pub use format::{block_summary, format_client_error, list_summary_for};
 pub use forms::{FormError, FormStatus};
 pub use lists::{
     focus_listbox, rebuild_listbox, row_key, set_control_name, set_row_key, signature,

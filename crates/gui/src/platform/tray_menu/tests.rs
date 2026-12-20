@@ -409,6 +409,8 @@ fn freeze_item_omitted_when_unsupported_on_windows() {
         freeze: false,
         restart_lock: true,
         hardcore: false,
+        usage_limit_apps: true,
+        usage_limit_websites: false,
     };
     let (_, items) = compute(Some(&s), None, 0.0, None);
     assert!(

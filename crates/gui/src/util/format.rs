@@ -170,10 +170,42 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
     if cfg.schedule_enabled && !cfg.schedule.is_empty() {
         parts.push(describe_schedule(&cfg.schedule));
     }
+    if cfg.usage_limit_enabled && cfg.usage_limit_minutes > 0 {
+        parts.push(format!(
+            "{}/day limit",
+            short_duration(cfg.usage_limit_minutes as f64 * 60.0)
+        ));
+    }
     if cfg.lock != LockKind::None {
         parts.push(format!("Lock: {}", cfg.lock.label()));
     }
     parts.join(" · ")
+}
+
+/// Pill text when a block's schedule is temporarily paused or skipped, e.g.
+/// `"Paused until Mon 09:00"`.
+pub fn schedule_paused_pill_text(b: &BlockStatus, now: f64) -> Option<String> {
+    if b.config.schedule_enabled && b.schedule_paused_until > now {
+        Some(format!(
+            "Paused until {}",
+            format_time(b.schedule_paused_until)
+        ))
+    } else {
+        None
+    }
+}
+
+/// Subtitle for an idle block row, appending the next scheduled start time
+/// when the schedule is paused or skipped.
+pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
+    let mut s = block_summary(&b.config);
+    if b.config.schedule_enabled
+        && b.schedule_paused_until > now
+        && let Some(next) = b.next_sched_start
+    {
+        s.push_str(&format!(" · Next: {}", format_time(next)));
+    }
+    s
 }
 
 /// One-line live state for an active block.
@@ -214,6 +246,23 @@ pub fn live_line(b: &BlockStatus, now: f64) -> String {
     s
 }
 
+/// Remaining daily usage label for a block list row, when a daily usage limit
+/// is configured.
+pub fn usage_quota_label(b: &BlockStatus) -> Option<String> {
+    if !b.config.usage_limit_enabled || b.config.usage_limit_minutes == 0 {
+        return None;
+    }
+    if b.usage_exhausted {
+        return Some("Daily limit reached".into());
+    }
+    let left = if b.usage_left > 0.0 && b.usage_left < 60.0 {
+        "<1m".into()
+    } else {
+        short_duration(b.usage_left)
+    };
+    Some(format!("{left} left today"))
+}
+
 /// Badge for a block: (text, css class).
 pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
     if b.on_break {
@@ -225,8 +274,12 @@ pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
         ("Hardcore", "locked")
     } else if b.active && b.session_locked {
         ("Locked", "locked")
+    } else if b.active && b.usage_exhausted {
+        ("Limit reached", "active")
     } else if b.active {
         ("Active", "active")
+    } else if b.usage_metering {
+        ("Tracking", "active")
     } else if b.protected && b.settings_locked {
         ("Protected", "locked")
     } else if b.config.schedule_enabled && !b.config.schedule.is_empty() {

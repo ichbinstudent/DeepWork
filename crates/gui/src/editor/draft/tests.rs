@@ -715,3 +715,27 @@ fn window_title_draft_validation_dedup_and_lock_rules() {
     assert_eq!(locked.config.window_titles, ["*sports*"]);
     assert!(!locked.is_dirty("", "", "", "", ""));
 }
+
+#[test]
+fn remove_apps_is_case_insensitive_and_preserves_locked_apps() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            app_mode: AppMode::Block,
+            apps: vec!["Steam".into(), "org.mozilla.firefox".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    // Add a new unlocked app while locked.
+    draft
+        .add_apps(&["discord".into(), "DiscordCanary".into()])
+        .unwrap();
+    assert_eq!(
+        draft.config.apps,
+        ["Steam", "org.mozilla.firefox", "discord", "DiscordCanary"]
+    );
+
+    // Removing a mix of locked and unlocked rules only removes unlocked ones.
+    draft.remove_apps(&["steam".into(), "DISCORD".into(), "discordcanary".into()]);
+    assert_eq!(draft.config.apps, ["Steam", "org.mozilla.firefox"]);
+}

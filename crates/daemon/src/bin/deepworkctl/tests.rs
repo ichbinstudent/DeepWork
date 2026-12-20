@@ -1511,6 +1511,89 @@ fn run_break_and_end_break_in_process() {
 }
 
 #[test]
+fn pause_schedule_cli_parsing_and_status_display() {
+    let t = 1_794_214_500.0;
+    let (key, until, spec) = parse_pause_schedule(&["Work", "2h"], t).unwrap();
+    assert_eq!(key, "Work");
+    assert_eq!(until, t + 7200.0);
+    assert_eq!(spec, "2h");
+
+    let (key2, _until2, spec2) = parse_pause_schedule(&["Work", "2026-11-10", "09:00"], t).unwrap();
+    assert_eq!(key2, "Work");
+    assert_eq!(spec2, "2026-11-10 09:00");
+
+    assert!(parse_pause_schedule(&["Work"], t).is_err());
+
+    let mut b = sample_block("id-sched", "Work");
+    b.config.schedule_enabled = true;
+    b.config.schedule = vec![[540, 1020]];
+    b.schedule_paused_until = t + 3600.0;
+    let idle_line = format_status_line(&b, t);
+    assert!(
+        idle_line.contains("schedule paused until"),
+        "expected paused schedule state in: {idle_line}"
+    );
+
+    b.active = true;
+    b.window_end = Some(t + 1800.0);
+    let active_line = format_status_line(&b, t);
+    assert!(
+        active_line.contains("schedule paused until"),
+        "expected paused schedule note on active line: {active_line}"
+    );
+
+    assert!(USAGE.contains("pause-schedule"));
+    assert!(USAGE.contains("skip-next"));
+    assert!(USAGE.contains("resume-schedule"));
+}
+
+#[test]
+fn freeze_schedule_subcommands_parse_and_validate() {
+    assert_eq!(parse_freeze_cmd(&["show"]), Ok(FreezeCmd::Show));
+    assert_eq!(parse_freeze_cmd(&["enable"]), Ok(FreezeCmd::Enable));
+    assert_eq!(parse_freeze_cmd(&["disable"]), Ok(FreezeCmd::Disable));
+    assert_eq!(parse_freeze_cmd(&["clear"]), Ok(FreezeCmd::Clear));
+    assert_eq!(parse_freeze_cmd(&["skip"]), Ok(FreezeCmd::Skip));
+    assert_eq!(
+        parse_freeze_cmd(&["--yes", "30"]),
+        Ok(FreezeCmd::Now {
+            target: DurationArg::Minutes(30),
+            yes: true
+        })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["--yes", "--until", "23:30"]),
+        Ok(FreezeCmd::Now {
+            target: DurationArg::Until("23:30".into()),
+            yes: true
+        })
+    );
+
+    // Overnight bedtime schedule on weekdays wraps onto the next day.
+    let set_cmd = parse_freeze_cmd(&["set", "--enable", "mon-fri:23:00-07:00"]).unwrap();
+    match set_cmd {
+        FreezeCmd::Set { ranges, enable } => {
+            assert!(enable);
+            assert!(!ranges.is_empty());
+            // Mon 23:00-24:00 -> [1380, 1440], Tue 00:00-07:00 -> [1440, 1860], merged as [1380, 1860].
+            assert!(ranges.contains(&[1380, 1860]), "got: {ranges:?}");
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // Invalid >12h window rejected at parse time.
+    assert!(parse_freeze_cmd(&["set", "mon:08:00-21:00"]).is_err());
+    // Invalid <30m gap rejected at parse time.
+    assert!(parse_freeze_cmd(&["set", "mon:08:00-10:00", "mon:10:15-12:00"]).is_err());
+    // Missing specs rejected.
+    assert!(parse_freeze_cmd(&["set"]).is_err());
+    // Extra args on simple subcommands rejected.
+    assert!(parse_freeze_cmd(&["skip", "extra"]).is_err());
+    assert!(USAGE.contains("freeze show"));
+    assert!(USAGE.contains("freeze skip"));
+}
+
+#[test]
 fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
     let clean = Status::default();
     let mut clean_buf = Vec::new();

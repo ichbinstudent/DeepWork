@@ -1,6 +1,6 @@
 use deepwork_core::model::{
-    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, Settings, current_zone,
-    minute_of_week_in,
+    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, Settings, TimeZone,
+    current_zone, minute_of_week_in,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -18,6 +18,7 @@ impl Daemon {
         b: &'a Block,
         now: f64,
         mow: f64,
+        zone: &TimeZone,
         omit_config: bool,
     ) -> BlockStatusWire<'a> {
         let window = self.block_window_at(b, now, mow);
@@ -32,6 +33,16 @@ impl Daemon {
         let enforcing = in_window && !on_break;
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
         let exit_cooldown = active_exit_cooldown_for_window(b, now, in_window);
+        let suppressed_until = b.schedule_suppressed_until();
+        let schedule_paused_until = if b.config.schedule_enabled && suppressed_until > now {
+            suppressed_until
+        } else {
+            0.0
+        };
+        let next_sched_start = match self.compiled_schedules.get(&b.id) {
+            Some(compiled) => b.next_sched_start_at(now, compiled, mow, zone),
+            None => b.next_sched_start_in(now, zone),
+        };
         BlockStatusWire {
             id: &b.id,
             config: (!omit_config).then_some(b.config.as_ref()),
@@ -50,10 +61,19 @@ impl Daemon {
             },
             window_start: window.map(|w| w.0),
             window_end: window.map(|w| w.1),
+            schedule_paused_until,
+            next_sched_start,
             pause_until: if paused { b.rt.pause_until } else { 0.0 },
             break_cooldown_until: effective_break_cooldown_until(b, now),
             pomodoro,
             allowance_left: b.allowance_left(now),
+            usage_left: b.usage_left(now),
+            usage_metering: self.active_metered_blocks.contains(&b.id)
+                && b.usage_limit_active()
+                && !b.usage_exhausted(now)
+                && !enforcing
+                && !on_break,
+            usage_exhausted: b.usage_exhausted(now),
             lock_reason: locked.then_some(b.config.lock),
             protected,
             effective_website_count,
@@ -77,8 +97,9 @@ impl Daemon {
 
     #[cfg(test)]
     pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
-        let mow = minute_of_week_in(now, &current_zone());
-        BlockStatus::from(self.block_status_wire(b, now, mow, false))
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        BlockStatus::from(self.block_status_wire(b, now, mow, &zone, false))
     }
 
     #[cfg(test)]
@@ -92,12 +113,14 @@ impl Daemon {
         known_config_version: Option<u64>,
     ) -> StatusWire<'_> {
         let omit_configs = known_config_version == Some(self.config_version);
-        let mow = minute_of_week_in(now, &current_zone());
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
         StatusWire {
             version: deepwork_core::VERSION,
             now,
-            frozen_until: if self.p.frozen_until > now {
-                self.p.frozen_until
+            frozen_until: self.effective_frozen_until_at(now, mow),
+            freeze_skip_until: if self.p.freeze_skip_until > now {
+                self.p.freeze_skip_until
             } else {
                 0.0
             },
@@ -105,7 +128,7 @@ impl Daemon {
                 .p
                 .blocks
                 .iter()
-                .map(|b| self.block_status_wire(b, now, mow, omit_configs))
+                .map(|b| self.block_status_wire(b, now, mow, &zone, omit_configs))
                 .collect(),
             settings: &self.p.settings,
             net: &self.net,
@@ -134,6 +157,10 @@ fn active_exit_cooldown_for_window(
         .map(|(&action, &until)| (action, until))
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Serialize)]
 pub(super) struct BlockStatusWire<'a> {
     id: &'a str,
@@ -148,12 +175,26 @@ pub(super) struct BlockStatusWire<'a> {
     on_break: bool,
     paused: bool,
     session_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_end: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    schedule_paused_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_sched_start: Option<f64>,
     pause_until: f64,
     break_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pomodoro: Option<(bool, f64)>,
     allowance_left: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    usage_left: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usage_metering: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usage_exhausted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lock_reason: Option<LockKind>,
     protected: bool,
     effective_website_count: usize,
@@ -171,6 +212,8 @@ pub(super) struct StatusWire<'a> {
     version: &'static str,
     now: f64,
     frozen_until: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    freeze_skip_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
     settings: &'a Settings,
     net: &'a NetStatus,
@@ -201,10 +244,15 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             session_until,
             window_start,
             window_end,
+            schedule_paused_until,
+            next_sched_start,
             pause_until,
             break_cooldown_until,
             pomodoro,
             allowance_left,
+            usage_left,
+            usage_metering,
+            usage_exhausted,
             lock_reason,
             protected,
             effective_website_count,
@@ -229,10 +277,15 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             session_until,
             window_start,
             window_end,
+            schedule_paused_until,
+            next_sched_start,
             pause_until,
             break_cooldown_until,
             pomodoro,
             allowance_left,
+            usage_left,
+            usage_metering,
+            usage_exhausted,
             lock_reason,
             protected,
             effective_website_count,
@@ -253,6 +306,7 @@ impl From<StatusWire<'_>> for Status {
             version,
             now,
             frozen_until,
+            freeze_skip_until,
             blocks,
             settings,
             net,
@@ -267,6 +321,7 @@ impl From<StatusWire<'_>> for Status {
             version: version.into(),
             now,
             frozen_until,
+            freeze_skip_until,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             settings: settings.clone(),
             net: net.clone(),

@@ -385,6 +385,8 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
         random_length: 48,
         cooldown_minutes: 15,
         allowance_minutes: 10,
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
         break_every: 25,
         break_length: 5,
         protect_until: 2_000_000_000.0,
@@ -407,6 +409,8 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
     assert_eq!(copy.random_length, source.random_length);
     assert_eq!(copy.cooldown_minutes, source.cooldown_minutes);
     assert_eq!(copy.allowance_minutes, source.allowance_minutes);
+    assert_eq!(copy.usage_limit_enabled, source.usage_limit_enabled);
+    assert_eq!(copy.usage_limit_minutes, source.usage_limit_minutes);
     assert_eq!(copy.break_every, source.break_every);
     assert_eq!(copy.break_length, source.break_length);
 
@@ -416,6 +420,57 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
     assert_eq!(renamed.websites, source.websites);
     assert_eq!(renamed.window_titles, source.window_titles);
     assert_eq!(renamed.lock, source.lock);
+}
+
+#[test]
+fn usage_limit_window_and_local_midnight_rollover() {
+    let zone = fixed_zone(-5 * 3600); // UTC-5
+    // 2027-01-15 23:55:00 local (UTC-5) = 2027-01-16 04:55:00 UTC
+    let t_before_midnight = "2027-01-16T04:55:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second() as f64;
+    let t_midnight = "2027-01-16T05:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second() as f64;
+
+    let mut b = Block::new(BlockConfig {
+        name: "Social".into(),
+        websites: vec!["reddit.com".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 15,
+        ..Default::default()
+    });
+    assert!(b.usage_limit_active());
+    assert_eq!(b.usage_left_in(t_before_midnight, &zone), 900.0);
+    assert!(!b.usage_exhausted_in(t_before_midnight, &zone));
+    assert!(b.usage_window_in(t_before_midnight, &zone).is_none());
+
+    let day_key = today_key_in(t_before_midnight, &zone);
+    assert_eq!(day_key, "2027-01-15");
+    b.rt.usage_used.insert(day_key, 900.0);
+
+    assert_eq!(b.usage_left_in(t_before_midnight, &zone), 0.0);
+    assert!(b.usage_exhausted_in(t_before_midnight, &zone));
+    let (start, end) = b.usage_window_in(t_before_midnight, &zone).unwrap();
+    assert!(start < t_before_midnight);
+    assert_eq!(end, t_midnight);
+
+    // At local midnight, quota rolls over to a fresh day.
+    assert!(!b.usage_exhausted_in(t_midnight, &zone));
+    assert_eq!(b.usage_left_in(t_midnight, &zone), 900.0);
+    assert!(b.usage_window_in(t_midnight, &zone).is_none());
+}
+
+#[test]
+fn legacy_block_json_deserializes_usage_defaults() {
+    let legacy = r#"{"id":"abc","config":{"name":"Legacy","allowance_minutes":10},"rt":{}}"#;
+    let b: Block = serde_json::from_str(legacy).unwrap();
+    assert_eq!(b.config.allowance_minutes, 10);
+    assert!(!b.config.usage_limit_enabled);
+    assert_eq!(b.config.usage_limit_minutes, 0);
+    assert!(b.rt.usage_used.is_empty());
 }
 
 #[test]
