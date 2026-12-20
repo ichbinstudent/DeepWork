@@ -312,6 +312,9 @@ pub struct BlockConfig {
     pub protect_until: f64,
 }
 
+pub const MIN_RANDOM_LENGTH: u32 = 24;
+pub const MAX_RANDOM_LENGTH: u32 = 500;
+
 impl Default for BlockConfig {
     fn default() -> Self {
         Self {
@@ -900,7 +903,7 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
     }
     c.lists.retain(|id| seen.insert(id.clone()));
     c.schedule = normalize_schedule(&c.schedule);
-    c.random_length = c.random_length.clamp(8, 500);
+    c.random_length = c.random_length.clamp(MIN_RANDOM_LENGTH, MAX_RANDOM_LENGTH);
     c.cooldown_minutes = c
         .cooldown_minutes
         .clamp(MIN_COOLDOWN_MINUTES, MAX_COOLDOWN_MINUTES);

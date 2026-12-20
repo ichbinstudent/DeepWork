@@ -7,7 +7,7 @@ use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, COLORS, LockKind, MAX_COOLDOWN_MINUTES, MAX_PROTECT_SECONDS,
-    MIN_COOLDOWN_MINUTES, WebsiteMode,
+    MAX_RANDOM_LENGTH, MIN_COOLDOWN_MINUTES, MIN_RANDOM_LENGTH, WebsiteMode,
 };
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use deepwork_core::{describe_schedule, format_time};
@@ -914,7 +914,8 @@ fn open_inner(
         .build();
     lock_row.set_selected(kinds.iter().position(|l| *l == cfg.lock).unwrap_or(0) as u32);
     lock_row.set_subtitle(cfg.lock.description());
-    let random_len = adw::SpinRow::with_range(8.0, 500.0, 8.0);
+    let random_len =
+        adw::SpinRow::with_range(MIN_RANDOM_LENGTH as f64, MAX_RANDOM_LENGTH as f64, 8.0);
     random_len.set_title("Characters to type");
     random_len.set_subtitle("Longer is harder to get through on a whim");
     random_len.set_value(cfg.random_length as f64);
@@ -1196,7 +1197,7 @@ fn open_inner(
         password.set_sensitive(false);
         random_len
             .adjustment()
-            .set_lower(original.random_length as f64);
+            .set_lower((original.random_length as f64).max(MIN_RANDOM_LENGTH as f64));
         cooldown_mins
             .adjustment()
             .set_lower(original.cooldown_minutes as f64);
