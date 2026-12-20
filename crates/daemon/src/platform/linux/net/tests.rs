@@ -76,11 +76,13 @@ fn startup_defers_firewall_cleanup_to_first_apply() {
 
     // First apply with an idle plan removes the leftover table.
     net.apply(NetWant::default());
+    net.wait_idle();
     assert_eq!(state.applies.load(Ordering::SeqCst), 1);
     assert!(state.live_json.lock().unwrap().is_none());
 
     // Subsequent idle applies are no-ops.
     net.apply(NetWant::default());
+    net.wait_idle();
     assert_eq!(state.applies.load(Ordering::SeqCst), 1);
 }
 
@@ -100,11 +102,13 @@ fn apply_detects_flushed_or_altered_chains_and_reapplies_ruleset() {
 
     // Initial apply installs the full ruleset.
     net.apply(want);
+    net.wait_idle();
     assert_eq!(state.applies.load(Ordering::SeqCst), 1);
 
     // Recheck after >10s with intact ruleset does not reapply.
     net.last_check = Instant::now() - Duration::from_secs(11);
     net.apply(want);
+    net.wait_idle();
     assert_eq!(state.applies.load(Ordering::SeqCst), 1);
 
     // Flush `guard` chain while keeping `table inet deepwork` and `chain guard`.
@@ -119,6 +123,7 @@ fn apply_detects_flushed_or_altered_chains_and_reapplies_ruleset() {
     }
     net.last_check = Instant::now() - Duration::from_secs(11);
     net.apply(want);
+    net.wait_idle();
     assert_eq!(
         state.applies.load(Ordering::SeqCst),
         2,
@@ -136,9 +141,165 @@ fn apply_detects_flushed_or_altered_chains_and_reapplies_ruleset() {
     }
     net.last_check = Instant::now() - Duration::from_secs(11);
     net.apply(want);
+    net.wait_idle();
     assert_eq!(
         state.applies.load(Ordering::SeqCst),
         3,
         "altered web_redirect port must trigger atomic reapply"
     );
+}
+
+struct BlockingFirewallState {
+    gate: (Mutex<bool>, Condvar),
+    entered: (Mutex<bool>, Condvar),
+    applied: Mutex<Vec<NetWant>>,
+    removes: AtomicUsize,
+    fail_with: Mutex<Option<String>>,
+}
+
+struct BlockingFirewall(Arc<BlockingFirewallState>);
+
+impl BlockingFirewall {
+    fn new() -> (Self, Arc<BlockingFirewallState>) {
+        let state = Arc::new(BlockingFirewallState {
+            gate: (Mutex::new(false), Condvar::new()),
+            entered: (Mutex::new(false), Condvar::new()),
+            applied: Mutex::new(Vec::new()),
+            removes: AtomicUsize::new(0),
+            fail_with: Mutex::new(None),
+        });
+        (Self(Arc::clone(&state)), state)
+    }
+
+    fn wait_gate(&self) {
+        {
+            let mut e = self.0.entered.0.lock().unwrap();
+            *e = true;
+            self.0.entered.1.notify_all();
+        }
+        let mut open = self.0.gate.0.lock().unwrap();
+        while !*open {
+            open = self.0.gate.1.wait(open).unwrap();
+        }
+    }
+}
+
+impl Firewall for BlockingFirewall {
+    fn matches(&self, _cfg: &netfilter::Config, _want: NetWant) -> bool {
+        self.wait_gate();
+        true
+    }
+
+    fn apply(&self, _cfg: &netfilter::Config, want: NetWant) -> Result<(), String> {
+        self.wait_gate();
+        self.0.applied.lock().unwrap().push(want);
+        if let Some(err) = self.0.fail_with.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn remove(&self) {
+        self.0.removes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn apply_is_non_blocking_coalesces_transitions_and_publishes_status() {
+    let (fw, state) = BlockingFirewall::new();
+    let mut net = LinuxNet::with_firewall(&test_opts(), Box::new(fw));
+    let live = Arc::clone(&net.live_workers);
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+
+    let first = NetWant {
+        doh: true,
+        filter: false,
+        tunnels: false,
+    };
+    let start = Instant::now();
+    net.apply(first);
+    assert!(
+        start.elapsed() < Duration::from_millis(50),
+        "LinuxNet::apply must return immediately"
+    );
+
+    // Wait until worker is blocked inside firewall.apply(first).
+    {
+        let mut e = state.entered.0.lock().unwrap();
+        while !*e {
+            e = state.entered.1.wait(e).unwrap();
+        }
+    }
+
+    // Status remains non-blocking while worker is blocked.
+    let status_start = Instant::now();
+    let mid_status = net.status();
+    assert!(status_start.elapsed() < Duration::from_millis(50));
+    assert!(!mid_status.doh_blocked);
+
+    // Fire rapid state transitions; intermediate states must coalesce to the latest.
+    let middle = NetWant {
+        doh: true,
+        filter: true,
+        tunnels: false,
+    };
+    let final_want = NetWant {
+        doh: false,
+        filter: false,
+        tunnels: true,
+    };
+    let rapid_start = Instant::now();
+    net.apply(middle);
+    net.apply(NetWant {
+        doh: true,
+        filter: true,
+        tunnels: true,
+    });
+    net.apply(final_want);
+    assert!(
+        rapid_start.elapsed() < Duration::from_millis(50),
+        "rapid coalesced applies must not block"
+    );
+
+    // Release gate and wait for worker to finish.
+    {
+        let mut open = state.gate.0.lock().unwrap();
+        *open = true;
+        state.gate.1.notify_all();
+    }
+    net.wait_idle();
+
+    let history = state.applied.lock().unwrap().clone();
+    assert_eq!(
+        history,
+        vec![first, final_want],
+        "intermediate transitions should coalesce to latest NetWant"
+    );
+    let status = net.status();
+    assert!(!status.doh_blocked);
+    assert!(status.tunnels_blocked);
+    assert!(status.error.is_none());
+
+    // Timeout / error is surfaced via firewall_error snapshot.
+    *state.fail_with.lock().unwrap() = Some("nft timed out after 5s".into());
+    net.apply(first);
+    net.wait_idle();
+    let err_status = net.status();
+    assert!(
+        err_status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("nft timed out")),
+        "expected timeout error in status, got {:?}",
+        err_status.error
+    );
+
+    // Cleanup runs synchronously and clears state.
+    net.cleanup();
+    assert_eq!(state.removes.load(Ordering::SeqCst), 1);
+    assert!(net.status().error.is_none());
+
+    // Dropping LinuxNet stops and joins its worker thread cleanly.
+    drop(net);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
 }
