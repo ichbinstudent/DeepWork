@@ -11,7 +11,10 @@ use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
     next_schedule_start_in, schedule_window_in, today_key, today_key_in,
 };
-use super::validation::{domain_matches, domain_matches_set};
+use super::validation::{
+    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
+    website_rule_host,
+};
 
 /// What a block's own website rules mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -136,9 +139,31 @@ impl BlockConfig {
             out.extend(l.websites.iter().map(|w| w.to_string()));
         }
         if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
-            let exceptions: HashSet<&str> =
-                self.website_exceptions.iter().map(String::as_str).collect();
-            out.retain(|d| !domain_matches_set(d, &exceptions));
+            let bare_exceptions: HashSet<&str> = self
+                .website_exceptions
+                .iter()
+                .filter(|w| is_bare_domain_rule(w))
+                .map(String::as_str)
+                .collect();
+            let path_exceptions: Vec<&str> = self
+                .website_exceptions
+                .iter()
+                .filter(|w| is_path_or_wildcard_rule(w))
+                .map(String::as_str)
+                .collect();
+            out.retain(|d| {
+                if domain_matches_set(website_rule_host(d), &bare_exceptions) {
+                    return false;
+                }
+                if is_path_or_wildcard_rule(d)
+                    && path_exceptions
+                        .iter()
+                        .any(|ex| website_rule_covered_by(d, ex))
+                {
+                    return false;
+                }
+                true
+            });
             if self.lock == LockKind::Hardcore
                 && let Some(hc) = crate::lists::get(HARDCORE_LIST)
             {
@@ -221,7 +246,7 @@ impl BlockConfig {
         let excluded = |d: &str| {
             self.website_exceptions
                 .iter()
-                .any(|ex| domain_matches(d, ex))
+                .any(|ex| website_rule_covered_by(d, ex))
         };
         if self.websites.iter().any(|d| !excluded(d)) {
             return false;

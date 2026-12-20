@@ -565,17 +565,21 @@ fn protect_until_capped_at_90_days() {
 
 #[test]
 fn website_exceptions_validation_and_weakening_reasons() {
-    // validate_config normalizes and deduplicates website_exceptions.
+    // validate_config normalizes and deduplicates website_exceptions, preserving paths.
     let cfg = validate_config(BlockConfig {
         website_exceptions: vec![
             " https://WWW.LinkedIn.com/feed ".into(),
+            "linkedin.com/feed/".into(),
             "linkedin.com".into(),
             "   ".into(),
         ],
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(cfg.website_exceptions, vec!["linkedin.com"]);
+    assert_eq!(
+        cfg.website_exceptions,
+        vec!["linkedin.com/feed", "linkedin.com"]
+    );
 
     // Rejects invalid domain in website_exceptions.
     assert!(
@@ -750,6 +754,121 @@ fn upgrading_from_no_lock_is_not_weakening() {
         weakening_reasons(&old, &mixed, false),
         vec!["remove websites"]
     );
+}
+
+#[test]
+fn website_rule_normalization_preserves_paths_and_wildcards_and_rejects_unsupported_syntax() {
+    assert_eq!(
+        normalize_website_rule("https://www.youtube.com/shorts").unwrap(),
+        "youtube.com/shorts"
+    );
+    assert_eq!(
+        normalize_website_rule("https://WWW.YouTube.COM/Shorts/").unwrap(),
+        "youtube.com/Shorts"
+    );
+    assert_eq!(
+        normalize_website_rule("youtube.com/@mitocw").unwrap(),
+        "youtube.com/@mitocw"
+    );
+    assert_eq!(
+        normalize_website_rule("reddit.com/r/*/top").unwrap(),
+        "reddit.com/r/*/top"
+    );
+    assert_eq!(
+        normalize_website_rule("*.reddit.com/r/**/top/").unwrap(),
+        "reddit.com/r/*/top"
+    );
+    assert_eq!(
+        normalize_website_rule("https://youtube.com/watch?v=dQw4w9WgXcQ").unwrap(),
+        "youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(
+        normalize_website_rule("https://www.youtube.com/").unwrap(),
+        "youtube.com"
+    );
+    assert_eq!(
+        normalize_website_rule("youtube.com/*").unwrap(),
+        "youtube.com"
+    );
+    assert_eq!(normalize_website_rule("reddit.com").unwrap(), "reddit.com");
+
+    // Unsupported wildcard syntax in host or path must fail with actionable errors.
+    for bad in [
+        "example.*",
+        "sub.*.example.com",
+        "ex*mple.com",
+        "*.com",
+        "*",
+        "reddit.com/r/[a-z]",
+        "reddit.com/r/{all,popular}",
+        "reddit.com/r/all\\top",
+        "youtube.com/shorts#section",
+        "ftp://example.com/files",
+    ] {
+        assert!(
+            normalize_website_rule(bad).is_err(),
+            "expected {bad:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn website_rule_coverage_and_weakening_for_paths_and_exceptions() {
+    assert!(website_rule_covered_by("youtube.com/shorts", "youtube.com"));
+    assert!(website_rule_covered_by(
+        "m.youtube.com/shorts",
+        "youtube.com"
+    ));
+    assert!(!website_rule_covered_by(
+        "youtube.com",
+        "youtube.com/shorts"
+    ));
+    assert!(website_rule_covered_by(
+        "reddit.com/r/all/top",
+        "reddit.com/r/*/top"
+    ));
+    assert!(website_rule_covered_by(
+        "reddit.com/r/all/top/week",
+        "reddit.com/r/*/top"
+    ));
+    assert!(!website_rule_covered_by(
+        "reddit.com/r/all/new",
+        "reddit.com/r/*/top"
+    ));
+
+    // Narrowing a locked bare domain to a path rule must be refused.
+    let bare = BlockConfig {
+        websites: vec!["youtube.com".into()],
+        ..Default::default()
+    };
+    let narrowed = BlockConfig {
+        websites: vec!["youtube.com/shorts".into()],
+        ..Default::default()
+    };
+    assert!(weakening_reasons(&bare, &narrowed, false).contains(&"remove websites"));
+
+    // Removing a locked path rule must be refused.
+    let with_path = BlockConfig {
+        websites: vec!["youtube.com/shorts".into()],
+        ..Default::default()
+    };
+    let empty = BlockConfig::default();
+    assert!(weakening_reasons(&with_path, &empty, false).contains(&"remove websites"));
+
+    // Adding a path exception while locked must be refused.
+    let mut with_path_ex = bare.clone();
+    with_path_ex
+        .website_exceptions
+        .push("youtube.com/@mitocw".into());
+    assert!(weakening_reasons(&bare, &with_path_ex, false).contains(&"add website exceptions"));
+
+    // Adding a new path rule while locked is allowed.
+    let mut added_path = with_path.clone();
+    added_path.websites.push("reddit.com/r/all".into());
+    assert!(weakening_reasons(&with_path, &added_path, false).is_empty());
+
+    // Widening a path rule to the whole bare domain is stricter and allowed.
+    assert!(weakening_reasons(&with_path, &bare, false).is_empty());
 }
 
 #[test]

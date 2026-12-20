@@ -14,7 +14,7 @@ fn add_arguments() {
     .unwrap();
     assert_eq!(cfg.lock, LockKind::Strict);
     assert_eq!(cfg.lists, ["social"]);
-    assert_eq!(cfg.websites, ["reddit.com"]);
+    assert_eq!(cfg.websites, ["reddit.com/r/x"]);
     assert_eq!(
         parse_add("DefaultLock", &["example.com"]).unwrap().lock,
         LockKind::Random

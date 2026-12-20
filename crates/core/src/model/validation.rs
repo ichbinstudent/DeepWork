@@ -317,6 +317,290 @@ pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
     normalize_domain_cow(raw).map(Cow::into_owned)
 }
 
+/// Maximum byte length of a normalized website rule (domain + optional path/query).
+pub const MAX_WEBSITE_RULE_LEN: usize = 2048;
+
+/// Split a normalized website rule into `(host, optional_path_and_query)`.
+///
+/// Bare domains return `(rule, None)`. Path or wildcard rules return
+/// `(host, Some("/..."))`.
+#[inline]
+pub fn website_rule_parts(rule: &str) -> (&str, Option<&str>) {
+    match rule.find('/') {
+        Some(i) => (&rule[..i], Some(&rule[i..])),
+        None => (rule, None),
+    }
+}
+
+/// Return the normalized lowercase host portion of a website rule.
+#[inline]
+pub fn website_rule_host(rule: &str) -> &str {
+    website_rule_parts(rule).0
+}
+
+/// Whether `rule` is a bare domain (no URL path or wildcard component).
+#[inline]
+pub fn is_bare_domain_rule(rule: &str) -> bool {
+    !rule.contains('/')
+}
+
+/// Whether `rule` specifies a URL path or wildcard pattern (browser-scoped).
+#[inline]
+pub fn is_path_or_wildcard_rule(rule: &str) -> bool {
+    rule.contains('/')
+}
+
+/// Whether `rule` contains a wildcard `*`.
+#[inline]
+pub fn website_rule_has_wildcard(rule: &str) -> bool {
+    rule.contains('*')
+}
+
+/// Iterative wildcard prefix matcher where `*` matches zero or more bytes and
+/// `pattern` has an implicit trailing `*` (matching Chromium URL filter and
+/// Firefox `WebsiteFilter` `*://host/path*` prefix semantics).
+fn wildcard_prefix_matches(text: &str, pattern: &str) -> bool {
+    let t = text.as_bytes();
+    let p = pattern.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    // `pattern` matched a prefix of `text` if we reached the end of `pattern`,
+    // OR check if `pattern` already matched completely before `ti == t.len()`.
+    pi == p.len()
+}
+
+/// Prefix-aware wildcard check: returns true if `pattern` (with implicit
+/// trailing `*`) matches `text`.
+fn path_pattern_covers(narrower_path: &str, broader_path: &str) -> bool {
+    if narrower_path == broader_path {
+        return true;
+    }
+    if !broader_path.contains('*') {
+        return narrower_path.starts_with(broader_path);
+    }
+    // Append an implicit trailing `*` if not already present so
+    // `reddit.com/r/*/top` covers `reddit.com/r/all/top/week`.
+    if broader_path.ends_with('*') {
+        wildcard_prefix_matches(narrower_path, broader_path)
+    } else {
+        let mut with_star = String::with_capacity(broader_path.len() + 1);
+        with_star.push_str(broader_path);
+        with_star.push('*');
+        wildcard_prefix_matches(narrower_path, &with_star)
+    }
+}
+
+/// Whether `narrower` is completely covered by `broader` (both normalized
+/// website rules).
+///
+/// - A bare domain covers itself, all subdomains, and all paths on them.
+/// - A path rule never covers a bare domain.
+/// - A path rule covers another path rule on the same or subdomain host when
+///   its path prefix/wildcard matches.
+pub fn website_rule_covered_by(narrower: &str, broader: &str) -> bool {
+    let (n_host, n_path) = website_rule_parts(narrower);
+    let (b_host, b_path) = website_rule_parts(broader);
+    if !domain_matches(n_host, b_host) {
+        return false;
+    }
+    match (n_path, b_path) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(np), Some(bp)) => path_pattern_covers(np, bp),
+    }
+}
+
+/// Normalize and validate a website rule: a bare domain (e.g. `reddit.com`),
+/// a URL path prefix (e.g. `youtube.com/shorts`, `youtube.com/@mitocw`), or a
+/// simple path wildcard (e.g. `reddit.com/r/*/top`).
+///
+/// Rejects URL fragments (`#...`) and wildcard syntax that cannot be translated
+/// reliably to Firefox `WebsiteFilter` match patterns (such as host wildcards
+/// other than leading `*.` or regex/glob metacharacters like `[...]`, `{...}`).
+pub fn normalize_website_rule(raw: &str) -> Result<String, ValidationError> {
+    if is_plain_lowercase_domain(raw) {
+        return Ok(raw.to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return invalid(format!("“{trimmed}” is not a valid website"));
+    }
+    if is_plain_lowercase_domain(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.len() > MAX_WEBSITE_RULE_LEN {
+        return invalid(format!(
+            "“{trimmed}” is too long (maximum {MAX_WEBSITE_RULE_LEN} characters)"
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return invalid(format!("“{trimmed}” is not a valid website"));
+    }
+
+    let mut s = trimmed;
+    if let Some(i) = s.find("://") {
+        let scheme = &s[..i];
+        if !scheme.contains(['/', '?', '#']) {
+            if !(scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme == "*")
+            {
+                return invalid(format!(
+                    "“{trimmed}” uses an unsupported URL scheme; use http://, https://, or omit the scheme"
+                ));
+            }
+            s = &s[i + 3..];
+        }
+    }
+
+    if s.contains('#') {
+        return invalid(format!(
+            "“{trimmed}” contains a URL fragment (#...), which browsers cannot filter; remove the # fragment"
+        ));
+    }
+
+    let (authority, rest) = match s.find(['/', '?']) {
+        Some(i) => (&s[..i], Some(&s[i..])),
+        None => (s, None),
+    };
+
+    // Normalize authority (strip userinfo, port, leading/trailing dots, leading `*.`, leading `www.`).
+    let mut host = authority;
+    if let Some(i) = host.rfind('@') {
+        host = &host[i + 1..];
+    }
+    if let Some(i) = host.find(':') {
+        host = &host[..i];
+    }
+    host = host.trim_matches('.');
+    while let Some(r) = host.strip_prefix("*.") {
+        host = r;
+    }
+    if host.contains('*') {
+        return invalid(format!(
+            "“{trimmed}” uses unsupported wildcard syntax in the domain; wildcards (*) are only supported in the URL path (e.g. reddit.com/r/*/top)"
+        ));
+    }
+    if host
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"www."))
+        && host.bytes().filter(|&b| b == b'.').count() >= 2
+    {
+        host = &host[4..];
+    }
+
+    let normalized_host = normalize_domain_cow(host)
+        .map_err(|_| ValidationError(format!("“{trimmed}” is not a valid website")))?;
+
+    let Some(rest) = rest else {
+        return Ok(normalized_host.into_owned());
+    };
+
+    // Reject characters that indicate unsupported regex/glob syntax or invalid URLs.
+    if rest.bytes().any(|b| {
+        matches!(
+            b,
+            b'[' | b']' | b'{' | b'}' | b'\\' | b'^' | b'|' | b'<' | b'>' | b'"' | b'`'
+        )
+    }) {
+        return invalid(format!(
+            "“{trimmed}” uses unsupported wildcard syntax; only “*” wildcards are supported in URL paths (e.g. reddit.com/r/*/top)"
+        ));
+    }
+
+    let (raw_path, raw_query) = match rest.find('?') {
+        Some(i) => (&rest[..i], Some(&rest[i..])),
+        None => (rest, None),
+    };
+
+    // Collapse repeated `/` and consecutive `*` in the path portion, and ensure a leading `/`.
+    let mut path = String::with_capacity(raw_path.len().max(1));
+    path.push('/');
+    let mut prev_slash = true;
+    let mut prev_star = false;
+    for ch in raw_path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                path.push('/');
+                prev_slash = true;
+            }
+            prev_star = false;
+        } else if ch == '*' {
+            if !prev_star {
+                path.push('*');
+                prev_star = true;
+            }
+            prev_slash = false;
+        } else {
+            path.push(ch);
+            prev_slash = false;
+            prev_star = false;
+        }
+    }
+
+    // Strip trailing `/` when there's a non-root path (and no query string).
+    if raw_query.is_none() && path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+
+    if let Some(query) = raw_query {
+        // Collapse consecutive `*` in query too.
+        let mut norm_query = String::with_capacity(query.len());
+        let mut q_prev_star = false;
+        for ch in query.chars() {
+            if ch == '*' {
+                if !q_prev_star {
+                    norm_query.push('*');
+                    q_prev_star = true;
+                }
+            } else {
+                norm_query.push(ch);
+                q_prev_star = false;
+            }
+        }
+        let mut out = String::with_capacity(normalized_host.len() + path.len() + norm_query.len());
+        out.push_str(&normalized_host);
+        out.push_str(&path);
+        out.push_str(&norm_query);
+        return Ok(out);
+    }
+
+    // Root path `/` or `/*` covers the entire domain, so normalize to the bare domain.
+    if path == "/" || path == "/*" {
+        return Ok(normalized_host.into_owned());
+    }
+
+    let mut out = String::with_capacity(normalized_host.len() + path.len());
+    out.push_str(&normalized_host);
+    out.push_str(&path);
+    Ok(out)
+}
+
 pub fn is_protected_process(name: &str) -> bool {
     let n = name.to_lowercase();
     let n = if cfg!(windows) {
@@ -915,7 +1199,7 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
         .websites
         .iter()
         .filter(|w| !w.trim().is_empty())
-        .map(|w| normalize_domain(w))
+        .map(|w| normalize_website_rule(w))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter(|w| seen.insert(w.clone()))
@@ -925,7 +1209,7 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
         .website_exceptions
         .iter()
         .filter(|w| !w.trim().is_empty())
-        .map(|w| normalize_domain(w))
+        .map(|w| normalize_website_rule(w))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter(|w| seen.insert(w.clone()))
@@ -1016,12 +1300,41 @@ pub fn weakening_reasons(
 ) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     // Compare what actually gets blocked, so moving a site from the block's
-    // own list into a filter list (or the other way round) is fine.
-    if !old
-        .effective_websites()
-        .is_subset(&new.effective_websites())
-    {
-        reasons.push("remove websites");
+    // own list into a filter list (or widening a path rule to a bare domain)
+    // is fine, while removing path rules or narrowing a bare domain to a path
+    // rule is rejected.
+    let old_effective = old.effective_websites();
+    let new_effective = new.effective_websites();
+    if !old_effective.is_subset(&new_effective) {
+        let new_bare: HashSet<&str> = new_effective
+            .iter()
+            .filter(|w| is_bare_domain_rule(w))
+            .map(String::as_str)
+            .collect();
+        let new_paths: Vec<&str> = new_effective
+            .iter()
+            .filter(|w| is_path_or_wildcard_rule(w))
+            .map(String::as_str)
+            .collect();
+        let weakened = old_effective.iter().any(|old_rule| {
+            if new_effective.contains(old_rule) {
+                return false;
+            }
+            if domain_matches_set(website_rule_host(old_rule), &new_bare) {
+                return false;
+            }
+            if is_path_or_wildcard_rule(old_rule)
+                && new_paths
+                    .iter()
+                    .any(|new_rule| website_rule_covered_by(old_rule, new_rule))
+            {
+                return false;
+            }
+            true
+        });
+        if weakened {
+            reasons.push("remove websites");
+        }
     }
     match (old.allowed_websites(), new.allowed_websites()) {
         (None, None) => {}

@@ -70,7 +70,8 @@ const RESOLVE_BATCH_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 struct PlanDiff {
-    priority_changed: bool,
+    browser_priority_changed: bool,
+    browser_exceptions_changed: bool,
     allow_changed: bool,
     allowed_priority_changed: bool,
     doh_changed: bool,
@@ -158,6 +159,8 @@ impl HostsSyncState {
 
 struct PolicySyncState {
     policies: Option<Policies>,
+    last_browser_priority: Option<Vec<String>>,
+    last_browser_exceptions: Option<Vec<String>>,
     last_allowed_priority: Option<Vec<String>>,
     last_policies_check: Instant,
     policies_dirty: bool,
@@ -167,6 +170,8 @@ impl PolicySyncState {
     fn new(policies: Option<Policies>) -> Self {
         Self {
             policies,
+            last_browser_priority: None,
+            last_browser_exceptions: None,
             last_allowed_priority: None,
             last_policies_check: Instant::now(),
             policies_dirty: false,
@@ -341,7 +346,12 @@ impl Enforcer {
     fn diff_plan(&self, plan: &Plan) -> PlanDiff {
         // The order matters too: it decides which domains get subdomains in
         // the hosts file and a place in Chromium's blocklist.
+        let browser_priority = plan.effective_browser_priority();
         let priority_changed = self.plan_snapshot.last_priority.as_ref() != Some(&plan.priority);
+        let browser_priority_changed =
+            self.policies.last_browser_priority.as_deref() != Some(browser_priority);
+        let browser_exceptions_changed =
+            self.policies.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
         let allow_changed =
             self.plan_snapshot.last_allow_domains.as_ref() != Some(&plan.allow_domains);
         let allowed_priority_changed =
@@ -358,7 +368,8 @@ impl Enforcer {
                 .as_ref()
                 .is_some_and(|old| !old.is_subset(&plan.domains));
         PlanDiff {
-            priority_changed,
+            browser_priority_changed,
+            browser_exceptions_changed,
             allow_changed,
             allowed_priority_changed,
             doh_changed,
@@ -509,21 +520,25 @@ impl Enforcer {
     }
 
     fn reconcile_browser_policies(&mut self, plan: &Plan, diff: PlanDiff) {
+        let browser_priority = plan.effective_browser_priority();
         let allow_active = !plan.allow_domains.is_empty();
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
-        let periodic_policies = (!plan.priority.is_empty() || allow_active)
+        let periodic_policies = (!browser_priority.is_empty() || allow_active)
             && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
         if let Some(p) = &self.policies.policies
-            && (diff.priority_changed
+            && (diff.browser_priority_changed
+                || diff.browser_exceptions_changed
                 || diff.allow_changed
                 || diff.allowed_priority_changed
                 || self.policies.policies_dirty
                 || periodic_policies)
         {
             self.policies.last_policies_check = Instant::now();
-            match p.apply(&plan.priority, allowed_arg) {
+            match p.apply(browser_priority, allowed_arg, &plan.browser_exceptions) {
                 Ok(()) => {
                     self.policies.policies_dirty = false;
+                    self.policies.last_browser_priority = Some(browser_priority.to_vec());
+                    self.policies.last_browser_exceptions = Some(plan.browser_exceptions.clone());
                     self.policies.last_allowed_priority = Some(plan.allowed_priority.clone());
                 }
                 Err(e) => {

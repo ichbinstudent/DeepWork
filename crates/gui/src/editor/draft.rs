@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 
 use deepwork_core::model::{
-    AppMode, BlockConfig, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode, normalize_app_rule,
-    normalize_domain, normalize_schedule, normalize_window_title, split_schedule_ranges,
+    AppMode, BlockConfig, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode, is_path_or_wildcard_rule,
+    normalize_app_rule, normalize_schedule, normalize_website_rule, normalize_window_title,
+    split_schedule_ranges, website_rule_covered_by, website_rule_has_wildcard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,17 +198,55 @@ impl BlockDraft {
         if !self.can_add_sites() {
             return Err("You can't add allowed websites while this block is locked.".into());
         }
-        let domains = input
+        let rules = input
             .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
             .filter(|s| !s.is_empty())
-            .map(|site| normalize_domain(site).map_err(|e| e.0))
+            .map(|site| normalize_website_rule(site).map_err(|e| e.0))
             .collect::<Result<Vec<_>, _>>()?;
-        for site in domains {
+        for site in rules {
             if self.site_set.insert(site.clone()) {
                 self.config.websites.push(site);
             }
         }
         Ok(())
+    }
+
+    /// Returns a human-readable explanation if `site` will be enforced via
+    /// browser policies only (rather than system-wide `/etc/hosts` and SNI
+    /// filtering).
+    pub(super) fn browser_scoped_site_reason(&self, site: &str) -> Option<&'static str> {
+        if is_path_or_wildcard_rule(site) {
+            return Some(if website_rule_has_wildcard(site) {
+                "Wildcard URL rule — enforced in supported browsers only"
+            } else {
+                "URL path rule — enforced in supported browsers only"
+            });
+        }
+        if self.config.website_mode == WebsiteMode::Block
+            && self
+                .config
+                .website_exceptions
+                .iter()
+                .any(|exc| is_path_or_wildcard_rule(exc) && website_rule_covered_by(exc, site))
+        {
+            return Some("Has a path exception — enforced in supported browsers only");
+        }
+        None
+    }
+
+    /// Whether this block contains any URL path/wildcard website rule or path
+    /// exception that relies on browser-only policy enforcement.
+    pub(super) fn has_browser_scoped_rules(&self) -> bool {
+        self.config
+            .websites
+            .iter()
+            .any(|site| self.browser_scoped_site_reason(site).is_some())
+            || (self.config.website_mode == WebsiteMode::Block
+                && self
+                    .config
+                    .website_exceptions
+                    .iter()
+                    .any(|exc| is_path_or_wildcard_rule(exc)))
     }
 
     #[cfg(test)]
@@ -298,12 +337,12 @@ impl BlockDraft {
         if !self.can_add_exceptions() {
             return Err("You can't add website exceptions while this block is locked.".into());
         }
-        let domains = input
+        let rules = input
             .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
             .filter(|s| !s.is_empty())
-            .map(|site| normalize_domain(site).map_err(|e| e.0))
+            .map(|site| normalize_website_rule(site).map_err(|e| e.0))
             .collect::<Result<Vec<_>, _>>()?;
-        let new_count = domains
+        let new_count = rules
             .iter()
             .filter(|s| !self.exception_set.contains(*s))
             .count();
@@ -312,7 +351,7 @@ impl BlockDraft {
                 "A block can hold at most {MAX_WEBSITES} website exceptions"
             ));
         }
-        for site in domains {
+        for site in rules {
             if self.exception_set.insert(site.clone()) {
                 self.config.website_exceptions.push(site);
             }

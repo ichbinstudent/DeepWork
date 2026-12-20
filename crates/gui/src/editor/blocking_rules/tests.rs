@@ -11,6 +11,7 @@ use super::{
     PAGE_SIZE, ReadImportError, allow_only_subtitle, filter_and_paginate, format_count,
     format_domain_search_announcement, format_group_title, format_import_summary_with_exceptions,
     format_show_more_label, import_file_async, website_group_description,
+    website_group_description_for_rules,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -233,6 +234,31 @@ fn legacy_daemon_allowlist_copy_falls_back_gracefully() {
     assert!(desc.contains("Restart already-open Firefox windows"));
     assert!(sub.contains("unmanaged browsers"));
     assert!(sub.contains("restart"));
+}
+
+#[test]
+fn browser_scoped_rules_description_discloses_supported_browsers() {
+    let linux = Capabilities::all("Linux");
+    let plain = website_group_description_for_rules(WebsiteMode::Block, &linux, false);
+    assert!(!plain.contains("unmanaged browsers"));
+
+    let with_paths = website_group_description_for_rules(WebsiteMode::Block, &linux, true);
+    assert!(with_paths.contains("Chrome, Edge, Brave, Chromium, and Firefox"));
+    assert!(with_paths.contains("unmanaged browsers"));
+    assert!(with_paths.contains("Restart already-open Firefox windows"));
+
+    let macos = Capabilities {
+        os: "macOS".into(),
+        websites: true,
+        browser_policies: true,
+        chromium_policies: false,
+        firefox_policies: true,
+        ..Default::default()
+    };
+    let macos_desc = website_group_description_for_rules(WebsiteMode::Block, &macos, true);
+    assert!(macos_desc.contains("Firefox only on macOS"));
+    assert!(macos_desc.contains("Chrome, Edge, Brave, Safari"));
+    assert!(macos_desc.contains("Restart already-open Firefox windows"));
 }
 
 #[test]

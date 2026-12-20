@@ -26,7 +26,7 @@ fn registry_policies_round_trip() {
     key.write_list("URLBlocklist", &["example.net".into()])
         .unwrap();
     let s = store(&root, &dir);
-    s.apply(&domains(&["reddit.com"]), None).unwrap();
+    s.apply(&domains(&["reddit.com"]), None, &[]).unwrap();
     assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
     assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
     assert_eq!(
@@ -34,12 +34,12 @@ fn registry_policies_round_trip() {
         ["example.net", "reddit.com"]
     );
     // A second block keeps the original entries, not the first block's.
-    s.apply(&domains(&["youtube.com"]), None).unwrap();
+    s.apply(&domains(&["youtube.com"]), None, &[]).unwrap();
     assert_eq!(
         key.read_list("URLBlocklist").unwrap(),
         ["example.net", "youtube.com"]
     );
-    s.apply(&[], None).unwrap();
+    s.apply(&[], None, &[]).unwrap();
     assert_eq!(
         key.get("DnsOverHttpsMode"),
         Some(Saved::Sz("automatic".into()))
@@ -52,19 +52,19 @@ fn registry_policies_round_trip() {
     // A browser without policies: everything we created goes away.
     let root2 = format!("{root}-new");
     let s = store(&root2, &dir);
-    s.apply(&domains(&["reddit.com"]), None).unwrap();
+    s.apply(&domains(&["reddit.com"]), None, &[]).unwrap();
     assert!(Key::open(hkcu, &format!(r"{root2}\Google\Chrome"), false).is_some());
-    s.apply(&[], None).unwrap();
+    s.apply(&[], None, &[]).unwrap();
     assert!(Key::open(hkcu, &root2, false).is_none());
 
     // Policies somebody else set meanwhile stay where they are.
-    s.apply(&domains(&["reddit.com"]), None).unwrap();
+    s.apply(&domains(&["reddit.com"]), None, &[]).unwrap();
     let chrome2 = format!(r"{root2}\Google\Chrome");
     Key::open(hkcu, &chrome2, true)
         .unwrap()
         .set_sz("HomepageLocation", "https://example.org")
         .unwrap();
-    s.apply(&[], None).unwrap();
+    s.apply(&[], None, &[]).unwrap();
     let kept = Key::open(hkcu, &chrome2, false).expect("key with foreign values kept");
     assert_eq!(
         kept.get("HomepageLocation"),
@@ -132,35 +132,35 @@ fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
     let s = store(&root, &dir);
 
     // Restoring when nothing was written is a no-op.
-    assert!(!s.write(&[], None).unwrap());
+    assert!(!s.write(&[], None, &[]).unwrap());
 
     // First write populates registry and returns true.
-    assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
+    assert!(s.write(&domains(&["reddit.com"]), None, &[]).unwrap());
     // Repeated write with identical domains and unmodified live registry is skipped and returns false.
-    assert!(!s.write(&domains(&["reddit.com"]), None).unwrap());
+    assert!(!s.write(&domains(&["reddit.com"]), None, &[]).unwrap());
 
     // External modification of URLBlocklist is detected and healed on the next write.
     let key = Key::open(hkcu, &chrome, true).unwrap();
     key.write_list("URLBlocklist", &["sentinel.example".into()])
         .unwrap();
-    assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
+    assert!(s.write(&domains(&["reddit.com"]), None, &[]).unwrap());
     assert_eq!(key.read_list("URLBlocklist").unwrap(), ["reddit.com"]);
-    assert!(!s.write(&domains(&["reddit.com"]), None).unwrap());
+    assert!(!s.write(&domains(&["reddit.com"]), None, &[]).unwrap());
 
     // Changing domains writes the updated list and returns true.
-    assert!(s.write(&domains(&["youtube.com"]), None).unwrap());
+    assert!(s.write(&domains(&["youtube.com"]), None, &[]).unwrap());
     assert_eq!(key.read_list("URLBlocklist").unwrap(), ["youtube.com"]);
     drop(key);
 
     // Restore returns true, cleans up keys and backup, and resets cache.
-    assert!(s.write(&[], None).unwrap());
+    assert!(s.write(&[], None, &[]).unwrap());
     assert!(!s.backup.exists());
     assert!(Key::open(hkcu, &root, false).is_none());
-    assert!(!s.write(&[], None).unwrap());
+    assert!(!s.write(&[], None, &[]).unwrap());
 
     // Re-applying after restore writes again cleanly.
-    assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
-    assert!(s.write(&[], None).unwrap());
+    assert!(s.write(&domains(&["reddit.com"]), None, &[]).unwrap());
+    assert!(s.write(&[], None, &[]).unwrap());
 
     // SAFETY: valid path.
     unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
@@ -182,40 +182,40 @@ fn registry_policies_detect_and_heal_live_tampering() {
     let allowed = domains(&["example.com"]);
 
     // Initial allowlist apply writes all four policy values.
-    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     // Idle tick with matching live registry does nothing (no RefreshPolicyEx).
-    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
     // 1. Tamper with DnsOverHttpsMode -> healed.
     {
         let key = Key::open(hkcu, &chrome, true).unwrap();
         key.set_sz("DnsOverHttpsMode", "automatic").unwrap();
     }
-    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
     }
-    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
     // 2. Delete BuiltInDnsClientEnabled -> healed.
     {
         let key = Key::open(hkcu, &chrome, true).unwrap();
         key.delete_value("BuiltInDnsClientEnabled");
     }
-    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
     }
-    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
     // 3. Delete URLBlocklist subkey -> healed via PolicyStore::apply.
     {
         let key = Key::open(hkcu, &chrome, true).unwrap();
         key.delete_tree("URLBlocklist");
     }
-    s.apply(&denied, Some(&allowed)).unwrap();
+    s.apply(&denied, Some(&allowed), &[]).unwrap();
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(
@@ -223,25 +223,25 @@ fn registry_policies_detect_and_heal_live_tampering() {
             ["*", "bad.example.com"]
         );
     }
-    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
     // 4. Alter URLAllowlist -> healed.
     {
         let key = Key::open(hkcu, &chrome, true).unwrap();
         key.write_list("URLAllowlist", &["*".into()]).unwrap();
     }
-    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
     }
-    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
 
     // 5. Delete the entire browser policy key -> recreated and healed.
     // SAFETY: valid path under HKCU test root.
     unsafe { RegDeleteTreeW(hkcu, wide(&chrome).as_ptr()) };
     unsafe { RegDeleteKeyExW(hkcu, wide(&chrome).as_ptr(), KEY_WOW64_64KEY, 0) };
-    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
     {
         let key = Key::open(hkcu, &chrome, false).unwrap();
         assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
@@ -254,7 +254,7 @@ fn registry_policies_detect_and_heal_live_tampering() {
     }
 
     // Restore cleans up everything.
-    assert!(s.write(&[], None).unwrap());
+    assert!(s.write(&[], None, &[]).unwrap());
     assert!(!s.backup.exists());
     // SAFETY: valid path.
     unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };

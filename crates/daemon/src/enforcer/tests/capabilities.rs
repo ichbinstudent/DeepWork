@@ -11,7 +11,12 @@ fn capabilities_distinguish_network_chromium_and_firefox_coverage() {
     #[derive(Default)]
     struct DummyStore;
     impl PolicyStore for DummyStore {
-        fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
+        fn apply(
+            &self,
+            _domains: &[String],
+            _allowed: Option<&[String]>,
+            _exceptions: &[String],
+        ) -> std::io::Result<()> {
             Ok(())
         }
     }

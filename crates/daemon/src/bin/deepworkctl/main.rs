@@ -8,7 +8,7 @@ use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, CompiledSchedule, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES,
     MAX_SESSION_MINUTES, MIN_COOLDOWN_MINUTES, TimeZone, current_zone, normalize_app_rule,
-    normalize_domain, parse_schedule_pause_until, validate_freeze_schedule,
+    normalize_website_rule, parse_schedule_pause_until, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{
     BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME,
@@ -142,7 +142,7 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
                 .push(normalize_app_rule(app, mode).map_err(|e| format!("{a}: {e}"))?);
         } else {
             cfg.websites
-                .push(normalize_domain(a).map_err(|e| format!("{a}: {e}"))?);
+                .push(normalize_website_rule(a).map_err(|e| format!("{a}: {e}"))?);
         }
     }
     if cfg.websites.is_empty() && cfg.lists.is_empty() && cfg.apps.is_empty() {
