@@ -59,15 +59,32 @@ fn add_arguments() {
 
 #[test]
 fn freeze_arguments() {
-    assert_eq!(parse_freeze(&["15"]), Ok((15, false)));
-    assert_eq!(parse_freeze(&["15", "--yes"]), Ok((15, true)));
-    assert_eq!(parse_freeze(&["--yes", "15"]), Ok((15, true)));
+    assert_eq!(parse_freeze(&["15"]), Ok((DurationArg::Minutes(15), false)));
+    assert_eq!(
+        parse_freeze(&["15", "--yes"]),
+        Ok((DurationArg::Minutes(15), true))
+    );
+    assert_eq!(
+        parse_freeze(&["--yes", "15"]),
+        Ok((DurationArg::Minutes(15), true))
+    );
+    assert_eq!(
+        parse_freeze(&["--until", "23:30"]),
+        Ok((DurationArg::Until("23:30".into()), false))
+    );
+    assert_eq!(
+        parse_freeze(&["--yes", "--until=2026-06-15T23:30"]),
+        Ok((DurationArg::Until("2026-06-15T23:30".into()), true))
+    );
     assert!(parse_freeze(&[]).is_err());
     assert!(parse_freeze(&["--yes"]).is_err());
     assert!(parse_freeze(&["abc"]).is_err());
     assert!(parse_freeze(&["15", "20"]).is_err());
+    assert!(parse_freeze(&["15", "--until", "23:30"]).is_err());
+    assert!(parse_freeze(&["--until"]).is_err());
     assert!(parse_freeze(&["--force", "15"]).is_err());
     assert!(USAGE.contains("freeze [--yes] <min>"));
+    assert!(USAGE.contains("freeze [--yes] --until"));
 }
 
 #[test]
@@ -238,17 +255,89 @@ fn cooldown_add_and_start_flags() {
         .is_err()
     );
 
-    assert_eq!(parse_start(&["Focus", "60"]).unwrap(), ("Focus", 60, false));
+    assert_eq!(
+        parse_start(&["Focus", "60"]).unwrap(),
+        ("Focus", DurationArg::Minutes(60), false)
+    );
     assert_eq!(
         parse_start(&["Focus", "60", "--yes"]).unwrap(),
-        ("Focus", 60, true)
+        ("Focus", DurationArg::Minutes(60), true)
     );
     assert_eq!(
         parse_start(&["-y", "Focus", "45"]).unwrap(),
-        ("Focus", 45, true)
+        ("Focus", DurationArg::Minutes(45), true)
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until", "17:00"]).unwrap(),
+        ("Focus", DurationArg::Until("17:00".into()), false)
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until=2026-06-16T09:00", "--yes"]).unwrap(),
+        ("Focus", DurationArg::Until("2026-06-16T09:00".into()), true)
     );
     assert!(parse_start(&["Focus"]).is_err());
     assert!(parse_start(&["Focus", "abc"]).is_err());
+    assert!(parse_start(&["Focus", "60", "--until", "17:00"]).is_err());
+    assert!(parse_start(&["Focus", "--until"]).is_err());
+}
+
+#[test]
+fn until_resolution_handles_today_tomorrow_extensions_and_freeze_limit() {
+    use deepwork_core::model::fixed_zone;
+
+    let zone = fixed_zone(0);
+    // 2026-06-15 14:00:00 UTC
+    let now_ts = 1_781_532_000.0;
+    let inactive = sample_block("b1", "Work");
+
+    // Future time today (17:00) -> 180 minutes.
+    assert_eq!(
+        resolve_start_minutes(
+            &DurationArg::Until("17:00".into()),
+            &inactive,
+            now_ts,
+            &zone
+        )
+        .unwrap(),
+        180
+    );
+
+    // Past time today (09:00) -> rolls to tomorrow 09:00 -> 19 hours = 1140 minutes.
+    assert_eq!(
+        resolve_start_minutes(
+            &DurationArg::Until("09:00".into()),
+            &inactive,
+            now_ts,
+            &zone
+        )
+        .unwrap(),
+        1140
+    );
+
+    // Active block ending at 16:00 rejects 15:30 and 16:00, accepts 16:30.
+    let mut active = sample_block("b2", "Focus");
+    active.active = true;
+    active.session_until = now_ts + 120.0 * 60.0; // 16:00
+    assert!(
+        resolve_start_minutes(&DurationArg::Until("15:30".into()), &active, now_ts, &zone).is_err()
+    );
+    assert!(
+        resolve_start_minutes(&DurationArg::Until("16:00".into()), &active, now_ts, &zone).is_err()
+    );
+    assert_eq!(
+        resolve_start_minutes(&DurationArg::Until("16:30".into()), &active, now_ts, &zone).unwrap(),
+        150
+    );
+
+    // Freeze --until accepts within 12 hours and rejects > 12 hours.
+    assert_eq!(
+        resolve_freeze_minutes(&DurationArg::Until("23:30".into()), now_ts, &zone).unwrap(),
+        570
+    );
+    // 09:00 tomorrow is 19 hours away -> exceeds 12h freeze limit.
+    let err =
+        resolve_freeze_minutes(&DurationArg::Until("09:00".into()), now_ts, &zone).unwrap_err();
+    assert!(err.contains("12 hours"), "unexpected error: {err}");
 }
 
 #[test]

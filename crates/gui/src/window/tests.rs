@@ -645,9 +645,14 @@ fn editor_schedule_labels_and_inline_validation_error() {
         let mut dropdowns = Vec::new();
         let mut day_box = None;
         let mut form_error_box = None;
+        let mut overnight_hint = None;
         walk_widgets(&range_builder, &mut |w| {
             if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                labels.push(lbl.label().to_string());
+                let text = lbl.label().to_string();
+                if text == "Overnight: continues into the next day" {
+                    overnight_hint = Some(lbl.clone());
+                }
+                labels.push(text);
             }
             if let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
                 && btn.has_css_class("schedule-day-btn")
@@ -672,6 +677,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
 
         let day_box = day_box.expect("day_box WrapBox");
         let err_box = form_error_box.expect("inline schedule FormError");
+        let overnight_hint = overnight_hint.expect("overnight schedule hint label");
         let err_label = err_box
             .first_child()
             .and_then(|c| c.next_sibling())
@@ -681,6 +687,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
             find_button_with_label(&range_builder, "Add range").expect("Add range button");
 
         assert!(!err_box.get_visible());
+        assert!(!overnight_hint.get_visible());
 
         // Unselect all days and click Add range -> persistent inline error on day_box.
         for btn in &day_buttons {
@@ -696,20 +703,30 @@ fn editor_schedule_labels_and_inline_validation_error() {
         assert!(!err_box.get_visible());
         assert!(!day_box.has_css_class("error"));
 
-        // Invalid time bounds (start 17:00 >= end 09:00) -> inline error on end_dd.
+        // Equal start and end times (17:00 == 17:00) -> inline error on end_dd.
         let start_dd = &dropdowns[0];
         let end_dd = &dropdowns[1];
         start_dd.set_selected(34); // 17:00
-        end_dd.set_selected(17); // 09:00
+        end_dd.set_selected(33); // 17:00
         add_range_btn.emit_clicked();
         assert!(err_box.get_visible());
-        assert_eq!(err_label.label(), "End time must be after start time");
+        assert_eq!(err_label.label(), "Start and end times must be different");
         assert!(end_dd.has_css_class("error"));
 
         // Changing end dropdown clears the error.
         end_dd.set_selected(35); // 18:00
         assert!(!err_box.get_visible());
         assert!(!end_dd.has_css_class("error"));
+
+        // Overnight range (17:00 -> 09:00) shows the overnight hint and succeeds.
+        end_dd.set_selected(17); // 09:00
+        assert!(overnight_hint.get_visible());
+        add_range_btn.emit_clicked();
+        assert!(!err_box.get_visible());
+        assert!(!end_dd.has_css_class("error"));
+
+        end_dd.set_selected(35); // 18:00
+        assert!(!overnight_hint.get_visible());
     });
 }
 
