@@ -15,7 +15,7 @@ use crate::announce::{
     count_search_matches, format_duration_announcement, format_search_announcement,
 };
 use crate::apps::{self, AppEntry};
-use crate::util::{FormError, WrapToggleGroup, decorative_icon};
+use crate::util::{FormError, WrapToggleGroup, decorative_gicon, decorative_icon};
 use crate::window::Ctx;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -197,7 +197,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             lock.description()
         })
         .build();
-    lock_row.add_prefix(&gtk::Image::from_icon_name(if lock == LockKind::None {
+    lock_row.add_prefix(&decorative_icon(if lock == LockKind::None {
         "changes-allow-symbolic"
     } else {
         "changes-prevent-symbolic"
@@ -1724,12 +1724,11 @@ fn app_list(
             .subtitle(subtitle)
             .activatable(compatible)
             .build();
-        let img = match e.icon() {
-            Some(icon) => gtk::Image::from_gicon(&icon),
-            None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-        };
-        img.set_pixel_size(32);
-        row.add_prefix(&img);
+        row.add_prefix(&decorative_gicon(
+            e.icon().as_ref(),
+            "application-x-executable-symbolic",
+            32,
+        ));
         if compatible {
             row.add_suffix(&decorative_icon("list-add-symbolic"));
             let (e, f) = (e.clone(), on_pick.clone());

@@ -700,6 +700,26 @@ pub fn decorative_icon(icon_name: &str) -> gtk::Image {
         .build()
 }
 
+pub fn decorative_image() -> gtk::Image {
+    gtk::Image::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build()
+}
+
+pub fn decorative_gicon(
+    icon: Option<&gtk::gio::Icon>,
+    fallback_icon_name: &str,
+    pixel_size: i32,
+) -> gtk::Image {
+    let img = match icon {
+        Some(icon) => gtk::Image::from_gicon(icon),
+        None => gtk::Image::from_icon_name(fallback_icon_name),
+    };
+    img.set_pixel_size(pixel_size);
+    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    img
+}
+
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     icon_button_labeled(icon, tooltip, tooltip)
 }
@@ -726,6 +746,12 @@ pub fn text_button(label: &str, classes: &[&str]) -> gtk::Button {
     b
 }
 
+pub fn text_button_labeled(label: &str, classes: &[&str], accessible_name: &str) -> gtk::Button {
+    let b = text_button(label, classes);
+    crate::a11y::set_label(&b, accessible_name);
+    b
+}
+
 /// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
 #[derive(Clone)]
 pub struct WrapToggleGroup {
@@ -740,6 +766,7 @@ impl WrapToggleGroup {
             .child_spacing(6)
             .line_spacing(6)
             .align(0.5)
+            .accessible_role(gtk::AccessibleRole::Group)
             .build();
         let mut buttons = Vec::with_capacity(choices.len());
         let mut first: Option<gtk::ToggleButton> = None;
