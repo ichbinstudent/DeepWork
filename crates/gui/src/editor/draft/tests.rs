@@ -420,38 +420,39 @@ fn import_unique_sites_matches_import_sites_for_empty_partial_and_overflow_lists
 fn dirty_state_tracks_config_fields_and_pending_inputs() {
     let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert!(!draft.is_config_dirty());
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
-    // Whitespace-only pending site/exception/app text is clean, while any password text is dirty.
-    assert!(!draft.is_dirty("   ", " \t ", "\t\n", ""));
-    assert!(draft.is_dirty("reddit.com", "", "", ""));
-    assert!(draft.is_dirty("", "linkedin.com", "", ""));
-    assert!(draft.is_dirty("", "", "steam", ""));
-    assert!(draft.is_dirty("", "", "", "secret"));
-    assert!(draft.is_dirty("", "", "", " "));
+    // Whitespace-only pending site/exception/app/window-title text is clean, while any password text is dirty.
+    assert!(!draft.is_dirty("   ", " \t ", "\t\n", "  ", ""));
+    assert!(draft.is_dirty("reddit.com", "", "", "", ""));
+    assert!(draft.is_dirty("", "linkedin.com", "", "", ""));
+    assert!(draft.is_dirty("", "", "steam", "", ""));
+    assert!(draft.is_dirty("", "", "", "*sports*", ""));
+    assert!(draft.is_dirty("", "", "", "", "secret"));
+    assert!(draft.is_dirty("", "", "", "", " "));
 
     // Editing and reverting a scalar config field toggles dirty state accurately.
     let orig_name = draft.original.name.clone();
     draft.config.name = "Deep Focus".into();
     assert!(draft.is_config_dirty());
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.config.name = orig_name;
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     draft.config.color = "purple".into();
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.config.color = draft.original.color.clone();
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     draft.config.schedule_enabled = true;
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.config.schedule_enabled = false;
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     draft.config.lists.push("social".into());
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.config.lists.clear();
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 }
 
 #[test]
@@ -465,51 +466,51 @@ fn dirty_state_tracks_website_app_and_schedule_mutations() {
         },
         false,
     );
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Website add & remove back to original.
     draft.add_sites("reddit.com").unwrap();
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.remove_site("reddit.com");
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Website clear.
     draft.clear_sites();
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.add_sites("example.com").unwrap();
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Website mode switch & switch back restores original sites.
     let mut pending_site = String::new();
     assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending_site));
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Website exception add & remove back to original.
     draft.add_exceptions("linkedin.com").unwrap();
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.remove_exception("linkedin.com");
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // App add & remove back to original.
     draft.add_apps(&["discord".into()]).unwrap();
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.remove_app("discord");
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // App mode switch & switch back restores original apps.
     let mut pending_app = String::new();
     assert!(draft.set_app_mode(AppMode::Allow, &mut pending_app));
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     assert!(draft.set_app_mode(AppMode::Block, &mut pending_app));
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Schedule add & remove back to original.
     draft.add_schedule_ranges(&[1], 540, 720).unwrap();
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
     draft.remove_schedule_range([1440 + 540, 1440 + 720]);
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
 }
 
 #[test]
@@ -526,7 +527,7 @@ fn from_baseline_preserves_unsaved_edits_after_unlock() {
     edited.schedule.push([1440 + 540, 1440 + 720]);
 
     let mut unlocked = BlockDraft::from_baseline(original.clone(), edited, false);
-    assert!(unlocked.is_dirty("", "", "", ""));
+    assert!(unlocked.is_dirty("", "", "", "", ""));
     assert!(!unlocked.locked);
     assert!(unlocked.removable_site("locked.com"));
     assert!(unlocked.removable_site("added.com"));
@@ -534,13 +535,13 @@ fn from_baseline_preserves_unsaved_edits_after_unlock() {
     // Unlocked draft can now remove previously locked items.
     unlocked.remove_site("locked.com");
     assert_eq!(unlocked.config.websites, ["added.com"]);
-    assert!(unlocked.is_dirty("", "", "", ""));
+    assert!(unlocked.is_dirty("", "", "", "", ""));
 
     // Clean baseline with no edits stays clean.
     let clean = BlockDraft::from_baseline(original.clone(), original, false);
-    assert!(!clean.is_dirty("", "", "", ""));
-    assert!(clean.is_dirty("pending.com", "", "", ""));
-    assert!(clean.is_dirty("", "pending-exc.com", "", ""));
+    assert!(!clean.is_dirty("", "", "", "", ""));
+    assert!(clean.is_dirty("pending.com", "", "", "", ""));
+    assert!(clean.is_dirty("", "pending-exc.com", "", "", ""));
 }
 
 #[test]
@@ -588,7 +589,7 @@ fn duplicating_locked_protected_block_yields_unlocked_clean_draft() {
 
     let mut draft = BlockDraft::new(duplicated, false);
     assert!(!draft.locked);
-    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(!draft.is_dirty("", "", "", "", ""));
     assert!(draft.removable_site("reddit.com"));
     assert!(draft.removable_app("steam"));
     assert!(draft.has_removable_schedule_ranges());
@@ -598,7 +599,38 @@ fn duplicating_locked_protected_block_yields_unlocked_clean_draft() {
     draft.remove_app("steam");
     assert_eq!(draft.config.websites, ["x.com"]);
     assert!(draft.config.apps.is_empty());
-    assert!(draft.is_dirty("", "", "", ""));
+    assert!(draft.is_dirty("", "", "", "", ""));
+}
+
+#[test]
+fn window_title_draft_validation_dedup_and_lock_rules() {
+    let mut locked = BlockDraft::new(
+        BlockConfig {
+            window_titles: vec!["*sports*".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    // Existing rule cannot be removed while locked.
+    assert!(!locked.removable_window_title("*sports*"));
+    locked.remove_window_title("*sports*");
+    assert_eq!(locked.config.window_titles, ["*sports*"]);
+
+    // Invalid patterns are rejected.
+    assert!(locked.add_window_title("*").is_err());
+    assert!(locked.add_window_title("*ab*").is_err());
+
+    // Case-insensitive duplicates are ignored.
+    locked.add_window_title("  *SPORTS*  ").unwrap();
+    assert_eq!(locked.config.window_titles, ["*sports*"]);
+
+    // Newly added rules on a locked block can be added and removed before saving.
+    locked.add_window_title("*YouTube*").unwrap();
+    assert!(locked.removable_window_title("*YouTube*"));
+    assert!(locked.is_dirty("", "", "", "", ""));
+    locked.remove_window_title("*YouTube*");
+    assert_eq!(locked.config.window_titles, ["*sports*"]);
+    assert!(!locked.is_dirty("", "", "", "", ""));
 }
 
 #[test]
@@ -682,11 +714,11 @@ fn is_dirty_ignores_stashed_inactive_pending_input() {
 
     // Config matches original and active pending fields are empty: stashed text is not dirty.
     assert!(!draft.is_config_dirty());
-    assert!(!draft.is_dirty(&pending_site, "", &pending_app, ""));
+    assert!(!draft.is_dirty(&pending_site, "", &pending_app, "", ""));
 
     // Typing in the active field still marks the draft dirty.
-    assert!(draft.is_dirty("reddit.com", "", "", ""));
-    assert!(draft.is_dirty("", "", "steam", ""));
+    assert!(draft.is_dirty("reddit.com", "", "", "", ""));
+    assert!(draft.is_dirty("", "", "steam", "", ""));
 }
 
 #[test]

@@ -25,7 +25,9 @@ mod schedule;
 use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
-use blocking_rules::{PAGE_SIZE, build_app_group, build_website_group, render_apps};
+use blocking_rules::{
+    PAGE_SIZE, build_app_group, build_website_group, build_window_title_group, render_apps,
+};
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
@@ -42,9 +44,11 @@ struct Editor {
     sites: gtk::ListBox,
     exceptions: gtk::ListBox,
     apps: gtk::ListBox,
+    window_titles: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    window_titles_group: adw::PreferencesGroup,
     sites_search: gtk::SearchEntry,
     exceptions_search: gtk::SearchEntry,
     sites_limit: Cell<usize>,
@@ -55,11 +59,13 @@ struct Editor {
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
     add_app: adw::EntryRow,
+    add_window_title: adw::EntryRow,
     password: adw::PasswordEntryRow,
     site_error: FormError,
     site_status: FormStatus,
     exception_error: FormError,
     app_error: FormError,
+    window_title_error: FormError,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
@@ -100,6 +106,10 @@ impl Editor {
             .show_apply_button(true)
             .build();
         let add_app = adw::EntryRow::builder().show_apply_button(true).build();
+        let add_window_title = adw::EntryRow::builder()
+            .title("Add window title pattern, e.g. *sports*")
+            .show_apply_button(true)
+            .build();
         let password = adw::PasswordEntryRow::builder()
             .title(if has_password {
                 "New password (leave empty to keep)"
@@ -111,6 +121,7 @@ impl Editor {
             add_site.set_text(&p.add_site);
             add_exception.set_text(&p.add_exception);
             add_app.set_text(&p.add_app);
+            add_window_title.set_text(&p.add_window_title);
             password.set_text(&p.password);
         }
         let import_sites = gtk::Button::builder()
@@ -127,6 +138,7 @@ impl Editor {
         site_status.set_dismiss_focus_fallback(&import_sites);
         let exception_error = FormError::new(&add_exception);
         let app_error = FormError::new(&add_app);
+        let window_title_error = FormError::new(&add_window_title);
         let (initial_installed, needs_app_scan) = if has_pending_apps {
             (Vec::new(), false)
         } else {
@@ -144,6 +156,7 @@ impl Editor {
             sites: boxed_list(),
             exceptions: boxed_list(),
             apps: boxed_list(),
+            window_titles: boxed_list(),
             lists: boxed_list(),
             lists_group: group(
                 "Filter lists",
@@ -159,6 +172,7 @@ impl Editor {
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
+            window_titles_group: group("Window titles", ""),
             sites_search,
             exceptions_search,
             sites_limit: Cell::new(PAGE_SIZE),
@@ -169,11 +183,13 @@ impl Editor {
             import_sites,
             add_exception,
             add_app,
+            add_window_title,
             password,
             site_error,
             site_status,
             exception_error,
             app_error,
+            window_title_error,
             choose_app: gtk::Button::builder()
                 .child(
                     &adw::ButtonContent::builder()
@@ -209,6 +225,7 @@ impl Editor {
             self.add_site.text().as_str(),
             pending_exception.as_str(),
             self.add_app.text().as_str(),
+            self.add_window_title.text().as_str(),
             self.password.text().as_str(),
         )
     }
@@ -235,6 +252,7 @@ struct PreservedDraft {
     add_site: String,
     add_exception: String,
     add_app: String,
+    add_window_title: String,
     password: String,
 }
 
@@ -299,42 +317,19 @@ fn attach_async_app_refresh(
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(
-        ctx,
-        existing,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        None,
-    );
+    open_with_draft_and_return(ctx, existing, None, Some(return_target), None);
 }
 
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
     let return_target = capture_return_target(ctx, None);
-    open_inner(
-        ctx,
-        None,
-        cfg,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        None,
-    );
-}
-
-/// Open the block editor for a new unlocked block pre-populated as a duplicate
-/// of `source`, with `protect_until` reset and a unique copy name.
-pub fn open_duplicate(ctx: &Rc<Ctx>, source: &BlockConfig) {
-    let return_target = capture_return_target(ctx, None);
-    open_duplicate_with_return(ctx, source, Some(ctx.current_page()), Some(return_target));
+    open_inner(ctx, None, cfg, None, Some(return_target), None);
 }
 
 pub(super) fn open_duplicate_with_return(
     ctx: &Rc<Ctx>,
     source: &BlockConfig,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
 ) {
     let status = ctx.store.status();
@@ -342,17 +337,7 @@ pub(super) fn open_duplicate_with_return(
         .iter()
         .flat_map(|s| s.blocks.iter().map(|b| b.config.name.as_str()));
     let cfg = source.duplicate(existing_names);
-    open_inner(ctx, None, cfg, None, return_page, return_target, None);
-}
-
-#[cfg(test)]
-pub(crate) fn open_with_return(
-    ctx: &Rc<Ctx>,
-    existing: Option<&BlockStatus>,
-    return_page: Option<String>,
-) {
-    let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(ctx, existing, None, return_page, Some(return_target), None);
+    open_inner(ctx, None, cfg, None, return_target, None);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -362,21 +347,13 @@ pub(crate) fn open_with_pending_apps(
     pending_apps: async_channel::Receiver<apps::InstalledSnapshot>,
 ) {
     let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(
-        ctx,
-        existing,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        Some(pending_apps),
-    );
+    open_with_draft_and_return(ctx, existing, None, Some(return_target), Some(pending_apps));
 }
 
 fn open_with_draft_and_return(
     ctx: &Rc<Ctx>,
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
@@ -386,7 +363,6 @@ fn open_with_draft_and_return(
         existing,
         original,
         preserved,
-        return_page,
         return_target,
         pending_apps,
     );
@@ -397,7 +373,6 @@ fn open_inner(
     existing: Option<&BlockStatus>,
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
@@ -449,6 +424,8 @@ fn open_inner(
     prefs.add(&ed.exceptions_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
+    build_window_title_group(&ed, &caps);
+    prefs.add(&ed.window_titles_group);
 
     let (sched_group, sched_hint) = build_schedule_group(&ed);
     prefs.add(&sched_group);
@@ -466,9 +443,10 @@ fn open_inner(
 
     let page = build_editor_page(&ed, &page_box, &prefs, &name, password_error, has_password);
 
-    ctx.set_editor_return_page(return_page);
     ctx.set_editor_return_target(return_target);
-    ctx.go("blocks");
+    if ctx.current_page() != "focus" {
+        ctx.go("focus");
+    }
     ctx.blocks_nav.push(&page);
     let _ = name.grab_focus();
     let name_weak = name.downgrade();

@@ -27,6 +27,15 @@ impl Default for GuiPrefs {
     }
 }
 
+impl GuiPrefs {
+    pub fn last_start(&self) -> (Option<String>, u32) {
+        (
+            self.last_block_id.clone(),
+            clamp_duration(self.last_duration_minutes),
+        )
+    }
+}
+
 pub fn clamp_duration(minutes: Option<u32>) -> u32 {
     minutes
         .map(|m| m.clamp(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES))
@@ -81,6 +90,10 @@ pub fn save_show_timer(on: bool) {
 
 pub fn last_duration_minutes() -> u32 {
     clamp_duration(load().last_duration_minutes)
+}
+
+pub fn last_start() -> (Option<String>, u32) {
+    load().last_start()
 }
 
 pub fn save_last_start(block_id: &str, duration_minutes: u32) {
@@ -171,6 +184,29 @@ mod tests {
         assert_eq!(
             clamp_duration(Some(MAX_DURATION_MINUTES + 1000)),
             MAX_DURATION_MINUTES
+        );
+    }
+
+    #[test]
+    fn last_start_returns_block_id_and_clamped_duration() {
+        let default_prefs = GuiPrefs::default();
+        assert_eq!(default_prefs.last_start(), (None, DEFAULT_DURATION_MINUTES));
+
+        let prefs = GuiPrefs {
+            show_timer: true,
+            last_block_id: Some("deep-work".into()),
+            last_duration_minutes: Some(45),
+        };
+        assert_eq!(prefs.last_start(), (Some("deep-work".into()), 45));
+
+        let out_of_range = GuiPrefs {
+            show_timer: true,
+            last_block_id: Some("deep-work".into()),
+            last_duration_minutes: Some(0),
+        };
+        assert_eq!(
+            out_of_range.last_start(),
+            (Some("deep-work".into()), MIN_DURATION_MINUTES)
         );
     }
 }

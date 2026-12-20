@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use deepwork_core::lists;
 use deepwork_core::model::{
-    AppMode, BlockConfig, MAX_WEBSITES, WebsiteMode, normalize_app_rule, normalize_domain,
-    normalize_schedule, split_schedule_ranges,
+    AppMode, BlockConfig, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode, normalize_app_rule,
+    normalize_domain, normalize_schedule, normalize_window_title, split_schedule_ranges,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,12 +99,14 @@ impl BlockDraft {
         pending_site: &str,
         pending_exception: &str,
         pending_app: &str,
+        pending_window_title: &str,
         pending_password: &str,
     ) -> bool {
         self.is_config_dirty()
             || !pending_site.trim().is_empty()
             || !pending_exception.trim().is_empty()
             || !pending_app.trim().is_empty()
+            || !pending_window_title.trim().is_empty()
             || !pending_password.is_empty()
     }
 
@@ -394,6 +396,40 @@ impl BlockDraft {
         std::mem::swap(&mut self.config.apps, &mut self.other_apps);
         std::mem::swap(pending_app, &mut self.other_pending_app);
         true
+    }
+
+    pub(super) fn removable_window_title(&self, pattern: &str) -> bool {
+        !self.locked
+            || !self
+                .original
+                .window_titles
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(pattern))
+    }
+
+    pub(super) fn remove_window_title(&mut self, pattern: &str) {
+        if self.removable_window_title(pattern) {
+            self.config.window_titles.retain(|p| p != pattern);
+        }
+    }
+
+    pub(super) fn add_window_title(&mut self, raw: &str) -> Result<(), String> {
+        let pattern = normalize_window_title(raw).map_err(|e| e.0)?;
+        if self
+            .config
+            .window_titles
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&pattern))
+        {
+            return Ok(());
+        }
+        if self.config.window_titles.len() >= MAX_WINDOW_TITLES {
+            return Err(format!(
+                "A block can hold at most {MAX_WINDOW_TITLES} window-title rules"
+            ));
+        }
+        self.config.window_titles.push(pattern);
+        Ok(())
     }
 }
 

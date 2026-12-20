@@ -1,0 +1,627 @@
+//! Linux X11 window-title blocking via EWMH (`_NET_CLIENT_LIST`,
+//! `_NET_WM_NAME` / `WM_NAME`, `_NET_WM_PID`, and `_NET_CLOSE_WINDOW`).
+//!
+//! Speaks the minimal X11 wire protocol directly over the local Unix domain
+//! socket (`/tmp/.X11-unix/X<n>`) so no extra C libraries or crates are
+//! needed. On Wayland sessions (or headless systems without an active X11
+//! display), [`X11WindowGuard::available`] returns `false`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use deepwork_core::model::{is_protected_process, window_title_matches};
+
+use super::procs::is_user_account;
+use crate::platform::{WindowClose, WindowGuard};
+
+const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
+
+const OPCODE_INTERN_ATOM: u8 = 16;
+const OPCODE_GET_PROPERTY: u8 = 20;
+const OPCODE_SEND_EVENT: u8 = 25;
+
+const ATOM_ANY_PROPERTY_TYPE: u32 = 0;
+const ATOM_CARDINAL: u32 = 6;
+const ATOM_WINDOW: u32 = 33;
+
+const CLIENT_MESSAGE_EVENT: u8 = 33;
+/// `SubstructureRedirectMask | SubstructureNotifyMask` required by EWMH for
+/// `_NET_CLOSE_WINDOW` client messages sent to the root window.
+const EWMH_ROOT_EVENT_MASK: u32 = 0x0018_0000;
+
+/// An active X11 display target and optional `XAUTHORITY` file path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct X11Target {
+    pub display: String,
+    pub xauthority: Option<PathBuf>,
+}
+
+/// Linux X11 window-title enforcer.
+pub struct X11WindowGuard {
+    uid_min: u32,
+    own_pid: u32,
+}
+
+impl X11WindowGuard {
+    pub fn new(uid_min: u32) -> Self {
+        Self {
+            uid_min,
+            own_pid: std::process::id(),
+        }
+    }
+
+    fn discover_targets(&self) -> Vec<X11Target> {
+        let env_display = std::env::var("DISPLAY").ok();
+        let env_wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let env_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+        let env_xauth = std::env::var("XAUTHORITY").ok().map(PathBuf::from);
+        if let Some(res) = classify_env_session(
+            env_display.as_deref(),
+            env_wayland.as_deref(),
+            env_session_type.as_deref(),
+            env_xauth,
+        ) {
+            return res.into_iter().collect();
+        }
+        // Running as a system service without display environment variables:
+        // scan user processes in /proc for native X11 sessions.
+        discover_proc_x11_targets(Path::new("/proc"), self.uid_min)
+    }
+
+    fn is_pid_protected(&self, pid: u32) -> bool {
+        if pid <= 1 || pid == self.own_pid {
+            return true;
+        }
+        let base = format!("/proc/{pid}");
+        let Ok(meta) = fs::metadata(&base) else {
+            return false;
+        };
+        if !is_user_account(meta.uid(), self.uid_min) {
+            return true;
+        }
+        if let Ok(comm) = fs::read_to_string(format!("{base}/comm"))
+            && is_protected_process(comm.trim())
+        {
+            return true;
+        }
+        if let Ok(exe) = fs::read_link(format!("{base}/exe"))
+            && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+            && is_protected_process(name)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+impl WindowGuard for X11WindowGuard {
+    fn available(&self) -> bool {
+        !self.discover_targets().is_empty()
+    }
+
+    fn close_matching(&mut self, rules: &[(String, String)]) -> Vec<WindowClose> {
+        if rules.is_empty() {
+            return Vec::new();
+        }
+        let mut closed = Vec::new();
+        for target in self.discover_targets() {
+            let Some(socket_path) = display_socket_path(&target.display) else {
+                continue;
+            };
+            let auth = target
+                .xauthority
+                .as_deref()
+                .and_then(|p| read_xauthority_cookie(p, &target.display));
+            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref()) else {
+                continue;
+            };
+            if let Ok(mut matches) =
+                conn.close_matching_windows(rules, |pid| self.is_pid_protected(pid))
+            {
+                closed.append(&mut matches);
+            }
+        }
+        closed
+    }
+}
+
+/// Classify a session from its environment variables.
+///
+/// Returns `Some(Some(target))` for native X11, `Some(None)` when the session
+/// is explicitly Wayland (even if XWayland exports `DISPLAY`), and `None` when
+/// no graphical session variables are set in the environment.
+pub(super) fn classify_env_session(
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    session_type: Option<&str>,
+    xauthority: Option<PathBuf>,
+) -> Option<Option<X11Target>> {
+    let is_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty())
+        || session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    if is_wayland {
+        return Some(None);
+    }
+    let display = display.map(str::trim).filter(|v| !v.is_empty());
+    if let Some(d) = display {
+        return Some(Some(X11Target {
+            display: d.to_string(),
+            xauthority: xauthority.filter(|p| !p.as_os_str().is_empty()),
+        }));
+    }
+    if session_type.is_some_and(|v| !v.trim().is_empty()) {
+        return Some(None);
+    }
+    None
+}
+
+/// Parse NUL-separated `KEY=VALUE` entries from a `/proc/<pid>/environ` buffer
+/// into an [`X11Target`] when the process belongs to a native X11 session.
+pub(super) fn parse_environ_x11_target(environ: &[u8]) -> Option<X11Target> {
+    let mut display: Option<&str> = None;
+    let mut wayland: Option<&str> = None;
+    let mut session_type: Option<&str> = None;
+    let mut xauthority: Option<&str> = None;
+    let mut home: Option<&str> = None;
+
+    for entry in environ.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        match k {
+            "DISPLAY" => display = Some(v),
+            "WAYLAND_DISPLAY" => wayland = Some(v),
+            "XDG_SESSION_TYPE" => session_type = Some(v),
+            "XAUTHORITY" => xauthority = Some(v),
+            "HOME" => home = Some(v),
+            _ => {}
+        }
+    }
+
+    let xauth = xauthority
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|h| !h.trim().is_empty())
+                .map(|h| Path::new(h).join(".Xauthority"))
+                .filter(|p| p.is_file())
+        });
+    classify_env_session(display, wayland, session_type, xauth).flatten()
+}
+
+/// Scan `/proc` for active native X11 user sessions.
+fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X11Target> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let mut by_display: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut wayland_displays: HashSet<String> = HashSet::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !is_user_account(meta.uid(), uid_min) {
+            continue;
+        }
+        let Ok(environ) = fs::read(path.join("environ")) else {
+            continue;
+        };
+        // Track any DISPLAY that also appears alongside WAYLAND_DISPLAY so an
+        // XWayland display is never misclassified as native X11.
+        if let Some(wl_disp) = xwayland_display(&environ) {
+            wayland_displays.insert(wl_disp);
+            continue;
+        }
+        if let Some(target) = parse_environ_x11_target(&environ) {
+            let slot = by_display.entry(target.display).or_insert(None);
+            if slot.is_none() && target.xauthority.is_some() {
+                *slot = target.xauthority;
+            }
+        }
+    }
+
+    by_display
+        .into_iter()
+        .filter(|(disp, _)| !wayland_displays.contains(disp))
+        .map(|(display, xauthority)| X11Target {
+            display,
+            xauthority,
+        })
+        .collect()
+}
+
+fn xwayland_display(environ: &[u8]) -> Option<String> {
+    let mut display: Option<&str> = None;
+    let mut is_wayland = false;
+    for entry in environ.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((k, v)) = s.split_once('=') else {
+            continue;
+        };
+        match k {
+            "DISPLAY" if !v.trim().is_empty() => display = Some(v.trim()),
+            "WAYLAND_DISPLAY" if !v.trim().is_empty() => is_wayland = true,
+            "XDG_SESSION_TYPE" if v.trim().eq_ignore_ascii_case("wayland") => is_wayland = true,
+            _ => {}
+        }
+    }
+    if is_wayland {
+        display.map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// Convert a local X11 `DISPLAY` string (e.g. `:0`, `:1.0`, `unix:0`) to its
+/// Unix domain socket path `/tmp/.X11-unix/X<n>`.
+pub(super) fn display_socket_path(display: &str) -> Option<PathBuf> {
+    let num = display_number(display)?;
+    Some(PathBuf::from(format!("/tmp/.X11-unix/X{num}")))
+}
+
+fn display_number(display: &str) -> Option<&str> {
+    let trimmed = display.trim();
+    let rest = trimmed
+        .strip_prefix("unix:")
+        .or_else(|| trimmed.strip_prefix(':'))?;
+    let num = rest.split('.').next()?;
+    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(num)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct X11Auth {
+    pub name: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// Read the `MIT-MAGIC-COOKIE-1` entry for `display` from an `.Xauthority` file.
+pub(super) fn read_xauthority_cookie(path: &Path, display: &str) -> Option<X11Auth> {
+    let data = fs::read(path).ok()?;
+    let target_num = display_number(display)?;
+    parse_xauthority_cookie(&data, target_num)
+}
+
+pub(super) fn parse_xauthority_cookie(data: &[u8], target_display_num: &str) -> Option<X11Auth> {
+    fn read_u16_be(buf: &[u8], p: &mut usize) -> Option<u16> {
+        let bytes: [u8; 2] = buf.get(*p..*p + 2)?.try_into().ok()?;
+        *p += 2;
+        Some(u16::from_be_bytes(bytes))
+    }
+    fn read_counted<'a>(buf: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+        let len = usize::from(read_u16_be(buf, p)?);
+        let slice = buf.get(*p..*p + len)?;
+        *p += len;
+        Some(slice)
+    }
+
+    let mut pos = 0usize;
+    let mut fallback: Option<X11Auth> = None;
+    while pos < data.len() {
+        let _family = read_u16_be(data, &mut pos)?;
+        let _addr = read_counted(data, &mut pos)?;
+        let number = read_counted(data, &mut pos)?;
+        let name = read_counted(data, &mut pos)?;
+        let cookie = read_counted(data, &mut pos)?;
+        if name != b"MIT-MAGIC-COOKIE-1" {
+            continue;
+        }
+        let auth = X11Auth {
+            name: name.to_vec(),
+            data: cookie.to_vec(),
+        };
+        if number == target_display_num.as_bytes() {
+            return Some(auth);
+        }
+        if number.is_empty() && fallback.is_none() {
+            fallback = Some(auth);
+        }
+    }
+    fallback
+}
+
+/// Minimal synchronous X11 wire-protocol client over a Unix domain socket.
+pub(super) struct X11Connection {
+    stream: UnixStream,
+    root: u32,
+}
+
+impl X11Connection {
+    pub(super) fn connect(socket_path: &Path, auth: Option<&X11Auth>) -> io::Result<Self> {
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+
+        let (auth_name, auth_data) = match auth {
+            Some(a) => (a.name.as_slice(), a.data.as_slice()),
+            None => (&[][..], &[][..]),
+        };
+        let mut req = Vec::with_capacity(12 + pad4(auth_name.len()) + pad4(auth_data.len()));
+        req.push(b'l'); // little-endian
+        req.push(0); // unused
+        req.extend_from_slice(&11u16.to_le_bytes()); // major 11
+        req.extend_from_slice(&0u16.to_le_bytes()); // minor 0
+        req.extend_from_slice(&(auth_name.len() as u16).to_le_bytes());
+        req.extend_from_slice(&(auth_data.len() as u16).to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes()); // unused
+        req.extend_from_slice(auth_name);
+        req.resize(req.len() + pad4_delta(auth_name.len()), 0);
+        req.extend_from_slice(auth_data);
+        req.resize(req.len() + pad4_delta(auth_data.len()), 0);
+        stream.write_all(&req)?;
+
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header)?;
+        let status = header[0];
+        let additional_words = u16::from_le_bytes([header[6], header[7]]) as usize;
+        let mut body = vec![0u8; additional_words * 4];
+        stream.read_exact(&mut body)?;
+        if status != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "X11 connection setup rejected",
+            ));
+        }
+        // Parse Setup reply to extract the first screen's root window ID.
+        // Layout after the 8-byte header:
+        //   0..4: release-number
+        //   4..8: resource-id-base
+        //   8..12: resource-id-mask
+        //   12..16: motion-buffer-size
+        //   16..18: vendor length (v)
+        //   18..20: maximum-request-length
+        //   20: number of screens
+        //   21: number of pixmap formats (n)
+        //   22..32: image/bitmap order, scanline, keycode, unused
+        //   32..32+pad4(v): vendor
+        //   next n*8 bytes: pixmap formats
+        //   next 4 bytes: first SCREEN.root (WINDOW)
+        if body.len() < 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated X11 setup reply",
+            ));
+        }
+        let vendor_len = usize::from(u16::from_le_bytes([body[16], body[17]]));
+        let num_screens = body[20];
+        let num_formats = usize::from(body[21]);
+        if num_screens == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "X11 server reported zero screens",
+            ));
+        }
+        let screen_offset = 32 + pad4(vendor_len) + num_formats * 8;
+        let root_bytes: [u8; 4] = body
+            .get(screen_offset..screen_offset + 4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing X11 screen data"))?
+            .try_into()
+            .unwrap();
+        let root = u32::from_le_bytes(root_bytes);
+
+        Ok(Self { stream, root })
+    }
+
+    fn intern_atom(&mut self, name: &str, only_if_exists: bool) -> io::Result<u32> {
+        let bytes = name.as_bytes();
+        let total_len = 8 + pad4(bytes.len());
+        let words = (total_len / 4) as u16;
+        let mut req = Vec::with_capacity(total_len);
+        req.push(OPCODE_INTERN_ATOM);
+        req.push(u8::from(only_if_exists));
+        req.extend_from_slice(&words.to_le_bytes());
+        req.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(bytes);
+        req.resize(total_len, 0);
+        self.stream.write_all(&req)?;
+
+        let reply = self.read_reply()?;
+        Ok(u32::from_le_bytes(reply[8..12].try_into().unwrap()))
+    }
+
+    fn get_property(
+        &mut self,
+        window: u32,
+        property: u32,
+        prop_type: u32,
+        long_length: u32,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let mut req = [0u8; 24];
+        req[0] = OPCODE_GET_PROPERTY;
+        req[1] = 0; // delete = false
+        req[2..4].copy_from_slice(&6u16.to_le_bytes()); // 24 / 4 = 6 words
+        req[4..8].copy_from_slice(&window.to_le_bytes());
+        req[8..12].copy_from_slice(&property.to_le_bytes());
+        req[12..16].copy_from_slice(&prop_type.to_le_bytes());
+        req[16..20].copy_from_slice(&0u32.to_le_bytes()); // long_offset = 0
+        req[20..24].copy_from_slice(&long_length.to_le_bytes());
+        self.stream.write_all(&req)?;
+
+        let reply = self.read_reply()?;
+        let format = reply[1];
+        let value_len = u32::from_le_bytes(reply[16..20].try_into().unwrap()) as usize;
+        let byte_len = match format {
+            8 => value_len,
+            16 => value_len.saturating_mul(2),
+            32 => value_len.saturating_mul(4),
+            _ => 0,
+        };
+        let payload = reply.get(32..32 + byte_len).unwrap_or(&[]).to_vec();
+        Ok((format, payload))
+    }
+
+    fn send_close_window(&mut self, window: u32, net_close_window: u32) -> io::Result<()> {
+        // SendEvent request (44 bytes = 11 words):
+        //   0: opcode (25)
+        //   1: propagate (0)
+        //   2..4: length (11)
+        //   4..8: destination (root)
+        //   8..12: event-mask (SubstructureRedirect | SubstructureNotify)
+        //   12..44: 32-byte ClientMessage event
+        let mut req = [0u8; 44];
+        req[0] = OPCODE_SEND_EVENT;
+        req[1] = 0;
+        req[2..4].copy_from_slice(&11u16.to_le_bytes());
+        req[4..8].copy_from_slice(&self.root.to_le_bytes());
+        req[8..12].copy_from_slice(&EWMH_ROOT_EVENT_MASK.to_le_bytes());
+
+        // ClientMessage event:
+        //   0: type = 33 (ClientMessage)
+        //   1: format = 32
+        //   2..4: sequence = 0
+        //   4..8: window
+        //   8..12: message_type (_NET_CLOSE_WINDOW)
+        //   12..16: data32[0] = 0 (CurrentTime)
+        //   16..20: data32[1] = 2 (source indication: pager / tool)
+        let ev = &mut req[12..44];
+        ev[0] = CLIENT_MESSAGE_EVENT;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&window.to_le_bytes());
+        ev[8..12].copy_from_slice(&net_close_window.to_le_bytes());
+        ev[12..16].copy_from_slice(&0u32.to_le_bytes());
+        ev[16..20].copy_from_slice(&2u32.to_le_bytes());
+
+        self.stream.write_all(&req)?;
+        self.stream.flush()
+    }
+
+    fn read_reply(&mut self) -> io::Result<Vec<u8>> {
+        // Skip any asynchronous events until a reply (1) or error (0) arrives.
+        for _ in 0..64 {
+            let mut head = [0u8; 32];
+            self.stream.read_exact(&mut head)?;
+            match head[0] {
+                1 => {
+                    let extra_words = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+                    // Cap at 4 MiB to avoid malformed replies exhausting memory.
+                    let extra_bytes = extra_words.saturating_mul(4).min(4 << 20);
+                    let mut full = Vec::with_capacity(32 + extra_bytes);
+                    full.extend_from_slice(&head);
+                    if extra_bytes > 0 {
+                        full.resize(32 + extra_bytes, 0);
+                        self.stream.read_exact(&mut full[32..])?;
+                    }
+                    return Ok(full);
+                }
+                0 => {
+                    return Err(io::Error::other(format!("X11 protocol error {}", head[1])));
+                }
+                _ => {
+                    // Async event (32 bytes already consumed); keep reading.
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "too many X11 events before reply",
+        ))
+    }
+
+    pub(super) fn close_matching_windows(
+        &mut self,
+        rules: &[(String, String)],
+        is_pid_protected: impl Fn(u32) -> bool,
+    ) -> io::Result<Vec<WindowClose>> {
+        let net_client_list = self.intern_atom("_NET_CLIENT_LIST", true)?;
+        let net_close_window = self.intern_atom("_NET_CLOSE_WINDOW", true)?;
+        if net_client_list == 0 || net_close_window == 0 {
+            return Ok(Vec::new());
+        }
+        let net_wm_name = self.intern_atom("_NET_WM_NAME", true)?;
+        let utf8_string = self.intern_atom("UTF8_STRING", true)?;
+        let wm_name = self.intern_atom("WM_NAME", true)?;
+        let net_wm_pid = self.intern_atom("_NET_WM_PID", true)?;
+
+        let (fmt, raw_windows) =
+            self.get_property(self.root, net_client_list, ATOM_WINDOW, 4096)?;
+        if fmt != 32 || raw_windows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut closed = Vec::new();
+        for &chunk in raw_windows.as_chunks::<4>().0 {
+            let win = u32::from_le_bytes(chunk);
+            if win == 0 {
+                continue;
+            }
+            if net_wm_pid != 0
+                && let Ok((32, pid_bytes)) = self.get_property(win, net_wm_pid, ATOM_CARDINAL, 1)
+                && pid_bytes.len() >= 4
+            {
+                let pid = u32::from_le_bytes(pid_bytes[..4].try_into().unwrap());
+                if is_pid_protected(pid) {
+                    continue;
+                }
+            }
+            let title = self.window_title(win, net_wm_name, utf8_string, wm_name);
+            let Some(title) = title.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            if let Some((pattern, block)) = rules
+                .iter()
+                .find(|(pat, _)| window_title_matches(&title, pat))
+                && self.send_close_window(win, net_close_window).is_ok()
+            {
+                closed.push(WindowClose {
+                    title,
+                    rule: pattern.clone(),
+                    block: block.clone(),
+                });
+            }
+        }
+        Ok(closed)
+    }
+
+    fn window_title(
+        &mut self,
+        win: u32,
+        net_wm_name: u32,
+        utf8_string: u32,
+        wm_name: u32,
+    ) -> Option<String> {
+        if net_wm_name != 0
+            && utf8_string != 0
+            && let Ok((8, bytes)) = self.get_property(win, net_wm_name, utf8_string, 256)
+            && !bytes.is_empty()
+        {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        if wm_name != 0
+            && let Ok((8, bytes)) = self.get_property(win, wm_name, ATOM_ANY_PROPERTY_TYPE, 256)
+            && !bytes.is_empty()
+        {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        None
+    }
+}
+
+fn pad4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn pad4_delta(n: usize) -> usize {
+    (4 - (n % 4)) % 4
+}
+
+#[cfg(test)]
+#[path = "x11_tests.rs"]
+mod tests;

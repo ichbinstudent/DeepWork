@@ -12,47 +12,54 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    UNICODE_STRING, WAIT_OBJECT_0,
+    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, SetHandleInformation, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
-    TokenElevation, TokenPrimary, TokenUser,
+    DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenPrimary, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess,
     GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    WM_CLOSE,
+    EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 
-use deepwork_core::model::is_protected_process;
+use deepwork_core::model::{is_protected_process, window_title_matches};
 use deepwork_core::windows::{owned_by_system, sid_string};
 
-use crate::platform::ProcessTable;
+use crate::platform::{ProcessTable, WindowClose, WindowGuard};
 use crate::procs::Proc;
 
 /// `deepwork-daemon --close-windows PID,PID…`: ask these processes to close
 /// their windows.
 pub const CLOSE_WINDOWS: &str = "--close-windows";
+
+/// `deepwork-daemon --close-window-titles HEX_JSON`: ask visible top-level
+/// windows whose titles match the encoded `(pattern, block)` rules to close
+/// via `WM_CLOSE`.
+pub const CLOSE_WINDOW_TITLES: &str = "--close-window-titles";
 
 /// A program younger than this (in 100 ns, as in FILETIME) has nothing to
 /// save yet and is closed right away.
@@ -548,6 +555,317 @@ fn hosts(window: HWND, pids: &HashSet<u32>) -> bool {
         )
     };
     search.found
+}
+
+// ------------------------------------------------------------------ window-title blocking
+
+/// Windows window-title enforcer. Enumerates visible top-level windows in user
+/// sessions using `EnumWindows` + `GetWindowTextW` and sends `WM_CLOSE` to
+/// matching non-protected windows without terminating the host process.
+pub struct WindowsWindowGuard {
+    tx: mpsc::Sender<Vec<WindowClose>>,
+    rx: mpsc::Receiver<Vec<WindowClose>>,
+    in_flight: HashSet<u32>,
+    done_tx: mpsc::Sender<u32>,
+    done_rx: mpsc::Receiver<u32>,
+}
+
+impl WindowsWindowGuard {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            in_flight: HashSet::new(),
+            done_tx,
+            done_rx,
+        }
+    }
+}
+
+impl WindowGuard for WindowsWindowGuard {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn close_matching(&mut self, rules: &[(String, String)]) -> Vec<WindowClose> {
+        while let Ok(session) = self.done_rx.try_recv() {
+            self.in_flight.remove(&session);
+        }
+        let mut closed = Vec::new();
+        while let Ok(mut batch) = self.rx.try_recv() {
+            closed.append(&mut batch);
+        }
+        if rules.is_empty() {
+            return closed;
+        }
+        // SAFETY: no preconditions.
+        let my_session = session_of(unsafe { GetCurrentProcessId() });
+        if my_session.is_some() {
+            closed.extend(close_windows_by_title(rules));
+            return closed;
+        }
+        // Running as SYSTEM in session 0: dispatch one helper per active user
+        // session without blocking the enforcer tick.
+        let mut sessions = HashSet::new();
+        for (pid, _) in snapshot() {
+            if let Some(session) = session_of(pid) {
+                sessions.insert(session);
+            }
+        }
+        let Ok(json) = serde_json::to_string(rules) else {
+            return closed;
+        };
+        let encoded = hex_encode(json.as_bytes());
+        for session in sessions {
+            if !self.in_flight.insert(session) {
+                continue;
+            }
+            spawn_close_window_titles_in(session, &encoded, self.tx.clone(), self.done_tx.clone());
+        }
+        closed
+    }
+}
+
+/// The [`CLOSE_WINDOW_TITLES`] user-session helper command.
+pub fn close_window_titles_command(encoded: Option<String>) {
+    let Some(hex) = encoded else {
+        return;
+    };
+    let Some(bytes) = hex_decode(&hex) else {
+        return;
+    };
+    let Ok(rules) = serde_json::from_slice::<Vec<(String, String)>>(&bytes) else {
+        return;
+    };
+    let closed = close_windows_by_title(&rules);
+    let rows: Vec<(String, String, String)> = closed
+        .into_iter()
+        .map(|c| (c.title, c.rule, c.block))
+        .collect();
+    if let Ok(out) = serde_json::to_string(&rows) {
+        println!("{out}");
+    }
+}
+
+/// Enumerate visible top-level windows in the current desktop session, skip
+/// DeepWork and protected system processes, and send `WM_CLOSE` to matching
+/// windows.
+fn close_windows_by_title(rules: &[(String, String)]) -> Vec<WindowClose> {
+    struct Search<'a> {
+        rules: &'a [(String, String)],
+        own_pid: u32,
+        closed: Vec<WindowClose>,
+    }
+
+    unsafe extern "system" fn each(window: HWND, param: LPARAM) -> i32 {
+        // SAFETY: pointer passed to EnumWindows below.
+        let search = unsafe { &mut *(param as *mut Search<'_>) };
+        // SAFETY: window handles may become invalid concurrently; Win32 APIs
+        // handle invalid handles by returning 0.
+        unsafe {
+            if IsWindowVisible(window) == 0 {
+                return 1;
+            }
+            let len = GetWindowTextLengthW(window);
+            if len <= 0 {
+                return 1;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let written = GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32);
+            if written <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buf[..written as usize]);
+            let Some((pattern, block)) = search
+                .rules
+                .iter()
+                .find(|(pat, _)| window_title_matches(&title, pat))
+            else {
+                return 1;
+            };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == 0 || pid == search.own_pid || is_window_pid_protected(pid) {
+                return 1;
+            }
+            if PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
+                search.closed.push(WindowClose {
+                    title,
+                    rule: pattern.clone(),
+                    block: block.clone(),
+                });
+            }
+        }
+        1
+    }
+
+    let mut search = Search {
+        rules,
+        // SAFETY: no preconditions.
+        own_pid: unsafe { GetCurrentProcessId() },
+        closed: Vec::new(),
+    };
+    // SAFETY: callback only accesses `search` during EnumWindows.
+    unsafe { EnumWindows(Some(each), &raw mut search as LPARAM) };
+    search.closed
+}
+
+fn is_window_pid_protected(pid: u32) -> bool {
+    let Some(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        // If we cannot inspect the process, err on the side of caution.
+        return true;
+    };
+    if !user(&handle).is_some_and(|sid| is_person(&sid)) {
+        return true;
+    }
+    if let Some(path) = exe(&handle) {
+        let file = path.rsplit('\\').next().unwrap_or_default();
+        if is_protected_process(file) {
+            return true;
+        }
+    }
+    if package_family(&handle)
+        .as_deref()
+        .is_some_and(is_protected_process)
+    {
+        return true;
+    }
+    false
+}
+
+fn spawn_close_window_titles_in(
+    session: u32,
+    encoded_rules: &str,
+    tx: mpsc::Sender<Vec<WindowClose>>,
+    done_tx: mpsc::Sender<u32>,
+) {
+    let Ok(me) = std::env::current_exe() else {
+        let _ = done_tx.send(session);
+        return;
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let exe = wide(&me.to_string_lossy());
+    let mut line = wide(&format!(
+        "\"{}\" {CLOSE_WINDOW_TITLES} {encoded_rules}",
+        me.display(),
+    ));
+    let mut desktop = wide(r"winsta0\default");
+
+    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
+    // pointers; every handle is wrapped in OwnedHandle and closed.
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            let _ = done_tx.send(session);
+            return;
+        }
+        let token = OwnedHandle::from_raw_handle(token as RawHandle);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read_pipe: HANDLE = null_mut();
+        let mut write_pipe: HANDLE = null_mut();
+        if CreatePipe(&mut read_pipe, &mut write_pipe, &sa, 0) == 0 {
+            let _ = done_tx.send(session);
+            return;
+        }
+        let read_pipe = OwnedHandle::from_raw_handle(read_pipe as RawHandle);
+        let write_pipe = OwnedHandle::from_raw_handle(write_pipe as RawHandle);
+        SetHandleInformation(read_pipe.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0);
+
+        let mut startup: STARTUPINFOW = zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.lpDesktop = desktop.as_mut_ptr();
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdOutput = write_pipe.as_raw_handle() as HANDLE;
+        let mut info: PROCESS_INFORMATION = zeroed();
+        let ok = CreateProcessAsUserW(
+            token.as_raw_handle() as HANDLE,
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        );
+        // Drop the parent's write end so ReadFile reaches EOF when the child exits.
+        drop(write_pipe);
+        if ok == 0 {
+            let _ = done_tx.send(session);
+            return;
+        }
+        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
+        let helper = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let mut n = 0u32;
+                let ok = ReadFile(
+                    read_pipe.as_raw_handle() as HANDLE,
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    &mut n,
+                    null_mut(),
+                );
+                if ok == 0 || n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n as usize]);
+                if raw.len() >= 1 << 20 {
+                    break;
+                }
+            }
+            WaitForSingleObject(helper.as_raw_handle() as HANDLE, 5_000);
+            if let Ok(rows) = serde_json::from_slice::<Vec<(String, String, String)>>(&raw) {
+                let closes: Vec<WindowClose> = rows
+                    .into_iter()
+                    .map(|(title, rule, block)| WindowClose { title, rule, block })
+                    .collect();
+                if !closes.is_empty() {
+                    let _ = tx.send(closes);
+                }
+            }
+            let _ = done_tx.send(session);
+        });
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let val = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[hi, lo] in bytes.as_chunks::<2>().0 {
+        out.push((val(hi)? << 4) | val(lo)?);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::DAY_NAMES;
 use deepwork_core::model::{DAY, today_key};
-use deepwork_core::protocol::Stats;
+use deepwork_core::protocol::{Stats, Status};
 use gtk::gio;
 
 use crate::a11y;
@@ -128,8 +128,8 @@ pub(crate) fn build_focus_table_rows(stats: &Stats, now: f64) -> Vec<FocusTableR
         .collect()
 }
 
-pub(crate) fn format_table_row_value(row: &FocusTableRow, show_websites: bool) -> String {
-    if show_websites {
+pub(crate) fn format_table_row_value(row: &FocusTableRow, filtering_active: bool) -> String {
+    if filtering_active || row.blocked_websites > 0 {
         format!(
             "{} · {} blocked",
             row.duration,
@@ -137,6 +137,58 @@ pub(crate) fn format_table_row_value(row: &FocusTableRow, show_websites: bool) -
         )
     } else {
         row.duration.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WebsiteBlockTileDisplay {
+    pub visible: bool,
+    pub value: String,
+    pub subtitle: Option<&'static str>,
+    pub show_open_settings: bool,
+}
+
+pub(crate) fn is_website_filtering_active(
+    https_filter_supported: bool,
+    status: Option<&Status>,
+) -> bool {
+    https_filter_supported && status.is_some_and(|s| s.settings.https_filter || s.net.filtering)
+}
+
+pub(crate) fn website_block_tile_display(
+    https_filter_supported: bool,
+    filtering_active: bool,
+    websites_7d: u32,
+    can_open_settings: bool,
+) -> WebsiteBlockTileDisplay {
+    if filtering_active {
+        WebsiteBlockTileDisplay {
+            visible: true,
+            value: websites_7d.to_string(),
+            subtitle: None,
+            show_open_settings: false,
+        }
+    } else if websites_7d > 0 {
+        WebsiteBlockTileDisplay {
+            visible: true,
+            value: websites_7d.to_string(),
+            subtitle: Some("Live counting is off · past filtered sessions only"),
+            show_open_settings: false,
+        }
+    } else if https_filter_supported {
+        WebsiteBlockTileDisplay {
+            visible: true,
+            value: "Off".to_string(),
+            subtitle: Some("Counting requires Filter all web traffic"),
+            show_open_settings: can_open_settings,
+        }
+    } else {
+        WebsiteBlockTileDisplay {
+            visible: false,
+            value: String::new(),
+            subtitle: None,
+            show_open_settings: false,
+        }
     }
 }
 
@@ -189,7 +241,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                 if e.matches(gtk::DialogError::Dismissed) {
                     return;
                 }
-                let msg = format!("Couldn't open export dialog: {e}");
+                let msg = crate::util::log_and_format_export_dialog_error(&e);
                 ctx.toast(&msg);
                 ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                 return;
@@ -202,7 +254,10 @@ fn export_stats(ctx: &Rc<Ctx>) {
             let stats = match stats_res {
                 Ok(stats) => stats,
                 Err(e) => {
-                    let msg = format!("Couldn't load statistics for export: {e}");
+                    let msg = format!(
+                        "Couldn't load statistics for export. {}",
+                        crate::util::log_and_format_client_error(&e)
+                    );
                     ctx.toast(&msg);
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                     return;
@@ -211,7 +266,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
             let json = match format_stats_json(&stats) {
                 Ok(json) => json,
                 Err(e) => {
-                    let msg = format!("Couldn't format statistics JSON: {e}");
+                    let msg = crate::util::log_and_format_json_serialize_error(&e);
                     ctx.toast(&msg);
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                     return;
@@ -234,7 +289,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                 }
                 Err(e) => {
-                    let msg = format!("Couldn't save statistics: {e}");
+                    let msg = crate::util::log_and_format_file_save_error(&e);
                     ctx.toast(&msg);
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                 }
@@ -247,7 +302,9 @@ fn export_stats(ctx: &Rc<Ctx>) {
 pub(crate) struct StatsRenderKey {
     pub stats_version: u64,
     pub today: String,
-    pub https_filter: bool,
+    pub https_filter_supported: bool,
+    pub filtering_active: bool,
+    pub can_open_settings: bool,
     pub installed_len: usize,
 }
 
@@ -255,14 +312,18 @@ pub(crate) fn should_rebuild_stats(
     last: &mut Option<StatsRenderKey>,
     stats_version: u64,
     now: f64,
-    https_filter: bool,
+    https_filter_supported: bool,
+    filtering_active: bool,
+    can_open_settings: bool,
     installed_len: usize,
 ) -> bool {
     let today = today_key(now);
     if let Some(prev) = last.as_ref()
         && prev.stats_version == stats_version
         && prev.today == today
-        && prev.https_filter == https_filter
+        && prev.https_filter_supported == https_filter_supported
+        && prev.filtering_active == filtering_active
+        && prev.can_open_settings == can_open_settings
         && prev.installed_len == installed_len
     {
         return false;
@@ -270,7 +331,9 @@ pub(crate) fn should_rebuild_stats(
     *last = Some(StatsRenderKey {
         stats_version,
         today,
-        https_filter,
+        https_filter_supported,
+        filtering_active,
+        can_open_settings,
         installed_len,
     });
     true
@@ -300,7 +363,19 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
     let blocked_tiles = gtk::Box::builder().spacing(12).homogeneous(true).build();
     let (t4, blocked_apps) = tile("APPS STOPPED (7D)");
-    let (t5, blocked_websites) = tile("WEBSITES BLOCKED (7D)");
+    let (t5, blocked_websites_value, blocked_websites_subtitle) =
+        a11y::stat_tile_with_dynamic_subtitle("WEBSITES BLOCKED (7D)");
+    let open_settings_btn = gtk::Button::builder()
+        .label("Open Settings")
+        .halign(gtk::Align::Start)
+        .margin_top(6)
+        .visible(false)
+        .build();
+    {
+        let ctx = ctx.clone();
+        open_settings_btn.connect_clicked(move |_| ctx.go("settings"));
+    }
+    t5.append(&open_settings_btn);
     blocked_tiles.append(&t4);
     blocked_tiles.append(&t5);
     tiles.append(&focus_tiles);
@@ -387,16 +462,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let top = top.clone();
         let top_list = top_list.clone();
         let t5 = t5.clone();
+        let blocked_websites_value = blocked_websites_value.clone();
+        let blocked_websites_subtitle = blocked_websites_subtitle.clone();
+        let open_settings_btn = open_settings_btn.clone();
         Rc::new(move || {
             let now = deepwork_core::now();
             let stats_version = ctx.store.stats_version();
-            let https_filter = ctx.store.capabilities().https_filter;
+            let caps = ctx.store.capabilities();
+            let status = ctx.store.status();
+            let https_filter_supported = caps.https_filter;
+            let filtering_active =
+                is_website_filtering_active(https_filter_supported, status.as_deref());
+            let can_open_settings = true;
             let installed_ref = installed.borrow();
             if !should_rebuild_stats(
                 &mut last_render.borrow_mut(),
                 stats_version,
                 now,
-                https_filter,
+                https_filter_supported,
+                filtering_active,
+                can_open_settings,
                 installed_ref.len(),
             ) {
                 return;
@@ -417,15 +502,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     .sum::<u32>()
                     .to_string(),
             );
-            t5.set_visible(https_filter);
-            if https_filter {
-                blocked_websites.value.set_label(
-                    &last7
-                        .iter()
-                        .map(|d| d.blocked_websites)
-                        .sum::<u32>()
-                        .to_string(),
+            let websites_7d: u32 = last7.iter().map(|d| d.blocked_websites).sum();
+            let tile_display = website_block_tile_display(
+                https_filter_supported,
+                filtering_active,
+                websites_7d,
+                can_open_settings,
+            );
+            t5.set_visible(tile_display.visible);
+            if tile_display.visible {
+                blocked_websites_value.set_label(&tile_display.value);
+                a11y::set_stat_tile_subtitle(
+                    &t5,
+                    &blocked_websites_value,
+                    &blocked_websites_subtitle,
+                    tile_display.subtitle,
                 );
+                open_settings_btn.set_visible(tile_display.show_open_settings);
             }
             // Streak: consecutive days with at least 10 minutes of focus (today counts if reached).
             let mut n = 0;
@@ -452,7 +545,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             .build();
                         set_row_key(&row, &row_data.date_key);
                         let value = gtk::Label::builder()
-                            .label(format_table_row_value(&row_data, https_filter))
+                            .label(format_table_row_value(&row_data, filtering_active))
                             .valign(gtk::Align::Center)
                             .css_classes(["numeric", "muted-text"])
                             .build();
@@ -462,11 +555,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 },
             );
 
-            let websites = if https_filter {
-                top_blocked_websites(&stats, now, 8)
-            } else {
-                Vec::new()
-            };
+            let websites = top_blocked_websites(&stats, now, 8);
             rebuild_listbox(&top_websites_list, &[refresh.upcast_ref()], |list| {
                 for (domain, n) in &websites {
                     let row = adw::ActionRow::builder()
@@ -480,7 +569,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     ));
                     list.append(&row);
                 }
-                top_websites.set_visible(https_filter && !websites.is_empty());
+                top_websites.set_visible(!websites.is_empty());
             });
 
             let mut top_apps: BTreeMap<String, u32> = BTreeMap::new();
@@ -571,7 +660,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         );
                     }
                     Err(e) => {
-                        let msg = format!("Could not refresh statistics: {e}");
+                        let msg = format!(
+                            "Couldn't refresh statistics. {}",
+                            crate::util::log_and_format_client_error(&e)
+                        );
                         ctx2.toast(&msg);
                         ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
                     }
@@ -694,7 +786,19 @@ mod tests {
         assert_eq!(rows[12].blocked_websites, 12);
         assert_eq!(rows[11].blocked_websites, 0);
 
-        assert_eq!(format_table_row_value(&rows[13], false), "1h 30m");
+        // When filtering is inactive, rows with recorded blocks still show their
+        // site count, while zero-block rows show only the focus duration.
+        assert_eq!(
+            format_table_row_value(&rows[13], false),
+            "1h 30m · 1 site blocked"
+        );
+        assert_eq!(
+            format_table_row_value(&rows[12], false),
+            "30m · 12 sites blocked"
+        );
+        assert_eq!(format_table_row_value(&rows[11], false), "0m");
+
+        // When filtering is active, all rows include the blocked-site suffix.
         assert_eq!(
             format_table_row_value(&rows[13], true),
             "1h 30m · 1 site blocked"
@@ -707,6 +811,91 @@ mod tests {
             format_table_row_value(&rows[11], true),
             "0m · 0 sites blocked"
         );
+    }
+
+    #[test]
+    fn website_block_tile_display_covers_inactive_historical_active_and_unsupported_states() {
+        // Default Linux install: capability supported, filtering off, zero recorded blocks.
+        let inactive_zero = website_block_tile_display(true, false, 0, true);
+        assert_eq!(
+            inactive_zero,
+            WebsiteBlockTileDisplay {
+                visible: true,
+                value: "Off".into(),
+                subtitle: Some("Counting requires Filter all web traffic"),
+                show_open_settings: true,
+            }
+        );
+
+        // Hide the Open Settings button if Settings has no interactive content.
+        let no_settings = website_block_tile_display(true, false, 0, false);
+        assert!(!no_settings.show_open_settings);
+        assert!(no_settings.visible);
+        assert_eq!(no_settings.value, "Off");
+
+        // Filtering currently off, but past filtered sessions recorded website blocks.
+        let inactive_history = website_block_tile_display(true, false, 14, true);
+        assert_eq!(
+            inactive_history,
+            WebsiteBlockTileDisplay {
+                visible: true,
+                value: "14".into(),
+                subtitle: Some("Live counting is off · past filtered sessions only"),
+                show_open_settings: false,
+            }
+        );
+
+        // Active filtering: numeric count (including 0), no subtitle, no Open Settings button.
+        let active_zero = website_block_tile_display(true, true, 0, true);
+        assert_eq!(
+            active_zero,
+            WebsiteBlockTileDisplay {
+                visible: true,
+                value: "0".into(),
+                subtitle: None,
+                show_open_settings: false,
+            }
+        );
+        let active_nonzero = website_block_tile_display(true, true, 9, true);
+        assert_eq!(
+            active_nonzero,
+            WebsiteBlockTileDisplay {
+                visible: true,
+                value: "9".into(),
+                subtitle: None,
+                show_open_settings: false,
+            }
+        );
+
+        // Platform without https_filter support and no historical counts hides the tile.
+        let unsupported_zero = website_block_tile_display(false, false, 0, true);
+        assert!(!unsupported_zero.visible);
+        assert!(!unsupported_zero.show_open_settings);
+
+        // Platform without https_filter support still displays imported historical counts.
+        let unsupported_history = website_block_tile_display(false, false, 5, true);
+        assert!(unsupported_history.visible);
+        assert_eq!(unsupported_history.value, "5");
+        assert!(unsupported_history.subtitle.is_some());
+        assert!(!unsupported_history.show_open_settings);
+    }
+
+    #[test]
+    fn website_filtering_active_checks_capability_and_status_flags() {
+        assert!(!is_website_filtering_active(true, None));
+        assert!(!is_website_filtering_active(false, None));
+
+        let mut status = Status::default();
+        assert!(!is_website_filtering_active(true, Some(&status)));
+
+        status.settings.https_filter = true;
+        assert!(is_website_filtering_active(true, Some(&status)));
+        assert!(!is_website_filtering_active(false, Some(&status)));
+
+        status.settings.https_filter = false;
+        status.net.filtering = true;
+        assert!(is_website_filtering_active(true, Some(&status)));
+        assert!(!is_website_filtering_active(false, Some(&status)));
     }
 
     #[test]
@@ -771,13 +960,17 @@ mod tests {
         let mut last = None;
 
         // First call always rebuilds.
-        assert!(should_rebuild_stats(&mut last, 0, SAMPLE_NOW, true, 0));
+        assert!(should_rebuild_stats(
+            &mut last, 0, SAMPLE_NOW, true, false, true, 0
+        ));
 
-        // Subsequent 1-second ticks with identical version/day/capabilities/installed skip rebuild.
+        // Subsequent 1-second ticks with identical version/day/filter/installed skip rebuild.
         assert!(!should_rebuild_stats(
             &mut last,
             0,
             SAMPLE_NOW + 1.0,
+            true,
+            false,
             true,
             0
         ));
@@ -785,6 +978,28 @@ mod tests {
             &mut last,
             0,
             SAMPLE_NOW + 29.0,
+            true,
+            false,
+            true,
+            0
+        ));
+
+        // Toggling active filter state triggers an immediate rebuild.
+        assert!(should_rebuild_stats(
+            &mut last,
+            0,
+            SAMPLE_NOW + 29.5,
+            true,
+            true,
+            true,
+            0
+        ));
+        assert!(!should_rebuild_stats(
+            &mut last,
+            0,
+            SAMPLE_NOW + 29.75,
+            true,
+            true,
             true,
             0
         ));
@@ -795,6 +1010,8 @@ mod tests {
             1,
             SAMPLE_NOW + 30.0,
             true,
+            true,
+            true,
             0
         ));
         assert!(!should_rebuild_stats(
@@ -802,21 +1019,43 @@ mod tests {
             1,
             SAMPLE_NOW + 31.0,
             true,
+            true,
+            true,
             0
         ));
 
         // Midnight date rollover triggers rebuild even with unchanged stats_version.
         let next_day = SAMPLE_NOW + DAY;
-        assert!(should_rebuild_stats(&mut last, 1, next_day, true, 0));
-        assert!(!should_rebuild_stats(&mut last, 1, next_day + 1.0, true, 0));
+        assert!(should_rebuild_stats(
+            &mut last, 1, next_day, true, true, true, 0
+        ));
+        assert!(!should_rebuild_stats(
+            &mut last,
+            1,
+            next_day + 1.0,
+            true,
+            true,
+            true,
+            0
+        ));
 
         // Capability change triggers rebuild.
-        assert!(should_rebuild_stats(&mut last, 1, next_day + 2.0, false, 0));
+        assert!(should_rebuild_stats(
+            &mut last,
+            1,
+            next_day + 2.0,
+            false,
+            false,
+            true,
+            0
+        ));
         assert!(!should_rebuild_stats(
             &mut last,
             1,
             next_day + 3.0,
             false,
+            false,
+            true,
             0
         ));
 
@@ -826,6 +1065,8 @@ mod tests {
             1,
             next_day + 4.0,
             false,
+            false,
+            true,
             12
         ));
         last = None;
@@ -834,6 +1075,8 @@ mod tests {
             1,
             next_day + 5.0,
             false,
+            false,
+            true,
             12
         ));
     }
@@ -868,7 +1111,9 @@ mod tests {
 
         // New path: Rc<Stats> lookup (dashboard) + O(1) render guard (stats page).
         let mut guard = None;
-        assert!(should_rebuild_stats(&mut guard, 1, SAMPLE_NOW, true, 10));
+        assert!(should_rebuild_stats(
+            &mut guard, 1, SAMPLE_NOW, true, true, true, 10
+        ));
         let t_new = Instant::now();
         let mut focus_sum = 0.0;
         let mut rebuilds = 0usize;
@@ -880,7 +1125,7 @@ mod tests {
                 .get(&today_key(now))
                 .map(|d| d.focus_seconds)
                 .unwrap_or(0.0);
-            if should_rebuild_stats(&mut guard, 1, now, true, 10) {
+            if should_rebuild_stats(&mut guard, 1, now, true, true, true, 10) {
                 rebuilds += 1;
             }
         }

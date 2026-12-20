@@ -175,6 +175,10 @@ impl Daemon {
                 mode,
                 import_stats,
             } => wrap(self.import_config(bundle, mode, import_stats, now)),
+            Request::DismissStateRecovery => {
+                self.state_recovery = None;
+                encode_ok(())
+            }
         }
     }
 }
