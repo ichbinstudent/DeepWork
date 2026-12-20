@@ -167,3 +167,95 @@ fn root_password_detection() {
     assert_eq!(root_password("root:*:19000::::::\n"), Locked);
     assert_eq!(root_password("bin:x:1::::::\n"), Locked);
 }
+
+#[test]
+fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
+    let (dir, paths) = sandbox();
+    let sudoers = dir.join("etc/sudoers");
+    let doas = dir.join("etc/doas.conf");
+    let locked_sudoers = with_section(SUDOERS_MAIN, SUDOERS);
+    let locked_doas = with_section("permit persist :wheel\n", &doas_section(&["alice".into()]));
+    fs::write(&sudoers, &locked_sudoers).unwrap();
+    fs::write(&doas, &locked_doas).unwrap();
+
+    // Deadline in the past so the script executes immediately.
+    let script = release_script(&paths, 1);
+    assert!(script.contains("visudo -cqf"), "{script}");
+    assert!(script.contains("mv -f"), "{script}");
+    assert!(!script.contains("sed -i"), "{script}");
+    let script_path = dir.join("release.sh");
+    fs::write(&script_path, &script).unwrap();
+
+    // Create mock bin dir with visudo (succeeds) and no-op systemctl/usermod.
+    let bin_ok = dir.join("bin_ok");
+    fs::create_dir_all(&bin_ok).unwrap();
+    for (name, body) in [
+        ("visudo", "#!/bin/sh\nexit 0\n"),
+        ("systemctl", "#!/bin/sh\nexit 0\n"),
+        ("usermod", "#!/bin/sh\nexit 0\n"),
+    ] {
+        let p = bin_ok.join(name);
+        fs::write(&p, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        bin_ok.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&sudoers).unwrap(), SUDOERS_MAIN);
+    assert_eq!(
+        fs::read_to_string(&doas).unwrap(),
+        "permit persist :wheel\n"
+    );
+    assert!(!dir.join("etc/sudoers.deepwork-release").exists());
+    assert!(!dir.join("etc/doas.conf.deepwork-release").exists());
+
+    // Now test visudo rejection: /etc/sudoers must remain intact and failure logged.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sudoers, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::write(&sudoers, &locked_sudoers).unwrap();
+    let bin_fail = dir.join("bin_fail");
+    fs::create_dir_all(&bin_fail).unwrap();
+    for (name, body) in [
+        ("visudo", "#!/bin/sh\nexit 1\n"),
+        ("systemctl", "#!/bin/sh\nexit 0\n"),
+        ("usermod", "#!/bin/sh\nexit 0\n"),
+    ] {
+        let p = bin_fail.join(name);
+        fs::write(&p, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env_fail = format!(
+        "{}:{}",
+        bin_fail.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out_fail = std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .env("PATH", &path_env_fail)
+        .output()
+        .unwrap();
+    assert!(out_fail.status.success());
+    let stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(stderr.contains("visudo rejected"), "stderr: {stderr}");
+    assert_eq!(fs::read_to_string(&sudoers).unwrap(), locked_sudoers);
+    assert!(!dir.join("etc/sudoers.deepwork-release").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

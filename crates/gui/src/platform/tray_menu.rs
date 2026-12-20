@@ -307,10 +307,26 @@ pub fn compute(
                 }
             }
             sub.push(Item::separator());
-            if !b.session_locked {
+            if b.undo_grace_until > now {
+                sub.push(Item::new("Undo start", Action::Stop(b.id.clone())));
+            } else if !b.session_locked {
                 sub.push(Item::new("Stop…", Action::Stop(b.id.clone())));
-            } else if matches!(b.config.lock, LockKind::Random | LockKind::Password) {
-                sub.push(Item::new("Unlock…", Action::Unlock(b.id.clone())));
+            } else if matches!(
+                b.config.lock,
+                LockKind::Random | LockKind::Password | LockKind::Cooldown
+            ) {
+                let unlock_label = if b.config.lock == LockKind::Cooldown {
+                    if b.cooldown_claim_until > now {
+                        "Confirm unlock…"
+                    } else if b.cooldown_unlock_at > now {
+                        "Cooldown pending…"
+                    } else {
+                        "Unlock…"
+                    }
+                } else {
+                    "Unlock…"
+                };
+                sub.push(Item::new(unlock_label, Action::Unlock(b.id.clone())));
             } else {
                 sub.push(Item::info(match b.config.lock {
                     LockKind::Restart => "Locked until restart",

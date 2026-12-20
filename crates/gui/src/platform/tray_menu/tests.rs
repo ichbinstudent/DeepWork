@@ -131,6 +131,13 @@ fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
         .unwrap();
     assert_eq!(idle_locked.label, "Gaming (Lock: Hardcore)");
     assert_eq!(idle_locked.icon, Some(LOCK_ICON));
+    assert!(
+        idle_locked
+            .children
+            .iter()
+            .any(|c| c.label == "25 minutes…"
+                && c.action == Some(Action::Start("l_idle".into(), 25)))
+    );
 
     let idle_unlocked = start_menu
         .children
@@ -139,6 +146,11 @@ fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
         .unwrap();
     assert_eq!(idle_unlocked.label, "News");
     assert_eq!(idle_unlocked.icon, None);
+    assert!(
+        idle_unlocked.children.iter().any(
+            |c| c.label == "25 minutes" && c.action == Some(Action::Start("u_idle".into(), 25))
+        )
+    );
 
     fn all(items: &[Item]) -> Vec<&Item> {
         items
@@ -232,6 +244,77 @@ fn accessible_desc_covers_all_six_icon_states() {
             "windows tip too long: {win_tip}"
         );
     }
+}
+
+#[test]
+fn tray_menu_handles_cooldown_states_and_undo_grace() {
+    let mut cd_idle_req = block(true, true);
+    cd_idle_req.id = "cd1".into();
+    cd_idle_req.config.name = "Focus".into();
+    cd_idle_req.config.lock = LockKind::Cooldown;
+
+    let mut cd_pending = block(true, true);
+    cd_pending.id = "cd2".into();
+    cd_pending.config.name = "Pending".into();
+    cd_pending.config.lock = LockKind::Cooldown;
+    cd_pending.cooldown_unlock_at = 600.0;
+
+    let mut cd_claim = block(true, true);
+    cd_claim.id = "cd3".into();
+    cd_claim.config.name = "Ready".into();
+    cd_claim.config.lock = LockKind::Cooldown;
+    cd_claim.cooldown_claim_until = 200.0;
+
+    let mut grace = block(true, false);
+    grace.id = "g1".into();
+    grace.config.name = "StrictGrace".into();
+    grace.config.lock = LockKind::Strict;
+    grace.undo_grace_until = 50.0;
+
+    let (_, items) = compute(
+        Some(&status(vec![cd_idle_req, cd_pending, cd_claim, grace])),
+        None,
+        0.0,
+        Some(true),
+    );
+
+    let sub1 = items
+        .iter()
+        .find(|i| i.label.starts_with("Focus —"))
+        .unwrap();
+    assert!(
+        sub1.children
+            .iter()
+            .any(|c| c.label == "Unlock…" && c.action == Some(Action::Unlock("cd1".into())))
+    );
+
+    let sub2 = items
+        .iter()
+        .find(|i| i.label.starts_with("Pending —"))
+        .unwrap();
+    assert!(sub2.children.iter().any(|c| {
+        c.label == "Cooldown pending…" && c.action == Some(Action::Unlock("cd2".into()))
+    }));
+
+    let sub3 = items
+        .iter()
+        .find(|i| i.label.starts_with("Ready —"))
+        .unwrap();
+    assert!(
+        sub3.children
+            .iter()
+            .any(|c| c.label == "Confirm unlock…" && c.action == Some(Action::Unlock("cd3".into())))
+    );
+
+    let sub4 = items
+        .iter()
+        .find(|i| i.label.starts_with("StrictGrace —"))
+        .unwrap();
+    assert!(
+        sub4.children
+            .iter()
+            .any(|c| c.label == "Undo start" && c.action == Some(Action::Stop("g1".into())))
+    );
 }
 
 #[test]
