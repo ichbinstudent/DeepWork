@@ -1,0 +1,525 @@
+//! Pure state, allowlist counting, structural diffing, and hero derivation
+//! for the Focus ("dashboard") page.
+
+use std::collections::BTreeSet;
+
+use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::{format_clock, format_time};
+
+use super::super::BlockListTracker;
+use crate::util::{all_apps_but, all_websites_but, plural, short_duration};
+use crate::widgets::ring::{RingColor, RingMode};
+
+/// Tracks the denominator for the hero break countdown ring without requiring
+/// wire-protocol changes. Pomodoro breaks use `BlockConfig::break_length`;
+/// manual breaks use the initial observed duration of the active pause window.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct BreakRingTracker {
+    observed_until: Option<f64>,
+    initial_duration: f64,
+}
+
+impl BreakRingTracker {
+    pub fn reset(&mut self) {
+        self.observed_until = None;
+        self.initial_duration = 0.0;
+    }
+
+    pub fn progress(&mut self, active: &[&BlockStatus], now: f64) -> (f64, f64) {
+        let mut back = f64::MAX;
+        let mut known_total: Option<f64> = None;
+
+        for b in active {
+            let (b_back, b_total) = if b.paused {
+                (b.pause_until, None)
+            } else {
+                let rem = b.pomodoro.map(|p| p.1).unwrap_or(0.0);
+                let total = if b.config.break_length > 0 {
+                    Some(b.config.break_length as f64 * 60.0)
+                } else {
+                    None
+                };
+                (now + rem, total)
+            };
+            if b_back < back {
+                back = b_back;
+                known_total = b_total;
+            }
+        }
+
+        if back == f64::MAX {
+            self.reset();
+            return (now, 0.0);
+        }
+
+        let remaining = (back - now).max(0.0);
+        let denom = if let Some(total) = known_total {
+            self.observed_until = Some(back);
+            self.initial_duration = total.max(remaining);
+            self.initial_duration
+        } else {
+            let same_window = self
+                .observed_until
+                .is_some_and(|prev| (prev - back).abs() <= 2.0);
+            if same_window {
+                self.initial_duration = self.initial_duration.max(remaining);
+            } else {
+                self.observed_until = Some(back);
+                self.initial_duration = remaining;
+            }
+            self.initial_duration
+        };
+        let frac = if denom > 0.0 {
+            (remaining / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (back, frac)
+    }
+}
+
+pub(crate) fn format_focus_subtitle(what_text: &str, until: &str, ui_suffix: &str) -> String {
+    if what_text.is_empty() {
+        format!("Focus mode is on until {until}{ui_suffix}")
+    } else {
+        format!("Blocking {what_text} until {until}{ui_suffix}")
+    }
+}
+
+pub(crate) fn cooldown_phase(b: &BlockStatus, now: f64) -> u8 {
+    if b.cooldown_claim_until > now {
+        2
+    } else if b.cooldown_unlock_at > now {
+        1
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DashboardBlockKey {
+    pub id: String,
+    pub active: bool,
+    pub session_locked: bool,
+    pub in_undo_grace: bool,
+    pub cooldown_phase: u8,
+    pub on_break: bool,
+    pub paused: bool,
+    pub can_break: bool,
+    pub on_cooldown: bool,
+    pub protected: bool,
+}
+
+impl DashboardBlockKey {
+    pub(crate) fn from_status(b: &BlockStatus, now: f64) -> Self {
+        Self {
+            id: b.id.clone(),
+            active: b.active,
+            session_locked: b.session_locked,
+            in_undo_grace: b.undo_grace_until > now,
+            cooldown_phase: cooldown_phase(b, now),
+            on_break: b.on_break,
+            paused: b.paused,
+            can_break: b.allowance_left >= 60.0,
+            on_cooldown: b.break_cooldown_until > now,
+            protected: b.protected,
+        }
+    }
+
+    pub(crate) fn matches(&self, b: &BlockStatus, now: f64) -> bool {
+        self.id == b.id
+            && self.active == b.active
+            && self.session_locked == b.session_locked
+            && self.in_undo_grace == (b.undo_grace_until > now)
+            && self.cooldown_phase == cooldown_phase(b, now)
+            && self.on_break == b.on_break
+            && self.paused == b.paused
+            && self.can_break == (b.allowance_left >= 60.0)
+            && self.on_cooldown == (b.break_cooldown_until > now)
+            && self.protected == b.protected
+    }
+}
+
+/// Tracks structural changes in the Focus page's block lists so GTK `ListBox`
+/// rows are only rebuilt when relevant state or config changes.
+#[derive(Default)]
+pub(crate) struct DashboardSig {
+    tracker: BlockListTracker<DashboardBlockKey>,
+}
+
+impl DashboardSig {
+    pub(crate) fn changed(&mut self, status: &Status, now: f64) -> bool {
+        self.tracker.changed(
+            status,
+            |k, b| k.matches(b, now),
+            |b| DashboardBlockKey::from_status(b, now),
+        )
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnforcingCounts {
+    pub site_count: usize,
+    pub allowed_site_count: Option<usize>,
+    pub app_count: usize,
+    pub allowed_count: Option<usize>,
+}
+
+/// Caches aggregated website/app counts across currently enforcing blocks.
+///
+/// Cache entries are keyed by `(config_version, enforcing_ids)` and bypassed
+/// when `config_version == 0` (legacy daemons without config versioning).
+#[derive(Default, Debug)]
+pub(crate) struct EnforcingCountsCache {
+    valid: bool,
+    config_version: u64,
+    enforcing_ids: Vec<String>,
+    counts: EnforcingCounts,
+}
+
+impl EnforcingCountsCache {
+    pub(crate) fn get_or_compute(
+        &mut self,
+        config_version: u64,
+        enforcing: &[&BlockStatus],
+    ) -> EnforcingCounts {
+        let cache_hit = config_version != 0
+            && self.valid
+            && self.config_version == config_version
+            && self.enforcing_ids.len() == enforcing.len()
+            && self
+                .enforcing_ids
+                .iter()
+                .zip(enforcing)
+                .all(|(id, b)| id == &b.id);
+        if cache_hit {
+            return self.counts;
+        }
+
+        let counts = compute_enforcing_counts(config_version, enforcing);
+        self.valid = config_version != 0;
+        self.config_version = config_version;
+        self.enforcing_ids = enforcing.iter().map(|b| b.id.clone()).collect();
+        self.counts = counts;
+        counts
+    }
+}
+
+pub(crate) fn compute_enforcing_counts(
+    config_version: u64,
+    enforcing: &[&BlockStatus],
+) -> EnforcingCounts {
+    if enforcing.len() == 1
+        && config_version != 0
+        && enforcing[0].config.allowed_websites().is_none()
+        && enforcing[0].config.allowed_apps().is_none()
+    {
+        return EnforcingCounts {
+            site_count: enforcing[0].effective_website_count,
+            allowed_site_count: None,
+            app_count: enforcing[0].effective_app_count,
+            allowed_count: None,
+        };
+    }
+
+    let sites: BTreeSet<String> = enforcing
+        .iter()
+        .flat_map(|b| b.config.effective_websites())
+        .collect();
+    let allow_site_lists: Vec<BTreeSet<String>> = enforcing
+        .iter()
+        .filter_map(|b| b.config.allowed_websites())
+        .map(|list| list.iter().cloned().collect())
+        .collect();
+    let allowed_site_count = count_allowed_sites(&sites, &allow_site_lists);
+
+    let apps: BTreeSet<String> = enforcing
+        .iter()
+        .flat_map(|b| b.config.effective_apps())
+        .collect();
+    let allow_app_lists: Vec<&[String]> = enforcing
+        .iter()
+        .filter_map(|b| b.config.allowed_apps())
+        .collect();
+    let allowed_count = count_allowed_apps(&apps, &allow_app_lists);
+
+    EnforcingCounts {
+        site_count: sites.len(),
+        allowed_site_count,
+        app_count: apps.len(),
+        allowed_count,
+    }
+}
+
+/// Count candidate allowed websites permitted by every active allowlist and not
+/// denied by any active blocklist.
+pub(crate) fn count_allowed_sites(
+    sites: &BTreeSet<String>,
+    allow_site_lists: &[BTreeSet<String>],
+) -> Option<usize> {
+    (!allow_site_lists.is_empty()).then(|| {
+        let candidates: BTreeSet<&str> = allow_site_lists
+            .iter()
+            .flat_map(|s| s.iter().map(String::as_str))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|site| {
+                !deepwork_core::model::domain_matches_set(site, sites)
+                    && allow_site_lists
+                        .iter()
+                        .all(|allow| deepwork_core::model::domain_matches_set(site, allow))
+            })
+            .count()
+    })
+}
+
+/// Count apps permitted by every active app allowlist (case-insensitively) and
+/// not denied by any active app blocklist.
+pub(crate) fn count_allowed_apps(
+    apps: &BTreeSet<String>,
+    allow_lists: &[&[String]],
+) -> Option<usize> {
+    let (first, rest) = allow_lists.split_first()?;
+    let mut common: BTreeSet<String> = first.iter().map(|a| a.to_lowercase()).collect();
+    for list in rest {
+        let set: BTreeSet<String> = list.iter().map(|a| a.to_lowercase()).collect();
+        common.retain(|a| set.contains(a));
+    }
+    for blocked in apps {
+        common.remove(&blocked.to_lowercase());
+    }
+    Some(common.len())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeroClasses {
+    pub frozen: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct HeroRing {
+    pub fraction: f64,
+    pub color: RingColor,
+    pub value: String,
+    pub caption: &'static str,
+    pub mode: RingMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeroAnnouncement {
+    Frozen {
+        freeze_state: String,
+        freeze_message: String,
+    },
+    Active {
+        hero_state: String,
+        hero_message: String,
+    },
+    Idle {
+        hero_message: &'static str,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct HeroState {
+    pub classes: HeroClasses,
+    pub title: &'static str,
+    pub subtitle: String,
+    pub ring: HeroRing,
+    pub announcement: HeroAnnouncement,
+}
+
+/// Derive the four-state hero presentation (`Frozen`, `Break`, `Focus`, `Idle`)
+/// from the current daemon status and active blocks.
+pub(crate) fn derive_hero_state(
+    status: &Status,
+    active: &[&BlockStatus],
+    now: f64,
+    today_focus_seconds: f64,
+    break_tracker: &mut BreakRingTracker,
+    counts_cache: &mut EnforcingCountsCache,
+) -> HeroState {
+    let frozen = status.frozen_until > now;
+    let classes = HeroClasses {
+        frozen,
+        active: !frozen && !active.is_empty(),
+    };
+
+    if frozen {
+        return derive_frozen_hero(status.frozen_until, now, classes, break_tracker);
+    }
+
+    let primary = active.iter().copied().max_by(|a, b| {
+        a.window_end
+            .unwrap_or(0.0)
+            .total_cmp(&b.window_end.unwrap_or(0.0))
+    });
+    let Some(primary) = primary else {
+        return derive_idle_hero(
+            status.blocks.is_empty(),
+            today_focus_seconds,
+            classes,
+            break_tracker,
+        );
+    };
+
+    let enforcing: Vec<&BlockStatus> = active.iter().copied().filter(|b| b.enforcing).collect();
+    if enforcing.is_empty() {
+        derive_break_hero(active, now, classes, break_tracker)
+    } else {
+        break_tracker.reset();
+        derive_focus_hero(status, active, &enforcing, primary, now, counts_cache)
+    }
+}
+
+fn derive_frozen_hero(
+    frozen_until: f64,
+    now: f64,
+    classes: HeroClasses,
+    break_tracker: &mut BreakRingTracker,
+) -> HeroState {
+    break_tracker.reset();
+    let until = format_time(frozen_until);
+    HeroState {
+        classes,
+        title: "Frozen",
+        subtitle: format!("Your computer stays locked until {until}."),
+        ring: HeroRing {
+            fraction: 1.0,
+            color: RingColor::Named("blue".into()),
+            value: format_clock(frozen_until - now),
+            caption: "FROZEN",
+            mode: RingMode::Frozen,
+        },
+        announcement: HeroAnnouncement::Frozen {
+            freeze_state: format!("frozen:{until}"),
+            freeze_message: format!("Frozen until {until}. Your computer stays locked."),
+        },
+    }
+}
+
+fn derive_break_hero(
+    active: &[&BlockStatus],
+    now: f64,
+    classes: HeroClasses,
+    break_tracker: &mut BreakRingTracker,
+) -> HeroState {
+    let (back, frac) = break_tracker.progress(active, now);
+    let until = format_time(back);
+    HeroState {
+        classes,
+        title: "On a break",
+        subtitle: format!("Everything is unblocked until {until}. Enjoy it."),
+        ring: HeroRing {
+            fraction: frac,
+            color: RingColor::Named("green".into()),
+            value: format_clock(back - now),
+            caption: "BREAK",
+            mode: RingMode::Break,
+        },
+        announcement: HeroAnnouncement::Active {
+            hero_state: "break".into(),
+            hero_message: format!("On a break. Everything is unblocked until {until}."),
+        },
+    }
+}
+
+fn derive_focus_hero(
+    status: &Status,
+    active: &[&BlockStatus],
+    enforcing: &[&BlockStatus],
+    primary: &BlockStatus,
+    now: f64,
+    counts_cache: &mut EnforcingCountsCache,
+) -> HeroState {
+    let end = primary.window_end.unwrap_or(now);
+    let start = primary.window_start.unwrap_or(now);
+    let counts = counts_cache.get_or_compute(status.config_version, enforcing);
+
+    let mut what = Vec::new();
+    if let Some(n) = counts.allowed_site_count {
+        what.push(all_websites_but(n));
+    } else if counts.site_count > 0 {
+        what.push(plural(counts.site_count, "website", "websites"));
+    }
+    if let Some(n) = counts.allowed_count {
+        what.push(all_apps_but(n));
+    } else if counts.app_count > 0 {
+        what.push(plural(counts.app_count, "app", "apps"));
+    }
+
+    let locked = active.iter().any(|b| b.session_locked);
+    let until = format_time(end);
+    let (ui_suffix, spoken_suffix, lock_tag) = if status.hardcore.until > now {
+        (" · hardcore", ", hardcore", "hardcore")
+    } else if locked {
+        (" · locked", ", locked", "locked")
+    } else {
+        ("", "", "unlocked")
+    };
+
+    let what_text = what.join(" and ");
+    let frac = ((end - now) / (end - start).max(1.0)).clamp(0.0, 1.0);
+    let spoken = if what_text.is_empty() {
+        format!("Focus mode is on until {until}{spoken_suffix}.")
+    } else {
+        format!("Focus mode is on. Blocking {what_text} until {until}{spoken_suffix}.")
+    };
+
+    HeroState {
+        classes: HeroClasses {
+            frozen: false,
+            active: true,
+        },
+        title: "Focus mode is on",
+        subtitle: format_focus_subtitle(&what_text, &until, ui_suffix),
+        ring: HeroRing {
+            fraction: frac,
+            color: RingColor::Named(primary.config.color.clone()),
+            value: format_clock(end - now),
+            caption: "REMAINING",
+            mode: RingMode::Focus,
+        },
+        announcement: HeroAnnouncement::Active {
+            hero_state: format!("focus:{what_text}:{until}:{lock_tag}"),
+            hero_message: spoken,
+        },
+    }
+}
+
+fn derive_idle_hero(
+    blocks_empty: bool,
+    today_focus_seconds: f64,
+    classes: HeroClasses,
+    break_tracker: &mut BreakRingTracker,
+) -> HeroState {
+    break_tracker.reset();
+    let (title, subtitle, hero_message) = if blocks_empty {
+        (
+            "Welcome to DeepWork",
+            "Make a block of the sites and apps that pull you away, then switch it on when you need to concentrate.",
+            "No blocks running.",
+        )
+    } else {
+        (
+            "Ready to focus?",
+            "Pick a block and choose how long it should run.",
+            "Focus mode ended. Ready to focus.",
+        )
+    };
+    HeroState {
+        classes,
+        title,
+        subtitle: subtitle.into(),
+        ring: HeroRing {
+            fraction: 0.0,
+            color: RingColor::Accent,
+            value: short_duration(today_focus_seconds),
+            caption: "FOCUSED TODAY",
+            mode: RingMode::Idle,
+        },
+        announcement: HeroAnnouncement::Idle { hero_message },
+    }
+}

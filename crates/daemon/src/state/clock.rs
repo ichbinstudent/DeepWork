@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    COOLDOWN_CLAIM_WINDOW, EXIT_COOLDOWN_GRACE, TimeZone, minute_of_week, minute_of_week_in,
-    pin_zone, system_zone, today_key, today_key_in, zones_differ,
+    Block, COOLDOWN_CLAIM_WINDOW, CompiledSchedule, EXIT_COOLDOWN_GRACE, TimeZone, minute_of_week,
+    minute_of_week_in, pin_zone, system_zone, today_key, today_key_in, zones_differ,
 };
 
 use super::warnings::WarningKind;
@@ -86,125 +86,85 @@ impl Daemon {
         // ticks and shift every active timer once cumulative skew crosses the
         // threshold so remaining durations stay intact.
         self.skew_acc = accumulate_skew(self.skew_acc, wall_dt, mono_dt);
-        if self.skew_acc.abs() >= CLOCK_SKEW_THRESHOLD {
-            let skew = self.skew_acc;
-            self.skew_acc = 0.0;
-            let real_now = now - skew;
-            let shift = |t: &mut f64| {
-                if *t > real_now {
-                    *t += skew;
-                }
-            };
-            let mut config_changed = false;
-            let real_now_mow = (skew > 0.0).then(|| minute_of_week(real_now));
-            let compiled_schedules = &self.compiled_schedules;
-            let old_key = today_key(real_now);
-            let new_key = today_key(now);
-            for b in &mut self.p.blocks {
-                // Schedules follow the wall clock, so a jump forward could
-                // skip the rest of a scheduled window. Keep it running for
-                // the time it had left by turning it into a session.
-                let window = if let Some(mow) = real_now_mow {
-                    if let Some(compiled) = compiled_schedules.get(&b.id) {
-                        b.sched_window_at(real_now, compiled, mow)
-                    } else {
-                        b.sched_window(real_now)
-                    }
-                } else {
-                    None
-                };
-                shift(&mut b.rt.session_until);
-                shift(&mut b.rt.session_start);
-                shift(&mut b.rt.cycle_start);
-                shift(&mut b.rt.pause_until);
-                shift(&mut b.rt.break_cooldown_until);
-                shift(&mut b.rt.session_unlocked_until);
-                shift(&mut b.rt.settings_unlocked_until);
-                shift(&mut b.rt.undo_grace_until);
-                if b.rt.cooldown_unlock_at > 0.0
-                    && b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > now - skew
-                {
-                    b.rt.cooldown_unlock_at += skew;
-                }
-                for until in b.rt.exit_cooldowns.values_mut() {
-                    if *until > 0.0 && *until + EXIT_COOLDOWN_GRACE > now - skew {
-                        *until += skew;
-                    }
-                }
-                if b.config.protect_until > now - skew {
-                    Arc::make_mut(&mut b.config).protect_until += skew;
-                    config_changed = true;
-                }
-                if let Some((start, end)) = window {
-                    let remaining = end - real_now;
-                    if remaining > 0.0 {
-                        if !b.session_active(now) {
-                            b.rt.session_start = now - (real_now - start);
-                        }
-                        b.rt.session_until = b.rt.session_until.max(now + remaining);
-                    }
-                }
-                if old_key != new_key
-                    && let Some(&old_used) = b.rt.allowance_used.get(&old_key)
-                    && old_used > 0.0
-                {
-                    let entry = b.rt.allowance_used.entry(new_key.clone()).or_default();
-                    if old_used > *entry {
-                        *entry = old_used;
-                    }
-                }
-            }
-            for (_, next) in self.p.guesses.values_mut() {
-                shift(next);
-            }
-            for (_, next) in self.random_backoff.values_mut() {
-                shift(next);
-            }
-            for c in self.challenges.values_mut() {
-                c.issued_at += skew;
-                c.expires_at += skew;
-            }
-            for recent in self.challenge_requests.values_mut() {
-                for ts in recent.iter_mut() {
-                    *ts += skew;
-                }
-            }
-            shift(&mut self.p.frozen_until);
-            // How long hardcore mode has been on stays the same.
-            for t in [&mut self.p.hardcore_since, &mut self.p.hardcore_last] {
-                if *t != 0.0 {
-                    *t += skew;
-                }
-            }
-            // Break timers shifted by `skew`, so shift deduplication keys for
-            // break-end warnings by the same amount to avoid duplicate alerts.
-            let skew_sec = skew.round() as i64;
-            let shifted = self
-                .sent_warnings
-                .drain()
-                .map(|mut k| {
-                    if k.kind == WarningKind::BreakEnd {
-                        k.target_sec = k.target_sec.saturating_add(skew_sec);
-                    }
-                    k
-                })
-                .collect();
-            self.sent_warnings = shifted;
-            self.runtime_dirty = true;
-            if config_changed {
-                self.config_dirty = true;
-                self.bump_config_version();
-            }
-            self.plan_dirty = true;
-            self.push_event(
-                now,
-                "clock",
-                "Clock change detected".into(),
-                "Timers were adjusted so the clock change doesn't end any blocks early.".into(),
-            );
-            return true;
+        if self.skew_acc.abs() < CLOCK_SKEW_THRESHOLD {
+            return false;
         }
-        false
+        let skew = self.skew_acc;
+        self.skew_acc = 0.0;
+        let real_now = now - skew;
+        let jump = ClockJump {
+            now,
+            real_now,
+            skew,
+            real_now_mow: (skew > 0.0).then(|| minute_of_week(real_now)),
+            old_key: today_key(real_now),
+            new_key: today_key(now),
+        };
+        let compiled_schedules = &self.compiled_schedules;
+        let mut config_changed = false;
+        for b in &mut self.p.blocks {
+            if shift_block_for_clock_jump(b, compiled_schedules.get(&b.id), &jump) {
+                config_changed = true;
+            }
+        }
+        self.shift_daemon_timers_for_clock_jump(real_now, skew);
+        self.runtime_dirty = true;
+        if config_changed {
+            self.config_dirty = true;
+            self.bump_config_version();
+        }
+        self.plan_dirty = true;
+        self.push_event(
+            now,
+            "clock",
+            "Clock change detected".into(),
+            "Timers were adjusted so the clock change doesn't end any blocks early.".into(),
+        );
+        true
+    }
+
+    fn shift_daemon_timers_for_clock_jump(&mut self, real_now: f64, skew: f64) {
+        let shift = |t: &mut f64| {
+            if *t > real_now {
+                *t += skew;
+            }
+        };
+        for (_, next) in self.p.guesses.values_mut() {
+            shift(next);
+        }
+        for (_, next) in self.random_backoff.values_mut() {
+            shift(next);
+        }
+        for c in self.challenges.values_mut() {
+            c.issued_at += skew;
+            c.expires_at += skew;
+        }
+        for recent in self.challenge_requests.values_mut() {
+            for ts in recent.iter_mut() {
+                *ts += skew;
+            }
+        }
+        shift(&mut self.p.frozen_until);
+        // How long hardcore mode has been on stays the same.
+        for t in [&mut self.p.hardcore_since, &mut self.p.hardcore_last] {
+            if *t != 0.0 {
+                *t += skew;
+            }
+        }
+        // Break timers shifted by `skew`, so shift deduplication keys for
+        // break-end warnings by the same amount to avoid duplicate alerts.
+        let skew_sec = skew.round() as i64;
+        let shifted = self
+            .sent_warnings
+            .drain()
+            .map(|mut k| {
+                if k.kind == WarningKind::BreakEnd {
+                    k.target_sec = k.target_sec.saturating_add(skew_sec);
+                }
+                k
+            })
+            .collect();
+        self.sent_warnings = shifted;
     }
 
     /// Whether `follow_zone_with` would mutate state for `zone` at `now`.
@@ -290,4 +250,74 @@ impl Daemon {
             );
         }
     }
+}
+
+struct ClockJump {
+    now: f64,
+    real_now: f64,
+    skew: f64,
+    real_now_mow: Option<f64>,
+    old_key: String,
+    new_key: String,
+}
+
+fn shift_block_for_clock_jump(
+    b: &mut Block,
+    compiled: Option<&CompiledSchedule>,
+    jump: &ClockJump,
+) -> bool {
+    let shift = |t: &mut f64| {
+        if *t > jump.real_now {
+            *t += jump.skew;
+        }
+    };
+    // Schedules follow the wall clock, so a jump forward could
+    // skip the rest of a scheduled window. Keep it running for
+    // the time it had left by turning it into a session.
+    let window = jump.real_now_mow.and_then(|mow| match compiled {
+        Some(compiled) => b.sched_window_at(jump.real_now, compiled, mow),
+        None => b.sched_window(jump.real_now),
+    });
+    shift(&mut b.rt.session_until);
+    shift(&mut b.rt.session_start);
+    shift(&mut b.rt.cycle_start);
+    shift(&mut b.rt.pause_until);
+    shift(&mut b.rt.break_cooldown_until);
+    shift(&mut b.rt.session_unlocked_until);
+    shift(&mut b.rt.settings_unlocked_until);
+    shift(&mut b.rt.undo_grace_until);
+    if b.rt.cooldown_unlock_at > 0.0
+        && b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > jump.real_now
+    {
+        b.rt.cooldown_unlock_at += jump.skew;
+    }
+    for until in b.rt.exit_cooldowns.values_mut() {
+        if *until > 0.0 && *until + EXIT_COOLDOWN_GRACE > jump.real_now {
+            *until += jump.skew;
+        }
+    }
+    let mut config_changed = false;
+    if b.config.protect_until > jump.real_now {
+        Arc::make_mut(&mut b.config).protect_until += jump.skew;
+        config_changed = true;
+    }
+    if let Some((start, end)) = window {
+        let remaining = end - jump.real_now;
+        if remaining > 0.0 {
+            if !b.session_active(jump.now) {
+                b.rt.session_start = jump.now - (jump.real_now - start);
+            }
+            b.rt.session_until = b.rt.session_until.max(jump.now + remaining);
+        }
+    }
+    if jump.old_key != jump.new_key
+        && let Some(&old_used) = b.rt.allowance_used.get(&jump.old_key)
+        && old_used > 0.0
+    {
+        let entry = b.rt.allowance_used.entry(jump.new_key.clone()).or_default();
+        if old_used > *entry {
+            *entry = old_used;
+        }
+    }
+    config_changed
 }
