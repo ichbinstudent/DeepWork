@@ -1,0 +1,567 @@
+use std::sync::Arc;
+
+use deepwork_core::model::{
+    AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
+    ExitCooldownAction, LockKind, STRICT_UNDO_GRACE, Settings, WebsiteMode, settings_weakening,
+    validate_config_at, validate_settings, weakening_reasons,
+};
+use deepwork_core::protocol::ErrorCode;
+
+use super::{
+    Daemon, MAX_BLOCKS, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, MAX_TOTAL_WEBSITES, R,
+    RequestError, join_human, seconds_text,
+};
+
+pub(super) fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
+    if cfg.protect_until > now && cfg.lock == LockKind::None {
+        return Err("Choose a lock type to protect the settings until a date".into());
+    }
+    Ok(())
+}
+
+impl Daemon {
+    /// Refuse what this OS can't enforce. A block keeps a lock it already
+    /// had (e.g. state copied from another machine).
+    pub(super) fn check_supported(
+        &self,
+        cfg: &BlockConfig,
+        old_lock: Option<LockKind>,
+        old_website_mode: Option<WebsiteMode>,
+        old_app_mode: Option<AppMode>,
+    ) -> R<()> {
+        if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "The “{}” lock isn't available on {} yet",
+                    cfg.lock.label(),
+                    self.caps.os
+                ),
+            ));
+        }
+        if cfg.website_mode == WebsiteMode::Allow
+            && !self.caps.website_allowlist
+            && old_website_mode != Some(WebsiteMode::Allow)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Blocking all websites except some isn't available on {} yet",
+                    self.caps.os
+                ),
+            ));
+        }
+        if cfg.app_mode == AppMode::Allow
+            && !self.caps.app_allowlist
+            && old_app_mode != Some(AppMode::Allow)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Blocking all applications but some isn't available on {} yet",
+                    self.caps.os
+                ),
+            ));
+        }
+        if !cfg.apps.is_empty() && !self.caps.apps {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Blocking applications isn't available on {} yet",
+                    self.caps.os
+                ),
+            ));
+        }
+        if (!cfg.websites.is_empty() || !cfg.website_exceptions.is_empty())
+            && !self.caps.websites
+            && !(cfg.website_mode == WebsiteMode::Allow && self.caps.website_allowlist)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Blocking websites isn't available on {} yet", self.caps.os),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_total_websites(&self, id: Option<&str>, new_count: usize) -> R<()> {
+        if let Some(id) = id {
+            let Some(old) = self.p.blocks.iter().find(|b| b.id == id) else {
+                return Ok(());
+            };
+            // Never block updates that keep or reduce a block's website count,
+            // e.g. on an existing state file that already exceeds the cap.
+            if new_count <= old.config.websites.len() + old.config.website_exceptions.len() {
+                return Ok(());
+            }
+        } else if new_count == 0 {
+            return Ok(());
+        }
+        let other: usize = self
+            .p
+            .blocks
+            .iter()
+            .filter(|b| Some(b.id.as_str()) != id)
+            .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
+            .sum();
+        let total = other.saturating_add(new_count);
+        if total > MAX_TOTAL_WEBSITES {
+            return Err(format!(
+                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                 (this would bring the total to {total})"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn create(
+        &mut self,
+        config: BlockConfig,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> R<String> {
+        if self.p.blocks.len() >= MAX_BLOCKS {
+            return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
+        }
+        let config = validate_config_at(config, now).map_err(|e| e.0)?;
+        self.check_total_websites(
+            None,
+            config.websites.len() + config.website_exceptions.len(),
+        )?;
+        check_protection(&config, now)?;
+        self.check_supported(&config, None, None, None)?;
+        self.check_hardcore(None, &config)?;
+        let mut b = Block::new(config);
+        if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
+            self.check_hardcore_length(&b.config.name, start, end, now)?;
+        }
+        let has_protect_boot = b.config.protect_until > now;
+        if has_protect_boot {
+            b.rt.protect_boot_id = self.boot_id.clone();
+        }
+        match password_hash.filter(|h| !h.is_empty()) {
+            Some(hash) => b.password_hash = hash,
+            None if b.config.lock == LockKind::Password => {
+                return Err("A password lock needs a password".into());
+            }
+            None => {}
+        }
+        let id = b.id.clone();
+        let counts = (
+            b.config.effective_websites().len(),
+            b.config.effective_apps().len(),
+        );
+        let compiled = CompiledSchedule::new(&b.config.schedule);
+        self.p.blocks.push(b);
+        self.block_counts.insert(id.clone(), counts);
+        self.compiled_schedules.insert(id.clone(), compiled);
+        self.bump_config_version();
+        self.config_dirty = true;
+        if has_protect_boot {
+            self.runtime_dirty = true;
+        }
+        self.plan_dirty = true;
+        Ok(id)
+    }
+
+    pub(super) fn update(
+        &mut self,
+        id: &str,
+        config: BlockConfig,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> R<()> {
+        self.check_not_frozen(now)?;
+        let boot = self.boot_id.clone();
+        let new = validate_config_at(config, now).map_err(|e| e.0)?;
+        self.check_total_websites(Some(id), new.websites.len() + new.website_exceptions.len())?;
+        check_protection(&new, now)?;
+        // Websites this adds to a locked block go behind the ones it has,
+        // even before the next tick.
+        self.order_locked_sites(now);
+        let old = self.p.blocks.iter().find(|b| b.id == id);
+        let old_lock = old.map(|b| b.config.lock);
+        let old_website_mode = old.map(|b| b.config.website_mode);
+        let old_app_mode = old.map(|b| b.config.app_mode);
+        self.check_supported(&new, old_lock, old_website_mode, old_app_mode)?;
+        self.check_hardcore(Some(id), &new)?;
+        // Turning a running block hardcore, or making its window longer,
+        // must stay within the hardcore limit too.
+        if new.lock == LockKind::Hardcore
+            && let Some(old) = self.p.blocks.iter().find(|b| b.id == id)
+        {
+            let mut probe = old.clone();
+            probe.config = Arc::new(new.clone());
+            if let Some((start, end)) = probe.window(now)
+                && end > old.hardcore_until(now).unwrap_or(0.0)
+            {
+                self.check_hardcore_length(&new.name, start, end, now)?;
+            }
+        }
+        let b = self.block_mut(id)?;
+        let password_hash = password_hash.filter(|h| !h.is_empty());
+        let settings_locked = b.settings_locked(now, &boot);
+        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+        let reasons = if settings_locked || unlocked_active {
+            weakening_reasons(&b.config, &new, password_hash.is_some())
+        } else {
+            Vec::new()
+        };
+        if settings_locked && !reasons.is_empty() {
+            let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
+                (WebsiteMode::Block, AppMode::Block) => {
+                    "You can still add websites, apps or schedule time."
+                }
+                (WebsiteMode::Block, AppMode::Allow) => {
+                    "You can still add websites or schedule time, or remove allowed apps."
+                }
+                (WebsiteMode::Allow, AppMode::Block) => {
+                    "You can still add apps or schedule time, or remove allowed websites."
+                }
+                (WebsiteMode::Allow, AppMode::Allow) => {
+                    "You can still add schedule time, or remove allowed websites or apps."
+                }
+            };
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked, so you can't {}. {allowed_edits}",
+                    b.config.name,
+                    join_human(&reasons)
+                ),
+            ));
+        }
+        if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
+            return Err("A password lock needs a password".into());
+        }
+        if unlocked_active && !reasons.is_empty() {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
+        let b = self.block_mut(id)?;
+        let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
+        if let Some(hash) = password_hash {
+            b.password_hash = hash;
+        }
+        if new.lock != LockKind::Password {
+            b.password_hash.clear();
+        }
+        let mut runtime_changed = false;
+        if new.lock != LockKind::None && !b.rt.exit_cooldowns.is_empty() {
+            b.rt.exit_cooldowns.clear();
+            runtime_changed = true;
+        }
+        // (Re)starting or extending a protection ties a restart lock to this boot.
+        if new.protect_until > now && new.protect_until != b.config.protect_until {
+            b.rt.protect_boot_id = boot;
+            runtime_changed = true;
+        }
+        // Breaks keep the rhythm they had, even if the window now starts
+        // earlier. A new rhythm starts now, with focus: picked up halfway, it
+        // could land straight in a break.
+        if let Some((start, _)) = b.window(now) {
+            let same = (b.config.break_every, b.config.break_length)
+                == (new.break_every, new.break_length);
+            let next_cycle_start = if !same {
+                now
+            } else if (start..=now).contains(&b.rt.cycle_start) {
+                b.rt.cycle_start
+            } else {
+                start
+            };
+            if b.rt.cycle_start != next_cycle_start {
+                b.rt.cycle_start = next_cycle_start;
+                runtime_changed = true;
+            }
+        }
+        let counts = (new.effective_websites().len(), new.effective_apps().len());
+        let compiled = CompiledSchedule::new(&new.schedule);
+        let challenge_invalidated =
+            new.lock != LockKind::Random || new.random_length != b.config.random_length;
+        let left_random_lock = new.lock != LockKind::Random;
+        b.config = Arc::new(new);
+        if challenge_invalidated {
+            self.challenges.remove(id);
+        }
+        if left_random_lock {
+            self.random_backoff.remove(id);
+            self.challenge_requests.remove(id);
+        }
+        if clear_guesses && self.p.guesses.remove(id).is_some() {
+            runtime_changed = true;
+        }
+        self.block_counts.insert(id.to_string(), counts);
+        self.compiled_schedules.insert(id.to_string(), compiled);
+        self.bump_config_version();
+        self.config_dirty = true;
+        if runtime_changed {
+            self.runtime_dirty = true;
+        }
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn require_exit_cooldown(
+        &mut self,
+        id: &str,
+        action: ExitCooldownAction,
+        verb: &str,
+        now: f64,
+    ) -> R<()> {
+        let b = self.block_mut(id)?;
+        if b.config.lock != LockKind::None || !b.in_window(now) {
+            return Ok(());
+        }
+        let until = b.rt.exit_cooldowns.get(&action).copied().unwrap_or(0.0);
+        if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+            b.rt.exit_cooldowns.remove(&action);
+            self.runtime_dirty = true;
+            return Ok(());
+        }
+        let name = b.config.name.clone();
+        if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
+            b.rt.exit_cooldowns
+                .insert(action, now + EXIT_COOLDOWN_SECONDS);
+            self.runtime_dirty = true;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "{verb} “{name}” requires a {}-second cooldown. Try again in {}.",
+                    EXIT_COOLDOWN_SECONDS as u64,
+                    seconds_text(EXIT_COOLDOWN_SECONDS)
+                ),
+            ));
+        }
+        let remaining = until - now;
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!(
+                "Cooldown active for “{name}”. Try again in {}.",
+                seconds_text(remaining)
+            ),
+        ))
+    }
+
+    pub(super) fn cancel_exit(&mut self, id: &str) -> R<()> {
+        let b = self.block_mut(id)?;
+        b.rt.exit_cooldowns.clear();
+        self.runtime_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        let name = b.config.name.clone();
+        if b.config.lock == LockKind::None && b.in_window(now) {
+            let mut extended = false;
+            for until in b.rt.exit_cooldowns.values_mut() {
+                if *until > 0.0 && now >= *until && now <= *until + EXIT_COOLDOWN_GRACE {
+                    *until = now;
+                    extended = true;
+                }
+            }
+            if extended {
+                self.runtime_dirty = true;
+                return Ok(());
+            }
+        }
+        if let Some(until) =
+            b.rt.exit_cooldowns
+                .values()
+                .copied()
+                .filter(|&until| until > now)
+                .max_by(|a, b| a.total_cmp(b))
+        {
+            let remaining = until - now;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "Cooldown active for “{name}”. Try again in {}.",
+                    seconds_text(remaining)
+                ),
+            ));
+        }
+        let before = b.rt.exit_cooldowns.len();
+        b.rt.exit_cooldowns
+            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        if b.rt.exit_cooldowns.len() != before {
+            self.runtime_dirty = true;
+        }
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!("No ready exit window to extend for “{name}”."),
+        ))
+    }
+
+    pub(super) fn delete(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        let boot = self.boot_id.clone();
+        let b = self.block_mut(id)?;
+        if b.settings_locked(now, &boot) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked and can't be deleted right now",
+                    b.config.name
+                ),
+            ));
+        }
+        self.require_exit_cooldown(id, ExitCooldownAction::Delete, "Deleting", now)?;
+        self.p.blocks.retain(|b| b.id != id);
+        self.block_counts.remove(id);
+        self.compiled_schedules.remove(id);
+        self.challenges.remove(id);
+        self.p.guesses.remove(id);
+        self.random_backoff.remove(id);
+        self.challenge_requests.remove(id);
+        self.verifying.remove(id);
+        self.sent_warnings.retain(|k| k.block_id != id);
+        self.bump_config_version();
+        self.config_dirty = true;
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn start(&mut self, id: &str, minutes: u32, now: f64) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        let boot = self.boot_id.clone();
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if b.config.lock == LockKind::Hardcore {
+            let start = b.window(now).map_or(now, |w| w.0);
+            let end = now + minutes as f64 * 60.0;
+            self.check_hardcore_length(&b.config.name, start, end, now)?;
+        }
+        if self.block_blocks_nothing(b) {
+            return Err(format!(
+                "“{}” has nothing to block yet. Add a website or an app first.",
+                b.config.name
+            )
+            .into());
+        }
+        let b = self.block_mut(id)?;
+        let was_in_window = b.in_window(now);
+        if !was_in_window {
+            b.rt.cycle_start = now;
+        }
+        if !b.session_active(now) {
+            b.rt.session_start = now;
+        }
+        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
+        if !was_in_window && b.config.lock.is_strict() {
+            b.rt.undo_grace_until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
+        }
+        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.session_unlocked_until = 0.0;
+        b.rt.skip_until = 0.0;
+        b.rt.exit_cooldowns.clear();
+        b.rt.lock_boot_id = boot;
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn stop(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        let boot = self.boot_id.clone();
+        let b = self.block_mut(id)?;
+        if b.session_locked(now, &boot) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("“{}” is locked. Unlock it first.", b.config.name),
+            ));
+        }
+        self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
+        let b = self.block_mut(id)?;
+        if let Some((_, end)) = b.sched_window(now) {
+            b.rt.skip_until = end.min(now + DAY);
+        }
+        b.rt.session_until = 0.0;
+        b.rt.session_start = 0.0;
+        b.rt.undo_grace_until = 0.0;
+        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.session_unlocked_until = 0.0;
+        b.rt.exit_cooldowns.clear();
+        b.rt.pause_until = 0.0;
+        b.rt.pause_grant = 0.0;
+        b.rt.pause_key.clear();
+        b.rt.break_cooldown_until = 0.0;
+        self.sent_warnings.retain(|k| k.block_id != id);
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn check_settings_change(&self, settings: &Settings, now: f64) -> R<()> {
+        let boot = &self.boot_id;
+        let reasons = settings_weakening(&self.p.settings, settings);
+        if !reasons.is_empty() {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, boot)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked, so you can't {} right now.",
+                        b.config.name,
+                        join_human(&reasons)
+                    ),
+                ));
+            }
+            if let Some(b) = self.p.blocks.iter().find(|b| b.in_window(now)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is currently active, so you can't {} right now.",
+                        b.config.name,
+                        join_human(&reasons)
+                    ),
+                ));
+            }
+            if self.p.frozen_until > now {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "Settings can't be relaxed during a freeze",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
+        let settings = validate_settings(settings).map_err(|e| e.0)?;
+        self.check_settings_change(&settings, now)?;
+        self.p.settings = settings;
+        self.bump_config_version();
+        self.config_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn freeze(&mut self, minutes: u32, now: f64) -> R<()> {
+        if !self.caps.freeze {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
+        }
+        if minutes == 0 || minutes > MAX_FREEZE_MINUTES {
+            return Err("Freeze for between 1 minute and 12 hours".into());
+        }
+        self.p.frozen_until = self.p.frozen_until.max(now + minutes as f64 * 60.0);
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        self.push_event(
+            now,
+            "frozen",
+            "Frozen".into(),
+            "Your computer will stay locked until the timer ends.".into(),
+        );
+        Ok(())
+    }
+}

@@ -1,0 +1,213 @@
+use std::collections::BTreeMap;
+
+use deepwork_core::model::{DAY, hash_password, today_key, verify_password};
+use deepwork_core::protocol::{Request, Response};
+use serde::Serialize;
+
+use super::{Daemon, R, UnlockStep};
+
+impl Daemon {
+    /// Answer read-only requests under a shared read lock and serialize the
+    /// response directly to newline-delimited JSON bytes without building an
+    /// intermediate `serde_json::Value`. Caller must ensure the current time
+    /// zone has been pinned and checked with [`Self::needs_zone_update`].
+    pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
+        match req {
+            Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
+            Request::Status {
+                known_config_version,
+            } => Some(encode_ok_wire(self.status_wire(now, *known_config_version))),
+            Request::Events { since } => Some(encode_ok_wire(
+                self.events
+                    .iter()
+                    .filter(|e| e.seq > *since)
+                    .collect::<Vec<_>>(),
+            )),
+            Request::Stats { days } => {
+                let cutoff = today_key(now - (*days).min(400) as f64 * DAY);
+                Some(encode_ok_wire(
+                    self.p
+                        .stats
+                        .iter()
+                        .filter(|(k, _)| **k > cutoff)
+                        .collect::<BTreeMap<_, _>>(),
+                ))
+            }
+            Request::ExportConfig { include_stats } => {
+                let (_, mut wire) = self.export_config_wire(*include_stats, now);
+                wire.push(b'\n');
+                Some(wire)
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------ requests
+
+    /// Direct wire-level request handler for unit tests (hashes/verifies inline
+    /// without holding an external lock). IPC connections must use
+    /// [`Self::handle_read_to_wire`], [`Self::handle_prehashed_to_wire`], and
+    /// [`Self::begin_unlock`] / [`Self::finish_password_unlock`] so PBKDF2 never
+    /// runs under the lock.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
+        match req {
+            Request::Unlock {
+                id,
+                response,
+                scope,
+            } => {
+                self.follow_zone(now);
+                let resp = match self.begin_unlock(&id, &response, scope, now) {
+                    UnlockStep::Done(resp) => resp,
+                    UnlockStep::VerifyPassword { hash } => {
+                        let matched = verify_password(&response, &hash);
+                        self.finish_password_unlock(&id, &hash, matched, scope, now)
+                    }
+                };
+                let mut wire = serde_json::to_vec(&resp).unwrap_or_default();
+                wire.push(b'\n');
+                wire
+            }
+            mut other => {
+                let hash = take_non_empty_password(&mut other).map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(other, hash, now)
+            }
+        }
+    }
+
+    /// Direct request handler for unit tests (delegates to [`Self::handle_to_wire`]).
+    #[cfg(test)]
+    pub fn handle(&mut self, req: Request, now: f64) -> Response {
+        let wire = self.handle_to_wire(req, now);
+        serde_json::from_slice(&wire).unwrap_or_else(|e| Response::err(e.to_string()))
+    }
+
+    /// Dispatch a request whose password (if any) was already hashed outside the
+    /// daemon lock, serializing the response directly to newline-delimited JSON
+    /// bytes without building an intermediate `serde_json::Value`. Never invokes PBKDF2.
+    pub fn handle_prehashed_to_wire(
+        &mut self,
+        req: Request,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> Vec<u8> {
+        self.follow_zone(now);
+        self.handle_prehashed_to_wire_synced(req, password_hash, now)
+    }
+
+    /// Same as [`Self::handle_prehashed_to_wire`], assuming the caller already
+    /// ran [`Self::sync_clock_and_zone`] for `now`.
+    pub(crate) fn handle_prehashed_to_wire_synced(
+        &mut self,
+        req: Request,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> Vec<u8> {
+        let (_ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
+        wire.push(b'\n');
+        wire
+    }
+
+    fn dispatch_prehashed_wire(
+        &mut self,
+        req: Request,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> (bool, Vec<u8>) {
+        fn encode_ok<T: Serialize>(v: T) -> (bool, Vec<u8>) {
+            (
+                true,
+                serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default(),
+            )
+        }
+        fn wrap<T: Serialize>(r: R<T>) -> (bool, Vec<u8>) {
+            match r {
+                Ok(v) => encode_ok(v),
+                Err(e) => (
+                    false,
+                    serde_json::to_vec(&Response::refusal(e.code, e.message)).unwrap_or_default(),
+                ),
+            }
+        }
+        match req {
+            Request::Ping => encode_ok(deepwork_core::VERSION),
+            Request::Status {
+                known_config_version,
+            } => encode_ok(self.status_wire(now, known_config_version)),
+            Request::Events { since } => encode_ok(
+                self.events
+                    .iter()
+                    .filter(|e| e.seq > since)
+                    .collect::<Vec<_>>(),
+            ),
+            Request::Stats { days } => {
+                let cutoff = today_key(now - days.min(400) as f64 * DAY);
+                encode_ok(
+                    self.p
+                        .stats
+                        .iter()
+                        .filter(|(k, _)| **k > cutoff)
+                        .collect::<BTreeMap<_, _>>(),
+                )
+            }
+            Request::CreateBlock { config, .. } => wrap(self.create(config, password_hash, now)),
+            Request::UpdateBlock { id, config, .. } => {
+                wrap(self.update(&id, config, password_hash, now))
+            }
+            Request::DeleteBlock { id } => wrap(self.delete(&id, now)),
+            Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
+            Request::StopBlock { id } => wrap(self.stop(&id, now)),
+            Request::CancelExit { id } => wrap(self.cancel_exit(&id)),
+            Request::ExtendExit { id } => wrap(self.extend_exit(&id, now)),
+            Request::UnlockChallenge { id, scope } => wrap(self.challenge(&id, scope, now)),
+            Request::Unlock {
+                id,
+                response,
+                scope,
+            } => match self.begin_unlock(&id, &response, scope, now) {
+                UnlockStep::Done(resp) => (resp.ok, serde_json::to_vec(&resp).unwrap_or_default()),
+                UnlockStep::VerifyPassword { .. } => {
+                    self.verifying.remove(&id);
+                    (
+                        false,
+                        serde_json::to_vec(&Response::err(
+                            "Password unlock must be verified outside the daemon lock",
+                        ))
+                        .unwrap_or_default(),
+                    )
+                }
+            },
+            Request::RequestCooldownUnlock { id } => wrap(self.request_cooldown_unlock(&id, now)),
+            Request::CancelCooldownUnlock { id } => wrap(self.cancel_cooldown_unlock(&id, now)),
+            Request::TakeBreak { id, minutes } => wrap(self.take_break(&id, minutes, now)),
+            Request::EndBreak { id } => wrap(self.end_break(&id, now)),
+            Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
+            Request::SetSettings { settings } => wrap(self.set_settings(settings, now)),
+            Request::ExportConfig { include_stats } => self.export_config_wire(include_stats, now),
+            Request::ImportConfig {
+                bundle,
+                mode,
+                import_stats,
+            } => wrap(self.import_config(bundle, mode, import_stats, now)),
+        }
+    }
+}
+
+/// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.
+pub(crate) fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+/// Remove and return a non-empty password from requests that carry one,
+/// clearing the field to `None` even when it was `Some("")`.
+pub(crate) fn take_non_empty_password(req: &mut Request) -> Option<String> {
+    match req {
+        Request::CreateBlock { password, .. } | Request::UpdateBlock { password, .. } => {
+            password.take().filter(|p| !p.is_empty())
+        }
+        _ => None,
+    }
+}

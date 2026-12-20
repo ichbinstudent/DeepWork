@@ -1,0 +1,270 @@
+use deepwork_core::model::{
+    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, Settings, current_zone,
+    minute_of_week_in,
+};
+#[cfg(test)]
+use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::protocol::{Capabilities, HardcoreStatus, NetStatus};
+use serde::Serialize;
+
+use super::Daemon;
+use super::breaks::effective_break_cooldown_until;
+
+impl Daemon {
+    fn block_status_wire<'a>(
+        &'a self,
+        b: &'a Block,
+        now: f64,
+        mow: f64,
+        omit_config: bool,
+    ) -> BlockStatusWire<'a> {
+        let window = self.block_window_at(b, now, mow);
+        let in_window = window.is_some();
+        let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
+        let settings_locked = b.settings_locked_for_window(now, &self.boot_id, in_window);
+        let locked = session_locked || settings_locked;
+        let protected = b.protection_active(now, &self.boot_id);
+        let paused = b.paused(now);
+        let pomodoro = b.pomodoro_for_window(now, window);
+        let on_break = paused || pomodoro.is_some_and(|p| p.0);
+        let enforcing = in_window && !on_break;
+        let (effective_website_count, effective_app_count) = self.block_counts_for(b);
+        let exit_cooldown = active_exit_cooldown_for_window(b, now, in_window);
+        BlockStatusWire {
+            id: &b.id,
+            config: (!omit_config).then_some(b.config.as_ref()),
+            has_password: !b.password_hash.is_empty(),
+            active: in_window,
+            enforcing,
+            locked,
+            session_locked,
+            settings_locked,
+            on_break,
+            paused,
+            session_until: if b.session_active(now) {
+                b.rt.session_until
+            } else {
+                0.0
+            },
+            window_start: window.map(|w| w.0),
+            window_end: window.map(|w| w.1),
+            pause_until: if paused { b.rt.pause_until } else { 0.0 },
+            break_cooldown_until: effective_break_cooldown_until(b, now),
+            pomodoro,
+            allowance_left: b.allowance_left(now),
+            lock_reason: locked.then_some(b.config.lock),
+            protected,
+            effective_website_count,
+            effective_app_count,
+            cooldown_unlock_at: if b.cooldown_pending(now) || b.cooldown_claim_until(now).is_some()
+            {
+                b.rt.cooldown_unlock_at
+            } else {
+                0.0
+            },
+            cooldown_claim_until: b.cooldown_claim_until(now).unwrap_or(0.0),
+            undo_grace_until: if b.in_undo_grace(now) {
+                b.rt.undo_grace_until
+            } else {
+                0.0
+            },
+            exit_cooldown_until: exit_cooldown.map_or(0.0, |(_, until)| until),
+            exit_cooldown_action: exit_cooldown.map(|(action, _)| action),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn block_status(&self, b: &Block, now: f64) -> BlockStatus {
+        let mow = minute_of_week_in(now, &current_zone());
+        BlockStatus::from(self.block_status_wire(b, now, mow, false))
+    }
+
+    #[cfg(test)]
+    pub fn status(&self, now: f64) -> Status {
+        Status::from(self.status_wire(now, None))
+    }
+
+    pub(super) fn status_wire(
+        &self,
+        now: f64,
+        known_config_version: Option<u64>,
+    ) -> StatusWire<'_> {
+        let omit_configs = known_config_version == Some(self.config_version);
+        let mow = minute_of_week_in(now, &current_zone());
+        StatusWire {
+            version: deepwork_core::VERSION,
+            now,
+            frozen_until: if self.p.frozen_until > now {
+                self.p.frozen_until
+            } else {
+                0.0
+            },
+            blocks: self
+                .p
+                .blocks
+                .iter()
+                .map(|b| self.block_status_wire(b, now, mow, omit_configs))
+                .collect(),
+            settings: &self.p.settings,
+            net: &self.net,
+            hardcore: &self.hardcore,
+            capabilities: &self.caps,
+            config_version: self.config_version,
+            configs_omitted: omit_configs,
+        }
+    }
+}
+
+fn active_exit_cooldown_for_window(
+    b: &Block,
+    now: f64,
+    in_window: bool,
+) -> Option<(ExitCooldownAction, f64)> {
+    if !in_window {
+        return None;
+    }
+    b.rt.exit_cooldowns
+        .iter()
+        .filter(|&(_, &until)| until > 0.0 && now <= until + EXIT_COOLDOWN_GRACE)
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(&action, &until)| (action, until))
+}
+
+#[derive(Serialize)]
+pub(super) struct BlockStatusWire<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<&'a BlockConfig>,
+    has_password: bool,
+    active: bool,
+    enforcing: bool,
+    locked: bool,
+    session_locked: bool,
+    settings_locked: bool,
+    on_break: bool,
+    paused: bool,
+    session_until: f64,
+    window_start: Option<f64>,
+    window_end: Option<f64>,
+    pause_until: f64,
+    break_cooldown_until: f64,
+    pomodoro: Option<(bool, f64)>,
+    allowance_left: f64,
+    lock_reason: Option<LockKind>,
+    protected: bool,
+    effective_website_count: usize,
+    effective_app_count: usize,
+    cooldown_unlock_at: f64,
+    cooldown_claim_until: f64,
+    undo_grace_until: f64,
+    exit_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_cooldown_action: Option<ExitCooldownAction>,
+}
+
+#[derive(Serialize)]
+pub(super) struct StatusWire<'a> {
+    version: &'static str,
+    now: f64,
+    frozen_until: f64,
+    blocks: Vec<BlockStatusWire<'a>>,
+    settings: &'a Settings,
+    net: &'a NetStatus,
+    hardcore: &'a HardcoreStatus,
+    capabilities: &'a Capabilities,
+    config_version: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    configs_omitted: bool,
+}
+
+#[cfg(test)]
+impl From<BlockStatusWire<'_>> for BlockStatus {
+    fn from(wire: BlockStatusWire<'_>) -> Self {
+        let BlockStatusWire {
+            id,
+            config,
+            has_password,
+            active,
+            enforcing,
+            locked,
+            session_locked,
+            settings_locked,
+            on_break,
+            paused,
+            session_until,
+            window_start,
+            window_end,
+            pause_until,
+            break_cooldown_until,
+            pomodoro,
+            allowance_left,
+            lock_reason,
+            protected,
+            effective_website_count,
+            effective_app_count,
+            cooldown_unlock_at,
+            cooldown_claim_until,
+            undo_grace_until,
+            exit_cooldown_until,
+            exit_cooldown_action,
+        } = wire;
+        Self {
+            id: id.to_owned(),
+            config: config.cloned().unwrap_or_default(),
+            has_password,
+            active,
+            enforcing,
+            locked,
+            session_locked,
+            settings_locked,
+            on_break,
+            paused,
+            session_until,
+            window_start,
+            window_end,
+            pause_until,
+            break_cooldown_until,
+            pomodoro,
+            allowance_left,
+            lock_reason,
+            protected,
+            effective_website_count,
+            effective_app_count,
+            cooldown_unlock_at,
+            cooldown_claim_until,
+            undo_grace_until,
+            exit_cooldown_until,
+            exit_cooldown_action,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<StatusWire<'_>> for Status {
+    fn from(wire: StatusWire<'_>) -> Self {
+        let StatusWire {
+            version,
+            now,
+            frozen_until,
+            blocks,
+            settings,
+            net,
+            hardcore,
+            capabilities,
+            config_version,
+            configs_omitted,
+        } = wire;
+        Self {
+            version: version.into(),
+            now,
+            frozen_until,
+            blocks: blocks.into_iter().map(BlockStatus::from).collect(),
+            settings: settings.clone(),
+            net: net.clone(),
+            hardcore: hardcore.clone(),
+            capabilities: capabilities.clone(),
+            config_version,
+            configs_omitted,
+        }
+    }
+}

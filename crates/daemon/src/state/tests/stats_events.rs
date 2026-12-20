@@ -1,0 +1,209 @@
+use super::*;
+
+#[test]
+fn kills_are_counted() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    d.record_kills(
+        T,
+        vec![
+            ("steam".into(), "Games".into()),
+            ("steam".into(), "Games".into()),
+        ],
+    );
+    let day = &d.p.stats[&today_key(T)];
+    assert_eq!(day.blocked_apps, 2);
+    assert_eq!(day.apps["steam"], 2);
+    let ev: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 1 }, T).data).unwrap();
+    assert_eq!(ev.len(), 1);
+}
+
+#[test]
+fn update_stats_tracks_stats_dirty() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    d.config_dirty = false;
+    d.runtime_dirty = false;
+    d.stats_dirty = false;
+
+    // Idle tick does not mark stats_dirty.
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.stats_dirty);
+
+    // Active enforcing tick increments focus_seconds and marks stats_dirty.
+    assert!(d.handle(Request::StartBlock { id, minutes: 10 }, T).ok);
+    d.config_dirty = false;
+    d.runtime_dirty = false;
+    d.stats_dirty = false;
+    d.tick(T + 1.0, 1.0, 1.0);
+    assert!(d.stats_dirty);
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
+
+    // Trimming old stats marks stats_dirty even when idle.
+    let mut idle = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    for i in 0..405 {
+        idle.p
+            .stats
+            .insert(today_key(T - (i as f64) * DAY), DayStats::default());
+    }
+    idle.tick(T, 1.0, 1.0);
+    assert!(idle.stats_dirty);
+}
+
+#[test]
+fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
+    assert!(!d.stats_dirty);
+
+    // Zero counts are ignored and do not mark stats_dirty.
+    d.record_website_blocks(T, BTreeMap::from([("reddit.com".into(), 0)]));
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
+    assert!(!d.stats_dirty);
+    assert!(d.p.stats.is_empty());
+
+    // Fill up to the 100-domain per-day cap.
+    let mut batch = BTreeMap::new();
+    for i in 0..MAX_STATS_WEBSITES_PER_DAY {
+        batch.insert(format!("site-{i:03}.example"), 1);
+    }
+    d.record_website_blocks(T, batch);
+    assert!(
+        !d.config_dirty && !d.runtime_dirty,
+        "website blocks should use stats_dirty, not config_dirty/runtime_dirty"
+    );
+    assert!(d.stats_dirty);
+
+    // 101st distinct domain still increments blocked_websites total, but does not grow map.
+    // Existing domain continues incrementing its per-domain tally.
+    d.record_website_blocks(
+        T,
+        BTreeMap::from([
+            ("overflow.example".into(), 5),
+            ("site-000.example".into(), 3),
+        ]),
+    );
+    let day = &d.p.stats[&today_key(T)];
+    assert_eq!(day.websites.len(), MAX_STATS_WEBSITES_PER_DAY);
+    assert!(!day.websites.contains_key("overflow.example"));
+    assert_eq!(day.websites["site-000.example"], 4);
+    assert_eq!(day.blocked_websites, MAX_STATS_WEBSITES_PER_DAY as u32 + 8);
+
+    // Persisted state round-trips through JSON (daemon restart).
+    let json = serde_json::to_vec_pretty(&d.p).unwrap();
+    let reloaded: Persisted = serde_json::from_slice(&json).unwrap();
+    let reloaded_day = &reloaded.stats[&today_key(T)];
+    assert_eq!(reloaded_day.blocked_websites, day.blocked_websites);
+    assert_eq!(reloaded_day.websites, day.websites);
+}
+
+#[test]
+fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
+    let b1 = Block::new(BlockConfig {
+        name: "First".into(),
+        websites: vec!["example.com".into()],
+        ..Default::default()
+    });
+    let b2 = Block::new(BlockConfig {
+        name: "Second".into(),
+        websites: vec!["example.org".into()],
+        ..Default::default()
+    });
+    let id1 = b1.id.clone();
+    let id2 = b2.id.clone();
+    let mut d = Daemon::new(
+        Persisted {
+            blocks: vec![b1, b2],
+            ..Default::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1,
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2,
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(d.events.len(), 2);
+    assert_eq!(d.events[0].kind, "block_started");
+    assert_eq!(d.events[1].kind, "block_started");
+    assert_ne!(d.events[0].seq, d.events[1].seq);
+}
+
+#[test]
+fn record_site_blocks_emits_events_and_respects_max_events() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    d.record_site_blocks(
+        T,
+        vec![
+            SiteBlockEvent {
+                host: "reddit.com".into(),
+                meta: Some(BlockMeta {
+                    block_name: "Deep Focus".into(),
+                    unblock_at: Some(T + 1800.0),
+                    break_available: true,
+                }),
+            },
+            SiteBlockEvent {
+                host: "example.com".into(),
+                meta: None,
+            },
+        ],
+    );
+
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T).data).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "site_blocked");
+    assert_eq!(events[0].title, "reddit.com is blocked");
+    assert!(events[0].body.contains("Blocked by “Deep Focus”"));
+    assert!(events[0].body.contains("30 min"));
+    assert!(events[0].body.contains("break available"));
+    assert_eq!(events[1].kind, "site_blocked");
+    assert_eq!(events[1].title, "example.com is blocked");
+    assert_eq!(events[1].body, "Blocked by DeepWork.");
+
+    // Pushing beyond MAX_EVENTS keeps the queue bounded at MAX_EVENTS.
+    let burst: Vec<SiteBlockEvent> = (0..(MAX_EVENTS + 25))
+        .map(|i| SiteBlockEvent {
+            host: format!("site{i}.example"),
+            meta: None,
+        })
+        .collect();
+    d.record_site_blocks(T + 1.0, burst);
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T + 1.0).data).unwrap();
+    assert_eq!(events.len(), MAX_EVENTS);
+    assert_eq!(
+        events.last().unwrap().title,
+        format!("site{}.example is blocked", MAX_EVENTS + 24)
+    );
+}
