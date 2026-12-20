@@ -523,3 +523,48 @@ fn derive_idle_hero(
         announcement: HeroAnnouncement::Idle { hero_message },
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickStartTarget {
+    pub block_id: String,
+    pub duration_minutes: u32,
+    pub label: String,
+}
+
+pub(crate) fn format_quick_start_duration(minutes: u32) -> String {
+    let days = minutes / (24 * 60);
+    let hours = (minutes % (24 * 60)) / 60;
+    let mins = minutes % 60;
+    match (days, hours, mins) {
+        (d, 0, _) if d > 0 => format!("{d}d"),
+        (d, h, _) if d > 0 => format!("{d}d {h}h"),
+        (0, h, 0) if h > 0 => format!("{h}h"),
+        (0, h, m) if h > 0 => format!("{h}h {m}m"),
+        _ => format!("{mins}m"),
+    }
+}
+
+/// Select the hero quick-start block when idle (not frozen and no blocks running).
+///
+/// Prefers `last_block_id` if that block still exists and is idle, falling back
+/// to the first idle block otherwise.
+pub(crate) fn select_quick_start_target(
+    frozen: bool,
+    active: &[&BlockStatus],
+    idle: &[&BlockStatus],
+    last_block_id: Option<&str>,
+    duration_minutes: u32,
+) -> Option<QuickStartTarget> {
+    if frozen || !active.is_empty() {
+        return None;
+    }
+    let block = last_block_id
+        .and_then(|id| idle.iter().copied().find(|b| b.id == id))
+        .or_else(|| idle.first().copied())?;
+    let dur = format_quick_start_duration(duration_minutes);
+    Some(QuickStartTarget {
+        block_id: block.id.clone(),
+        duration_minutes,
+        label: format!("Start {} · {dur}", block.config.name),
+    })
+}
