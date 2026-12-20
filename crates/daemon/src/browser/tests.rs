@@ -489,3 +489,67 @@ fn firefox_allowlist_writes_denied_domains_and_omits_conflicting_wildcards() {
     assert!(exceptions.contains(&json!("*://notexample.com/*")));
     assert!(exceptions.contains(&json!("*://*.notexample.com/*")));
 }
+
+#[test]
+fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
+    let root = std::env::temp_dir().join(format!("dw-browser-cold-replace-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let chrome_dir = root.join("etc/opt/chrome/policies/managed");
+    let chromium_dir = root.join("etc/chromium/policies/managed");
+    fs::create_dir_all(&chrome_dir).unwrap();
+    fs::create_dir_all(&chromium_dir).unwrap();
+
+    let chrome_file = chrome_dir.join(POLICY_FILE);
+    let chromium_file = chromium_dir.join(POLICY_FILE);
+
+    let domains = vec!["reddit.com".to_string()];
+    let expected = serde_json::to_string_pretty(&chromium_policy(&domains, None)).unwrap();
+
+    // Flavor 1 has an externally edited policy file.
+    fs::write(&chromium_file, r#"{"URLBlocklist": []}"#).unwrap();
+
+    // On Unix, flavor 0 is an untrusted symlink (in a non-admin temp directory)
+    // pointing to a decoy file that already contains the exact expected bytes.
+    #[cfg(unix)]
+    let decoy = {
+        let decoy = root.join("decoy.json");
+        fs::write(&decoy, &expected).unwrap();
+        std::os::unix::fs::symlink(&decoy, &chrome_file).unwrap();
+        assert!(is_untrusted_symlink(&chrome_file));
+        decoy
+    };
+
+    let p = Policies::new(
+        Layout {
+            chromium: TEST_CHROMIUM,
+            chromium_store: None,
+            firefox: None,
+        },
+        root.clone(),
+        state_dir,
+        true,
+    );
+    p.apply(&domains, None).unwrap();
+
+    // External edit must be replaced with the expected policy JSON.
+    assert_eq!(fs::read_to_string(&chromium_file).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&chrome_file).unwrap(), expected);
+
+    // Untrusted symlink must be replaced with a regular file containing the
+    // expected policy JSON, leaving the decoy target intact.
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(&chrome_file).unwrap();
+        assert!(
+            !meta.file_type().is_symlink(),
+            "untrusted symlink should be replaced with a regular file"
+        );
+        assert!(meta.file_type().is_file());
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), expected);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

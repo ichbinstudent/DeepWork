@@ -379,87 +379,59 @@ impl Policies {
             c.top_domains.as_slice() == top && c.top_allowed.as_deref() == top_allowed
         });
 
-        if same_top {
-            let cache = guard.chromium.as_mut().unwrap();
-            for flavor in self.layout.chromium {
-                let dir = self.path(flavor.dir);
-                let file = dir.join(POLICY_FILE);
-                if !self.installed(flavor.markers) && !dir.exists() {
-                    continue;
+        if !same_top {
+            let serialized = match serde_json::to_string_pretty(&chromium_policy(domains, allowed))
+            {
+                Ok(s) => s.into_bytes(),
+                Err(e) => {
+                    errors.push(format!("chromium policy serialize: {e}"));
+                    return;
                 }
-                if !is_untrusted_symlink(&file) {
-                    if let Some(stamp) = file_stamp(&file)
-                        && cache.flavor_stamps.get(&file) == Some(&stamp)
-                    {
-                        continue;
-                    }
-                    if fs::read(&file).ok().as_deref() == Some(cache.serialized.as_slice()) {
-                        if let Some(stamp) = file_stamp(&file) {
-                            cache.flavor_stamps.insert(file, stamp);
-                        }
-                        continue;
-                    }
-                }
-                let write_res = fs::create_dir_all(&dir)
-                    .and_then(|()| crate::write_atomic(&file, &cache.serialized, 0o644));
-                match write_res {
-                    Ok(()) => {
-                        if let Some(stamp) = file_stamp(&file) {
-                            cache.flavor_stamps.insert(file, stamp);
-                        } else {
-                            cache.flavor_stamps.remove(&file);
-                        }
-                    }
-                    Err(e) => {
-                        cache.flavor_stamps.remove(&file);
-                        errors.push(format!("{}: {e}", file.display()));
-                    }
-                }
-            }
-            return;
+            };
+            guard.chromium = Some(ChromiumCache {
+                top_domains: top.to_vec(),
+                top_allowed: top_allowed.map(<[String]>::to_vec),
+                serialized,
+                flavor_stamps: HashMap::new(),
+            });
         }
 
-        let bytes = match serde_json::to_string_pretty(&chromium_policy(domains, allowed)) {
-            Ok(s) => s.into_bytes(),
-            Err(e) => {
-                errors.push(format!("chromium policy serialize: {e}"));
-                return;
-            }
-        };
-        let mut flavor_stamps = HashMap::new();
+        let cache = guard.chromium.as_mut().unwrap();
         for flavor in self.layout.chromium {
             let dir = self.path(flavor.dir);
             let file = dir.join(POLICY_FILE);
             if !self.installed(flavor.markers) && !dir.exists() {
                 continue;
             }
-            if !is_untrusted_symlink(&file)
-                && fs::read(&file).ok().as_deref() == Some(bytes.as_slice())
-            {
-                if let Some(stamp) = file_stamp(&file) {
-                    flavor_stamps.insert(file, stamp);
+            if !is_untrusted_symlink(&file) {
+                if let Some(cached) = cache.flavor_stamps.get(&file)
+                    && file_stamp(&file).as_ref() == Some(cached)
+                {
+                    continue;
                 }
-                continue;
+                if fs::read(&file).ok().as_deref() == Some(cache.serialized.as_slice()) {
+                    if let Some(stamp) = file_stamp(&file) {
+                        cache.flavor_stamps.insert(file, stamp);
+                    }
+                    continue;
+                }
             }
-            let write_res =
-                fs::create_dir_all(&dir).and_then(|()| crate::write_atomic(&file, &bytes, 0o644));
+            let write_res = fs::create_dir_all(&dir)
+                .and_then(|()| crate::write_atomic(&file, &cache.serialized, 0o644));
             match write_res {
                 Ok(()) => {
                     if let Some(stamp) = file_stamp(&file) {
-                        flavor_stamps.insert(file, stamp);
+                        cache.flavor_stamps.insert(file, stamp);
+                    } else {
+                        cache.flavor_stamps.remove(&file);
                     }
                 }
                 Err(e) => {
+                    cache.flavor_stamps.remove(&file);
                     errors.push(format!("{}: {e}", file.display()));
                 }
             }
         }
-        guard.chromium = Some(ChromiumCache {
-            top_domains: top.to_vec(),
-            top_allowed: top_allowed.map(<[String]>::to_vec),
-            serialized: bytes,
-            flavor_stamps,
-        });
     }
 
     fn firefox_backup(&self) -> PathBuf {
