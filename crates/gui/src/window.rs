@@ -62,11 +62,7 @@ impl Ctx {
     /// Announce a status message immediately to assistive technologies without
     /// moving keyboard focus.
     pub fn announce(&self, message: &str, priority: gtk::AccessibleAnnouncementPriority) {
-        if !message.trim().is_empty() && self.window.is_mapped() {
-            self.window
-                .upcast_ref::<gtk::Widget>()
-                .announce(message, priority);
-        }
+        crate::announce::announce_widget(&self.window, message, priority);
     }
 
     /// Announce a polled state transition for `key` when `state` changes.

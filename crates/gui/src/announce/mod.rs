@@ -70,5 +70,36 @@ pub fn format_duration_announcement(duration: &str, ends: &str) -> String {
     format!("{duration}, {ends}")
 }
 
+/// Whether the active `GtkATContext` implementation provides the `announce`
+/// vfunc.
+///
+/// Upstream GTK 4's `gtk_accessible_announce()` invokes
+/// `GTK_AT_CONTEXT_GET_CLASS(context)->announce` without a null check, which
+/// segfaults on accessibility backends that do not implement `announce` (such
+/// as `GtkAccessKitContext` on Windows or `GtkTestATContext` when AT-SPI is
+/// unavailable).
+pub(crate) fn at_context_supports_announce(type_name: &str) -> bool {
+    matches!(type_name, "GtkAtSpiContext" | "GtkMacOSATContext")
+}
+
+/// Safely emit a screen reader announcement on `widget` when the window is
+/// mapped and the active GTK accessibility backend implements `announce`.
+pub fn announce_widget(
+    widget: &impl gtk::prelude::IsA<gtk::Widget>,
+    message: &str,
+    priority: gtk::AccessibleAnnouncementPriority,
+) {
+    use gtk::prelude::{AccessibleExt, Cast, ObjectExt, WidgetExt};
+
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    if message.trim().is_empty() || !widget.is_mapped() {
+        return;
+    }
+    let at = widget.at_context();
+    if at_context_supports_announce(at.type_().name()) {
+        widget.announce(message, priority);
+    }
+}
+
 #[cfg(test)]
 mod tests;

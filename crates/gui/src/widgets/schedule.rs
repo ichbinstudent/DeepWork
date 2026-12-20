@@ -440,7 +440,7 @@ fn announce_slot(
         msg.push_str(", ");
         msg.push_str(extra);
     }
-    widget.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+    crate::announce::announce_widget(widget, &msg, gtk::AccessibleAnnouncementPriority::Medium);
 }
 
 impl ScheduleGrid {

@@ -102,3 +102,12 @@ fn clear_resets_tracked_key_for_reopened_dialog() {
     a.record("exit_cooldown", "starting");
     assert!(a.check_change("exit_cooldown", "counting", false));
 }
+
+#[test]
+fn at_context_announce_support_allows_known_safe_backends_only() {
+    assert!(at_context_supports_announce("GtkAtSpiContext"));
+    assert!(at_context_supports_announce("GtkMacOSATContext"));
+    assert!(!at_context_supports_announce("GtkAccessKitContext"));
+    assert!(!at_context_supports_announce("GtkTestATContext"));
+    assert!(!at_context_supports_announce("GtkATContext"));
+}
