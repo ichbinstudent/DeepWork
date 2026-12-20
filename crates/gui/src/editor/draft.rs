@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 use deepwork_core::model::{
     AppMode, BlockConfig, MAX_WEBSITES, WebsiteMode, is_path_or_wildcard_rule, normalize_app_rule,
-    normalize_schedule, normalize_website_rule, website_rule_covered_by, website_rule_has_wildcard,
+    normalize_schedule, normalize_website_rule, split_schedule_ranges, website_rule_covered_by,
+    website_rule_has_wildcard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,19 +135,9 @@ impl BlockDraft {
         start_min: u32,
         end_min: u32,
     ) -> Result<Vec<[u32; 2]>, String> {
-        if days.is_empty() {
-            return Err("Select at least one day".into());
-        }
-        if end_min <= start_min || end_min > 1440 {
-            return Err("End time must be after start time".into());
-        }
+        let added = split_schedule_ranges(days, start_min, end_min)?;
         let mut merged = self.config.schedule.clone();
-        for &d in days {
-            if d < 7 {
-                let base = d as u32 * 1440;
-                merged.push([base + start_min, base + end_min]);
-            }
-        }
+        merged.extend(added);
         Ok(self.set_schedule(merged))
     }
 

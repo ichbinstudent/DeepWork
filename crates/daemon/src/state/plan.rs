@@ -11,7 +11,7 @@ use deepwork_core::model::{
 use crate::webfilter::BlockMeta;
 
 use super::breaks::{MIN_BREAK_CHARGE, break_resume_time, effective_break_cooldown_until};
-use super::{Daemon, Persisted, Plan};
+use super::{Daemon, Persisted, Plan, PlanAllowlist};
 
 enum Transition {
     BlockStarted(String),
@@ -210,17 +210,6 @@ impl Daemon {
                     .allow_only
                     .push((allowed.to_vec(), b.config.name.clone()));
             }
-            if let Some(allowed) = b.config.allowed_websites() {
-                // Network-layer allowlists only match hostnames; browser policies
-                // receive the exact URL rules via `allowed_priority`.
-                plan.allow_domains.push(
-                    allowed
-                        .iter()
-                        .map(|site| website_rule_host(site).to_string())
-                        .collect(),
-                );
-                raw_allow_sets.push(allowed.iter().cloned().collect());
-            }
             if b.config.lock == LockKind::Hardcore
                 && let Some(hc) = deepwork_core::lists::get(HARDCORE_LIST)
             {
@@ -240,6 +229,19 @@ impl Daemon {
                     && b.allowance_left(now) >= MIN_BREAK_CHARGE
                     && effective_break_cooldown_until(b, now) == 0.0,
             };
+            if let Some(allowed) = b.config.allowed_websites() {
+                // Network-layer allowlists only match hostnames; browser policies
+                // receive the exact URL rules via `allowed_priority`.
+                plan.allow_domains.push(PlanAllowlist {
+                    block_id: b.id.clone(),
+                    domains: allowed
+                        .iter()
+                        .map(|site| website_rule_host(site).to_string())
+                        .collect(),
+                    meta: meta.clone(),
+                });
+                raw_allow_sets.push(allowed.iter().cloned().collect());
+            }
             visit_effective_websites_tagged(&b.config, |site, is_user_defined| {
                 if !all_denied.contains(site) {
                     all_denied.insert(site.to_string());
@@ -252,18 +254,7 @@ impl Daemon {
                         plan.domains.insert(site.to_string());
                     }
                     match plan.domain_meta.get_mut(site) {
-                        Some(existing) => {
-                            let replace_owner = match (existing.unblock_at, meta.unblock_at) {
-                                (Some(a), Some(b)) => b > a,
-                                (None, Some(_)) => true,
-                                _ => false,
-                            };
-                            if replace_owner {
-                                existing.block_name = meta.block_name.clone();
-                                existing.unblock_at = meta.unblock_at;
-                            }
-                            existing.break_available &= meta.break_available;
-                        }
+                        Some(existing) => existing.merge(&meta),
                         None => {
                             plan.domain_meta.insert(site.to_string(), meta.clone());
                         }
@@ -368,7 +359,7 @@ impl Daemon {
         if !raw_allow_sets.is_empty() {
             let candidates: BTreeSet<String> = raw_allow_sets
                 .iter()
-                .flat_map(|s| s.iter().cloned())
+                .flat_map(|allow| allow.iter().cloned())
                 .collect();
             let denied_bare: HashSet<&str> = all_denied
                 .iter()

@@ -44,6 +44,10 @@ pub enum AppMode {
 /// Upper limit for a block's own websites (imports can be large).
 pub const MAX_WEBSITES: usize = 20_000;
 pub const MAX_APPS: usize = 2_000;
+/// Maximum duration of a single manual block session (30 days).
+pub const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
+/// Maximum duration of a screen freeze (12 hours).
+pub const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 /// Maximum character length of a block name enforced by validation.
 pub const MAX_BLOCK_NAME_CHARS: usize = 80;
 
