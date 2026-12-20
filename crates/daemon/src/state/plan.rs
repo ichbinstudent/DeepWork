@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    Block, BlockConfig, HARDCORE_LIST, LockKind, WebsiteMode, current_zone, domain_matches_set,
-    minute_of_week_in,
+    Block, BlockConfig, HARDCORE_LIST, LockKind, WebsiteMode, current_zone, domain_matches,
+    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, minute_of_week_in,
+    website_rule_covered_by, website_rule_host,
 };
 
 use crate::webfilter::BlockMeta;
@@ -130,10 +131,17 @@ impl Daemon {
             block_tunnels,
             ..Plan::default()
         };
+        let mut all_denied: BTreeSet<String> = BTreeSet::new();
+        let mut user_defined_rules: HashSet<String> = HashSet::new();
+        let mut raw_allow_sets: Vec<BTreeSet<String>> = Vec::new();
+        let mut hardcore_domains: HashSet<&'static str> = HashSet::new();
+        let mut candidate_path_exceptions: BTreeSet<String> = BTreeSet::new();
+        let mut active_block_configs: Vec<&BlockConfig> = Vec::new();
         for (b, &window) in self.p.blocks.iter().zip(windows) {
             if !self.was_enforcing.contains(&b.id) {
                 continue;
             }
+            active_block_configs.push(&b.config);
             plan.apps.block.extend(
                 b.config
                     .effective_apps()
@@ -146,7 +154,27 @@ impl Daemon {
                     .push((allowed.to_vec(), b.config.name.clone()));
             }
             if let Some(allowed) = b.config.allowed_websites() {
-                plan.allow_domains.push(allowed.iter().cloned().collect());
+                // Network-layer allowlists only match hostnames; browser policies
+                // receive the exact URL rules via `allowed_priority`.
+                plan.allow_domains.push(
+                    allowed
+                        .iter()
+                        .map(|site| website_rule_host(site).to_string())
+                        .collect(),
+                );
+                raw_allow_sets.push(allowed.iter().cloned().collect());
+            }
+            if b.config.lock == LockKind::Hardcore
+                && let Some(hc) = deepwork_core::lists::get(HARDCORE_LIST)
+            {
+                hardcore_domains.extend(hc.websites.iter().copied());
+            }
+            if b.config.website_mode == WebsiteMode::Block {
+                for ex in &b.config.website_exceptions {
+                    if is_path_or_wildcard_rule(ex) {
+                        candidate_path_exceptions.insert(ex.clone());
+                    }
+                }
             }
             let meta = BlockMeta {
                 block_name: b.config.name.clone(),
@@ -155,29 +183,96 @@ impl Daemon {
                     && b.allowance_left(now) >= MIN_BREAK_CHARGE
                     && effective_break_cooldown_until(b, now) == 0.0,
             };
-            visit_effective_websites(&b.config, |site| {
-                if !plan.domains.contains(site) {
-                    plan.domains.insert(site.to_string());
+            visit_effective_websites_tagged(&b.config, |site, is_user_defined| {
+                if !all_denied.contains(site) {
+                    all_denied.insert(site.to_string());
                 }
-                match plan.domain_meta.get_mut(site) {
-                    Some(existing) => {
-                        let replace_owner = match (existing.unblock_at, meta.unblock_at) {
-                            (Some(a), Some(b)) => b > a,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if replace_owner {
-                            existing.block_name = meta.block_name.clone();
-                            existing.unblock_at = meta.unblock_at;
-                        }
-                        existing.break_available &= meta.break_available;
+                if is_user_defined && !user_defined_rules.contains(site) {
+                    user_defined_rules.insert(site.to_string());
+                }
+                if is_bare_domain_rule(site) {
+                    if !plan.domains.contains(site) {
+                        plan.domains.insert(site.to_string());
                     }
-                    None => {
-                        plan.domain_meta.insert(site.to_string(), meta.clone());
+                    match plan.domain_meta.get_mut(site) {
+                        Some(existing) => {
+                            let replace_owner = match (existing.unblock_at, meta.unblock_at) {
+                                (Some(a), Some(b)) => b > a,
+                                (None, Some(_)) => true,
+                                _ => false,
+                            };
+                            if replace_owner {
+                                existing.block_name = meta.block_name.clone();
+                                existing.unblock_at = meta.unblock_at;
+                            }
+                            existing.break_available &= meta.break_available;
+                        }
+                        None => {
+                            plan.domain_meta.insert(site.to_string(), meta.clone());
+                        }
                     }
                 }
             });
         }
+
+        // Resolve active path/wildcard exceptions:
+        // 1. Hardcore blocks' HARDCORE_LIST domains are immune to path exceptions.
+        // 2. An exception only takes effect if some active block denies it and no
+        //    active block denies it unconditionally (without an exception covering it).
+        let mut active_path_exceptions: Vec<String> = Vec::new();
+        for ex in candidate_path_exceptions {
+            let ex_host = website_rule_host(&ex);
+            if !hardcore_domains.is_empty() && domain_matches_set(ex_host, &hardcore_domains) {
+                continue;
+            }
+            let mut denied_by_any = false;
+            let mut unconditionally_denied = false;
+            for cfg in &active_block_configs {
+                if cfg.website_mode != WebsiteMode::Block {
+                    continue;
+                }
+                let block_denies_ex = block_effective_denies_rule(cfg, &ex);
+                if !block_denies_ex {
+                    continue;
+                }
+                denied_by_any = true;
+                let block_excepts_ex = cfg
+                    .website_exceptions
+                    .iter()
+                    .any(|b_ex| website_rule_covered_by(&ex, b_ex));
+                if !block_excepts_ex {
+                    unconditionally_denied = true;
+                    break;
+                }
+            }
+            if denied_by_any && !unconditionally_denied {
+                active_path_exceptions.push(ex);
+            }
+        }
+
+        // Bare domains with an active path exception must NOT be blocked in
+        // `/etc/hosts` or the Linux SNI proxy; they are enforced at the browser
+        // policy layer alongside their path exceptions.
+        if !active_path_exceptions.is_empty() {
+            let excepted_hosts: Vec<&str> = active_path_exceptions
+                .iter()
+                .map(|ex| website_rule_host(ex))
+                .collect();
+            let domains_with_path_ex: Vec<String> = plan
+                .domains
+                .iter()
+                .filter(|d| excepted_hosts.iter().any(|eh| domain_matches(eh, d)))
+                .cloned()
+                .collect();
+            for d in domains_with_path_ex {
+                plan.domains.remove(&d);
+                plan.domain_meta.remove(&d);
+                // Promote domains with active path exceptions into the user-defined
+                // browser tier so they aren't evicted behind bulk filter lists.
+                user_defined_rules.insert(d);
+            }
+        }
+
         let was_locked = &self.was_locked;
         order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
             was_locked.contains(&b.id)
@@ -190,20 +285,49 @@ impl Daemon {
                 self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
             });
         }
-        if !plan.allow_domains.is_empty() {
-            let candidates: BTreeSet<String> = plan
-                .allow_domains
+
+        // Browser policies receive all denied rules (bare domains, path/wildcard
+        // rules, and bare domains with active path exceptions). Prioritize
+        // user-defined rules (and browser-only rules) ahead of bulk filter lists
+        // within the 1000-entry browser cap, preserving lock order within each tier.
+        plan.browser_priority = all_denied.iter().cloned().collect();
+        plan.browser_priority.sort_by_cached_key(|site| {
+            let is_bulk_only =
+                is_bare_domain_rule(site) && !user_defined_rules.contains(site.as_str());
+            let lock_ord = self.p.lock_order.get(site).copied().unwrap_or(u64::MAX);
+            (is_bulk_only, lock_ord)
+        });
+        plan.browser_exceptions = active_path_exceptions;
+
+        if !raw_allow_sets.is_empty() {
+            let candidates: BTreeSet<String> = raw_allow_sets
                 .iter()
                 .flat_map(|s| s.iter().cloned())
+                .collect();
+            let denied_bare: HashSet<&str> = all_denied
+                .iter()
+                .filter(|s| is_bare_domain_rule(s))
+                .map(String::as_str)
+                .collect();
+            let denied_paths: Vec<&str> = all_denied
+                .iter()
+                .filter(|s| is_path_or_wildcard_rule(s))
+                .map(String::as_str)
                 .collect();
             plan.allowed_priority = candidates
                 .into_iter()
                 .filter(|site| {
-                    !domain_matches_set(site, &plan.domains)
-                        && plan
-                            .allow_domains
-                            .iter()
-                            .all(|allow| domain_matches_set(site, allow))
+                    let denied = domain_matches_set(website_rule_host(site), &denied_bare)
+                        || (is_path_or_wildcard_rule(site)
+                            && denied_paths
+                                .iter()
+                                .any(|d| website_rule_covered_by(site, d)));
+                    !denied
+                        && raw_allow_sets.iter().all(|allow| {
+                            allow
+                                .iter()
+                                .any(|allowed_rule| website_rule_covered_by(site, allowed_rule))
+                        })
                 })
                 .collect();
             if !self.p.lock_order.is_empty() {
@@ -251,34 +375,73 @@ impl Daemon {
 /// Iterate a block's effective denied websites without allocating an
 /// intermediate `BTreeSet<String>`.
 pub(super) fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
-    let exceptions: Option<HashSet<&str>> = (cfg.website_mode == WebsiteMode::Block
-        && !cfg.website_exceptions.is_empty())
-    .then(|| cfg.website_exceptions.iter().map(String::as_str).collect());
+    visit_effective_websites_tagged(cfg, |site, _| f(site));
+}
+
+/// Iterate a block's effective denied websites, tagging whether each entry came
+/// from the block's own user-defined `websites` list (`true`) vs a filter list
+/// (`false`).
+fn visit_effective_websites_tagged(cfg: &BlockConfig, mut f: impl FnMut(&str, bool)) {
+    let bare_exceptions: Option<HashSet<&str>> =
+        (cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty()).then(|| {
+            cfg.website_exceptions
+                .iter()
+                .filter(|w| is_bare_domain_rule(w))
+                .map(String::as_str)
+                .collect()
+        });
+    let path_exceptions: Vec<&str> = if cfg.website_mode == WebsiteMode::Block {
+        cfg.website_exceptions
+            .iter()
+            .filter(|w| is_path_or_wildcard_rule(w))
+            .map(String::as_str)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let excluded = |w: &str| {
-        exceptions
+        if bare_exceptions
             .as_ref()
-            .is_some_and(|ex| domain_matches_set(w, ex))
+            .is_some_and(|ex| domain_matches_set(website_rule_host(w), ex))
+        {
+            return true;
+        }
+        is_path_or_wildcard_rule(w)
+            && path_exceptions
+                .iter()
+                .any(|ex| website_rule_covered_by(w, ex))
     };
     if cfg.website_mode == WebsiteMode::Block {
         for w in &cfg.websites {
             if !excluded(w.as_str()) {
-                f(w.as_str());
+                f(w.as_str(), true);
             }
         }
     }
     for l in cfg.effective_lists() {
         if cfg.lock == LockKind::Hardcore && l.id == HARDCORE_LIST {
             for &w in l.websites {
-                f(w);
+                f(w, false);
             }
         } else {
             for &w in l.websites {
                 if !excluded(w) {
-                    f(w);
+                    f(w, false);
                 }
             }
         }
     }
+}
+
+/// Whether `cfg`'s effective denied rules cover `target_rule`.
+fn block_effective_denies_rule(cfg: &BlockConfig, target_rule: &str) -> bool {
+    let mut denied = false;
+    visit_effective_websites(cfg, |rule| {
+        if !denied && website_rule_covered_by(target_rule, rule) {
+            denied = true;
+        }
+    });
+    denied
 }
 
 fn order_locked_sites_inner(
@@ -293,33 +456,43 @@ fn order_locked_sites_inner(
         ..
     } = p;
     let mut locked_sites: HashSet<String> = HashSet::new();
-    let mut new_locked: Vec<String> = Vec::new();
+    let mut new_locked_user: Vec<String> = Vec::new();
+    let mut new_locked_list: Vec<String> = Vec::new();
     for b in blocks.iter() {
         if !is_locked(b) {
             continue;
         }
-        new_locked.clear();
-        visit_effective_websites(&b.config, |site| {
+        new_locked_user.clear();
+        new_locked_list.clear();
+        visit_effective_websites_tagged(&b.config, |site, is_user| {
             if !lock_order.contains_key(site) {
-                new_locked.push(site.to_string());
+                if is_user || is_path_or_wildcard_rule(site) {
+                    new_locked_user.push(site.to_string());
+                } else {
+                    new_locked_list.push(site.to_string());
+                }
             }
             locked_sites.insert(site.to_string());
         });
         if let Some(allowed) = b.config.allowed_websites() {
             for site in allowed {
                 if !lock_order.contains_key(site.as_str()) {
-                    new_locked.push(site.clone());
+                    new_locked_user.push(site.clone());
                 }
                 locked_sites.insert(site.clone());
             }
         }
-        if !new_locked.is_empty() {
-            new_locked.sort_unstable();
-            new_locked.dedup();
+        if !new_locked_user.is_empty() || !new_locked_list.is_empty() {
+            new_locked_user.sort_unstable();
+            new_locked_user.dedup();
+            new_locked_list.sort_unstable();
+            new_locked_list.dedup();
             let map = Arc::make_mut(lock_order);
-            for site in &new_locked {
-                map.insert(site.clone(), *next_lock_order);
-                *next_lock_order += 1;
+            for site in new_locked_user.iter().chain(new_locked_list.iter()) {
+                if !map.contains_key(site.as_str()) {
+                    map.insert(site.clone(), *next_lock_order);
+                    *next_lock_order += 1;
+                }
             }
             *config_dirty = true;
         }

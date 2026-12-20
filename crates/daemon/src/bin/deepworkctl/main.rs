@@ -7,7 +7,7 @@ use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MIN_COOLDOWN_MINUTES, normalize_app_rule,
-    normalize_domain,
+    normalize_website_rule,
 };
 use deepwork_core::protocol::{
     BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, UnlockScope,
@@ -91,7 +91,7 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
                 .push(normalize_app_rule(app, mode).map_err(|e| format!("{a}: {e}"))?);
         } else {
             cfg.websites
-                .push(normalize_domain(a).map_err(|e| format!("{a}: {e}"))?);
+                .push(normalize_website_rule(a).map_err(|e| format!("{a}: {e}"))?);
         }
     }
     if cfg.websites.is_empty() && cfg.lists.is_empty() && cfg.apps.is_empty() {

@@ -238,11 +238,11 @@ fn open_inner(
     let locked = existing.is_some_and(|b| b.settings_locked);
     let has_password = existing.is_some_and(|b| b.has_password);
     let add_site = adw::EntryRow::builder()
-        .title("Add website, e.g. reddit.com")
+        .title("Add website or URL path, e.g. reddit.com or youtube.com/shorts")
         .show_apply_button(true)
         .build();
     let add_exception = adw::EntryRow::builder()
-        .title("Add exception, e.g. linkedin.com")
+        .title("Add exception or path, e.g. youtube.com/@mitocw")
         .show_apply_button(true)
         .build();
     let add_app = adw::EntryRow::builder().show_apply_button(true).build();
@@ -305,7 +305,8 @@ fn open_inner(
         ),
         exceptions_group: group(
             "Website exceptions",
-            "Domains excluded from this block's filter lists. Subdomains are included; \
+            "Domains or URL paths excluded from this block's websites and filter lists. \
+             Subdomains are included; path exceptions apply in supported browsers only, and \
              hardcore blocks still block VPNs.",
         ),
         apps_group: group("Applications", ""),

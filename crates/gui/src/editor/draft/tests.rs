@@ -533,3 +533,56 @@ fn has_removable_schedule_ranges_respects_empty_and_locked_schedules() {
     assert_eq!(locked.set_schedule(vec![]), vec![[540, 720]]);
     assert!(!locked.has_removable_schedule_ranges());
 }
+
+#[test]
+fn add_sites_and_exceptions_preserve_paths_wildcards_and_flag_browser_scope() {
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
+    draft
+        .add_sites("https://www.YouTube.com/shorts, reddit.com/r/*/top; youtube.com example.com")
+        .unwrap();
+    assert_eq!(
+        draft.config.websites,
+        [
+            "youtube.com/shorts",
+            "reddit.com/r/*/top",
+            "youtube.com",
+            "example.com",
+        ]
+    );
+    assert!(
+        draft
+            .browser_scoped_site_reason("youtube.com/shorts")
+            .unwrap()
+            .contains("URL path rule")
+    );
+    assert!(
+        draft
+            .browser_scoped_site_reason("reddit.com/r/*/top")
+            .unwrap()
+            .contains("Wildcard URL rule")
+    );
+    assert!(draft.browser_scoped_site_reason("youtube.com").is_none());
+    assert!(draft.browser_scoped_site_reason("example.com").is_none());
+    assert!(draft.has_browser_scoped_rules());
+
+    // Unsupported wildcard syntax is rejected atomically without mutating the draft.
+    assert!(draft.add_sites("news.com foo*bar.com").is_err());
+    assert!(draft.add_sites("reddit.com/r/[a-z]").is_err());
+    assert!(draft.add_sites("reddit.com/r/all#top").is_err());
+    assert_eq!(draft.config.websites.len(), 4);
+
+    // Adding a path exception flags the parent bare domain as browser-only.
+    draft.add_exceptions("https://youtube.com/@mitocw").unwrap();
+    assert_eq!(draft.config.website_exceptions, ["youtube.com/@mitocw"]);
+    assert!(
+        draft
+            .browser_scoped_site_reason("youtube.com")
+            .unwrap()
+            .contains("path exception")
+    );
+    assert!(draft.browser_scoped_site_reason("example.com").is_none());
+
+    // Removing the path exception clears the browser-only reason on the parent domain.
+    draft.remove_exception("youtube.com/@mitocw");
+    assert!(draft.browser_scoped_site_reason("youtube.com").is_none());
+}

@@ -4,7 +4,7 @@ use super::*;
 fn firefox_merge_preserves_existing() {
     let orig = json!({"policies": {"DisableTelemetry": true, "WebsiteFilter": {"Block": ["*://bad.example/*"]}}});
     let d = ["reddit.com".to_string()];
-    let merged = firefox_policy(&orig, &orig, &d, None);
+    let merged = firefox_policy(&orig, &orig, &d, None, &[]);
     assert_eq!(
         merged.pointer("/policies/DisableTelemetry"),
         Some(&json!(true))
@@ -20,9 +20,9 @@ fn firefox_merge_preserves_existing() {
         Some(&json!(false))
     );
     // Nothing blocked: the original, encrypted DNS included.
-    assert_eq!(firefox_policy(&merged, &orig, &[], None), orig);
+    assert_eq!(firefox_policy(&merged, &orig, &[], None, &[]), orig);
     let own_doh = json!({"policies": {"DNSOverHTTPS": {"Enabled": true}}});
-    assert_eq!(firefox_policy(&own_doh, &own_doh, &[], None), own_doh);
+    assert_eq!(firefox_policy(&own_doh, &own_doh, &[], None, &[]), own_doh);
 }
 
 /// Firefox's file is the user's again as soon as nothing is blocked.
@@ -42,29 +42,33 @@ fn firefox_policies_are_restored_when_idle() {
     );
     fs::create_dir_all(&p.state_dir).unwrap();
     let file = root.join("etc/firefox/policies/policies.json");
-    p.apply(&[], None).unwrap();
+    p.apply(&[], None, &[]).unwrap();
     assert!(!file.exists(), "nothing written while idle");
-    p.apply(&["reddit.com".to_string()], None).unwrap();
+    p.apply(&["reddit.com".to_string()], None, &[]).unwrap();
     assert!(fs::read_to_string(&file).unwrap().contains("DNSOverHTTPS"));
-    p.apply(&[], None).unwrap();
+    p.apply(&[], None, &[]).unwrap();
     assert!(!file.exists(), "no file before, none after");
 
     let mine = r#"{"policies": {"DisableTelemetry": true}}"#;
     fs::write(&file, mine).unwrap();
-    p.apply(&["reddit.com".to_string()], None).unwrap();
-    p.apply(&[], None).unwrap();
+    p.apply(&["reddit.com".to_string()], None, &[]).unwrap();
+    p.apply(&[], None, &[]).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), mine);
 
     // Policies that someone changes during a block are kept: while it runs
     // (here when its websites change) and when it ends.
     let read = || serde_json::from_str::<Value>(&fs::read_to_string(&file).unwrap()).unwrap();
-    p.apply(&["reddit.com".to_string()], None).unwrap();
+    p.apply(&["reddit.com".to_string()], None, &[]).unwrap();
     let mut changed = read();
     changed["policies"]["DisableTelemetry"] = json!(false);
     changed["policies"]["BlockAboutConfig"] = json!(true);
     fs::write(&file, changed.to_string()).unwrap();
-    p.apply(&["reddit.com".to_string(), "youtube.com".to_string()], None)
-        .unwrap();
+    p.apply(
+        &["reddit.com".to_string(), "youtube.com".to_string()],
+        None,
+        &[],
+    )
+    .unwrap();
     let during = read();
     assert_eq!(during["policies"]["BlockAboutConfig"], json!(true));
     assert_eq!(during["policies"]["DisableTelemetry"], json!(false));
@@ -75,21 +79,21 @@ fn firefox_policies_are_restored_when_idle() {
             .len(),
         4
     );
-    p.apply(&[], None).unwrap();
+    p.apply(&[], None, &[]).unwrap();
     assert_eq!(
         read(),
         json!({"policies": {"DisableTelemetry": false, "BlockAboutConfig": true}})
     );
 
     // A file that isn't JSON (someone is editing it) is left alone.
-    p.apply(&["reddit.com".to_string()], None).unwrap();
+    p.apply(&["reddit.com".to_string()], None, &[]).unwrap();
     fs::write(&file, "{ not json").unwrap();
-    assert!(p.apply(&["youtube.com".to_string()], None).is_err());
-    p.apply(&[], None).unwrap();
+    assert!(p.apply(&["youtube.com".to_string()], None, &[]).is_err());
+    p.apply(&[], None, &[]).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
     // Once it's valid again, our settings come out.
     fs::write(&file, mine).unwrap();
-    p.apply(&[], None).unwrap();
+    p.apply(&[], None, &[]).unwrap();
     assert_eq!(read(), json!({"policies": {"DisableTelemetry": true}}));
     let _ = fs::remove_dir_all(&root);
 }
@@ -103,7 +107,7 @@ fn firefox_keeps_a_file_others_filled() {
         "DisableTelemetry": true,
     }});
     assert_eq!(
-        firefox_policy(&current, &Value::Null, &[], None),
+        firefox_policy(&current, &Value::Null, &[], None, &[]),
         json!({"policies": {"DisableTelemetry": true}})
     );
 }
@@ -112,7 +116,7 @@ fn firefox_keeps_a_file_others_filled() {
 fn chromium_keeps_the_first_domains() {
     let mut d = vec!["reddit.com".to_string()];
     d.extend((0..CHROMIUM_MAX_ENTRIES).map(|i| format!("a{i:04}.example")));
-    let list = chromium_policy(&d, None)["URLBlocklist"]
+    let list = chromium_policy(&d, None, &[])["URLBlocklist"]
         .as_array()
         .unwrap()
         .clone();
@@ -145,7 +149,7 @@ fn sandbox_paths_stay_inside() {
 
 #[test]
 fn firefox_from_nothing() {
-    let merged = firefox_policy(&Value::Null, &Value::Null, &[], None);
+    let merged = firefox_policy(&Value::Null, &Value::Null, &[], None, &[]);
     assert!(merged.pointer("/policies/WebsiteFilter").is_none());
     assert!(merged.pointer("/policies/DNSOverHTTPS").is_none());
 }
@@ -192,7 +196,7 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
     let mut domains: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 5)
         .map(|i| format!("site{i:04}.example"))
         .collect();
-    p.apply(&domains, None).unwrap();
+    p.apply(&domains, None, &[]).unwrap();
 
     let chrome_stamp = stamp(&chrome_file);
     let chromium_stamp = stamp(&chromium_file);
@@ -200,7 +204,7 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
 
     // No-op apply must not rewrite any Chromium or Firefox file.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    p.apply(&domains, None).unwrap();
+    p.apply(&domains, None, &[]).unwrap();
     assert_eq!(stamp(&chrome_file), chrome_stamp);
     assert_eq!(stamp(&chromium_file), chromium_stamp);
     assert_eq!(stamp(&firefox_file), firefox_stamp);
@@ -208,7 +212,7 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
     // Changing only domains beyond CHROMIUM_MAX_ENTRIES / FIREFOX_MAX_ENTRIES
     // skips both Chromium and Firefox rewrites.
     domains[CHROMIUM_MAX_ENTRIES + 4] = "extra-new.example".into();
-    p.apply(&domains, None).unwrap();
+    p.apply(&domains, None, &[]).unwrap();
     assert_eq!(stamp(&chrome_file), chrome_stamp);
     assert_eq!(stamp(&chromium_file), chromium_stamp);
     assert_eq!(stamp(&firefox_file), firefox_stamp);
@@ -225,7 +229,7 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
         true,
     );
     std::thread::sleep(std::time::Duration::from_millis(20));
-    p_cold.apply(&domains, None).unwrap();
+    p_cold.apply(&domains, None, &[]).unwrap();
     assert_eq!(stamp(&chrome_file), chrome_stamp);
     assert_eq!(stamp(&chromium_file), chromium_stamp);
 
@@ -240,13 +244,13 @@ fn noop_apply_skips_rewrites_and_detects_firefox_external_edits() {
         .remove("DNSOverHTTPS");
     fs::write(&firefox_file, external.to_string()).unwrap();
 
-    p.apply(&domains, None).unwrap();
+    p.apply(&domains, None, &[]).unwrap();
     let merged: Value = serde_json::from_str(&fs::read_to_string(&firefox_file).unwrap()).unwrap();
     assert_eq!(merged["policies"]["BlockAboutConfig"], json!(true));
     assert_eq!(merged["policies"]["DNSOverHTTPS"]["Enabled"], json!(false));
 
     // Restore preserves the third-party setting and removes ours.
-    p.apply(&[], None).unwrap();
+    p.apply(&[], None, &[]).unwrap();
     let restored: Value =
         serde_json::from_str(&fs::read_to_string(&firefox_file).unwrap()).unwrap();
     assert_eq!(restored, json!({"policies": {"BlockAboutConfig": true}}));
@@ -261,7 +265,7 @@ fn firefox_keeps_the_first_domains() {
     let orig = json!({"policies": {"WebsiteFilter": {"Block": ["*://existing.example/*"]}}});
     let mut d = vec!["reddit.com".to_string()];
     d.extend((0..FIREFOX_MAX_ENTRIES).map(|i| format!("a{i:04}.example")));
-    let merged = firefox_policy(&orig, &orig, &d, None);
+    let merged = firefox_policy(&orig, &orig, &d, None, &[]);
     let block = merged
         .pointer("/policies/WebsiteFilter/Block")
         .unwrap()
@@ -281,7 +285,12 @@ struct RecordingStore {
 }
 
 impl PolicyStore for RecordingStore {
-    fn apply(&self, domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
+    fn apply(
+        &self,
+        domains: &[String],
+        _allowed: Option<&[String]>,
+        _exceptions: &[String],
+    ) -> std::io::Result<()> {
         self.calls.lock().unwrap().push(domains.to_vec());
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::other("injected store error"));
@@ -326,7 +335,7 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
     let firefox_file = root.join("etc/firefox/policies/policies.json");
 
     let domains = vec!["reddit.com".to_string()];
-    let err = p.apply(&domains, None).unwrap_err();
+    let err = p.apply(&domains, None, &[]).unwrap_err();
     assert!(
         err.to_string().contains("chrome"),
         "expected chrome failure in error: {err}"
@@ -348,7 +357,7 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
     // Fix flavor 0 and retry: flavor 0 succeeds, already-synced targets are untouched.
     fs::remove_file(&chrome_dir).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    p.apply(&domains, None).unwrap();
+    p.apply(&domains, None, &[]).unwrap();
     assert!(
         chrome_file.exists(),
         "chrome flavor 0 should recover on retry"
@@ -359,7 +368,7 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
     // A Firefox error does not prevent Chromium or chromium_store from updating.
     fs::write(&firefox_file, "{ invalid json").unwrap();
     let updated = vec!["youtube.com".to_string()];
-    let err = p.apply(&updated, None).unwrap_err();
+    let err = p.apply(&updated, None, &[]).unwrap_err();
     assert!(err.to_string().contains("firefox"));
     assert!(
         fs::read_to_string(&chrome_file)
@@ -375,13 +384,13 @@ fn apply_isolates_errors_across_targets_and_retries_only_failed_target() {
 
     // Restore valid Firefox JSON, then verify empty-domain cleanup also isolates errors.
     fs::write(&firefox_file, r#"{"policies": {}}"#).unwrap();
-    p.apply(&updated, None).unwrap();
+    p.apply(&updated, None, &[]).unwrap();
     // Replace flavor 0 policy file with a non-empty directory so remove_file fails.
     fs::remove_file(&chrome_file).unwrap();
     fs::create_dir_all(&chrome_file).unwrap();
     fs::write(chrome_file.join("keep"), "x").unwrap();
 
-    let err = p.apply(&[], None).unwrap_err();
+    let err = p.apply(&[], None, &[]).unwrap_err();
     assert!(err.to_string().contains("chrome"));
     assert!(
         !chromium_file.exists(),
@@ -401,19 +410,19 @@ fn chromium_and_firefox_allowlist_policy_output() {
     let allowed = vec!["docs.rs".to_string(), "rust-lang.org".to_string()];
 
     // Chromium allowlist mode blocks "*" and allows listed domains (and subdomains via Chromium's URLAllowlist semantics).
-    let chrome = chromium_policy(&[], Some(&allowed));
+    let chrome = chromium_policy(&[], Some(&allowed), &[]);
     assert_eq!(chrome["URLBlocklist"], json!(["*"]));
     assert_eq!(chrome["URLAllowlist"], json!(["docs.rs", "rust-lang.org"]));
     assert_eq!(chrome["DnsOverHttpsMode"], json!("off"));
 
     // Chromium empty allowlist blocks everything with an empty URLAllowlist.
-    let chrome_empty = chromium_policy(&[], Some(&[]));
+    let chrome_empty = chromium_policy(&[], Some(&[]), &[]);
     assert_eq!(chrome_empty["URLBlocklist"], json!(["*"]));
     assert_eq!(chrome_empty["URLAllowlist"], json!([]));
 
     // Firefox allowlist mode blocks "<all_urls>" and places patterns in Exceptions.
     let orig = json!({"policies": {"WebsiteFilter": {"Block": ["*://admin.example/*"], "Exceptions": ["*://corp.example/*"]}}});
-    let ff = firefox_policy(&orig, &orig, &[], Some(&allowed));
+    let ff = firefox_policy(&orig, &orig, &[], Some(&allowed), &[]);
     let block = ff
         .pointer("/policies/WebsiteFilter/Block")
         .unwrap()
@@ -450,7 +459,7 @@ fn firefox_allowlist_writes_denied_domains_and_omits_conflicting_wildcards() {
         "notexample.com".to_string(),
     ];
 
-    let ff = firefox_policy(&orig, &orig, &denied, Some(&allowed));
+    let ff = firefox_policy(&orig, &orig, &denied, Some(&allowed), &[]);
     let block = ff
         .pointer("/policies/WebsiteFilter/Block")
         .unwrap()
@@ -506,7 +515,7 @@ fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
     let chromium_file = chromium_dir.join(POLICY_FILE);
 
     let domains = vec!["reddit.com".to_string()];
-    let expected = serde_json::to_string_pretty(&chromium_policy(&domains, None)).unwrap();
+    let expected = serde_json::to_string_pretty(&chromium_policy(&domains, None, &[])).unwrap();
 
     // Flavor 1 has an externally edited policy file.
     fs::write(&chromium_file, r#"{"URLBlocklist": []}"#).unwrap();
@@ -532,7 +541,7 @@ fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
         state_dir,
         true,
     );
-    p.apply(&domains, None).unwrap();
+    p.apply(&domains, None, &[]).unwrap();
 
     // External edit must be replaced with the expected policy JSON.
     assert_eq!(fs::read_to_string(&chromium_file).unwrap(), expected);
@@ -552,4 +561,44 @@ fn cold_cache_chromium_replaces_external_edit_and_untrusted_symlink() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn url_path_wildcard_and_path_exception_policies_for_chromium_and_firefox() {
+    let blocked = vec![
+        "youtube.com/shorts".to_string(),
+        "reddit.com/r/*/top".to_string(),
+        "youtube.com".to_string(),
+    ];
+    let exceptions = vec!["youtube.com/@mitocw".to_string()];
+
+    // Chromium writes path/wildcard rules to URLBlocklist and path exceptions to URLAllowlist.
+    let chrome = chromium_policy(&blocked, None, &exceptions);
+    assert_eq!(
+        chrome["URLBlocklist"],
+        json!(["reddit.com/r/*/top", "youtube.com", "youtube.com/shorts"])
+    );
+    assert_eq!(chrome["URLAllowlist"], json!(["youtube.com/@mitocw"]));
+
+    // Firefox translates normalized rules into *://host/path* and *://*.host/path*.
+    let orig = json!({"policies": {}});
+    let ff = firefox_policy(&orig, &orig, &blocked, None, &exceptions);
+    let block = ff
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let ff_ex = ff
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block.contains(&json!("*://youtube.com/shorts*")));
+    assert!(block.contains(&json!("*://*.youtube.com/shorts*")));
+    assert!(block.contains(&json!("*://reddit.com/r/*/top*")));
+    assert!(block.contains(&json!("*://*.reddit.com/r/*/top*")));
+    assert!(block.contains(&json!("*://youtube.com/*")));
+    assert!(block.contains(&json!("*://*.youtube.com/*")));
+    assert!(ff_ex.contains(&json!("*://youtube.com/@mitocw*")));
+    assert!(ff_ex.contains(&json!("*://*.youtube.com/@mitocw*")));
 }

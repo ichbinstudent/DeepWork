@@ -126,10 +126,19 @@ pub struct Plan {
     pub domain_meta: BTreeMap<String, BlockMeta>,
     /// `domains`, most important first: websites of locked blocks in the
     /// order they were locked, then the rest. Where only some fit (subdomains
-    /// in the hosts file, browser 1000-entry blocklists) the first ones
-    /// win, so adding websites to a locked block, which is allowed, can't
-    /// push out ones it already blocked.
+    /// in the hosts file) the first ones win, so adding websites to a locked
+    /// block, which is allowed, can't push out ones it already blocked.
     pub priority: Vec<String>,
+    /// All blocked website rules enforced by browser policies (bare domains,
+    /// URL path/wildcard rules, and bare domains with active path exceptions),
+    /// with user-defined rules prioritized ahead of bulk filter lists and
+    /// respecting lock order within the 1000-entry browser cap.
+    pub browser_priority: Vec<String>,
+    /// Active URL path/wildcard exceptions in [`WebsiteMode::Block`] enforced
+    /// via Chromium `URLAllowlist` and Firefox `WebsiteFilter.Exceptions`.
+    /// Never includes exceptions that conflict with another active block's
+    /// unconditional block or with an active hardcore block's `HARDCORE_LIST`.
+    pub browser_exceptions: Vec<String>,
     /// Active website allowlist sets (one per enforcing block with
     /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
     /// active: a site is allowed only when *every* set permits it and
@@ -148,6 +157,18 @@ pub struct Plan {
     pub block_tunnels: bool,
     /// Keep administrator rights away until this time (0 = not now).
     pub hardcore_until: f64,
+}
+
+impl Plan {
+    /// Browser policy priority list, falling back to [`Self::priority`] when
+    /// `browser_priority` is empty (such as in hand-constructed unit test plans).
+    pub(crate) fn effective_browser_priority(&self) -> &[String] {
+        if self.browser_priority.is_empty() {
+            &self.priority
+        } else {
+            &self.browser_priority
+        }
+    }
 }
 
 pub struct Daemon {

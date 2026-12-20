@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use deepwork_core::model::{
+    domain_matches, website_rule_covered_by, website_rule_host, website_rule_parts,
+};
 use serde_json::{Map, Value, json};
 
 pub const POLICY_FILE: &str = "deepwork.json";
@@ -28,10 +31,15 @@ pub struct ChromiumFlavor {
 /// Chromium policies kept somewhere other than JSON files (the Windows
 /// registry), with the same contents as [`chromium_policy`].
 pub trait PolicyStore: Send {
-    /// Enforce website policies (`domains` blocked, and when `allowed` is
-    /// `Some`, allowlist mode permitting only those domains). Both empty and
-    /// `allowed == None` restores what was there before.
-    fn apply(&self, domains: &[String], allowed: Option<&[String]>) -> std::io::Result<()>;
+    /// Enforce website policies (`domains` blocked, optional `allowed` for
+    /// allowlist mode, and block-mode `exceptions` for URL path exceptions).
+    /// Empty `domains` and `allowed == None` restores what was there before.
+    fn apply(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+    ) -> std::io::Result<()>;
 }
 
 /// Where browsers look for policies on an OS. Paths are absolute.
@@ -62,19 +70,53 @@ pub const CHROMIUM_MAX_ENTRIES: usize = 1000;
 /// the hosts file still covers the rest.
 pub const FIREFOX_MAX_ENTRIES: usize = CHROMIUM_MAX_ENTRIES;
 
-/// The policy for `domains` (most important first) and optional `allowed`
-/// domains when website allowlist mode is active. Chromium ignores entries
-/// beyond [`CHROMIUM_MAX_ENTRIES`], so domains added later can't push out
-/// those that were locked already.
-pub fn chromium_policy(domains: &[String], allowed: Option<&[String]>) -> Value {
+/// Translate a normalized website rule into Firefox `WebsiteFilter` match
+/// patterns `(apex_pattern, subdomain_pattern)`.
+///
+/// - Bare domain `example.com` -> `("*://example.com/*", "*://*.example.com/*")`.
+/// - Path/wildcard `youtube.com/shorts` -> `("*://youtube.com/shorts*", "*://*.youtube.com/shorts*")`.
+/// - Wildcard ending in `*` (`reddit.com/r/*`) avoids a redundant double `**`.
+pub fn firefox_patterns(rule: &str) -> (String, String) {
+    match website_rule_parts(rule) {
+        (host, None) => (format!("*://{host}/*"), format!("*://*.{host}/*")),
+        (host, Some(path)) => {
+            if path.ends_with('*') {
+                (format!("*://{host}{path}"), format!("*://*.{host}{path}"))
+            } else {
+                (format!("*://{host}{path}*"), format!("*://*.{host}{path}*"))
+            }
+        }
+    }
+}
+
+/// The policy for `domains` (most important first), optional `allowed` rules
+/// when website allowlist mode is active, and block-mode URL path `exceptions`.
+/// Chromium ignores entries beyond [`CHROMIUM_MAX_ENTRIES`], so rules added
+/// later can't push out those that were locked already.
+pub fn chromium_policy(
+    domains: &[String],
+    allowed: Option<&[String]>,
+    exceptions: &[String],
+) -> Value {
     match allowed {
         None => {
             let first: BTreeSet<&String> = domains.iter().take(CHROMIUM_MAX_ENTRIES).collect();
-            json!({
-                "DnsOverHttpsMode": "off",
-                "BuiltInDnsClientEnabled": false,
-                "URLBlocklist": first,
-            })
+            if exceptions.is_empty() {
+                json!({
+                    "DnsOverHttpsMode": "off",
+                    "BuiltInDnsClientEnabled": false,
+                    "URLBlocklist": first,
+                })
+            } else {
+                let allowlist: BTreeSet<&String> =
+                    exceptions.iter().take(CHROMIUM_MAX_ENTRIES).collect();
+                json!({
+                    "DnsOverHttpsMode": "off",
+                    "BuiltInDnsClientEnabled": false,
+                    "URLBlocklist": first,
+                    "URLAllowlist": allowlist,
+                })
+            }
         }
         Some(allowed_domains) => {
             let mut blocklist: Vec<String> =
@@ -109,6 +151,7 @@ pub fn firefox_policy(
     original: &Value,
     domains: &[String],
     allowed: Option<&[String]>,
+    exceptions: &[String],
 ) -> Value {
     let mut root = current.as_object().cloned().unwrap_or_default();
     let mut policies = root
@@ -145,8 +188,32 @@ pub fn firefox_policy(
                     .take(FIREFOX_MAX_ENTRIES)
                     .collect::<BTreeSet<_>>()
                 {
-                    block.push(json!(format!("*://{d}/*")));
-                    block.push(json!(format!("*://*.{d}/*")));
+                    let (apex, sub) = firefox_patterns(d);
+                    block.push(json!(apex));
+                    block.push(json!(sub));
+                }
+                if !exceptions.is_empty() {
+                    let mut ex_list: Vec<Value> = original
+                        .pointer("/policies/WebsiteFilter/Exceptions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for ex in exceptions
+                        .iter()
+                        .take(FIREFOX_MAX_ENTRIES)
+                        .collect::<BTreeSet<_>>()
+                    {
+                        let (apex, sub) = firefox_patterns(ex);
+                        let apex_val = json!(apex);
+                        if !ex_list.contains(&apex_val) {
+                            ex_list.push(apex_val);
+                        }
+                        let sub_val = json!(sub);
+                        if !ex_list.contains(&sub_val) {
+                            ex_list.push(sub_val);
+                        }
+                    }
+                    filter.insert("Exceptions".into(), Value::Array(ex_list));
                 }
             }
             Some(allowed_domains) => {
@@ -159,16 +226,17 @@ pub fn firefox_policy(
                     .take(FIREFOX_MAX_ENTRIES)
                     .collect::<BTreeSet<_>>()
                 {
-                    let apex = json!(format!("*://{d}/*"));
+                    let (apex, sub) = firefox_patterns(d);
+                    let apex = json!(apex);
                     if !block.contains(&apex) {
                         block.push(apex);
                     }
-                    let sub = json!(format!("*://*.{d}/*"));
+                    let sub = json!(sub);
                     if !block.contains(&sub) {
                         block.push(sub);
                     }
                 }
-                let mut exceptions: Vec<Value> = original
+                let mut ex_list: Vec<Value> = original
                     .pointer("/policies/WebsiteFilter/Exceptions")
                     .and_then(Value::as_array)
                     .cloned()
@@ -179,19 +247,20 @@ pub fn firefox_policy(
                     .collect::<BTreeSet<_>>()
                 {
                     // Firefox evaluates Exceptions before Block without
-                    // host-specificity precedence: skip any allowed domain
+                    // host-specificity precedence: skip any allowed rule
                     // that is itself denied (or under a denied parent), and
                     // omit the wildcard subdomain exception when any subdomain
                     // of `d` is denied so denied subdomains stay blocked.
                     if is_denied_by_any(d, domains) {
                         continue;
                     }
-                    exceptions.push(json!(format!("*://{d}/*")));
+                    let (apex, sub) = firefox_patterns(d);
+                    ex_list.push(json!(apex));
                     if !has_denied_subdomain(d, domains) {
-                        exceptions.push(json!(format!("*://*.{d}/*")));
+                        ex_list.push(json!(sub));
                     }
                 }
-                filter.insert("Exceptions".into(), Value::Array(exceptions));
+                filter.insert("Exceptions".into(), Value::Array(ex_list));
             }
         }
         filter.insert("Block".into(), Value::Array(block));
@@ -201,26 +270,20 @@ pub fn firefox_policy(
     Value::Object(root)
 }
 
-/// Whether `candidate` equals `parent` or is a subdomain of `parent`.
-fn is_same_or_subdomain(candidate: &str, parent: &str) -> bool {
-    candidate == parent
-        || candidate
-            .strip_suffix(parent)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
-/// Whether `domain` itself or any parent domain is present in `denied`.
-fn is_denied_by_any(domain: &str, denied: &[String]) -> bool {
+/// Whether `rule` is covered by any denied rule in `denied`.
+fn is_denied_by_any(rule: &str, denied: &[String]) -> bool {
     denied
         .iter()
-        .any(|blocked| is_same_or_subdomain(domain, blocked))
+        .any(|blocked| website_rule_covered_by(rule, blocked))
 }
 
-/// Whether any strict subdomain of `domain` is present in `denied`.
-fn has_denied_subdomain(domain: &str, denied: &[String]) -> bool {
-    denied
-        .iter()
-        .any(|blocked| blocked.as_str() != domain && is_same_or_subdomain(blocked, domain))
+/// Whether any strict subdomain of `rule`'s host is present in `denied`.
+fn has_denied_subdomain(rule: &str, denied: &[String]) -> bool {
+    let host = website_rule_host(rule);
+    denied.iter().any(|blocked| {
+        let b_host = website_rule_host(blocked);
+        b_host != host && domain_matches(b_host, host)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +317,7 @@ fn is_untrusted_symlink(path: &Path) -> bool {
 struct ChromiumCache {
     top_domains: Vec<String>,
     top_allowed: Option<Vec<String>>,
+    top_exceptions: Vec<String>,
     serialized: Vec<u8>,
     flavor_stamps: HashMap<PathBuf, FileStamp>,
 }
@@ -269,6 +333,7 @@ struct FirefoxCache {
     backup: Option<CachedBackup>,
     last_domains: Option<Vec<String>>,
     last_allowed: Option<Option<Vec<String>>>,
+    last_exceptions: Option<Vec<String>>,
     last_policy_path: Option<PathBuf>,
     last_policy_stamp: Option<FileStamp>,
 }
@@ -316,9 +381,15 @@ impl Policies {
         self.sandbox || markers.iter().any(|m| Path::new(m).exists())
     }
 
-    /// Apply website policies (`domains` blocked, plus optional `allowed` for
-    /// allowlist mode). Empty `domains` and `None` `allowed` takes our policies out.
-    pub fn apply(&self, domains: &[String], allowed: Option<&[String]>) -> std::io::Result<()> {
+    /// Apply website policies (`domains` blocked, optional `allowed` for
+    /// allowlist mode, and block-mode URL path `exceptions`). Empty `domains`
+    /// and `None` `allowed` takes our policies out.
+    pub fn apply(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+    ) -> std::io::Result<()> {
         let inactive = domains.is_empty() && allowed.is_none();
         let mut errors = Vec::new();
         if inactive {
@@ -336,7 +407,7 @@ impl Policies {
                 .unwrap_or_else(|e| e.into_inner())
                 .chromium = None;
         } else if !self.layout.chromium.is_empty() {
-            self.apply_chromium(domains, allowed, &mut errors);
+            self.apply_chromium(domains, allowed, exceptions, &mut errors);
         }
         if let Some((policy, markers)) = self.layout.firefox {
             if inactive {
@@ -344,13 +415,13 @@ impl Policies {
                     errors.push(format!("firefox: {e}"));
                 }
             } else if (self.installed(markers) || self.path(policy).exists())
-                && let Err(e) = self.apply_firefox(policy, domains, allowed)
+                && let Err(e) = self.apply_firefox(policy, domains, allowed, exceptions)
             {
                 errors.push(format!("firefox: {e}"));
             }
         }
         if let Some(store) = &self.layout.chromium_store
-            && let Err(e) = store.apply(domains, allowed)
+            && let Err(e) = store.apply(domains, allowed, exceptions)
         {
             errors.push(format!("chromium policy store: {e}"));
         }
@@ -365,6 +436,7 @@ impl Policies {
         &self,
         domains: &[String],
         allowed: Option<&[String]>,
+        exceptions: &[String],
         errors: &mut Vec<String>,
     ) {
         let domain_cap = if allowed.is_some() {
@@ -374,14 +446,22 @@ impl Policies {
         };
         let top = &domains[..domains.len().min(domain_cap)];
         let top_allowed = allowed.map(|a| &a[..a.len().min(CHROMIUM_MAX_ENTRIES)]);
+        let top_exceptions = if allowed.is_some() {
+            &[]
+        } else {
+            &exceptions[..exceptions.len().min(CHROMIUM_MAX_ENTRIES)]
+        };
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let same_top = guard.chromium.as_ref().is_some_and(|c| {
-            c.top_domains.as_slice() == top && c.top_allowed.as_deref() == top_allowed
+            c.top_domains.as_slice() == top
+                && c.top_allowed.as_deref() == top_allowed
+                && c.top_exceptions.as_slice() == top_exceptions
         });
 
         if !same_top {
-            let serialized = match serde_json::to_string_pretty(&chromium_policy(domains, allowed))
-            {
+            let serialized = match serde_json::to_string_pretty(&chromium_policy(
+                domains, allowed, exceptions,
+            )) {
                 Ok(s) => s.into_bytes(),
                 Err(e) => {
                     errors.push(format!("chromium policy serialize: {e}"));
@@ -391,6 +471,7 @@ impl Policies {
             guard.chromium = Some(ChromiumCache {
                 top_domains: top.to_vec(),
                 top_allowed: top_allowed.map(<[String]>::to_vec),
+                top_exceptions: top_exceptions.to_vec(),
                 serialized,
                 flavor_stamps: HashMap::new(),
             });
@@ -443,6 +524,7 @@ impl Policies {
         policy: &str,
         domains: &[String],
         allowed: Option<&[String]>,
+        exceptions: &[String],
     ) -> std::io::Result<()> {
         let file = self.path(policy);
         let dir = file.parent().unwrap_or(Path::new("/"));
@@ -467,8 +549,14 @@ impl Policies {
             &domains[..domains.len().min(FIREFOX_MAX_ENTRIES)]
         };
         let top_allowed = allowed.map(|a| &a[..a.len().min(FIREFOX_MAX_ENTRIES)]);
+        let top_exceptions = if allowed.is_some() {
+            &[]
+        } else {
+            &exceptions[..exceptions.len().min(FIREFOX_MAX_ENTRIES)]
+        };
         if ff.last_domains.as_deref() == Some(top)
             && ff.last_allowed.as_ref().map(|o| o.as_deref()) == Some(top_allowed)
+            && ff.last_exceptions.as_deref() == Some(top_exceptions)
             && ff.last_policy_path.as_deref() == Some(file.as_path())
             && !is_untrusted_symlink(&file)
             && let Some(policy_stamp) = file_stamp(&file)
@@ -507,13 +595,14 @@ impl Policies {
             }
         };
         let current = current.map_or(Value::Null, |(_, v)| v);
-        let new = firefox_policy(&current, &original, domains, allowed);
+        let new = firefox_policy(&current, &original, domains, allowed, exceptions);
         if new != current {
             fs::create_dir_all(dir)?;
             crate::write_atomic(&file, serde_json::to_string_pretty(&new)?.as_bytes(), 0o644)?;
         }
         ff.last_domains = Some(top.to_vec());
         ff.last_allowed = Some(top_allowed.map(<[String]>::to_vec));
+        ff.last_exceptions = Some(top_exceptions.to_vec());
         ff.last_policy_path = Some(file.clone());
         ff.last_policy_stamp = file_stamp(&file);
         Ok(())
@@ -528,6 +617,7 @@ impl Policies {
         let ff = &mut guard.firefox;
         ff.last_domains = None;
         ff.last_allowed = None;
+        ff.last_exceptions = None;
         ff.last_policy_path = None;
         ff.last_policy_stamp = None;
 
@@ -554,7 +644,7 @@ impl Policies {
             other => other?,
         };
         if let Some((_, current)) = current {
-            let restored = firefox_policy(&current, &original, &[], None);
+            let restored = firefox_policy(&current, &original, &[], None, &[]);
             if restored == original {
                 // Exactly as before, formatting included.
                 crate::write_atomic(&file, orig.as_bytes(), 0o644)?;
@@ -583,7 +673,7 @@ impl Policies {
             .unwrap_or_else(|e| e.into_inner())
             .chromium = None;
         if let Some(store) = &self.layout.chromium_store {
-            store.apply(&[], None)?;
+            store.apply(&[], None, &[])?;
         }
         if let Some((policy, _)) = self.layout.firefox {
             self.restore_firefox(policy)?;

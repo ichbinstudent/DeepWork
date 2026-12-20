@@ -72,6 +72,8 @@ pub struct Enforcer {
     last_domains: Option<BTreeSet<String>>,
     last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
+    last_browser_priority: Option<Vec<String>>,
+    last_browser_exceptions: Option<Vec<String>>,
     last_allow_domains: Option<Vec<BTreeSet<String>>>,
     last_allowed_priority: Option<Vec<String>>,
     last_doh: bool,
@@ -139,6 +141,8 @@ impl Enforcer {
             last_domains: None,
             last_domain_meta: None,
             last_priority: None,
+            last_browser_priority: None,
+            last_browser_exceptions: None,
             last_allow_domains: None,
             last_allowed_priority: None,
             last_doh: false,
@@ -185,7 +189,12 @@ impl Enforcer {
     pub fn apply(&mut self, plan: &Plan) -> ApplyOutcome {
         // The order matters too: it decides which domains get subdomains in
         // the hosts file and a place in Chromium's blocklist.
+        let browser_priority = plan.effective_browser_priority();
         let priority_changed = self.last_priority.as_ref() != Some(&plan.priority);
+        let browser_priority_changed =
+            self.last_browser_priority.as_deref() != Some(browser_priority);
+        let browser_exceptions_changed =
+            self.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
         let allow_changed = self.last_allow_domains.as_ref() != Some(&plan.allow_domains);
         let allowed_priority_changed =
             self.last_allowed_priority.as_ref() != Some(&plan.allowed_priority);
@@ -314,19 +323,22 @@ impl Enforcer {
         }
         let allow_active = !plan.allow_domains.is_empty();
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
-        let periodic_policies = (!plan.priority.is_empty() || allow_active)
+        let periodic_policies = (!browser_priority.is_empty() || allow_active)
             && self.last_policies_check.elapsed() > Duration::from_secs(5);
         if let Some(p) = &self.policies
-            && (priority_changed
+            && (browser_priority_changed
+                || browser_exceptions_changed
                 || allow_changed
                 || allowed_priority_changed
                 || self.policies_dirty
                 || periodic_policies)
         {
             self.last_policies_check = Instant::now();
-            match p.apply(&plan.priority, allowed_arg) {
+            match p.apply(browser_priority, allowed_arg, &plan.browser_exceptions) {
                 Ok(()) => {
                     self.policies_dirty = false;
+                    self.last_browser_priority = Some(browser_priority.to_vec());
+                    self.last_browser_exceptions = Some(plan.browser_exceptions.clone());
                     self.last_allowed_priority = Some(plan.allowed_priority.clone());
                 }
                 Err(e) => {

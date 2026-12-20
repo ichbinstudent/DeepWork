@@ -284,3 +284,25 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         assert!(!hardcore_cfg.blocks_nothing());
     }
 }
+
+#[test]
+fn path_exceptions_keep_parent_domain_in_effective_websites_and_blocks_nothing_false() {
+    let cfg = BlockConfig {
+        websites: vec!["youtube.com".into(), "reddit.com/r/all".into()],
+        website_exceptions: vec!["youtube.com/@mitocw".into()],
+        ..Default::default()
+    };
+    let eff = cfg.effective_websites();
+    assert!(eff.contains("youtube.com"));
+    assert!(eff.contains("reddit.com/r/all"));
+    assert!(!cfg.blocks_nothing());
+
+    // A bare domain exception still excludes path rules under that domain.
+    let excluded_path = BlockConfig {
+        websites: vec!["reddit.com/r/all".into()],
+        website_exceptions: vec!["reddit.com".into()],
+        ..Default::default()
+    };
+    assert!(excluded_path.effective_websites().is_empty());
+    assert!(excluded_path.blocks_nothing());
+}

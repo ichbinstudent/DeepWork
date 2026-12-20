@@ -218,7 +218,12 @@ impl Gate {
 pub(super) struct CountingStore(pub(super) Arc<AtomicUsize>);
 
 impl crate::browser::PolicyStore for CountingStore {
-    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
+    fn apply(
+        &self,
+        _domains: &[String],
+        _allowed: Option<&[String]>,
+        _exceptions: &[String],
+    ) -> std::io::Result<()> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -231,7 +236,12 @@ pub(super) struct FlakyStore {
 }
 
 impl crate::browser::PolicyStore for FlakyStore {
-    fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
+    fn apply(
+        &self,
+        _domains: &[String],
+        _allowed: Option<&[String]>,
+        _exceptions: &[String],
+    ) -> std::io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let prev = self
             .fail_remaining

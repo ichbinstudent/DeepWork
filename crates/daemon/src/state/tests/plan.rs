@@ -1444,7 +1444,11 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     assert!(rules.is_blocked("other.org"));
 
     // Chromium policy preserves "*" + denied subdomain in URLBlocklist and parent in URLAllowlist.
-    let chrome = crate::browser::chromium_policy(&plan.priority, Some(&plan.allowed_priority));
+    let chrome = crate::browser::chromium_policy(
+        &plan.browser_priority,
+        Some(&plan.allowed_priority),
+        &plan.browser_exceptions,
+    );
     assert_eq!(
         chrome["URLBlocklist"],
         serde_json::json!(["*", "bad.example.com"])
@@ -1458,8 +1462,9 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
     let ff = crate::browser::firefox_policy(
         &serde_json::json!({"policies": {}}),
         &serde_json::json!({"policies": {}}),
-        &plan.priority,
+        &plan.browser_priority,
         Some(&plan.allowed_priority),
+        &plan.browser_exceptions,
     );
     let block = ff
         .pointer("/policies/WebsiteFilter/Block")
@@ -1696,4 +1701,151 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
         elapsed < std::time::Duration::from_millis(250),
         "50 steady-state ticks with 12k domains took {elapsed:?}, expected < 250ms"
     );
+}
+
+#[test]
+fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot".into(),
+        Capabilities::all("Linux"),
+    );
+
+    // Block with a bare domain, a path rule, a wildcard rule, and a bare domain with a path exception.
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Focus".into(),
+                websites: vec![
+                    "news.ycombinator.com".into(),
+                    "https://www.youtube.com/shorts".into(),
+                    "reddit.com/r/*/top".into(),
+                    "youtube.com".into(),
+                ],
+                website_exceptions: vec!["youtube.com/@mitocw".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok, "create failed: {:?}", r.error);
+    let id: String = serde_json::from_value(r.data).unwrap();
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+
+    // Only bare domains WITHOUT path exceptions go to /etc/hosts and the Linux SNI proxy.
+    assert!(plan.domains.contains("news.ycombinator.com"));
+    assert!(!plan.domains.contains("youtube.com"));
+    assert!(!plan.domains.contains("youtube.com/shorts"));
+    assert!(!plan.domains.contains("reddit.com/r/*/top"));
+
+    // Browser policies receive all blocked rules AND the active path exception.
+    assert!(
+        plan.browser_priority
+            .contains(&"news.ycombinator.com".to_string())
+    );
+    assert!(plan.browser_priority.contains(&"youtube.com".to_string()));
+    assert!(
+        plan.browser_priority
+            .contains(&"youtube.com/shorts".to_string())
+    );
+    assert!(
+        plan.browser_priority
+            .contains(&"reddit.com/r/*/top".to_string())
+    );
+    assert_eq!(plan.browser_exceptions, vec!["youtube.com/@mitocw"]);
+
+    // Verify translated Chromium and Firefox policies.
+    let chrome =
+        crate::browser::chromium_policy(&plan.browser_priority, None, &plan.browser_exceptions);
+    let chrome_block = chrome["URLBlocklist"].as_array().unwrap();
+    let chrome_allow = chrome["URLAllowlist"].as_array().unwrap();
+    assert!(chrome_block.contains(&serde_json::json!("youtube.com")));
+    assert!(chrome_block.contains(&serde_json::json!("youtube.com/shorts")));
+    assert!(chrome_block.contains(&serde_json::json!("reddit.com/r/*/top")));
+    assert!(chrome_allow.contains(&serde_json::json!("youtube.com/@mitocw")));
+
+    let ff = crate::browser::firefox_policy(
+        &serde_json::json!({"policies": {}}),
+        &serde_json::json!({"policies": {}}),
+        &plan.browser_priority,
+        None,
+        &plan.browser_exceptions,
+    );
+    let ff_block = ff
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let ff_ex = ff
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(ff_block.contains(&serde_json::json!("*://youtube.com/*")));
+    assert!(ff_block.contains(&serde_json::json!("*://*.youtube.com/*")));
+    assert!(ff_block.contains(&serde_json::json!("*://youtube.com/shorts*")));
+    assert!(ff_block.contains(&serde_json::json!("*://*.youtube.com/shorts*")));
+    assert!(ff_block.contains(&serde_json::json!("*://reddit.com/r/*/top*")));
+    assert!(ff_block.contains(&serde_json::json!("*://*.reddit.com/r/*/top*")));
+    assert!(ff_ex.contains(&serde_json::json!("*://youtube.com/@mitocw*")));
+    assert!(ff_ex.contains(&serde_json::json!("*://*.youtube.com/@mitocw*")));
+}
+
+#[test]
+fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_budget() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot".into(),
+        Capabilities::all("Linux"),
+    );
+
+    let vpn_domain = deepwork_core::lists::get(deepwork_core::model::HARDCORE_LIST)
+        .unwrap()
+        .websites[0];
+    let vpn_path_ex = format!("{vpn_domain}/login");
+
+    // Pick a large built-in filter list alongside a user-entered path rule.
+    let largest_list = deepwork_core::lists::LISTS
+        .iter()
+        .max_by_key(|l| l.websites.len())
+        .unwrap();
+
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Hardcore Focus".into(),
+                lock: LockKind::Hardcore,
+                websites: vec!["zzz-youtube.com/shorts".into()],
+                lists: vec![largest_list.id.into()],
+                website_exceptions: vec![vpn_path_ex.clone()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok, "create failed: {:?}", r.error);
+    let id: String = serde_json::from_value(r.data).unwrap();
+    assert!(d.handle(Request::StartBlock { id, minutes: 30 }, T).ok);
+
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+
+    // HARDCORE_LIST domain remains in network domains and its path exception is ignored.
+    assert!(plan.domains.contains(vpn_domain));
+    assert!(!plan.browser_exceptions.contains(&vpn_path_ex));
+
+    // User-entered path rule is prioritized ahead of bulk filter list domains within the 1000-entry cap.
+    let pos = plan
+        .browser_priority
+        .iter()
+        .position(|r| r == "zzz-youtube.com/shorts")
+        .expect("path rule must be present in browser_priority");
+    assert!(
+        pos < crate::browser::CHROMIUM_MAX_ENTRIES,
+        "user path rule at index {pos} should be well within CHROMIUM_MAX_ENTRIES"
+    );
+    assert_eq!(pos, 0, "user-defined path rule should be prioritized first");
 }
