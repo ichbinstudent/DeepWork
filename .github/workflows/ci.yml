@@ -288,17 +288,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: target-gnu
           CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
-        run: |
-          set +e
-          out=$(cargo test --locked -p deepwork -- window::tests::unlock_random_challenge_is_selectable --nocapture 2>&1)
-          status=$?
-          printf '%s\n' "$out"
-          if [ "$status" -ne 0 ]; then
-            printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 9 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit "$status"
-          fi
+        run: cargo test --locked -p deepwork
       - name: Build the app
         shell: msys2 {0}
         env:
