@@ -22,7 +22,7 @@ jobs:
         run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Lint shell scripts
-        run: shellcheck install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
+        run: shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
       - name: Lint workflows
         run: actionlint .github/workflows/*.yml
       - name: Check Python scripts
