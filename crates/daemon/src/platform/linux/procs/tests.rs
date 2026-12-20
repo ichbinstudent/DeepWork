@@ -148,8 +148,8 @@ fn caches_reuses_refreshes_ppid_and_evicts_on_exit() {
         {
             let mut known = procfs.known.lock().unwrap();
             let entry = known.get_mut(&cpid).expect("child cached");
-            entry.exe = "cached-sentinel".to_string();
-            entry.ppid = 999_999;
+            entry.proc.exe = "cached-sentinel".to_string();
+            entry.proc.ppid = 999_999;
         }
 
         let second = procfs.list();
@@ -196,7 +196,14 @@ fn refreshes_cache_on_comm_change() {
 
         let procfs = ProcFs::new(uid_min, "/nonexistent".into());
         assert!(procfs.list().iter().any(|p| p.pid == cpid));
-        procfs.known.lock().unwrap().get_mut(&cpid).unwrap().exe = "cached-sentinel".to_string();
+        procfs
+            .known
+            .lock()
+            .unwrap()
+            .get_mut(&cpid)
+            .unwrap()
+            .proc
+            .exe = "cached-sentinel".to_string();
 
         // Trigger `prctl(PR_SET_NAME)` in the child.
         // SAFETY: valid write end of pipe.
@@ -252,7 +259,14 @@ fn refreshes_cache_on_execve() {
 
         let procfs = ProcFs::new(uid_min, "/nonexistent".into());
         assert!(procfs.list().iter().any(|p| p.pid == cpid));
-        procfs.known.lock().unwrap().get_mut(&cpid).unwrap().exe = "cached-sentinel".to_string();
+        procfs
+            .known
+            .lock()
+            .unwrap()
+            .get_mut(&cpid)
+            .unwrap()
+            .proc
+            .exe = "cached-sentinel".to_string();
 
         // Trigger `execv` in the child.
         // SAFETY: valid write end of pipe.
@@ -279,6 +293,197 @@ fn refreshes_cache_on_execve() {
 }
 
 #[test]
+fn refreshes_cache_on_execve_with_same_comm() {
+    run_as_user("refreshes_cache_on_execve_with_same_comm", || {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let sh_bin = ["/bin/sh", "/usr/bin/sh"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("sh binary available");
+        let canonical_sh = fs::canonicalize(sh_bin).expect("canonical sh");
+        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("sleep binary available");
+
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("deepwork-execve-same-comm-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&tmp.0);
+        fs::create_dir_all(&tmp.0).unwrap();
+
+        // Copy root-owned `sleep` to a user-owned binary named `sh` so that
+        // `exec`ing it from `/bin/sh` preserves pid, start_time, and comm ("sh")
+        // while changing exe, system_exe, argv0, and cmdline.
+        let user_bin = tmp.0.join("sh");
+        fs::copy(sleep_bin, &user_bin).unwrap();
+        fs::set_permissions(&user_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_user_bin = fs::canonicalize(&user_bin).unwrap();
+        let user_bin_str = user_bin.to_str().unwrap().to_string();
+
+        let mut child = Command::new(sh_bin)
+            .args(["-c", "read _; exec \"$1\" 60", "_", &user_bin_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let cpid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_link(format!("/proc/{cpid}/exe")).ok().as_deref()
+            != Some(canonical_sh.as_path())
+        {
+            assert!(Instant::now() < deadline, "child never settled on sh");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let uid_min = test_uid_min();
+        let procfs = ProcFs::new(uid_min, "/nonexistent".into());
+        let first = procfs.list();
+        let before = first
+            .iter()
+            .find(|p| p.pid == cpid)
+            .expect("child listed before exec");
+        assert_eq!(before.comm, "sh");
+        assert_eq!(before.exe, canonical_sh.to_string_lossy());
+        assert!(before.system_exe, "expected root-owned sh");
+        let start_time = before.start_time;
+
+        // Release `read _` so the child execs the user-owned `sh` copy in-place.
+        writeln!(stdin).unwrap();
+        stdin.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_link(format!("/proc/{cpid}/exe")).ok().as_deref()
+            != Some(canonical_user_bin.as_path())
+        {
+            assert!(Instant::now() < deadline, "child never exec'd user binary");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let second = procfs.list();
+        let after = second
+            .iter()
+            .find(|p| p.pid == cpid)
+            .expect("child listed after exec");
+        assert_eq!(after.start_time, start_time);
+        assert_eq!(after.comm, "sh");
+        assert_eq!(after.exe, canonical_user_bin.to_string_lossy());
+        assert!(
+            !after.system_exe,
+            "expected user-owned binary to clear system_exe"
+        );
+        assert_eq!(after.argv0, user_bin_str);
+        assert_eq!(after.cmdline, format!("{user_bin_str} 60"));
+
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+#[test]
+fn refreshes_cache_on_execve_same_binary_new_cmdline() {
+    run_as_user("refreshes_cache_on_execve_same_binary_new_cmdline", || {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let sh_bin = ["/bin/sh", "/usr/bin/sh"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("sh binary available");
+        let canonical_sh = fs::canonicalize(sh_bin).expect("canonical sh");
+
+        let script = format!("read _; exec {sh_bin} -c 'read _' _ second-marker");
+        let mut child = Command::new(sh_bin)
+            .args(["-c", &script, "_", "first-marker"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let cpid = child.id();
+        let mut stdin = child.stdin.take().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read(format!("/proc/{cpid}/cmdline"))
+            .map(|b| String::from_utf8_lossy(&b).contains("first-marker"))
+            .unwrap_or(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "child never showed first-marker in cmdline"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let uid_min = test_uid_min();
+        let procfs = ProcFs::new(uid_min, "/nonexistent".into());
+        let first = procfs.list();
+        let before = first
+            .iter()
+            .find(|p| p.pid == cpid)
+            .expect("child listed before exec");
+        assert_eq!(before.comm, "sh");
+        assert_eq!(before.exe, canonical_sh.to_string_lossy());
+        assert!(before.cmdline.contains("first-marker"));
+        let start_time = before.start_time;
+
+        // Release the first `read _` while keeping stdin open so the second `read _` blocks.
+        writeln!(stdin).unwrap();
+        stdin.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read(format!("/proc/{cpid}/cmdline"))
+            .map(|b| {
+                let s = String::from_utf8_lossy(&b);
+                s.contains("first-marker") || !s.contains("second-marker")
+            })
+            .unwrap_or(true)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "child never exec'd with second-marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let second = procfs.list();
+        let after = second
+            .iter()
+            .find(|p| p.pid == cpid)
+            .expect("child listed after exec");
+        assert_eq!(after.start_time, start_time);
+        assert_eq!(after.comm, "sh");
+        assert_eq!(after.exe, canonical_sh.to_string_lossy());
+        assert!(
+            after.cmdline.contains("second-marker"),
+            "expected updated cmdline, got: {}",
+            after.cmdline
+        );
+        assert!(
+            !after.cmdline.contains("first-marker"),
+            "expected stale cmdline to be replaced, got: {}",
+            after.cmdline
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+#[test]
 fn applies_autostart_masking_without_mutating_cache() {
     run_as_user("applies_autostart_masking_without_mutating_cache", || {
         let uid_min = test_uid_min();
@@ -295,9 +500,9 @@ fn applies_autostart_masking_without_mutating_cache() {
         {
             let mut known = procfs.known.lock().unwrap();
             let entry = known.get_mut(&cpid).unwrap();
-            entry.system_exe = true;
-            entry.app_id = Some("org.example.Demo".to_string());
-            entry.app_unit = Some("app-org.example.Demo-1.scope".to_string());
+            entry.proc.system_exe = true;
+            entry.proc.app_id = Some("org.example.Demo".to_string());
+            entry.proc.app_unit = Some("app-org.example.Demo-1.scope".to_string());
         }
 
         let before = procfs.list();
@@ -332,6 +537,7 @@ fn applies_autostart_masking_without_mutating_cache() {
                 .unwrap()
                 .get(&cpid)
                 .unwrap()
+                .proc
                 .app_unit
                 .as_deref(),
             Some("app-org.example.Demo-1.scope")

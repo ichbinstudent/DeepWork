@@ -9,6 +9,8 @@
 //! Features the service can't provide on an OS are reported in
 //! `Status::capabilities`; pages hide or disable them.
 
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) mod app_cache;
 #[cfg(not(windows))]
 pub(crate) mod gio_apps;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))] // no tray there
@@ -33,6 +35,24 @@ pub use fallback::{apps, tray};
 #[cfg(all(test, target_os = "linux"))]
 #[allow(dead_code)]
 mod fallback;
+
+/// Urgency/severity of a desktop notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationUrgency {
+    /// Routine informational status (respects Windows Quiet Time).
+    Info,
+    /// Important warning such as the 7-day hardcore admin recovery window (bypasses Quiet Time).
+    Warning,
+    /// Actionable failure such as a tray command error (bypasses Quiet Time).
+    Error,
+}
+
+impl NotificationUrgency {
+    #[cfg(any(windows, test))]
+    pub fn is_urgent(self) -> bool {
+        matches!(self, Self::Warning | Self::Error)
+    }
+}
 
 /// Something the user picked in the tray menu (no tray on some systems).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

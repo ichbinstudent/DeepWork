@@ -20,9 +20,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+    NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -34,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::wide;
-use crate::platform::Action;
 use crate::platform::tray_menu::{ICONS, Item, Look, compute, render};
+use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
 
 /// Window class of the hidden window (a second copy of the app finds the
@@ -54,9 +55,17 @@ thread_local! {
 
 /// Show a notification from the tray icon (GLib has no notifications on
 /// Windows). Returns false when there is no icon to show it from.
-pub fn notify(title: &str, body: &str) -> bool {
+pub fn notify(title: &str, body: &str, urgency: NotificationUrgency) -> bool {
     TRAY.with(|t| t.borrow().upgrade())
-        .is_some_and(|t| t.show_notification(title, body))
+        .is_some_and(|t| t.show_notification(title, body, urgency))
+}
+
+fn info_flags(urgency: NotificationUrgency) -> u32 {
+    match urgency {
+        NotificationUrgency::Info => NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+        NotificationUrgency::Warning => NIIF_WARNING,
+        NotificationUrgency::Error => NIIF_ERROR,
+    }
 }
 
 pub struct Tray {
@@ -188,13 +197,13 @@ impl Tray {
         data
     }
 
-    fn show_notification(&self, title: &str, body: &str) -> bool {
+    fn show_notification(&self, title: &str, body: &str, urgency: NotificationUrgency) -> bool {
         if !self.added.get() {
             return false;
         }
         let mut data = self.data();
         data.uFlags |= NIF_INFO;
-        data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        data.dwInfoFlags = info_flags(urgency);
         let copy = |dst: &mut [u16], s: &str| {
             let s: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
             dst[..s.len()].copy_from_slice(&s);
@@ -303,7 +312,10 @@ impl Tray {
         match msg {
             CALLBACK => {
                 match (lparam as u32) & 0xffff {
-                    e if e == NIN_SELECT || e == NIN_SELECT | NINF_KEY => {
+                    e if e == NIN_SELECT
+                        || e == NIN_SELECT | NINF_KEY
+                        || e == NIN_BALLOONUSERCLICK =>
+                    {
                         self.act(Action::Open(None))
                     }
                     WM_CONTEXTMENU => self.show_menu(),
@@ -462,5 +474,28 @@ fn hicon(pb: &gtk::gdk_pixbuf::Pixbuf) -> Option<HICON> {
         DeleteObject(color);
         DeleteObject(mask);
         (!icon.is_null()).then_some(icon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_flags_bypass_quiet_time_for_urgent_alerts() {
+        assert_eq!(
+            info_flags(NotificationUrgency::Info),
+            NIIF_INFO | NIIF_RESPECT_QUIET_TIME
+        );
+        assert_eq!(info_flags(NotificationUrgency::Warning), NIIF_WARNING);
+        assert_eq!(
+            info_flags(NotificationUrgency::Warning) & NIIF_RESPECT_QUIET_TIME,
+            0
+        );
+        assert_eq!(info_flags(NotificationUrgency::Error), NIIF_ERROR);
+        assert_eq!(
+            info_flags(NotificationUrgency::Error) & NIIF_RESPECT_QUIET_TIME,
+            0
+        );
     }
 }

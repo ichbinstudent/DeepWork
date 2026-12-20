@@ -6,12 +6,14 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
+use super::BlockListTracker;
 use crate::a11y;
 use crate::dialogs;
 use crate::editor;
+use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, icon_button, pill,
-    rebuild_listbox, set_control_name, set_row_key, signature, text_button,
+    rebuild_listbox, set_control_name, set_row_key, text_button,
 };
 use crate::window::Ctx;
 
@@ -36,9 +38,26 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     group.add(&list);
     content.append(&group);
 
+    let empty_icon = gtk::Image::builder()
+        .icon_name("dw-shield-symbolic")
+        .pixel_size(56)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .css_classes(["dim-label"])
+        .build();
+    let empty_title = crate::a11y::heading_label("No blocks yet", 1, "title-1");
+    empty_title.set_halign(gtk::Align::Center);
+    empty_title.set_wrap(true);
+    let empty_desc = gtk::Label::builder()
+        .label("Create a block, add the websites and apps that distract you, then start it or give it a schedule.")
+        .justify(gtk::Justification::Center)
+        .wrap(true)
+        .max_width_chars(56)
+        .css_classes(["muted-text"])
+        .build();
     let empty_btn = gtk::Button::builder()
         .label("New Block")
         .halign(gtk::Align::Center)
+        .margin_top(6)
         .build();
     empty_btn.add_css_class("pill");
     empty_btn.add_css_class("suggested-action");
@@ -46,69 +65,43 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let ctx = ctx.clone();
         empty_btn.connect_clicked(move |_| editor::open(&ctx, None));
     }
-    let empty = adw::StatusPage::builder()
-        .icon_name("dw-shield-symbolic")
-        .title("No blocks yet")
-        .description("Create a block, add the websites and apps that distract you, then start it or give it a schedule.")
-        .child(&empty_btn)
+    let empty = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .halign(gtk::Align::Center)
+        .margin_top(16)
+        .margin_bottom(4)
         .build();
+    empty.append(&empty_icon);
+    empty.append(&empty_title);
+    empty.append(&empty_desc);
+    empty.append(&empty_btn);
     content.append(&empty);
+
+    let starters = StarterSection::new(ctx);
+    content.append(starters.widget());
 
     struct BlocksRowKey {
         id: String,
         active: bool,
         badge: (&'static str, &'static str),
     }
-    #[derive(Default)]
-    struct BlocksSig {
-        initialized: bool,
-        config_version: u64,
-        blocks: Vec<BlocksRowKey>,
-        legacy_config_sig: String,
-    }
-    let sig = Rc::new(RefCell::new(BlocksSig::default()));
+    let tracker = Rc::new(RefCell::new(BlockListTracker::<BlocksRowKey>::default()));
     let update = {
         let ctx = ctx.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
-            let legacy_sig = (s.config_version == 0).then(|| {
-                signature(
-                    &s.blocks
-                        .iter()
-                        .map(|b| (&b.id, &b.config))
-                        .collect::<Vec<_>>(),
-                )
-            });
-            let unchanged =
-                {
-                    let prev = sig.borrow();
-                    prev.initialized
-                        && prev.config_version == s.config_version
-                        && legacy_sig
-                            .as_deref()
-                            .is_none_or(|ls| prev.legacy_config_sig == ls)
-                        && prev.blocks.len() == s.blocks.len()
-                        && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
-                            k.id == b.id && k.active == b.active && k.badge == badge(b)
-                        })
-                };
-            if unchanged {
+            let changed = tracker.borrow_mut().changed(
+                &s,
+                |k, b| k.id == b.id && k.active == b.active && k.badge == badge(b),
+                |b| BlocksRowKey {
+                    id: b.id.clone(),
+                    active: b.active,
+                    badge: badge(b),
+                },
+            );
+            if !changed {
                 return;
-            }
-            {
-                let mut prev = sig.borrow_mut();
-                prev.initialized = true;
-                prev.config_version = s.config_version;
-                prev.legacy_config_sig = legacy_sig.unwrap_or_default();
-                prev.blocks = s
-                    .blocks
-                    .iter()
-                    .map(|b| BlocksRowKey {
-                        id: b.id.clone(),
-                        active: b.active,
-                        badge: badge(b),
-                    })
-                    .collect();
             }
             rebuild_listbox(
                 &list,
@@ -159,6 +152,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     }
                     group.set_visible(!s.blocks.is_empty());
                     empty.set_visible(s.blocks.is_empty());
+                    starters.sync(s.blocks.is_empty(), &ctx.store.capabilities());
                 },
             );
         }
