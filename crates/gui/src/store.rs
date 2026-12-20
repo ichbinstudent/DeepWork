@@ -19,7 +19,8 @@ pub struct Store {
     client: Client,
     worker: async_channel::Sender<WorkerJob>,
     status: RefCell<Option<Rc<Status>>>,
-    stats: RefCell<Stats>,
+    stats: RefCell<Rc<Stats>>,
+    stats_version: Cell<u64>,
     error: RefCell<Option<ClientError>>,
     /// Always-active callbacks (e.g. system tray icon).
     listeners: RefCell<Vec<Box<dyn Fn()>>>,
@@ -61,7 +62,8 @@ impl Store {
             client,
             worker,
             status: RefCell::new(None),
-            stats: RefCell::new(Stats::new()),
+            stats: RefCell::new(Rc::new(Stats::new())),
+            stats_version: Cell::new(0),
             error: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
             ui_listeners: RefCell::new(Vec::new()),
@@ -92,8 +94,12 @@ impl Store {
             .unwrap_or_else(|| deepwork_core::protocol::Capabilities::all(""))
     }
 
-    pub fn stats(&self) -> Stats {
-        self.stats.borrow().clone()
+    pub fn stats(&self) -> Rc<Stats> {
+        Rc::clone(&self.stats.borrow())
+    }
+
+    pub fn stats_version(&self) -> u64 {
+        self.stats_version.get()
     }
 
     pub fn loaded(&self) -> bool {
@@ -256,8 +262,7 @@ impl Store {
                     }
                     Polled::Events(events) => on_events(events),
                     Polled::Stats(stats) => {
-                        store.stats.replace(stats);
-                        store.notify_listeners();
+                        store.set_stats(stats);
                     }
                 }
             }
@@ -374,6 +379,17 @@ impl Store {
         }
     }
 
+    pub(crate) fn set_stats(&self, stats: Stats) -> bool {
+        if **self.stats.borrow() == stats {
+            return false;
+        }
+        self.stats.replace(Rc::new(stats));
+        self.stats_version
+            .set(self.stats_version.get().wrapping_add(1));
+        self.notify_listeners();
+        true
+    }
+
     fn notify_listeners(&self) {
         // Clone the list of listeners isn't possible (Box<dyn Fn>), so hold a
         // shared borrow; listeners must not subscribe while being notified.
@@ -431,8 +447,7 @@ impl Store {
             match rx.recv().await {
                 Ok(Ok(s)) => {
                     if let Some(store) = store.upgrade() {
-                        store.stats.replace(s);
-                        store.notify_listeners();
+                        store.set_stats(s);
                     }
                     on_done(Ok(()));
                 }

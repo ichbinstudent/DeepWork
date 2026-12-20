@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::{BlockStatus, Capabilities, HardcoreStatus, NetStatus, Status};
+use deepwork_core::protocol::{
+    BlockStatus, Capabilities, DayStats, HardcoreStatus, NetStatus, Status,
+};
 
 use super::*;
 
@@ -173,6 +175,79 @@ fn error_updates_and_clears_across_polls() {
     store.set_status(Ok(make_status(1, false, false, vec!["a.com".into()])), true);
     assert!(store.online());
     assert_eq!(store.error(), None);
+}
+
+#[test]
+fn stats_returns_shared_rc_and_version_stays_constant() {
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-test.sock",
+    )));
+    assert_eq!(store.stats_version(), 0);
+    let s1 = store.stats();
+    let s2 = store.stats();
+    assert!(Rc::ptr_eq(&s1, &s2));
+    assert_eq!(store.stats_version(), 0);
+}
+
+#[test]
+fn set_stats_deduplicates_identical_payloads_and_increments_version_on_change() {
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-test.sock",
+    )));
+    store.set_ui_visible(true);
+
+    let tray_calls = Rc::new(Cell::new(0usize));
+    let ui_calls = Rc::new(Cell::new(0usize));
+    {
+        let c = tray_calls.clone();
+        store.subscribe(move || c.set(c.get() + 1));
+    }
+    {
+        let c = ui_calls.clone();
+        store.subscribe_ui(move || c.set(c.get() + 1));
+    }
+
+    // Identical empty Stats does not bump version, replace Rc, or notify listeners.
+    let initial = store.stats();
+    assert!(!store.set_stats(Stats::new()));
+    assert_eq!(store.stats_version(), 0);
+    assert!(Rc::ptr_eq(&initial, &store.stats()));
+    assert_eq!(tray_calls.get(), 0);
+    assert_eq!(ui_calls.get(), 0);
+
+    // Changed Stats replaces Rc, increments version, and notifies both listener sets.
+    let mut day1 = Stats::new();
+    day1.insert(
+        "2026-12-16".into(),
+        DayStats {
+            focus_seconds: 1800.0,
+            blocked_apps: 2,
+            ..Default::default()
+        },
+    );
+    assert!(store.set_stats(day1.clone()));
+    assert_eq!(store.stats_version(), 1);
+    let after_first = store.stats();
+    assert!(!Rc::ptr_eq(&initial, &after_first));
+    assert!(Rc::ptr_eq(&after_first, &store.stats()));
+    assert_eq!(tray_calls.get(), 1);
+    assert_eq!(ui_calls.get(), 1);
+
+    // Re-applying identical Stats is a no-op.
+    assert!(!store.set_stats(day1.clone()));
+    assert_eq!(store.stats_version(), 1);
+    assert!(Rc::ptr_eq(&after_first, &store.stats()));
+    assert_eq!(tray_calls.get(), 1);
+    assert_eq!(ui_calls.get(), 1);
+
+    // Further change increments version monotonically to 2.
+    let mut day2 = day1;
+    day2.get_mut("2026-12-16").unwrap().focus_seconds = 2400.0;
+    assert!(store.set_stats(day2));
+    assert_eq!(store.stats_version(), 2);
+    assert!(!Rc::ptr_eq(&after_first, &store.stats()));
+    assert_eq!(tray_calls.get(), 2);
+    assert_eq!(ui_calls.get(), 2);
 }
 
 #[cfg(unix)]
@@ -488,6 +563,96 @@ mod unix_tests {
                     Duration::from_secs(2),
                 );
                 assert!(ok_seen.borrow_mut().take().unwrap().is_ok());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn refresh_stats_then_deduplicates_unchanged_stats() {
+        let main_ctx = glib::MainContext::new();
+        main_ctx
+            .with_thread_default(|| {
+                let sock = TempSocket::new("stats-dedup");
+                let listener = UnixListener::bind(&sock.path).expect("bind socket");
+                let call_count = Arc::new(AtomicUsize::new(0));
+                let call_srv = call_count.clone();
+                std::thread::spawn(move || {
+                    while let Ok((stream, _)) = listener.accept() {
+                        let call_srv = call_srv.clone();
+                        std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                            let mut writer = stream;
+                            loop {
+                                let mut line = String::new();
+                                match reader.read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                                let n = call_srv.fetch_add(1, Ordering::SeqCst);
+                                let mut payload = Stats::new();
+                                // Calls 0 and 1 return the same Stats; call 2 returns updated Stats.
+                                let focus = if n < 2 { 900.0 } else { 1500.0 };
+                                payload.insert(
+                                    "2026-12-16".into(),
+                                    DayStats {
+                                        focus_seconds: focus,
+                                        ..Default::default()
+                                    },
+                                );
+                                let resp = Response::ok(serde_json::to_value(payload).unwrap());
+                                let mut out = serde_json::to_vec(&resp).unwrap();
+                                out.push(b'\n');
+                                if writer.write_all(&out).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let store = Rc::new(Store::with_client(Client::new(sock.path_str())));
+                store.set_ui_visible(true);
+                let ui_calls = Rc::new(Cell::new(0usize));
+                {
+                    let c = ui_calls.clone();
+                    store.subscribe_ui(move || c.set(c.get() + 1));
+                }
+
+                // First refresh: stats changed from empty -> version 1, UI notified.
+                let done = Rc::new(Cell::new(false));
+                let done_cb = done.clone();
+                store.refresh_stats_then(move |res| {
+                    assert!(res.is_ok());
+                    done_cb.set(true);
+                });
+                run_until(&main_ctx, || done.get(), Duration::from_secs(2));
+                assert_eq!(store.stats_version(), 1);
+                assert_eq!(ui_calls.get(), 1);
+                let first_rc = store.stats();
+
+                // Second refresh: identical stats -> version stays 1, Rc unchanged, UI not notified, on_done still called.
+                done.set(false);
+                let done_cb = done.clone();
+                store.refresh_stats_then(move |res| {
+                    assert!(res.is_ok());
+                    done_cb.set(true);
+                });
+                run_until(&main_ctx, || done.get(), Duration::from_secs(2));
+                assert_eq!(store.stats_version(), 1);
+                assert_eq!(ui_calls.get(), 1);
+                assert!(Rc::ptr_eq(&first_rc, &store.stats()));
+
+                // Third refresh: updated stats -> version increments to 2, UI notified.
+                done.set(false);
+                let done_cb = done.clone();
+                store.refresh_stats_then(move |res| {
+                    assert!(res.is_ok());
+                    done_cb.set(true);
+                });
+                run_until(&main_ctx, || done.get(), Duration::from_secs(2));
+                assert_eq!(store.stats_version(), 2);
+                assert_eq!(ui_calls.get(), 2);
+                assert!(!Rc::ptr_eq(&first_rc, &store.stats()));
             })
             .unwrap();
     }
