@@ -309,6 +309,11 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             "orientation",
             Some(&gtk::Orientation::Vertical.to_value()),
         );
+        ctx.compact.add_setter(
+            row,
+            "orientation",
+            Some(&gtk::Orientation::Vertical.to_value()),
+        );
     }
     content.append(&tiles);
 
@@ -320,6 +325,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     chart_card.add_css_class("chart-card");
     let chart_heading = a11y::heading_label("Focus time, last 14 days", 2, "heading");
     chart_heading.set_xalign(0.0);
+    chart_heading.set_wrap(true);
+    chart_heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     a11y::label_container(&chart_card, gtk::AccessibleRole::Group, &chart_heading);
     a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
     chart_card.append(&chart_heading);
@@ -331,8 +338,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .build();
     table_list.add_css_class("boxed-list");
     a11y::set_label(&table_list, "Daily focus time, last 14 days");
-    let table_expander = gtk::Expander::builder()
+    let table_expander_label = gtk::Label::builder()
         .label("Daily focus data (14 days)")
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
+    let table_expander = gtk::Expander::builder()
+        .label_widget(&table_expander_label)
         .expanded(false)
         .child(&table_list)
         .build();

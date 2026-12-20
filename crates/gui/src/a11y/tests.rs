@@ -15,12 +15,15 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert!(tile.has_css_class("stat-tile"));
         assert!(value.has_css_class("stat-value"));
         assert!(value.wraps());
+        assert_eq!(value.wrap_mode(), gtk::pango::WrapMode::WordChar);
         let first = tile
             .first_child()
             .and_downcast::<gtk::Label>()
             .expect("stat tile label child");
         assert_eq!(first.label().as_str(), "FOCUSED TODAY");
         assert!(first.has_css_class("stat-label"));
+        assert!(first.wraps());
+        assert_eq!(first.wrap_mode(), gtk::pango::WrapMode::WordChar);
 
         // stat_tile_with_subtitle
         let (sub_tile, sub_value) = stat_tile_with_subtitle("DAY STREAK", "10m+ daily focus");
@@ -34,6 +37,7 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(last.label().as_str(), "10m+ daily focus");
         assert!(last.has_css_class("caption"));
         assert!(last.has_css_class("muted-text"));
+        assert_eq!(last.wrap_mode(), gtk::pango::WrapMode::WordChar);
 
         // label_container
         let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
