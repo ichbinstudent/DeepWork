@@ -472,8 +472,10 @@ fn import_sites(ed: &Rc<Editor>) {
                     Err(ReadImportError::Io(e)) => {
                         finish_import_guard(&ed, &cancellable);
                         ed.site_status.clear();
-                        ed.site_error
-                            .set_for(&ed.import_sites, &format!("Couldn't read the file: {e}"));
+                        ed.site_error.set_for(
+                            &ed.import_sites,
+                            &crate::util::log_and_format_file_read_error(&e),
+                        );
                     }
                 }
             });
