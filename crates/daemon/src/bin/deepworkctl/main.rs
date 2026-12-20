@@ -21,6 +21,8 @@ const USAGE: &str = "usage: deepworkctl <command>
                          start a block for <min> minutes (--yes skips Strict/Hardcore prompt)
   stop <block>           stop a block (unlocked active blocks require a cooldown;
                          Strict/Hardcore blocks can be undone within 60s)
+  break <block> <min>    take a break from an active block for <min> minutes
+  end-break <block>      end a manual break early and resume blocking
   unlock <block> [session|settings]
                          unlock a block's session (default) or settings with a
                          random-text, password, or cooldown lock
@@ -304,6 +306,20 @@ fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, u32, bool), String> {
     Ok((key, m, yes))
 }
 
+/// Parse `break` arguments: `<block> <min>`.
+fn parse_break<'a>(rest: &[&'a str]) -> Result<(&'a str, u32), String> {
+    let [key, mins] = rest else {
+        return Err("usage: deepworkctl break <block> <min>".into());
+    };
+    let m: u32 = mins
+        .parse()
+        .map_err(|_| "minutes must be a positive number".to_string())?;
+    if m == 0 {
+        return Err("minutes must be a positive number".into());
+    }
+    Ok((key, m))
+}
+
 fn confirm_strict_start(
     block: &BlockStatus,
     minutes: u32,
@@ -424,6 +440,21 @@ fn format_status_line(b: &BlockStatus, now: f64) -> String {
             format_duration(b.cooldown_unlock_at - now)
         ));
     }
+    if b.config.allowance_minutes > 0 && !b.paused {
+        if b.break_cooldown_until > now {
+            state.push_str(&format!(
+                " (break cooldown: {} left)",
+                format_duration(b.break_cooldown_until - now)
+            ));
+        } else if b.allowance_left >= 60.0 {
+            state.push_str(&format!(
+                " (break: {} left)",
+                format_duration(b.allowance_left)
+            ));
+        } else {
+            state.push_str(" (break: none left)");
+        }
+    }
     let sites = match b.config.allowed_websites() {
         Some([]) => "all sites".to_string(),
         Some(allowed) => format!("all sites but {}", allowed.len()),
@@ -485,6 +516,40 @@ fn format_start_message(
             "“{}” is already active ({remaining} left; unchanged)",
             before.config.name
         )
+    }
+}
+
+fn format_break_message(
+    before: &BlockStatus,
+    after: Option<&BlockStatus>,
+    requested_minutes: u32,
+    now: f64,
+) -> String {
+    let granted_secs = after
+        .filter(|a| a.pause_until > now)
+        .map(|a| (a.pause_until - now).max(0.0))
+        .unwrap_or(requested_minutes as f64 * 60.0);
+    let duration = format_duration(granted_secs);
+    match after {
+        Some(a) if a.config.allowance_minutes > 0 => {
+            let left = format_duration(a.allowance_left.max(0.0));
+            format!(
+                "Taking a {duration} break from “{}” ({left} left today)",
+                before.config.name
+            )
+        }
+        _ => format!("Taking a {duration} break from “{}”", before.config.name),
+    }
+}
+
+fn format_end_break_message(before: &BlockStatus, after: Option<&BlockStatus>) -> String {
+    match after {
+        Some(a) if a.config.allowance_minutes > 0 => format!(
+            "Ended break for “{}” ({} left today)",
+            before.config.name,
+            format_duration(a.allowance_left.max(0.0))
+        ),
+        _ => format!("Ended break for “{}”", before.config.name),
     }
 }
 
@@ -855,6 +920,8 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
         ["status"] | [] => cmd_status(client),
         ["start", rest @ ..] => cmd_start(client, rest),
         ["stop", key] => cmd_stop(client, key),
+        ["break", rest @ ..] => cmd_break(client, rest),
+        ["end-break", key] => cmd_end_break(client, key),
         ["unlock", key] | ["unlock", key, "session"] => {
             cmd_unlock(client, key, UnlockScope::Session)
         }
@@ -919,6 +986,53 @@ fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
 
 fn cmd_stop(client: &Client, key: &str) -> Result<(), CliExit> {
     run_cooldown_action(client, key, "stop", "Stopped", |id| client.stop_block(id))
+}
+
+fn cmd_break(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let (key, m) = parse_break(rest).map_err(CliExit::fail)?;
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    match client.take_break(&b.id, m) {
+        Ok(()) => {}
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            report_cooldown(client, &b.id, &format!("{key} {m}"), "break", &message);
+            return Err(CliExit::silent(1));
+        }
+        Err(e) => return Err(CliExit::fail(e)),
+    }
+    let after_status = client.status().map_err(CliExit::fail)?;
+    let after = after_status.blocks.iter().find(|x| x.id == b.id);
+    let t = if after_status.now > 0.0 {
+        after_status.now
+    } else {
+        now()
+    };
+    println!("{}", format_break_message(b, after, m, t));
+    Ok(())
+}
+
+fn cmd_end_break(client: &Client, key: &str) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    if !b.paused {
+        let msg = if b.on_break {
+            format!(
+                "“{}” is on a pomodoro break, not a manual break",
+                b.config.name
+            )
+        } else {
+            format!("“{}” is not on a manual break", b.config.name)
+        };
+        return Err(CliExit::fail(msg));
+    }
+    client.end_break(&b.id).map_err(CliExit::fail)?;
+    let after_status = client.status().map_err(CliExit::fail)?;
+    let after = after_status.blocks.iter().find(|x| x.id == b.id);
+    println!("{}", format_end_break_message(b, after));
+    Ok(())
 }
 
 fn cmd_unlock(client: &Client, key: &str, scope: UnlockScope) -> Result<(), CliExit> {

@@ -619,7 +619,7 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
                         format!("in {remaining} (at {})", escape_html(&at))
                     };
                     format!(
-                        "<div class=row><span class=label>Unblocks</span><span class=val>{time_text}</span></div>"
+                        "<div class=row><dt class=label>Unblocks</dt><dd class=val>{time_text}</dd></div>"
                     )
                 }
                 None => String::new(),
@@ -630,14 +630,14 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
                 ""
             };
             format!(
-                "<section class=card><div class=row><span class=label>Active block</span><span class=val>{block_name}</span></div>{time_row}</section>{break_html}"
+                "<dl class=card><div class=row><dt class=label>Active block</dt><dd class=val>{block_name}</dd></div>{time_row}</dl>{break_html}"
             )
         }
         None => String::new(),
     };
 
     let body = format!(
-        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
+        "<!doctype html><html lang=\"en\"><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
          <title>Blocked &mdash; DeepWork</title><style>\
          :root{{color-scheme:light dark}}\
          body{{font:16px/1.5 system-ui,-apple-system,sans-serif;display:grid;place-items:center;\
@@ -651,18 +651,19 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
          margin:.5em 0 1.25em;text-align:left;box-shadow:0 1px 3px rgba(0,0,0,.05)}}\
          .row{{display:flex;justify-content:space-between;gap:1em;padding:.35em 0}}\
          .row+.row{{border-top:1px solid rgba(0,0,0,.07)}}\
-         .label{{opacity:.65;font-size:.92em}}\
+         dd{{margin:0}}\
+         .label{{opacity:.72;font-size:.92em}}\
          .val{{font-weight:600;text-align:right;word-break:break-word}}\
          .quote{{opacity:.8;margin:.75em 0 0}}\
          .hint{{margin:1em 0 0;padding:.65em .9em;border-radius:10px;background:rgba(53,132,228,.12);\
-         color:#1c71d8;font-size:.93em;font-weight:500}}\
+         color:#1a5fb4;font-size:.93em;font-weight:500}}\
          @media(prefers-color-scheme:dark){{\
          body{{background:#222226;color:#eee}}\
          .host{{background:rgba(255,255,255,.09)}}\
          .card{{background:#2e2e33;border-color:rgba(255,255,255,.1)}}\
          .row+.row{{border-top-color:rgba(255,255,255,.08)}}\
          .hint{{background:rgba(98,160,234,.16);color:#99c1f1}}}}\
-         </style></head><body><main><div class=icon>&#x1F6E1;</div><h1>Blocked by DeepWork</h1>\
+         </style></head><body><main><div class=icon aria-hidden=\"true\">&#x1F6E1;</div><h1>Blocked by DeepWork</h1>\
          <div class=host>{host_display}</div>{details_html}\
          <p class=quote>Stay focused &mdash; it&rsquo;ll still be there when your block ends.</p>\
          </main></body></html>"
