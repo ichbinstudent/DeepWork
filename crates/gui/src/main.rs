@@ -11,6 +11,7 @@ mod editor;
 mod pages;
 mod platform;
 mod prefs;
+mod starters;
 mod store;
 mod theme;
 mod util;
