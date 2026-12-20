@@ -792,7 +792,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     loading_box.append(
         &gtk::Label::builder()
             .label("Loading challenge…")
-            .css_classes(["dim-label"])
+            .css_classes(["dimmed"])
             .build(),
     );
     stack.add_named(&loading_box, Some("loading"));
@@ -1573,7 +1573,7 @@ fn loading_view(label: &str) -> gtk::Widget {
     content.append(
         &gtk::Label::builder()
             .label(label)
-            .css_classes(["dim-label"])
+            .css_classes(["dimmed"])
             .build(),
     );
     content.upcast()

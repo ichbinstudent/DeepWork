@@ -1000,7 +1000,7 @@ fn open_inner(
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["caption", "dim-label"])
+        .css_classes(["caption", "dimmed"])
         .build();
     let clear = text_button("Turn Off", &["flat"]);
     clear.set_sensitive(!locked);
