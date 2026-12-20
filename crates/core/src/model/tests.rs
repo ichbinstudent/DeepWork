@@ -93,9 +93,23 @@ fn domains_are_normalized() {
         "news.ycombinator.com"
     );
     assert_eq!(normalize_domain("www.co").unwrap(), "www.co");
+    assert_eq!(
+        normalize_domain("  HTTPS://user:pass@WWW.Sub.Example.COM:8443/a?b=1#c  ").unwrap(),
+        "sub.example.com"
+    );
+    assert_eq!(
+        normalize_domain("..*.*.WWW.Example.ORG..").unwrap(),
+        "example.org"
+    );
     assert!(normalize_domain("localhost").is_err());
     assert!(normalize_domain("bad_domain.com").is_err());
     assert!(normalize_domain("1.2.3.4").is_err());
+    assert!(normalize_domain("example.123").is_err());
+    assert!(normalize_domain("-leading.example.com").is_err());
+    assert!(normalize_domain("trailing-.example.com").is_err());
+    assert!(normalize_domain("empty..label.com").is_err());
+    assert!(normalize_domain("").is_err());
+    assert!(normalize_domain(&format!("{}.com", "a".repeat(64))).is_err());
 }
 
 #[test]
@@ -1118,6 +1132,101 @@ fn warning_minutes_validation_parsing_and_serde() {
         ..old.clone()
     };
     assert!(settings_weakening(&old, &new).is_empty());
+}
+
+#[test]
+fn domain_matches_set_matches_domain_matches_semantics_exactly() {
+    let domains = [
+        "",
+        ".",
+        "..",
+        "com",
+        "example.com",
+        "sub.example.com",
+        "a.b.c.example.com",
+        "notexample.com",
+        "sub.notexample.com",
+        "Example.COM",
+        "Sub.Example.COM",
+        "sub.Example.com",
+        ".example.com",
+        "..example.com",
+        "example.com.",
+        "sub.example.com.",
+        ".example.com.",
+        "a..b.com",
+    ];
+    let rule_sets: &[&[&str]] = &[
+        &[],
+        &[""],
+        &["."],
+        &["com"],
+        &["example.com"],
+        &["sub.example.com"],
+        &["Example.COM"],
+        &[".example.com"],
+        &["example.com."],
+        &["notexample.com"],
+        &["example.com", "other.org", "a.b.c.example.com"],
+        &["", "example.com", "Example.COM"],
+    ];
+
+    for &rules in rule_sets {
+        let hash_set: HashSet<&str> = rules.iter().copied().collect();
+        let btree_set: BTreeSet<String> = rules.iter().map(|s| (*s).to_string()).collect();
+
+        for &domain in &domains {
+            let expected = rules.iter().any(|rule| domain_matches(domain, rule));
+            assert_eq!(
+                domain_matches_set(domain, &hash_set),
+                expected,
+                "HashSet<&str> mismatch for domain={domain:?}, rules={rules:?}"
+            );
+            assert_eq!(
+                domain_matches_set(domain, &btree_set),
+                expected,
+                "BTreeSet<String> mismatch for domain={domain:?}, rules={rules:?}"
+            );
+        }
+    }
+
+    // Spot-check key boundary cases directly.
+    let rules: HashSet<&str> = ["example.com"].into_iter().collect();
+    assert!(domain_matches_set("example.com", &rules));
+    assert!(domain_matches_set("a.b.example.com", &rules));
+    assert!(!domain_matches_set("notexample.com", &rules));
+    assert!(!domain_matches_set("Example.com", &rules));
+    assert!(domain_matches_set(".example.com", &rules));
+    assert!(!domain_matches_set("example.com.", &rules));
+    assert!(!domain_matches_set("", &rules));
+}
+
+#[test]
+fn effective_websites_handles_subdomain_exceptions_and_hardcore_lists() {
+    let vpn_domain = crate::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let cfg = BlockConfig {
+        lock: LockKind::Hardcore,
+        website_mode: WebsiteMode::Block,
+        websites: vec![
+            "example.com".into(),
+            "sub.example.com".into(),
+            "deep.sub.example.com".into(),
+            "notexample.com".into(),
+            format!("sub.{vpn_domain}"),
+        ],
+        lists: vec!["social".into()],
+        website_exceptions: vec!["example.com".into(), vpn_domain.into()],
+        ..Default::default()
+    };
+
+    let eff = cfg.effective_websites();
+    assert!(!eff.contains("example.com"));
+    assert!(!eff.contains("sub.example.com"));
+    assert!(!eff.contains("deep.sub.example.com"));
+    assert!(eff.contains("notexample.com"));
+    assert!(eff.contains(vpn_domain));
+    assert!(!eff.contains(&format!("sub.{vpn_domain}")));
+    assert!(eff.contains("facebook.com"));
 }
 
 #[test]

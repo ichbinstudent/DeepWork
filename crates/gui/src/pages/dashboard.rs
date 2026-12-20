@@ -109,7 +109,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         .label(live_line(b, deepwork_core::now()))
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["subtitle", "dimmed", "caption"])
+        .css_classes(["subtitle", "muted-text", "caption"])
         .build();
     let text_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -632,29 +632,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                                             .map(|list| list.iter().cloned().collect())
                                             .collect();
                                     let allowed_site_count =
-                                        (!allow_site_lists.is_empty()).then(|| {
-                                            let candidates: std::collections::BTreeSet<&str> =
-                                                allow_site_lists
-                                                    .iter()
-                                                    .flat_map(|s| s.iter().map(String::as_str))
-                                                    .collect();
-                                            candidates
-                                                .into_iter()
-                                                .filter(|site| {
-                                                    !sites.iter().any(|d| {
-                                                        deepwork_core::model::domain_matches(
-                                                            site, d,
-                                                        )
-                                                    }) && allow_site_lists.iter().all(|allow| {
-                                                        allow.iter().any(|a| {
-                                                            deepwork_core::model::domain_matches(
-                                                                site, a,
-                                                            )
-                                                        })
-                                                    })
-                                                })
-                                                .count()
-                                        });
+                                        count_allowed_sites(&sites, &allow_site_lists);
                                     let apps: std::collections::BTreeSet<String> = enforcing
                                         .iter()
                                         .flat_map(|b| b.config.effective_apps())
@@ -783,6 +761,29 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     ctx.store.subscribe_ui(update);
 
     crate::pages::page_shell(&content, &header).upcast()
+}
+
+/// Count candidate allowed websites permitted by every active allowlist and not
+/// denied by any active blocklist.
+fn count_allowed_sites(
+    sites: &std::collections::BTreeSet<String>,
+    allow_site_lists: &[std::collections::BTreeSet<String>],
+) -> Option<usize> {
+    (!allow_site_lists.is_empty()).then(|| {
+        let candidates: std::collections::BTreeSet<&str> = allow_site_lists
+            .iter()
+            .flat_map(|s| s.iter().map(String::as_str))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|site| {
+                !deepwork_core::model::domain_matches_set(site, sites)
+                    && allow_site_lists
+                        .iter()
+                        .all(|allow| deepwork_core::model::domain_matches_set(site, allow))
+            })
+            .count()
+    })
 }
 
 #[cfg(test)]

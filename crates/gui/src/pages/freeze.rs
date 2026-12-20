@@ -6,7 +6,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::{format_clock, format_duration, format_time};
 
-use crate::util::{AsyncFocusGuard, WrapToggleGroup, set_accessible_name};
+use crate::a11y;
+use crate::util::{AsyncFocusGuard, WrapToggleGroup};
 use crate::window::Ctx;
 
 const CHOICES: &[(u32, &str)] = &[
@@ -25,7 +26,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let minutes = Rc::new(Cell::new(30u32));
 
     let toggles = WrapToggleGroup::new(CHOICES);
-    set_accessible_name(&toggles.widget, "Freeze duration presets");
+    a11y::set_label(
+        toggles.widget.upcast_ref::<gtk::Widget>(),
+        "Freeze duration presets",
+    );
     toggles.set_active(Some(30));
     let custom = adw::SpinRow::with_range(1.0, 720.0, 5.0);
     custom.set_title("Minutes");

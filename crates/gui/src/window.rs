@@ -12,7 +12,7 @@ use crate::a11y;
 use crate::announce::Announcer;
 use crate::pages;
 use crate::store::Store;
-use crate::util::{AsyncFocusGuard, decorative_icon, set_accessible_name};
+use crate::util::{AsyncFocusGuard, decorative_icon};
 
 type GoTo = Box<dyn Fn(&str)>;
 pub type DiscardAction = Rc<dyn Fn()>;
@@ -630,7 +630,7 @@ fn loading_page() -> gtk::Widget {
         .build();
     let label = gtk::Label::builder()
         .label("Connecting to DeepWork service…")
-        .css_classes(["dimmed"])
+        .css_classes(["muted-text"])
         .build();
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -757,7 +757,7 @@ pub fn build(
         .menu_model(&menu)
         .primary(true)
         .build();
-    set_accessible_name(&menu_btn, "Main menu");
+    a11y::set_label(&menu_btn, "Main menu");
     let side_header = adw::HeaderBar::new();
     side_header.pack_end(&menu_btn);
     let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);

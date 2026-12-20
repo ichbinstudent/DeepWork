@@ -5,7 +5,6 @@
 //! source of truth.
 
 /// All eight block color names supported by DeepWork.
-#[cfg(test)]
 pub const BLOCK_COLOR_NAMES: [&str; 8] = [
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
 ];
@@ -17,11 +16,14 @@ pub const GRIDLINE_ALPHA: f64 = 0.45;
 pub const BASELINE_ALPHA: f64 = 0.48;
 pub const RING_TRACK_ALPHA: f64 = 0.48;
 pub const CELL_BORDER_ALPHA: f64 = 0.48;
+pub const FILLED_CELL_STROKE_ALPHA: f64 = 0.85;
 pub const BAR_HIGHLIGHT_BORDER_ALPHA: f64 = 0.85;
 pub const PREVIEW_BORDER_ALPHA: f64 = 0.85;
 pub const ERASE_BORDER_ALPHA: f64 = 0.65;
 pub const CAIRO_LABEL_ALPHA: f64 = 0.62;
 pub const CAIRO_LABEL_HIGHLIGHT_ALPHA: f64 = 0.90;
+pub const FOCUS_RING_ALPHA: f64 = 0.95;
+pub const FOCUS_RING_WIDTH: f64 = 2.0;
 
 /// CSS mixing percentages mirrored in `resources/style.css`.
 #[cfg(test)]
@@ -85,6 +87,19 @@ pub fn block_color_hex(name: &str, dark: bool) -> &'static str {
             _ => "#246fd1",
         }
     }
+}
+
+/// Generate theme-aware CSS rules for the eight `.dot.<color>` swatches from
+/// `block_color_hex` so CSS dots and color-picker radios match `Ring` colors.
+pub fn dot_stylesheet(dark: bool) -> String {
+    let mut css = String::new();
+    for name in BLOCK_COLOR_NAMES {
+        css.push_str(&format!(
+            ".dot.{name} {{ background: {}; }}\n",
+            block_color_hex(name, dark)
+        ));
+    }
+    css
 }
 
 #[cfg(test)]
@@ -382,6 +397,15 @@ mod tests {
                 MIN_GRAPHIC_CONTRAST,
             );
 
+            // Filled schedule cell inner border and locked-cell diagonal hatching against accent fill
+            let filled_stroke = blend(t.fg_rgb, FILLED_CELL_STROKE_ALPHA, t.accent_bg);
+            let filled_stroke_ratio = contrast_ratio(filled_stroke, t.accent_bg);
+            assert_min_contrast(
+                &format!("{} filled schedule cell stroke vs accent fill", t.name),
+                filled_stroke_ratio,
+                MIN_GRAPHIC_CONTRAST,
+            );
+
             // Ring track on card, hero.active, and hero.frozen
             for (surface_name, surface) in [
                 ("card", t.card_bg),
@@ -418,6 +442,31 @@ mod tests {
     }
 
     #[test]
+    fn focus_ring_meets_non_text_contrast() {
+        const {
+            assert!(
+                FOCUS_RING_WIDTH >= 2.0,
+                "focus ring width must be at least 2px (WCAG 2.2 SC 2.4.13)"
+            );
+        }
+        for t in ThemeTokens::all_themes() {
+            for (surface_name, surface) in [
+                ("card", t.card_bg),
+                ("hero.active", t.hero_active_bg()),
+                ("hero.frozen", t.hero_frozen_bg()),
+            ] {
+                let ring = blend(t.fg_rgb, FOCUS_RING_ALPHA, surface);
+                let ratio = contrast_ratio(ring, surface);
+                assert_min_contrast(
+                    &format!("{} focus ring on {}", t.name, surface_name),
+                    ratio,
+                    MIN_GRAPHIC_CONTRAST,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stylesheet_uses_accessible_contrast_rules() {
         let css = include_str!("../resources/style.css");
         assert!(
@@ -437,5 +486,79 @@ mod tests {
                 && css.contains("inset 0 0 0 4px var(--card-bg-color)"),
             ".color-choice:checked must draw a high-contrast outer ring with a card-colored gap"
         );
+        for name in BLOCK_COLOR_NAMES {
+            assert!(
+                !css.contains(&format!(".dot.{name}")),
+                "style.css must not hardcode .dot.{name}; use theme::dot_stylesheet instead"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_stylesheet_matches_block_color_hex() {
+        for dark in [false, true] {
+            let css = dot_stylesheet(dark);
+            for name in BLOCK_COLOR_NAMES {
+                let expected = format!(
+                    ".dot.{name} {{ background: {}; }}",
+                    block_color_hex(name, dark)
+                );
+                assert!(
+                    css.contains(&expected),
+                    "dot_stylesheet(dark={dark}) missing rule: {expected}"
+                );
+            }
+        }
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read gui src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_gtk_label_uses_dim_label() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
+        assert!(!files.is_empty(), "expected GUI source files");
+
+        for path in files {
+            if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read gui source");
+            let lines: Vec<&str> = content.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("#[cfg(test)]") {
+                    break;
+                }
+                let class = if line.contains("\"dim-label\"") {
+                    "dim-label"
+                } else if line.contains("\"dimmed\"") {
+                    "dimmed"
+                } else {
+                    continue;
+                };
+                let start = idx.saturating_sub(8);
+                let context = lines[start..=idx].join("\n");
+                let is_decorative_presentation_image = context.contains("gtk::Image::builder()")
+                    && context.contains("AccessibleRole::Presentation")
+                    && !context.contains("gtk::Label");
+                assert!(
+                    is_decorative_presentation_image,
+                    "{}:{} applies \"{class}\" outside a decorative Presentation gtk::Image; use \"muted-text\" on labels instead",
+                    path.display(),
+                    idx + 1
+                );
+            }
+        }
     }
 }
