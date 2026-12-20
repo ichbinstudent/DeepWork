@@ -56,13 +56,13 @@ while ((${#queue[@]})); do
         queue+=("$src")
     done
 done
-echo "DLLs: $(ls "$out"/*.dll | wc -l)"
+echo "DLLs: $(find "$out" -maxdepth 1 -name '*.dll' | wc -l)"
 lap "DLLs"
 set -x
 
 # Icons: Adwaita for the interface, hicolor for the app's own icon.
 mkdir -p "$out/share/icons/hicolor/scalable/apps"
-cp -r "$prefix/share/icons/Adwaita" "$out/share/icons/"
+cp -R "$prefix/share/icons/Adwaita" "$out/share/icons/"
 cp "$prefix/share/icons/hicolor/index.theme" "$out/share/icons/hicolor/"
 cp assets/icon.svg "$out/share/icons/hicolor/scalable/apps/io.github.ichbinstudent.DeepWork.svg"
 gtk4-update-icon-cache -q -t -f "$out/share/icons/Adwaita" || echo "no icon cache"
@@ -108,7 +108,7 @@ pacman -Qi $pkgs 2>/dev/null | awk '
 for pkg in $pkgs; do
     name=${pkg#"${MINGW_PACKAGE_PREFIX}-"}
     if [ -d "$prefix/share/licenses/$name" ]; then
-        cp -r "$prefix/share/licenses/$name" "$notices/$name"
+        cp -R "$prefix/share/licenses/$name" "$notices/$name"
     fi
 done
 echo "Notices for $(echo "$pkgs" | wc -l) MSYS2 packages"

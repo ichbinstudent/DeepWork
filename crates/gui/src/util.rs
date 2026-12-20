@@ -538,6 +538,22 @@ pub fn live_line(b: &BlockStatus, now: f64) -> String {
     if let Some((false, left)) = b.pomodoro {
         s.push_str(&format!(" · break in {}", format_clock(left)));
     }
+    if b.undo_grace_until > now {
+        s.push_str(&format!(
+            " · undo for {}",
+            format_clock(b.undo_grace_until - now)
+        ));
+    } else if b.cooldown_claim_until > now {
+        s.push_str(&format!(
+            " · confirm unlock within {}",
+            format_clock(b.cooldown_claim_until - now)
+        ));
+    } else if b.cooldown_unlock_at > now {
+        s.push_str(&format!(
+            " · cooldown {}",
+            format_clock(b.cooldown_unlock_at - now)
+        ));
+    }
     s
 }
 
@@ -601,16 +617,6 @@ pub fn decorative_icon(icon_name: &str) -> gtk::Image {
         .icon_name(icon_name)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build()
-}
-
-#[allow(dead_code)]
-pub fn status_icon(icon_name: &str, label: &str) -> gtk::Image {
-    let img = gtk::Image::builder()
-        .icon_name(icon_name)
-        .tooltip_text(label)
-        .build();
-    set_accessible_name(&img, label);
-    img
 }
 
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {

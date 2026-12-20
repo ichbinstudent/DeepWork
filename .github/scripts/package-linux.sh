@@ -31,7 +31,7 @@ bin="$work/stripped"
 # Tarball with the install script.
 mkdir -p "$work/$name/bin" "$work/$name/assets"
 cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$work/$name/bin/"
-cp -r data "$work/$name/"
+cp -R data "$work/$name/"
 cp assets/icon.svg "$work/$name/assets/"
 cp install.sh uninstall.sh README.md LICENSE "$work/THIRD-PARTY-NOTICES.txt" "$work/$name/"
 tar -C "$work" -czf "$out/$name.tar.gz" "$name"
@@ -65,7 +65,8 @@ COPYRIGHT
 when=$(git log -1 --format=%ct 2>/dev/null || date +%s)
 mkdir -p "$stage/man"
 for m in packaging/linux/man/*; do
-    gzip -9n <"$m" >"$stage/man/$(basename "$m").gz"
+    man_name=$(basename "$m")
+    gzip -9n <"$m" >"$stage/man/$man_name.gz"
 done
 # The packages' changelogs (Debian and RPM), written by nfpm.
 cat >"$stage/changelog.yml" <<CHANGELOG

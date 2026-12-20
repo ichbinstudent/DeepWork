@@ -392,6 +392,12 @@ impl Client {
             scope,
         })
     }
+    pub fn request_cooldown_unlock(&self, id: &str) -> Result<f64> {
+        self.call(&Request::RequestCooldownUnlock { id: id.into() })
+    }
+    pub fn cancel_cooldown_unlock(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::CancelCooldownUnlock { id: id.into() })
+    }
     pub fn take_break(&self, id: &str, minutes: u32) -> Result<()> {
         self.call_unit(&Request::TakeBreak {
             id: id.into(),

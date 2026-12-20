@@ -268,7 +268,7 @@ jobs:
           sed -i 's/^          //' notes.md
           cat notes.md
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS
+        run: cd dist && sha256sum -- * > SHA256SUMS
       # Signed build provenance (Sigstore), checkable with `gh attestation
       # verify`. Free for public repositories only.
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
@@ -280,6 +280,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Tags like v0.2.0-rc.1 are release candidates.
-          pre=$([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease || true)
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" $pre \
+          pre=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            pre=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" "${pre[@]}" \
             --draft --title "DeepWork ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes
