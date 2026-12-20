@@ -15,6 +15,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Arch ships current GTK 4 and libadwaita (>= 1.7), which Ubuntu runners don't yet.
     container: archlinux:latest
     steps:
@@ -44,6 +45,7 @@ jobs:
   # system (Debian 13), checked with lintian and the desktop validators.
   linux-packages:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container: debian:trixie
     steps:
       - name: Install dependencies
@@ -93,6 +95,7 @@ jobs:
   # Install, use, update and remove each package on a clean system.
   linux-package-test:
     needs: linux-packages
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -131,6 +134,7 @@ jobs:
   linux-newest:
     needs: linux-packages
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     container: archlinux:latest
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -147,6 +151,7 @@ jobs:
   # Security advisories, licenses and sources of all dependencies.
   dependencies:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
@@ -158,6 +163,7 @@ jobs:
 
   # The service and core on the other platforms (no GUI there yet).
   portable:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -199,6 +205,7 @@ jobs:
   # the installer, then an end-to-end test of it: install, block, check,
   # update, uninstall, with screenshots.
   windows-app:
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
