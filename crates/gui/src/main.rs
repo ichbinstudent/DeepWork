@@ -6,6 +6,7 @@
 mod a11y;
 mod announce;
 mod apps;
+mod backup;
 mod dialogs;
 mod editor;
 mod pages;
