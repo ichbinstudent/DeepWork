@@ -5,15 +5,107 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, MAX_WEBSITES, WebsiteMode};
-use deepwork_core::protocol::Capabilities;
+use deepwork_core::protocol::{Capabilities, WebsiteAllowlistCoverage};
 use gtk::{gio, glib};
 
 use super::Editor;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    decorative_icon, icon_button_labeled, plural, rebuild_listbox, set_control_name, set_row_key,
+    decorative_gicon, decorative_icon, icon_button_labeled, plural, rebuild_listbox,
+    set_control_name, set_row_key,
 };
+
+fn platform_label(caps: &Capabilities) -> &str {
+    if caps.os.is_empty() {
+        "this system"
+    } else {
+        caps.os.as_str()
+    }
+}
+
+fn website_group_description(mode: WebsiteMode, caps: &Capabilities) -> String {
+    let os = platform_label(caps);
+    match mode {
+        WebsiteMode::Block => "Blocked in every browser. Subdomains are included.".to_string(),
+        WebsiteMode::Allow => match caps.website_allowlist_coverage() {
+            WebsiteAllowlistCoverage::Full => {
+                "Every other website is blocked while the block is on. Subdomains are included; \
+                 websites of filter lists stay blocked."
+                    .to_string()
+            }
+            WebsiteAllowlistCoverage::BrowserOnly => {
+                match (caps.chromium_policies, caps.firefox_policies) {
+                    (true, true) => format!(
+                        "Every other website is blocked in Chrome, Edge, Brave, Chromium, and \
+                         Firefox while the block is on. Subdomains are included; websites of \
+                         filter lists stay blocked. System-wide HTTPS filtering isn't available \
+                         on {os}, so unmanaged browsers and other apps can bypass this allowlist. \
+                         Restart already-open Firefox windows for policy changes to take effect."
+                    ),
+                    (false, true) => format!(
+                        "Every other website is blocked in Firefox only while the block is on. \
+                         Subdomains are included; websites of filter lists stay blocked. \
+                         System-wide HTTPS filtering and Chromium policies aren't available on \
+                         {os}, so Chrome, Edge, Brave, Safari, other unmanaged browsers, and \
+                         other apps can bypass this allowlist. Restart already-open Firefox \
+                         windows for policy changes to take effect."
+                    ),
+                    (true, false) => format!(
+                        "Every other website is blocked in Chrome, Edge, Brave, and Chromium \
+                         while the block is on. Subdomains are included; websites of filter lists \
+                         stay blocked. System-wide HTTPS filtering isn't available on {os}, so \
+                         Firefox, other unmanaged browsers, and other apps can bypass this \
+                         allowlist."
+                    ),
+                    (false, false) => format!(
+                        "Every other website is blocked in supported browsers while the block is \
+                         on. Subdomains are included; websites of filter lists stay blocked. \
+                         System-wide HTTPS filtering isn't available on {os}, so unmanaged \
+                         browsers and other apps can bypass this allowlist. Restart already-open \
+                         Firefox windows for policy changes to take effect."
+                    ),
+                }
+            }
+            WebsiteAllowlistCoverage::None => format!(
+                "Blocking all websites except these isn't available on {os} yet. \
+                 Websites of filter lists are still blocked."
+            ),
+        },
+    }
+}
+
+fn allow_only_subtitle(caps: &Capabilities) -> String {
+    let os = platform_label(caps);
+    match caps.website_allowlist_coverage() {
+        WebsiteAllowlistCoverage::Full => {
+            "Only the websites on the list may be reached".to_string()
+        }
+        WebsiteAllowlistCoverage::BrowserOnly => {
+            match (caps.chromium_policies, caps.firefox_policies) {
+                (true, true) => format!(
+                    "Applies to Chrome, Edge, Brave, Chromium, and Firefox on {os} — unmanaged \
+                     browsers aren't filtered and already-open Firefox windows must restart"
+                ),
+                (false, true) => format!(
+                    "Applies to Firefox only on {os} — Chrome, Safari, and other unmanaged \
+                     browsers aren't filtered, and already-open Firefox windows must restart"
+                ),
+                (true, false) => format!(
+                    "Applies to Chromium-based browsers only on {os} — Firefox and other \
+                     unmanaged browsers aren't filtered"
+                ),
+                (false, false) => format!(
+                    "Applies to supported browsers only on {os} — unmanaged browsers aren't \
+                     filtered and already-open Firefox windows must restart"
+                ),
+            }
+        }
+        WebsiteAllowlistCoverage::None => {
+            format!("Isn't available on {os} yet — turn off to block specific websites instead")
+        }
+    }
+}
 
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
@@ -37,38 +129,10 @@ fn render_sites(ed: &Rc<Editor>) {
         )
     };
     let caps = ed.ctx.store.capabilities();
-    let (title, description, add_title) = match mode {
-        WebsiteMode::Block => (
-            "Websites",
-            "Blocked in every browser. Subdomains are included.".to_string(),
-            "Add website, e.g. reddit.com",
-        ),
-        WebsiteMode::Allow if caps.website_allowlist && caps.https_filter => (
-            "Allowed websites",
-            "Every other website is blocked while the block is on. Subdomains are included; \
-             websites of filter lists stay blocked."
-                .to_string(),
-            "Allow website, e.g. docs.rs",
-        ),
-        WebsiteMode::Allow if caps.website_allowlist => (
-            "Allowed websites",
-            format!(
-                "Every other website is blocked in supported browsers while the block is on. \
-                 Subdomains are included; websites of filter lists stay blocked. System-wide \
-                 HTTPS filtering isn't available on {}, so other apps aren't filtered.",
-                caps.os
-            ),
-            "Allow website, e.g. docs.rs",
-        ),
-        WebsiteMode::Allow => (
-            "Allowed websites",
-            format!(
-                "Blocking all websites except these isn't available on {} yet. \
-                 Websites of filter lists are still blocked.",
-                caps.os
-            ),
-            "Allow website, e.g. docs.rs",
-        ),
+    let description = website_group_description(mode, &caps);
+    let (title, add_title) = match mode {
+        WebsiteMode::Block => ("Websites", "Add website, e.g. reddit.com"),
+        WebsiteMode::Allow => ("Allowed websites", "Allow website, e.g. docs.rs"),
     };
     if ed.sites_group.is_sensitive() {
         ed.sites_group.set_description(Some(&description));
@@ -326,12 +390,11 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
                 if name != *rule {
                     row.set_subtitle(&glib::markup_escape_text(rule));
                 }
-                let img = match icon {
-                    Some(i) => gtk::Image::from_gicon(&i),
-                    None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-                };
-                img.set_pixel_size(24);
-                row.add_prefix(&img);
+                row.add_prefix(&decorative_gicon(
+                    icon.as_ref(),
+                    "application-x-executable-symbolic",
+                    24,
+                ));
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
                     "Remove",
@@ -433,20 +496,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     };
     let allow_only = adw::SwitchRow::builder()
         .title("Block all websites except these")
-        .subtitle(if caps.website_allowlist && caps.https_filter {
-            "Only the websites on the list may be reached".to_string()
-        } else if caps.website_allowlist {
-            format!(
-                "Only the websites on the list may be reached in supported browsers \
-                 (system-wide HTTPS filtering isn't available on {})",
-                caps.os
-            )
-        } else {
-            format!(
-                "Isn't available on {} yet — turn off to block specific websites instead",
-                caps.os
-            )
-        })
+        .subtitle(allow_only_subtitle(caps))
         .active(mode == WebsiteMode::Allow)
         .sensitive(!locked && (caps.website_allowlist || mode == WebsiteMode::Allow))
         .visible(caps.website_allowlist || mode == WebsiteMode::Allow)
@@ -601,3 +651,6 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     ed.apps_group.add(&ed.apps);
     render_apps(ed);
 }
+
+#[cfg(test)]
+mod tests;

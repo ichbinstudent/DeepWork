@@ -136,13 +136,16 @@ fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
 
     // First write populates registry and returns true.
     assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
-    // Repeated write with identical domains is skipped and returns false.
+    // Repeated write with identical domains and unmodified live registry is skipped and returns false.
+    assert!(!s.write(&domains(&["reddit.com"]), None).unwrap());
+
+    // External modification of URLBlocklist is detected and healed on the next write.
     let key = Key::open(hkcu, &chrome, true).unwrap();
     key.write_list("URLBlocklist", &["sentinel.example".into()])
         .unwrap();
+    assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
+    assert_eq!(key.read_list("URLBlocklist").unwrap(), ["reddit.com"]);
     assert!(!s.write(&domains(&["reddit.com"]), None).unwrap());
-    // Sentinel remains untouched because cached values matched and write was skipped.
-    assert_eq!(key.read_list("URLBlocklist").unwrap(), ["sentinel.example"]);
 
     // Changing domains writes the updated list and returns true.
     assert!(s.write(&domains(&["youtube.com"]), None).unwrap());
@@ -159,6 +162,100 @@ fn registry_policies_skip_unchanged_writes_and_restore_cleanly() {
     assert!(s.write(&domains(&["reddit.com"]), None).unwrap());
     assert!(s.write(&[], None).unwrap());
 
+    // SAFETY: valid path.
+    unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn registry_policies_detect_and_heal_live_tampering() {
+    let root = format!(r"Software\DeepWorkHealTest{}", std::process::id());
+    let dir = std::env::temp_dir().join(format!("deepwork-reg-heal-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let hkcu = Hive::User.hkey();
+    let chrome = format!(r"{root}\Google\Chrome");
+
+    let s = store(&root, &dir);
+    let denied = domains(&["bad.example.com"]);
+    let allowed = domains(&["example.com"]);
+
+    // Initial allowlist apply writes all four policy values.
+    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    // Idle tick with matching live registry does nothing (no RefreshPolicyEx).
+    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+
+    // 1. Tamper with DnsOverHttpsMode -> healed.
+    {
+        let key = Key::open(hkcu, &chrome, true).unwrap();
+        key.set_sz("DnsOverHttpsMode", "automatic").unwrap();
+    }
+    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    {
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
+    }
+    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+
+    // 2. Delete BuiltInDnsClientEnabled -> healed.
+    {
+        let key = Key::open(hkcu, &chrome, true).unwrap();
+        key.delete_value("BuiltInDnsClientEnabled");
+    }
+    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    {
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
+    }
+    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+
+    // 3. Delete URLBlocklist subkey -> healed via PolicyStore::apply.
+    {
+        let key = Key::open(hkcu, &chrome, true).unwrap();
+        key.delete_tree("URLBlocklist");
+    }
+    s.apply(&denied, Some(&allowed)).unwrap();
+    {
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(
+            key.read_list("URLBlocklist").unwrap(),
+            ["*", "bad.example.com"]
+        );
+    }
+    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+
+    // 4. Alter URLAllowlist -> healed.
+    {
+        let key = Key::open(hkcu, &chrome, true).unwrap();
+        key.write_list("URLAllowlist", &["*".into()]).unwrap();
+    }
+    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    {
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
+    }
+    assert!(!s.write(&denied, Some(&allowed)).unwrap());
+
+    // 5. Delete the entire browser policy key -> recreated and healed.
+    // SAFETY: valid path under HKCU test root.
+    unsafe { RegDeleteTreeW(hkcu, wide(&chrome).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&chrome).as_ptr(), KEY_WOW64_64KEY, 0) };
+    assert!(s.write(&denied, Some(&allowed)).unwrap());
+    {
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
+        assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
+        assert_eq!(
+            key.read_list("URLBlocklist").unwrap(),
+            ["*", "bad.example.com"]
+        );
+        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["example.com"]);
+    }
+
+    // Restore cleans up everything.
+    assert!(s.write(&[], None).unwrap());
+    assert!(!s.backup.exists());
     // SAFETY: valid path.
     unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
     unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };

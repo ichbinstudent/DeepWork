@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_SECONDS, ExitCooldownAction, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS,
-    MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES,
-    WebsiteMode, hash_password, pin_zone, random_text, schedule_minutes, settings_weakening,
-    system_zone, today_key, today_key_in, validate_config_at, validate_settings, verify_password,
-    weakening_reasons, zones_differ,
+    EXIT_COOLDOWN_SECONDS, ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind,
+    MAX_HARDCORE_SECONDS, MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope,
+    WEEK_MINUTES, WebsiteMode, domain_matches_set, hash_password, pin_zone, random_text,
+    schedule_minutes, settings_weakening, system_zone, today_key, today_key_in, validate_config_at,
+    validate_settings, verify_password, weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -721,11 +721,11 @@ impl Daemon {
             plan.allowed_priority = candidates
                 .into_iter()
                 .filter(|site| {
-                    !set_matches_domain(&plan.domains, site)
+                    !domain_matches_set(site, &plan.domains)
                         && plan
                             .allow_domains
                             .iter()
-                            .all(|allow| set_matches_domain(allow, site))
+                            .all(|allow| domain_matches_set(site, allow))
                 })
                 .collect();
             if !self.p.lock_order.is_empty() {
@@ -1566,6 +1566,16 @@ impl Daemon {
         Ok(id)
     }
 
+    fn check_not_frozen(&self, now: f64) -> R<()> {
+        if self.p.frozen_until > now {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Blocks can't be changed during a freeze",
+            ));
+        }
+        Ok(())
+    }
+
     fn update(
         &mut self,
         id: &str,
@@ -1573,6 +1583,7 @@ impl Daemon {
         password_hash: Option<String>,
         now: f64,
     ) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let new = validate_config_at(config, now).map_err(|e| e.0)?;
         self.check_total_websites(Some(id), new.websites.len() + new.website_exceptions.len())?;
@@ -1778,6 +1789,7 @@ impl Daemon {
     }
 
     fn delete(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.settings_locked(now, &boot) {
@@ -1848,6 +1860,7 @@ impl Daemon {
     }
 
     fn stop(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.session_locked(now, &boot) {
@@ -1921,6 +1934,7 @@ impl Daemon {
     }
 
     fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked_for(scope, now, &boot) {
@@ -2027,6 +2041,9 @@ impl Daemon {
         now: f64,
     ) -> UnlockStep {
         self.follow_zone(now);
+        if let Err(e) = self.check_not_frozen(now) {
+            return UnlockStep::Done(wrap::<()>(Err(e)));
+        }
         let boot = self.boot_id.clone();
         let challenge = self.challenges.get(id).cloned();
         let b = match self.block_mut(id) {
@@ -2195,6 +2212,7 @@ impl Daemon {
     }
 
     fn request_cooldown_unlock(&mut self, id: &str, now: f64) -> R<f64> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked(now, &boot) {
@@ -2256,6 +2274,7 @@ impl Daemon {
         scope: UnlockScope,
         now: f64,
     ) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked_for(scope, now, &boot) {
@@ -2304,6 +2323,7 @@ impl Daemon {
     }
 
     fn take_break(&mut self, id: &str, minutes: u32, now: f64) -> R<f64> {
+        self.check_not_frozen(now)?;
         let b = self.block_mut(id)?;
         if b.config.allowance_minutes == 0 {
             return Err("This block has no break allowance".into());
@@ -2444,37 +2464,35 @@ fn break_resume_time(b: &Block, now: f64) -> Option<f64> {
     }
 }
 
-/// Whether `set` contains `domain` or any parent domain of `domain`.
-fn set_matches_domain(set: &BTreeSet<String>, domain: &str) -> bool {
-    let mut s = domain;
-    loop {
-        if set.contains(s) {
-            return true;
-        }
-        match s.find('.') {
-            Some(i) => s = &s[i + 1..],
-            None => return false,
-        }
-    }
-}
-
 /// Iterate a block's effective denied websites without allocating an
-/// intermediate `BTreeSet<String>` in the common case (no exceptions).
+/// intermediate `BTreeSet<String>`.
 fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
-    if cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty() {
-        for w in cfg.effective_websites() {
-            f(w.as_str());
-        }
-        return;
-    }
+    let exceptions: Option<HashSet<&str>> = (cfg.website_mode == WebsiteMode::Block
+        && !cfg.website_exceptions.is_empty())
+    .then(|| cfg.website_exceptions.iter().map(String::as_str).collect());
+    let excluded = |w: &str| {
+        exceptions
+            .as_ref()
+            .is_some_and(|ex| domain_matches_set(w, ex))
+    };
     if cfg.website_mode == WebsiteMode::Block {
         for w in &cfg.websites {
-            f(w.as_str());
+            if !excluded(w.as_str()) {
+                f(w.as_str());
+            }
         }
     }
     for l in cfg.effective_lists() {
-        for &w in l.websites {
-            f(w);
+        if cfg.lock == LockKind::Hardcore && l.id == HARDCORE_LIST {
+            for &w in l.websites {
+                f(w);
+            }
+        } else {
+            for &w in l.websites {
+                if !excluded(w) {
+                    f(w);
+                }
+            }
         }
     }
 }

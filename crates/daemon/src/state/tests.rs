@@ -4295,6 +4295,207 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
 }
 
 #[test]
+fn freeze_blocks_mutations_and_allows_safe_requests() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        allowance_minutes: 10,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    // Start a break before the freeze so we can verify EndBreak is still allowed during freeze.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+
+    // Freeze for 10 minutes.
+    assert!(d.handle(Request::Freeze { minutes: 10 }, T + 2.0).ok);
+
+    let now = T + 3.0;
+    // All mutating block commands must be rejected with ErrorCode::Locked during a freeze.
+    let upd = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: BlockConfig {
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                ..cfg.clone()
+            },
+            password: None,
+        },
+        now,
+    );
+    assert!(!upd.ok);
+    assert_eq!(upd.error_code, Some(ErrorCode::Locked));
+
+    let del = d.handle(Request::DeleteBlock { id: id.clone() }, now);
+    assert!(!del.ok);
+    assert_eq!(del.error_code, Some(ErrorCode::Locked));
+
+    let stop = d.handle(Request::StopBlock { id: id.clone() }, now);
+    assert!(!stop.ok);
+    assert_eq!(stop.error_code, Some(ErrorCode::Locked));
+
+    let chal = d.handle(
+        Request::UnlockChallenge {
+            id: id.clone(),
+            scope: UnlockScope::Session,
+        },
+        now,
+    );
+    assert!(!chal.ok);
+    assert_eq!(chal.error_code, Some(ErrorCode::Locked));
+
+    let unlock = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: "anything".into(),
+            scope: UnlockScope::Session,
+        },
+        now,
+    );
+    assert!(!unlock.ok);
+    assert_eq!(unlock.error_code, Some(ErrorCode::Locked));
+
+    let cooldown_unlock = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, now);
+    assert!(!cooldown_unlock.ok);
+    assert_eq!(cooldown_unlock.error_code, Some(ErrorCode::Locked));
+    assert!(
+        cooldown_unlock
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("freeze")),
+        "unexpected error: {:?}",
+        cooldown_unlock.error
+    );
+
+    // Safe / read-only / tightening requests continue to work during a freeze.
+    assert!(d.handle(Request::Ping, now).ok);
+    assert!(
+        d.handle(
+            Request::Status {
+                known_config_version: None
+            },
+            now
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Events { since: 0 }, now).ok);
+    assert!(d.handle(Request::Stats { days: 7 }, now).ok);
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, now).ok);
+
+    // TakeBreak must still be rejected while frozen (now that the block is no longer paused).
+    let brk = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 2,
+        },
+        now + 1.0,
+    );
+    assert!(!brk.ok);
+    assert_eq!(brk.error_code, Some(ErrorCode::Locked));
+
+    // CreateBlock, StartBlock, and extending Freeze remain allowed.
+    let created = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Extra".into(),
+                websites: vec!["example.com".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        now + 1.0,
+    );
+    assert!(created.ok);
+    let extra_id = created.data.as_str().unwrap().to_string();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: extra_id.clone(),
+                minutes: 5,
+            },
+            now + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Freeze { minutes: 15 }, now + 1.0).ok);
+
+    // Once the freeze expires, mutations succeed again.
+    let after = now + 1.0 + 16.0 * 60.0;
+    assert!(
+        d.handle(
+            Request::StopBlock {
+                id: extra_id.clone(),
+            },
+            after,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::DeleteBlock { id: extra_id }, after).ok);
+}
+
+#[test]
+fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
+    let (pw, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&pw));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Phase 1 begins before the freeze.
+    let hash = match d.begin_unlock(&id, &pw, UnlockScope::Session, T + 1.0) {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+
+    // A freeze starts while off-lock PBKDF2 verification is running.
+    assert!(d.handle(Request::Freeze { minutes: 5 }, T + 2.0).ok);
+
+    // Phase 3 must reject the unlock with ErrorCode::Locked and clear `verifying`.
+    let resp = d.finish_password_unlock(&id, &hash, true, UnlockScope::Session, T + 3.0);
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+    assert!(!d.verifying.contains(&id));
+    assert!(d.p.blocks[0].locked(T + 3.0, "boot-1"));
+
+    // A fresh begin_unlock during the freeze is also rejected immediately.
+    match d.begin_unlock(&id, &pw, UnlockScope::Session, T + 4.0) {
+        UnlockStep::Done(r) => {
+            assert!(!r.ok);
+            assert_eq!(r.error_code, Some(ErrorCode::Locked));
+        }
+        UnlockStep::VerifyPassword { .. } => panic!("begin_unlock should reject during freeze"),
+    }
+}
+
+#[test]
 fn failed_password_guess_marks_dirty_and_survives_restart() {
     let (password, wrong) = test_password();
     let cfg = BlockConfig {
@@ -6254,6 +6455,75 @@ fn website_allowlist_capability_is_enforced() {
 }
 
 #[test]
+fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptions() {
+    let vpn_domain = deepwork_core::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let cases = [
+        // Plain block without exceptions.
+        BlockConfig {
+            websites: vec!["reddit.com".into(), "sub.reddit.com".into()],
+            lists: vec!["social".into()],
+            ..Default::default()
+        },
+        // Block with exact, subdomain, and non-matching exceptions.
+        BlockConfig {
+            websites: vec![
+                "example.com".into(),
+                "a.b.example.com".into(),
+                "notexample.com".into(),
+                "keep.org".into(),
+            ],
+            lists: vec!["social".into()],
+            website_exceptions: vec!["example.com".into(), "instagram.com".into()],
+            ..Default::default()
+        },
+        // Hardcore block with exceptions targeting both HARDCORE_LIST and non-hardcore domains.
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            websites: vec![
+                "example.com".into(),
+                "sub.example.com".into(),
+                format!("sub.{vpn_domain}"),
+            ],
+            lists: vec!["social".into()],
+            website_exceptions: vec![
+                vpn_domain.into(),
+                "example.com".into(),
+                "instagram.com".into(),
+            ],
+            ..Default::default()
+        },
+        // Allowlist mode with filter lists and non-empty website_exceptions (ignored in Allow mode).
+        BlockConfig {
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            lists: vec!["social".into()],
+            website_exceptions: vec!["instagram.com".into()],
+            ..Default::default()
+        },
+        // Hardcore allowlist mode.
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            website_exceptions: vec![vpn_domain.into()],
+            ..Default::default()
+        },
+    ];
+
+    for (idx, cfg) in cases.iter().enumerate() {
+        let mut visited = BTreeSet::new();
+        visit_effective_websites(cfg, |site| {
+            visited.insert(site.to_string());
+        });
+        assert_eq!(
+            visited,
+            cfg.effective_websites(),
+            "case {idx}: visit_effective_websites diverged from BlockConfig::effective_websites"
+        );
+    }
+}
+
+#[test]
 fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
     let (mut d, id) = daemon_with(
         BlockConfig {
@@ -6482,6 +6752,124 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         ]
     );
     assert_eq!(plan.allowed_priority, expected);
+}
+
+#[test]
+fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
+    use std::collections::HashSet;
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "b1".into(),
+        Capabilities::all("Linux"),
+    );
+
+    // Block 1: Allow parent domain example.com and unrelated docs.rs.
+    let id1: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "AllowParent".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec!["example.com".into(), "docs.rs".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 2: Deny subdomain bad.example.com.
+    let id2: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "DenySubdomain".into(),
+                    website_mode: WebsiteMode::Block,
+                    websites: vec!["bad.example.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    for id in [&id1, &id2] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T + 1.0, 0.0, 0.0);
+    assert!(plan.domains.contains("bad.example.com"));
+    assert_eq!(plan.priority, vec!["bad.example.com".to_string()]);
+    assert_eq!(
+        plan.allowed_priority,
+        vec!["docs.rs".to_string(), "example.com".to_string()]
+    );
+
+    // Linux WebRules evaluates blocked before allowlists.
+    let rules = crate::webfilter::WebRules {
+        blocked: plan.domains.iter().cloned().collect::<HashSet<_>>(),
+        allowlists: plan
+            .allow_domains
+            .iter()
+            .map(|s| s.iter().cloned().collect::<HashSet<_>>())
+            .collect(),
+    };
+    assert!(!rules.is_blocked("example.com"));
+    assert!(!rules.is_blocked("good.example.com"));
+    assert!(rules.is_blocked("bad.example.com"));
+    assert!(rules.is_blocked("deep.bad.example.com"));
+    assert!(rules.is_blocked("other.org"));
+
+    // Chromium policy preserves "*" + denied subdomain in URLBlocklist and parent in URLAllowlist.
+    let chrome = crate::browser::chromium_policy(&plan.priority, Some(&plan.allowed_priority));
+    assert_eq!(
+        chrome["URLBlocklist"],
+        serde_json::json!(["*", "bad.example.com"])
+    );
+    assert_eq!(
+        chrome["URLAllowlist"],
+        serde_json::json!(["docs.rs", "example.com"])
+    );
+
+    // Firefox policy writes bad.example.com to Block and omits *://*.example.com/* from Exceptions.
+    let ff = crate::browser::firefox_policy(
+        &serde_json::json!({"policies": {}}),
+        &serde_json::json!({"policies": {}}),
+        &plan.priority,
+        Some(&plan.allowed_priority),
+    );
+    let block = ff
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let exceptions = ff
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block.contains(&serde_json::json!("<all_urls>")));
+    assert!(block.contains(&serde_json::json!("*://bad.example.com/*")));
+    assert!(block.contains(&serde_json::json!("*://*.bad.example.com/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://example.com/*")));
+    assert!(!exceptions.contains(&serde_json::json!("*://*.example.com/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://docs.rs/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://*.docs.rs/*")));
 }
 
 #[test]
