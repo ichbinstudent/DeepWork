@@ -5201,3 +5201,234 @@ fn bench_max_blocks_tick_and_status_wire() {
         status_elapsed.as_secs_f64() * 1_000_000.0 / iters as f64,
     );
 }
+
+#[test]
+fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Unlocked".into(),
+            websites: vec![
+                "z.example".into(),
+                "a.example".into(),
+                "m.example".into(),
+                "b.example".into(),
+            ],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(d.p.lock_order.is_empty());
+    assert_eq!(
+        plan.priority,
+        vec![
+            "a.example".to_string(),
+            "b.example".to_string(),
+            "m.example".to_string(),
+            "z.example".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
+    let (mut d, locked_id) = daemon_with(
+        BlockConfig {
+            name: "Locked".into(),
+            websites: vec![
+                "z.example".into(),
+                "m.example".into(),
+                "d.example".into(),
+                "b.example".into(),
+                "c.example".into(),
+            ],
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    let unlocked_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Unlocked".into(),
+                    websites: vec!["e.example".into(), "a.example".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for id in [&locked_id, &unlocked_id] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    // Seed persisted lock_order with non-alphabetical order, duplicate keys,
+    // and a boundary u64::MAX key to verify stable tie-breaking.
+    d.p.lock_order = BTreeMap::from([
+        ("z.example".into(), 0),
+        ("m.example".into(), 1),
+        ("d.example".into(), 2),
+        ("b.example".into(), 2),
+        ("c.example".into(), u64::MAX),
+    ]);
+    d.plan_dirty = true;
+
+    let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
+    let mut expected: Vec<String> = plan.domains.iter().cloned().collect();
+    expected.sort_by_key(|site| d.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+    assert_eq!(
+        expected,
+        vec![
+            "z.example".to_string(),
+            "m.example".to_string(),
+            "b.example".to_string(),
+            "d.example".to_string(),
+            "a.example".to_string(),
+            "c.example".to_string(),
+            "e.example".to_string(),
+        ]
+    );
+    assert_eq!(plan.priority, expected);
+}
+
+#[test]
+fn allowed_priority_empty_mixed_and_boundary_lock_order() {
+    // 1. Empty lock_order: unlocked allowlist stays alphabetical without sorting.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "AllowUnlocked".into(),
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["z.example".into(), "a.example".into(), "m.example".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(d.p.lock_order.is_empty());
+    assert_eq!(
+        plan.allowed_priority,
+        vec![
+            "a.example".to_string(),
+            "m.example".to_string(),
+            "z.example".to_string(),
+        ]
+    );
+
+    // 2. Mixed locked/unlocked allowlist domains with duplicate and u64::MAX keys.
+    let (mut d, locked_id) = daemon_with(
+        BlockConfig {
+            name: "AllowLocked".into(),
+            website_mode: WebsiteMode::Allow,
+            websites: vec![
+                "z.example".into(),
+                "m.example".into(),
+                "d.example".into(),
+                "b.example".into(),
+                "c.example".into(),
+                "parent.example".into(),
+            ],
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    let unlocked_allow_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "AllowUnlocked".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec![
+                        "z.example".into(),
+                        "m.example".into(),
+                        "d.example".into(),
+                        "b.example".into(),
+                        "c.example".into(),
+                        // Subdomains of locked `parent.example` are permitted by both blocks
+                        // while remaining absent from `lock_order`.
+                        "a.parent.example".into(),
+                        "e.parent.example".into(),
+                    ],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for id in [&locked_id, &unlocked_allow_id] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    d.p.lock_order = BTreeMap::from([
+        ("z.example".into(), 0),
+        ("m.example".into(), 1),
+        ("d.example".into(), 2),
+        ("b.example".into(), 2),
+        ("c.example".into(), u64::MAX),
+        ("parent.example".into(), 3),
+    ]);
+    d.plan_dirty = true;
+
+    let plan = d.tick(after_grace, 1.0, 1.0);
+    assert!(!d.p.lock_order.contains_key("a.parent.example"));
+    assert!(!d.p.lock_order.contains_key("e.parent.example"));
+    let mut expected = vec![
+        "a.parent.example".to_string(),
+        "b.example".to_string(),
+        "c.example".to_string(),
+        "d.example".to_string(),
+        "e.parent.example".to_string(),
+        "m.example".to_string(),
+        "z.example".to_string(),
+    ];
+    expected.sort_by_key(|site| d.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+    assert_eq!(
+        expected,
+        vec![
+            "z.example".to_string(),
+            "m.example".to_string(),
+            "b.example".to_string(),
+            "d.example".to_string(),
+            "a.parent.example".to_string(),
+            "c.example".to_string(),
+            "e.parent.example".to_string(),
+        ]
+    );
+    assert_eq!(plan.allowed_priority, expected);
+}
