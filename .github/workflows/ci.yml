@@ -215,13 +215,20 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: MSYS2 cache key
+      - name: MSYS2 cache key and packages
         id: msys-week
         shell: pwsh
-        run: 'echo "week=$(Get-Date -UFormat ''%Y-W%V'')" >> $env:GITHUB_OUTPUT'
+        run: |
+          "week=$(Get-Date -UFormat '%Y-W%V')" >> $env:GITHUB_OUTPUT
+          $packages = Get-Content .github/msys2-packages.txt |
+            ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
+            Where-Object { $_ -ne '' }
+          if (-not $packages) { throw '.github/msys2-packages.txt has no packages' }
+          "pacboy=$($packages -join ' ')" >> $env:GITHUB_OUTPUT
       # Cache the installed MSYS2 environment weekly so runs skip unpacking and
       # reinstalling ~150 GTK/Rust packages (takes 2-3 min on ARM64).
-      # The workflow hash invalidates the snapshot when setup inputs change.
+      # The setup-msys2 short SHA and package manifest hash invalidate the snapshot
+      # when setup inputs change (keep the short SHA in sync with setup-msys2 below).
       - name: Cache MSYS2 environment
         id: msys-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -229,7 +236,7 @@ jobs:
           path: |
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
-          key: msys2-env-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ hashFiles('.github/workflows/ci.yml') }}-${{ steps.msys-week.outputs.week }}
+          key: msys2-env-v3-${{ matrix.arch }}-${{ matrix.msystem }}-ec48f7c-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:
@@ -237,8 +244,7 @@ jobs:
           msystem: ${{ matrix.msystem }}
           update: true
           cache: false
-          pacboy: >-
-            cc:p pkgconf:p rust:p gtk4:p libadwaita:p librsvg:p adwaita-icon-theme:p
+          pacboy: ${{ steps.msys-week.outputs.pacboy }}
       - name: Trim MSYS2 package archives
         if: steps.msys-cache.outputs.cache-hit != 'true'
         shell: pwsh

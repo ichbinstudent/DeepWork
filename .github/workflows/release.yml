@@ -83,13 +83,21 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read MSYS2 package list
+        id: msys-packages
+        shell: pwsh
+        run: |
+          $packages = Get-Content .github/msys2-packages.txt |
+            ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
+            Where-Object { $_ -ne '' }
+          if (-not $packages) { throw '.github/msys2-packages.txt has no packages' }
+          "pacboy=$($packages -join ' ')" >> $env:GITHUB_OUTPUT
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
         with:
           msystem: ${{ matrix.msystem }}
           update: true
           cache: true
-          pacboy: >-
-            cc:p pkgconf:p rust:p gtk4:p libadwaita:p librsvg:p adwaita-icon-theme:p
+          pacboy: ${{ steps.msys-packages.outputs.pacboy }}
       # Native libraries and the Rust toolchain both come from MSYS2.
       - name: Fingerprint the Windows app build environment
         id: app-cache-key
