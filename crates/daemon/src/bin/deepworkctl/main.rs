@@ -781,263 +781,377 @@ fn locked_exit_code(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CliExit {
+    code: i32,
+    message: Option<String>,
+}
+
+impl CliExit {
+    fn fail(e: impl std::fmt::Display) -> Self {
+        Self {
+            code: 1,
+            message: Some(format!("deepworkctl: {e}")),
+        }
+    }
+
+    fn raw(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: Some(message.into()),
+        }
+    }
+
+    fn silent(code: i32) -> Self {
+        Self {
+            code,
+            message: None,
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let client = Client::default();
-    let fail = |e: &dyn std::fmt::Display| -> ! {
-        eprintln!("deepworkctl: {e}");
-        std::process::exit(1)
-    };
-    let status = || client.status().unwrap_or_else(|e| fail(&e));
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    match argv.as_slice() {
-        ["status"] | [] => {
-            let s = status();
-            let t = now();
-            if s.frozen_until > t {
-                println!("❄  Frozen for {}", format_duration(s.frozen_until - t));
-            }
-            if s.blocks.is_empty() {
-                println!("No blocks yet. Open DeepWork or use “deepworkctl add” to create one.");
-            }
-            for b in &s.blocks {
-                println!("{}", format_status_line(b, t));
+    let client = Client::default();
+    if let Err(exit) = run(&client, &argv) {
+        if let Some(msg) = exit.message {
+            eprintln!("{msg}");
+        }
+        std::process::exit(exit.code);
+    }
+}
+
+fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
+    match argv {
+        ["status"] | [] => cmd_status(client),
+        ["start", rest @ ..] => cmd_start(client, rest),
+        ["stop", key] => cmd_stop(client, key),
+        ["unlock", key] | ["unlock", key, "session"] => {
+            cmd_unlock(client, key, UnlockScope::Session)
+        }
+        ["unlock", key, "settings"] => cmd_unlock(client, key, UnlockScope::Settings),
+        ["cancel-unlock", key] => cmd_cancel_unlock(client, key),
+        ["lists"] => cmd_lists(),
+        ["add", name, rest @ ..] => cmd_add(client, name, rest),
+        ["delete", key] => cmd_delete(client, key),
+        ["freeze", rest @ ..] => cmd_freeze(client, rest),
+        ["export", rest @ ..] => cmd_export(client, rest),
+        ["import", rest @ ..] => cmd_import(client, rest),
+        ["--version"] | ["version"] => {
+            println!("deepworkctl {}", deepwork_core::VERSION);
+            Ok(())
+        }
+        ["locked"] => cmd_locked(client),
+        _ => cmd_usage(argv),
+    }
+}
+
+fn cmd_status(client: &Client) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let t = now();
+    if s.frozen_until > t {
+        println!("❄  Frozen for {}", format_duration(s.frozen_until - t));
+    }
+    if s.blocks.is_empty() {
+        println!("No blocks yet. Open DeepWork or use “deepworkctl add” to create one.");
+    }
+    for b in &s.blocks {
+        println!("{}", format_status_line(b, t));
+    }
+    Ok(())
+}
+
+fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let (key, m, yes) = parse_start(rest).map_err(CliExit::fail)?;
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    if b.config.lock.is_strict() && !yes {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut stdout = std::io::stdout();
+        let confirmed =
+            confirm_strict_start(b, m, now(), &mut reader, &mut stdout).map_err(CliExit::fail)?;
+        if !confirmed {
+            return Err(CliExit::raw(1, "Cancelled."));
+        }
+    }
+    client.start_block(&b.id, m).map_err(CliExit::fail)?;
+    let after_status = client.status().map_err(CliExit::fail)?;
+    let after = after_status.blocks.iter().find(|x| x.id == b.id);
+    let t = if after_status.now > 0.0 {
+        after_status.now
+    } else {
+        now()
+    };
+    println!("{}", format_start_message(b, after, m, t));
+    Ok(())
+}
+
+fn cmd_stop(client: &Client, key: &str) -> Result<(), CliExit> {
+    run_cooldown_action(client, key, "stop", "Stopped", |id| client.stop_block(id))
+}
+
+fn cmd_unlock(client: &Client, key: &str, scope: UnlockScope) -> Result<(), CliExit> {
+    if !io::stdin().is_terminal() {
+        return Err(CliExit::fail(
+            "unlock requires an interactive terminal on stdin",
+        ));
+    }
+    let s = client.status().map_err(CliExit::fail)?;
+    let t = now();
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    if b.config.lock == LockKind::Cooldown {
+        unlock_cooldown(client, b, key, scope, t)
+    } else {
+        unlock_with_challenge(client, b, scope)
+    }
+}
+
+fn unlock_cooldown(
+    client: &Client,
+    b: &BlockStatus,
+    key: &str,
+    scope: UnlockScope,
+    t: f64,
+) -> Result<(), CliExit> {
+    if b.cooldown_claim_until > t {
+        client.unlock(&b.id, "", scope).map_err(CliExit::fail)?;
+        println!("Unlocked “{}”", b.config.name);
+    } else if b.cooldown_unlock_at > t {
+        println!(
+            "Cooldown unlock for “{}” is counting down ({} left, ready at {}).\n\
+             Blocking stays active until you confirm during the claim window.\n\
+             Run “deepworkctl cancel-unlock {}” to abort.",
+            b.config.name,
+            format_duration(b.cooldown_unlock_at - t),
+            format_time(b.cooldown_unlock_at),
+            key,
+        );
+    } else {
+        let unlock_at = client
+            .request_cooldown_unlock(&b.id)
+            .map_err(CliExit::fail)?;
+        println!(
+            "Cooldown unlock requested for “{}”.\n\
+             Blocking stays active until {}. Run “deepworkctl unlock {}” during the \
+             5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
+            b.config.name,
+            format_time(unlock_at),
+            key,
+            key,
+        );
+    }
+    Ok(())
+}
+
+fn unlock_with_challenge(
+    client: &Client,
+    b: &BlockStatus,
+    scope: UnlockScope,
+) -> Result<(), CliExit> {
+    let text = client
+        .unlock_challenge(&b.id, scope)
+        .map_err(CliExit::fail)?;
+    let answer = match unlock_prompt(b, &text) {
+        UnlockPrompt::Masked(prompt) => {
+            eprint!("{prompt}");
+            let _ = io::stderr().flush();
+            read_password_tty().map_err(CliExit::fail)?
+        }
+        UnlockPrompt::Visible(prompt) => {
+            println!("{prompt}");
+            print!("> ");
+            let _ = io::stdout().flush();
+            read_random_tty().map_err(CliExit::fail)?
+        }
+    };
+    client
+        .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
+        .map_err(CliExit::fail)?;
+    println!("Unlocked “{}”", b.config.name);
+    Ok(())
+}
+
+fn cmd_cancel_unlock(client: &Client, key: &str) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    client
+        .cancel_cooldown_unlock(&b.id)
+        .map_err(CliExit::fail)?;
+    println!("Cancelled pending cooldown unlock for “{}”", b.config.name);
+    Ok(())
+}
+
+fn cmd_lists() -> Result<(), CliExit> {
+    for l in lists::LISTS {
+        println!(
+            "list:{:<12} {:<26} {} sites, {} apps",
+            l.id,
+            l.name,
+            l.websites.len(),
+            l.apps.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), CliExit> {
+    let cfg = parse_add(name, rest).map_err(CliExit::fail)?;
+    #[cfg(target_os = "linux")]
+    if cfg.app_mode == AppMode::Allow {
+        for app in &cfg.apps {
+            if let Err(e) = deepwork_core::model::verify_linux_allow_path(app) {
+                return Err(CliExit::fail(format!("only:{app}: {e}")));
             }
         }
-        ["start", rest @ ..] => {
-            let (key, m, yes) = parse_start(rest).unwrap_or_else(|e| fail(&e));
-            let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
-            if b.config.lock.is_strict() && !yes {
-                let stdin = std::io::stdin();
-                let mut reader = stdin.lock();
-                let mut stdout = std::io::stdout();
-                let confirmed = confirm_strict_start(b, m, now(), &mut reader, &mut stdout)
-                    .unwrap_or_else(|e| fail(&e));
-                if !confirmed {
-                    eprintln!("Cancelled.");
-                    std::process::exit(1);
-                }
-            }
-            client.start_block(&b.id, m).unwrap_or_else(|e| fail(&e));
-            let after_status = status();
-            let after = after_status.blocks.iter().find(|x| x.id == b.id);
-            let t = if after_status.now > 0.0 {
-                after_status.now
-            } else {
-                now()
-            };
-            println!("{}", format_start_message(b, after, m, t));
+    }
+    let id = client.create_block(cfg, None).map_err(CliExit::fail)?;
+    // Refer to it by name when that is unambiguous and easy to type.
+    let same = client
+        .status()
+        .map_err(CliExit::fail)?
+        .blocks
+        .iter()
+        .filter(|b| b.config.name.eq_ignore_ascii_case(name))
+        .count();
+    let key = if same == 1 && !name.contains(char::is_whitespace) {
+        name.to_string()
+    } else {
+        id.clone()
+    };
+    println!("Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>");
+    Ok(())
+}
+
+fn cmd_delete(client: &Client, key: &str) -> Result<(), CliExit> {
+    run_cooldown_action(client, key, "delete", "Deleted", |id| {
+        client.delete_block(id)
+    })
+}
+
+fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let (m, yes) = parse_freeze(rest).map_err(CliExit::fail)?;
+    let confirmed = confirm_freeze(
+        m,
+        yes,
+        std::io::stdin().is_terminal(),
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )
+    .map_err(CliExit::fail)?;
+    if !confirmed {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    client.freeze(m).map_err(CliExit::fail)?;
+    println!("Freezing for {}", format_duration(m as f64 * 60.0));
+    Ok(())
+}
+
+fn cmd_export(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let parsed = parse_export_args(rest).map_err(CliExit::fail)?;
+    let bundle = client
+        .export_config(parsed.include_stats)
+        .map_err(CliExit::fail)?;
+    let json = serde_json::to_string_pretty(&bundle)
+        .map_err(|e| CliExit::fail(format!("cannot serialize backup: {e}")))?;
+    match parsed.output.as_deref() {
+        None | Some("-") => {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{json}")
+                .map_err(|e| CliExit::fail(format!("cannot write stdout: {e}")))?;
         }
-        ["stop", key] => {
-            let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
-            match client.stop_block(&b.id) {
-                Ok(()) => println!("Stopped “{}”", b.config.name),
-                Err(ClientError::Refused {
-                    code: Some(ErrorCode::Cooldown),
-                    message,
-                }) => {
-                    report_cooldown(&client, &b.id, key, "stop", &message);
-                    std::process::exit(1);
-                }
-                Err(e) => fail(&e),
-            }
-        }
-        ["unlock", key] | ["unlock", key, "session"] | ["unlock", key, "settings"] => {
-            if !io::stdin().is_terminal() {
-                fail(&"unlock requires an interactive terminal on stdin");
-            }
-            let scope = if args.get(2).map(String::as_str) == Some("settings") {
-                UnlockScope::Settings
-            } else {
-                UnlockScope::Session
-            };
-            let s = status();
-            let t = now();
-            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
-            if b.config.lock == LockKind::Cooldown {
-                if b.cooldown_claim_until > t {
-                    client.unlock(&b.id, "", scope).unwrap_or_else(|e| fail(&e));
-                    println!("Unlocked “{}”", b.config.name);
-                } else if b.cooldown_unlock_at > t {
-                    println!(
-                        "Cooldown unlock for “{}” is counting down ({} left, ready at {}).\n\
-                         Blocking stays active until you confirm during the claim window.\n\
-                         Run “deepworkctl cancel-unlock {}” to abort.",
-                        b.config.name,
-                        format_duration(b.cooldown_unlock_at - t),
-                        format_time(b.cooldown_unlock_at),
-                        key,
-                    );
+        Some(path) => {
+            std::fs::write(path, format!("{json}\n"))
+                .map_err(|e| CliExit::fail(format!("cannot write {path}: {e}")))?;
+            println!(
+                "Exported {} blocks{} to {path}",
+                bundle.blocks.len(),
+                if bundle.stats.is_some() {
+                    " and statistics"
                 } else {
-                    let unlock_at = client
-                        .request_cooldown_unlock(&b.id)
-                        .unwrap_or_else(|e| fail(&e));
-                    println!(
-                        "Cooldown unlock requested for “{}”.\n\
-                         Blocking stays active until {}. Run “deepworkctl unlock {}” during the \
-                         5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
-                        b.config.name,
-                        format_time(unlock_at),
-                        key,
-                        key,
-                    );
+                    ""
                 }
-            } else {
-                let text = client
-                    .unlock_challenge(&b.id, scope)
-                    .unwrap_or_else(|e| fail(&e));
-                let answer = match unlock_prompt(b, &text) {
-                    UnlockPrompt::Masked(prompt) => {
-                        eprint!("{prompt}");
-                        let _ = io::stderr().flush();
-                        read_password_tty().unwrap_or_else(|e| fail(&e))
-                    }
-                    UnlockPrompt::Visible(prompt) => {
-                        println!("{prompt}");
-                        print!("> ");
-                        let _ = io::stdout().flush();
-                        read_random_tty().unwrap_or_else(|e| fail(&e))
-                    }
-                };
-                client
-                    .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
-                    .unwrap_or_else(|e| fail(&e));
-                println!("Unlocked “{}”", b.config.name);
-            }
+            );
         }
-        ["cancel-unlock", key] => {
-            let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
-            client
-                .cancel_cooldown_unlock(&b.id)
-                .unwrap_or_else(|e| fail(&e));
-            println!("Cancelled pending cooldown unlock for “{}”", b.config.name);
+    }
+    Ok(())
+}
+
+fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let parsed = parse_import_args(rest).map_err(CliExit::fail)?;
+    let bundle = if parsed.input == "-" {
+        read_bounded_bundle(std::io::stdin().lock())
+    } else {
+        let file = std::fs::File::open(&parsed.input)
+            .map_err(|e| CliExit::fail(format!("cannot open {}: {e}", parsed.input)))?;
+        read_bounded_bundle(file)
+    }
+    .map_err(CliExit::fail)?;
+    let report = client
+        .import_config(bundle, parsed.mode, parsed.include_stats)
+        .map_err(CliExit::fail)?;
+    println!("{}", format_import_summary(&report));
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok(())
+}
+
+fn cmd_locked(client: &Client) -> Result<(), CliExit> {
+    match locked_exit_code(client.status(), now()) {
+        0 => Ok(()),
+        code => Err(CliExit::silent(code)),
+    }
+}
+
+fn cmd_usage(argv: &[&str]) -> Result<(), CliExit> {
+    let (code, output) = usage_exit(argv);
+    match output {
+        UsageOutput::Stdout => println!("{USAGE}"),
+        UsageOutput::Stderr => eprintln!("{USAGE}"),
+    }
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(CliExit::silent(code))
+    }
+}
+
+fn run_cooldown_action(
+    client: &Client,
+    key: &str,
+    cmd: &str,
+    past_tense: &str,
+    action: impl FnOnce(&str) -> deepwork_core::client::Result<()>,
+) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    handle_cooldown_result(action(&b.id), past_tense, &b.config.name, |message| {
+        report_cooldown(client, &b.id, key, cmd, message);
+    })
+}
+
+fn handle_cooldown_result(
+    result: deepwork_core::client::Result<()>,
+    past_tense: &str,
+    block_name: &str,
+    on_cooldown: impl FnOnce(&str),
+) -> Result<(), CliExit> {
+    match result {
+        Ok(()) => {
+            println!("{past_tense} “{block_name}”");
+            Ok(())
         }
-        ["lists"] => {
-            for l in lists::LISTS {
-                println!(
-                    "list:{:<12} {:<26} {} sites, {} apps",
-                    l.id,
-                    l.name,
-                    l.websites.len(),
-                    l.apps.len()
-                );
-            }
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            on_cooldown(&message);
+            Err(CliExit::silent(1))
         }
-        ["add", name, rest @ ..] => {
-            let cfg = parse_add(name, rest).unwrap_or_else(|e| fail(&e));
-            #[cfg(target_os = "linux")]
-            if cfg.app_mode == AppMode::Allow {
-                for app in &cfg.apps {
-                    if let Err(e) = deepwork_core::model::verify_linux_allow_path(app) {
-                        fail(&format!("only:{app}: {e}"));
-                    }
-                }
-            }
-            let id = client.create_block(cfg, None).unwrap_or_else(|e| fail(&e));
-            // Refer to it by name when that is unambiguous and easy to type.
-            let same = status()
-                .blocks
-                .iter()
-                .filter(|b| b.config.name.eq_ignore_ascii_case(name))
-                .count();
-            let key = if same == 1 && !name.contains(char::is_whitespace) {
-                name.to_string()
-            } else {
-                id.clone()
-            };
-            println!("Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>");
-        }
-        ["delete", key] => {
-            let s = status();
-            let b = find(&s.blocks, key).unwrap_or_else(|e| fail(&e));
-            match client.delete_block(&b.id) {
-                Ok(()) => println!("Deleted “{}”", b.config.name),
-                Err(ClientError::Refused {
-                    code: Some(ErrorCode::Cooldown),
-                    message,
-                }) => {
-                    report_cooldown(&client, &b.id, key, "delete", &message);
-                    std::process::exit(1);
-                }
-                Err(e) => fail(&e),
-            }
-        }
-        ["freeze", rest @ ..] => {
-            let (m, yes) = parse_freeze(rest).unwrap_or_else(|e| fail(&e));
-            let confirmed = confirm_freeze(
-                m,
-                yes,
-                std::io::stdin().is_terminal(),
-                &mut std::io::stdin().lock(),
-                &mut std::io::stderr(),
-            )
-            .unwrap_or_else(|e| fail(&e));
-            if !confirmed {
-                println!("Cancelled.");
-                return;
-            }
-            client.freeze(m).unwrap_or_else(|e| fail(&e));
-            println!("Freezing for {}", format_duration(m as f64 * 60.0));
-        }
-        ["export", rest @ ..] => {
-            let parsed = parse_export_args(rest).unwrap_or_else(|e| fail(&e));
-            let bundle = client
-                .export_config(parsed.include_stats)
-                .unwrap_or_else(|e| fail(&e));
-            let json = serde_json::to_string_pretty(&bundle)
-                .unwrap_or_else(|e| fail(&format!("cannot serialize backup: {e}")));
-            match parsed.output.as_deref() {
-                None | Some("-") => {
-                    let mut out = std::io::stdout().lock();
-                    writeln!(out, "{json}")
-                        .unwrap_or_else(|e| fail(&format!("cannot write stdout: {e}")));
-                }
-                Some(path) => {
-                    std::fs::write(path, format!("{json}\n"))
-                        .unwrap_or_else(|e| fail(&format!("cannot write {path}: {e}")));
-                    println!(
-                        "Exported {} blocks{} to {path}",
-                        bundle.blocks.len(),
-                        if bundle.stats.is_some() {
-                            " and statistics"
-                        } else {
-                            ""
-                        }
-                    );
-                }
-            }
-        }
-        ["import", rest @ ..] => {
-            let parsed = parse_import_args(rest).unwrap_or_else(|e| fail(&e));
-            let bundle = if parsed.input == "-" {
-                read_bounded_bundle(std::io::stdin().lock())
-            } else {
-                let file = std::fs::File::open(&parsed.input)
-                    .unwrap_or_else(|e| fail(&format!("cannot open {}: {e}", parsed.input)));
-                read_bounded_bundle(file)
-            }
-            .unwrap_or_else(|e| fail(&e));
-            let report = client
-                .import_config(bundle, parsed.mode, parsed.include_stats)
-                .unwrap_or_else(|e| fail(&e));
-            println!("{}", format_import_summary(&report));
-            for w in &report.warnings {
-                eprintln!("warning: {w}");
-            }
-        }
-        ["--version"] | ["version"] => println!("deepworkctl {}", deepwork_core::VERSION),
-        ["locked"] => std::process::exit(locked_exit_code(client.status(), now())),
-        _ => {
-            let (code, output) = usage_exit(&argv);
-            match output {
-                UsageOutput::Stdout => println!("{USAGE}"),
-                UsageOutput::Stderr => eprintln!("{USAGE}"),
-            }
-            std::process::exit(code);
-        }
+        Err(e) => Err(CliExit::fail(e)),
     }
 }
 
