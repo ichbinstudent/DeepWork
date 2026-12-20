@@ -13,7 +13,6 @@ use gtk::gio;
 use crate::a11y;
 use crate::apps;
 use crate::util::{icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration};
-use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
 use crate::window::Ctx;
 
@@ -329,7 +328,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     chart_heading.set_wrap(true);
     chart_heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     a11y::label_container(&chart_card, gtk::AccessibleRole::Group, &chart_heading);
-    widget_a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
+    a11y::set_labelled_by(&chart.area, &[chart_heading.upcast_ref()]);
     chart_card.append(&chart_heading);
     chart_card.append(&chart.area);
 
@@ -338,7 +337,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .margin_top(8)
         .build();
     table_list.add_css_class("boxed-list");
-    widget_a11y::set_label(&table_list, "Daily focus time, last 14 days");
+    a11y::set_label(&table_list, "Daily focus time, last 14 days");
     let table_expander_label = gtk::Label::builder()
         .label("Daily focus data (14 days)")
         .xalign(0.0)
@@ -350,7 +349,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .expanded(false)
         .child(&table_list)
         .build();
-    widget_a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
+    a11y::set_details(&chart.area, &[table_expander.upcast_ref()]);
     chart_card.append(&table_expander);
     content.append(&chart_card);
 
@@ -453,7 +452,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         let value = gtk::Label::builder()
                             .label(format_table_row_value(&row_data, https_filter))
                             .valign(gtk::Align::Center)
-                            .css_classes(["numeric", "dimmed"])
+                            .css_classes(["numeric", "muted-text"])
                             .build();
                         row.add_suffix(&value);
                         list.append(&row);

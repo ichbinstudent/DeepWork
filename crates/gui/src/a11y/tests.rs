@@ -89,6 +89,33 @@ fn semantic_widget_helpers_expose_expected_roles() {
 }
 
 #[test]
+fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        let chart = drawing_area(gtk::AccessibleRole::Img);
+        assert_eq!(chart.accessible_role(), gtk::AccessibleRole::Img);
+        assert!(chart.is_focusable());
+
+        let heading = gtk::Label::new(Some("Focus chart"));
+        let desc = gtk::Label::new(Some("14-day summary"));
+        let details = gtk::Expander::new(Some("Daily focus data"));
+
+        set_label(&chart, "Focus chart");
+        set_description(&chart, "No focus time recorded");
+        set_labelled_by(&chart, &[heading.upcast_ref()]);
+        set_described_by(&chart, &[desc.upcast_ref()]);
+        set_details(&chart, &[details.upcast_ref()]);
+
+        let ring = drawing_area(gtk::AccessibleRole::ProgressBar);
+        assert_eq!(ring.accessible_role(), gtk::AccessibleRole::ProgressBar);
+        set_progress_range(&ring, 0.0, 100.0);
+        set_progress_value(&ring, "Focus progress", 50.0, "25m remaining");
+
+        let decorative = gtk::Label::new(Some("25:00"));
+        hide_from_screen_reader(&decorative);
+    });
+}
+
+#[test]
 fn radio_toggle_syncs_checked_state_with_active() {
     crate::util::tests::run_on_gtk_thread(|| {
         let swatch1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);

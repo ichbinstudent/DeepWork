@@ -1,4 +1,3 @@
-pub mod a11y;
 pub mod chart;
 pub mod ring;
 pub mod schedule;

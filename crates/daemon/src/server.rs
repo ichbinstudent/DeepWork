@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use deepwork_core::model::{hash_password, pin_zone, system_zone, verify_password};
+use deepwork_core::model::{TimeZone, hash_password, pin_zone, system_zone, verify_password};
 use deepwork_core::protocol::{ErrorCode, Request, Response};
 use serde::Deserialize;
 
@@ -224,28 +224,39 @@ fn dispatch_request(
     caller: Option<&Caller>,
     limiter: &HashRateLimiter,
 ) -> Vec<u8> {
+    dispatch_request_with_clock(req, daemon, saver, caller, limiter, || {
+        (deepwork_core::now(), crate::steady_seconds(), system_zone())
+    })
+}
+
+fn dispatch_request_with_clock(
+    req: Request,
+    daemon: &RwLock<Daemon>,
+    saver: Option<&Saver>,
+    caller: Option<&Caller>,
+    limiter: &HashRateLimiter,
+    clock: impl Fn() -> (f64, f64, TimeZone),
+) -> Vec<u8> {
     if matches!(req, Request::Ping) {
         return encode_ok_wire(deepwork_core::VERSION);
     }
-
-    let now = deepwork_core::now();
 
     if matches!(
         req,
         Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
     ) {
-        let zone = system_zone();
+        let (now, mono, zone) = clock();
         pin_zone(zone.clone());
         {
             let d = daemon.read().unwrap_or_else(|e| e.into_inner());
-            if !d.needs_zone_update(&zone, now) {
+            if !d.needs_clock_sync(now, mono) && !d.needs_zone_update(&zone, now) {
                 return d
                     .handle_read_to_wire(&req, now)
                     .expect("read-only request handled under read lock");
             }
         }
         let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-        d.follow_zone_with(zone, now);
+        d.sync_clock_and_zone(now, mono, zone);
         return d
             .handle_read_to_wire(&req, now)
             .expect("read-only request handled under write lock");
@@ -257,20 +268,22 @@ fn dispatch_request(
             response,
             scope,
         } => {
-            let step = daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .begin_unlock(&id, &response, scope, now);
+            let (now, mono, zone) = clock();
+            let step = {
+                let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+                d.sync_clock_and_zone(now, mono, zone);
+                d.begin_unlock_synced(&id, &response, scope, now)
+            };
             let resp = match step {
                 UnlockStep::Done(resp) => resp,
                 UnlockStep::VerifyPassword { hash } => {
                     let mut guard = VerifyGuard::new(daemon, id.clone());
                     let matched = verify_password(&response, &hash);
                     guard.defuse();
-                    daemon
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .finish_password_unlock(&id, &hash, matched, scope, deepwork_core::now())
+                    let (now2, mono2, zone2) = clock();
+                    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+                    d.sync_clock_and_zone(now2, mono2, zone2);
+                    d.finish_password_unlock_synced(&id, &hash, matched, scope, now2)
                 }
             };
             encode_wire(&resp)
@@ -289,10 +302,10 @@ fn dispatch_request(
                 }
                 None => None,
             };
-            daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .handle_prehashed_to_wire(other, prehashed, now)
+            let (now, mono, zone) = clock();
+            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            d.sync_clock_and_zone(now, mono, zone);
+            d.handle_prehashed_to_wire_synced(other, prehashed, now)
         }
     };
 

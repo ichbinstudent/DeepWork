@@ -7,11 +7,12 @@ use std::rc::Rc;
 use gtk::gdk;
 use gtk::prelude::*;
 
+use crate::a11y;
 use crate::theme::{FOCUS_RING_WIDTH, RING_TRACK_ALPHA};
 use crate::util::color_rgba;
 
 use super::{
-    a11y, connect_theme_redraw, on_font_change, rounded_rect, set_source_alpha, set_source_opaque,
+    connect_theme_redraw, on_font_change, rounded_rect, set_source_alpha, set_source_opaque,
 };
 
 const STROKE_WIDTH: f64 = 12.0;
