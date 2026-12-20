@@ -19,7 +19,7 @@ use deepwork_core::protocol::Stats;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::state::{Daemon, Persisted, STATE_FORMAT};
+use crate::state::{Daemon, Persisted, PersistedZone, STATE_FORMAT};
 
 /// Minimum interval between periodic saves when only `stats_dirty` is set.
 const STATS_SAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -58,6 +58,14 @@ pub(crate) struct PersistedRuntime {
     pub stats: Stats,
     pub hardcore_since: f64,
     pub hardcore_last: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wall: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mono: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_zone: Option<PersistedZone>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guesses: BTreeMap<String, (u32, f64)>,
 }
@@ -190,6 +198,10 @@ fn split_runtime_from_legacy(legacy: Persisted) -> PersistedRuntime {
         stats: legacy.stats,
         hardcore_since: legacy.hardcore_since,
         hardcore_last: legacy.hardcore_last,
+        last_wall: legacy.last_wall,
+        last_mono: legacy.last_mono,
+        last_boot_id: legacy.last_boot_id,
+        last_zone: legacy.last_zone,
         guesses: legacy.guesses,
     }
 }
@@ -218,6 +230,10 @@ fn assemble(cfg: PersistedConfig, mut rt: PersistedRuntime) -> Persisted {
         hardcore_last: rt.hardcore_last,
         lock_order: cfg.lock_order,
         next_lock_order: cfg.next_lock_order,
+        last_wall: rt.last_wall,
+        last_mono: rt.last_mono,
+        last_boot_id: rt.last_boot_id,
+        last_zone: rt.last_zone,
         guesses: rt.guesses,
     }
 }
@@ -337,6 +353,10 @@ fn snapshot_runtime(d: &Daemon) -> PersistedRuntime {
         stats: d.p.stats.clone(),
         hardcore_since: d.p.hardcore_since,
         hardcore_last: d.p.hardcore_last,
+        last_wall: d.p.last_wall,
+        last_mono: d.p.last_mono,
+        last_boot_id: d.p.last_boot_id.clone(),
+        last_zone: d.p.last_zone.clone(),
         guesses: d.p.guesses.clone(),
     }
 }

@@ -207,6 +207,111 @@ fn background_saver_persists_retries_and_flushes() {
 }
 
 #[test]
+fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
+    use deepwork_core::model::{BlockConfig, DAY, fixed_zone, pin_zone, system_zone};
+    use deepwork_core::protocol::Request;
+
+    let path = temp("restart-clock-sync");
+    let utc = fixed_zone(0);
+    let east = fixed_zone(5 * 3600);
+    let t0 = 1_800_000_000.0 - (1_800_000_000.0 % DAY) + 23.0 * 3600.0 + 30.0 * 60.0; // 23:30 UTC
+    let mono0 = 5_000.0;
+
+    // First daemon run: start a strict 60-minute session with 10m break allowance, exhaust it.
+    let mut d1 = Daemon::new(
+        Persisted::default(),
+        "boot-42".into(),
+        Capabilities::all("test"),
+    );
+    d1.sync_clock_and_zone(t0, mono0, utc.clone());
+    let id: String = serde_json::from_value(
+        d1.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Focus".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Strict,
+                    allowance_minutes: 10,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            t0,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d1.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            t0,
+        )
+        .ok
+    );
+    assert!(
+        d1.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 10,
+            },
+            t0,
+        )
+        .ok
+    );
+    assert_eq!(d1.p.blocks[0].allowance_left(t0), 0.0);
+
+    // Advance past the 60s Strict undo grace window before saving so the block is armed and locked.
+    let t_save = t0 + 65.0;
+    let mono_save = mono0 + 65.0;
+    d1.sync_clock_and_zone(t_save, mono_save, utc.clone());
+
+    // Save state.json to disk.
+    let d1_lock = Arc::new(RwLock::new(d1));
+    let saver = Saver::new(path.clone(), d1_lock.clone());
+    saver.save_sync(&d1_lock).unwrap();
+
+    // Verify persisted baseline fields are written.
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.last_wall, Some(t_save));
+    assert_eq!(loaded.last_boot_id.as_deref(), Some("boot-42"));
+    assert!(loaded.last_zone.is_some());
+    if crate::STEADY_IS_BOOT_TIME {
+        assert_eq!(loaded.last_mono, Some(mono_save));
+    }
+
+    // Restart Daemon on the SAME boot after a +2-hour wall-clock jump across midnight
+    // (only 5s of monotonic time passed) AND a time-zone change (UTC -> UTC+5).
+    let t_restart = t_save + 7205.0;
+    let mono_restart = mono_save + 5.0;
+    let mut d2 = Daemon::new(loaded.clone(), "boot-42".into(), Capabilities::all("test"));
+    d2.sync_clock_and_zone(t_restart, mono_restart, east.clone());
+
+    // Session deadline was shifted by +7200s so ~58m50s remain.
+    let rem = d2.p.blocks[0].rt.session_until - t_restart;
+    assert!(
+        (rem - (3600.0 - 65.0 - 5.0)).abs() < 1e-6,
+        "restarted daemon must preserve remaining session time, got {rem}"
+    );
+    assert!(d2.p.blocks[0].locked(t_restart, "boot-42"));
+    // Break allowance carried over across both the midnight clock jump and the zone change.
+    assert_eq!(d2.p.blocks[0].allowance_left(t_restart), 0.0);
+
+    // Restarting on a DIFFERENT boot (real power-off for 2 hours) does not treat
+    // elapsed wall time as a forward clock jump, but still detects the time-zone change.
+    let mut d3 = Daemon::new(loaded, "boot-99".into(), Capabilities::all("test"));
+    d3.sync_clock_and_zone(t_restart, 10.0, east);
+    assert!(
+        !d3.p.blocks[0].session_active(t_restart),
+        "elapsed time across a real reboot should not be shifted forward"
+    );
+
+    pin_zone(system_zone());
+}
+
+#[test]
 fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
     let path = temp("missing-primary");
     let rt_file = runtime_path(&path);

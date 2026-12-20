@@ -4,7 +4,7 @@
 //! explicitly so it can be unit-tested. The daemon owns the only mutable copy
 //! of the state; the GUI only ever sees [`crate::protocol::BlockStatus`].
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hash};
@@ -660,44 +660,124 @@ pub fn domain_matches_set<S: DomainSet + ?Sized>(domain: &str, set: &S) -> bool 
     }
 }
 
-pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
-    let mut s = raw.trim().to_lowercase();
-    if let Some(i) = s.find("://") {
-        s = s[i + 3..].to_string();
+/// Single-pass validator for already-normalized lowercase ASCII hostnames
+/// without URL syntax, wildcards, leading/trailing dots, or `www.` prefix.
+#[inline]
+fn is_plain_lowercase_domain(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 253 {
+        return false;
     }
-    for sep in ['/', '?', '#'] {
-        if let Some(i) = s.find(sep) {
-            s.truncate(i);
+    if bytes.starts_with(b"www.") {
+        return false;
+    }
+    let mut label_len = 0usize;
+    let mut label_count = 0usize;
+    let mut label_all_digits = true;
+    let mut prev = b'.';
+    for &b in bytes {
+        if b == b'.' {
+            if label_len == 0 || label_len > 63 || prev == b'-' {
+                return false;
+            }
+            label_count += 1;
+            label_len = 0;
+            label_all_digits = true;
+        } else if b.is_ascii_lowercase() {
+            label_len += 1;
+            label_all_digits = false;
+        } else if b.is_ascii_digit() {
+            label_len += 1;
+        } else if b == b'-' {
+            if label_len == 0 {
+                return false;
+            }
+            label_len += 1;
+            label_all_digits = false;
+        } else {
+            return false;
         }
+        prev = b;
+    }
+    label_count >= 1 && (2..=63).contains(&label_len) && prev != b'-' && !label_all_digits
+}
+
+/// Normalize and validate a website domain, borrowing directly from `raw`
+/// when the normalized hostname is already lowercase ASCII.
+pub(crate) fn normalize_domain_cow(raw: &str) -> Result<Cow<'_, str>, ValidationError> {
+    if is_plain_lowercase_domain(raw) {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let trimmed = raw.trim();
+    if is_plain_lowercase_domain(trimmed) {
+        return Ok(Cow::Borrowed(trimmed));
+    }
+    let mut s = trimmed;
+    if let Some(i) = s.find("://") {
+        s = &s[i + 3..];
+    }
+    if let Some(i) = s.find(['/', '?', '#']) {
+        s = &s[..i];
     }
     if let Some(i) = s.rfind('@') {
-        s = s[i + 1..].to_string();
+        s = &s[i + 1..];
     }
     if let Some(i) = s.find(':') {
-        s.truncate(i);
+        s = &s[..i];
     }
-    let mut s = s.trim_matches('.').to_string();
+    s = s.trim_matches('.');
     while let Some(rest) = s.strip_prefix("*.") {
-        s = rest.to_string();
+        s = rest;
     }
-    if s.starts_with("www.") && s.matches('.').count() >= 2 {
-        s = s[4..].to_string();
+    if s.as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"www."))
+        && s.bytes().filter(|&b| b == b'.').count() >= 2
+    {
+        s = &s[4..];
     }
-    let labels: Vec<&str> = s.split('.').collect();
-    let label_ok = |l: &&str| {
-        !l.is_empty()
-            && l.len() <= 63
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    };
-    let tld_ok = labels
-        .last()
-        .is_some_and(|t| t.len() >= 2 && !t.chars().all(|c| c.is_ascii_digit()));
-    if s.len() > 253 || labels.len() < 2 || !labels.iter().all(label_ok) || !tld_ok {
-        return invalid(format!("“{}” is not a valid website", raw.trim()));
+
+    if s.len() > 253 {
+        return invalid(format!("“{}” is not a valid website", trimmed));
     }
-    Ok(s)
+
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    let mut has_upper = false;
+    for label in s.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || bytes[0] == b'-'
+            || bytes[bytes.len() - 1] == b'-'
+        {
+            return invalid(format!("“{}” is not a valid website", trimmed));
+        }
+        for &b in bytes {
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+            } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return invalid(format!("“{}” is not a valid website", trimmed));
+            }
+        }
+        label_count += 1;
+        last_label = label;
+    }
+
+    let tld_ok = last_label.len() >= 2 && !last_label.bytes().all(|b| b.is_ascii_digit());
+    if label_count < 2 || !tld_ok {
+        return invalid(format!("“{}” is not a valid website", trimmed));
+    }
+
+    if has_upper {
+        Ok(Cow::Owned(s.to_ascii_lowercase()))
+    } else {
+        Ok(Cow::Borrowed(s))
+    }
+}
+
+pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
+    normalize_domain_cow(raw).map(Cow::into_owned)
 }
 
 pub fn is_protected_process(name: &str) -> bool {

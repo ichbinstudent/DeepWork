@@ -582,7 +582,10 @@ fn accessibility_helpers_expose_roles_icons_and_labels() {
                 .accessible_role(),
             gtk::AccessibleRole::Group
         );
-        set_accessible_name(&toggles.widget, "Duration presets");
+        crate::a11y::set_label(
+            toggles.widget.upcast_ref::<gtk::Widget>(),
+            "Duration presets",
+        );
         assert_accessible_label(&toggles.widget, "Duration presets");
 
         // decorative_image sets Presentation role and keeps it when icon name updates
