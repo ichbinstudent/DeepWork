@@ -4,20 +4,21 @@ pub mod apps;
 mod start_apps;
 pub mod tray;
 
-use std::ptr::null;
-
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Media::timeBeginPeriod;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
 };
+use windows::core::PCWSTR;
 
 /// Tie the app's windows and notifications to its Start menu entry (the
 /// installer gives the shortcut the same id).
 pub fn set_app_id() {
     let id = wide(crate::APP_ID);
     // SAFETY: a valid, NUL-terminated string.
-    unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr())) };
 }
 
 /// GLib's main loop sleeps in steps of the system timer, 15.6 ms by default,
@@ -29,7 +30,7 @@ pub fn set_app_id() {
 pub fn fine_timer() {
     if std::env::var_os("DEEPWORK_COARSE_TIMER").is_none() {
         // SAFETY: no preconditions; the period lasts until the process ends.
-        unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
+        unsafe { timeBeginPeriod(1) };
     }
 }
 
@@ -43,8 +44,8 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub fn hand_over_to_running_copy(background: bool) -> bool {
     let name = wide(r"Local\io.github.ichbinstudent.DeepWork");
     // SAFETY: valid name. The handle stays open for the life of the process.
-    let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-    if mutex.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+    if mutex.is_err() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return false;
     }
     if background {
@@ -54,15 +55,14 @@ pub fn hand_over_to_running_copy(background: bool) -> bool {
     // The other copy may still be starting up.
     for _ in 0..30 {
         // SAFETY: valid class name.
-        let hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
-        if !hwnd.is_null() {
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
             let mut pid = 0;
             // SAFETY: valid window handle and out pointer. This copy was
             // just started by the user, so it may hand the foreground on.
             unsafe {
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                AllowSetForegroundWindow(pid);
-                PostMessageW(hwnd, tray::SHOW, 0, 0);
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(hwnd), tray::SHOW, WPARAM(0), LPARAM(0));
             }
             break;
         }
