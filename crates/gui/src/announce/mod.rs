@@ -65,15 +65,6 @@ pub fn format_search_announcement(count: usize, tab_label: &str) -> String {
     }
 }
 
-/// Plain-text screen reader summary for filtered domain search results.
-pub fn format_domain_search_announcement(count: usize, singular: &str, plural: &str) -> String {
-    match count {
-        0 => format!("No matching {plural}"),
-        1 => format!("1 matching {singular}"),
-        n => format!("{n} matching {plural}"),
-    }
-}
-
 /// Plain-text screen reader summary for the start-block duration and end time.
 pub fn format_duration_announcement(duration: &str, ends: &str) -> String {
     format!("{duration}, {ends}")

@@ -8,7 +8,6 @@ use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::BlockStatus;
 use gtk::{gio, glib};
 
-use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::util::{FormError, FormStatus, has_focus_within};
 use crate::window::{Ctx, EditorReturnTarget};
@@ -46,15 +45,15 @@ struct Editor {
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
-    add_site: adw::EntryRow,
     sites_search: gtk::SearchEntry,
-    sites_page_limit: Cell<usize>,
-    sites_announce_timer: RefCell<Option<glib::SourceId>>,
+    exceptions_search: gtk::SearchEntry,
+    sites_limit: Cell<usize>,
+    exceptions_limit: Cell<usize>,
+    sites_announce_debounce: RefCell<Option<glib::SourceId>>,
+    exceptions_announce_debounce: RefCell<Option<glib::SourceId>>,
+    add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
-    exceptions_search: gtk::SearchEntry,
-    exceptions_page_limit: Cell<usize>,
-    exceptions_announce_timer: RefCell<Option<glib::SourceId>>,
     add_app: adw::EntryRow,
     password: adw::PasswordEntryRow,
     site_error: FormError,
@@ -90,20 +89,16 @@ impl Editor {
             .placeholder_text("Search websites")
             .hexpand(true)
             .margin_top(12)
-            .visible(false)
-            .build();
-        a11y::set_label(&sites_search, "Search websites");
-        let add_exception = adw::EntryRow::builder()
-            .title("Add exception, e.g. linkedin.com")
-            .show_apply_button(true)
             .build();
         let exceptions_search = gtk::SearchEntry::builder()
             .placeholder_text("Search website exceptions")
             .hexpand(true)
             .margin_top(12)
-            .visible(false)
             .build();
-        a11y::set_label(&exceptions_search, "Search website exceptions");
+        let add_exception = adw::EntryRow::builder()
+            .title("Add exception, e.g. linkedin.com")
+            .show_apply_button(true)
+            .build();
         let add_app = adw::EntryRow::builder().show_apply_button(true).build();
         let password = adw::PasswordEntryRow::builder()
             .title(if has_password {
@@ -164,15 +159,15 @@ impl Editor {
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
-            add_site,
             sites_search,
-            sites_page_limit: Cell::new(PAGE_SIZE),
-            sites_announce_timer: RefCell::new(None),
+            exceptions_search,
+            sites_limit: Cell::new(PAGE_SIZE),
+            exceptions_limit: Cell::new(PAGE_SIZE),
+            sites_announce_debounce: RefCell::new(None),
+            exceptions_announce_debounce: RefCell::new(None),
+            add_site,
             import_sites,
             add_exception,
-            exceptions_search,
-            exceptions_page_limit: Cell::new(PAGE_SIZE),
-            exceptions_announce_timer: RefCell::new(None),
             add_app,
             password,
             site_error,
@@ -217,10 +212,13 @@ impl Editor {
             cancellable.cancel();
         }
         self.importing.set(false);
-        if let Some(id) = self.sites_announce_timer.borrow_mut().take() {
+    }
+
+    pub(super) fn cancel_search_announcements(&self) {
+        if let Some(id) = self.sites_announce_debounce.borrow_mut().take() {
             id.remove();
         }
-        if let Some(id) = self.exceptions_announce_timer.borrow_mut().take() {
+        if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
             id.remove();
         }
     }

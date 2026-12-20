@@ -38,7 +38,7 @@ pub(super) fn unlock_cooldown(
     content.append(&primary_btn);
     content.append(&cancel_btn);
 
-    let dialog = dialog_shell("Cooldown unlock", 460, &content);
+    let dialog = dialog_shell(scope.cooldown_dialog_title(), 460, &content);
     let in_flight = Rc::new(Cell::new(false));
     let id = block.id.clone();
     let fallback_block = block.clone();
@@ -85,8 +85,15 @@ pub(super) fn unlock_cooldown(
             let busy = in_flight.get();
             if b.cooldown_claim_until > now {
                 let claim_until = b.cooldown_claim_until;
+                let cancel_note = if b.active {
+                    "or cancel to stay focused."
+                } else {
+                    "or cancel to keep settings locked."
+                };
                 status_label.set_label(&format!(
-                    "The cooldown for “{name}” has finished. Confirm now to unlock, or cancel to stay focused."
+                    "The cooldown for “{name}” has finished. Confirm now to unlock {} for {}, {cancel_note}",
+                    scope.target_phrase(),
+                    scope.grace_label(),
                 ));
                 timer_label.set_label(&format_clock(claim_until - now));
                 timer_label.set_visible(true);
@@ -95,15 +102,22 @@ pub(super) fn unlock_cooldown(
                     format_time(claim_until)
                 ));
                 detail_label.set_visible(true);
-                primary_btn.set_label("Confirm Unlock");
+                primary_btn.set_label(scope.confirm_action_label());
                 primary_btn.set_visible(true);
                 primary_btn.set_sensitive(!busy);
                 cancel_btn.set_visible(true);
                 cancel_btn.set_sensitive(!busy);
             } else if b.cooldown_unlock_at > now {
                 let unlock_at = b.cooldown_unlock_at;
+                let wait_note = if b.active {
+                    format!("Blocking stays active while the cooldown counts down for “{name}”.")
+                } else {
+                    format!("Settings stay locked while the cooldown counts down for “{name}”.")
+                };
                 status_label.set_label(&format!(
-                    "Blocking stays active while the cooldown counts down for “{name}”. When it finishes, you will have 5 minutes to confirm the unlock."
+                    "{wait_note} When it finishes, you will have 5 minutes to confirm unlocking {} for {}.",
+                    scope.target_phrase(),
+                    scope.grace_label(),
                 ));
                 timer_label.set_label(&format_clock(unlock_at - now));
                 timer_label.set_visible(true);
@@ -113,8 +127,15 @@ pub(super) fn unlock_cooldown(
                 cancel_btn.set_visible(true);
                 cancel_btn.set_sensitive(!busy);
             } else {
+                let wait_note = if b.active {
+                    "Full blocking stays active until the timer finishes"
+                } else {
+                    "Settings stay locked until the timer finishes"
+                };
                 status_label.set_label(&format!(
-                    "To unlock “{name}”, start a {}-minute cooldown. Full blocking stays active until the timer finishes, then you must confirm within 5 minutes.",
+                    "To unlock {} for “{name}” for {}, start a {}-minute cooldown. {wait_note}, then you must confirm within 5 minutes.",
+                    scope.target_phrase(),
+                    scope.grace_label(),
                     b.config.cooldown_minutes
                 ));
                 timer_label.set_visible(false);

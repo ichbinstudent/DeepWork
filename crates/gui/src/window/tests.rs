@@ -645,9 +645,14 @@ fn editor_schedule_labels_and_inline_validation_error() {
         let mut dropdowns = Vec::new();
         let mut day_box = None;
         let mut form_error_box = None;
+        let mut overnight_hint = None;
         walk_widgets(&range_builder, &mut |w| {
             if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                labels.push(lbl.label().to_string());
+                let text = lbl.label().to_string();
+                if text == "Overnight: continues into the next day" {
+                    overnight_hint = Some(lbl.clone());
+                }
+                labels.push(text);
             }
             if let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
                 && btn.has_css_class("schedule-day-btn")
@@ -672,6 +677,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
 
         let day_box = day_box.expect("day_box WrapBox");
         let err_box = form_error_box.expect("inline schedule FormError");
+        let overnight_hint = overnight_hint.expect("overnight schedule hint label");
         let err_label = err_box
             .first_child()
             .and_then(|c| c.next_sibling())
@@ -681,6 +687,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
             find_button_with_label(&range_builder, "Add range").expect("Add range button");
 
         assert!(!err_box.get_visible());
+        assert!(!overnight_hint.get_visible());
 
         // Unselect all days and click Add range -> persistent inline error on day_box.
         for btn in &day_buttons {
@@ -696,20 +703,30 @@ fn editor_schedule_labels_and_inline_validation_error() {
         assert!(!err_box.get_visible());
         assert!(!day_box.has_css_class("error"));
 
-        // Invalid time bounds (start 17:00 >= end 09:00) -> inline error on end_dd.
+        // Equal start and end times (17:00 == 17:00) -> inline error on end_dd.
         let start_dd = &dropdowns[0];
         let end_dd = &dropdowns[1];
         start_dd.set_selected(34); // 17:00
-        end_dd.set_selected(17); // 09:00
+        end_dd.set_selected(33); // 17:00
         add_range_btn.emit_clicked();
         assert!(err_box.get_visible());
-        assert_eq!(err_label.label(), "End time must be after start time");
+        assert_eq!(err_label.label(), "Start and end times must be different");
         assert!(end_dd.has_css_class("error"));
 
         // Changing end dropdown clears the error.
         end_dd.set_selected(35); // 18:00
         assert!(!err_box.get_visible());
         assert!(!end_dd.has_css_class("error"));
+
+        // Overnight range (17:00 -> 09:00) shows the overnight hint and succeeds.
+        end_dd.set_selected(17); // 09:00
+        assert!(overnight_hint.get_visible());
+        add_range_btn.emit_clicked();
+        assert!(!err_box.get_visible());
+        assert!(!end_dd.has_css_class("error"));
+
+        end_dd.set_selected(35); // 18:00
+        assert!(!overnight_hint.get_visible());
     });
 }
 
@@ -925,6 +942,301 @@ fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
         ),
         DebugShotAction::Timeout
     );
+}
+
+fn find_search_entry(root: &gtk::Widget, control_name: &str) -> Option<gtk::SearchEntry> {
+    let target = format!("dw-ctrl:{control_name}");
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && w.widget_name().as_str() == target
+            && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+        {
+            found = Some(entry.clone());
+        }
+    });
+    found
+}
+
+fn find_remove_button(row: &gtk::ListBoxRow) -> Option<gtk::Button> {
+    let mut found = None;
+    walk_widgets(row.upcast_ref(), &mut |w| {
+        if found.is_none()
+            && w.widget_name().as_str() == "dw-ctrl:remove"
+            && let Some(btn) = w.downcast_ref::<gtk::Button>()
+        {
+            found = Some(btn.clone());
+        }
+    });
+    found
+}
+
+fn find_preferences_group_by_prefix(
+    root: &gtk::Widget,
+    prefix: &str,
+) -> Option<adw::PreferencesGroup> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(group) = w.downcast_ref::<adw::PreferencesGroup>()
+            && group.title().as_str().starts_with(prefix)
+        {
+            found = Some(group.clone());
+        }
+    });
+    found
+}
+
+fn list_row_keys_in_group(group: &adw::PreferencesGroup) -> Vec<String> {
+    let mut keys = Vec::new();
+    walk_widgets(group.upcast_ref(), &mut |w| {
+        if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
+            && let Some(key) = row_key(row)
+        {
+            keys.push(key);
+        }
+    });
+    keys
+}
+
+fn set_search_query(entry: &gtk::SearchEntry, query: &str) {
+    entry.set_text(query);
+    entry.emit_by_name::<()>("search-changed", &[]);
+}
+
+#[test]
+fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-sites", "Large Block", false, false);
+        block.config.websites = (0..250)
+            .map(|i| {
+                if i == 10 {
+                    "target-old.example.org".to_string()
+                } else {
+                    format!("site-{i:03}.example.com")
+                }
+            })
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let sites_group =
+            find_preferences_group_by_prefix(page.upcast_ref(), "Websites").expect("sites group");
+        let search = find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+
+        assert!(search.property::<bool>("visible"));
+        assert!(search.is_sensitive());
+        assert_eq!(sites_group.title().as_str(), "Websites (250)");
+
+        // Initial page renders 100 websites + Show more + Remove All Websites.
+        let initial_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(initial_keys.len(), 102);
+        assert!(initial_keys.contains(&"site-249.example.com".to_string()));
+        assert!(!initial_keys.contains(&"target-old.example.org".to_string()));
+        assert_eq!(initial_keys[100], "__more__");
+        assert_eq!(initial_keys[101], "__clear__");
+
+        let more_row = find_row_by_key(sites_group.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("interactive Show more ButtonRow");
+        assert_eq!(more_row.title().as_str(), "Show 100 more (150 remaining)");
+
+        // Activating Show more reveals the next 100 entries.
+        more_row.emit_by_name::<()>("activated", &[]);
+        let page2_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(page2_keys.len(), 202);
+        let more_row2 = find_row_by_key(sites_group.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("second Show more ButtonRow");
+        assert_eq!(more_row2.title().as_str(), "Show 50 more (50 remaining)");
+
+        // Activating Show more again reveals all remaining entries and hides Show more.
+        more_row2.emit_by_name::<()>("activated", &[]);
+        let page3_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(page3_keys.len(), 251);
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__more__").is_none());
+        assert!(page3_keys.contains(&"target-old.example.org".to_string()));
+
+        // Typing into search does NOT mark the editor dirty.
+        set_search_query(&search, "TARGET-OLD");
+        assert!(
+            !ctx.has_unsaved_editor_changes(),
+            "typing in website search must not mark editor dirty"
+        );
+        assert_eq!(sites_group.title().as_str(), "Websites (1 of 250)");
+        let filtered_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(filtered_keys, vec!["target-old.example.org", "__clear__"]);
+
+        // Searching for a non-existent domain shows the empty-state row.
+        set_search_query(&search, "does-not-exist");
+        assert_eq!(sites_group.title().as_str(), "Websites (0 of 250)");
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(!ctx.has_unsaved_editor_changes());
+
+        // Search back to target-old and remove only that domain; active filter stays intact.
+        set_search_query(&search, "target-old");
+        let target_row =
+            find_row_by_key(sites_group.upcast_ref(), "target-old.example.org").expect("row");
+        let rm = find_remove_button(&target_row).expect("remove button");
+        assert!(rm.is_sensitive());
+        rm.emit_clicked();
+
+        assert_eq!(search.text().as_str(), "target-old");
+        assert_eq!(sites_group.title().as_str(), "Websites (0 of 249)");
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(ctx.has_unsaved_editor_changes());
+
+        // Clearing search resets pagination back to 100 rows.
+        set_search_query(&search, "");
+        assert_eq!(sites_group.title().as_str(), "Websites (249)");
+        let reset_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(reset_keys.len(), 102);
+
+        assert!(ctx.blocks_nav.pop());
+    });
+}
+
+#[test]
+fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-locked-block", "Strict Block", true, true);
+        block.settings_locked = true;
+        block.config.websites = (0..130)
+            .map(|i| {
+                if i == 5 {
+                    "original-old.example.com".to_string()
+                } else {
+                    format!("blocked-{i:03}.example.com")
+                }
+            })
+            .collect();
+        block.config.website_exceptions = (0..130)
+            .map(|i| {
+                if i == 3 {
+                    "old-exception.example.org".to_string()
+                } else {
+                    format!("exc-{i:03}.example.org")
+                }
+            })
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let sites_group =
+            find_preferences_group_by_prefix(page.upcast_ref(), "Websites").expect("sites group");
+        let exc_group = find_preferences_group_by_prefix(page.upcast_ref(), "Website exceptions")
+            .expect("exceptions group");
+        let sites_search =
+            find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+        let exc_search =
+            find_search_entry(page.upcast_ref(), "exceptions-search").expect("exceptions search");
+
+        assert!(sites_search.is_sensitive());
+        assert!(exc_search.is_sensitive());
+
+        // Original blocked website beyond row 100 is searchable, but Remove is disabled.
+        set_search_query(&sites_search, "original-old");
+        let orig_row = find_row_by_key(sites_group.upcast_ref(), "original-old.example.com")
+            .expect("original old site");
+        let orig_rm = find_remove_button(&orig_row).expect("remove button");
+        assert!(
+            !orig_rm.is_sensitive(),
+            "locked blocked website must keep Remove disabled"
+        );
+
+        // Add a new unsaved website while locked; searching finds it with Remove enabled.
+        let mut add_site_row = None;
+        walk_widgets(sites_group.upcast_ref(), &mut |w| {
+            if add_site_row.is_none()
+                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
+            {
+                add_site_row = Some(entry.clone());
+            }
+        });
+        let add_site = add_site_row.expect("add_site EntryRow");
+        add_site.set_text("unsaved-new.example.net");
+        add_site.emit_by_name::<()>("apply", &[]);
+
+        set_search_query(&sites_search, "unsaved-new");
+        let new_row = find_row_by_key(sites_group.upcast_ref(), "unsaved-new.example.net")
+            .expect("newly added site");
+        let new_rm = find_remove_button(&new_row).expect("remove button");
+        assert!(
+            new_rm.is_sensitive(),
+            "unsaved website added while locked must be removable"
+        );
+        new_rm.emit_clicked();
+        assert_eq!(sites_group.title().as_str(), "Websites (0 of 130)");
+
+        // Older website exception beyond row 100 is searchable and removable while locked.
+        set_search_query(&exc_search, "old-exception");
+        assert_eq!(exc_group.title().as_str(), "Website exceptions (1 of 130)");
+        let exc_row = find_row_by_key(exc_group.upcast_ref(), "old-exception.example.org")
+            .expect("old exception row");
+        let exc_rm = find_remove_button(&exc_row).expect("exception remove button");
+        assert!(
+            exc_rm.is_sensitive(),
+            "website exceptions must stay removable while locked"
+        );
+        exc_rm.emit_clicked();
+        assert_eq!(exc_group.title().as_str(), "Website exceptions (0 of 129)");
+        assert!(find_row_by_key(exc_group.upcast_ref(), "__empty__").is_some());
+
+        // Pagination on exceptions works too.
+        set_search_query(&exc_search, "");
+        assert_eq!(exc_group.title().as_str(), "Website exceptions (129)");
+        let exc_more = find_row_by_key(exc_group.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("exceptions Show more row");
+        assert_eq!(exc_more.title().as_str(), "Show 29 more (29 remaining)");
+        exc_more.emit_by_name::<()>("activated", &[]);
+        assert!(find_row_by_key(exc_group.upcast_ref(), "__more__").is_none());
+
+        assert!(ctx.blocks_nav.pop());
+    });
+}
+
+#[test]
+fn locked_allow_mode_search_removes_older_allowed_website() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-locked-allow", "Allow Only", true, true);
+        block.settings_locked = true;
+        block.config.website_mode = deepwork_core::model::WebsiteMode::Allow;
+        block.config.websites = (0..125)
+            .map(|i| {
+                if i == 2 {
+                    "docs.rs".to_string()
+                } else {
+                    format!("allowed-{i:03}.example.com")
+                }
+            })
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let sites_group = find_preferences_group_by_prefix(page.upcast_ref(), "Allowed websites")
+            .expect("allowed websites group");
+        let search = find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+
+        assert!(search.is_sensitive());
+        set_search_query(&search, "docs.rs");
+        assert_eq!(sites_group.title().as_str(), "Allowed websites (1 of 125)");
+
+        let docs_row = find_row_by_key(sites_group.upcast_ref(), "docs.rs").expect("docs.rs row");
+        let rm = find_remove_button(&docs_row).expect("remove button");
+        assert!(
+            rm.is_sensitive(),
+            "allowed websites must be removable in locked Allow mode"
+        );
+        rm.emit_clicked();
+        assert_eq!(sites_group.title().as_str(), "Allowed websites (0 of 124)");
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+
+        assert!(ctx.blocks_nav.pop());
+    });
 }
 
 #[test]
@@ -1168,112 +1480,5 @@ fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
         assert_eq!(running_ph.label().as_str(), "Nothing here");
 
         dialog.close();
-    });
-}
-
-#[test]
-fn editor_inline_search_and_paging_for_websites_and_exceptions() {
-    run_on_gtk_thread(|| {
-        let mut block = make_block("blk-large", "Large", false, false);
-        block.config.websites = (0..150)
-            .map(|i| format!("site-{i:03}.example.com"))
-            .collect();
-        block.config.website_exceptions = (0..120)
-            .map(|i| format!("exc-{i:03}.example.com"))
-            .collect();
-        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
-
-        crate::editor::open(&ctx, Some(&block));
-        let page = ctx.blocks_nav.visible_page().expect("editor page");
-
-        let find_search = |placeholder: &str| -> gtk::SearchEntry {
-            let mut found = None;
-            walk_widgets(page.upcast_ref(), &mut |w| {
-                if found.is_none()
-                    && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
-                    && s.placeholder_text().as_deref() == Some(placeholder)
-                {
-                    found = Some(s.clone());
-                }
-            });
-            found.expect("search entry")
-        };
-
-        let sites_search = find_search("Search websites");
-        let exc_search = find_search("Search website exceptions");
-        assert!(sites_search.is_visible());
-        assert!(exc_search.is_visible());
-
-        // Initially only the newest 100 sites are rendered (site-149 down to site-050),
-        // so site-005 is hidden behind the interactive Show more ButtonRow.
-        assert!(find_row_by_key(page.upcast_ref(), "site-149.example.com").is_some());
-        assert!(find_row_by_key(page.upcast_ref(), "site-005.example.com").is_none());
-        let more_row = find_row_by_key(page.upcast_ref(), "__more__")
-            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
-            .expect("interactive Show more button row");
-        assert_eq!(more_row.title().as_str(), "Show more (50 remaining)");
-
-        // Clicking Show more loads the remaining 50 rows and removes the overflow row for websites.
-        more_row.activate();
-        assert!(find_row_by_key(page.upcast_ref(), "site-005.example.com").is_some());
-
-        // Typing a search query resets paging and finds an older website beyond index 100,
-        // allowing individual removal.
-        sites_search.set_text("SITE-005");
-        sites_search.emit_by_name::<()>("search-changed", &[]);
-        let row_005 = find_row_by_key(page.upcast_ref(), "site-005.example.com")
-            .expect("matching older site row");
-        assert!(find_row_by_key(page.upcast_ref(), "site-149.example.com").is_none());
-
-        // Remove site-005 individually.
-        let mut rm_btn: Option<gtk::Button> = None;
-        walk_widgets(row_005.upcast_ref(), &mut |w| {
-            if rm_btn.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::Button>()
-            {
-                rm_btn = Some(btn.clone());
-            }
-        });
-        rm_btn
-            .expect("remove button on matching site")
-            .emit_clicked();
-        assert!(find_row_by_key(page.upcast_ref(), "site-005.example.com").is_none());
-        // Now the query matches zero websites, so the empty-state row is shown.
-        let empty_row = find_row_by_key(page.upcast_ref(), "__empty__")
-            .and_then(|r| r.downcast::<adw::ActionRow>().ok())
-            .expect("empty state row on zero-match website search");
-        assert_eq!(empty_row.title().as_str(), "No matching websites");
-
-        // Clearing search resets page limit back to 100 rows (149 total -> 49 remaining).
-        sites_search.set_text("");
-        sites_search.emit_by_name::<()>("search-changed", &[]);
-        assert!(find_row_by_key(page.upcast_ref(), "site-004.example.com").is_none());
-        let more_after = find_row_by_key(page.upcast_ref(), "__more__")
-            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
-            .expect("Show more row after search reset");
-        assert_eq!(more_after.title().as_str(), "Show more (49 remaining)");
-
-        // Same for website exceptions: search finds exc-003 beyond index 100 and removes it.
-        assert!(find_row_by_key(page.upcast_ref(), "exc-003.example.com").is_none());
-        exc_search.set_text("EXC-003");
-        exc_search.emit_by_name::<()>("search-changed", &[]);
-        let exc_row = find_row_by_key(page.upcast_ref(), "exc-003.example.com")
-            .expect("matching older exception row");
-        let mut exc_rm: Option<gtk::Button> = None;
-        walk_widgets(exc_row.upcast_ref(), &mut |w| {
-            if exc_rm.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::Button>()
-            {
-                exc_rm = Some(btn.clone());
-            }
-        });
-        exc_rm.expect("remove button on exception").emit_clicked();
-        assert!(find_row_by_key(page.upcast_ref(), "exc-003.example.com").is_none());
-        let exc_empty = find_row_by_key(page.upcast_ref(), "__empty__")
-            .and_then(|r| r.downcast::<adw::ActionRow>().ok())
-            .expect("empty state row on zero-match exception search");
-        assert_eq!(exc_empty.title().as_str(), "No matching website exceptions");
-
-        ctx.blocks_nav.pop();
     });
 }

@@ -207,3 +207,49 @@ fn record_site_blocks_emits_events_and_respects_max_events() {
         format!("site{}.example is blocked", MAX_EVENTS + 24)
     );
 }
+
+#[test]
+fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let single_meta = BlockMeta {
+        block_name: "Docs Only".into(),
+        unblock_at: Some(T + 1800.0),
+        break_available: true,
+    };
+    let mut merged_meta = single_meta.clone();
+    merged_meta.merge(&BlockMeta {
+        block_name: "Strict Study".into(),
+        unblock_at: Some(T + 3600.0),
+        break_available: false,
+    });
+
+    d.record_site_blocks(
+        T,
+        vec![
+            SiteBlockEvent {
+                host: "news.example".into(),
+                meta: Some(single_meta),
+            },
+            SiteBlockEvent {
+                host: "social.example".into(),
+                meta: Some(merged_meta),
+            },
+        ],
+    );
+
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T).data).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "site_blocked");
+    assert_eq!(events[0].title, "news.example is blocked");
+    assert!(events[0].body.contains("Blocked by “Docs Only”"));
+    assert!(events[0].body.contains("30 min"));
+    assert!(events[0].body.contains("break available"));
+
+    assert_eq!(events[1].kind, "site_blocked");
+    assert_eq!(events[1].title, "social.example is blocked");
+    assert!(events[1].body.contains("Blocked by “Strict Study”"));
+    assert!(events[1].body.contains("1 h 00 min"));
+    assert!(!events[1].body.contains("break available"));
+    assert_ne!(events[1].body, "Blocked by DeepWork.");
+}

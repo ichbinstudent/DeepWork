@@ -43,18 +43,36 @@ mod unix_pty_tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use deepwork_core::model::{BlockConfig, LockKind};
+    use deepwork_core::model::{BlockConfig, LockKind, UnlockScope};
     use deepwork_core::protocol::{BlockStatus, Request, Response, Status};
 
     struct MockDaemon {
         sock_path: PathBuf,
         stop: Arc<AtomicBool>,
-        unlock_responses: Arc<Mutex<Vec<String>>>,
+        unlock_responses: Arc<Mutex<Vec<(String, UnlockScope)>>>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
     impl MockDaemon {
         fn start(lock: LockKind, challenge_text: &str) -> Self {
+            Self::start_with_block(
+                BlockStatus {
+                    id: "blk1".into(),
+                    config: BlockConfig {
+                        name: "Focus".into(),
+                        lock,
+                        ..Default::default()
+                    },
+                    active: true,
+                    enforcing: true,
+                    locked: true,
+                    ..Default::default()
+                },
+                challenge_text,
+            )
+        }
+
+        fn start_with_block(block: BlockStatus, challenge_text: &str) -> Self {
             let sock_path = std::env::temp_dir().join(format!(
                 "deepworkctl-pty-test-{}-{:?}.sock",
                 std::process::id(),
@@ -85,18 +103,7 @@ mod unix_pty_tests {
                                     Request::Status { .. } => {
                                         let status = Status {
                                             version: "test".into(),
-                                            blocks: vec![BlockStatus {
-                                                id: "blk1".into(),
-                                                config: BlockConfig {
-                                                    name: "Focus".into(),
-                                                    lock,
-                                                    ..Default::default()
-                                                },
-                                                active: true,
-                                                enforcing: true,
-                                                locked: true,
-                                                ..Default::default()
-                                            }],
+                                            blocks: vec![block.clone()],
                                             ..Default::default()
                                         };
                                         Response::ok(status)
@@ -104,8 +111,13 @@ mod unix_pty_tests {
                                     Request::UnlockChallenge { .. } => {
                                         Response::ok(challenge.clone())
                                     }
-                                    Request::Unlock { response, .. } => {
-                                        responses_bg.lock().unwrap().push(response);
+                                    Request::RequestCooldownUnlock { .. } => {
+                                        Response::ok(deepwork_core::now() + 15.0 * 60.0)
+                                    }
+                                    Request::Unlock {
+                                        response, scope, ..
+                                    } => {
+                                        responses_bg.lock().unwrap().push((response, scope));
                                         Response::ok(())
                                     }
                                     _ => Response::err("unexpected request"),
@@ -203,13 +215,13 @@ mod unix_pty_tests {
         collected
     }
 
-    fn spawn_on_pty(sock: &PathBuf, slave: File) -> std::process::Child {
+    fn spawn_on_pty_args(sock: &PathBuf, slave: File, args: &[&str]) -> std::process::Child {
         let slave_out = slave.try_clone().expect("clone slave for stdout");
         let slave_err = slave.try_clone().expect("clone slave for stderr");
         let exe = env!("CARGO_BIN_EXE_deepworkctl");
         unsafe {
             Command::new(exe)
-                .args(["unlock", "Focus"])
+                .args(args)
                 .env("DEEPWORK_SOCKET", sock)
                 .stdin(Stdio::from_raw_fd(slave.into_raw_fd()))
                 .stdout(Stdio::from_raw_fd(slave_out.into_raw_fd()))
@@ -217,6 +229,10 @@ mod unix_pty_tests {
                 .spawn()
                 .expect("spawn deepworkctl on pty")
         }
+    }
+
+    fn spawn_on_pty(sock: &PathBuf, slave: File) -> std::process::Child {
+        spawn_on_pty_args(sock, slave, &["unlock", "Focus"])
     }
 
     #[test]
@@ -251,7 +267,11 @@ mod unix_pty_tests {
         );
         assert_eq!(
             daemon.unlock_responses.lock().unwrap().as_slice(),
-            &[secret.to_string()]
+            &[(secret.to_string(), UnlockScope::Session)]
+        );
+        assert!(
+            all_output.contains("Unlocked the running session for “Focus” for 5 minutes"),
+            "missing scope/grace success output: {all_output:?}"
         );
     }
 
@@ -317,7 +337,79 @@ mod unix_pty_tests {
         );
         assert_eq!(
             daemon.unlock_responses.lock().unwrap().as_slice(),
-            &[challenge.to_string()]
+            &[(challenge.to_string(), UnlockScope::Session)]
+        );
+        assert!(
+            all_output.contains("Unlocked the running session for “Focus” for 5 minutes"),
+            "missing scope/grace success output: {all_output:?}"
+        );
+    }
+
+    #[test]
+    fn unlock_settings_cooldown_hint_and_confirm_on_idle_block() {
+        let idle_block = BlockStatus {
+            id: "blk1".into(),
+            config: BlockConfig {
+                name: "Focus".into(),
+                lock: LockKind::Cooldown,
+                cooldown_minutes: 15,
+                ..Default::default()
+            },
+            active: false,
+            enforcing: false,
+            protected: true,
+            locked: true,
+            settings_locked: true,
+            ..Default::default()
+        };
+        let daemon = MockDaemon::start_with_block(idle_block.clone(), "");
+        let (mut master, slave) = open_pty();
+        let mut child =
+            spawn_on_pty_args(&daemon.sock_path, slave, &["unlock", "Focus", "settings"]);
+
+        let status = child.wait().expect("wait for deepworkctl");
+        let output = drain_pty(&mut master, Duration::from_millis(300));
+        assert!(
+            status.success(),
+            "expected cooldown request to succeed: {output:?}"
+        );
+        assert!(
+            output.contains("deepworkctl unlock Focus settings"),
+            "expected settings confirmation command, got: {output:?}"
+        );
+        assert!(
+            output.contains("Settings stay locked"),
+            "expected idle cooldown copy, got: {output:?}"
+        );
+        assert!(
+            !output.contains("Blocking stays active"),
+            "idle block must not claim blocking stays active: {output:?}"
+        );
+
+        // Now confirm during claim window.
+        let mut claim_block = idle_block;
+        claim_block.cooldown_claim_until = deepwork_core::now() + 180.0;
+        let claim_daemon = MockDaemon::start_with_block(claim_block, "");
+        let (mut master2, slave2) = open_pty();
+        let mut child2 = spawn_on_pty_args(
+            &claim_daemon.sock_path,
+            slave2,
+            &["unlock", "Focus", "settings"],
+        );
+
+        let status2 = child2.wait().expect("wait for deepworkctl");
+        let output2 = drain_pty(&mut master2, Duration::from_millis(300));
+        assert!(
+            status2.success(),
+            "expected cooldown confirm to succeed: {output2:?}"
+        );
+        assert!(
+            output2.contains("Unlocked settings for “Focus” for 15 minutes"),
+            "expected settings success output with grace window, got: {output2:?}"
+        );
+        assert_eq!(
+            claim_daemon.unlock_responses.lock().unwrap().as_slice(),
+            &[(String::new(), UnlockScope::Settings)]
         );
     }
 }

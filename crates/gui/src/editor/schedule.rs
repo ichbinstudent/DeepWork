@@ -313,22 +313,46 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     }
     range_builder.append(&day_box);
 
+    let overnight_hint = gtk::Label::builder()
+        .label("Overnight: continues into the next day")
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["caption", "muted-text"])
+        .build();
+
     let start_labels: Vec<String> = (0..48).map(|i| format_hm(i * 30)).collect();
     let start_strs: Vec<&str> = start_labels.iter().map(String::as_str).collect();
     let start_dd = gtk::DropDown::from_strings(&start_strs);
     start_dd.set_selected(18); // 09:00
-    {
-        let err = schedule_error.clone();
-        start_dd.connect_selected_notify(move |_| err.clear());
-    }
 
     let end_labels: Vec<String> = (1..=48).map(|i| format_hm(i * 30)).collect();
     let end_strs: Vec<&str> = end_labels.iter().map(String::as_str).collect();
     let end_dd = gtk::DropDown::from_strings(&end_strs);
     end_dd.set_selected(33); // 17:00
+
+    let sync_overnight_hint = {
+        let (start_dd, end_dd, overnight_hint) =
+            (start_dd.clone(), end_dd.clone(), overnight_hint.clone());
+        move || {
+            let start_min = start_dd.selected() * 30;
+            let end_min = (end_dd.selected() + 1) * 30;
+            overnight_hint.set_visible(end_min < start_min);
+        }
+    };
     {
-        let err = schedule_error.clone();
-        end_dd.connect_selected_notify(move |_| err.clear());
+        let (err, sync_hint) = (schedule_error.clone(), sync_overnight_hint.clone());
+        start_dd.connect_selected_notify(move |_| {
+            err.clear();
+            sync_hint();
+        });
+    }
+    {
+        let (err, sync_hint) = (schedule_error.clone(), sync_overnight_hint);
+        end_dd.connect_selected_notify(move |_| {
+            err.clear();
+            sync_hint();
+        });
     }
 
     {
@@ -396,6 +420,7 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     time_row.append(&end_pair);
     time_row.append(&add_range_btn);
     range_builder.append(&time_row);
+    range_builder.append(&overnight_hint);
     range_builder.append(schedule_error.widget());
 
     sched_group.add(&range_builder);
