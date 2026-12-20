@@ -14,7 +14,7 @@ use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, badge, block_summary, decorative_lock_icon, dot, icon_button,
+    AsyncFocusGuard, badge, block_summary, decorative_lock_icon, dot, glib_escape, icon_button,
     icon_button_labeled, live_line, pill, plural, rebuild_listbox, row_key, set_control_name,
     set_row_key, set_visible_with_fallback, short_duration, text_button, text_button_labeled,
 };
@@ -305,10 +305,6 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
     let (ctx, b) = (ctx.clone(), b.clone());
     row.connect_activated(move |_| editor::open(&ctx, Some(&b)));
     row
-}
-
-fn glib_escape(s: &str) -> String {
-    gtk::glib::markup_escape_text(s).to_string()
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
