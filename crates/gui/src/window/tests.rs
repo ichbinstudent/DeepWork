@@ -815,3 +815,98 @@ fn unlock_random_challenge_is_selectable() {
         dialog.force_close();
     });
 }
+
+#[test]
+fn debug_shot_retries_until_dimensions_node_and_renderer_are_ready() {
+    use std::time::Duration;
+
+    let before_deadline = Duration::from_millis(2500);
+
+    // 0x0 allocation retries before deadline.
+    let zero_size = DebugShotProbe {
+        width: 0,
+        height: 0,
+        has_node: false,
+        has_renderer: true,
+    };
+    assert_eq!(
+        decide_debug_shot(zero_size, before_deadline, DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Retry
+    );
+
+    // Non-positive single dimension retries before deadline.
+    let zero_height = DebugShotProbe {
+        width: 1000,
+        height: 0,
+        has_node: true,
+        has_renderer: true,
+    };
+    assert_eq!(
+        decide_debug_shot(zero_height, before_deadline, DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Retry
+    );
+
+    // Allocated window without a render node retries before deadline.
+    let missing_node = DebugShotProbe {
+        width: 1000,
+        height: 760,
+        has_node: false,
+        has_renderer: true,
+    };
+    assert_eq!(
+        decide_debug_shot(missing_node, before_deadline, DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Retry
+    );
+
+    // Allocated window without a renderer retries before deadline.
+    let missing_renderer = DebugShotProbe {
+        width: 1000,
+        height: 760,
+        has_node: true,
+        has_renderer: false,
+    };
+    assert_eq!(
+        decide_debug_shot(missing_renderer, before_deadline, DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Retry
+    );
+}
+
+#[test]
+fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
+    use std::time::Duration;
+
+    let ready = DebugShotProbe {
+        width: 1000,
+        height: 760,
+        has_node: true,
+        has_renderer: true,
+    };
+    assert_eq!(
+        decide_debug_shot(ready, Duration::from_millis(2500), DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Capture
+    );
+    // If the frame becomes ready right at the deadline, still capture it.
+    assert_eq!(
+        decide_debug_shot(ready, DEBUG_SHOT_DEADLINE, DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Capture
+    );
+
+    let unready = DebugShotProbe {
+        width: 0,
+        height: 0,
+        has_node: false,
+        has_renderer: true,
+    };
+    assert_eq!(
+        decide_debug_shot(unready, DEBUG_SHOT_DEADLINE, DEBUG_SHOT_DEADLINE),
+        DebugShotAction::Timeout
+    );
+    assert_eq!(
+        decide_debug_shot(
+            unready,
+            DEBUG_SHOT_DEADLINE + Duration::from_millis(250),
+            DEBUG_SHOT_DEADLINE,
+        ),
+        DebugShotAction::Timeout
+    );
+}
