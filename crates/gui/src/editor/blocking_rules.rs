@@ -497,16 +497,17 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
             "Allowed applications",
             if cfg!(target_os = "linux") {
                 "Every other app is closed while the block is on. On Linux, allowed apps \
-                 must be root-owned system executables (symlinks resolve automatically; \
-                 Flatpak and user-installed apps cannot be added). Your desktop and system \
-                 services keep running; apps of filter lists stay blocked."
+                 must be root-owned system executables (symlinks resolve automatically), \
+                 system-installed Flatpaks (flatpak:<app-id>), or Snaps (snap:<pkg>_<app>); \
+                 user-installed apps cannot be added. Your desktop and system services keep \
+                 running; apps of filter lists stay blocked."
             } else {
                 "Every other app is closed while the block is on. Your desktop and system \
                  services keep running; apps of filter lists stay blocked."
             }
             .to_string(),
             if cfg!(target_os = "linux") {
-                "Allow by executable path, e.g. /usr/bin/firefox"
+                "Allow by path or sandbox ID, e.g. /usr/bin/firefox, flatpak:org.mozilla.firefox"
             } else {
                 "Allow by process name, e.g. heptabase"
             },
@@ -621,7 +622,7 @@ pub(super) fn commit_pending_app(ed: &Rc<Editor>) -> bool {
     let text = {
         let allow_mode = ed.draft.borrow().config.app_mode == AppMode::Allow;
         if allow_mode {
-            match deepwork_core::model::resolve_linux_allow_path(&text) {
+            match deepwork_core::model::resolve_linux_allow_rule(&text) {
                 Ok(canonical) => canonical,
                 Err(e) => {
                     ed.app_error.set(&e.0);
@@ -773,7 +774,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                     match &entry.allow_path {
                         Some(path) => ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path)),
                         None => Err(
-                            "Allow-only mode on Linux requires a root-owned system executable."
+                            "Allow-only mode on Linux requires a root-owned system executable, system Flatpak, or Snap."
                                 .into(),
                         ),
                     }

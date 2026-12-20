@@ -50,6 +50,21 @@ fn add_arguments() {
 
     #[cfg(target_os = "linux")]
     {
+        let sandbox = parse_add(
+            "FocusSandbox",
+            &[
+                "only:flatpak:org.mozilla.firefox",
+                "only:snap:obsidian_obsidian",
+            ],
+        )
+        .unwrap();
+        assert_eq!(sandbox.app_mode, AppMode::Allow);
+        assert_eq!(
+            sandbox.apps,
+            ["flatpak:org.mozilla.firefox", "snap:obsidian_obsidian"]
+        );
+        assert!(parse_add("Focus", &["only:flatpak:firefox"]).is_err());
+        assert!(parse_add("Focus", &["only:snap:obsidian"]).is_err());
         assert!(parse_add("Focus", &["only:project-meta"]).is_err());
         assert!(parse_add("Focus", &["only:cmd:project-meta"]).is_err());
         assert!(parse_add("Focus", &["only:/usr/bin/../bin/firefox"]).is_err());
