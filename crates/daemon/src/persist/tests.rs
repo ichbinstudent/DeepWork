@@ -484,6 +484,15 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     saver.save_sync(&daemon).unwrap();
     assert!(rt_file.exists());
 
+    // TakeBreak (two calls because LockKind::None has a 30s per-action exit cooldown).
+    let _ = daemon.write().unwrap().handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 2,
+        },
+        now + 1.0,
+    );
+    saver.save_sync(&daemon).unwrap();
     assert!(
         daemon
             .write()
@@ -493,23 +502,23 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
                     id: id.clone(),
                     minutes: 2,
                 },
-                now + 1.0,
+                now + 32.0,
             )
             .ok
     );
     saver.save_sync(&daemon).unwrap();
 
-    // StopBlock (two calls because LockKind::None has a 30s exit cooldown).
+    // StopBlock (two calls because LockKind::None has a 30s per-action exit cooldown).
     let _ = daemon
         .write()
         .unwrap()
-        .handle(Request::StopBlock { id: id.clone() }, now + 2.0);
+        .handle(Request::StopBlock { id: id.clone() }, now + 33.0);
     saver.save_sync(&daemon).unwrap();
     assert!(
         daemon
             .write()
             .unwrap()
-            .handle(Request::StopBlock { id: id.clone() }, now + 33.0)
+            .handle(Request::StopBlock { id: id.clone() }, now + 64.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -518,13 +527,13 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         daemon
             .write()
             .unwrap()
-            .handle(Request::Freeze { minutes: 5 }, now + 34.0)
+            .handle(Request::Freeze { minutes: 5 }, now + 65.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
 
     // Advance stats via tick (enforcing or frozen) and flush after 30s.
-    daemon.write().unwrap().tick(now + 35.0, 1.0, 1.0);
+    daemon.write().unwrap().tick(now + 66.0, 1.0, 1.0);
     assert!(daemon.read().unwrap().stats_dirty);
     assert!(!daemon.read().unwrap().config_dirty);
     let mut old_last = Instant::now() - Duration::from_secs(31);

@@ -329,6 +329,79 @@ fn locked_exit_code_three_state_contract() {
     );
 }
 
+#[test]
+fn export_arguments() {
+    assert_eq!(
+        parse_export_args(&[]).unwrap(),
+        ExportArgs {
+            include_stats: false,
+            output: None,
+        }
+    );
+    assert_eq!(
+        parse_export_args(&["--include-stats", "backup.json"]).unwrap(),
+        ExportArgs {
+            include_stats: true,
+            output: Some("backup.json".into()),
+        }
+    );
+    assert_eq!(
+        parse_export_args(&["-", "--include-stats"]).unwrap(),
+        ExportArgs {
+            include_stats: true,
+            output: Some("-".into()),
+        }
+    );
+    assert!(parse_export_args(&["--unknown"]).is_err());
+    assert!(parse_export_args(&["a.json", "b.json"]).is_err());
+}
+
+#[test]
+fn import_arguments() {
+    assert_eq!(
+        parse_import_args(&["backup.json"]).unwrap(),
+        ImportArgs {
+            mode: ImportMode::Merge,
+            include_stats: false,
+            input: "backup.json".into(),
+        }
+    );
+    assert_eq!(
+        parse_import_args(&["--mode", "replace", "--include-stats", "-"]).unwrap(),
+        ImportArgs {
+            mode: ImportMode::Replace,
+            include_stats: true,
+            input: "-".into(),
+        }
+    );
+    assert_eq!(
+        parse_import_args(&["backup.json", "--mode", "merge"]).unwrap(),
+        ImportArgs {
+            mode: ImportMode::Merge,
+            include_stats: false,
+            input: "backup.json".into(),
+        }
+    );
+    assert!(parse_import_args(&[]).is_err());
+    assert!(parse_import_args(&["--mode", "invalid", "backup.json"]).is_err());
+    assert!(parse_import_args(&["--nope", "backup.json"]).is_err());
+    assert!(parse_import_args(&["a.json", "b.json"]).is_err());
+}
+
+#[test]
+fn bounded_bundle_reader_enforces_size_and_json() {
+    let valid =
+        br#"{"format_version":1,"blocks":[],"settings":{"block_doh":true,"https_filter":false}}"#;
+    let bundle = read_bounded_bundle(&valid[..]).unwrap();
+    assert_eq!(bundle.format_version, 1);
+
+    assert!(read_bounded_bundle(&b"not json"[..]).is_err());
+
+    let oversized = vec![b' '; MAX_IPC_FRAME + 1];
+    let err = read_bounded_bundle(oversized.as_slice()).unwrap_err();
+    assert!(err.contains("4 MiB"), "unexpected error: {err}");
+}
+
 fn sample_block(id: &str, name: &str) -> BlockStatus {
     BlockStatus {
         id: id.into(),
