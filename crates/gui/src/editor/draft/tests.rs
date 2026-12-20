@@ -153,7 +153,7 @@ fn schedule_range_editor_validates_and_normalizes_ranges() {
     let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert!(draft.add_schedule_ranges(&[], 540, 1020).is_err());
     assert!(draft.add_schedule_ranges(&[0], 1020, 1020).is_err());
-    assert!(draft.add_schedule_ranges(&[0], 1080, 1020).is_err());
+    assert!(draft.add_schedule_ranges(&[0], 540, 1500).is_err());
 
     let merged = draft.add_schedule_ranges(&[0, 1], 540, 720).unwrap();
     assert_eq!(merged, vec![[540, 720], [1440 + 540, 1440 + 720]]);
@@ -163,6 +163,30 @@ fn schedule_range_editor_validates_and_normalizes_ranges() {
 
     let reduced = draft.remove_schedule_range([540, 1020]);
     assert_eq!(reduced, vec![[1440 + 540, 1440 + 720]]);
+}
+
+#[test]
+fn schedule_range_editor_splits_overnight_ranges_and_wraps_sunday_to_monday() {
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
+    // Mon–Fri 22:00 to 07:00 splits across adjacent days into contiguous overnight spans.
+    let merged = draft
+        .add_schedule_ranges(&[0, 1, 2, 3, 4], 1320, 420)
+        .unwrap();
+    assert_eq!(
+        merged,
+        vec![
+            [1320, 1440 + 420],
+            [1440 + 1320, 2 * 1440 + 420],
+            [2 * 1440 + 1320, 3 * 1440 + 420],
+            [3 * 1440 + 1320, 4 * 1440 + 420],
+            [4 * 1440 + 1320, 5 * 1440 + 420],
+        ]
+    );
+
+    // Sunday 22:00 to Monday 07:00 wraps Sunday to Monday.
+    let mut sun_draft = BlockDraft::new(BlockConfig::default(), false);
+    let wrapped = sun_draft.add_schedule_ranges(&[6], 1320, 420).unwrap();
+    assert_eq!(wrapped, vec![[0, 420], [6 * 1440 + 1320, 7 * 1440]]);
 }
 
 #[test]

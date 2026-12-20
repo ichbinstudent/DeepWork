@@ -13,20 +13,22 @@ use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
 pub(super) fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
+    let heading = format!("{} unlocked for {}", scope.label(), scope.grace_label());
+    let grace = scope.grace_label();
     match scope {
         UnlockScope::Settings => explain(
             ctx,
-            "Settings unlocked for 15 minutes",
+            &heading,
             &format!(
-                "You can change or delete “{name}” for the next 15 minutes. \
+                "You can change or delete “{name}” for the next {grace}. \
                  If you leave it as it is, the lock comes back on its own."
             ),
         ),
         UnlockScope::Session => explain(
             ctx,
-            "Session unlocked for 5 minutes",
+            &heading,
             &format!(
-                "“{name}” stays unlocked for 5 minutes. You can stop it from Focus or the tray; \
+                "“{name}” stays unlocked for {grace}. You can stop it from Focus or the tray; \
                  otherwise the lock comes back on its own."
             ),
         ),
@@ -163,7 +165,12 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
 
     let content = vbox(14);
     let instruction = gtk::Label::builder()
-        .label("To unlock, type the characters below exactly as shown. Pasting is turned off.")
+        .label(format!(
+            "To unlock {} for “{}” for {}, type the characters below exactly as shown. Pasting is turned off.",
+            scope.target_phrase(),
+            block.config.name,
+            scope.grace_label(),
+        ))
         .wrap(true)
         .xalign(0.0)
         .build();
@@ -211,13 +218,13 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
             progress.upcast_ref(),
         ],
     );
-    let go = big_button("Unlock", "destructive-action");
+    let go = big_button(scope.action_label(), "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
     stack.add_named(&content, Some("challenge"));
     stack.set_visible_child_name("loading");
 
-    let dialog = dialog_shell("Unlock", 520, &stack);
+    let dialog = dialog_shell(scope.dialog_title(), 520, &stack);
     dialog.present(Some(&ctx.window));
 
     let id_rpc = block.id.clone();
@@ -379,8 +386,10 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
     content.append(
         &gtk::Label::builder()
             .label(format!(
-                "“{}” is protected by a password. Ask the person who set it.",
-                block.config.name
+                "Enter the password to unlock {} for “{}” for {}. Ask the person who set it.",
+                scope.target_phrase(),
+                block.config.name,
+                scope.grace_label(),
             ))
             .wrap(true)
             .xalign(0.0)
@@ -393,9 +402,9 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
     group.add(&pw);
     group.add(pw_error.widget());
     content.append(&group);
-    let go = big_button("Unlock", "destructive-action");
+    let go = big_button(scope.action_label(), "destructive-action");
     content.append(&go);
-    let dialog = dialog_shell("Unlock", 420, &content);
+    let dialog = dialog_shell(scope.dialog_title(), 420, &content);
     let submitter = Rc::new(UnlockSubmit {
         ctx: ctx.clone(),
         dialog: dialog.clone(),
