@@ -6,6 +6,99 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- **Website allowlist mode and exceptions**: Block all websites except an allowed list, with
+  per-block website exceptions, per-allowlist block metadata, and rule-keyed throttling.
+- **Automatic daily usage limits**: Meter app and web-filter usage automatically and enforce
+  blocks once daily time limits are reached.
+- **Window-title blocking**: Platform-gated wildcard window-title matching for app blocking.
+- **Schedule controls and precision**: Pause a block's schedule or skip its next scheduled window
+  across IPC, `deepworkctl`, and the GUI; minute-precision schedule inputs that preserve
+  sub-30-minute grid ranges; end-time mode and overnight schedule splitting.
+- **Recurring freeze schedules and advance warnings**: Configure recurring screen freezes and
+  pre-block, freeze, and break-end advance warning notifications.
+- **Cooldown locks, exit cooldowns, and split unlock scopes**:
+  - New cooldown lock type, default random lock, and per-action exit/stop cooldowns with live
+    undo-grace confirmation dialogs, grace expiry warnings, and grace extensions.
+  - Separate session and settings unlock scopes with short grace timers and scope-aware unlock
+    prompts across the GUI and CLI.
+- **Import, export, duplication, and starter blocks**:
+  - Import blocklists from Cold Turkey and LeechBlock.
+  - Export and import versioned JSON configuration via the daemon.
+  - Duplicate existing blocks in the GUI and CLI, and create starter blocks with one click on
+    empty Focus pages.
+- **Blocked website statistics, notifications, and diagnostics**:
+  - Track daily blocked website counts by domain with JSON export (gated on web filter state with
+    in-app Settings guidance).
+  - Enriched HTTP block page and urgent cross-platform desktop notifications for blocked sites and
+    break events.
+  - Expose browser policy status, in-app diagnostics, and dismissible state recovery warnings in
+    the GUI and CLI.
+- **Linux allow-only Flatpak and Snap rules**: Verified Flatpak and Snap app ID rules for Linux
+  allow-only mode.
+- **CLI (`deepworkctl`)**: Added `break` and `end-break` commands (with break allowance shown in
+  `status`), block duplication, and schedule pause / skip-next controls.
+
+### Changed
+
+- **Unified Focus view and editor workflow**: Consolidated Focus and Blocks into a unified Focus
+  view; the block editor returns to the originating page and guards unsaved edits across
+  navigation, unlock, save, and bulk-clear actions.
+- **Searchable, paginated lists and dialogs**: Added live search filtering and *Show more*
+  pagination to website lists; inline search, paging, and multi-select in the app chooser;
+  persistent quick-start defaults; GTK4 keyboard shortcuts; and pre-filled confirmation dialogs
+  for locked tray starts and extensions.
+- **Settings, error handling, and offline recovery**: Always show the Settings page with
+  platform-gated Freeze and OS-aware filter lists; unified plain-language error formatting; and
+  typed connection/daemon error recovery on the offline screen with troubleshooting links.
+- **Accessibility (WCAG 2.2) and responsive layout**:
+  - Keyboard-accessible schedule grid and time-range editor, collapsible 14-day focus table,
+    preserved keyboard focus across list rebuilds and view transitions, and explicit activation
+    for calendar popovers and sidebar navigation.
+  - Theme-aware contrast tokens, dynamic Pango text scaling, 320px compact reflow with linear
+    ring fallback and single-column stats, WCAG 1.4.13 hover callouts, inline form error feedback,
+    centralized screen reader announcements, visible lock text, dynamic tray descriptions, and
+    WCAG 2.2 fixes for the daemon HTTP block page.
+- **Performance and responsiveness**:
+  - Moved GUI daemon IPC, app picker loading, and website import off the GTK main thread with
+    persistent connections, versioned status polling, and lazy-loaded cached icons.
+  - Split cold block catalogs from hot runtime/statistics state files; precompiled schedules, app
+    rules, and cached enforcement plans; byte-native hosts rendering with coalesced writes;
+    cached browser policy synchronization; async DNS resolution; and Linux `NETLINK_SOCK_DIAG`
+    socket owner lookups with procfs fallback and a singleflight LRU DNS cache.
+
+### Fixed
+
+- `deepworkctl`: Fixed masked password prompts when unlocking, `--help` exit code, start command
+  feedback, status details, and duplicate block-name lookup.
+- Carried over break allowance usage across system time zone shifts.
+- Resolved canonical executable paths for Linux allow-only mode and revalidated executables and
+  command lines in the Linux `ProcFs` process cache.
+- Rebound `lock_boot_id` unconditionally when starting a manual session.
+- Bounded Windows named pipe handshake reads with overlapped timeouts.
+
+### Security
+
+- **Web filter and browser enforcement**: Reject TLS Encrypted Client Hello (ECH) extensions in
+  the web filter; enforce a global website cap with bounded hosts and Firefox policy outputs;
+  harden browser policy enforcement and Windows registry healing.
+- **Process and privilege verification**: Verify Linux process identity with `pidfd` before
+  sending termination signals; bind Linux allow-only rules to canonical root-owned executable
+  paths; impersonate Windows named pipe clients and verify the Administrators SID.
+- **Tamper resistance and reconciliation**: Added periodic enforcement reconciliation, immediate
+  startup apply, structural `nftables` verification, fail-closed lock checks across uninstall and
+  cleanup gates, and freeze mutation guards with Linux screen-lock verification.
+- **Lock and clock hardening**: Enforced daemon-side unlock timing, backoff, rotation, CLI TTY
+  guards, minimum break debit, break cooldown, Hardcore tunnel blocking, and cumulative clock-skew
+  tracking across IPC and restarts.
+- **State durability and password hashing**: Persist critical state synchronously with rolling
+  backups, and offload PBKDF2 and state persistence outside locks with password hashing
+  rate-limiting.
+- Updated `rand` in `deepwork-core` to 0.10.5.
+
 ## [0.3.1]
 
 ### Fixed
@@ -155,7 +248,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/deepwork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/deepwork/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/ichbinstudent/deepwork/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ichbinstudent/deepwork/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ichbinstudent/deepwork/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ichbinstudent/deepwork/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ichbinstudent/deepwork/compare/v0.1.1...v0.2.0
