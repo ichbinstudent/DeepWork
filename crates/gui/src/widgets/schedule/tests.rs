@@ -328,3 +328,109 @@ fn schedule_hover_retains_cell_over_bridge_and_callout_until_dismissed() {
     assert!(callout.should_show(ScheduleCalloutTarget::Hover((1, 15))));
     assert!(callout.should_show(ScheduleCalloutTarget::Hover(cell)));
 }
+
+#[test]
+fn painting_grid_cells_preserves_untouched_sub_30_minute_ranges() {
+    // Mon 09:05–09:20 and Tue 13:10–14:45
+    let mut ranges = vec![[545, 560], [1440 + 790, 1440 + 885]];
+    let fixed: Vec<[u32; 2]> = vec![];
+
+    // Paint Mon 11:00–11:30 (row 0, col 22)
+    let changed = apply_rect_ranges(&mut ranges, &fixed, (0, 22), (0, 22), true);
+    assert!(changed);
+    assert_eq!(
+        ranges,
+        vec![[545, 560], [660, 690], [1440 + 790, 1440 + 885]]
+    );
+
+    // Paint via Space/Enter toggle on Wed 08:00–08:30 (row 2, col 16)
+    assert!(toggle_slot_ranges(&mut ranges, &fixed, (2, 16)));
+    assert_eq!(
+        ranges,
+        vec![
+            [545, 560],
+            [660, 690],
+            [1440 + 790, 1440 + 885],
+            [2 * 1440 + 480, 2 * 1440 + 510],
+        ]
+    );
+}
+
+#[test]
+fn erasing_grid_cells_preserves_untouched_and_partial_sub_30_minute_ranges() {
+    // Mon 09:05–10:15 (spans cols 18, 19, 20) and Tue 13:10–13:25
+    let mut ranges = vec![[545, 615], [1440 + 790, 1440 + 805]];
+    let fixed: Vec<[u32; 2]> = vec![];
+
+    // Erase Mon 09:30–10:00 (row 0, col 19) -> splits Mon into 09:05–09:30 and 10:00–10:15,
+    // leaving Tue 13:10–13:25 untouched.
+    assert!(toggle_slot_ranges(&mut ranges, &fixed, (0, 19)));
+    assert_eq!(
+        ranges,
+        vec![[545, 570], [600, 615], [1440 + 790, 1440 + 805]]
+    );
+}
+
+#[test]
+fn erasing_cell_overlapping_locked_sub_30_minute_range_keeps_locked_minutes() {
+    // Mon 09:05–09:20 is locked; Mon 09:00–09:45 is active (unlocked 09:00–09:05 and 09:20–09:45).
+    let fixed = vec![[545, 560]];
+    let mut ranges = vec![[540, 585]];
+
+    // Drag-erase Mon 09:00–10:00 (cols 18..=19): removes all unlocked minutes, keeps locked 09:05–09:20.
+    assert!(apply_rect_ranges(
+        &mut ranges,
+        &fixed,
+        (0, 18),
+        (0, 19),
+        false
+    ));
+    assert_eq!(ranges, vec![[545, 560]]);
+
+    // Toggling the same cell again is a no-op because only locked minutes remain.
+    assert!(!toggle_slot_ranges(&mut ranges, &fixed, (0, 18)));
+    assert_eq!(ranges, vec![[545, 560]]);
+}
+
+#[test]
+fn shift_move_ranges_preserves_untouched_and_locked_sub_30_minute_ranges() {
+    // Locked Mon 09:35–09:50; active also has untouched Mon 14:12–14:27.
+    let fixed = vec![[575, 590]];
+    let mut ranges = vec![[575, 590], [852, 867]];
+
+    // Start on Mon 09:00 (inactive) and Shift+Right twice to paint 09:00–10:30.
+    let (cursor, anchor, changed) =
+        apply_shift_move_ranges(&mut ranges, &fixed, (0, 18), None, 0, 1);
+    assert_eq!(cursor, (0, 19));
+    assert_eq!(
+        anchor,
+        ShiftAnchor {
+            pos: (0, 18),
+            paint: true
+        }
+    );
+    assert!(changed);
+    let (cursor, _, changed) =
+        apply_shift_move_ranges(&mut ranges, &fixed, cursor, Some(anchor), 0, 1);
+    assert_eq!(cursor, (0, 20));
+    assert!(changed);
+    assert_eq!(ranges, vec![[540, 630], [852, 867]]);
+
+    // Now Shift+Right erase from Mon 09:00 across 09:00–10:30:
+    // unlocked minutes in 09:00–10:30 are removed, locked 09:35–09:50 and untouched 14:12–14:27 stay.
+    let (cursor, anchor, changed) =
+        apply_shift_move_ranges(&mut ranges, &fixed, (0, 18), None, 0, 1);
+    assert_eq!(
+        anchor,
+        ShiftAnchor {
+            pos: (0, 18),
+            paint: false
+        }
+    );
+    assert!(changed);
+    let (cursor, _, changed) =
+        apply_shift_move_ranges(&mut ranges, &fixed, cursor, Some(anchor), 0, 1);
+    assert_eq!(cursor, (0, 20));
+    assert!(changed);
+    assert_eq!(ranges, vec![[575, 590], [852, 867]]);
+}
