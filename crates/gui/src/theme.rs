@@ -513,9 +513,13 @@ mod tests {
                 if line.trim_start().starts_with("#[cfg(test)]") {
                     break;
                 }
-                if !line.contains("\"dim-label\"") {
+                let class = if line.contains("\"dim-label\"") {
+                    "dim-label"
+                } else if line.contains("\"dimmed\"") {
+                    "dimmed"
+                } else {
                     continue;
-                }
+                };
                 let start = idx.saturating_sub(8);
                 let context = lines[start..=idx].join("\n");
                 let is_decorative_presentation_image = context.contains("gtk::Image::builder()")
@@ -523,7 +527,7 @@ mod tests {
                     && !context.contains("gtk::Label");
                 assert!(
                     is_decorative_presentation_image,
-                    "{}:{} applies \"dim-label\" outside a decorative Presentation gtk::Image; use \"muted-text\" on labels instead",
+                    "{}:{} applies \"{class}\" outside a decorative Presentation gtk::Image; use \"muted-text\" on labels instead",
                     path.display(),
                     idx + 1
                 );

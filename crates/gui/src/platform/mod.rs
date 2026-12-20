@@ -34,6 +34,24 @@ pub use fallback::{apps, tray};
 #[allow(dead_code)]
 mod fallback;
 
+/// Urgency/severity of a desktop notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationUrgency {
+    /// Routine informational status (respects Windows Quiet Time).
+    Info,
+    /// Important warning such as the 7-day hardcore admin recovery window (bypasses Quiet Time).
+    Warning,
+    /// Actionable failure such as a tray command error (bypasses Quiet Time).
+    Error,
+}
+
+impl NotificationUrgency {
+    #[cfg(any(windows, test))]
+    pub fn is_urgent(self) -> bool {
+        matches!(self, Self::Warning | Self::Error)
+    }
+}
+
 /// Something the user picked in the tray menu (no tray on some systems).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]

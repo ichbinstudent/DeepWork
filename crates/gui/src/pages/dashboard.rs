@@ -11,6 +11,7 @@ use deepwork_core::{format_clock, format_duration, format_time, model::today_key
 use crate::a11y;
 use crate::dialogs;
 use crate::editor;
+use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
     pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
@@ -334,6 +335,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     );
     content.append(&hero);
 
+    let starters = StarterSection::new(ctx);
+    content.append(starters.widget());
     {
         let ctx = ctx.clone();
         create_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -477,6 +480,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         .collect();
                 }
                 create_btn.set_visible(s.blocks.is_empty());
+                starters.sync(s.blocks.is_empty(), &ctx.store.capabilities());
 
                 let fallbacks: [&gtk::Widget; 2] = [create_btn.upcast_ref(), new_btn.upcast_ref()];
                 live_rows.borrow_mut().clear();

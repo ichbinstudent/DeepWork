@@ -11,6 +11,7 @@ mod editor;
 mod pages;
 mod platform;
 mod prefs;
+mod starters;
 mod store;
 mod theme;
 mod util;
@@ -23,8 +24,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::platform::Action;
 use crate::platform::tray::Tray;
+use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
 use crate::window::Ctx;
 
@@ -63,51 +64,67 @@ fn load_style() {
     gtk::IconTheme::for_display(&display).add_resource_path(&format!("{RESOURCE_PREFIX}/icons"));
 }
 
-fn notification_id(ev: &deepwork_core::protocol::Event) -> Option<String> {
-    match ev.kind.as_str() {
-        // Distinct id per warning event so simultaneous warnings for different
-        // blocks do not overwrite each other.
-        "block_warning" => Some(format!("deepwork-block-warning-{}", ev.seq)),
-        // One id per kind so repeated "app blocked" / "site blocked" messages replace each other.
-        "app_blocked" | "site_blocked" | "block_started" | "block_ended" | "frozen" | "thawed"
-        | "clock" => Some(format!("deepwork-{}", ev.kind)),
+fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
+    match kind {
+        "hardcore_break" => Some(NotificationUrgency::Warning),
+        "app_blocked" | "site_blocked" | "block_started" | "block_ended" | "block_warning"
+        | "break_started" | "break_ended" | "frozen" | "thawed" | "clock" => {
+            Some(NotificationUrgency::Info)
+        }
         _ => None,
     }
 }
 
-fn notification_spec(
-    ev: &deepwork_core::protocol::Event,
-) -> Option<(String, Option<&'static str>)> {
-    let id = notification_id(ev)?;
-    let action = (ev.kind == "site_blocked").then_some("app.open-focus");
-    Some((id, action))
+fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
+    match ev.kind.as_str() {
+        // Shared id per kind so repeated "app blocked" / "site blocked" messages replace each other.
+        "app_blocked" => "deepwork-app_blocked".to_string(),
+        "site_blocked" => "deepwork-site_blocked".to_string(),
+        // Distinct id per warning event so simultaneous warnings for different
+        // blocks do not overwrite each other.
+        "block_warning" => format!("deepwork-block-warning-{}", ev.seq),
+        _ => format!("deepwork-{}-{}", ev.kind, ev.seq),
+    }
 }
 
-fn build_notification(title: &str, body: &str, default_action: Option<&str>) -> gio::Notification {
+fn notification_default_action(kind: &str) -> &'static str {
+    match kind {
+        "site_blocked" => "app.open-focus",
+        _ => "app.show",
+    }
+}
+
+fn notification_priority(urgency: NotificationUrgency) -> gio::NotificationPriority {
+    match urgency {
+        NotificationUrgency::Info => gio::NotificationPriority::Normal,
+        NotificationUrgency::Warning => gio::NotificationPriority::Urgent,
+        NotificationUrgency::Error => gio::NotificationPriority::High,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn toast_message(title: &str, body: &str) -> String {
+    if title.is_empty() || title == "DeepWork" {
+        body.to_string()
+    } else if body.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} — {body}")
+    }
+}
+
+fn build_notification(
+    title: &str,
+    body: &str,
+    urgency: NotificationUrgency,
+    default_action: &str,
+) -> gio::Notification {
     let n = gio::Notification::new(title);
     n.set_body(Some(body));
     n.set_icon(&gio::ThemedIcon::new(APP_ID));
-    if let Some(action) = default_action {
-        n.set_default_action(action);
-    }
+    n.set_default_action(default_action);
+    n.set_priority(notification_priority(urgency));
     n
-}
-
-fn send(app: &adw::Application, id: &str, title: &str, body: &str, default_action: Option<&str>) {
-    #[cfg(windows)]
-    if crate::platform::tray::notify(title, body) {
-        return;
-    }
-    let n = build_notification(title, body, default_action);
-    app.send_notification(Some(id), &n);
-}
-
-fn notify(app: &adw::Application, events: Vec<deepwork_core::protocol::Event>) {
-    for ev in events {
-        if let Some((id, action)) = notification_spec(&ev) {
-            send(app, &id, &ev.title, &ev.body, action);
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,23 +172,58 @@ impl App {
         ctx
     }
 
+    fn send(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        urgency: NotificationUrgency,
+        default_action: &str,
+    ) {
+        #[cfg(windows)]
+        {
+            if crate::platform::tray::notify(title, body, urgency) {
+                return;
+            }
+            if urgency.is_urgent() {
+                let ctx = self.show(None);
+                ctx.toast(&toast_message(title, body));
+                return;
+            }
+        }
+        let n = build_notification(title, body, urgency, default_action);
+        self.app.send_notification(Some(id), &n);
+    }
+
+    fn notify(&self, events: Vec<deepwork_core::protocol::Event>) {
+        for ev in events {
+            if let Some(urgency) = event_urgency(&ev.kind) {
+                let id = notification_id(&ev);
+                let action = notification_default_action(&ev.kind);
+                self.send(&id, &ev.title, &ev.body, urgency, action);
+            }
+        }
+    }
+
     /// Run a daemon request from the tray on the background worker; errors
     /// become desktop notifications.
     fn report<T: Send + 'static>(
-        &self,
+        self: &Rc<Self>,
         op: impl FnOnce(&deepwork_core::client::Client) -> deepwork_core::client::Result<T>
         + Send
         + 'static,
     ) {
-        let app = self.app.clone();
+        let app = Rc::downgrade(self);
         self.store.run_and_refresh(op, move |r| {
-            if let Err(e) = r {
-                send(
-                    &app,
+            if let Err(e) = r
+                && let Some(app) = app.upgrade()
+            {
+                app.send(
                     "deepwork-error",
                     "DeepWork",
                     &crate::util::log_and_format_client_error(&e),
-                    None,
+                    NotificationUrgency::Error,
+                    "app.show",
                 );
             }
         });
@@ -191,7 +243,7 @@ impl App {
         self.app.quit();
     }
 
-    fn handle(&self, action: Action) {
+    fn handle(self: &Rc<Self>, action: Action) {
         let with_block = |id: &str, f: &dyn Fn(&Rc<Ctx>, &deepwork_core::protocol::BlockStatus)| {
             if let Some(b) = self.store.block(id) {
                 f(&self.show(Some("focus")), &b);
@@ -208,19 +260,23 @@ impl App {
                             dialogs::start(&self.show(Some("focus")), &b, Some(m));
                         }
                         TrayStartDecision::Execute(m) => {
-                            let app = self.app.clone();
+                            let app = Rc::downgrade(self);
                             let id_rpc = id.clone();
                             self.store.run_and_refresh(
                                 move |c| c.start_block(&id_rpc, m),
                                 move |r| match r {
                                     Ok(_) => prefs::save_last_start(&id, m),
-                                    Err(e) => send(
-                                        &app,
-                                        "deepwork-error",
-                                        "DeepWork",
-                                        &util::log_and_format_client_error(&e),
-                                        None,
-                                    ),
+                                    Err(e) => {
+                                        if let Some(app) = app.upgrade() {
+                                            app.send(
+                                                "deepwork-error",
+                                                "DeepWork",
+                                                &util::log_and_format_client_error(&e),
+                                                NotificationUrgency::Error,
+                                                "app.show",
+                                            );
+                                        }
+                                    }
                                 },
                             );
                         }
@@ -317,6 +373,16 @@ fn main() -> glib::ExitCode {
                 std::mem::forget(gapp.hold());
             }
 
+            let show = {
+                let app = Rc::downgrade(&app);
+                gio::ActionEntry::builder("show")
+                    .activate(move |_: &adw::Application, _, _| {
+                        if let Some(app) = app.upgrade() {
+                            app.show(None);
+                        }
+                    })
+                    .build()
+            };
             let blocking_limits = gio::ActionEntry::builder("blocking-limits")
                 .activate(|gapp: &adw::Application, _, _| {
                     dialogs::blocking_limits(gapp.active_window().as_ref());
@@ -355,7 +421,7 @@ fn main() -> glib::ExitCode {
                     })
                     .build()
             };
-            gapp.add_action_entries([blocking_limits, about, quit, open_focus]);
+            gapp.add_action_entries([show, blocking_limits, about, quit, open_focus]);
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
             gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
@@ -397,10 +463,10 @@ fn main() -> glib::ExitCode {
                 }
             }
 
-            let weak_app = gapp.downgrade();
+            let weak_app = Rc::downgrade(&app);
             store.poll_in_background(move |events| {
-                if let Some(gapp) = weak_app.upgrade() {
-                    notify(&gapp, events);
+                if let Some(app) = weak_app.upgrade() {
+                    app.notify(events);
                 }
             });
         });
