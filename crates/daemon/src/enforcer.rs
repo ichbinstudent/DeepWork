@@ -81,6 +81,7 @@ pub struct Enforcer {
     last_policies_check: Instant,
     policies_dirty: bool,
     last_lock: Option<Instant>,
+    last_lock_error: Option<String>,
     hardcore_until: f64,
     /// Addresses of newly blocked sites whose connections are being cut,
     /// since when, and how many of [`CUT_AT`] are done.
@@ -147,6 +148,7 @@ impl Enforcer {
             last_policies_check: Instant::now(),
             policies_dirty: false,
             last_lock: None,
+            last_lock_error: None,
             hardcore_until: 0.0,
             cutting: None,
             resolver,
@@ -358,13 +360,20 @@ impl Enforcer {
         }
         self.hardcore_until = plan.hardcore_until;
 
-        if plan.frozen
-            && self
+        if plan.frozen {
+            if self
                 .last_lock
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            self.last_lock = Some(Instant::now());
-            self.platform.system.lock_screen();
+            {
+                self.last_lock = Some(Instant::now());
+                let res = self.platform.system.lock_screen();
+                if let Some(msg) = self.record_lock_result(res) {
+                    eprintln!("deepwork: cannot lock the screen: {msg}");
+                }
+            }
+        } else {
+            self.last_lock = None;
+            self.last_lock_error = None;
         }
 
         let kills = match self.killer.as_mut() {
@@ -372,6 +381,23 @@ impl Enforcer {
             None => vec![],
         };
         ApplyOutcome { kills, site_blocks }
+    }
+
+    fn record_lock_result(&mut self, res: Result<(), String>) -> Option<&str> {
+        match res {
+            Ok(()) => {
+                self.last_lock_error = None;
+                None
+            }
+            Err(e) => {
+                if self.last_lock_error.as_deref() == Some(e.as_str()) {
+                    None
+                } else {
+                    self.last_lock_error = Some(e);
+                    self.last_lock_error.as_deref()
+                }
+            }
+        }
     }
 
     fn drain_resolver(&mut self, out: &mut Vec<IpAddr>) -> bool {
@@ -461,6 +487,8 @@ impl Enforcer {
         self.active_resolve_gen = None;
         self.deferred_hosts = None;
         self.cutting = None;
+        self.last_lock = None;
+        self.last_lock_error = None;
         if let Some(admin) = self.platform.admin.as_mut() {
             admin.release();
         }

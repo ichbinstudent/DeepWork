@@ -71,7 +71,9 @@ pub trait System: Send {
         false
     }
     /// Lock every user session.
-    fn lock_screen(&self) {}
+    fn lock_screen(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// An id that changes with every boot (needed by the "Until restart" lock).
     fn boot_id(&self) -> Option<String> {
         None
