@@ -5,6 +5,7 @@ mod confirm;
 mod exit_cooldown;
 mod limits;
 mod lists;
+mod schedule_pause;
 mod start;
 mod take_break;
 mod timers;
@@ -30,6 +31,7 @@ pub(crate) use exit_cooldown::{
 };
 pub use limits::blocking_limits;
 pub use lists::choose_lists;
+pub use schedule_pause::{pause_schedule, resume_schedule, skip_next_schedule};
 // Preserved as a public `crate::dialogs` export for the shared dialog API contract.
 #[allow(unused_imports)]
 pub use start::confirm_strict_start;

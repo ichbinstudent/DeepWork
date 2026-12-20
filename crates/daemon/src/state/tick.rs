@@ -355,6 +355,16 @@ fn expire_block_timers(
         runtime_dirty = true;
         plan_dirty = true;
     }
+    if b.rt.schedule_paused_until != 0.0 && b.rt.schedule_paused_until <= now {
+        b.rt.schedule_paused_until = 0.0;
+        runtime_dirty = true;
+        plan_dirty = true;
+    }
+    if b.rt.skip_until != 0.0 && b.rt.skip_until <= now {
+        b.rt.skip_until = 0.0;
+        runtime_dirty = true;
+        plan_dirty = true;
+    }
     b.rt.allowance_used.retain(|k, _| k.as_str() > cutoff);
     let before_usage = b.rt.usage_used.len();
     b.rt.usage_used.retain(|k, _| k.as_str() > cutoff);

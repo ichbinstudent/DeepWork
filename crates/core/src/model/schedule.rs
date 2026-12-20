@@ -320,3 +320,106 @@ pub fn next_schedule_start(ranges: &[[u32; 2]], now: f64) -> Option<f64> {
 pub fn next_schedule_start_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Option<f64> {
     next_schedule_start_from(ranges, now, false, zone)
 }
+
+/// Parse a relative duration (`30m`, `2h`, `3d`, `1w`, `1d12h`, `2h30m`) or
+/// local/ISO date-time (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, `YYYY-MM-DDTHH:MM`,
+/// `HH:MM`, or RFC 3339 timestamp) into a Unix timestamp in seconds.
+pub fn parse_schedule_pause_until(spec: &str, now: f64) -> Result<f64, String> {
+    parse_schedule_pause_until_in(spec, now, &current_zone())
+}
+
+/// [`parse_schedule_pause_until`] evaluated in `zone`.
+pub fn parse_schedule_pause_until_in(spec: &str, now: f64, zone: &TimeZone) -> Result<f64, String> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Err(
+            "expected a duration (e.g. 2h, 3d, 1w) or date/time (e.g. 2026-12-28 09:00)".into(),
+        );
+    }
+    if let Some(secs) = parse_relative_duration_secs(s) {
+        if secs <= 0.0 {
+            return Err("pause duration must be greater than zero".into());
+        }
+        return Ok(now + secs);
+    }
+    if let Ok(ts) = s.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_second() as f64);
+    }
+    if let Ok(dt) = s.parse::<jiff::civil::DateTime>() {
+        let zdt = dt
+            .to_zoned_datetime(zone.clone())
+            .map_err(|e| format!("invalid local date/time “{s}”: {e}"))?;
+        return Ok(zdt.timestamp().as_second() as f64);
+    }
+    if let Ok(date) = s.parse::<jiff::civil::Date>() {
+        let zdt = date
+            .at(0, 0, 0, 0)
+            .to_zoned_datetime(zone.clone())
+            .map_err(|e| format!("invalid local date “{s}”: {e}"))?;
+        return Ok(zdt.timestamp().as_second() as f64);
+    }
+    if let Ok(time) = s.parse::<jiff::civil::Time>() {
+        let now_zdt = local_time_in(now, zone)
+            .ok_or_else(|| "cannot resolve current local time".to_string())?;
+        let today = now_zdt
+            .date()
+            .to_datetime(time)
+            .to_zoned_datetime(zone.clone())
+            .map_err(|e| format!("invalid local time “{s}”: {e}"))?;
+        let ts = today.timestamp().as_second() as f64;
+        if ts > now {
+            return Ok(ts);
+        }
+        let tomorrow = now_zdt
+            .date()
+            .tomorrow()
+            .map_err(|e| format!("invalid local time “{s}”: {e}"))?
+            .to_datetime(time)
+            .to_zoned_datetime(zone.clone())
+            .map_err(|e| format!("invalid local time “{s}”: {e}"))?;
+        return Ok(tomorrow.timestamp().as_second() as f64);
+    }
+    Err(format!(
+        "cannot parse “{s}” as a duration (e.g. 30m, 2h, 3d, 1w) or date/time (e.g. 2026-12-28 09:00, 17:30)"
+    ))
+}
+
+fn parse_relative_duration_secs(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_secs: f64 = 0.0;
+    let mut saw_part = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let val: u64 = s[num_start..i].parse().ok()?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == unit_start {
+            return None;
+        }
+        let mult: f64 = match s[unit_start..i].to_ascii_lowercase().as_str() {
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => DAY,
+            "w" | "wk" | "wks" | "week" | "weeks" => 7.0 * DAY,
+            _ => return None,
+        };
+        total_secs += val as f64 * mult;
+        saw_part = true;
+    }
+    saw_part.then_some(total_secs)
+}
