@@ -1127,26 +1127,108 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
         settings.set_gtk_enable_animations(false);
     }
     let win = ctx.window.clone();
-    glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
-        let target: gtk::Widget = win.clone().upcast();
-        let (w, h) = (target.width(), target.height());
-        eprintln!("debug shot: {} {w}x{h}", target.type_().name());
+    let started = std::time::Instant::now();
+    glib::timeout_add_local_once(DEBUG_SHOT_INITIAL_DELAY, move || {
+        if try_debug_shot(&win, &path, started) == glib::ControlFlow::Continue {
+            glib::timeout_add_local(DEBUG_SHOT_POLL_INTERVAL, move || {
+                try_debug_shot(&win, &path, started)
+            });
+        }
+    });
+}
+
+const DEBUG_SHOT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(2500);
+const DEBUG_SHOT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const DEBUG_SHOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DebugShotProbe {
+    width: i32,
+    height: i32,
+    has_node: bool,
+    has_renderer: bool,
+}
+
+impl DebugShotProbe {
+    fn is_ready(self) -> bool {
+        self.width > 0 && self.height > 0 && self.has_node && self.has_renderer
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebugShotAction {
+    Capture,
+    Retry,
+    Timeout,
+}
+
+fn decide_debug_shot(
+    probe: DebugShotProbe,
+    elapsed: std::time::Duration,
+    deadline: std::time::Duration,
+) -> DebugShotAction {
+    if probe.is_ready() {
+        DebugShotAction::Capture
+    } else if elapsed >= deadline {
+        DebugShotAction::Timeout
+    } else {
+        DebugShotAction::Retry
+    }
+}
+
+fn try_debug_shot(
+    win: &adw::ApplicationWindow,
+    path: &str,
+    started: std::time::Instant,
+) -> gtk::glib::ControlFlow {
+    let target: gtk::Widget = win.clone().upcast();
+    let (w, h) = (target.width(), target.height());
+    let node = if w > 0 && h > 0 {
         let paintable = gtk::WidgetPaintable::new(Some(&target));
         let snap = gtk::Snapshot::new();
         paintable.snapshot(&snap, w as f64, h as f64);
-        match (snap.to_node(), win.renderer()) {
-            (Some(node), Some(renderer)) => {
+        snap.to_node()
+    } else {
+        None
+    };
+    let renderer = win.renderer();
+    let probe = DebugShotProbe {
+        width: w,
+        height: h,
+        has_node: node.is_some(),
+        has_renderer: renderer.is_some(),
+    };
+    let elapsed = started.elapsed();
+
+    match decide_debug_shot(probe, elapsed, DEBUG_SHOT_DEADLINE) {
+        DebugShotAction::Capture => {
+            eprintln!("debug shot: {} {w}x{h}", target.type_().name());
+            if let (Some(node), Some(renderer)) = (node, renderer) {
                 let tex = renderer.render_texture(&node, None);
-                if let Err(e) = tex.save_to_png(&path) {
+                if let Err(e) = tex.save_to_png(path) {
                     eprintln!("debug shot: save failed: {e}");
+                    std::process::exit(1);
                 }
             }
-            (n, r) => eprintln!("debug shot: node={} renderer={}", n.is_some(), r.is_some()),
+            if let Some(app) = win.application() {
+                app.quit();
+            }
+            gtk::glib::ControlFlow::Break
         }
-        if let Some(app) = win.application() {
-            app.quit();
+        DebugShotAction::Retry => gtk::glib::ControlFlow::Continue,
+        DebugShotAction::Timeout => {
+            eprintln!(
+                "debug shot: timed out after {:.2}s ({} {}x{}, node={}, renderer={})",
+                elapsed.as_secs_f64(),
+                target.type_().name(),
+                probe.width,
+                probe.height,
+                probe.has_node,
+                probe.has_renderer,
+            );
+            std::process::exit(1);
         }
-    });
+    }
 }
 
 /// Count frames while redrawing the whole window each one, then report the
