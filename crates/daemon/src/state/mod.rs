@@ -117,6 +117,15 @@ pub struct Persisted {
     pub guesses: BTreeMap<String, (u32, f64)>,
 }
 
+/// An active website allowlist entry in [`Plan`], paired with its block
+/// identifier and metadata for block pages, notifications, and throttling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanAllowlist {
+    pub block_id: String,
+    pub domains: BTreeSet<String>,
+    pub meta: BlockMeta,
+}
+
 /// What the enforcer should do right now.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Plan {
@@ -130,11 +139,11 @@ pub struct Plan {
     /// win, so adding websites to a locked block, which is allowed, can't
     /// push out ones it already blocked.
     pub priority: Vec<String>,
-    /// Active website allowlist sets (one per enforcing block with
+    /// Active website allowlist entries (one per enforcing block with
     /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
-    /// active: a site is allowed only when *every* set permits it and
+    /// active: a site is allowed only when *every* entry permits it and
     /// `domains` does not deny it.
-    pub allow_domains: Vec<BTreeSet<String>>,
+    pub allow_domains: Vec<PlanAllowlist>,
     /// Effective allowed domains across `allow_domains` (excluding any domain
     /// denied by `domains`), ordered by lock priority for browser policies.
     pub allowed_priority: Vec<String>,

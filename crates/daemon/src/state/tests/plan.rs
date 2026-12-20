@@ -1434,7 +1434,11 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
         allowlists: plan
             .allow_domains
             .iter()
-            .map(|s| s.iter().cloned().collect::<HashSet<_>>())
+            .map(|allow| crate::webfilter::AllowlistRule {
+                id: allow.block_id.clone(),
+                domains: allow.domains.iter().cloned().collect::<HashSet<_>>(),
+                meta: allow.meta.clone(),
+            })
             .collect(),
     };
     assert!(!rules.is_blocked("example.com"));
@@ -1695,5 +1699,97 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
     assert!(
         elapsed < std::time::Duration::from_millis(250),
         "50 steady-state ticks with 12k domains took {elapsed:?}, expected < 250ms"
+    );
+}
+
+#[test]
+fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlists() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+
+    let r1 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Docs Focus".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+                allowance_minutes: 10,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r1.ok);
+    let id1: String = serde_json::from_value(r1.data).unwrap();
+
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Strict Research".into(),
+                website_mode: WebsiteMode::Allow,
+                websites: vec!["rust-lang.org".into()],
+                allowance_minutes: 0,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r2.ok);
+    let id2: String = serde_json::from_value(r2.data).unwrap();
+
+    // Start single allowlist block first.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 1.0, 0.0, 0.0);
+    assert_eq!(plan.allow_domains.len(), 1);
+    assert_eq!(plan.allow_domains[0].block_id, id1);
+    assert_eq!(
+        plan.allow_domains[0].domains,
+        BTreeSet::from(["docs.rs".to_string(), "rust-lang.org".to_string()])
+    );
+    assert_eq!(
+        plan.allow_domains[0].meta,
+        BlockMeta {
+            block_name: "Docs Focus".into(),
+            unblock_at: Some(T + 30.0 * 60.0),
+            break_available: true,
+        }
+    );
+
+    // Start second overlapping allowlist block with longer duration and no break allowance.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T + 2.0, 0.0, 0.0);
+    assert_eq!(plan.allow_domains.len(), 2);
+    assert_eq!(plan.allow_domains[0].block_id, id1);
+    assert_eq!(plan.allow_domains[1].block_id, id2);
+    assert_eq!(
+        plan.allow_domains[1].domains,
+        BTreeSet::from(["rust-lang.org".to_string()])
+    );
+    assert_eq!(
+        plan.allow_domains[1].meta,
+        BlockMeta {
+            block_name: "Strict Research".into(),
+            unblock_at: Some(T + 60.0 * 60.0),
+            break_available: false,
+        }
     );
 }
