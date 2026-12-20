@@ -10,9 +10,13 @@ publish.workspace = true
 
 [dependencies]
 deepwork-core.workspace = true
-libc = "0.2.191"
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 socket2 = { version = "0.6.5", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
