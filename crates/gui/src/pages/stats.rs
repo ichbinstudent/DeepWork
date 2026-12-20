@@ -473,8 +473,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let https_filter_supported = caps.https_filter;
             let filtering_active =
                 is_website_filtering_active(https_filter_supported, status.as_deref());
-            let can_open_settings =
-                crate::pages::settings::has_interactive_content(&caps, status.as_deref());
+            let can_open_settings = true;
             let installed_ref = installed.borrow();
             if !should_rebuild_stats(
                 &mut last_render.borrow_mut(),

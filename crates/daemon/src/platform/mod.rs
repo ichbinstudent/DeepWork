@@ -156,6 +156,26 @@ pub trait AdminLockout: Send {
     fn warnings(&self) -> Vec<String>;
 }
 
+/// A visible top-level window that was politely asked to close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowClose {
+    pub title: String,
+    pub rule: String,
+    pub block: String,
+}
+
+/// Enumerating visible top-level windows and politely asking matching ones
+/// to close (never terminating the host process).
+pub trait WindowGuard: Send {
+    /// Whether window-title inspection is currently available on this session.
+    fn available(&self) -> bool {
+        true
+    }
+    /// Inspect visible top-level windows and politely close those matching any
+    /// `(pattern, block_name)` rule.
+    fn close_matching(&mut self, rules: &[(String, String)]) -> Vec<WindowClose>;
+}
+
 /// Everything the daemon needs from the OS. `None` = not supported.
 pub struct Platform {
     pub os: &'static str,
@@ -163,6 +183,7 @@ pub struct Platform {
     /// Where browser policies live on this OS.
     pub browsers: Option<Layout>,
     pub processes: Option<Box<dyn ProcessTable>>,
+    pub windows: Option<Box<dyn WindowGuard>>,
     pub net: Option<Box<dyn NetGuard>>,
     pub admin: Option<Box<dyn AdminLockout>>,
 }
@@ -183,6 +204,7 @@ impl Platform {
             firefox_policies,
             apps: self.processes.is_some(),
             app_allowlist: self.processes.as_ref().is_some_and(|p| p.knows_apps()),
+            window_titles: self.windows.as_ref().is_some_and(|w| w.available()),
             encrypted_dns: net.doh,
             https_filter: net.filter,
             tunnels: net.tunnels,
@@ -277,6 +299,7 @@ pub fn unsupported(opts: &Options) -> Platform {
         system: Box::new(HostsOnly(opts.root.join("etc/hosts"))),
         browsers: None,
         processes: None,
+        windows: None,
         net: None,
         admin: None,
     }

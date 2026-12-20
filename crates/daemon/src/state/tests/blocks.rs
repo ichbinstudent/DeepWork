@@ -1794,3 +1794,98 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
     assert!(r_rand.ok, "{:?}", r_rand.error);
     assert_eq!(d2.p.blocks[0].config.lock, LockKind::Random);
 }
+
+#[test]
+fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
+    let cfg = BlockConfig {
+        name: "No Sports Tabs".into(),
+        window_titles: vec!["*sports*".into()],
+        lock: LockKind::Strict,
+        ..Default::default()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10
+            },
+            T
+        )
+        .ok,
+        "a block with only window_titles must be startable"
+    );
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert_eq!(
+        plan.window_titles,
+        vec![("*sports*".to_string(), "No Sports Tabs".to_string())]
+    );
+
+    // Removing a window-title rule while locked (after undo grace) is rejected as weakening.
+    let mut weaker = cfg.clone();
+    weaker.window_titles.clear();
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weaker,
+            password: None,
+        },
+        T + 60.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    assert!(r.error.unwrap().contains("remove window titles"));
+
+    // On unsupported sessions (Wayland / macOS): creating new window_titles is refused.
+    let mut caps = Capabilities::all("Linux");
+    caps.window_titles = false;
+    let mut unsupported = Daemon::new(Persisted::default(), "boot-1".into(), caps.clone());
+    let r = unsupported.handle(
+        Request::CreateBlock {
+            config: cfg.clone(),
+            password: None,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Unsupported));
+
+    // Existing blocks that already contain window_titles remain editable without data loss
+    // as long as no new window_titles are added.
+    let persisted = Persisted {
+        blocks: vec![Block::new(BlockConfig {
+            name: "Migrated".into(),
+            window_titles: vec!["*sports*".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        })],
+        ..Default::default()
+    };
+    let mut migrated = Daemon::new(persisted, "boot-1".into(), caps);
+    let migrated_id = migrated.p.blocks[0].id.clone();
+    let mut edited = (*migrated.p.blocks[0].config).clone();
+    edited.websites.push("example.com".into());
+    let ok_edit = migrated.handle(
+        Request::UpdateBlock {
+            id: migrated_id.clone(),
+            config: edited.clone(),
+            password: None,
+        },
+        T,
+    );
+    assert!(ok_edit.ok, "{:?}", ok_edit.error);
+    assert_eq!(migrated.p.blocks[0].config.window_titles, vec!["*sports*"]);
+
+    // Adding a brand-new window-title rule on an unsupported session is still refused.
+    edited.window_titles.push("*news*".into());
+    let bad_edit = migrated.handle(
+        Request::UpdateBlock {
+            id: migrated_id,
+            config: edited,
+            password: None,
+        },
+        T + 1.0,
+    );
+    assert!(!bad_edit.ok);
+    assert_eq!(bad_edit.error_code, Some(ErrorCode::Unsupported));
+}
