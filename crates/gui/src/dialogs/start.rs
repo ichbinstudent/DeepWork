@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -9,6 +9,7 @@ use deepwork_core::until::{
 };
 use deepwork_core::{format_duration, format_time};
 
+use super::timers::DebounceTimer;
 use super::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell, vbox};
 use crate::a11y;
 use crate::announce::format_duration_announcement;
@@ -250,7 +251,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let date_pinned = Rc::new(Cell::new(false));
     let updating = Rc::new(Cell::new(false));
     let cal_syncing = Rc::new(Cell::new(false));
-    let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
+    let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     let in_flight = Rc::new(Cell::new(false));
 
     updating.set(true);
@@ -296,7 +297,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             total.clone(),
             go.clone(),
             block.clone(),
-            debounce.clone(),
+            debounce,
             in_flight.clone(),
             date_row.clone(),
             until_error.clone(),
@@ -317,16 +318,11 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 ends.set_label(&ends_text);
                 go.set_sensitive(!in_flight.get() && m > 0);
                 if announce {
-                    if let Some(id) = debounce.borrow_mut().take() {
-                        id.remove();
-                    }
                     let msg = format_duration_announcement(&duration, &ends_text);
-                    let (ctx, debounce_cb) = (ctx.clone(), debounce.clone());
-                    let id = gtk::glib::timeout_add_local_once(DEBOUNCE, move || {
-                        debounce_cb.borrow_mut().take();
+                    let ctx = ctx.clone();
+                    debounce.schedule(move || {
                         ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                     });
-                    *debounce.borrow_mut() = Some(id);
                 }
             } else {
                 let target = current_until_target();
@@ -345,19 +341,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                         ends.set_label(&dur_text);
                         go.set_sensitive(!in_flight.get());
                         if announce {
-                            if let Some(id) = debounce.borrow_mut().take() {
-                                id.remove();
-                            }
                             let msg = format_duration_announcement(
                                 &dur_text,
                                 &format!("until {until_text}"),
                             );
-                            let (ctx, debounce_cb) = (ctx.clone(), debounce.clone());
-                            let id = gtk::glib::timeout_add_local_once(DEBOUNCE, move || {
-                                debounce_cb.borrow_mut().take();
+                            let ctx = ctx.clone();
+                            debounce.schedule(move || {
                                 ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                             });
-                            *debounce.borrow_mut() = Some(id);
                         }
                     }
                     Err(msg) => {
@@ -378,14 +369,6 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             }
         }
     };
-    {
-        let debounce = debounce.clone();
-        dialog.connect_closed(move |_| {
-            if let Some(id) = debounce.borrow_mut().take() {
-                id.remove();
-            }
-        });
-    }
     let set_total = {
         let (hours, minutes, toggles, total, updating, refresh) = (
             hours.clone(),

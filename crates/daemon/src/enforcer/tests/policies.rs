@@ -113,7 +113,7 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     // Tick 1: PolicyStore fails, marking policies_dirty while Chromium & Firefox still write.
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(enforcer.policies_dirty);
+    assert!(enforcer.policies.policies_dirty);
     assert!(
         fs::read_to_string(&chrome_file)
             .unwrap()
@@ -128,7 +128,7 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     // Tick 2: Same plan, before 5s interval — retries automatically because policies_dirty is set.
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(!enforcer.policies_dirty);
+    assert!(!enforcer.policies.policies_dirty);
 
     // Tick 3: Steady state within 5s interval — does not invoke Policies::apply.
     enforcer.apply(&plan);
@@ -137,7 +137,7 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     // Externally edit both Chromium and Firefox policy files, then trigger the 5s periodic check.
     fs::write(&chrome_file, r#"{"URLBlocklist": []}"#).unwrap();
     fs::write(&firefox_file, r#"{"policies": {}}"#).unwrap();
-    enforcer.last_policies_check = Instant::now() - Duration::from_secs(6);
+    enforcer.policies.last_policies_check = Instant::now() - Duration::from_secs(6);
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(
@@ -153,7 +153,7 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
 
     // Externally delete Chromium policy file and verify next periodic check restores it.
     fs::remove_file(&chrome_file).unwrap();
-    enforcer.last_policies_check = Instant::now() - Duration::from_secs(6);
+    enforcer.policies.last_policies_check = Instant::now() - Duration::from_secs(6);
     enforcer.apply(&plan);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert!(

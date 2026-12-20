@@ -124,12 +124,12 @@ pub fn ruleset(cfg: &Config, want: NetWant) -> String {
     s
 }
 
-fn nft_output(input: Option<&str>, args: &[&str]) -> Result<String, String> {
+fn run_nft(input: Option<&str>, args: &[&str], capture_stdout: bool) -> Result<String, String> {
     let out = cmd::run_with_timeout(
         "nft",
         args,
         input.map(str::as_bytes),
-        true,
+        capture_stdout,
         true,
         NFT_TIMEOUT,
     )?;
@@ -140,20 +140,12 @@ fn nft_output(input: Option<&str>, args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn nft_output(input: Option<&str>, args: &[&str]) -> Result<String, String> {
+    run_nft(input, args, true)
+}
+
 fn nft(input: Option<&str>, args: &[&str]) -> Result<(), String> {
-    let out = cmd::run_with_timeout(
-        "nft",
-        args,
-        input.map(str::as_bytes),
-        false,
-        true,
-        NFT_TIMEOUT,
-    )?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    run_nft(input, args, false).map(|_| ())
 }
 
 pub fn available() -> bool {
@@ -181,6 +173,68 @@ pub fn matches(cfg: &Config, want: NetWant) -> bool {
     }
 }
 
+struct ParsedTable<'a> {
+    has_table: bool,
+    sets: HashMap<&'a str, bool>,
+    chains: HashMap<&'a str, (&'a str, &'a str)>,
+    rules: HashMap<&'a str, Vec<&'a [Value]>>,
+}
+
+impl<'a> ParsedTable<'a> {
+    fn from_entries(entries: &'a [Value]) -> Self {
+        let mut parsed = Self {
+            has_table: false,
+            sets: HashMap::new(),
+            chains: HashMap::new(),
+            rules: HashMap::new(),
+        };
+
+        let is_our_table = |obj: &Value, table_key: &str| {
+            obj.get("family").and_then(Value::as_str) == Some("inet")
+                && obj.get(table_key).and_then(Value::as_str) == Some(TABLE)
+        };
+
+        for entry in entries {
+            if let Some(table) = entry.get("table")
+                && is_our_table(table, "name")
+            {
+                parsed.has_table = true;
+            }
+            if let Some(set) = entry.get("set")
+                && is_our_table(set, "table")
+                && let Some(name) = set.get("name").and_then(Value::as_str)
+            {
+                let non_empty = set
+                    .get("elem")
+                    .and_then(Value::as_array)
+                    .is_some_and(|e| !e.is_empty());
+                parsed.sets.insert(name, non_empty);
+            }
+            if let Some(chain) = entry.get("chain")
+                && is_our_table(chain, "table")
+                && let Some(name) = chain.get("name").and_then(Value::as_str)
+                && let Some(kind) = chain.get("type").and_then(Value::as_str)
+                && let Some(hook) = chain.get("hook").and_then(Value::as_str)
+            {
+                parsed.chains.insert(name, (kind, hook));
+            }
+            if let Some(rule) = entry.get("rule")
+                && is_our_table(rule, "table")
+                && let Some(chain) = rule.get("chain").and_then(Value::as_str)
+                && let Some(expr) = rule.get("expr").and_then(Value::as_array)
+            {
+                parsed.rules.entry(chain).or_default().push(expr.as_slice());
+            }
+        }
+
+        parsed
+    }
+
+    fn chain_rules(&self, name: &str) -> &[&'a [Value]] {
+        self.rules.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 /// Verify the JSON output of `nft -j list table inet deepwork` against `cfg` and `want`.
 pub(crate) fn matches_json(json: &str, cfg: &Config, want: NetWant) -> bool {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
@@ -190,63 +244,26 @@ pub(crate) fn matches_json(json: &str, cfg: &Config, want: NetWant) -> bool {
         return false;
     };
 
-    let mut has_table = false;
-    let mut sets: HashMap<&str, bool> = HashMap::new();
-    let mut chains: HashMap<&str, (&str, &str)> = HashMap::new();
-    let mut rules: HashMap<&str, Vec<&[Value]>> = HashMap::new();
-
-    for entry in entries {
-        if let Some(table) = entry.get("table")
-            && table.get("family").and_then(Value::as_str) == Some("inet")
-            && table.get("name").and_then(Value::as_str) == Some(TABLE)
-        {
-            has_table = true;
-        }
-        if let Some(set) = entry.get("set")
-            && set.get("family").and_then(Value::as_str) == Some("inet")
-            && set.get("table").and_then(Value::as_str) == Some(TABLE)
-            && let Some(name) = set.get("name").and_then(Value::as_str)
-        {
-            let non_empty = set
-                .get("elem")
-                .and_then(Value::as_array)
-                .is_some_and(|e| !e.is_empty());
-            sets.insert(name, non_empty);
-        }
-        if let Some(chain) = entry.get("chain")
-            && chain.get("family").and_then(Value::as_str) == Some("inet")
-            && chain.get("table").and_then(Value::as_str) == Some(TABLE)
-            && let Some(name) = chain.get("name").and_then(Value::as_str)
-            && let Some(kind) = chain.get("type").and_then(Value::as_str)
-            && let Some(hook) = chain.get("hook").and_then(Value::as_str)
-        {
-            chains.insert(name, (kind, hook));
-        }
-        if let Some(rule) = entry.get("rule")
-            && rule.get("family").and_then(Value::as_str) == Some("inet")
-            && rule.get("table").and_then(Value::as_str) == Some(TABLE)
-            && let Some(chain) = rule.get("chain").and_then(Value::as_str)
-            && let Some(expr) = rule.get("expr").and_then(Value::as_array)
-        {
-            rules.entry(chain).or_default().push(expr.as_slice());
-        }
-    }
-
+    let table = ParsedTable::from_entries(entries);
     if !want.any() {
-        return !has_table;
+        return !table.has_table;
     }
-    if !has_table {
+    if !table.has_table {
         return false;
     }
-    if want.doh && (sets.get("doh4") != Some(&true) || sets.get("doh6") != Some(&true)) {
+    if want.doh && (table.sets.get("doh4") != Some(&true) || table.sets.get("doh6") != Some(&true))
+    {
         return false;
     }
 
-    // Verify `guard` chain structure and required rules.
-    if chains.get("guard") != Some(&("filter", "output")) {
+    verify_guard_chain(&table, cfg, want) && verify_web_redirect_chain(&table, cfg, want)
+}
+
+fn verify_guard_chain(table: &ParsedTable<'_>, cfg: &Config, want: NetWant) -> bool {
+    if table.chains.get("guard") != Some(&("filter", "output")) {
         return false;
     }
-    let guard_rules = rules.get("guard").map(Vec::as_slice).unwrap_or(&[]);
+    let guard_rules = table.chain_rules("guard");
     if !has_mark_return(guard_rules, MARK) {
         return false;
     }
@@ -280,15 +297,17 @@ pub(crate) fn matches_json(json: &str, cfg: &Config, want: NetWant) -> bool {
             Some(_) => {}
         }
     }
+    true
+}
 
-    // Verify `web_redirect` chain structure and redirect ports.
+fn verify_web_redirect_chain(table: &ParsedTable<'_>, cfg: &Config, want: NetWant) -> bool {
     if want.filter
         && let Some(ports) = cfg.filter
     {
-        if chains.get("web_redirect") != Some(&("nat", "output")) {
+        if table.chains.get("web_redirect") != Some(&("nat", "output")) {
             return false;
         }
-        let redir_rules = rules.get("web_redirect").map(Vec::as_slice).unwrap_or(&[]);
+        let redir_rules = table.chain_rules("web_redirect");
         if !has_mark_return(redir_rules, MARK) {
             return false;
         }
@@ -309,11 +328,10 @@ pub(crate) fn matches_json(json: &str, cfg: &Config, want: NetWant) -> bool {
         {
             return false;
         }
-    } else if chains.contains_key("web_redirect") {
-        return false;
+        true
+    } else {
+        !table.chains.contains_key("web_redirect")
     }
-
-    true
 }
 
 fn value_as_u64(v: &Value) -> Option<u64> {

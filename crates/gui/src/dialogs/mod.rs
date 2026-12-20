@@ -2,11 +2,14 @@
 
 mod apps;
 mod confirm;
+mod exit_cooldown;
 mod limits;
 mod lists;
 mod start;
 mod take_break;
+mod timers;
 mod unlock;
+mod unlock_cooldown;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -18,12 +21,15 @@ use crate::window::Ctx;
 pub use apps::choose_app;
 pub use confirm::{CooldownDialogSpec, confirm_action_with_cooldown, confirm_stop};
 #[cfg(test)]
-pub(crate) use confirm::{
+pub(crate) use exit_cooldown::{
     EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown,
     exit_cooldown_status_box, format_grace_remaining,
 };
 pub use limits::blocking_limits;
 pub use lists::choose_lists;
+// Preserved as a public `crate::dialogs` export for the shared dialog API contract.
+#[allow(unused_imports)]
+pub use start::confirm_strict_start;
 pub use start::{effective_minutes, start};
 pub use take_break::take_break;
 pub use unlock::{unlock, unlock_then};
@@ -114,8 +120,4 @@ pub(super) fn loading_view(label: &str) -> gtk::Widget {
             .build(),
     );
     content.upcast()
-}
-
-pub(super) fn glib_escape(s: &str) -> String {
-    gtk::glib::markup_escape_text(s).to_string()
 }

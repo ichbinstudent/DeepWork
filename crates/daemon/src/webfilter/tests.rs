@@ -359,6 +359,18 @@ fn block_page_renders_metadata_and_escapes_dynamic_text() {
     assert!(body.contains("45 min"));
     assert!(body.contains("break is available in DeepWork"));
     assert!(body.contains("Stay focused"));
+    // WCAG 2.2 accessibility assertions (SC 3.1.1, 1.1.1, 1.3.1, 1.4.3).
+    assert!(body.contains("<html lang=\"en\">"));
+    assert!(body.contains("<div class=icon aria-hidden=\"true\">&#x1F6E1;</div>"));
+    assert!(body.contains("<dl class=card>"));
+    assert!(body.contains("</dl>"));
+    assert!(body.contains("<dt class=label>Active block</dt>"));
+    assert!(body.contains("<dd class=val>Deep &lt;Focus&gt; &amp; &quot;Work&quot; &#39;24</dd>"));
+    assert!(body.contains("<dt class=label>Unblocks</dt><dd class=val>"));
+    assert!(body.contains("dd{margin:0}"));
+    assert!(body.contains(".label{opacity:.72;"));
+    assert!(body.contains("color:#1a5fb4;"));
+    assert!(body.contains("color:#99c1f1"));
 }
 
 #[test]
@@ -370,14 +382,19 @@ fn block_page_omits_break_hint_when_unavailable_and_falls_back_without_meta() {
         break_available: false,
     };
     let with_meta = block_page("news.ycombinator.com", Some(&meta), now);
-    assert!(with_meta.contains("Strict Focus"));
+    assert!(with_meta.contains("<dl class=card>"));
+    assert!(with_meta.contains("<dt class=label>Active block</dt><dd class=val>Strict Focus</dd>"));
+    assert!(with_meta.contains("<dt class=label>Unblocks</dt><dd class=val>"));
     assert!(with_meta.contains("2 min"));
     assert!(!with_meta.contains("break is available"));
 
     let fallback = block_page("example.com", None, now);
     assert!(fallback.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(fallback.contains("<html lang=\"en\">"));
+    assert!(fallback.contains("<div class=icon aria-hidden=\"true\">&#x1F6E1;</div>"));
     assert!(fallback.contains("example.com"));
     assert!(fallback.contains("Blocked by DeepWork"));
+    assert!(!fallback.contains("<dl class=card>"));
     assert!(!fallback.contains("Active block"));
     assert!(!fallback.contains("break is available"));
 }
