@@ -12,55 +12,131 @@ use crate::webfilter::BlockMeta;
 use super::breaks::{MIN_BREAK_CHARGE, break_resume_time, effective_break_cooldown_until};
 use super::{Daemon, Persisted, Plan};
 
+enum Transition {
+    BlockStarted(String),
+    BlockEnded(String),
+    BreakStarted(String, Option<f64>),
+    BreakEnded(String),
+}
+
+struct PlanSnapshot {
+    enforcing_now: HashSet<String>,
+    active_now: HashSet<String>,
+    on_break_now: HashSet<String>,
+    locked_now: HashSet<String>,
+    transitions: Vec<Transition>,
+    hardcore_wanted: f64,
+    block_tunnels: bool,
+}
+
 impl Daemon {
     pub(super) fn build_plan(&mut self, now: f64, windows: &[Option<(f64, f64)>]) -> Arc<Plan> {
-        enum Transition {
-            BlockStarted(String),
-            BlockEnded(String),
-            BreakStarted(String, Option<f64>),
-            BreakEnded(String),
+        let snap = self.collect_plan_snapshot(now, windows);
+        self.emit_transitions(now, snap.transitions);
+
+        let hardcore_until = self.hardcore_cap(now, snap.hardcore_wanted);
+        let frozen = self.p.frozen_until > now;
+        if self.was_frozen && !frozen {
+            self.push_event(
+                now,
+                "thawed",
+                "Freeze is over".into(),
+                "Your computer is unlocked again.".into(),
+            );
         }
-        let mut enforcing_now = HashSet::new();
-        let mut active_now = HashSet::new();
-        let mut on_break_now = HashSet::new();
-        let mut locked_now = HashSet::new();
-        let mut transitions = Vec::new();
-        let mut hardcore_wanted: f64 = 0.0;
-        let mut block_tunnels = false;
+
+        let needs_rebuild = self.plan_dirty
+            || snap.enforcing_now != self.was_enforcing
+            || snap.locked_now != self.was_locked
+            || frozen != self.was_frozen
+            || self.cached_plan.as_ref().is_none_or(|p| {
+                p.hardcore_until != hardcore_until || p.block_tunnels != snap.block_tunnels
+            });
+
+        self.was_enforcing = snap.enforcing_now;
+        self.was_active = snap.active_now;
+        self.was_on_break = snap.on_break_now;
+        self.was_locked = snap.locked_now;
+        self.was_frozen = frozen;
+
+        if !needs_rebuild && let Some(cached) = &self.cached_plan {
+            return Arc::clone(cached);
+        }
+
+        let mut plan = Plan {
+            block_tunnels: snap.block_tunnels,
+            hardcore_until,
+            frozen,
+            ..Plan::default()
+        };
+        self.populate_enforcing_targets(&mut plan, now, windows);
+
+        let was_locked = &self.was_locked;
+        order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
+            was_locked.contains(&b.id)
+        });
+
+        self.finalize_plan_priorities(&mut plan);
+        self.apply_network_flags(&mut plan);
+
+        let plan = Arc::new(plan);
+        self.cached_plan = Some(Arc::clone(&plan));
+        self.plan_dirty = false;
+        self.plan_generation += 1;
+        plan
+    }
+
+    fn collect_plan_snapshot(&self, now: f64, windows: &[Option<(f64, f64)>]) -> PlanSnapshot {
+        let mut snap = PlanSnapshot {
+            enforcing_now: HashSet::new(),
+            active_now: HashSet::new(),
+            on_break_now: HashSet::new(),
+            locked_now: HashSet::new(),
+            transitions: Vec::new(),
+            hardcore_wanted: 0.0,
+            block_tunnels: false,
+        };
         for (b, &window) in self.p.blocks.iter().zip(windows) {
             if let Some(until) = b.hardcore_until_for_window(now, window) {
-                hardcore_wanted = hardcore_wanted.max(until);
-                block_tunnels = true;
+                snap.hardcore_wanted = snap.hardcore_wanted.max(until);
+                snap.block_tunnels = true;
             }
             if b.settings_locked_for_window(now, &self.boot_id, window.is_some()) {
-                locked_now.insert(b.id.clone());
+                snap.locked_now.insert(b.id.clone());
             }
             let in_window = window.is_some();
             let on_break = in_window && b.on_break_for_window(now, window);
             let was_active = self.was_active.contains(&b.id);
             let was_on_break = self.was_on_break.contains(&b.id);
             if in_window {
-                active_now.insert(b.id.clone());
+                snap.active_now.insert(b.id.clone());
                 if on_break {
-                    on_break_now.insert(b.id.clone());
+                    snap.on_break_now.insert(b.id.clone());
                     if !was_active || !was_on_break {
-                        transitions.push(Transition::BreakStarted(
+                        snap.transitions.push(Transition::BreakStarted(
                             b.config.name.clone(),
                             break_resume_time(b, now, window),
                         ));
                     }
                 } else {
-                    enforcing_now.insert(b.id.clone());
+                    snap.enforcing_now.insert(b.id.clone());
                     if !was_active {
-                        transitions.push(Transition::BlockStarted(b.config.name.clone()));
+                        snap.transitions
+                            .push(Transition::BlockStarted(b.config.name.clone()));
                     } else if was_on_break {
-                        transitions.push(Transition::BreakEnded(b.config.name.clone()));
+                        snap.transitions
+                            .push(Transition::BreakEnded(b.config.name.clone()));
                     }
                 }
             } else if was_active {
-                transitions.push(Transition::BlockEnded(b.config.name.clone()));
+                snap.transitions
+                    .push(Transition::BlockEnded(b.config.name.clone()));
             }
         }
+        snap
+    }
+
+    fn emit_transitions(&mut self, now: f64, transitions: Vec<Transition>) {
         for t in transitions {
             match t {
                 Transition::BlockStarted(name) => {
@@ -96,40 +172,14 @@ impl Daemon {
                 }
             }
         }
+    }
 
-        let hardcore_until = self.hardcore_cap(now, hardcore_wanted);
-        let frozen = self.p.frozen_until > now;
-        if self.was_frozen && !frozen {
-            self.push_event(
-                now,
-                "thawed",
-                "Freeze is over".into(),
-                "Your computer is unlocked again.".into(),
-            );
-        }
-
-        let needs_rebuild = self.plan_dirty
-            || enforcing_now != self.was_enforcing
-            || locked_now != self.was_locked
-            || frozen != self.was_frozen
-            || self.cached_plan.as_ref().is_none_or(|p| {
-                p.hardcore_until != hardcore_until || p.block_tunnels != block_tunnels
-            });
-
-        self.was_enforcing = enforcing_now;
-        self.was_active = active_now;
-        self.was_on_break = on_break_now;
-        self.was_locked = locked_now;
-        self.was_frozen = frozen;
-
-        if !needs_rebuild && let Some(cached) = &self.cached_plan {
-            return Arc::clone(cached);
-        }
-
-        let mut plan = Plan {
-            block_tunnels,
-            ..Plan::default()
-        };
+    fn populate_enforcing_targets(
+        &self,
+        plan: &mut Plan,
+        now: f64,
+        windows: &[Option<(f64, f64)>],
+    ) {
         for (b, &window) in self.p.blocks.iter().zip(windows) {
             if !self.was_enforcing.contains(&b.id) {
                 continue;
@@ -178,11 +228,9 @@ impl Daemon {
                 }
             });
         }
-        let was_locked = &self.was_locked;
-        order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
-            was_locked.contains(&b.id)
-        });
+    }
 
+    fn finalize_plan_priorities(&self, plan: &mut Plan) {
         plan.priority = plan.domains.iter().cloned().collect();
         if !self.p.lock_order.is_empty() {
             // Stable: the rest stays in alphabetical order.
@@ -212,8 +260,9 @@ impl Daemon {
                 });
             }
         }
-        plan.hardcore_until = hardcore_until;
-        plan.frozen = frozen;
+    }
+
+    fn apply_network_flags(&self, plan: &mut Plan) {
         // Hardcore blocks and website allowlists always get the network protections.
         let allowlist_active = !plan.allow_domains.is_empty();
         let websites = !plan.domains.is_empty() || allowlist_active;
@@ -221,12 +270,6 @@ impl Daemon {
             (self.p.settings.block_doh || plan.block_tunnels || allowlist_active) && websites;
         plan.https_filter =
             (self.p.settings.https_filter || plan.block_tunnels || allowlist_active) && websites;
-
-        let plan = Arc::new(plan);
-        self.cached_plan = Some(Arc::clone(&plan));
-        self.plan_dirty = false;
-        self.plan_generation += 1;
-        plan
     }
 
     /// Numbers the websites of locked blocks in the order they were first

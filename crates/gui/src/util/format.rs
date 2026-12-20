@@ -208,5 +208,10 @@ pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
     }
 }
 
+/// Escape plain text for GLib/Pango markup contexts (e.g. `adw::ActionRow` titles).
+pub fn glib_escape(s: &str) -> String {
+    gtk::glib::markup_escape_text(s).to_string()
+}
+
 #[cfg(test)]
 mod tests;

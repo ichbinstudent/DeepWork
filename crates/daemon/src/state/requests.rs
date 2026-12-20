@@ -7,17 +7,13 @@ use serde::Serialize;
 use super::{Daemon, R, UnlockStep};
 
 impl Daemon {
-    /// Answer read-only requests under a shared read lock and serialize the
-    /// response directly to newline-delimited JSON bytes without building an
-    /// intermediate `serde_json::Value`. Caller must ensure the current time
-    /// zone has been pinned and checked with [`Self::needs_zone_update`].
-    pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
+    fn dispatch_read_wire(&self, req: &Request, now: f64) -> Option<(bool, Vec<u8>)> {
         match req {
-            Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
+            Request::Ping => Some(encode_ok(deepwork_core::VERSION)),
             Request::Status {
                 known_config_version,
-            } => Some(encode_ok_wire(self.status_wire(now, *known_config_version))),
-            Request::Events { since } => Some(encode_ok_wire(
+            } => Some(encode_ok(self.status_wire(now, *known_config_version))),
+            Request::Events { since } => Some(encode_ok(
                 self.events
                     .iter()
                     .filter(|e| e.seq > *since)
@@ -25,7 +21,7 @@ impl Daemon {
             )),
             Request::Stats { days } => {
                 let cutoff = today_key(now - (*days).min(400) as f64 * DAY);
-                Some(encode_ok_wire(
+                Some(encode_ok(
                     self.p
                         .stats
                         .iter()
@@ -34,12 +30,20 @@ impl Daemon {
                 ))
             }
             Request::ExportConfig { include_stats } => {
-                let (_, mut wire) = self.export_config_wire(*include_stats, now);
-                wire.push(b'\n');
-                Some(wire)
+                Some(self.export_config_wire(*include_stats, now))
             }
             _ => None,
         }
+    }
+
+    /// Answer read-only requests under a shared read lock and serialize the
+    /// response directly to newline-delimited JSON bytes without building an
+    /// intermediate `serde_json::Value`. Caller must ensure the current time
+    /// zone has been pinned and checked with [`Self::needs_zone_update`].
+    pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
+        let (_, mut wire) = self.dispatch_read_wire(req, now)?;
+        wire.push(b'\n');
+        Some(wire)
     }
 
     // ------------------------------------------------------------------ requests
@@ -115,11 +119,8 @@ impl Daemon {
         password_hash: Option<String>,
         now: f64,
     ) -> (bool, Vec<u8>) {
-        fn encode_ok<T: Serialize>(v: T) -> (bool, Vec<u8>) {
-            (
-                true,
-                serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default(),
-            )
+        if let Some(res) = self.dispatch_read_wire(&req, now) {
+            return res;
         }
         fn wrap<T: Serialize>(r: R<T>) -> (bool, Vec<u8>) {
             match r {
@@ -131,26 +132,11 @@ impl Daemon {
             }
         }
         match req {
-            Request::Ping => encode_ok(deepwork_core::VERSION),
-            Request::Status {
-                known_config_version,
-            } => encode_ok(self.status_wire(now, known_config_version)),
-            Request::Events { since } => encode_ok(
-                self.events
-                    .iter()
-                    .filter(|e| e.seq > since)
-                    .collect::<Vec<_>>(),
-            ),
-            Request::Stats { days } => {
-                let cutoff = today_key(now - days.min(400) as f64 * DAY);
-                encode_ok(
-                    self.p
-                        .stats
-                        .iter()
-                        .filter(|(k, _)| **k > cutoff)
-                        .collect::<BTreeMap<_, _>>(),
-                )
-            }
+            Request::Ping
+            | Request::Status { .. }
+            | Request::Events { .. }
+            | Request::Stats { .. }
+            | Request::ExportConfig { .. } => unreachable!("handled by dispatch_read_wire"),
             Request::CreateBlock { config, .. } => wrap(self.create(config, password_hash, now)),
             Request::UpdateBlock { id, config, .. } => {
                 wrap(self.update(&id, config, password_hash, now))
@@ -184,7 +170,6 @@ impl Daemon {
             Request::EndBreak { id } => wrap(self.end_break(&id, now)),
             Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
             Request::SetSettings { settings } => wrap(self.set_settings(settings, now)),
-            Request::ExportConfig { include_stats } => self.export_config_wire(include_stats, now),
             Request::ImportConfig {
                 bundle,
                 mode,
@@ -192,6 +177,13 @@ impl Daemon {
             } => wrap(self.import_config(bundle, mode, import_stats, now)),
         }
     }
+}
+
+fn encode_ok<T: Serialize>(v: T) -> (bool, Vec<u8>) {
+    (
+        true,
+        serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default(),
+    )
 }
 
 /// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.

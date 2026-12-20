@@ -57,15 +57,40 @@ function Ctl {
 
 function Install([string]$exe, [string]$name) {
     $log = Join-Path $logs "$name.log"
-    $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+    $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+    if (-not $p.WaitForExit(180000)) {
+        try { Save-Screen (Join-Path $logs "desktop-$name.png") } catch { Write-Host "note: Save-Screen failed: $($_.Exception.Message)" }
+        if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host }
+        if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+        Check $false "$name installer finished in time"
+    }
     Write-Host "$name exit code: $($p.ExitCode)"
     $p.ExitCode
 }
+$script:uninstallCount = 0
 function Uninstall([string[]]$extra) {
-    $p = Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') + $extra) -Wait -PassThru
+    $script:uninstallCount++
+    $name = "uninstall-$script:uninstallCount"
+    $log = Join-Path $logs "$name.log"
+    $p = Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") + $extra) -PassThru
+    if (-not $p.WaitForExit(120000)) {
+        try { Save-Screen (Join-Path $logs "desktop-$name.png") } catch { Write-Host "note: Save-Screen failed: $($_.Exception.Message)" }
+        if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host }
+        if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+        Check $false "$name finished in time"
+    }
     # The uninstaller hands over to a copy of itself; wait for that too.
     Start-Sleep -Seconds 2
-    while (Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 500 }
+    if (-not (Wait-Until { -not (Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) } 60)) {
+        try { Save-Screen (Join-Path $logs "desktop-$name-iu.png") } catch { Write-Host "note: Save-Screen failed: $($_.Exception.Message)" }
+        $lingering = @(Get-Process -Name '_iu*' -ErrorAction SilentlyContinue)
+        foreach ($proc in $lingering) {
+            Write-Host "lingering uninstaller process: $($proc.ProcessName) (PID $($proc.Id))"
+        }
+        if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue | Write-Host }
+        $lingering | Stop-Process -Force -ErrorAction SilentlyContinue
+        Check $false "$name helper (_iu*) exited in time"
+    }
     $p.ExitCode
 }
 function Wait-Until([scriptblock]$cond, [int]$seconds = 15) {

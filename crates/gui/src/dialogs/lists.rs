@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
-use super::{dialog_shell, glib_escape};
-use crate::util::{decorative_icon, present_dialog_with_focus};
+use super::dialog_shell;
+use crate::util::{decorative_icon, glib_escape, present_dialog_with_focus};
 use crate::window::Ctx;
 
 /// Pick built-in filter lists. `fixed` ones are shown checked and can't be
