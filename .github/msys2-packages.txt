@@ -1,0 +1,10 @@
+# MSYS2 pacboy packages required to build the Windows GTK4/libadwaita app.
+# Consumed by .github/workflows/ci.yml (also hashed into the msys-cache key)
+# and .github/workflows/release.yml.
+cc:p
+pkgconf:p
+rust:p
+gtk4:p
+libadwaita:p
+librsvg:p
+adwaita-icon-theme:p
