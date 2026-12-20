@@ -97,6 +97,8 @@ fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button
     found
 }
 
+/// Reuse a single registered `adw::Application` on the dedicated GTK test thread;
+/// registering multiple `adw::Application` instances in the same process fails on Windows.
 fn test_app() -> adw::Application {
     thread_local! {
         static APP: std::cell::OnceCell<adw::Application> = const { std::cell::OnceCell::new() };
