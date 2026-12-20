@@ -1277,10 +1277,6 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         0.0
     );
 
-    // Freeze commits immediately before reply.
-    assert!(send_sync(&Request::Freeze { minutes: 5 }).ok);
-    assert!(crate::persist::load(&state_path).unwrap().frozen_until > 0.0);
-
     // SetSettings commits immediately before reply.
     let settings = Settings {
         block_doh: true,
@@ -1330,6 +1326,10 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         "expected backoff after restart, got: {:?}",
         blocked.error
     );
+
+    // Freeze commits immediately before reply.
+    assert!(send_sync(&Request::Freeze { minutes: 5 }).ok);
+    assert!(crate::persist::load(&state_path).unwrap().frozen_until > 0.0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

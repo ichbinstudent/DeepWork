@@ -399,7 +399,10 @@ fn windows_caps() -> Capabilities {
         os: "Windows".into(),
         websites: true,
         website_allowlist: true,
+        website_allowlist_network: false,
         browser_policies: true,
+        chromium_policies: true,
+        firefox_policies: true,
         apps: true,
         app_allowlist: true,
         encrypted_dns: false,
@@ -494,4 +497,247 @@ fn linux_and_legacy_daemons_keep_freeze_and_settings_visible() {
 #[test]
 fn platform_limits_are_non_empty() {
     assert!(!pages::settings::LIMITS.is_empty());
+}
+
+#[test]
+fn needs_hardcore_confirm_only_when_newly_selected() {
+    assert!(crate::editor::needs_hardcore_confirm(
+        LockKind::Hardcore,
+        LockKind::None
+    ));
+    assert!(crate::editor::needs_hardcore_confirm(
+        LockKind::Hardcore,
+        LockKind::Strict
+    ));
+    assert!(!crate::editor::needs_hardcore_confirm(
+        LockKind::Hardcore,
+        LockKind::Hardcore
+    ));
+    assert!(!crate::editor::needs_hardcore_confirm(
+        LockKind::Strict,
+        LockKind::None
+    ));
+}
+
+#[test]
+fn format_import_summary_includes_counts_and_save_reminder() {
+    assert_eq!(
+        crate::editor::format_import_summary(1, 0, 0),
+        "Imported 1 website. Save to apply."
+    );
+    assert_eq!(
+        crate::editor::format_import_summary(12, 3, 2),
+        format!(
+            "Imported 12 websites, 3 over the limit of {}, skipped 2 lines. Save to apply.",
+            deepwork_core::model::MAX_WEBSITES
+        )
+    );
+}
+
+#[test]
+fn editor_schedule_labels_and_inline_validation_error() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+
+        let mut range_builder = None;
+        walk_widgets(page.upcast_ref(), &mut |w| {
+            if range_builder.is_none() && w.has_css_class("schedule-range-builder") {
+                range_builder = Some(w.clone());
+            }
+        });
+        let range_builder = range_builder.expect("schedule-range-builder box");
+
+        // Visible labels match "Start time" and "End time" (no "From" / "to").
+        let mut labels = Vec::new();
+        let mut day_buttons = Vec::new();
+        let mut dropdowns = Vec::new();
+        let mut day_box = None;
+        let mut form_error_box = None;
+        walk_widgets(&range_builder, &mut |w| {
+            if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                labels.push(lbl.label().to_string());
+            }
+            if let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
+                && btn.has_css_class("schedule-day-btn")
+            {
+                day_buttons.push(btn.clone());
+            }
+            if let Some(dd) = w.downcast_ref::<gtk::DropDown>() {
+                dropdowns.push(dd.clone());
+            }
+            if day_box.is_none() && w.is::<adw::WrapBox>() {
+                day_box = Some(w.clone());
+            }
+            if form_error_box.is_none() && w.has_css_class("form-error") {
+                form_error_box = Some(w.clone());
+            }
+        });
+        assert!(labels.iter().any(|l| l == "Start time"));
+        assert!(labels.iter().any(|l| l == "End time"));
+        assert!(!labels.iter().any(|l| l == "From" || l == "to"));
+        assert_eq!(day_buttons.len(), 7);
+        assert_eq!(dropdowns.len(), 2);
+
+        let day_box = day_box.expect("day_box WrapBox");
+        let err_box = form_error_box.expect("inline schedule FormError");
+        let err_label = err_box
+            .first_child()
+            .and_then(|c| c.next_sibling())
+            .and_then(|c| c.downcast::<gtk::Label>().ok())
+            .expect("error label");
+        let add_range_btn =
+            find_button_with_label(&range_builder, "Add range").expect("Add range button");
+
+        assert!(!err_box.get_visible());
+
+        // Unselect all days and click Add range -> persistent inline error on day_box.
+        for btn in &day_buttons {
+            btn.set_active(false);
+        }
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert_eq!(err_label.label(), "Select at least one day");
+        assert!(day_box.has_css_class("error"));
+
+        // Toggling a day clears the error.
+        day_buttons[0].set_active(true);
+        assert!(!err_box.get_visible());
+        assert!(!day_box.has_css_class("error"));
+
+        // Invalid time bounds (start 17:00 >= end 09:00) -> inline error on end_dd.
+        let start_dd = &dropdowns[0];
+        let end_dd = &dropdowns[1];
+        start_dd.set_selected(34); // 17:00
+        end_dd.set_selected(17); // 09:00
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert_eq!(err_label.label(), "End time must be after start time");
+        assert!(end_dd.has_css_class("error"));
+
+        // Changing end dropdown clears the error.
+        end_dd.set_selected(35); // 18:00
+        assert!(!err_box.get_visible());
+        assert!(!end_dd.has_css_class("error"));
+    });
+}
+
+#[test]
+fn editor_password_error_order_and_hardcore_save_confirmation() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+
+        // Locate lock_group (PreferencesGroup with title "Lock").
+        let mut lock_group = None;
+        walk_widgets(page.upcast_ref(), &mut |w| {
+            if lock_group.is_none()
+                && let Some(g) = w.downcast_ref::<adw::PreferencesGroup>()
+                && g.title() == "Lock"
+            {
+                lock_group = Some(g.clone());
+            }
+        });
+        let lock_group = lock_group.expect("Lock preferences group");
+
+        // Locate the internal GtkListBox of lock_group and verify direct row order:
+        // PasswordEntryRow -> form-error-row -> "Protect settings until".
+        let mut listbox = None;
+        walk_widgets(lock_group.upcast_ref(), &mut |w| {
+            if listbox.is_none()
+                && let Some(lb) = w.downcast_ref::<gtk::ListBox>()
+            {
+                listbox = Some(lb.clone());
+            }
+        });
+        let listbox = listbox.expect("Lock preferences group ListBox");
+
+        let mut order: Vec<&'static str> = Vec::new();
+        let mut lock_row = None;
+        let mut hardcore_row = None;
+        let mut i = 0;
+        while let Some(row) = listbox.row_at_index(i) {
+            if row.is::<adw::PasswordEntryRow>() {
+                order.push("password");
+            } else if row.has_css_class("form-error-row") {
+                order.push("password_error");
+            } else if let Some(combo) = row.downcast_ref::<adw::ComboRow>()
+                && combo.title() == "Lock type"
+            {
+                lock_row = Some(combo.clone());
+            } else if let Some(action_row) = row.downcast_ref::<adw::ActionRow>() {
+                if action_row.title() == "Protect settings until" {
+                    order.push("protect_row");
+                } else if action_row.title() == "Hardcore mode" {
+                    hardcore_row = Some(action_row.clone());
+                }
+            }
+            i += 1;
+        }
+        assert_eq!(
+            order,
+            vec!["password", "password_error", "protect_row"],
+            "password_error must appear immediately after password and before protect_row"
+        );
+
+        let lock_row = lock_row.expect("Lock type ComboRow");
+        let hardcore_row = hardcore_row.expect("Hardcore mode ActionRow");
+        let hardcore_idx = LockKind::ALL
+            .iter()
+            .position(|k| *k == LockKind::Hardcore)
+            .expect("Hardcore in LockKind::ALL") as u32;
+
+        // Selecting Hardcore reveals inline hardcore_row without opening a modal dialog.
+        assert!(!hardcore_row.get_visible());
+        lock_row.set_selected(hardcore_idx);
+        assert!(hardcore_row.get_visible());
+        assert!(
+            ctx.window.visible_dialog().is_none(),
+            "selecting Hardcore in lock_row must not open a modal dialog"
+        );
+
+        // Clicking Create with Hardcore newly selected opens the Hardcore confirmation dialog.
+        let create_btn =
+            find_button_with_label(page.upcast_ref(), "Create").expect("Create button");
+        create_btn.emit_clicked();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("Create with Hardcore should open confirm_hardcore dialog");
+        let alert = dialog
+            .downcast::<adw::AlertDialog>()
+            .expect("confirm_hardcore should be an AlertDialog");
+        assert_eq!(alert.heading().as_deref(), Some("Use hardcore mode?"));
+        alert.force_close();
+    });
+}
+
+#[test]
+fn unlock_random_challenge_is_selectable() {
+    run_on_gtk_thread(|| {
+        let locked = make_block("blk-rand", "Deep Focus", true, true);
+        let (_app, _store, ctx) = build_test_ctx(vec![locked.clone()]);
+        crate::dialogs::unlock(&ctx, &locked);
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("unlock_random should present a dialog");
+        let mut shown = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if shown.is_none()
+                && let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                && lbl.has_css_class("challenge")
+            {
+                shown = Some(lbl.clone());
+            }
+        });
+        let shown = shown.expect("challenge label in unlock_random dialog");
+        assert!(
+            shown.is_selectable(),
+            "unlock_random challenge label must be selectable for caret navigation"
+        );
+        dialog.force_close();
+    });
 }
