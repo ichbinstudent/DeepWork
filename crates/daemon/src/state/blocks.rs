@@ -19,6 +19,31 @@ pub(super) fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
     Ok(())
 }
 
+pub(super) fn locked_weakening_error(cfg: &BlockConfig, reasons: &[&str]) -> RequestError {
+    let allowed_edits = match (cfg.website_mode, cfg.app_mode) {
+        (WebsiteMode::Block, AppMode::Block) => {
+            "You can still add websites, apps or schedule time."
+        }
+        (WebsiteMode::Block, AppMode::Allow) => {
+            "You can still add websites or schedule time, or remove allowed apps."
+        }
+        (WebsiteMode::Allow, AppMode::Block) => {
+            "You can still add apps or schedule time, or remove allowed websites."
+        }
+        (WebsiteMode::Allow, AppMode::Allow) => {
+            "You can still add schedule time, or remove allowed websites or apps."
+        }
+    };
+    RequestError::new(
+        ErrorCode::Locked,
+        format!(
+            "“{}” is locked, so you can't {}. {allowed_edits}",
+            cfg.name,
+            join_human(reasons)
+        ),
+    )
+}
+
 impl Daemon {
     /// Refuse what this OS can't enforce. A block keeps a lock it already
     /// had (e.g. state copied from another machine).
@@ -186,6 +211,29 @@ impl Daemon {
         let old_app_mode = old.map(|b| b.config.app_mode);
         self.check_supported(&new, old_lock, old_website_mode, old_app_mode)?;
         self.check_hardcore(Some(id), &new)?;
+        self.check_hardcore_update_length(id, &new, now)?;
+        let b = self.block_mut(id)?;
+        let password_hash = password_hash.filter(|h| !h.is_empty());
+        let settings_locked = b.settings_locked(now, &boot);
+        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+        let reasons = if settings_locked || unlocked_active {
+            weakening_reasons(&b.config, &new, password_hash.is_some())
+        } else {
+            Vec::new()
+        };
+        if settings_locked && !reasons.is_empty() {
+            return Err(locked_weakening_error(&b.config, &reasons));
+        }
+        if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
+            return Err("A password lock needs a password".into());
+        }
+        if unlocked_active && !reasons.is_empty() {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
+        self.apply_block_update(id, new, password_hash, boot, now)
+    }
+
+    fn check_hardcore_update_length(&self, id: &str, new: &BlockConfig, now: f64) -> R<()> {
         // Turning a running block hardcore, or making its window longer,
         // must stay within the hardcore limit too.
         if new.lock == LockKind::Hardcore
@@ -199,45 +247,17 @@ impl Daemon {
                 self.check_hardcore_length(&new.name, start, end, now)?;
             }
         }
-        let b = self.block_mut(id)?;
-        let password_hash = password_hash.filter(|h| !h.is_empty());
-        let settings_locked = b.settings_locked(now, &boot);
-        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
-        let reasons = if settings_locked || unlocked_active {
-            weakening_reasons(&b.config, &new, password_hash.is_some())
-        } else {
-            Vec::new()
-        };
-        if settings_locked && !reasons.is_empty() {
-            let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
-                (WebsiteMode::Block, AppMode::Block) => {
-                    "You can still add websites, apps or schedule time."
-                }
-                (WebsiteMode::Block, AppMode::Allow) => {
-                    "You can still add websites or schedule time, or remove allowed apps."
-                }
-                (WebsiteMode::Allow, AppMode::Block) => {
-                    "You can still add apps or schedule time, or remove allowed websites."
-                }
-                (WebsiteMode::Allow, AppMode::Allow) => {
-                    "You can still add schedule time, or remove allowed websites or apps."
-                }
-            };
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!(
-                    "“{}” is locked, so you can't {}. {allowed_edits}",
-                    b.config.name,
-                    join_human(&reasons)
-                ),
-            ));
-        }
-        if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
-            return Err("A password lock needs a password".into());
-        }
-        if unlocked_active && !reasons.is_empty() {
-            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
-        }
+        Ok(())
+    }
+
+    fn apply_block_update(
+        &mut self,
+        id: &str,
+        new: BlockConfig,
+        password_hash: Option<String>,
+        boot: String,
+        now: f64,
+    ) -> R<()> {
         let b = self.block_mut(id)?;
         let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         if let Some(hash) = password_hash {

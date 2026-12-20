@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, current_zone, minute_of_week_in, system_zone,
-    today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, current_zone, minute_of_week_in,
+    system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -55,79 +55,17 @@ impl Daemon {
         let boot = &self.boot_id;
         let cutoff = today_key(now - 8.0 * DAY);
         for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
-            let in_window = window.is_some();
-            if let Some((start, _)) = window {
-                if b.rt.lock_boot_id.is_empty() {
-                    b.rt.lock_boot_id = boot.clone();
-                    self.runtime_dirty = true;
-                }
-                if !(start..=now).contains(&b.rt.cycle_start) {
-                    b.rt.cycle_start = start;
-                    self.runtime_dirty = true;
-                }
-            } else {
-                if !b.rt.lock_boot_id.is_empty()
-                    || b.rt.session_until != 0.0
-                    || b.rt.cycle_start != 0.0
-                    || b.rt.undo_grace_until != 0.0
-                    || !b.rt.exit_cooldowns.is_empty()
-                {
-                    b.rt.lock_boot_id.clear();
-                    b.rt.session_until = 0.0;
-                    b.rt.session_start = 0.0;
-                    b.rt.cycle_start = 0.0;
-                    b.rt.undo_grace_until = 0.0;
-                    b.rt.exit_cooldowns.clear();
-                    self.runtime_dirty = true;
-                }
-            }
-            if b.rt.undo_grace_until != 0.0 && b.rt.undo_grace_until <= now {
-                b.rt.undo_grace_until = 0.0;
+            if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
-            if b.rt.cooldown_unlock_at != 0.0
-                && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
-                    || !b.locked_for_window(now, boot, in_window))
-            {
-                b.rt.cooldown_unlock_at = 0.0;
+            let (rt_dirty, plan_dirty) =
+                expire_block_timers(b, window.is_some(), now, boot, &cutoff);
+            if rt_dirty {
                 self.runtime_dirty = true;
             }
-            if b.rt.session_unlocked_until != 0.0
-                && (b.rt.session_unlocked_until <= now || !in_window)
-            {
-                b.rt.session_unlocked_until = 0.0;
-                self.runtime_dirty = true;
-            }
-            if b.rt.settings_unlocked_until != 0.0 && b.rt.settings_unlocked_until <= now {
-                b.rt.settings_unlocked_until = 0.0;
-                self.runtime_dirty = true;
-            }
-            if !b.rt.exit_cooldowns.is_empty() {
-                let before = b.rt.exit_cooldowns.len();
-                b.rt.exit_cooldowns
-                    .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
-                if b.rt.exit_cooldowns.len() != before {
-                    self.runtime_dirty = true;
-                }
-            }
-            if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
-                if has_break_cooldown(b.config.lock) {
-                    let until = b.rt.pause_until + LOCKED_BREAK_COOLDOWN;
-                    if until > now {
-                        b.rt.break_cooldown_until = b.rt.break_cooldown_until.max(until);
-                    }
-                }
-                b.rt.pause_until = 0.0;
-                b.rt.pause_grant = 0.0;
-                b.rt.pause_key.clear();
-                self.runtime_dirty = true;
-            }
-            if b.rt.break_cooldown_until != 0.0 && b.rt.break_cooldown_until <= now {
-                b.rt.break_cooldown_until = 0.0;
-                self.runtime_dirty = true;
+            if plan_dirty {
                 self.plan_dirty = true;
             }
-            b.rt.allowance_used.retain(|k, _| *k > cutoff);
         }
     }
 
@@ -191,6 +129,96 @@ impl Daemon {
             self.stats_dirty = true;
         }
     }
+}
+
+fn sync_block_window_state(
+    b: &mut Block,
+    window: Option<(f64, f64)>,
+    now: f64,
+    boot: &str,
+) -> bool {
+    let mut dirty = false;
+    if let Some((start, _)) = window {
+        if b.rt.lock_boot_id.is_empty() {
+            b.rt.lock_boot_id = boot.to_string();
+            dirty = true;
+        }
+        if !(start..=now).contains(&b.rt.cycle_start) {
+            b.rt.cycle_start = start;
+            dirty = true;
+        }
+    } else if !b.rt.lock_boot_id.is_empty()
+        || b.rt.session_until != 0.0
+        || b.rt.cycle_start != 0.0
+        || b.rt.undo_grace_until != 0.0
+        || !b.rt.exit_cooldowns.is_empty()
+    {
+        b.rt.lock_boot_id.clear();
+        b.rt.session_until = 0.0;
+        b.rt.session_start = 0.0;
+        b.rt.cycle_start = 0.0;
+        b.rt.undo_grace_until = 0.0;
+        b.rt.exit_cooldowns.clear();
+        dirty = true;
+    }
+    dirty
+}
+
+fn expire_block_timers(
+    b: &mut Block,
+    in_window: bool,
+    now: f64,
+    boot: &str,
+    cutoff: &str,
+) -> (bool, bool) {
+    let mut runtime_dirty = false;
+    let mut plan_dirty = false;
+    if b.rt.undo_grace_until != 0.0 && b.rt.undo_grace_until <= now {
+        b.rt.undo_grace_until = 0.0;
+        runtime_dirty = true;
+    }
+    if b.rt.cooldown_unlock_at != 0.0
+        && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+            || !b.locked_for_window(now, boot, in_window))
+    {
+        b.rt.cooldown_unlock_at = 0.0;
+        runtime_dirty = true;
+    }
+    if b.rt.session_unlocked_until != 0.0 && (b.rt.session_unlocked_until <= now || !in_window) {
+        b.rt.session_unlocked_until = 0.0;
+        runtime_dirty = true;
+    }
+    if b.rt.settings_unlocked_until != 0.0 && b.rt.settings_unlocked_until <= now {
+        b.rt.settings_unlocked_until = 0.0;
+        runtime_dirty = true;
+    }
+    if !b.rt.exit_cooldowns.is_empty() {
+        let before = b.rt.exit_cooldowns.len();
+        b.rt.exit_cooldowns
+            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        if b.rt.exit_cooldowns.len() != before {
+            runtime_dirty = true;
+        }
+    }
+    if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
+        if has_break_cooldown(b.config.lock) {
+            let until = b.rt.pause_until + LOCKED_BREAK_COOLDOWN;
+            if until > now {
+                b.rt.break_cooldown_until = b.rt.break_cooldown_until.max(until);
+            }
+        }
+        b.rt.pause_until = 0.0;
+        b.rt.pause_grant = 0.0;
+        b.rt.pause_key.clear();
+        runtime_dirty = true;
+    }
+    if b.rt.break_cooldown_until != 0.0 && b.rt.break_cooldown_until <= now {
+        b.rt.break_cooldown_until = 0.0;
+        runtime_dirty = true;
+        plan_dirty = true;
+    }
+    b.rt.allowance_used.retain(|k, _| k.as_str() > cutoff);
+    (runtime_dirty, plan_dirty)
 }
 
 fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {

@@ -4,11 +4,12 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::AppMode;
 
-use super::{DEBOUNCE, glib_escape, loading_view};
+use super::timers::DebounceTimer;
+use super::{DEBOUNCE, loading_view};
 use crate::a11y;
 use crate::announce::{count_search_matches, format_search_announcement};
 use crate::apps::{self, AppEntry};
-use crate::util::{decorative_gicon, decorative_icon, present_dialog_with_focus};
+use crate::util::{decorative_gicon, decorative_icon, glib_escape, present_dialog_with_focus};
 use crate::window::Ctx;
 
 fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
@@ -159,7 +160,7 @@ pub fn choose_app(
     };
     let installed_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
     let running_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
-    let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
+    let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     let schedule_announce = {
         let (ctx, search, stack, installed_names, running_names, debounce) = (
             ctx.clone(),
@@ -167,22 +168,17 @@ pub fn choose_app(
             stack.clone(),
             installed_names.clone(),
             running_names.clone(),
-            debounce.clone(),
+            debounce,
         );
         move || {
-            if let Some(id) = debounce.borrow_mut().take() {
-                id.remove();
-            }
-            let (ctx, search, stack, installed_names, running_names, debounce_cb) = (
+            let (ctx, search, stack, installed_names, running_names) = (
                 ctx.clone(),
                 search.clone(),
                 stack.clone(),
                 installed_names.clone(),
                 running_names.clone(),
-                debounce.clone(),
             );
-            let id = gtk::glib::timeout_add_local_once(DEBOUNCE, move || {
-                debounce_cb.borrow_mut().take();
+            debounce.schedule(move || {
                 let query = search.text();
                 let (haystacks, tab_label) = match stack.visible_child_name().as_deref() {
                     Some("running") => (running_names.borrow().clone(), "running"),
@@ -195,7 +191,6 @@ pub fn choose_app(
                 let msg = format_search_announcement(count, tab_label);
                 ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
             });
-            *debounce.borrow_mut() = Some(id);
         }
     };
 
@@ -306,14 +301,6 @@ pub fn choose_app(
         stack.connect_visible_child_name_notify(move |_| {
             if !search.text().is_empty() {
                 schedule_announce();
-            }
-        });
-    }
-    {
-        let debounce = debounce.clone();
-        dialog.connect_closed(move |_| {
-            if let Some(id) = debounce.borrow_mut().take() {
-                id.remove();
             }
         });
     }

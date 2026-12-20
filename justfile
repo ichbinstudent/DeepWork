@@ -70,8 +70,27 @@ check-linux-meta:
     desktop-file-validate data/*.desktop
     appstreamcli validate --no-net data/*.metainfo.xml
 
+# Lint repository shell scripts (ci.yml: check -> Lint shell scripts)
+shellcheck:
+    shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
+
+# Lint GitHub Actions workflows (ci.yml: check -> Lint workflows)
+actionlint:
+    actionlint .github/workflows/*.yml
+
+# Syntax-check Python helper scripts without leaving __pycache__ in the working tree (ci.yml: check -> Check Python scripts)
+check-py:
+    #!/bin/sh
+    set -eu
+    tmp_cache=$(mktemp -d)
+    trap 'rm -rf "$tmp_cache"' EXIT HUP INT TERM
+    PYTHONPYCACHEPREFIX="$tmp_cache" python3 -m py_compile .github/scripts/*.py
+
+# Run all shell, workflow, and Python script lints (ci.yml: check)
+lint-scripts: shellcheck actionlint check-py
+
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
 check-portable: fmt clippy-portable test-portable check-ps1
 
 # Run the full local CI suite
-check-all: fmt clippy test deny check-ps1 check-linux-meta
+check-all: fmt clippy test deny check-ps1 check-linux-meta lint-scripts

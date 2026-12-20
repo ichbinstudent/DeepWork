@@ -15,8 +15,8 @@ fn steady_state_skips_unchanged_hosts_reads() {
     let plan = plan_for(&["example.com"], true);
     h.enforcer.apply(&plan);
     assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
-    assert!(h.enforcer.cached_section.is_some());
-    assert!(h.enforcer.last_hosts_stat.is_some());
+    assert!(h.enforcer.hosts.cached_section.is_some());
+    assert!(h.enforcer.hosts.last_hosts_stat.is_some());
     let written = h.hosts_text();
     assert!(written.contains("0.0.0.0 example.com\n"));
     assert!(written.contains("0.0.0.0 dns.google\n"));
@@ -29,10 +29,10 @@ fn steady_state_skips_unchanged_hosts_reads() {
         fs::set_permissions(&h.hosts, fs::Permissions::from_mode(0o000)).unwrap();
     }
 
-    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.hosts.last_hosts_check = Instant::now() - Duration::from_secs(10);
     h.enforcer.apply(&plan);
     assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
-    assert!(!h.enforcer.sync_hosts(false).unwrap());
+    assert!(!h.enforcer.hosts.sync_hosts(false).unwrap());
 
     #[cfg(unix)]
     {
@@ -52,7 +52,7 @@ fn external_edit_and_deletion_are_recovered() {
 
     // Externally strip our section from the hosts file.
     fs::write(&h.hosts, "127.0.0.1 localhost\n10.0.0.1 nas\n").unwrap();
-    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.hosts.last_hosts_check = Instant::now() - Duration::from_secs(10);
     h.enforcer.apply(&plan);
     assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
     let restored = h.hosts_text();
@@ -61,7 +61,7 @@ fn external_edit_and_deletion_are_recovered() {
 
     // Externally delete the hosts file; stat miss falls back to full sync.
     fs::remove_file(&h.hosts).unwrap();
-    h.enforcer.last_hosts_check = Instant::now() - Duration::from_secs(10);
+    h.enforcer.hosts.last_hosts_check = Instant::now() - Duration::from_secs(10);
     h.enforcer.apply(&plan);
     assert_eq!(h.flushes.load(Ordering::SeqCst), 3);
     assert!(h.hosts_text().contains("0.0.0.0 example.com\n"));
@@ -95,12 +95,12 @@ fn cleanup_clears_cache_and_strips_section() {
     let plan = plan_for(&["example.com"], true);
     h.enforcer.apply(&plan);
     assert!(hosts::has_section(&h.hosts_text()));
-    assert!(h.enforcer.cached_section.is_some());
-    assert!(h.enforcer.last_hosts_stat.is_some());
+    assert!(h.enforcer.hosts.cached_section.is_some());
+    assert!(h.enforcer.hosts.last_hosts_stat.is_some());
 
     h.enforcer.cleanup().unwrap();
-    assert!(h.enforcer.cached_section.is_none());
-    assert!(h.enforcer.last_hosts_stat.is_none());
+    assert!(h.enforcer.hosts.cached_section.is_none());
+    assert!(h.enforcer.hosts.last_hosts_stat.is_none());
     assert_eq!(h.hosts_text(), base);
 
     // Re-applying the same plan after cleanup rebuilds and rewrites immediately.
@@ -117,8 +117,8 @@ fn idle_plan_preserves_non_utf8_hosts_and_caches_stat() {
     h.enforcer.apply(&Plan::default());
     assert_eq!(h.flushes.load(Ordering::SeqCst), 0);
     assert_eq!(fs::read(&h.hosts).unwrap(), original);
-    assert!(h.enforcer.last_hosts_stat.is_some());
-    assert!(!h.enforcer.sync_hosts(false).unwrap());
+    assert!(h.enforcer.hosts.last_hosts_stat.is_some());
+    assert!(!h.enforcer.hosts.sync_hosts(false).unwrap());
 }
 
 #[test]
