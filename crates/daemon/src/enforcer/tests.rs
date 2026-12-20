@@ -905,6 +905,7 @@ fn capabilities_distinguish_network_chromium_and_firefox_coverage() {
                 cuts: Arc::new(Mutex::new(Vec::new())),
                 flushes: Arc::new(AtomicUsize::new(0)),
                 locks: Arc::new(AtomicUsize::new(0)),
+                lock_result: Arc::new(Mutex::new(Ok(()))),
             }),
             browsers,
             processes: None,

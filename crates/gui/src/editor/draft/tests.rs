@@ -328,6 +328,63 @@ fn import_sites_handles_max_websites_overflow_and_duplicates() {
 }
 
 #[test]
+fn import_unique_sites_matches_import_sites_for_empty_partial_and_overflow_lists() {
+    // Empty draft fast path: adds up to MAX_WEBSITES and counts remaining as dropped.
+    let mut empty = BlockDraft::new(BlockConfig::default(), false);
+    let large: Vec<String> = (0..MAX_WEBSITES + 250)
+        .map(|i| format!("site-{i}.example.com"))
+        .collect();
+    assert_eq!(empty.import_unique_sites(large), (MAX_WEBSITES, 250));
+    assert_eq!(empty.config.websites.len(), MAX_WEBSITES);
+    assert_eq!(empty.config.websites[0], "site-0.example.com");
+    assert_eq!(
+        empty.config.websites[MAX_WEBSITES - 1],
+        format!("site-{}.example.com", MAX_WEBSITES - 1)
+    );
+
+    // Partially populated draft: skips existing, fills remaining slots, counts unique overflow.
+    let initial: Vec<String> = (0..MAX_WEBSITES - 2)
+        .map(|i| format!("site-{i}.example.com"))
+        .collect();
+    let mut partial = BlockDraft::new(
+        BlockConfig {
+            websites: initial,
+            ..Default::default()
+        },
+        false,
+    );
+    let (added, dropped) = partial.import_unique_sites(vec![
+        "site-0.example.com".into(),
+        "fit-1.example.com".into(),
+        "fit-2.example.com".into(),
+        "over-1.example.com".into(),
+        "over-2.example.com".into(),
+        "site-1.example.com".into(),
+    ]);
+    assert_eq!((added, dropped), (2, 2));
+    assert_eq!(partial.config.websites.len(), MAX_WEBSITES);
+    assert_eq!(
+        &partial.config.websites[MAX_WEBSITES - 2..],
+        ["fit-1.example.com", "fit-2.example.com"]
+    );
+
+    // Locked Allow mode: rejects import cleanly.
+    let mut locked_allow = BlockDraft::new(
+        BlockConfig {
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    assert_eq!(
+        locked_allow.import_unique_sites(vec!["example.org".into()]),
+        (0, 0)
+    );
+    assert_eq!(locked_allow.config.websites, ["docs.rs"]);
+}
+
+#[test]
 fn dirty_state_tracks_config_fields_and_pending_inputs() {
     let mut draft = BlockDraft::new(BlockConfig::default(), false);
     assert!(!draft.is_config_dirty());
