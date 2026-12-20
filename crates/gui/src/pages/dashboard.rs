@@ -109,7 +109,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         .label(live_line(b, deepwork_core::now()))
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["subtitle", "dimmed", "caption"])
+        .css_classes(["subtitle", "muted-text", "caption"])
         .build();
     let text_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
