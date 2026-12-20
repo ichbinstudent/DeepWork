@@ -7,7 +7,7 @@ fn sample(name: &str, rule: &str) -> AppEntry {
 fn sample_with_allow(name: &str, rule: &str, allow_path: Option<&str>) -> AppEntry {
     AppEntry {
         name: name.to_string(),
-        icon: gio::Icon::for_string("application-x-executable").ok(),
+        icon: LazyIcon::from_gio_icon(gio::Icon::for_string("application-x-executable").ok()),
         rules: vec![rule.to_string()],
         allow_path: allow_path.map(str::to_string),
         detail: rule.to_string(),
@@ -15,7 +15,7 @@ fn sample_with_allow(name: &str, rule: &str, allow_path: Option<&str>) -> AppEnt
 }
 
 #[test]
-fn resolve_installed_sorts_case_insensitively() {
+fn resolve_installed_sorts_case_insensitively_and_defers_icons() {
     #[cfg(target_os = "linux")]
     {
         use crate::platform::gio_apps::CachedApp;
@@ -45,10 +45,29 @@ fn resolve_installed_sorts_case_insensitively() {
         let entries = resolve_installed(snapshot);
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["Alacritty", "firefox", "zed"]);
-        assert!(entries[0].icon.is_some());
+        // Icons are not constructed eagerly during resolve_installed().
+        assert!(!entries[0].icon.is_resolved());
+        assert!(entries[0].icon().is_some());
+        assert!(entries[0].icon.is_resolved());
         assert_eq!(entries[0].allow_path.as_deref(), Some("/usr/bin/alacritty"));
         assert_eq!(entries[2].allow_path, None);
     }
+}
+
+#[test]
+fn lazy_bgra_icon_defers_memory_texture_until_requested() {
+    let icon = LazyIcon::from_bgra(2, 2, vec![0u8; 2 * 2 * 4]);
+    let cloned = icon.clone();
+
+    assert!(!icon.is_resolved());
+    assert!(!cloned.is_resolved());
+
+    let resolved = icon.get();
+    assert!(resolved.is_some());
+    assert!(icon.is_resolved());
+    // Clones share the cached OnceCell result without rebuilding.
+    assert!(cloned.is_resolved());
+    assert!(cloned.get().is_some());
 }
 
 #[test]
