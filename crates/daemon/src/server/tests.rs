@@ -931,6 +931,10 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         .ok
     );
 
+    // Advance past the 60s Strict undo grace window so the strict block is armed and locked.
+    let t1 = t0 + 65.0;
+    let mono1 = mono0 + 65.0;
+
     // Exhaust free guesses so password backoff (5s) is active.
     for _ in 0..5 {
         let r = dispatch(
@@ -939,8 +943,8 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
                 response: "wrong".into(),
                 scope: UnlockScope::Session,
             },
-            t0,
-            mono0,
+            t1,
+            mono1,
         );
         assert!(!r.ok);
     }
@@ -950,13 +954,13 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
         !daemon
             .read()
             .unwrap()
-            .needs_clock_sync(t0 + 0.5, mono0 + 0.5)
+            .needs_clock_sync(t1 + 0.5, mono1 + 0.5)
     );
 
     // Jump wall clock forward by +20 minutes (past both the 10-min session and 5s backoff)
     // while monotonic time only advances 0.5s — BEFORE any tick runs!
-    let jumped_wall = t0 + 1200.5;
-    let jumped_mono = mono0 + 0.5;
+    let jumped_wall = t1 + 1200.5;
+    let jumped_mono = mono1 + 0.5;
 
     assert!(
         daemon

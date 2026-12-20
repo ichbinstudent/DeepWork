@@ -253,6 +253,11 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     );
     assert_eq!(d1.p.blocks[0].allowance_left(t0), 0.0);
 
+    // Advance past the 60s Strict undo grace window before saving so the block is armed and locked.
+    let t_save = t0 + 65.0;
+    let mono_save = mono0 + 65.0;
+    d1.sync_clock_and_zone(t_save, mono_save, utc.clone());
+
     // Save state.json to disk.
     let d1_lock = Arc::new(RwLock::new(d1));
     let saver = Saver::new(path.clone(), d1_lock.clone());
@@ -260,24 +265,24 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
 
     // Verify persisted baseline fields are written.
     let loaded = load(&path).unwrap();
-    assert_eq!(loaded.last_wall, Some(t0));
+    assert_eq!(loaded.last_wall, Some(t_save));
     assert_eq!(loaded.last_boot_id.as_deref(), Some("boot-42"));
     assert!(loaded.last_zone.is_some());
     if crate::STEADY_IS_BOOT_TIME {
-        assert_eq!(loaded.last_mono, Some(mono0));
+        assert_eq!(loaded.last_mono, Some(mono_save));
     }
 
     // Restart Daemon on the SAME boot after a +2-hour wall-clock jump across midnight
     // (only 5s of monotonic time passed) AND a time-zone change (UTC -> UTC+5).
-    let t_restart = t0 + 7205.0;
-    let mono_restart = mono0 + 5.0;
+    let t_restart = t_save + 7205.0;
+    let mono_restart = mono_save + 5.0;
     let mut d2 = Daemon::new(loaded.clone(), "boot-42".into(), Capabilities::all("test"));
     d2.sync_clock_and_zone(t_restart, mono_restart, east.clone());
 
-    // Session deadline was shifted by +7200s so ~59m55s remain.
+    // Session deadline was shifted by +7200s so ~58m50s remain.
     let rem = d2.p.blocks[0].rt.session_until - t_restart;
     assert!(
-        (rem - (3600.0 - 5.0)).abs() < 1e-6,
+        (rem - (3600.0 - 65.0 - 5.0)).abs() < 1e-6,
         "restarted daemon must preserve remaining session time, got {rem}"
     );
     assert!(d2.p.blocks[0].locked(t_restart, "boot-42"));

@@ -189,28 +189,49 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     }
     actions.append(&more);
 
-    if b.session_locked {
-        let unlockable = matches!(b.config.lock, LockKind::Random | LockKind::Password);
-        let label = if unlockable {
-            format!("Unlock {}", b.config.name)
-        } else {
-            format!("{} is locked", b.config.name)
-        };
-        let btn = icon_button_labeled(
-            "changes-prevent-symbolic",
-            if unlockable { "Unlock" } else { "Locked" },
-            &label,
+    let now = deepwork_core::now();
+    let in_grace = b.undo_grace_until > now;
+    if b.session_locked && !in_grace {
+        let unlockable = matches!(
+            b.config.lock,
+            LockKind::Random | LockKind::Password | LockKind::Cooldown
         );
-        set_control_name(&btn, "unlock");
-        let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::unlock(&ctx, &b);
-            }
-        });
-        actions.append(&btn);
+        let claimable = b.config.lock == LockKind::Cooldown && b.cooldown_claim_until > now;
+        if unlockable && claimable {
+            let btn = text_button("Confirm Unlock", &["flat", "error"]);
+            set_control_name(&btn, "unlock");
+            let (ctx, id) = (ctx.clone(), b.id.clone());
+            btn.connect_clicked(move |_| {
+                if let Some(b) = ctx.store.block(&id) {
+                    dialogs::unlock(&ctx, &b);
+                }
+            });
+            actions.append(&btn);
+        } else {
+            let label = if unlockable {
+                format!("Unlock {}", b.config.name)
+            } else {
+                format!("{} is locked", b.config.name)
+            };
+            let tooltip = if b.config.lock == LockKind::Cooldown && b.cooldown_unlock_at > now {
+                "Cooldown pending"
+            } else if unlockable {
+                "Unlock"
+            } else {
+                "Locked"
+            };
+            let btn = icon_button_labeled("changes-prevent-symbolic", tooltip, &label);
+            set_control_name(&btn, "unlock");
+            let (ctx, id) = (ctx.clone(), b.id.clone());
+            btn.connect_clicked(move |_| {
+                if let Some(b) = ctx.store.block(&id) {
+                    dialogs::unlock(&ctx, &b);
+                }
+            });
+            actions.append(&btn);
+        }
     } else {
-        let stop = text_button("Stop", &["flat", "error"]);
+        let stop = text_button(if in_grace { "Undo" } else { "Stop" }, &["flat", "error"]);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         stop.connect_clicked(move |_| {
@@ -354,12 +375,23 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         id: String,
         active: bool,
         session_locked: bool,
+        in_undo_grace: bool,
+        cooldown_phase: u8,
         on_break: bool,
         paused: bool,
         can_break: bool,
         on_cooldown: bool,
         protected: bool,
     }
+    let cooldown_phase = |b: &BlockStatus, now: f64| -> u8 {
+        if b.cooldown_claim_until > now {
+            2
+        } else if b.cooldown_unlock_at > now {
+            1
+        } else {
+            0
+        }
+    };
     #[derive(Default)]
     struct DashboardSig {
         initialized: bool,
@@ -412,6 +444,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         k.id == b.id
                             && k.active == b.active
                             && k.session_locked == b.session_locked
+                            && k.in_undo_grace == (b.undo_grace_until > now)
+                            && k.cooldown_phase == cooldown_phase(b, now)
                             && k.on_break == b.on_break
                             && k.paused == b.paused
                             && k.can_break == (b.allowance_left >= 60.0)
@@ -432,6 +466,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             id: b.id.clone(),
                             active: b.active,
                             session_locked: b.session_locked,
+                            in_undo_grace: b.undo_grace_until > now,
+                            cooldown_phase: cooldown_phase(b, now),
                             on_break: b.on_break,
                             paused: b.paused,
                             can_break: b.allowance_left >= 60.0,
