@@ -6,9 +6,11 @@
 //! command name and executable), desktop / Flatpak app ids, and the package
 //! family names (Windows) and bundle ids (macOS) of apps.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::model::normalize_domain;
+use crate::model::normalize_domain_cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOs {
@@ -914,13 +916,46 @@ pub fn get(id: &str) -> Option<&'static FilterList> {
     LISTS.iter().find(|l| l.id == id)
 }
 
-/// Parse a domain list in any common format and return the valid, unique
-/// domains plus the number of non-empty lines that couldn't be used.
-///
-/// Understands plain domains, hosts files (`0.0.0.0 example.com`),
-/// adblock rules (`||example.com^`), wildcards and URLs. Comments starting
-/// with `#` or `!` are ignored.
-pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
+/// Fast non-cryptographic hasher (FxHash) for local domain-list deduplication.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut hash = self.0;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            hash = (hash.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+fn is_ip_token(tok: &str) -> bool {
+    matches!(tok, "0.0.0.0" | "127.0.0.1" | "::1" | "::") || tok.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn process_line_tokens<'a, I: Iterator<Item = &'a str>>(
+    mut tokens: I,
+    seen: &mut HashSet<Cow<'a, str>, BuildHasherDefault<FastHasher>>,
+    out: &mut Vec<String>,
+) -> bool {
     const SKIP: &[&str] = &[
         "localhost",
         "localhost.localdomain",
@@ -928,11 +963,71 @@ pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
         "broadcasthost",
         "0.0.0.0",
     ];
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let second = tokens.next();
+    let skip_first = second.is_some() && is_ip_token(first);
+    let mut any = false;
+    for tok in (!skip_first)
+        .then_some(first)
+        .into_iter()
+        .chain(second)
+        .chain(tokens)
+    {
+        // "||example.com^$third-party" -> "example.com"
+        let t = match tok.find('$') {
+            Some(i) => &tok[..i],
+            None => tok,
+        }
+        .trim_start_matches("||")
+        .trim_end_matches('^');
+        if t.is_empty() || (matches!(t.as_bytes()[0], b'l' | b'b' | b'0') && SKIP.contains(&t)) {
+            continue;
+        }
+        if let Ok(d) = normalize_domain_cow(t) {
+            any = true;
+            match d {
+                Cow::Borrowed(s) => {
+                    if seen.insert(Cow::Borrowed(s)) {
+                        out.push(s.to_owned());
+                    }
+                }
+                Cow::Owned(s) => {
+                    if !seen.contains(s.as_str()) {
+                        seen.insert(Cow::Owned(s.clone()));
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    any
+}
+
+/// Parse a domain list in any common format and return the valid, unique
+/// domains plus the number of non-empty lines that couldn't be used.
+///
+/// Understands plain domains, hosts files (`0.0.0.0 example.com`),
+/// adblock rules (`||example.com^`), wildcards and URLs. Comments starting
+/// with `#` or `!` are ignored.
+pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
+    let est_cap = text.len() / 48;
+    let mut seen: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
+        HashSet::with_capacity_and_hasher(est_cap, BuildHasherDefault::default());
+    let mut out = Vec::with_capacity(est_cap);
     let mut skipped = 0;
     for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let before_comment = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let is_ascii = before_comment.is_ascii();
+        let line = if is_ascii {
+            before_comment.trim_ascii()
+        } else {
+            before_comment.trim()
+        };
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
             continue;
         }
@@ -941,30 +1036,11 @@ pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
             skipped += 1;
             continue;
         }
-        let mut tokens: Vec<&str> = line.split_whitespace().collect();
-        // hosts format: first token is an IP address
-        if tokens.len() >= 2 && tokens[0].parse::<std::net::IpAddr>().is_ok() {
-            tokens.remove(0);
-        }
-        let mut any = false;
-        for tok in tokens {
-            // "||example.com^$third-party" -> "example.com"
-            let t = tok
-                .split('$')
-                .next()
-                .unwrap_or("")
-                .trim_start_matches("||")
-                .trim_end_matches('^');
-            if t.is_empty() || SKIP.contains(&t) {
-                continue;
-            }
-            if let Ok(d) = normalize_domain(t) {
-                any = true;
-                if seen.insert(d.clone()) {
-                    out.push(d);
-                }
-            }
-        }
+        let any = if is_ascii {
+            process_line_tokens(line.split_ascii_whitespace(), &mut seen, &mut out)
+        } else {
+            process_line_tokens(line.split_whitespace(), &mut seen, &mut out)
+        };
         if !any {
             skipped += 1;
         }
