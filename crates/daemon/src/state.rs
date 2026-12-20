@@ -45,6 +45,34 @@ const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 const FREE_GUESSES: u32 = 5;
 const FIRST_GUESS_WAIT: f64 = 5.0;
 const MAX_GUESS_WAIT: f64 = 300.0;
+/// Minimum human typing speed assumed for random-text unlocks (110 ms/char)
+/// with a short floor so instant pastes or scripts are always rejected.
+const RANDOM_SECONDS_PER_CHAR: f64 = 0.11;
+const RANDOM_MIN_TYPING_FLOOR: f64 = 1.5;
+/// Random-text unlock challenges expire after 15 minutes.
+const RANDOM_CHALLENGE_TTL: f64 = 15.0 * 60.0;
+/// Failed (wrong or too-fast) random-text attempts before exponential backoff starts.
+const RANDOM_FREE_ATTEMPTS: u32 = 3;
+/// Rate limit for repeated `UnlockChallenge` requests on the same block.
+const CHALLENGE_RATE_WINDOW: f64 = 60.0;
+const MAX_CHALLENGE_REQUESTS: usize = 5;
+const CHALLENGE_MIN_INTERVAL: f64 = 5.0;
+
+pub(crate) fn min_typing_seconds(char_count: usize) -> f64 {
+    (char_count as f64 * RANDOM_SECONDS_PER_CHAR).max(RANDOM_MIN_TYPING_FLOOR)
+}
+
+#[derive(Debug, Clone)]
+struct RandomChallenge {
+    scope: UnlockScope,
+    text: String,
+    issued_at: f64,
+    expires_at: f64,
+    attempts: u32,
+    /// `true` once returned to a client via `UnlockChallenge`.
+    delivered: bool,
+}
+
 /// Minimum allowance debited per break (prevents 1-second peeks from
 /// stretching a small allowance indefinitely).
 const MIN_BREAK_CHARGE: f64 = 60.0;
@@ -153,7 +181,11 @@ pub struct Daemon {
     pub stats_dirty: bool,
     /// Monotonic counter incremented each time a persistence snapshot is taken.
     pub(crate) save_seq: u64,
-    challenges: HashMap<String, (UnlockScope, String)>,
+    challenges: HashMap<String, RandomChallenge>,
+    /// Block id -> failed random-text unlock attempts in a row, and when the next attempt may come.
+    random_backoff: HashMap<String, (u32, f64)>,
+    /// Block id -> recent `UnlockChallenge` timestamps for rate-limiting.
+    challenge_requests: HashMap<String, VecDeque<f64>>,
     /// Block ids with a password verification currently running outside the lock.
     verifying: HashSet<String>,
     events: VecDeque<Event>,
@@ -265,6 +297,8 @@ impl Daemon {
             stats_dirty: false,
             save_seq: 0,
             challenges: HashMap::new(),
+            random_backoff: HashMap::new(),
+            challenge_requests: HashMap::new(),
             verifying: HashSet::new(),
             events: VecDeque::new(),
             next_seq: 1,
@@ -1341,6 +1375,7 @@ impl Daemon {
             Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
             Request::CancelExit { id } => wrap(self.cancel_exit(&id)),
+            Request::ExtendExit { id } => wrap(self.extend_exit(&id, now)),
             Request::UnlockChallenge { id, scope } => wrap(self.challenge(&id, scope, now)),
             Request::Unlock {
                 id,
@@ -1633,7 +1668,17 @@ impl Daemon {
             };
         }
         let counts = (new.effective_websites().len(), new.effective_apps().len());
+        let challenge_invalidated =
+            new.lock != LockKind::Random || new.random_length != b.config.random_length;
+        let left_random_lock = new.lock != LockKind::Random;
         b.config = new;
+        if challenge_invalidated {
+            self.challenges.remove(id);
+        }
+        if left_random_lock {
+            self.random_backoff.remove(id);
+            self.challenge_requests.remove(id);
+        }
         if clear_guesses {
             self.p.guesses.remove(id);
         }
@@ -1689,6 +1734,49 @@ impl Daemon {
         Ok(())
     }
 
+    fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        let name = b.config.name.clone();
+        if b.config.lock == LockKind::None && b.in_window(now) {
+            let mut extended = false;
+            for until in b.rt.exit_cooldowns.values_mut() {
+                if *until > 0.0 && now >= *until && now <= *until + EXIT_COOLDOWN_GRACE {
+                    *until = now;
+                    extended = true;
+                }
+            }
+            if extended {
+                return Ok(());
+            }
+        }
+        if let Some(until) =
+            b.rt.exit_cooldowns
+                .values()
+                .copied()
+                .filter(|&until| until > now)
+                .max_by(|a, b| a.total_cmp(b))
+        {
+            let remaining = until - now;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "Cooldown active for “{name}”. Try again in {}.",
+                    seconds_text(remaining)
+                ),
+            ));
+        }
+        let before = b.rt.exit_cooldowns.len();
+        b.rt.exit_cooldowns
+            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        if b.rt.exit_cooldowns.len() != before {
+            self.dirty = true;
+        }
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!("No ready exit window to extend for “{name}”."),
+        ))
+    }
+
     fn delete(&mut self, id: &str, now: f64) -> R<()> {
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
@@ -1706,6 +1794,8 @@ impl Daemon {
         self.block_counts.remove(id);
         self.challenges.remove(id);
         self.p.guesses.remove(id);
+        self.random_backoff.remove(id);
+        self.challenge_requests.remove(id);
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
         self.bump_config_version();
@@ -1786,6 +1876,50 @@ impl Daemon {
         Ok(())
     }
 
+    fn rotate_random_challenge(
+        &mut self,
+        id: &str,
+        scope: UnlockScope,
+        random_length: u32,
+        now: f64,
+        attempts: u32,
+    ) {
+        let next_text = random_text(random_length.max(1) as usize);
+        self.challenges.insert(
+            id.to_string(),
+            RandomChallenge {
+                scope,
+                text: next_text,
+                issued_at: now,
+                expires_at: now + RANDOM_CHALLENGE_TTL,
+                attempts,
+                delivered: false,
+            },
+        );
+    }
+
+    fn record_random_failure(
+        &mut self,
+        id: &str,
+        scope: UnlockScope,
+        random_length: u32,
+        now: f64,
+    ) -> f64 {
+        let (wrong, _) = self.random_backoff.get(id).copied().unwrap_or_default();
+        let wrong = wrong + 1;
+        let wait = if wrong < RANDOM_FREE_ATTEMPTS {
+            0.0
+        } else {
+            let doublings = (wrong - RANDOM_FREE_ATTEMPTS).min(16) as i32;
+            (FIRST_GUESS_WAIT * 2f64.powi(doublings)).min(MAX_GUESS_WAIT)
+        };
+        self.random_backoff
+            .insert(id.to_string(), (wrong, now + wait));
+        let prev_attempts = self.challenges.get(id).map(|c| c.attempts).unwrap_or(0);
+        self.rotate_random_challenge(id, scope, random_length, now, prev_attempts + 1);
+        wait
+    }
+
     fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
@@ -1794,44 +1928,92 @@ impl Daemon {
         }
         let protected_only = scope == UnlockScope::Settings && !b.in_window(now);
         let until = deepwork_core::format_time(b.config.protect_until);
-        let text = match b.config.lock {
-            LockKind::Random => random_text(b.config.random_length as usize),
-            LockKind::Password => String::new(),
-            LockKind::Cooldown => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block uses a cooldown lock. Request a cooldown unlock and confirm after the timer finishes.",
-                ));
+        let random_len = b.config.random_length.max(1) as usize;
+        match b.config.lock {
+            LockKind::Random => {
+                // If a previous failed unlock rotated the challenge, deliver it once
+                // without penalizing the client's automatic refresh.
+                if let Some(existing) = self.challenges.get_mut(id)
+                    && !existing.delivered
+                    && existing.scope == scope
+                    && now <= existing.expires_at
+                    && existing.text.chars().count() == random_len
+                {
+                    existing.delivered = true;
+                    existing.issued_at = now;
+                    existing.expires_at = now + RANDOM_CHALLENGE_TTL;
+                    return Ok(existing.text.clone());
+                }
+
+                let has_active_delivered = self
+                    .challenges
+                    .get(id)
+                    .is_some_and(|c| c.delivered && c.scope == scope && now <= c.expires_at);
+                let recent = self.challenge_requests.entry(id.to_string()).or_default();
+                while recent
+                    .front()
+                    .is_some_and(|&ts| now - ts >= CHALLENGE_RATE_WINDOW)
+                {
+                    recent.pop_front();
+                }
+                if has_active_delivered
+                    && let Some(&last) = recent.back()
+                    && now - last < CHALLENGE_MIN_INTERVAL
+                {
+                    let wait = (CHALLENGE_MIN_INTERVAL - (now - last)).max(1.0);
+                    return Err(format!(
+                        "Please wait {} before requesting another challenge.",
+                        seconds_text(wait)
+                    )
+                    .into());
+                }
+                if recent.len() >= MAX_CHALLENGE_REQUESTS {
+                    let wait = (recent[0] + CHALLENGE_RATE_WINDOW - now).max(1.0);
+                    return Err(format!(
+                        "Too many challenge requests. Try again in {}.",
+                        seconds_text(wait)
+                    )
+                    .into());
+                }
+                recent.push_back(now);
+
+                let text = random_text(random_len);
+                self.challenges.insert(
+                    id.to_string(),
+                    RandomChallenge {
+                        scope,
+                        text: text.clone(),
+                        issued_at: now,
+                        expires_at: now + RANDOM_CHALLENGE_TTL,
+                        attempts: 0,
+                        delivered: true,
+                    },
+                );
+                Ok(text)
             }
-            LockKind::Restart => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block unlocks after you restart your computer",
-                ));
-            }
-            LockKind::Strict | LockKind::Hardcore if protected_only => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!("This block is strict. Its settings stay protected until {until}."),
-                ));
-            }
-            LockKind::Strict | LockKind::Hardcore => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block is strict. It ends when the time is up.",
-                ));
-            }
+            LockKind::Password => Ok(String::new()),
+            LockKind::Cooldown => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block uses a cooldown lock. Request a cooldown unlock and confirm after the timer finishes.",
+            )),
+            LockKind::Restart => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block unlocks after you restart your computer",
+            )),
+            LockKind::Strict | LockKind::Hardcore if protected_only => Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("This block is strict. Its settings stay protected until {until}."),
+            )),
+            LockKind::Strict | LockKind::Hardcore => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block is strict. It ends when the time is up.",
+            )),
             // Only possible for protections set before a lock was required.
-            LockKind::None => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!("The settings are protected until {until}."),
-                ));
-            }
-        };
-        self.challenges
-            .insert(id.to_string(), (scope, text.clone()));
-        Ok(text)
+            LockKind::None => Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("The settings are protected until {until}."),
+            )),
+        }
     }
 
     /// Phase 1 of [`Request::Unlock`]: validate block state and guess backoff.
@@ -1858,13 +2040,72 @@ impl Daemon {
             self.dirty = true;
             return UnlockStep::Done(Response::ok(()));
         }
-        match b.config.lock {
+        let lock = b.config.lock;
+        let random_length = b.config.random_length;
+        match lock {
             LockKind::Random => {
-                if !challenge.is_some_and(|(s, c)| s == scope && !c.is_empty() && c == response) {
+                let (_, next) = self.random_backoff.get(id).copied().unwrap_or_default();
+                if now < next {
+                    return UnlockStep::Done(wrap::<()>(Err(format!(
+                        "Too many failed unlock attempts. Try again in {}.",
+                        seconds_text(next - now)
+                    )
+                    .into())));
+                }
+                let Some(challenge) = challenge.filter(|c| !c.text.is_empty() && c.scope == scope)
+                else {
                     return UnlockStep::Done(wrap::<()>(Err(
-                        "The text doesn't match. Type it exactly as shown.".into(),
+                        "No active unlock challenge. Request a new challenge first.".into(),
+                    )));
+                };
+                if !challenge.delivered {
+                    return UnlockStep::Done(wrap::<()>(Err(
+                        "This challenge is no longer valid. Request a new challenge first.".into(),
                     )));
                 }
+                if now > challenge.expires_at {
+                    self.rotate_random_challenge(
+                        id,
+                        scope,
+                        random_length,
+                        now,
+                        challenge.attempts + 1,
+                    );
+                    return UnlockStep::Done(wrap::<()>(Err(
+                        "This unlock challenge has expired. Request a new one and try again."
+                            .into(),
+                    )));
+                }
+                let min_secs = min_typing_seconds(challenge.text.chars().count());
+                if now - challenge.issued_at < min_secs {
+                    let wait = self.record_random_failure(id, scope, random_length, now);
+                    let msg = if wait > 0.0 {
+                        format!(
+                            "Submitted too quickly. A new challenge is ready; try again in {}.",
+                            seconds_text(wait)
+                        )
+                    } else {
+                        "Submitted too quickly. Type the new challenge manually without pasting."
+                            .into()
+                    };
+                    return UnlockStep::Done(wrap::<()>(Err(msg.into())));
+                }
+                if challenge.text != response {
+                    let wait = self.record_random_failure(id, scope, random_length, now);
+                    let msg = if wait > 0.0 {
+                        format!(
+                            "The text doesn't match. A new challenge is ready; try again in {}.",
+                            seconds_text(wait)
+                        )
+                    } else {
+                        "The text doesn't match. A new challenge has been generated.".into()
+                    };
+                    return UnlockStep::Done(wrap::<()>(Err(msg.into())));
+                }
+                let b = match self.block_mut(id) {
+                    Ok(b) => b,
+                    Err(e) => return UnlockStep::Done(wrap::<()>(Err(e))),
+                };
                 match scope {
                     UnlockScope::Session => {
                         b.rt.session_unlocked_until = now + SESSION_UNLOCK_GRACE;
@@ -1874,6 +2115,8 @@ impl Daemon {
                     }
                 }
                 self.challenges.remove(id);
+                self.random_backoff.remove(id);
+                self.challenge_requests.remove(id);
                 self.dirty = true;
                 UnlockStep::Done(Response::ok(()))
             }

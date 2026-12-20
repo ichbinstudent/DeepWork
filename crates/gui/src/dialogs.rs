@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::client::{Client, ClientError};
-use deepwork_core::model::{AppMode, LockKind};
+use deepwork_core::model::{AppMode, EXIT_COOLDOWN_GRACE, LockKind};
 use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction, UnlockScope};
 use deepwork_core::{format_clock, format_duration, format_time};
 
@@ -492,6 +492,167 @@ fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
     }
 }
 
+const EXIT_COOLDOWN_WARNING_SECONDS: f64 = 15.0;
+pub(crate) const EXIT_COOLDOWN_ANNOUNCE_KEY: &str = "exit_cooldown";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitCooldownPhase {
+    Starting,
+    Counting,
+    Ready,
+    Warning,
+    Expired,
+}
+
+impl ExitCooldownPhase {
+    pub(crate) fn state_key(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Counting => "counting",
+            Self::Ready => "ready",
+            Self::Warning => "warning",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+pub(crate) struct ExitCooldownView {
+    pub(crate) phase: ExitCooldownPhase,
+    pub(crate) countdown: String,
+    pub(crate) detail: String,
+    pub(crate) can_stop: bool,
+    pub(crate) show_extend: bool,
+    pub(crate) announcement: Option<String>,
+    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+}
+
+pub(crate) fn format_grace_remaining(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 && rem > 0 {
+        format!("{mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+pub(crate) fn exit_cooldown_status_box() -> gtk::Box {
+    let timer_box = a11y::status_region(4, "Exit cooldown status");
+    timer_box.set_orientation(gtk::Orientation::Vertical);
+    timer_box.set_halign(gtk::Align::Center);
+    timer_box
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn describe_exit_cooldown(
+    exit_cooldown_until: f64,
+    now: f64,
+    saw_cooldown: bool,
+) -> ExitCooldownView {
+    describe_exit_cooldown_for(
+        exit_cooldown_until,
+        now,
+        saw_cooldown,
+        "Stop Block",
+        "Ready to stop.",
+    )
+}
+
+fn describe_exit_cooldown_for(
+    exit_cooldown_until: f64,
+    now: f64,
+    saw_cooldown: bool,
+    confirm_label: &str,
+    ready_detail: &str,
+) -> ExitCooldownView {
+    if exit_cooldown_until > now {
+        let left = (exit_cooldown_until - now).ceil().max(1.0) as u64;
+        let wait_text = if left == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{left} seconds")
+        };
+        ExitCooldownView {
+            phase: ExitCooldownPhase::Counting,
+            countdown: format!("{left}s"),
+            detail: format!("Wait {wait_text} before confirming"),
+            can_stop: false,
+            show_extend: false,
+            announcement: Some(format!(
+                "Exit cooldown started. Wait {wait_text} before confirming."
+            )),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        }
+    } else if exit_cooldown_until > 0.0 {
+        let grace_left = exit_cooldown_until + EXIT_COOLDOWN_GRACE - now;
+        if grace_left <= 0.0 {
+            ExitCooldownView {
+                phase: ExitCooldownPhase::Expired,
+                countdown: "Expired".to_string(),
+                detail: "Ready window expired. A new 30-second cooldown is required.".to_string(),
+                can_stop: false,
+                show_extend: false,
+                announcement: Some(
+                    "Ready window expired. A new 30-second cooldown is required.".to_string(),
+                ),
+                priority: gtk::AccessibleAnnouncementPriority::High,
+            }
+        } else {
+            let secs = grace_left.ceil().max(1.0) as u64;
+            let remaining = format_grace_remaining(secs);
+            if grace_left <= EXIT_COOLDOWN_WARNING_SECONDS {
+                ExitCooldownView {
+                    phase: ExitCooldownPhase::Warning,
+                    countdown: "Ready".to_string(),
+                    detail: format!("{ready_detail} Window expires in {remaining}."),
+                    can_stop: true,
+                    show_extend: true,
+                    announcement: Some(format!(
+                        "Ready window expires in {remaining}. Select {confirm_label} or Extend 1 min."
+                    )),
+                    priority: gtk::AccessibleAnnouncementPriority::High,
+                }
+            } else {
+                ExitCooldownView {
+                    phase: ExitCooldownPhase::Ready,
+                    countdown: "Ready".to_string(),
+                    detail: format!("{ready_detail} Window expires in {remaining}."),
+                    can_stop: true,
+                    show_extend: true,
+                    announcement: Some(format!(
+                        "{ready_detail} Window expires in {remaining}. You can select {confirm_label} or extend by 1 minute."
+                    )),
+                    priority: gtk::AccessibleAnnouncementPriority::Medium,
+                }
+            }
+        }
+    } else if saw_cooldown {
+        ExitCooldownView {
+            phase: ExitCooldownPhase::Expired,
+            countdown: "Expired".to_string(),
+            detail: "Ready window expired. A new 30-second cooldown is required.".to_string(),
+            can_stop: false,
+            show_extend: false,
+            announcement: Some(
+                "Ready window expired. A new 30-second cooldown is required.".to_string(),
+            ),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+        }
+    } else {
+        ExitCooldownView {
+            phase: ExitCooldownPhase::Starting,
+            countdown: "Starting…".to_string(),
+            detail: "Starting exit cooldown…".to_string(),
+            can_stop: false,
+            show_extend: false,
+            announcement: None,
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        }
+    }
+}
+
 /// Configuration for [`confirm_action_with_cooldown`].
 pub struct CooldownDialogSpec {
     pub action: ExitCooldownAction,
@@ -521,6 +682,7 @@ pub fn confirm_action_with_cooldown(
     let id = block_id;
     let action = spec.action;
     let on_success: Rc<dyn Fn()> = Rc::new(on_success);
+    let confirm_label = Rc::new(spec.confirm_label.clone());
     let ready_detail = Rc::new(spec.ready_detail);
     let content = vbox(18);
 
@@ -544,14 +706,18 @@ pub fn confirm_action_with_cooldown(
         .wrap(true)
         .css_classes(["muted-text"])
         .build();
-    let timer_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .halign(gtk::Align::Center)
-        .build();
+    let timer_box = exit_cooldown_status_box();
     timer_box.append(&countdown);
     timer_box.append(&detail);
     content.append(&timer_box);
+
+    let extend = gtk::Button::builder()
+        .label("Extend 1 min")
+        .halign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    extend.add_css_class("pill");
+    content.append(&extend);
 
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -578,18 +744,43 @@ pub fn confirm_action_with_cooldown(
     let completed = Rc::new(Cell::new(false));
     let canceled = Rc::new(Cell::new(false));
     let in_flight = Rc::new(Cell::new(false));
-    let arming = Rc::new(Cell::new(false));
+    let extend_in_flight = Rc::new(Cell::new(false));
+    let already_armed = ctx.store.block(&id).is_some_and(|b| {
+        b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == action)
+    });
+    let saw_cooldown = Rc::new(Cell::new(already_armed));
+
+    ctx.record_announcement_state(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        ExitCooldownPhase::Starting.state_key(),
+    );
 
     let refresh_ui: Rc<dyn Fn()> = {
-        let (ctx, id, dialog, countdown, detail, confirm, in_flight, arming, ready_detail) = (
+        let (
+            ctx,
+            id,
+            dialog,
+            countdown,
+            detail,
+            confirm,
+            extend,
+            in_flight,
+            extend_in_flight,
+            saw_cooldown,
+            confirm_label,
+            ready_detail,
+        ) = (
             ctx.clone(),
             id.clone(),
             dialog.clone(),
             countdown.clone(),
             detail.clone(),
             confirm.clone(),
+            extend.clone(),
             in_flight.clone(),
-            arming.clone(),
+            extend_in_flight.clone(),
+            saw_cooldown.clone(),
+            confirm_label.clone(),
             ready_detail.clone(),
         );
         Rc::new(move || {
@@ -608,75 +799,61 @@ pub fn confirm_action_with_cooldown(
             } else {
                 0.0
             };
-            let now = deepwork_core::now();
-            if matching_until > now {
-                let left = (matching_until - now).ceil().max(1.0) as u64;
-                countdown.set_label(&format!("{left}s"));
-                detail.set_label(&format!(
-                    "Wait {} before confirming",
-                    if left == 1 {
-                        "1 second".to_string()
-                    } else {
-                        format!("{left} seconds")
-                    }
-                ));
-                confirm.set_sensitive(false);
-            } else if matching_until > 0.0 {
-                countdown.set_label("Ready");
-                detail.set_label(ready_detail.as_str());
-                confirm.set_sensitive(!in_flight.get());
-            } else if arming.get() {
-                countdown.set_label("Starting…");
-                detail.set_label("Starting exit cooldown…");
-                confirm.set_sensitive(false);
-            } else {
-                countdown.set_label("Expired");
-                detail.set_label(
-                    "The confirmation window expired. Click below to start a new cooldown.",
-                );
-                confirm.set_sensitive(!in_flight.get());
+            if matching_until > 0.0 {
+                saw_cooldown.set(true);
             }
+            let now = deepwork_core::now();
+            let view = describe_exit_cooldown_for(
+                matching_until,
+                now,
+                saw_cooldown.get(),
+                confirm_label.as_str(),
+                ready_detail.as_str(),
+            );
+            countdown.set_label(&view.countdown);
+            detail.set_label(&view.detail);
+            let busy = in_flight.get() || extend_in_flight.get();
+            confirm.set_sensitive(view.can_stop && !busy);
+            extend.set_visible(view.show_extend);
+            extend.set_sensitive(view.show_extend && !busy);
+            ctx.announce_change(
+                EXIT_COOLDOWN_ANNOUNCE_KEY,
+                view.phase.state_key(),
+                view.announcement.as_deref(),
+                view.priority,
+            );
         })
     };
 
     refresh_ui();
 
     // Initiate the daemon cooldown on open when requested and not already armed.
-    let already_armed = ctx.store.block(&id).is_some_and(|b| {
-        b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == action)
-    });
     if spec.arm_on_open && !already_armed {
-        arming.set(true);
-        refresh_ui();
-        let (ctx2, dialog2, completed2, arming2, refresh2, on_success2, op_rpc) = (
+        let (ctx2, dialog2, completed2, refresh2, on_success2, op_rpc) = (
             ctx.clone(),
             dialog.clone(),
             completed.clone(),
-            arming.clone(),
             refresh_ui.clone(),
             on_success.clone(),
             op.clone(),
         );
         ctx.store.run_and_refresh(
             move |c| op_rpc(c),
-            move |res| {
-                arming2.set(false);
-                match res {
-                    Ok(()) => {
-                        completed2.set(true);
-                        dialog2.close();
-                        on_success2();
-                    }
-                    Err(ClientError::Refused {
-                        code: Some(ErrorCode::Cooldown),
-                        ..
-                    }) => {
-                        refresh2();
-                    }
-                    Err(e) => {
-                        ctx2.toast(&crate::util::log_and_format_client_error(&e));
-                        dialog2.close();
-                    }
+            move |res| match res {
+                Ok(()) => {
+                    completed2.set(true);
+                    dialog2.close();
+                    on_success2();
+                }
+                Err(ClientError::Refused {
+                    code: Some(ErrorCode::Cooldown),
+                    ..
+                }) => {
+                    refresh2();
+                }
+                Err(e) => {
+                    ctx2.toast(&crate::util::log_and_format_client_error(&e));
+                    dialog2.close();
                 }
             },
         );
@@ -693,6 +870,54 @@ pub fn confirm_action_with_cooldown(
     }
 
     {
+        let (ctx, id, extend_in_flight, in_flight, confirm, refresh_ui) = (
+            ctx.clone(),
+            id.clone(),
+            extend_in_flight.clone(),
+            in_flight.clone(),
+            confirm.clone(),
+            refresh_ui.clone(),
+        );
+        extend.connect_clicked(move |btn| {
+            if in_flight.get() || extend_in_flight.get() {
+                return;
+            }
+            extend_in_flight.set(true);
+            btn.set_sensitive(false);
+            confirm.set_sensitive(false);
+            let (ctx2, id_rpc, extend_in_flight2, refresh2) = (
+                ctx.clone(),
+                id.clone(),
+                extend_in_flight.clone(),
+                refresh_ui.clone(),
+            );
+            ctx.store.run_and_refresh(
+                move |c| c.extend_exit(&id_rpc),
+                move |res| {
+                    extend_in_flight2.set(false);
+                    match res {
+                        Ok(()) => {
+                            ctx2.record_announcement_state(
+                                EXIT_COOLDOWN_ANNOUNCE_KEY,
+                                ExitCooldownPhase::Ready.state_key(),
+                            );
+                            ctx2.announce(
+                                "Ready window extended by 1 minute",
+                                gtk::AccessibleAnnouncementPriority::Medium,
+                            );
+                            refresh2();
+                        }
+                        Err(e) => {
+                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
+                            refresh2();
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    {
         let (ctx, id, dialog, canceled) =
             (ctx.clone(), id.clone(), dialog.clone(), canceled.clone());
         keep.connect_clicked(move |_| {
@@ -705,13 +930,22 @@ pub fn confirm_action_with_cooldown(
     }
 
     {
-        let (ctx, dialog, completed) = (ctx.clone(), dialog.clone(), completed.clone());
+        let (ctx, dialog, completed, in_flight, extend_in_flight, extend, refresh_ui) = (
+            ctx.clone(),
+            dialog.clone(),
+            completed.clone(),
+            in_flight.clone(),
+            extend_in_flight.clone(),
+            extend.clone(),
+            refresh_ui.clone(),
+        );
         confirm.connect_clicked(move |btn| {
-            if in_flight.get() {
+            if in_flight.get() || extend_in_flight.get() {
                 return;
             }
             in_flight.set(true);
             btn.set_sensitive(false);
+            extend.set_sensitive(false);
             let (ctx2, dialog2, completed2, in_flight2, refresh2, on_success2, op_rpc) = (
                 ctx.clone(),
                 dialog.clone(),
@@ -756,6 +990,7 @@ pub fn confirm_action_with_cooldown(
             canceled.clone(),
         );
         dialog.connect_closed(move |_| {
+            ctx.clear_announcement_state(EXIT_COOLDOWN_ANNOUNCE_KEY);
             if let Some(src) = timer_id.borrow_mut().take() {
                 src.remove();
             }
@@ -856,7 +1091,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     loading_box.append(
         &gtk::Label::builder()
             .label("Loading challenge…")
-            .css_classes(["dim-label"])
+            .css_classes(["dimmed"])
             .build(),
     );
     stack.add_named(&loading_box, Some("loading"));
@@ -924,14 +1159,18 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                 dialog.close();
                 return;
             };
-            shown.set_label(&challenge);
-            progress.set_label(&format!("0 / {} correct", challenge.chars().count()));
+            let current_challenge = Rc::new(RefCell::new(challenge));
+            shown.set_label(&current_challenge.borrow());
+            progress.set_label(&format!(
+                "0 / {} correct",
+                current_challenge.borrow().chars().count()
+            ));
             let last = Rc::new(RefCell::new(String::new()));
             let guard = Rc::new(Cell::new(false));
             let in_flight = Rc::new(Cell::new(false));
             {
-                let (challenge, go, progress, last, guard, in_flight, entry_error) = (
-                    challenge.clone(),
+                let (current_challenge, go, progress, last, guard, in_flight, entry_error) = (
+                    current_challenge.clone(),
                     go.clone(),
                     progress.clone(),
                     last.clone(),
@@ -955,6 +1194,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                         return;
                     }
                     *last.borrow_mut() = text.clone();
+                    let challenge = current_challenge.borrow();
                     let correct = challenge
                         .chars()
                         .zip(text.chars())
@@ -975,19 +1215,37 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                     } else {
                         entry_error.clear();
                     }
-                    go.set_sensitive(!in_flight.get() && text == challenge);
+                    go.set_sensitive(!in_flight.get() && text.as_str() == challenge.as_str());
                 });
             }
             let submit = {
-                let (ctx, dialog, entry, entry_error, go, id, name, challenge, in_flight) = (
+                let (
+                    ctx,
+                    dialog,
+                    shown,
+                    entry,
+                    entry_error,
+                    progress,
+                    go,
+                    id,
+                    name,
+                    current_challenge,
+                    last,
+                    guard,
+                    in_flight,
+                ) = (
                     ctx2.clone(),
                     dialog.clone(),
+                    shown.clone(),
                     entry.clone(),
                     entry_error.clone(),
+                    progress.clone(),
                     go.clone(),
                     id.clone(),
                     name.clone(),
-                    challenge.clone(),
+                    current_challenge.clone(),
+                    last.clone(),
+                    guard.clone(),
                     in_flight.clone(),
                 );
                 move || {
@@ -1001,42 +1259,77 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                     let (
                         ctx2,
                         dialog,
+                        shown,
                         entry,
                         entry_error,
+                        progress,
                         go,
                         id_rpc,
+                        id_refresh,
                         name,
-                        challenge,
+                        current_challenge,
+                        last,
+                        guard,
                         in_flight,
                         then,
                     ) = (
                         ctx.clone(),
                         dialog.clone(),
+                        shown.clone(),
                         entry.clone(),
                         entry_error.clone(),
+                        progress.clone(),
                         go.clone(),
                         id.clone(),
+                        id.clone(),
                         name.clone(),
-                        challenge.clone(),
+                        current_challenge.clone(),
+                        last.clone(),
+                        guard.clone(),
                         in_flight.clone(),
                         then.clone(),
                     );
                     ctx.store.run_and_refresh(
                         move |c| c.unlock(&id_rpc, &response, scope),
-                        move |res| {
-                            in_flight.set(false);
-                            match res {
-                                Ok(_) => {
-                                    entry_error.clear();
-                                    dialog.close();
-                                    then();
-                                    after_unlock(&ctx2, scope, &name);
-                                }
-                                Err(e) => {
-                                    entry.set_sensitive(true);
-                                    go.set_sensitive(entry.text().as_str() == challenge.as_str());
-                                    entry_error.set(&crate::util::log_and_format_client_error(&e));
-                                }
+                        move |res| match res {
+                            Ok(_) => {
+                                in_flight.set(false);
+                                entry_error.clear();
+                                dialog.close();
+                                then();
+                                after_unlock(&ctx2, scope, &name);
+                            }
+                            Err(e) => {
+                                let err_msg = crate::util::log_and_format_client_error(&e);
+                                entry_error.set(&err_msg);
+                                ctx2.store.run_and_refresh(
+                                    move |c| c.unlock_challenge(&id_refresh, scope),
+                                    move |refresh_res| {
+                                        in_flight.set(false);
+                                        if let Ok(next_challenge) = refresh_res {
+                                            *current_challenge.borrow_mut() =
+                                                next_challenge.clone();
+                                            shown.set_label(&next_challenge);
+                                            guard.set(true);
+                                            last.borrow_mut().clear();
+                                            entry.set_text("");
+                                            guard.set(false);
+                                            progress.set_label(&format!(
+                                                "0 / {} correct",
+                                                next_challenge.chars().count()
+                                            ));
+                                            go.set_sensitive(false);
+                                        } else {
+                                            go.set_sensitive(
+                                                entry.text().as_str()
+                                                    == current_challenge.borrow().as_str(),
+                                            );
+                                        }
+                                        entry.set_sensitive(true);
+                                        entry_error.set(&err_msg);
+                                        entry.grab_focus();
+                                    },
+                                );
                             }
                         },
                     );
@@ -1551,8 +1844,8 @@ fn app_list(
             .subtitle(subtitle)
             .activatable(compatible)
             .build();
-        let img = match &e.icon {
-            Some(icon) => gtk::Image::from_gicon(icon),
+        let img = match e.icon() {
+            Some(icon) => gtk::Image::from_gicon(&icon),
             None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
         };
         img.set_pixel_size(32);
@@ -1624,7 +1917,7 @@ fn loading_view(label: &str) -> gtk::Widget {
     content.append(
         &gtk::Label::builder()
             .label(label)
-            .css_classes(["dim-label"])
+            .css_classes(["dimmed"])
             .build(),
     );
     content.upcast()
