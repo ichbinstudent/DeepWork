@@ -691,6 +691,77 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
 }
 
 #[test]
+fn cooldown_config_validation_weakening_and_serde_defaults() {
+    let now = 1_700_000_000.0;
+    // Serde backward compatibility: old JSON without cooldown_minutes or runtime fields loads cleanly.
+    let old_cfg: BlockConfig = serde_json::from_str(r#"{"name":"Focus","lock":"strict"}"#).unwrap();
+    assert_eq!(old_cfg.cooldown_minutes, DEFAULT_COOLDOWN_MINUTES);
+    let old_rt: BlockRuntime = serde_json::from_str(r#"{"session_until":100.0}"#).unwrap();
+    assert_eq!(old_rt.cooldown_unlock_at, 0.0);
+    assert_eq!(old_rt.undo_grace_until, 0.0);
+
+    // Clamping cooldown_minutes to 5..=120.
+    let low = validate_config_at(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 1,
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(low.cooldown_minutes, MIN_COOLDOWN_MINUTES);
+    let high = validate_config_at(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 500,
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(high.cooldown_minutes, MAX_COOLDOWN_MINUTES);
+
+    // Shortening cooldown delay counts as weakening; lengthening does not.
+    let mut longer = low.clone();
+    longer.cooldown_minutes = 30;
+    assert!(weakening_reasons(&low, &longer, false).is_empty());
+    assert_eq!(
+        weakening_reasons(&longer, &low, false),
+        vec!["shorten the cooldown delay"]
+    );
+    assert!(!LockKind::Cooldown.is_strict());
+}
+
+#[test]
+fn protect_until_capped_at_90_days() {
+    let now = 1_700_000_000.0;
+    let ok = validate_config_at(
+        BlockConfig {
+            lock: LockKind::Strict,
+            protect_until: now + MAX_PROTECT_SECONDS,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(ok.is_ok());
+
+    let too_far = validate_config_at(
+        BlockConfig {
+            lock: LockKind::Strict,
+            protect_until: now + MAX_PROTECT_SECONDS + 1.0,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(too_far.is_err());
+    assert!(
+        too_far.unwrap_err().0.contains("90 days"),
+        "error should mention 90 days"
+    );
+}
+
+#[test]
 fn block_config_defaults_to_random_lock_and_preserves_persisted_none() {
     assert_eq!(BlockConfig::default().lock, LockKind::Random);
 

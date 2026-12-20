@@ -97,6 +97,16 @@ desktop-file-validate data/*.desktop
 appstreamcli validate --no-net data/*.metainfo.xml
 ```
 
+### Shell, Workflow, and Python Lints
+
+Run the script and workflow checks enforced by the `check` job in `.github/workflows/ci.yml` (installing `shellcheck` alongside `actionlint` also lints inline `run:` blocks inside `.github/workflows/*.yml`):
+
+```sh
+shellcheck install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
+actionlint .github/workflows/*.yml
+python3 -m py_compile .github/scripts/third_party_notices.py
+```
+
 ## Optional `justfile` Wrapper
 
 If [`just`](https://github.com/casey/just) is installed, the root `justfile` provides recipes matching the commands above:
