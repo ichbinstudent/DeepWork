@@ -1115,5 +1115,108 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     render_apps(ed);
 }
 
+fn window_title_group_description(caps: &Capabilities) -> String {
+    if caps.window_titles {
+        "Windows whose title matches a pattern are asked to close while the block is on. \
+         Use * as a wildcard (case-insensitive)."
+            .to_string()
+    } else if caps.os == "Linux" {
+        "Blocking by window title isn't available on Wayland sessions yet (supported on \
+         Linux X11 and Windows). Existing rules are kept on this block."
+            .to_string()
+    } else {
+        format!(
+            "Blocking by window title isn't available on {} yet (supported on Windows and \
+             Linux X11). Existing rules are kept on this block.",
+            platform_label(caps)
+        )
+    }
+}
+
+pub(super) fn render_window_titles(ed: &Rc<Editor>) {
+    let list = ed.draft.borrow().config.window_titles.clone();
+    let caps = ed.ctx.store.capabilities();
+    ed.window_titles_group
+        .set_description(Some(&window_title_group_description(&caps)));
+    ed.window_titles_group.set_title(&if list.is_empty() {
+        "Window titles".to_string()
+    } else {
+        format!("Window titles ({})", list.len())
+    });
+    ed.add_window_title.set_sensitive(caps.window_titles);
+    rebuild_listbox(
+        &ed.window_titles,
+        &[ed.add_window_title.upcast_ref()],
+        |titles_box| {
+            titles_box.set_visible(!list.is_empty());
+            for pattern in list.iter().rev() {
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(pattern).as_str())
+                    .build();
+                set_row_key(&row, pattern);
+                row.add_prefix(&decorative_icon("window-new-symbolic"));
+                let rm = icon_button_labeled(
+                    "user-trash-symbolic",
+                    "Remove",
+                    &format!("Remove window title {pattern}"),
+                );
+                set_control_name(&rm, "remove");
+                rm.set_sensitive(ed.draft.borrow().removable_window_title(pattern));
+                let (ed2, pattern) = (ed.clone(), pattern.clone());
+                rm.connect_clicked(move |_| {
+                    ed2.draft.borrow_mut().remove_window_title(&pattern);
+                    render_window_titles(&ed2);
+                });
+                row.add_suffix(&rm);
+                titles_box.append(&row);
+            }
+        },
+    );
+}
+
+pub(super) fn commit_pending_window_title(ed: &Rc<Editor>) -> bool {
+    if !ed.add_window_title.is_sensitive() {
+        return true;
+    }
+    let text = ed.add_window_title.text().trim().to_string();
+    if text.is_empty() {
+        return true;
+    }
+    match ed.draft.borrow_mut().add_window_title(&text) {
+        Ok(()) => {
+            ed.add_window_title.set_text("");
+            ed.window_title_error.clear();
+            render_window_titles(ed);
+            true
+        }
+        Err(e) => {
+            ed.window_title_error.set(&e);
+            false
+        }
+    }
+}
+
+pub(super) fn build_window_title_group(ed: &Rc<Editor>, caps: &Capabilities) {
+    let add_window_title = ed.add_window_title.clone();
+    add_window_title.set_sensitive(caps.window_titles);
+    ed.window_title_error.clear_on_changed(&add_window_title);
+    {
+        let ed = ed.clone();
+        add_window_title.connect_apply(move |_| {
+            commit_pending_window_title(&ed);
+        });
+    }
+    {
+        let ed = ed.clone();
+        add_window_title.connect_entry_activated(move |_| {
+            commit_pending_window_title(&ed);
+        });
+    }
+    ed.window_titles_group.add(&add_window_title);
+    ed.window_titles_group.add(ed.window_title_error.widget());
+    ed.window_titles_group.add(&ed.window_titles);
+    render_window_titles(ed);
+}
+
 #[cfg(test)]
 mod tests;

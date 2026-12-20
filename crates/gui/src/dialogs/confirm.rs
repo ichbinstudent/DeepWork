@@ -13,6 +13,7 @@ use super::exit_cooldown::{
     exit_cooldown_status_box,
 };
 use super::timers::attach_periodic_timer;
+use super::undo_grace::confirm_undo_grace;
 use super::{dialog_shell, vbox};
 use crate::a11y;
 use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
@@ -47,6 +48,10 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
             Arc::new(move |c| c.stop_block(&id_op)),
             move || ctx_done.toast(&format!("Stopped “{name_done}”")),
         );
+        return;
+    }
+    if block.undo_grace_until > deepwork_core::now() {
+        confirm_undo_grace(ctx, block);
         return;
     }
     let d = adw::AlertDialog::new(

@@ -10,7 +10,9 @@ use deepwork_core::model::{LockKind, weakening_reasons};
 use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
-use super::blocking_rules::{commit_pending_app, commit_pending_exception, commit_pending_site};
+use super::blocking_rules::{
+    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_window_title,
+};
 use super::lock::confirm_hardcore;
 use super::{Editor, group, needs_hardcore_confirm, open_duplicate_with_return};
 use crate::dialogs;
@@ -30,10 +32,9 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
             let ctx = ed.ctx.clone();
             let source = ed.draft.borrow().original.clone();
             ed.ctx.confirm_discard_editor(Rc::new(move || {
-                let return_page = ctx.take_editor_return_page();
                 let return_target = ctx.take_editor_return_target();
                 ctx.blocks_nav.pop();
-                open_duplicate_with_return(&ctx, &source, return_page, return_target);
+                open_duplicate_with_return(&ctx, &source, return_target);
             }));
         });
     }
@@ -215,7 +216,9 @@ fn wire_discard_guard(
                 if r == "discard" {
                     on_discard();
                 } else {
-                    ed2.ctx.go("blocks");
+                    if ed2.ctx.current_page() != "focus" {
+                        ed2.ctx.go("focus");
+                    }
                     if let Some(prev) = &prev_focus
                         && prev.is_visible()
                         && prev.is_sensitive()
@@ -311,6 +314,10 @@ fn wire_save_button(
         }
         if !commit_pending_app(&ed) {
             ed.add_app.grab_focus();
+            return;
+        }
+        if !commit_pending_window_title(&ed) {
+            ed.add_window_title.grab_focus();
             return;
         }
         let (cfg, original) = {

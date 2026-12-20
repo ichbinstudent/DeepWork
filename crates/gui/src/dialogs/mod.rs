@@ -9,6 +9,7 @@ mod schedule_pause;
 mod start;
 mod take_break;
 mod timers;
+mod undo_grace;
 mod unlock;
 mod unlock_cooldown;
 
@@ -123,3 +124,6 @@ pub(super) fn loading_view(label: &str) -> gtk::Widget {
     );
     content.upcast()
 }
+
+#[cfg(test)]
+mod tests;

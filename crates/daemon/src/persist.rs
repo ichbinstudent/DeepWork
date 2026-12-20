@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use deepwork_core::model::{Block, BlockConfig, BlockRuntime, Settings, arc_serde};
-use deepwork_core::protocol::Stats;
+use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus, Stats};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -93,21 +93,81 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// Persisted daemon state along with any recovery notice produced while loading.
+#[derive(Debug, Clone)]
+pub struct LoadedState {
+    pub persisted: Persisted,
+    pub recovery: Option<StateRecoveryStatus>,
+}
+
 enum LoadOutcome<T> {
     Loaded(T),
     Absent,
     CorruptNoBackup,
 }
 
+fn recovery_subject(path: &Path) -> (&'static str, &'static str, &'static str) {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("config.json") => (
+            "Saved blocks and settings were",
+            "Saved blocks and settings",
+            "started without saved blocks",
+        ),
+        Some("runtime.json") => (
+            "Saved session state was",
+            "Saved session state",
+            "reset active timers and statistics",
+        ),
+        _ => (
+            "Saved state was",
+            "Saved state",
+            "started without saved blocks",
+        ),
+    }
+}
+
+fn merge_recovery(
+    first: Option<StateRecoveryStatus>,
+    second: Option<StateRecoveryStatus>,
+) -> Option<StateRecoveryStatus> {
+    match (first, second) {
+        (None, None) => None,
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (Some(a), Some(b)) => {
+            let outcome = if a.outcome == StateRecoveryOutcome::ResetToEmpty
+                || b.outcome == StateRecoveryOutcome::ResetToEmpty
+            {
+                StateRecoveryOutcome::ResetToEmpty
+            } else {
+                a.outcome
+            };
+            let reason = if a.outcome == StateRecoveryOutcome::ResetToEmpty {
+                a.reason
+            } else if b.outcome == StateRecoveryOutcome::ResetToEmpty {
+                b.reason
+            } else {
+                a.reason
+            };
+            let corrupt_path = a.corrupt_path.or(b.corrupt_path);
+            Some(StateRecoveryStatus {
+                outcome,
+                reason,
+                corrupt_path,
+            })
+        }
+    }
+}
+
 fn load_one_file<T: DeserializeOwned>(
     path: &Path,
     strict: bool,
     format_of: impl Fn(&T) -> u32,
-) -> Result<LoadOutcome<T>, String> {
+) -> Result<(LoadOutcome<T>, Option<StateRecoveryStatus>), String> {
+    let (missing_subj, corrupt_subj, empty_action) = recovery_subject(path);
     let Some(bytes) = read(path)? else {
         let backup_path = backup(path);
         let Some(bak_bytes) = read(&backup_path)? else {
-            return Ok(LoadOutcome::Absent);
+            return Ok((LoadOutcome::Absent, None));
         };
         match serde_json::from_slice::<T>(&bak_bytes) {
             Ok(state) => {
@@ -120,7 +180,14 @@ fn load_one_file<T: DeserializeOwned>(
                     );
                     keep_copy(path, &bak_bytes);
                 }
-                return Ok(LoadOutcome::Loaded(state));
+                let recovery = Some(StateRecoveryStatus {
+                    outcome: StateRecoveryOutcome::RestoredFromBackup,
+                    reason: format!(
+                        "{missing_subj} missing, so DeepWork restored the previous backup."
+                    ),
+                    corrupt_path: None,
+                });
+                return Ok((LoadOutcome::Loaded(state), recovery));
             }
             Err(e) => {
                 if strict {
@@ -135,7 +202,14 @@ fn load_one_file<T: DeserializeOwned>(
                     path.display(),
                     backup_path.display()
                 );
-                return Ok(LoadOutcome::CorruptNoBackup);
+                let recovery = Some(StateRecoveryStatus {
+                    outcome: StateRecoveryOutcome::ResetToEmpty,
+                    reason: format!(
+                        "{missing_subj} missing and its backup could not be read, so DeepWork {empty_action}."
+                    ),
+                    corrupt_path: None,
+                });
+                return Ok((LoadOutcome::CorruptNoBackup, recovery));
             }
         }
     };
@@ -145,20 +219,30 @@ fn load_one_file<T: DeserializeOwned>(
             if !strict {
                 keep_copy(&backup(path), &bytes);
             }
-            Ok(LoadOutcome::Loaded(state))
+            Ok((LoadOutcome::Loaded(state), None))
         }
         Err(e) => {
             eprintln!("deepwork: {} is corrupt ({e})", path.display());
-            if !strict {
-                keep_copy(&path.with_extension("json.corrupt"), &bytes);
-            }
+            let corrupt_file = path.with_extension("json.corrupt");
+            let corrupt_path = if !strict && keep_copy(&corrupt_file, &bytes) {
+                Some(corrupt_file.display().to_string())
+            } else {
+                None
+            };
             let backup_path = backup(path);
             if let Some(bak_bytes) = read(&backup_path)?
                 && let Ok(state) = serde_json::from_slice::<T>(&bak_bytes)
             {
                 check_format_version(&backup_path, format_of(&state))?;
                 eprintln!("deepwork: using the backup state instead");
-                return Ok(LoadOutcome::Loaded(state));
+                let recovery = Some(StateRecoveryStatus {
+                    outcome: StateRecoveryOutcome::RestoredFromBackup,
+                    reason: format!(
+                        "{corrupt_subj} could not be read, so DeepWork restored the previous backup."
+                    ),
+                    corrupt_path,
+                });
+                return Ok((LoadOutcome::Loaded(state), recovery));
             }
             if strict {
                 return Err(format!(
@@ -167,7 +251,14 @@ fn load_one_file<T: DeserializeOwned>(
                 ));
             }
             eprintln!("deepwork: no usable backup either; starting without blocks");
-            Ok(LoadOutcome::CorruptNoBackup)
+            let recovery = Some(StateRecoveryStatus {
+                outcome: StateRecoveryOutcome::ResetToEmpty,
+                reason: format!(
+                    "{corrupt_subj} could not be read and no usable backup was found, so DeepWork {empty_action}."
+                ),
+                corrupt_path,
+            });
+            Ok((LoadOutcome::CorruptNoBackup, recovery))
         }
     }
 }
@@ -243,7 +334,7 @@ fn assemble(cfg: PersistedConfig, mut rt: PersistedRuntime) -> Persisted {
 /// to its `.bak` copy; a corrupt primary file is kept as `.corrupt` and the
 /// backup is used instead. State from a newer release is refused rather than
 /// overwritten.
-pub fn load(path: &Path) -> Result<Persisted, String> {
+pub fn load(path: &Path) -> Result<LoadedState, String> {
     load_inner(path, false)
 }
 
@@ -252,22 +343,32 @@ pub fn load(path: &Path) -> Result<Persisted, String> {
 /// the primary is missing) without a usable backup returns an error rather than
 /// falling back to an empty state, and no files are written.
 pub fn load_for_cleanup(path: &Path) -> Result<Persisted, String> {
-    load_inner(path, true)
+    load_inner(path, true).map(|loaded| loaded.persisted)
 }
 
-fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
-    let cfg_out = load_one_file::<PersistedConfig>(&config_path(path), strict, |c| c.format)?;
-    let rt_out = load_one_file::<PersistedRuntime>(&runtime_path(path), strict, |r| r.format)?;
+fn load_inner(path: &Path, strict: bool) -> Result<LoadedState, String> {
+    let (cfg_out, cfg_recovery) =
+        load_one_file::<PersistedConfig>(&config_path(path), strict, |c| c.format)?;
+    let (rt_out, rt_recovery) =
+        load_one_file::<PersistedRuntime>(&runtime_path(path), strict, |r| r.format)?;
 
     match (cfg_out, rt_out) {
         (LoadOutcome::Absent, LoadOutcome::Absent) => {
-            match load_one_file::<Persisted>(path, strict, |s| s.format)? {
-                LoadOutcome::Loaded(state) => Ok(state),
-                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => Ok(Persisted::default()),
-            }
+            let (legacy_out, legacy_recovery) =
+                load_one_file::<Persisted>(path, strict, |s| s.format)?;
+            let persisted = match legacy_out {
+                LoadOutcome::Loaded(state) => state,
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => Persisted::default(),
+            };
+            Ok(LoadedState {
+                persisted,
+                recovery: legacy_recovery,
+            })
         }
         (LoadOutcome::Absent, rt_res) => {
-            let cfg = match load_one_file::<Persisted>(path, strict, |s| s.format)? {
+            let (legacy_out, legacy_recovery) =
+                load_one_file::<Persisted>(path, strict, |s| s.format)?;
+            let cfg = match legacy_out {
                 LoadOutcome::Loaded(legacy) => split_config_from_legacy(legacy),
                 LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedConfig::default(),
             };
@@ -275,10 +376,15 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                 LoadOutcome::Loaded(rt) => rt,
                 LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedRuntime::default(),
             };
-            Ok(assemble(cfg, rt))
+            Ok(LoadedState {
+                persisted: assemble(cfg, rt),
+                recovery: merge_recovery(legacy_recovery, rt_recovery),
+            })
         }
         (cfg_res, LoadOutcome::Absent) => {
-            let rt = match load_one_file::<Persisted>(path, strict, |s| s.format)? {
+            let (legacy_out, legacy_recovery) =
+                load_one_file::<Persisted>(path, strict, |s| s.format)?;
+            let rt = match legacy_out {
                 LoadOutcome::Loaded(legacy) => split_runtime_from_legacy(legacy),
                 LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedRuntime::default(),
             };
@@ -286,7 +392,10 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                 LoadOutcome::Loaded(cfg) => cfg,
                 LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedConfig::default(),
             };
-            Ok(assemble(cfg, rt))
+            Ok(LoadedState {
+                persisted: assemble(cfg, rt),
+                recovery: merge_recovery(cfg_recovery, legacy_recovery),
+            })
         }
         (cfg_res, rt_res) => {
             let cfg = match cfg_res {
@@ -297,14 +406,21 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                 LoadOutcome::Loaded(rt) => rt,
                 LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedRuntime::default(),
             };
-            Ok(assemble(cfg, rt))
+            Ok(LoadedState {
+                persisted: assemble(cfg, rt),
+                recovery: merge_recovery(cfg_recovery, rt_recovery),
+            })
         }
     }
 }
 
-fn keep_copy(path: &Path, bytes: &[u8]) {
-    if let Err(e) = crate::write_atomic(path, bytes, 0o600) {
-        eprintln!("deepwork: cannot save {}: {e}", path.display());
+fn keep_copy(path: &Path, bytes: &[u8]) -> bool {
+    match crate::write_atomic(path, bytes, 0o600) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("deepwork: cannot save {}: {e}", path.display());
+            false
+        }
     }
 }
 

@@ -8,8 +8,8 @@ use crate::widgets::ring::{RingColor, RingMode};
 
 use super::state::{
     DashboardSig, EnforcingCounts, EnforcingCountsCache, HeroAnnouncement, HeroClasses,
-    compute_enforcing_counts, cooldown_phase, count_allowed_apps, count_allowed_sites,
-    derive_hero_state,
+    QuickStartTarget, compute_enforcing_counts, cooldown_phase, count_allowed_apps,
+    count_allowed_sites, derive_hero_state, format_quick_start_duration, select_quick_start_target,
 };
 use super::{BreakRingTracker, format_focus_subtitle};
 
@@ -666,5 +666,89 @@ fn derive_hero_state_idle_distinguishes_empty_and_populated_blocks() {
         HeroAnnouncement::Idle {
             hero_message: "Focus mode ended. Ready to focus.",
         }
+    );
+}
+
+#[test]
+fn format_quick_start_duration_formats_minutes_hours_and_days() {
+    assert_eq!(format_quick_start_duration(25), "25m");
+    assert_eq!(format_quick_start_duration(60), "1h");
+    assert_eq!(format_quick_start_duration(90), "1h 30m");
+    assert_eq!(format_quick_start_duration(24 * 60), "1d");
+    assert_eq!(format_quick_start_duration(26 * 60), "1d 2h");
+}
+
+#[test]
+fn select_quick_start_target_prefers_last_block_and_falls_back_to_first_idle() {
+    let first = BlockStatus {
+        id: "first".into(),
+        config: BlockConfig {
+            name: "Social".into(),
+            ..Default::default()
+        },
+        active: false,
+        ..Default::default()
+    };
+    let second = BlockStatus {
+        id: "second".into(),
+        config: BlockConfig {
+            name: "Deep Work".into(),
+            ..Default::default()
+        },
+        active: false,
+        ..Default::default()
+    };
+    let running = BlockStatus {
+        id: "running".into(),
+        config: BlockConfig {
+            name: "Meetings".into(),
+            ..Default::default()
+        },
+        active: true,
+        ..Default::default()
+    };
+
+    // Prefers saved last_block_id when present in idle blocks.
+    assert_eq!(
+        select_quick_start_target(false, &[], &[&first, &second], Some("second"), 45),
+        Some(QuickStartTarget {
+            block_id: "second".into(),
+            duration_minutes: 45,
+            label: "Start Deep Work · 45m".into(),
+        })
+    );
+
+    // Falls back to first idle block when last_block_id refers to a deleted block.
+    assert_eq!(
+        select_quick_start_target(false, &[], &[&first, &second], Some("deleted"), 60),
+        Some(QuickStartTarget {
+            block_id: "first".into(),
+            duration_minutes: 60,
+            label: "Start Social · 1h".into(),
+        })
+    );
+
+    // Falls back to first idle block when no last_block_id is saved.
+    assert_eq!(
+        select_quick_start_target(false, &[], &[&first, &second], None, 90),
+        Some(QuickStartTarget {
+            block_id: "first".into(),
+            duration_minutes: 90,
+            label: "Start Social · 1h 30m".into(),
+        })
+    );
+
+    // Hidden when empty, when any block is running, or when frozen.
+    assert_eq!(
+        select_quick_start_target(false, &[], &[], Some("first"), 60),
+        None
+    );
+    assert_eq!(
+        select_quick_start_target(false, &[&running], &[&first], Some("first"), 60),
+        None
+    );
+    assert_eq!(
+        select_quick_start_target(true, &[], &[&first], Some("first"), 60),
+        None
     );
 }

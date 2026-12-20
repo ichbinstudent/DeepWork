@@ -2,23 +2,24 @@
 
 mod state;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::format_duration;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
 use crate::dialogs;
 use crate::editor;
+use crate::prefs;
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, badge, decorative_lock_icon, dot, glib_escape, icon_button,
-    icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox, row_key,
-    schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
+    AsyncFocusGuard, badge, decorative_icon, decorative_lock_icon, dot, focus_listbox, glib_escape,
+    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
+    row_key, schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
     text_button, text_button_labeled,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
@@ -27,7 +28,10 @@ use crate::window::Ctx;
 pub(crate) use state::BreakRingTracker;
 #[cfg(test)]
 pub(crate) use state::format_focus_subtitle;
-use state::{DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, derive_hero_state};
+use state::{
+    DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, QuickStartTarget,
+    derive_hero_state, select_quick_start_target,
+};
 
 fn break_action_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> Option<gtk::Button> {
     let take_break_button = |tooltip: &str, accessible: &str| {
@@ -198,6 +202,7 @@ fn active_row(
     }
     actions.append(&add_time_button(ctx, b));
     actions.append(&stop_or_unlock_button(ctx, b, now));
+    actions.append(&decorative_icon("go-next-symbolic"));
 
     let outer = adw::WrapBox::builder()
         .child_spacing(12)
@@ -289,6 +294,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
         start.connect_clicked(move |_| dialogs::start(&ctx, &b, None));
     }
     row.add_suffix(&start);
+    row.add_suffix(&decorative_icon("go-next-symbolic"));
     let (ctx, b) = (ctx.clone(), b.clone());
     row.connect_activated(move |_| editor::open(&ctx, Some(&b)));
     row
@@ -469,6 +475,18 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     create_btn.set_halign(gtk::Align::Start);
     create_btn.set_margin_top(14);
     info.append(&create_btn);
+
+    let quick_start_btn = text_button("", &["pill", "suggested-action"]);
+    if let Some(lbl) = quick_start_btn.child().and_downcast::<gtk::Label>() {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        lbl.set_justify(gtk::Justification::Center);
+    }
+    quick_start_btn.set_halign(gtk::Align::Start);
+    quick_start_btn.set_margin_top(14);
+    quick_start_btn.set_visible(false);
+    set_control_name(&quick_start_btn, "quick-start");
+    info.append(&quick_start_btn);
     hero.append(&info);
     ctx.narrow.add_setter(
         &hero,
@@ -531,12 +549,67 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&others);
 
     // ---------------------------------------------------------------- updates
+    let quick_start_target: Rc<RefCell<Option<QuickStartTarget>>> = Rc::default();
+    let quick_start_in_flight = Rc::new(Cell::new(false));
+    {
+        let ctx = ctx.clone();
+        let quick_start_target = quick_start_target.clone();
+        let in_flight = quick_start_in_flight.clone();
+        quick_start_btn.connect_clicked(move |btn| {
+            if in_flight.get() {
+                return;
+            }
+            let Some(target) = quick_start_target.borrow().clone() else {
+                return;
+            };
+            let Some(block) = ctx.store.block(&target.block_id) else {
+                return;
+            };
+            if block.active || block.config.lock != LockKind::None {
+                dialogs::start(&ctx, &block, Some(target.duration_minutes));
+                return;
+            }
+            let focus_guard = AsyncFocusGuard::capture(btn);
+            in_flight.set(true);
+            btn.set_sensitive(false);
+            let id_rpc = block.id.clone();
+            let id_done = block.id.clone();
+            let name = block.config.name.clone();
+            let minutes = target.duration_minutes;
+            let (ctx2, btn, in_flight) = (ctx.clone(), btn.clone(), in_flight.clone());
+            ctx.act(
+                move |c| c.start_block(&id_rpc, minutes),
+                move |res| {
+                    in_flight.set(false);
+                    btn.set_sensitive(true);
+                    if res.is_some() {
+                        prefs::save_last_start(&id_done, minutes);
+                        let until = ctx2
+                            .store
+                            .block(&id_done)
+                            .and_then(|b| b.window_end)
+                            .map(format_time)
+                            .unwrap_or_default();
+                        ctx2.toast(&format!("“{name}” is on until {until}"));
+                    } else {
+                        focus_guard.restore();
+                    }
+                },
+            );
+        });
+    }
+
     let hero_widgets = HeroWidgets {
         hero,
         title,
         subtitle,
         ring,
     };
+    let running_list_pop = running_list.clone();
+    let others_list_pop = others_list.clone();
+    let quick_start_pop = quick_start_btn.clone();
+    let create_btn_pop = create_btn.clone();
+    let new_btn_pop = new_btn.clone();
     let list_widgets = ListWidgets {
         running,
         running_list,
@@ -547,11 +620,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         starters,
     };
     let sig = Rc::new(RefCell::new(DashboardSig::default()));
+    let last_start_cache = Rc::new(RefCell::new(prefs::last_start()));
     let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));
     let break_tracker = Rc::new(RefCell::new(BreakRingTracker::default()));
     let live_rows: Rc<RefCell<Vec<(gtk::Label, String)>>> = Rc::default();
     let update = {
         let ctx = ctx.clone();
+        let quick_start_btn = quick_start_btn.clone();
+        let quick_start_target = quick_start_target.clone();
+        let last_start_cache = last_start_cache.clone();
         move || {
             let Some(s) = ctx.store.status() else {
                 return;
@@ -561,6 +638,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
 
             if sig.borrow_mut().changed(&s, now) {
+                *last_start_cache.borrow_mut() = prefs::last_start();
                 let mut rows = live_rows.borrow_mut();
                 list_widgets.rebuild(&ctx, &s, &active, &idle, now, &mut rows);
             }
@@ -570,7 +648,27 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 }
             }
 
-            let today_focus = if s.frozen_until <= now && active.is_empty() {
+            let frozen = s.frozen_until > now;
+            let (last_id, last_minutes) = last_start_cache.borrow().clone();
+            let next_quick =
+                select_quick_start_target(frozen, &active, &idle, last_id.as_deref(), last_minutes);
+            if *quick_start_target.borrow() != next_quick {
+                if let Some(target) = &next_quick {
+                    quick_start_btn.set_label(&target.label);
+                    quick_start_btn.set_visible(true);
+                } else {
+                    let hide_fallbacks: [&gtk::Widget; 4] = [
+                        list_widgets.running_list.upcast_ref(),
+                        list_widgets.others_list.upcast_ref(),
+                        list_widgets.create_btn.upcast_ref(),
+                        list_widgets.new_btn.upcast_ref(),
+                    ];
+                    set_visible_with_fallback(&quick_start_btn, false, &hide_fallbacks);
+                }
+                *quick_start_target.borrow_mut() = next_quick;
+            }
+
+            let today_focus = if !frozen && active.is_empty() {
                 ctx.store
                     .stats()
                     .get(&today_key(now))
@@ -593,7 +691,105 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     update();
     ctx.store.subscribe_ui(update);
 
-    crate::pages::page_shell(&content, &header).upcast()
+    let shell = crate::pages::page_shell(&content, &header);
+    let root = adw::NavigationPage::builder()
+        .title("Focus")
+        .tag("list")
+        .child(&shell)
+        .build();
+    ctx.blocks_nav.add(&root);
+    {
+        let ctx_pop = Rc::downgrade(ctx);
+        let running_weak = running_list_pop.downgrade();
+        let others_weak = others_list_pop.downgrade();
+        let quick_weak = quick_start_pop.downgrade();
+        let create_weak = create_btn_pop.downgrade();
+        let new_weak = new_btn_pop.downgrade();
+        ctx.blocks_nav.connect_popped(move |nav, _| {
+            if nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("list") {
+                return;
+            }
+            let nav_weak = nav.downgrade();
+            let (ctx_pop, running_weak, others_weak, quick_weak, create_weak, new_weak) = (
+                ctx_pop.clone(),
+                running_weak.clone(),
+                others_weak.clone(),
+                quick_weak.clone(),
+                create_weak.clone(),
+                new_weak.clone(),
+            );
+            gtk::glib::idle_add_local_once(move || {
+                let (
+                    Some(nav),
+                    Some(ctx),
+                    Some(running_list),
+                    Some(others_list),
+                    Some(quick_start_btn),
+                    Some(create_btn),
+                    Some(new_btn),
+                ) = (
+                    nav_weak.upgrade(),
+                    ctx_pop.upgrade(),
+                    running_weak.upgrade(),
+                    others_weak.upgrade(),
+                    quick_weak.upgrade(),
+                    create_weak.upgrade(),
+                    new_weak.upgrade(),
+                )
+                else {
+                    return;
+                };
+                if nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("list")
+                    || ctx.current_page() != "focus"
+                {
+                    return;
+                }
+                let target = ctx.take_editor_return_target();
+                let (block_id, row_index, trigger) = target
+                    .map(|t| (t.block_id, t.row_index, t.trigger))
+                    .unwrap_or((None, 0, None));
+                let fallbacks_from_running: [&gtk::Widget; 4] = [
+                    others_list.upcast_ref(),
+                    quick_start_btn.upcast_ref(),
+                    create_btn.upcast_ref(),
+                    new_btn.upcast_ref(),
+                ];
+                let fallbacks_from_others: [&gtk::Widget; 4] = [
+                    running_list.upcast_ref(),
+                    quick_start_btn.upcast_ref(),
+                    create_btn.upcast_ref(),
+                    new_btn.upcast_ref(),
+                ];
+                if let Some(id) = block_id.as_deref() {
+                    if listbox_has_key(&running_list, id) {
+                        focus_listbox(&running_list, Some(id), row_index, &fallbacks_from_running);
+                    } else {
+                        focus_listbox(&others_list, Some(id), row_index, &fallbacks_from_others);
+                    }
+                } else if let Some(trigger) = trigger.and_then(|w| w.upgrade())
+                    && trigger.is_visible()
+                    && trigger.is_sensitive()
+                    && trigger.is_mapped()
+                {
+                    let _ = trigger.grab_focus();
+                } else {
+                    focus_listbox(&others_list, None, row_index, &fallbacks_from_others);
+                }
+            });
+        });
+    }
+    ctx.blocks_nav.clone().upcast()
+}
+
+fn listbox_has_key(list: &gtk::ListBox, key: &str) -> bool {
+    let mut i = 0;
+    while let Some(row) = list.row_at_index(i) {
+        if row_key(&row).as_deref() == Some(key) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]

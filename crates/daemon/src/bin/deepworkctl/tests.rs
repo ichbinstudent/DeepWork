@@ -1493,3 +1493,124 @@ fn pause_schedule_cli_parsing_and_status_display() {
     assert!(USAGE.contains("skip-next"));
     assert!(USAGE.contains("resume-schedule"));
 }
+
+#[test]
+fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
+    let clean = Status::default();
+    let mut clean_buf = Vec::new();
+    write_status(&clean, 1_000.0, &mut clean_buf).unwrap();
+    let clean_out = String::from_utf8(clean_buf).unwrap();
+    assert!(!clean_out.contains("Warning:"));
+    assert!(clean_out.contains("No blocks yet."));
+
+    let recovered = Status {
+        state_recovery: Some(StateRecoveryStatus {
+            outcome: StateRecoveryOutcome::ResetToEmpty,
+            reason: "Saved state could not be read and no usable backup was found, so DeepWork started without saved blocks.".into(),
+            corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+        }),
+        ..Default::default()
+    };
+    let mut rec_buf = Vec::new();
+    write_status(&recovered, 1_000.0, &mut rec_buf).unwrap();
+    let rec_out = String::from_utf8(rec_buf).unwrap();
+    let warn_pos = rec_out.find("Warning:").expect("expected Warning line");
+    let corrupt_pos = rec_out
+        .find("/var/lib/deepwork/state.json.corrupt")
+        .expect("expected corrupt path");
+    let empty_pos = rec_out
+        .find("No blocks yet.")
+        .expect("expected empty state line");
+    assert!(warn_pos < corrupt_pos);
+    assert!(corrupt_pos < empty_pos);
+    assert!(rec_out.contains("deepworkctl dismiss-recovery"));
+    assert!(USAGE.contains("dismiss-recovery"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_dismiss_recovery_and_status_dismiss_flag() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-recovery-unit-{}-{:?}-{}.sock",
+        std::process::id(),
+        thread::current().id(),
+        now().to_bits(),
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+
+    let recovery = Arc::new(Mutex::new(Some(StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::RestoredFromBackup,
+        reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
+        corrupt_path: Some("/tmp/state.json.corrupt".into()),
+    })));
+    let recovery_bg = recovery.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => Response::ok(Status {
+                                version: "test".into(),
+                                now: 1_000.0,
+                                state_recovery: recovery_bg.lock().unwrap().clone(),
+                                ..Default::default()
+                            }),
+                            Request::DismissStateRecovery => {
+                                *recovery_bg.lock().unwrap() = None;
+                                Response::ok(())
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    assert!(client.status().unwrap().state_recovery.is_some());
+    assert_eq!(run(&client, &["dismiss-recovery"]), Ok(()));
+    assert!(client.status().unwrap().state_recovery.is_none());
+
+    // Re-arm and verify `status --dismiss-recovery` clears it too.
+    *recovery.lock().unwrap() = Some(StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::ResetToEmpty,
+        reason: "Saved state was missing and its backup could not be read.".into(),
+        corrupt_path: None,
+    });
+    assert_eq!(run(&client, &["status", "--dismiss-recovery"]), Ok(()));
+    assert!(client.status().unwrap().state_recovery.is_none());
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+}

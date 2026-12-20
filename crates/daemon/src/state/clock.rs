@@ -165,6 +165,9 @@ impl Daemon {
             })
             .collect();
         self.sent_warnings = shifted;
+        for unlock_sec in self.announced_cooldowns.values_mut() {
+            *unlock_sec = unlock_sec.saturating_add(skew_sec);
+        }
     }
 
     /// Whether `follow_zone_with` would mutate state for `zone` at `now`.
