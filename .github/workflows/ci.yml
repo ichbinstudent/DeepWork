@@ -162,7 +162,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         env:
           # The action brings its own Rust; don't ask for rust-toolchain.toml's.
           RUSTUP_TOOLCHAIN: stable
@@ -261,7 +261,7 @@ jobs:
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
           key: msys2-env-v3-${{ matrix.arch }}-${{ matrix.msystem }}-ec48f7c-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:
           location: ${{ runner.temp }}
