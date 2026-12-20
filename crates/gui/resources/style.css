@@ -37,6 +37,9 @@
   background: var(--card-bg-color);
   box-shadow: 0 0 0 1px var(--card-shade-color), 0 2px 8px -2px rgba(0, 0, 0, 0.08);
 }
+.compact .hero {
+  padding: 28px 16px;
+}
 .hero.active {
   background-image: linear-gradient(135deg,
     color-mix(in srgb, var(--accent-bg-color) 16%, transparent),
@@ -96,6 +99,9 @@
   border-radius: 16px;
   background: var(--card-bg-color);
   box-shadow: 0 0 0 1px var(--card-shade-color);
+}
+.compact .stat-tile {
+  padding: 18px 14px;
 }
 .stat-value {
   font-size: 1.82em;
