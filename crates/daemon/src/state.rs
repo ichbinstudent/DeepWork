@@ -46,6 +46,34 @@ const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 const FREE_GUESSES: u32 = 5;
 const FIRST_GUESS_WAIT: f64 = 5.0;
 const MAX_GUESS_WAIT: f64 = 300.0;
+/// Minimum human typing speed assumed for random-text unlocks (110 ms/char)
+/// with a short floor so instant pastes or scripts are always rejected.
+const RANDOM_SECONDS_PER_CHAR: f64 = 0.11;
+const RANDOM_MIN_TYPING_FLOOR: f64 = 1.5;
+/// Random-text unlock challenges expire after 15 minutes.
+const RANDOM_CHALLENGE_TTL: f64 = 15.0 * 60.0;
+/// Failed (wrong or too-fast) random-text attempts before exponential backoff starts.
+const RANDOM_FREE_ATTEMPTS: u32 = 3;
+/// Rate limit for repeated `UnlockChallenge` requests on the same block.
+const CHALLENGE_RATE_WINDOW: f64 = 60.0;
+const MAX_CHALLENGE_REQUESTS: usize = 5;
+const CHALLENGE_MIN_INTERVAL: f64 = 5.0;
+
+pub(crate) fn min_typing_seconds(char_count: usize) -> f64 {
+    (char_count as f64 * RANDOM_SECONDS_PER_CHAR).max(RANDOM_MIN_TYPING_FLOOR)
+}
+
+#[derive(Debug, Clone)]
+struct RandomChallenge {
+    scope: UnlockScope,
+    text: String,
+    issued_at: f64,
+    expires_at: f64,
+    attempts: u32,
+    /// `true` once returned to a client via `UnlockChallenge`.
+    delivered: bool,
+}
+
 /// Minimum allowance debited per break (prevents 1-second peeks from
 /// stretching a small allowance indefinitely).
 const MIN_BREAK_CHARGE: f64 = 60.0;
@@ -154,12 +182,18 @@ pub struct Daemon {
     pub stats_dirty: bool,
     /// Monotonic counter incremented each time a persistence snapshot is taken.
     pub(crate) save_seq: u64,
-    challenges: HashMap<String, (UnlockScope, String)>,
+    challenges: HashMap<String, RandomChallenge>,
+    /// Block id -> failed random-text unlock attempts in a row, and when the next attempt may come.
+    random_backoff: HashMap<String, (u32, f64)>,
+    /// Block id -> recent `UnlockChallenge` timestamps for rate-limiting.
+    challenge_requests: HashMap<String, VecDeque<f64>>,
     /// Block ids with a password verification currently running outside the lock.
     verifying: HashSet<String>,
     events: VecDeque<Event>,
     next_seq: u64,
     was_enforcing: HashSet<String>,
+    was_active: HashSet<String>,
+    was_on_break: HashSet<String>,
     was_locked: HashSet<String>,
     was_frozen: bool,
     was_hardcore: bool,
@@ -264,10 +298,14 @@ impl Daemon {
             stats_dirty: false,
             save_seq: 0,
             challenges: HashMap::new(),
+            random_backoff: HashMap::new(),
+            challenge_requests: HashMap::new(),
             verifying: HashSet::new(),
             events: VecDeque::new(),
             next_seq: 1,
             was_enforcing: HashSet::new(),
+            was_active: HashSet::new(),
+            was_on_break: HashSet::new(),
             was_locked: HashSet::new(),
             was_frozen: false,
             was_hardcore: false,
@@ -495,7 +533,16 @@ impl Daemon {
     }
 
     fn build_plan(&mut self, now: f64) -> Arc<Plan> {
+        enum Transition {
+            BlockStarted(String),
+            BlockEnded(String),
+            BreakStarted(String, Option<f64>),
+            BreakEnded(String),
+        }
+
         let mut enforcing_now = HashSet::new();
+        let mut active_now = HashSet::new();
+        let mut on_break_now = HashSet::new();
         let mut locked_now = HashSet::new();
         let mut transitions = Vec::new();
         let mut hardcore_wanted: f64 = 0.0;
@@ -508,30 +555,65 @@ impl Daemon {
             if b.settings_locked(now, &self.boot_id) {
                 locked_now.insert(b.id.clone());
             }
-            if b.enforcing(now) {
-                enforcing_now.insert(b.id.clone());
-                if !self.was_enforcing.contains(&b.id) {
-                    transitions.push((true, b.config.name.clone()));
+            let in_window = b.in_window(now);
+            let on_break = in_window && b.on_break(now);
+            let was_active = self.was_active.contains(&b.id);
+            let was_on_break = self.was_on_break.contains(&b.id);
+            if in_window {
+                active_now.insert(b.id.clone());
+                if on_break {
+                    on_break_now.insert(b.id.clone());
+                    if !was_active || !was_on_break {
+                        transitions.push(Transition::BreakStarted(
+                            b.config.name.clone(),
+                            break_resume_time(b, now),
+                        ));
+                    }
+                } else {
+                    enforcing_now.insert(b.id.clone());
+                    if !was_active {
+                        transitions.push(Transition::BlockStarted(b.config.name.clone()));
+                    } else if was_on_break {
+                        transitions.push(Transition::BreakEnded(b.config.name.clone()));
+                    }
                 }
-            } else if self.was_enforcing.contains(&b.id) {
-                transitions.push((false, b.config.name.clone()));
+            } else if was_active {
+                transitions.push(Transition::BlockEnded(b.config.name.clone()));
             }
         }
-        for (started, name) in transitions {
-            if started {
-                self.push_event(
-                    now,
-                    "block_started",
-                    format!("{name} is on"),
-                    "Time to focus.".into(),
-                );
-            } else {
-                self.push_event(
-                    now,
-                    "block_ended",
-                    format!("{name} is off"),
-                    "Distractions are unblocked.".into(),
-                );
+        for t in transitions {
+            match t {
+                Transition::BlockStarted(name) => {
+                    self.push_event(
+                        now,
+                        "block_started",
+                        format!("{name} is on"),
+                        "Time to focus.".into(),
+                    );
+                }
+                Transition::BlockEnded(name) => {
+                    self.push_event(
+                        now,
+                        "block_ended",
+                        format!("{name} is off"),
+                        "Distractions are unblocked.".into(),
+                    );
+                }
+                Transition::BreakStarted(name, resume) => {
+                    let body = match resume {
+                        Some(until) => format!("Blocking resumes at {}.", format_time(until)),
+                        None => "Blocking is paused for a break.".into(),
+                    };
+                    self.push_event(now, "break_started", format!("{name} is on a break"), body);
+                }
+                Transition::BreakEnded(name) => {
+                    self.push_event(
+                        now,
+                        "break_ended",
+                        format!("{name} resumed"),
+                        "Break is over. Time to focus.".into(),
+                    );
+                }
             }
         }
 
@@ -555,6 +637,8 @@ impl Daemon {
             });
 
         self.was_enforcing = enforcing_now;
+        self.was_active = active_now;
+        self.was_on_break = on_break_now;
         self.was_locked = locked_now;
         self.was_frozen = frozen;
 
@@ -566,102 +650,55 @@ impl Daemon {
             block_tunnels,
             ..Plan::default()
         };
-        {
-            let Persisted {
-                blocks,
-                lock_order,
-                next_lock_order,
-                ..
-            } = &mut self.p;
-            let mut locked_sites: HashSet<String> = HashSet::new();
-            let mut new_locked: Vec<String> = Vec::new();
-            for b in blocks.iter() {
-                let enforcing = self.was_enforcing.contains(&b.id);
-                let locked = self.was_locked.contains(&b.id);
-                if enforcing {
-                    plan.apps.block.extend(
-                        b.config
-                            .effective_apps()
-                            .into_iter()
-                            .map(|a| (a, b.config.name.clone())),
-                    );
-                    if let Some(allowed) = b.config.allowed_apps() {
-                        plan.apps
-                            .allow_only
-                            .push((allowed.to_vec(), b.config.name.clone()));
+        for b in &self.p.blocks {
+            if !self.was_enforcing.contains(&b.id) {
+                continue;
+            }
+            plan.apps.block.extend(
+                b.config
+                    .effective_apps()
+                    .into_iter()
+                    .map(|a| (a, b.config.name.clone())),
+            );
+            if let Some(allowed) = b.config.allowed_apps() {
+                plan.apps
+                    .allow_only
+                    .push((allowed.to_vec(), b.config.name.clone()));
+            }
+            if let Some(allowed) = b.config.allowed_websites() {
+                plan.allow_domains.push(allowed.iter().cloned().collect());
+            }
+            let meta = BlockMeta {
+                block_name: b.config.name.clone(),
+                unblock_at: b.window(now).map(|(_, end)| end),
+                break_available: b.config.allowance_minutes > 0
+                    && b.allowance_left(now) >= MIN_BREAK_CHARGE
+                    && effective_break_cooldown_until(b, now) == 0.0,
+            };
+            visit_effective_websites(&b.config, |site| {
+                if !plan.domains.contains(site) {
+                    plan.domains.insert(site.to_string());
+                }
+                match plan.domain_meta.get_mut(site) {
+                    Some(existing) => {
+                        let replace_owner = match (existing.unblock_at, meta.unblock_at) {
+                            (Some(a), Some(b)) => b > a,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if replace_owner {
+                            existing.block_name = meta.block_name.clone();
+                            existing.unblock_at = meta.unblock_at;
+                        }
+                        existing.break_available &= meta.break_available;
                     }
-                    if let Some(allowed) = b.config.allowed_websites() {
-                        plan.allow_domains.push(allowed.iter().cloned().collect());
+                    None => {
+                        plan.domain_meta.insert(site.to_string(), meta.clone());
                     }
                 }
-                if enforcing || locked {
-                    let meta = enforcing.then(|| BlockMeta {
-                        block_name: b.config.name.clone(),
-                        unblock_at: b.window(now).map(|(_, end)| end),
-                        break_available: b.config.allowance_minutes > 0
-                            && b.allowance_left(now) >= MIN_BREAK_CHARGE
-                            && effective_break_cooldown_until(b, now) == 0.0,
-                    });
-                    new_locked.clear();
-                    visit_effective_websites(&b.config, |site| {
-                        if let Some(meta) = &meta {
-                            if !plan.domains.contains(site) {
-                                plan.domains.insert(site.to_string());
-                            }
-                            match plan.domain_meta.get_mut(site) {
-                                Some(existing) => {
-                                    let replace_owner = match (existing.unblock_at, meta.unblock_at)
-                                    {
-                                        (Some(a), Some(b)) => b > a,
-                                        (None, Some(_)) => true,
-                                        _ => false,
-                                    };
-                                    if replace_owner {
-                                        existing.block_name = meta.block_name.clone();
-                                        existing.unblock_at = meta.unblock_at;
-                                    }
-                                    existing.break_available &= meta.break_available;
-                                }
-                                None => {
-                                    plan.domain_meta.insert(site.to_string(), meta.clone());
-                                }
-                            }
-                        }
-                        if locked {
-                            if !lock_order.contains_key(site) {
-                                new_locked.push(site.to_string());
-                            }
-                            locked_sites.insert(site.to_string());
-                        }
-                    });
-                    if locked && let Some(allowed) = b.config.allowed_websites() {
-                        for site in allowed {
-                            if !lock_order.contains_key(site.as_str()) {
-                                new_locked.push(site.clone());
-                            }
-                            locked_sites.insert(site.clone());
-                        }
-                    }
-                    if !new_locked.is_empty() {
-                        new_locked.sort_unstable();
-                        new_locked.dedup();
-                        for site in &new_locked {
-                            lock_order.insert(site.clone(), *next_lock_order);
-                            *next_lock_order += 1;
-                            self.dirty = true;
-                        }
-                    }
-                }
-            }
-            let before = lock_order.len();
-            lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
-            if lock_order.len() != before {
-                self.dirty = true;
-            }
-            if lock_order.is_empty() {
-                *next_lock_order = 0;
-            }
+            });
         }
+        self.order_locked_sites(now);
 
         plan.priority = plan.domains.iter().cloned().collect();
         if !self.p.lock_order.is_empty() {
@@ -1188,11 +1225,6 @@ impl Daemon {
     /// intermediate `serde_json::Value`. Caller must ensure the current time
     /// zone has been pinned and checked with [`Self::needs_zone_update`].
     pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
-        fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
-            let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
-            out.push(b'\n');
-            out
-        }
         match req {
             Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
             Request::Status {
@@ -1233,37 +1265,6 @@ impl Daemon {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         match req {
-            Request::CreateBlock { config, password } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::CreateBlock {
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
-            Request::UpdateBlock {
-                id,
-                config,
-                password,
-            } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::UpdateBlock {
-                        id,
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
             Request::Unlock {
                 id,
                 response,
@@ -1284,7 +1285,10 @@ impl Daemon {
                 wire.push(b'\n');
                 wire
             }
-            other => self.handle_prehashed_to_wire(other, None, now),
+            mut other => {
+                let hash = take_non_empty_password(&mut other).map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(other, hash, now)
+            }
         }
     }
 
@@ -1371,6 +1375,7 @@ impl Daemon {
             Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
             Request::CancelExit { id } => wrap(self.cancel_exit(&id)),
+            Request::ExtendExit { id } => wrap(self.extend_exit(&id, now)),
             Request::UnlockChallenge { id, scope } => wrap(self.challenge(&id, scope, now)),
             Request::Unlock {
                 id,
@@ -1602,7 +1607,7 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
-        if b.settings_locked(now, &boot) {
+        let needs_exit_cooldown = if b.settings_locked(now, &boot) {
             let reasons = weakening_reasons(&b.config, &new, password_hash.is_some());
             if !reasons.is_empty() {
                 let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
@@ -1628,16 +1633,28 @@ impl Daemon {
                     ),
                 ));
             }
-        }
+            false
+        } else {
+            b.config.lock == LockKind::None
+                && b.in_window(now)
+                && !weakening_reasons(&b.config, &new, password_hash.is_some()).is_empty()
+        };
         if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
+        if needs_exit_cooldown {
+            self.require_exit_cooldown(id, "Weakening", now)?;
+        }
+        let b = self.block_mut(id)?;
         let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         if let Some(hash) = password_hash {
             b.password_hash = hash;
         }
         if new.lock != LockKind::Password {
             b.password_hash.clear();
+        }
+        if new.lock != LockKind::None {
+            b.rt.exit_cooldown_until = 0.0;
         }
         // (Re)starting or extending a protection ties a restart lock to this boot.
         if new.protect_until > now && new.protect_until != b.config.protect_until {
@@ -1658,7 +1675,17 @@ impl Daemon {
             };
         }
         let counts = (new.effective_websites().len(), new.effective_apps().len());
+        let challenge_invalidated =
+            new.lock != LockKind::Random || new.random_length != b.config.random_length;
+        let left_random_lock = new.lock != LockKind::Random;
         b.config = new;
+        if challenge_invalidated {
+            self.challenges.remove(id);
+        }
+        if left_random_lock {
+            self.random_backoff.remove(id);
+            self.challenge_requests.remove(id);
+        }
         if clear_guesses {
             self.p.guesses.remove(id);
         }
@@ -1707,6 +1734,39 @@ impl Daemon {
         Ok(())
     }
 
+    fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        let until = b.rt.exit_cooldown_until;
+        if b.config.lock == LockKind::None
+            && b.in_window(now)
+            && until > 0.0
+            && now >= until
+            && now <= until + EXIT_COOLDOWN_GRACE
+        {
+            b.rt.exit_cooldown_until = now;
+            return Ok(());
+        }
+        let name = b.config.name.clone();
+        if until > now {
+            let remaining = until - now;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "Cooldown active for “{name}”. Try again in {}.",
+                    seconds_text(remaining)
+                ),
+            ));
+        }
+        if until > 0.0 && now > until + EXIT_COOLDOWN_GRACE {
+            b.rt.exit_cooldown_until = 0.0;
+            self.dirty = true;
+        }
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!("No ready exit window to extend for “{name}”."),
+        ))
+    }
+
     fn delete(&mut self, id: &str, now: f64) -> R<()> {
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
@@ -1724,6 +1784,8 @@ impl Daemon {
         self.block_counts.remove(id);
         self.challenges.remove(id);
         self.p.guesses.remove(id);
+        self.random_backoff.remove(id);
+        self.challenge_requests.remove(id);
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
         self.bump_config_version();
@@ -1804,6 +1866,50 @@ impl Daemon {
         Ok(())
     }
 
+    fn rotate_random_challenge(
+        &mut self,
+        id: &str,
+        scope: UnlockScope,
+        random_length: u32,
+        now: f64,
+        attempts: u32,
+    ) {
+        let next_text = random_text(random_length.max(1) as usize);
+        self.challenges.insert(
+            id.to_string(),
+            RandomChallenge {
+                scope,
+                text: next_text,
+                issued_at: now,
+                expires_at: now + RANDOM_CHALLENGE_TTL,
+                attempts,
+                delivered: false,
+            },
+        );
+    }
+
+    fn record_random_failure(
+        &mut self,
+        id: &str,
+        scope: UnlockScope,
+        random_length: u32,
+        now: f64,
+    ) -> f64 {
+        let (wrong, _) = self.random_backoff.get(id).copied().unwrap_or_default();
+        let wrong = wrong + 1;
+        let wait = if wrong < RANDOM_FREE_ATTEMPTS {
+            0.0
+        } else {
+            let doublings = (wrong - RANDOM_FREE_ATTEMPTS).min(16) as i32;
+            (FIRST_GUESS_WAIT * 2f64.powi(doublings)).min(MAX_GUESS_WAIT)
+        };
+        self.random_backoff
+            .insert(id.to_string(), (wrong, now + wait));
+        let prev_attempts = self.challenges.get(id).map(|c| c.attempts).unwrap_or(0);
+        self.rotate_random_challenge(id, scope, random_length, now, prev_attempts + 1);
+        wait
+    }
+
     fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
@@ -1812,44 +1918,92 @@ impl Daemon {
         }
         let protected_only = scope == UnlockScope::Settings && !b.in_window(now);
         let until = deepwork_core::format_time(b.config.protect_until);
-        let text = match b.config.lock {
-            LockKind::Random => random_text(b.config.random_length as usize),
-            LockKind::Password => String::new(),
-            LockKind::Cooldown => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block uses a cooldown lock. Request a cooldown unlock and confirm after the timer finishes.",
-                ));
+        let random_len = b.config.random_length.max(1) as usize;
+        match b.config.lock {
+            LockKind::Random => {
+                // If a previous failed unlock rotated the challenge, deliver it once
+                // without penalizing the client's automatic refresh.
+                if let Some(existing) = self.challenges.get_mut(id)
+                    && !existing.delivered
+                    && existing.scope == scope
+                    && now <= existing.expires_at
+                    && existing.text.chars().count() == random_len
+                {
+                    existing.delivered = true;
+                    existing.issued_at = now;
+                    existing.expires_at = now + RANDOM_CHALLENGE_TTL;
+                    return Ok(existing.text.clone());
+                }
+
+                let has_active_delivered = self
+                    .challenges
+                    .get(id)
+                    .is_some_and(|c| c.delivered && c.scope == scope && now <= c.expires_at);
+                let recent = self.challenge_requests.entry(id.to_string()).or_default();
+                while recent
+                    .front()
+                    .is_some_and(|&ts| now - ts >= CHALLENGE_RATE_WINDOW)
+                {
+                    recent.pop_front();
+                }
+                if has_active_delivered
+                    && let Some(&last) = recent.back()
+                    && now - last < CHALLENGE_MIN_INTERVAL
+                {
+                    let wait = (CHALLENGE_MIN_INTERVAL - (now - last)).max(1.0);
+                    return Err(format!(
+                        "Please wait {} before requesting another challenge.",
+                        seconds_text(wait)
+                    )
+                    .into());
+                }
+                if recent.len() >= MAX_CHALLENGE_REQUESTS {
+                    let wait = (recent[0] + CHALLENGE_RATE_WINDOW - now).max(1.0);
+                    return Err(format!(
+                        "Too many challenge requests. Try again in {}.",
+                        seconds_text(wait)
+                    )
+                    .into());
+                }
+                recent.push_back(now);
+
+                let text = random_text(random_len);
+                self.challenges.insert(
+                    id.to_string(),
+                    RandomChallenge {
+                        scope,
+                        text: text.clone(),
+                        issued_at: now,
+                        expires_at: now + RANDOM_CHALLENGE_TTL,
+                        attempts: 0,
+                        delivered: true,
+                    },
+                );
+                Ok(text)
             }
-            LockKind::Restart => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block unlocks after you restart your computer",
-                ));
-            }
-            LockKind::Strict | LockKind::Hardcore if protected_only => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!("This block is strict. Its settings stay protected until {until}."),
-                ));
-            }
-            LockKind::Strict | LockKind::Hardcore => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    "This block is strict. It ends when the time is up.",
-                ));
-            }
+            LockKind::Password => Ok(String::new()),
+            LockKind::Cooldown => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block uses a cooldown lock. Request a cooldown unlock and confirm after the timer finishes.",
+            )),
+            LockKind::Restart => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block unlocks after you restart your computer",
+            )),
+            LockKind::Strict | LockKind::Hardcore if protected_only => Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("This block is strict. Its settings stay protected until {until}."),
+            )),
+            LockKind::Strict | LockKind::Hardcore => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block is strict. It ends when the time is up.",
+            )),
             // Only possible for protections set before a lock was required.
-            LockKind::None => {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!("The settings are protected until {until}."),
-                ));
-            }
-        };
-        self.challenges
-            .insert(id.to_string(), (scope, text.clone()));
-        Ok(text)
+            LockKind::None => Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("The settings are protected until {until}."),
+            )),
+        }
     }
 
     /// Phase 1 of [`Request::Unlock`]: validate block state and guess backoff.
@@ -1876,13 +2030,72 @@ impl Daemon {
             self.dirty = true;
             return UnlockStep::Done(Response::ok(()));
         }
-        match b.config.lock {
+        let lock = b.config.lock;
+        let random_length = b.config.random_length;
+        match lock {
             LockKind::Random => {
-                if !challenge.is_some_and(|(s, c)| s == scope && !c.is_empty() && c == response) {
+                let (_, next) = self.random_backoff.get(id).copied().unwrap_or_default();
+                if now < next {
+                    return UnlockStep::Done(wrap::<()>(Err(format!(
+                        "Too many failed unlock attempts. Try again in {}.",
+                        seconds_text(next - now)
+                    )
+                    .into())));
+                }
+                let Some(challenge) = challenge.filter(|c| !c.text.is_empty() && c.scope == scope)
+                else {
                     return UnlockStep::Done(wrap::<()>(Err(
-                        "The text doesn't match. Type it exactly as shown.".into(),
+                        "No active unlock challenge. Request a new challenge first.".into(),
+                    )));
+                };
+                if !challenge.delivered {
+                    return UnlockStep::Done(wrap::<()>(Err(
+                        "This challenge is no longer valid. Request a new challenge first.".into(),
                     )));
                 }
+                if now > challenge.expires_at {
+                    self.rotate_random_challenge(
+                        id,
+                        scope,
+                        random_length,
+                        now,
+                        challenge.attempts + 1,
+                    );
+                    return UnlockStep::Done(wrap::<()>(Err(
+                        "This unlock challenge has expired. Request a new one and try again."
+                            .into(),
+                    )));
+                }
+                let min_secs = min_typing_seconds(challenge.text.chars().count());
+                if now - challenge.issued_at < min_secs {
+                    let wait = self.record_random_failure(id, scope, random_length, now);
+                    let msg = if wait > 0.0 {
+                        format!(
+                            "Submitted too quickly. A new challenge is ready; try again in {}.",
+                            seconds_text(wait)
+                        )
+                    } else {
+                        "Submitted too quickly. Type the new challenge manually without pasting."
+                            .into()
+                    };
+                    return UnlockStep::Done(wrap::<()>(Err(msg.into())));
+                }
+                if challenge.text != response {
+                    let wait = self.record_random_failure(id, scope, random_length, now);
+                    let msg = if wait > 0.0 {
+                        format!(
+                            "The text doesn't match. A new challenge is ready; try again in {}.",
+                            seconds_text(wait)
+                        )
+                    } else {
+                        "The text doesn't match. A new challenge has been generated.".into()
+                    };
+                    return UnlockStep::Done(wrap::<()>(Err(msg.into())));
+                }
+                let b = match self.block_mut(id) {
+                    Ok(b) => b,
+                    Err(e) => return UnlockStep::Done(wrap::<()>(Err(e))),
+                };
                 match scope {
                     UnlockScope::Session => {
                         b.rt.session_unlocked_until = now + SESSION_UNLOCK_GRACE;
@@ -1892,6 +2105,8 @@ impl Daemon {
                     }
                 }
                 self.challenges.remove(id);
+                self.random_backoff.remove(id);
+                self.challenge_requests.remove(id);
                 self.dirty = true;
                 UnlockStep::Done(Response::ok(()))
             }
@@ -2560,6 +2775,18 @@ impl Daemon {
     }
 }
 
+/// When a block currently on a manual or pomodoro break is scheduled to resume.
+fn break_resume_time(b: &Block, now: f64) -> Option<f64> {
+    let manual = b.paused(now).then_some(b.rt.pause_until);
+    let pomodoro = b
+        .pomodoro(now)
+        .and_then(|(on_break, left)| on_break.then_some(now + left));
+    match (manual, pomodoro) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Whether `set` contains `domain` or any parent domain of `domain`.
 fn set_matches_domain(set: &BTreeSet<String>, domain: &str) -> bool {
     let mut s = domain;
@@ -2689,6 +2916,24 @@ fn active_exit_cooldown(b: &Block, now: f64) -> f64 {
         b.rt.exit_cooldown_until
     } else {
         0.0
+    }
+}
+
+/// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.
+pub(crate) fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+/// Remove and return a non-empty password from requests that carry one,
+/// clearing the field to `None` even when it was `Some("")`.
+pub(crate) fn take_non_empty_password(req: &mut Request) -> Option<String> {
+    match req {
+        Request::CreateBlock { password, .. } | Request::UpdateBlock { password, .. } => {
+            password.take().filter(|p| !p.is_empty())
+        }
+        _ => None,
     }
 }
 

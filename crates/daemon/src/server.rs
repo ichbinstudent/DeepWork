@@ -11,7 +11,7 @@ use deepwork_core::protocol::{ErrorCode, MAX_IPC_FRAME, Request, Response};
 use serde::Deserialize;
 
 use crate::persist::Saver;
-use crate::state::{Daemon, UnlockStep};
+use crate::state::{Daemon, UnlockStep, encode_ok_wire, take_non_empty_password};
 
 /// An entry of `allowed_users` in config.json: a Unix user id, or on
 /// Windows a full SID ("S-1-5-21-...").
@@ -114,12 +114,6 @@ impl Drop for Slot {
 
 fn encode_wire(resp: &Response) -> Vec<u8> {
     let mut out = serde_json::to_vec(resp).unwrap_or_default();
-    out.push(b'\n');
-    out
-}
-
-fn encode_ok_wire<T: serde::Serialize>(v: T) -> Vec<u8> {
-    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
     out.push(b'\n');
     out
 }
@@ -261,63 +255,6 @@ fn dispatch_request(
     }
 
     let wire = match req {
-        Request::CreateBlock { config, password } => {
-            let prehashed = match password.filter(|p| !p.is_empty()) {
-                Some(p) => {
-                    if let Some(c) = caller
-                        && !limiter.check(c)
-                    {
-                        return encode_wire(&Response::err(
-                            "Too many password changes. Try again in a moment.",
-                        ));
-                    }
-                    Some(hash_password(&p))
-                }
-                None => None,
-            };
-            daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .handle_prehashed_to_wire(
-                    Request::CreateBlock {
-                        config,
-                        password: None,
-                    },
-                    prehashed,
-                    now,
-                )
-        }
-        Request::UpdateBlock {
-            id,
-            config,
-            password,
-        } => {
-            let prehashed = match password.filter(|p| !p.is_empty()) {
-                Some(p) => {
-                    if let Some(c) = caller
-                        && !limiter.check(c)
-                    {
-                        return encode_wire(&Response::err(
-                            "Too many password changes. Try again in a moment.",
-                        ));
-                    }
-                    Some(hash_password(&p))
-                }
-                None => None,
-            };
-            daemon
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .handle_prehashed_to_wire(
-                    Request::UpdateBlock {
-                        id,
-                        config,
-                        password: None,
-                    },
-                    prehashed,
-                    now,
-                )
-        }
         Request::Unlock {
             id,
             response,
@@ -341,10 +278,25 @@ fn dispatch_request(
             };
             encode_wire(&resp)
         }
-        other => daemon
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .handle_prehashed_to_wire(other, None, now),
+        mut other => {
+            let prehashed = match take_non_empty_password(&mut other) {
+                Some(p) => {
+                    if let Some(c) = caller
+                        && !limiter.check(c)
+                    {
+                        return encode_wire(&Response::err(
+                            "Too many password changes. Try again in a moment.",
+                        ));
+                    }
+                    Some(hash_password(&p))
+                }
+                None => None,
+            };
+            daemon
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle_prehashed_to_wire(other, prehashed, now)
+        }
     };
 
     if let Some(saver) = saver

@@ -370,6 +370,9 @@ impl Client {
     pub fn cancel_exit(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::CancelExit { id: id.into() })
     }
+    pub fn extend_exit(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::ExtendExit { id: id.into() })
+    }
     pub fn unlock_challenge(
         &self,
         id: &str,
