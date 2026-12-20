@@ -11,7 +11,9 @@ pub use focus::{
 };
 pub use format::{
     all_apps_but, all_websites_but, badge, block_summary, glib_escape, list_summary, live_line,
-    log_and_format_client_error, plural, short_duration, usage_quota_label,
+    log_and_format_client_error, log_and_format_export_dialog_error,
+    log_and_format_file_read_error, log_and_format_file_save_error,
+    log_and_format_json_serialize_error, plural, short_duration, usage_quota_label,
 };
 // Preserved as public `crate::util` exports even though current callers go through wrappers.
 #[allow(unused_imports)]

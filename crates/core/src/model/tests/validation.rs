@@ -808,3 +808,162 @@ fn usage_limit_validation_and_anti_weakening() {
     no_limit.usage_limit_minutes = 0;
     assert!(weakening_reasons(&no_limit, &old, false).is_empty());
 }
+
+#[test]
+fn linux_sandbox_allow_rule_syntax() {
+    assert_eq!(
+        parse_linux_allow_rule("/usr/bin/firefox"),
+        Some(LinuxAllowRule::Path("/usr/bin/firefox"))
+    );
+    assert_eq!(
+        parse_linux_allow_rule("flatpak:org.mozilla.firefox"),
+        Some(LinuxAllowRule::Flatpak("org.mozilla.firefox"))
+    );
+    assert_eq!(
+        parse_linux_allow_rule("flatpak:com.1password.1Password"),
+        Some(LinuxAllowRule::Flatpak("com.1password.1Password"))
+    );
+    assert_eq!(
+        parse_linux_allow_rule("snap:obsidian_obsidian"),
+        Some(LinuxAllowRule::Snap {
+            pkg: "obsidian",
+            app: "obsidian",
+        })
+    );
+    assert_eq!(
+        parse_linux_allow_rule("snap:libre-office_writer"),
+        Some(LinuxAllowRule::Snap {
+            pkg: "libre-office",
+            app: "writer",
+        })
+    );
+
+    for bad in [
+        "flatpak:",
+        "flatpak:firefox",
+        "flatpak:org.mozilla",
+        "flatpak:1org.mozilla.firefox",
+        "flatpak:org..firefox",
+        "flatpak:org.mozilla.firefox/extra",
+        "flatpak:../etc/passwd",
+        "flatpak:org.mozilla.firefox\n",
+        "snap:",
+        "snap:obsidian",
+        "snap:_obsidian",
+        "snap:obsidian_",
+        "snap:Obsidian_obsidian",
+        "snap:-obsidian_obsidian",
+        "snap:obsidian-_obsidian",
+        "snap:obs--idian_obsidian",
+        "snap:123_app",
+        "snap:obsidian_../evil",
+        "snap:obsidian_app/bin",
+        "firefox",
+        "cmd:flatpak:org.mozilla.firefox",
+    ] {
+        assert_eq!(parse_linux_allow_rule(bad), None, "should reject {bad:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_allow_only_accepts_typed_flatpak_and_snap_rules() {
+    assert_eq!(
+        normalize_app_rule("  flatpak:org.mozilla.firefox  ", AppMode::Allow).unwrap(),
+        "flatpak:org.mozilla.firefox"
+    );
+    assert_eq!(
+        normalize_app_rule("snap:obsidian_obsidian", AppMode::Allow).unwrap(),
+        "snap:obsidian_obsidian"
+    );
+    for bad in [
+        "flatpak:firefox",
+        "flatpak:../etc/passwd",
+        "snap:obsidian",
+        "snap:UPPER_app",
+        "org.mozilla.firefox",
+    ] {
+        assert!(
+            normalize_app_rule(bad, AppMode::Allow).is_err(),
+            "AppMode::Allow should reject {bad:?}"
+        );
+    }
+
+    // On-disk verification for canonical root-owned path still works via verify/resolve_linux_allow_rule.
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert!(verify_linux_allow_rule(root_bin_str).is_ok());
+    assert_eq!(resolve_linux_allow_rule("/bin/sh").unwrap(), root_bin_str);
+    assert!(verify_linux_allow_rule("flatpak:bad").is_err());
+    assert!(resolve_linux_allow_rule("snap:bad").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_flatpak_and_snap_trees_on_disk() {
+    use super::super::validation::{verify_flatpak_app_under, verify_snap_app_under};
+    use std::os::unix::fs::MetadataExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-sandbox-verify-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let uid = std::fs::metadata(&base).unwrap().uid();
+    let wrong_uid = uid.wrapping_add(1);
+
+    // 1. Valid system Flatpak layout under flatpak_root.
+    let fp_root = base.join("flatpak");
+    let commit = fp_root.join("app/org.mozilla.firefox/x86_64/stable/abcdef123456");
+    std::fs::create_dir_all(commit.join("files")).unwrap();
+    std::os::unix::fs::symlink(
+        "abcdef123456",
+        fp_root.join("app/org.mozilla.firefox/x86_64/stable/active"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "x86_64/stable",
+        fp_root.join("app/org.mozilla.firefox/current"),
+    )
+    .unwrap();
+
+    assert!(verify_flatpak_app_under(&fp_root, "org.mozilla.firefox", uid).is_ok());
+    // Wrong owner UID fails.
+    assert!(verify_flatpak_app_under(&fp_root, "org.mozilla.firefox", wrong_uid).is_err());
+    // Missing app fails.
+    assert!(verify_flatpak_app_under(&fp_root, "org.example.Missing", uid).is_err());
+    // Symlink escaping outside flatpak_root fails.
+    let outside = base.join("outside-app");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(fp_root.join("app/org.evil.Escape/current")).unwrap();
+    std::os::unix::fs::symlink(&outside, fp_root.join("app/org.evil.Escape/current/active"))
+        .unwrap();
+    assert!(verify_flatpak_app_under(&fp_root, "org.evil.Escape", uid).is_err());
+
+    // 2. Valid Snap layout under snap_root.
+    let snap_root = base.join("snap");
+    let rev = snap_root.join("obsidian/42");
+    std::fs::create_dir_all(rev.join("meta")).unwrap();
+    std::fs::write(
+        rev.join("meta/snap.yaml"),
+        "name: obsidian\nversion: 1.0\napps:\n  obsidian:\n    command: bin/obsidian\n  helper:\n    command: bin/helper\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("42", snap_root.join("obsidian/current")).unwrap();
+
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "obsidian", uid).is_ok());
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "helper", uid).is_ok());
+    // Undefined app in snap.yaml fails.
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "nonexistent", uid).is_err());
+    // Wrong owner UID fails.
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "obsidian", wrong_uid).is_err());
+    // Missing package fails.
+    assert!(verify_snap_app_under(&snap_root, "missing", "missing", uid).is_err());
+    // Symlink escaping outside snap package directory fails.
+    std::fs::create_dir_all(snap_root.join("evil")).unwrap();
+    std::os::unix::fs::symlink(&outside, snap_root.join("evil/current")).unwrap();
+    assert!(verify_snap_app_under(&snap_root, "evil", "evil", uid).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{LOCAL, drain, http_relay, pair, shared};
+use crate::webfilter::AllowlistRule;
 
 #[test]
 fn tls_refuses_ech_when_blocking_and_allows_non_ech() {
@@ -284,7 +285,15 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
     *shared.blocked.write().unwrap() = Arc::new(BlockedState {
         rules: WebRules {
             blocked: [DOH_HOSTS[0].to_string()].into(),
-            allowlists: vec![["docs.rs".to_string()].into()],
+            allowlists: vec![AllowlistRule {
+                id: "docs-only".into(),
+                domains: ["docs.rs".to_string()].into(),
+                meta: BlockMeta {
+                    block_name: "Docs Only".into(),
+                    unblock_at: Some(deepwork_core::now() + 1800.0),
+                    break_available: true,
+                },
+            }],
         },
         meta: HashMap::new(),
     });
@@ -412,5 +421,258 @@ fn metered_tls_and_http_observe_hosts_without_blocking_and_respect_inactivity_ti
         shared_time
             .active_metered_blocks_at(t1 + Duration::from_secs(5), USAGE_INACTIVITY_TIMEOUT)
             .contains("b-social")
+    );
+}
+
+#[test]
+fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
+    let meta_a = BlockMeta {
+        block_name: "Docs Session".into(),
+        unblock_at: Some(1_700_001_800.0),
+        break_available: true,
+    };
+    let meta_b = BlockMeta {
+        block_name: "Strict Study".into(),
+        unblock_at: Some(1_700_003_600.0),
+        break_available: false,
+    };
+    let meta_deny = BlockMeta {
+        block_name: "Social Ban".into(),
+        unblock_at: Some(1_700_000_900.0),
+        break_available: true,
+    };
+
+    let state = BlockedState {
+        rules: WebRules {
+            blocked: ["reddit.com".into()].into(),
+            allowlists: vec![
+                AllowlistRule {
+                    id: "b-strict".into(),
+                    domains: ["rust-lang.org".into()].into(),
+                    meta: meta_b.clone(),
+                },
+                AllowlistRule {
+                    id: "a-docs".into(),
+                    domains: ["docs.rs".into(), "rust-lang.org".into()].into(),
+                    meta: meta_a.clone(),
+                },
+            ],
+        },
+        meta: HashMap::from([("reddit.com".into(), meta_deny.clone())]),
+    };
+
+    // Permitted by every allowlist and not denied -> None.
+    assert_eq!(state.match_host("www.rust-lang.org"), None);
+
+    // Permitted by a-docs, excluded only by b-strict -> only b-strict metadata & key.
+    assert_eq!(
+        state.match_host("api.docs.rs"),
+        Some(HostMatch {
+            rule: "allowlist:b-strict".into(),
+            meta: Some(meta_b.clone()),
+        })
+    );
+
+    // Excluded by both allowlists -> merged metadata (longest unblock, conservative break)
+    // and sorted deterministic rule key regardless of allowlist vector order.
+    assert_eq!(
+        state.match_host("news.example"),
+        Some(HostMatch {
+            rule: "allowlist:a-docs,b-strict".into(),
+            meta: Some(BlockMeta {
+                block_name: "Strict Study".into(),
+                unblock_at: Some(1_700_003_600.0),
+                break_available: false,
+            }),
+        })
+    );
+
+    // Explicitly denied AND excluded by allowlists -> denylist metadata and key win.
+    assert_eq!(
+        state.match_host("old.reddit.com"),
+        Some(HostMatch {
+            rule: "reddit.com".into(),
+            meta: Some(meta_deny),
+        })
+    );
+}
+
+#[test]
+fn refusal_tracker_throttles_distinct_hosts_under_same_allowlist_rule_key() {
+    let mut tracker = RefusalTracker::new(REFUSAL_COOLDOWN);
+    let t0 = Instant::now();
+    let meta = BlockMeta {
+        block_name: "Allowlist Focus".into(),
+        unblock_at: Some(1_700_003_600.0),
+        break_available: true,
+    };
+
+    tracker.record_at(t0, "allowlist:focus-1", "cdn.example", Some(meta.clone()));
+    tracker.record_at(
+        t0 + Duration::from_secs(5),
+        "allowlist:focus-1",
+        "ads.other.example",
+        Some(meta.clone()),
+    );
+    tracker.record_at(
+        t0 + Duration::from_secs(29),
+        "allowlist:focus-1",
+        "tracker.third.example",
+        Some(meta.clone()),
+    );
+    let events = tracker.drain();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "cdn.example");
+    assert_eq!(events[0].meta.as_ref(), Some(&meta));
+
+    // After the 30-second cooldown, another host under the same allowlist emits again.
+    tracker.record_at(
+        t0 + Duration::from_secs(31),
+        "allowlist:focus-1",
+        "news.example",
+        Some(meta.clone()),
+    );
+    let events = tracker.drain();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "news.example");
+}
+
+#[test]
+fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_rule() {
+    use crate::webfilter::tests::client_hello;
+
+    let meta_a = BlockMeta {
+        block_name: "Docs Focus".into(),
+        unblock_at: Some(deepwork_core::now() + 1800.0),
+        break_available: true,
+    };
+    let meta_b = BlockMeta {
+        block_name: "Research Only".into(),
+        unblock_at: Some(deepwork_core::now() + 3600.0),
+        break_available: false,
+    };
+    let meta_deny = BlockMeta {
+        block_name: "Deny Social".into(),
+        unblock_at: Some(deepwork_core::now() + 900.0),
+        break_available: true,
+    };
+
+    let shared = Arc::new(Shared::with_cooldown(vec![], 8, REFUSAL_COOLDOWN));
+    *shared.blocked.write().unwrap() = Arc::new(BlockedState {
+        rules: WebRules {
+            blocked: ["reddit.com".into()].into(),
+            allowlists: vec![
+                AllowlistRule {
+                    id: "allow-a".into(),
+                    domains: ["docs.rs".into(), "example.org".into()].into(),
+                    meta: meta_a.clone(),
+                },
+                AllowlistRule {
+                    id: "allow-b".into(),
+                    domains: ["example.org".into()].into(),
+                    meta: meta_b.clone(),
+                },
+            ],
+        },
+        meta: HashMap::from([("reddit.com".into(), meta_deny.clone())]),
+    });
+
+    let http_dst = SocketAddr::new(LOCAL, 80);
+    let tls_dst = SocketAddr::new(LOCAL, 443);
+
+    // 1. HTTP request to docs.rs is excluded ONLY by allow-b -> block page & event show allow-b.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, http_dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: docs.rs\r\n\r\n")
+        .unwrap();
+    let resp = String::from_utf8(drain(&browser)).unwrap();
+    done.join().unwrap().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(resp.contains("docs.rs"));
+    assert!(resp.contains("Research Only"));
+    assert!(!resp.contains("Docs Focus"));
+    assert!(!resp.contains("break is available"));
+
+    let events = shared.drain_refusals();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "docs.rs");
+    assert_eq!(events[0].meta.as_ref(), Some(&meta_b));
+
+    // 2. Multiple distinct hosts excluded by BOTH allow-a and allow-b within 30s emit only ONE
+    //    SiteBlockEvent (merged metadata), while blocked_counts still records every hostname.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, tls_dst, &s));
+    (&browser)
+        .write_all(&client_hello("first.blocked.example"))
+        .unwrap();
+    assert!(drain(&browser).is_empty());
+    done.join().unwrap().unwrap();
+
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, http_dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: second.blocked.example\r\n\r\n")
+        .unwrap();
+    let resp2 = String::from_utf8(drain(&browser)).unwrap();
+    done.join().unwrap().unwrap();
+    assert!(resp2.contains("Research Only"));
+
+    // Keepalive subsequent HTTP request on an allowed connection to a third excluded host is also
+    // throttled under the same allowlist rule key.
+    let (browser, client) = pair();
+    let (upstream, server) = pair();
+    let ok = "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
+    let mut gate = HttpGate::default();
+    let mut out = vec![];
+    gate.feed(ok.as_bytes(), &*shared.blocked(), &mut out)
+        .unwrap();
+    (&upstream).write_all(&out).unwrap();
+    let s = shared.clone();
+    let hosts = gate.first_hosts().to_vec();
+    s.names.has_with("example.org", LOCAL, |_| vec![LOCAL]);
+    let relay_done =
+        std::thread::spawn(move || relay(client, upstream, Some(gate), LOCAL, hosts, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: third.blocked.example\r\n\r\n")
+        .unwrap();
+    assert_eq!(drain(&server), ok.as_bytes());
+    relay_done.join().unwrap();
+
+    let events = shared.drain_refusals();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "first.blocked.example");
+    assert_eq!(events[0].meta.as_ref(), Some(&meta_b));
+
+    // 3. Explicit denylist host matches denylist first (separate cooldown key and denylist meta).
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, http_dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: www.reddit.com\r\n\r\n")
+        .unwrap();
+    let deny_resp = String::from_utf8(drain(&browser)).unwrap();
+    done.join().unwrap().unwrap();
+    assert!(deny_resp.contains("Deny Social"));
+    assert!(deny_resp.contains("break is available in DeepWork"));
+
+    let events = shared.drain_refusals();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].host, "www.reddit.com");
+    assert_eq!(events[0].meta.as_ref(), Some(&meta_deny));
+
+    // Per-hostname daily statistics still recorded every blocked host.
+    assert_eq!(
+        shared.drain_blocked_counts(),
+        BTreeMap::from([
+            ("docs.rs".into(), 1),
+            ("first.blocked.example".into(), 1),
+            ("reddit.com".into(), 1),
+            ("second.blocked.example".into(), 1),
+            ("third.blocked.example".into(), 1),
+        ])
     );
 }

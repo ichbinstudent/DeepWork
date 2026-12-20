@@ -163,6 +163,7 @@ pub enum Request {
         #[serde(default)]
         import_stats: bool,
     },
+    DismissStateRecovery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +299,36 @@ pub struct Status {
     pub config_version: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub configs_omitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_recovery: Option<StateRecoveryStatus>,
+}
+
+/// Outcome of recovering missing or corrupted daemon state files at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateRecoveryOutcome {
+    /// Restored previous state from a `.bak` backup copy.
+    RestoredFromBackup,
+    /// No usable primary or backup file existed; started with empty state.
+    ResetToEmpty,
+    /// Unknown outcome from a newer daemon.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Notice reported in [`Status::state_recovery`] when the daemon recovered from
+/// missing or corrupted state files on startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateRecoveryStatus {
+    /// Whether state was restored from backup or reset to empty.
+    pub outcome: StateRecoveryOutcome,
+    /// Plain-language explanation of what happened.
+    pub reason: String,
+    /// Path to the preserved `.corrupt` file, if corruption was detected and saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrupt_path: Option<String>,
 }
 
 /// How thoroughly website allowlist mode is enforced on this platform.
@@ -595,5 +626,57 @@ mod tests {
         let json = serde_json::to_string(&original).unwrap();
         let parsed: Status = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn status_omits_absent_state_recovery_and_round_trips_present_notice() {
+        let clean = Status::default();
+        let clean_json = serde_json::to_string(&clean).unwrap();
+        assert!(
+            !clean_json.contains("state_recovery"),
+            "clean Status should omit state_recovery, got: {clean_json}"
+        );
+        let parsed_clean: Status = serde_json::from_str(&clean_json).unwrap();
+        assert_eq!(parsed_clean.state_recovery, None);
+
+        let recovered = Status {
+            version: "0.3.1".into(),
+            state_recovery: Some(StateRecoveryStatus {
+                outcome: StateRecoveryOutcome::RestoredFromBackup,
+                reason: "Saved state could not be read, so DeepWork restored the previous backup."
+                    .into(),
+                corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&recovered).unwrap();
+        assert!(json.contains("\"state_recovery\""));
+        assert!(json.contains("\"restored_from_backup\""));
+        assert!(json.contains("/var/lib/deepwork/state.json.corrupt"));
+        let parsed: Status = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, recovered);
+
+        // Without corrupt_path, the nested field is also omitted.
+        let reset = Status {
+            state_recovery: Some(StateRecoveryStatus {
+                outcome: StateRecoveryOutcome::ResetToEmpty,
+                reason: "Saved state was missing and its backup could not be read.".into(),
+                corrupt_path: None,
+            }),
+            ..Default::default()
+        };
+        let reset_json = serde_json::to_string(&reset).unwrap();
+        assert!(reset_json.contains("\"reset_to_empty\""));
+        assert!(!reset_json.contains("corrupt_path"));
+        let parsed_reset: Status = serde_json::from_str(&reset_json).unwrap();
+        assert_eq!(parsed_reset, reset);
+    }
+
+    #[test]
+    fn dismiss_state_recovery_request_serializes() {
+        let json = serde_json::to_string(&Request::DismissStateRecovery).unwrap();
+        assert_eq!(json, r#"{"cmd":"dismiss_state_recovery"}"#);
+        let parsed: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, Request::DismissStateRecovery));
     }
 }

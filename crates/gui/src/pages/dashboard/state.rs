@@ -7,7 +7,7 @@ use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
-use crate::util::{all_apps_but, all_websites_but, plural, short_duration};
+use crate::util::{all_apps_but, all_websites_but, plural, short_duration, usage_quota_label};
 use crate::widgets::ring::{RingColor, RingMode};
 
 /// Tracks the denominator for the hero break countdown ring without requiring
@@ -108,6 +108,9 @@ pub(crate) struct DashboardBlockKey {
     pub can_break: bool,
     pub on_cooldown: bool,
     pub protected: bool,
+    pub usage_metering: bool,
+    pub usage_exhausted: bool,
+    pub usage_label: Option<String>,
 }
 
 impl DashboardBlockKey {
@@ -123,6 +126,9 @@ impl DashboardBlockKey {
             can_break: b.allowance_left >= 60.0,
             on_cooldown: b.break_cooldown_until > now,
             protected: b.protected,
+            usage_metering: b.usage_metering,
+            usage_exhausted: b.usage_exhausted,
+            usage_label: usage_quota_label(b),
         }
     }
 
@@ -137,6 +143,9 @@ impl DashboardBlockKey {
             && self.can_break == (b.allowance_left >= 60.0)
             && self.on_cooldown == (b.break_cooldown_until > now)
             && self.protected == b.protected
+            && self.usage_metering == b.usage_metering
+            && self.usage_exhausted == b.usage_exhausted
+            && self.usage_label == usage_quota_label(b)
     }
 }
 
@@ -522,4 +531,49 @@ fn derive_idle_hero(
         },
         announcement: HeroAnnouncement::Idle { hero_message },
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickStartTarget {
+    pub block_id: String,
+    pub duration_minutes: u32,
+    pub label: String,
+}
+
+pub(crate) fn format_quick_start_duration(minutes: u32) -> String {
+    let days = minutes / (24 * 60);
+    let hours = (minutes % (24 * 60)) / 60;
+    let mins = minutes % 60;
+    match (days, hours, mins) {
+        (d, 0, _) if d > 0 => format!("{d}d"),
+        (d, h, _) if d > 0 => format!("{d}d {h}h"),
+        (0, h, 0) if h > 0 => format!("{h}h"),
+        (0, h, m) if h > 0 => format!("{h}h {m}m"),
+        _ => format!("{mins}m"),
+    }
+}
+
+/// Select the hero quick-start block when idle (not frozen and no blocks running).
+///
+/// Prefers `last_block_id` if that block still exists and is idle, falling back
+/// to the first idle block otherwise.
+pub(crate) fn select_quick_start_target(
+    frozen: bool,
+    active: &[&BlockStatus],
+    idle: &[&BlockStatus],
+    last_block_id: Option<&str>,
+    duration_minutes: u32,
+) -> Option<QuickStartTarget> {
+    if frozen || !active.is_empty() {
+        return None;
+    }
+    let block = last_block_id
+        .and_then(|id| idle.iter().copied().find(|b| b.id == id))
+        .or_else(|| idle.first().copied())?;
+    let dur = format_quick_start_duration(duration_minutes);
+    Some(QuickStartTarget {
+        block_id: block.id.clone(),
+        duration_minutes,
+        label: format!("Start {} · {dur}", block.config.name),
+    })
 }

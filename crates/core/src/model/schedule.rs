@@ -27,6 +27,45 @@ pub fn schedule_minutes(ranges: &[[u32; 2]]) -> BTreeSet<u32> {
     ranges.iter().flat_map(|r| r[0]..r[1]).collect()
 }
 
+/// Build weekly `[start, end)` minute ranges for `days` (`0` = Monday .. `6` = Sunday).
+///
+/// When `end_min < start_min`, each selected day splits into an evening segment
+/// `[day * 1440 + start_min, (day + 1) * 1440]` and a next-day morning segment
+/// `[next_day * 1440, next_day * 1440 + end_min]`, wrapping Sunday (`6`) to
+/// Monday (`0`). Equal start and end times are rejected.
+pub fn split_schedule_ranges(
+    days: &[usize],
+    start_min: u32,
+    end_min: u32,
+) -> Result<Vec<[u32; 2]>, String> {
+    if days.is_empty() {
+        return Err("Select at least one day".into());
+    }
+    if start_min >= 1440 || end_min > 1440 {
+        return Err("Choose valid start and end times".into());
+    }
+    if end_min == start_min {
+        return Err("Start and end times must be different".into());
+    }
+    let mut out = Vec::new();
+    for &d in days {
+        if d >= 7 {
+            continue;
+        }
+        let base = d as u32 * 1440;
+        if end_min > start_min {
+            out.push([base + start_min, base + end_min]);
+        } else {
+            out.push([base + start_min, base + 1440]);
+            if end_min > 0 {
+                let next_base = ((d + 1) % 7) as u32 * 1440;
+                out.push([next_base, next_base + end_min]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The system's time zone, as it is now.
 pub fn system_zone() -> TimeZone {
     TimeZone::system()

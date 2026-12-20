@@ -438,10 +438,9 @@ fn main() -> glib::ExitCode {
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
             gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
             gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
-            gapp.set_accels_for_action("win.nav-blocks", &["<Control>2"]);
-            gapp.set_accels_for_action("win.nav-freeze", &["<Control>3"]);
-            gapp.set_accels_for_action("win.nav-stats", &["<Control>4"]);
-            gapp.set_accels_for_action("win.nav-settings", &["<Control>5"]);
+            gapp.set_accels_for_action("win.nav-freeze", &["<Control>2"]);
+            gapp.set_accels_for_action("win.nav-stats", &["<Control>3"]);
+            gapp.set_accels_for_action("win.nav-settings", &["<Control>4"]);
 
             let store = app.store.clone();
             store.refresh();

@@ -149,6 +149,43 @@ pub fn stat_tile_with_subtitle(label: &str, subtitle: &str) -> (gtk::Box, gtk::L
     stat_tile_impl(label, Some(subtitle))
 }
 
+/// Build a statistics summary tile with a dynamic subtitle label whose text and
+/// visibility can be updated via [`set_stat_tile_subtitle`] while keeping
+/// `AccessibleRelation::DescribedBy` in sync.
+pub fn stat_tile_with_dynamic_subtitle(label: &str) -> (gtk::Box, gtk::Label, gtk::Label) {
+    let (container, value) = stat_tile_impl(label, Some(""));
+    let subtitle = container
+        .last_child()
+        .and_downcast::<gtk::Label>()
+        .expect("stat tile subtitle child");
+    set_stat_tile_subtitle(&container, &value, &subtitle, None);
+    (container, value, subtitle)
+}
+
+/// Update a dynamic statistics tile subtitle and its `DescribedBy` accessibility
+/// relations. Passing `None` hides the subtitle and clears `DescribedBy`.
+pub fn set_stat_tile_subtitle(
+    container: &gtk::Box,
+    value: &gtk::Label,
+    subtitle: &gtk::Label,
+    text: Option<&str>,
+) {
+    match text {
+        Some(text) if !text.is_empty() => {
+            subtitle.set_label(text);
+            subtitle.set_visible(true);
+            set_described_by(container, &[subtitle.upcast_ref()]);
+            set_described_by(value, &[subtitle.upcast_ref()]);
+        }
+        _ => {
+            subtitle.set_label("");
+            subtitle.set_visible(false);
+            container.reset_relation(gtk::AccessibleRelation::DescribedBy);
+            value.reset_relation(gtk::AccessibleRelation::DescribedBy);
+        }
+    }
+}
+
 fn stat_tile_impl(label: &str, subtitle: Option<&str>) -> (gtk::Box, gtk::Label) {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)

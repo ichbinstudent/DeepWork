@@ -66,6 +66,12 @@ enum Kind {
     Http,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct HostMatch {
+    rule: String,
+    meta: Option<BlockMeta>,
+}
+
 #[derive(Default)]
 struct BlockedState {
     rules: WebRules,
@@ -77,9 +83,33 @@ impl BlockedState {
         self.rules.is_active()
     }
 
-    fn match_host(&self, host: &str) -> Option<(&str, Option<&BlockMeta>)> {
-        let rule = matched_domain(host, &self.rules.blocked)?;
-        Some((rule, self.meta.get(rule)))
+    fn match_host(&self, host: &str) -> Option<HostMatch> {
+        if let Some(rule) = matched_domain(host, &self.rules.blocked) {
+            return Some(HostMatch {
+                rule: rule.to_string(),
+                meta: self.meta.get(rule).cloned(),
+            });
+        }
+        let mut excluding_ids: Vec<&str> = Vec::new();
+        let mut merged_meta: Option<BlockMeta> = None;
+        for allow in &self.rules.allowlists {
+            if matched_domain(host, &allow.domains).is_none() {
+                excluding_ids.push(allow.id.as_str());
+                match &mut merged_meta {
+                    Some(existing) => existing.merge(&allow.meta),
+                    None => merged_meta = Some(allow.meta.clone()),
+                }
+            }
+        }
+        if excluding_ids.is_empty() {
+            return None;
+        }
+        excluding_ids.sort_unstable();
+        excluding_ids.dedup();
+        Some(HostMatch {
+            rule: format!("allowlist:{}", excluding_ids.join(",")),
+            meta: merged_meta,
+        })
     }
 }
 
@@ -673,10 +703,11 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) 
             };
             if blocked.rules.is_blocked(&host) {
                 shared.record_blocked_host(&host, &blocked.rules);
-                let matched = blocked.match_host(&host);
-                let meta = matched.and_then(|(_, m)| m.cloned());
-                let rule = matched.map_or(host.as_str(), |(r, _)| r);
-                shared.record_refusal(&host, rule, meta);
+                let (rule, meta) = match blocked.match_host(&host) {
+                    Some(m) => (m.rule, m.meta),
+                    None => (host.clone(), None),
+                };
+                shared.record_refusal(&host, &rule, meta);
                 refuse(&client, shared, None);
                 return Ok(());
             }
@@ -705,11 +736,12 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) 
                     Ok(()) => {}
                     Err(Stop::Blocked(host)) => {
                         shared.record_blocked_host(&host, &route.blocked.rules);
-                        let matched = route.blocked.match_host(&host);
-                        let meta = matched.and_then(|(_, m)| m);
-                        let rule = matched.map_or(host.as_str(), |(r, _)| r);
-                        shared.record_refusal(&host, rule, meta.cloned());
-                        refuse(&client, shared, Some((&host, meta)));
+                        let (rule, meta) = match route.blocked.match_host(&host) {
+                            Some(m) => (m.rule, m.meta),
+                            None => (host.clone(), None),
+                        };
+                        shared.record_refusal(&host, &rule, meta.clone());
+                        refuse(&client, shared, Some((&host, meta.as_ref())));
                         return Ok(());
                     }
                     Err(Stop::Invalid) => {
@@ -848,10 +880,11 @@ fn pump_http(
             if let Stop::Blocked(host) = stop {
                 shared.record_blocked_host(&host, &blocked.rules);
                 shared.refused.fetch_add(1, Ordering::Relaxed);
-                let matched = blocked.match_host(&host);
-                let meta = matched.and_then(|(_, m)| m.cloned());
-                let rule = matched.map_or(host.as_str(), |(r, _)| r);
-                shared.record_refusal(&host, rule, meta);
+                let (rule, meta) = match blocked.match_host(&host) {
+                    Some(m) => (m.rule, m.meta),
+                    None => (host.clone(), None),
+                };
+                shared.record_refusal(&host, &rule, meta);
             }
             return Err(io::ErrorKind::PermissionDenied.into());
         }

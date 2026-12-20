@@ -13,12 +13,37 @@ use deepwork_core::{format_duration, format_time};
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 
-/// Active block metadata associated with a blocked domain.
+/// Active block metadata associated with a blocked domain or allowlist rule.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockMeta {
     pub block_name: String,
     pub unblock_at: Option<f64>,
     pub break_available: bool,
+}
+
+impl BlockMeta {
+    /// Merge `other` into `self` using longest-unblock-wins for owner attribution
+    /// and conservative `break_available` (`&&`).
+    pub fn merge(&mut self, other: &BlockMeta) {
+        let replace_owner = match (self.unblock_at, other.unblock_at) {
+            (Some(a), Some(b)) => b > a,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if replace_owner {
+            self.block_name = other.block_name.clone();
+            self.unblock_at = other.unblock_at;
+        }
+        self.break_available &= other.break_available;
+    }
+}
+
+/// An active website allowlist rule paired with its block identifier and metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AllowlistRule {
+    pub id: String,
+    pub domains: HashSet<String>,
+    pub meta: BlockMeta,
 }
 
 /// A throttled blocked-site refusal recorded by the web filter.
@@ -30,10 +55,10 @@ pub struct SiteBlockEvent {
 
 /// Active website filtering rules: a deny set plus zero or more allowlists
 /// (all of which must permit a host when non-empty).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct WebRules {
     pub blocked: HashSet<String>,
-    pub allowlists: Vec<HashSet<String>>,
+    pub allowlists: Vec<AllowlistRule>,
 }
 
 impl WebRules {
@@ -70,14 +95,14 @@ pub fn is_blocked(host: &str, blocked: &HashSet<String>) -> bool {
 pub fn is_blocked_with(
     host: &str,
     blocked: &HashSet<String>,
-    allowlists: &[HashSet<String>],
+    allowlists: &[AllowlistRule],
 ) -> bool {
     if matched_domain(host, blocked).is_some() {
         return true;
     }
     allowlists
         .iter()
-        .any(|allowed| matched_domain(host, allowed).is_none())
+        .any(|allowed| matched_domain(host, &allowed.domains).is_none())
 }
 
 // ----------------------------------------------------------------------------- TLS

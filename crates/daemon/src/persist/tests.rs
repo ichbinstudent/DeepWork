@@ -20,7 +20,9 @@ fn loads_state_from_earlier_releases() {
         fs::copy(dir.join(name), &path).unwrap();
         path
     };
-    let v010 = load(&copy("state-0.1.0.json")).unwrap();
+    let loaded = load(&copy("state-0.1.0.json")).unwrap();
+    assert!(loaded.recovery.is_none());
+    let v010 = loaded.persisted;
     assert_eq!(v010.blocks.len(), 2);
     let social = v010
         .blocks
@@ -37,10 +39,20 @@ fn loads_state_from_earlier_releases() {
 fn corrupt_state_falls_back_to_the_backup() {
     let path = temp("corrupt");
     fs::write(&path, r#"{"blocks": [], "frozen_until": 5.0}"#).unwrap();
-    assert_eq!(load(&path).unwrap().frozen_until, 5.0); // also makes the backup
+    let clean = load(&path).unwrap();
+    assert_eq!(clean.persisted.frozen_until, 5.0); // also makes the backup
+    assert!(clean.recovery.is_none());
     fs::write(&path, "{ broken").unwrap();
-    assert_eq!(load(&path).unwrap().frozen_until, 5.0);
-    assert!(path.with_extension("json.corrupt").exists());
+    let recovered = load(&path).unwrap();
+    assert_eq!(recovered.persisted.frozen_until, 5.0);
+    let corrupt_file = path.with_extension("json.corrupt");
+    assert!(corrupt_file.exists());
+    let notice = recovered.recovery.expect("expected recovery notice");
+    assert_eq!(notice.outcome, StateRecoveryOutcome::RestoredFromBackup);
+    assert_eq!(
+        notice.corrupt_path.as_deref(),
+        Some(corrupt_file.to_string_lossy().as_ref())
+    );
 }
 
 #[test]
@@ -77,7 +89,7 @@ fn refuses_state_from_a_newer_release() {
     fs::write(&path, format!(r#"{{"format": {}}}"#, STATE_FORMAT + 1)).unwrap();
     assert!(load(&path).unwrap_err().contains("newer version"));
     assert_eq!(fs::read(backup(&path)).unwrap(), known_good);
-    assert!(load(&temp("missing")).unwrap().blocks.is_empty());
+    assert!(load(&temp("missing")).unwrap().persisted.blocks.is_empty());
 }
 
 #[test]
@@ -119,7 +131,7 @@ fn failed_save_stays_pending_and_retries_with_latest_state() {
     fs::create_dir(&parent).unwrap();
     save_if_needed(&path, &daemon, &mut last_save).unwrap();
     assert!(!daemon.read().unwrap().runtime_dirty);
-    assert_eq!(load(&path).unwrap().frozen_until, 10.0);
+    assert_eq!(load(&path).unwrap().persisted.frozen_until, 10.0);
 }
 
 #[test]
@@ -203,7 +215,7 @@ fn background_saver_persists_retries_and_flushes() {
     saver.flush(&daemon);
     assert!(!daemon.read().unwrap().runtime_dirty);
     assert!(!daemon.read().unwrap().stats_dirty);
-    assert_eq!(load(&path).unwrap().frozen_until, 99.0);
+    assert_eq!(load(&path).unwrap().persisted.frozen_until, 99.0);
 }
 
 #[test]
@@ -274,7 +286,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
     saver.save_sync(&d1_lock).unwrap();
 
     // Verify persisted baseline fields are written.
-    let loaded = load(&path).unwrap();
+    let loaded = load(&path).unwrap().persisted;
     assert_eq!(loaded.last_wall, Some(t_save));
     assert_eq!(loaded.last_boot_id.as_deref(), Some("boot-42"));
     assert!(loaded.last_zone.is_some());
@@ -317,8 +329,9 @@ fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
     let rt_file = runtime_path(&path);
     // All state files absent -> fresh default state.
     let fresh = load(&path).unwrap();
-    assert!(fresh.blocks.is_empty());
-    assert_eq!(fresh.frozen_until, 0.0);
+    assert!(fresh.recovery.is_none());
+    assert!(fresh.persisted.blocks.is_empty());
+    assert_eq!(fresh.persisted.frozen_until, 0.0);
 
     // Commit runtime state via Saver::save_sync, which writes runtime.json and runtime.json.bak.
     let mut d = Daemon::new(
@@ -337,7 +350,11 @@ fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
     // Delete primary runtime.json; load must recover from runtime.json.bak.
     fs::remove_file(&rt_file).unwrap();
     let recovered = load(&path).unwrap();
-    assert_eq!(recovered.frozen_until, 123.0);
+    assert_eq!(recovered.persisted.frozen_until, 123.0);
+    assert_eq!(
+        recovered.recovery.as_ref().map(|r| r.outcome),
+        Some(StateRecoveryOutcome::RestoredFromBackup)
+    );
     assert!(
         rt_file.exists(),
         "primary runtime.json restored from backup"
@@ -359,7 +376,7 @@ fn rolling_backup_updates_on_every_commit_and_recovers_latest_on_corruption() {
     let saver = Saver::new(path.clone(), daemon.clone());
 
     saver.save_sync(&daemon).unwrap();
-    assert_eq!(load(&path).unwrap().frozen_until, 10.0);
+    assert_eq!(load(&path).unwrap().persisted.frozen_until, 10.0);
 
     // Runtime mutation committed synchronously must also advance runtime.json.bak.
     {
@@ -372,7 +389,7 @@ fn rolling_backup_updates_on_every_commit_and_recovers_latest_on_corruption() {
     // Corrupt primary runtime.json -> must recover latest committed value (77.0).
     fs::write(&rt_file, "{ corrupt json").unwrap();
     let recovered = load(&path).unwrap();
-    assert_eq!(recovered.frozen_until, 77.0);
+    assert_eq!(recovered.persisted.frozen_until, 77.0);
     assert!(rt_file.with_extension("json.corrupt").exists());
 }
 
@@ -397,7 +414,7 @@ fn save_sync_reports_error_and_keeps_dirty_when_write_fails() {
     fs::create_dir(&parent).unwrap();
     saver.save_sync(&daemon).unwrap();
     assert!(!daemon.read().unwrap().runtime_dirty);
-    assert_eq!(load(&path).unwrap().frozen_until, 55.0);
+    assert_eq!(load(&path).unwrap().persisted.frozen_until, 55.0);
 }
 
 #[test]
@@ -556,7 +573,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
         );
     }
 
-    let loaded = load(&path).unwrap();
+    let loaded = load(&path).unwrap().persisted;
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.websites.len(), 2);
     assert!(loaded.frozen_until > now);
@@ -604,29 +621,45 @@ fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format()
     // Corrupt config.json -> recovers from config.json.bak and writes config.json.corrupt.
     fs::write(&cfg_file, "{ corrupt config").unwrap();
     let recovered = load(&path).unwrap();
-    assert_eq!(recovered.blocks.len(), 1);
-    assert_eq!(recovered.blocks[0].config.name, "Deep");
-    assert!(recovered.blocks[0].rt.session_until > now);
+    assert_eq!(recovered.persisted.blocks.len(), 1);
+    assert_eq!(recovered.persisted.blocks[0].config.name, "Deep");
+    assert!(recovered.persisted.blocks[0].rt.session_until > now);
     assert!(cfg_file.with_extension("json.corrupt").exists());
+    assert_eq!(
+        recovered.recovery.as_ref().map(|r| r.outcome),
+        Some(StateRecoveryOutcome::RestoredFromBackup)
+    );
 
     // Missing config.json -> recovers from config.json.bak and restores config.json.
     fs::remove_file(&cfg_file).unwrap();
     let recovered = load(&path).unwrap();
-    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.persisted.blocks.len(), 1);
     assert!(cfg_file.exists());
+    assert_eq!(
+        recovered.recovery.as_ref().map(|r| r.outcome),
+        Some(StateRecoveryOutcome::RestoredFromBackup)
+    );
 
     // Corrupt runtime.json -> recovers from runtime.json.bak and writes runtime.json.corrupt.
     fs::write(&rt_file, "{ corrupt runtime").unwrap();
     let recovered = load(&path).unwrap();
-    assert_eq!(recovered.blocks.len(), 1);
-    assert!(recovered.blocks[0].rt.session_until > now);
+    assert_eq!(recovered.persisted.blocks.len(), 1);
+    assert!(recovered.persisted.blocks[0].rt.session_until > now);
     assert!(rt_file.with_extension("json.corrupt").exists());
+    assert_eq!(
+        recovered.recovery.as_ref().map(|r| r.outcome),
+        Some(StateRecoveryOutcome::RestoredFromBackup)
+    );
 
     // Missing runtime.json -> recovers from runtime.json.bak and restores runtime.json.
     fs::remove_file(&rt_file).unwrap();
     let recovered = load(&path).unwrap();
-    assert!(recovered.blocks[0].rt.session_until > now);
+    assert!(recovered.persisted.blocks[0].rt.session_until > now);
     assert!(rt_file.exists());
+    assert_eq!(
+        recovered.recovery.as_ref().map(|r| r.outcome),
+        Some(StateRecoveryOutcome::RestoredFromBackup)
+    );
 
     // Newer STATE_FORMAT in config.json is refused without overwriting config.json.bak.
     fs::write(&cfg_file, format!(r#"{{"format": {}}}"#, STATE_FORMAT + 1)).unwrap();
@@ -722,7 +755,7 @@ fn reconciles_orphan_runtime_and_missing_runtime_entries_on_load() {
     fs::write(&cfg_file, serde_json::to_vec(&cfg).unwrap()).unwrap();
     fs::write(&rt_file, serde_json::to_vec(&rt).unwrap()).unwrap();
 
-    let loaded = load(&path).unwrap();
+    let loaded = load(&path).unwrap().persisted;
     assert_eq!(loaded.blocks.len(), 2);
     assert_eq!(loaded.blocks[0].id, "b1");
     assert_eq!(loaded.blocks[0].rt.session_until, 500.0);
@@ -737,7 +770,7 @@ fn partial_migration_from_legacy_state_preserves_both_halves() {
     let path = temp("partial-migration");
     fs::copy(dir.join("state-0.1.0.json"), &path).unwrap();
 
-    let loaded = load(&path).unwrap();
+    let loaded = load(&path).unwrap().persisted;
     assert_eq!(loaded.blocks.len(), 2);
 
     // Perform a runtime-only mutation (Freeze) and commit: only runtime.json is written.
@@ -759,7 +792,7 @@ fn partial_migration_from_legacy_state_preserves_both_halves() {
     assert!(runtime_path(&path).exists());
 
     // Reloading must preserve both the legacy blocks from state.json and the new freeze from runtime.json.
-    let reloaded = load(&path).unwrap();
+    let reloaded = load(&path).unwrap().persisted;
     assert_eq!(reloaded.blocks.len(), 2);
     assert!(reloaded.frozen_until > 1_800_000_000.0);
 }
@@ -942,4 +975,82 @@ fn config_write_failure_prevents_runtime_write_ahead_of_config() {
     let st = daemon.read().unwrap();
     assert!(st.config_dirty);
     assert!(st.runtime_dirty);
+}
+
+#[test]
+fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_clean() {
+    // Clean load with no files -> None.
+    let fresh = load(&temp("rec-fresh")).unwrap();
+    assert!(fresh.recovery.is_none());
+
+    // Clean load with valid primary -> None.
+    let clean_path = temp("rec-clean");
+    fs::write(&clean_path, r#"{"blocks": [], "frozen_until": 4.0}"#).unwrap();
+    let clean = load(&clean_path).unwrap();
+    assert_eq!(clean.persisted.frozen_until, 4.0);
+    assert!(clean.recovery.is_none());
+
+    // Branch 1: Missing primary, valid backup -> RestoredFromBackup, no corrupt_path.
+    let missing_valid = temp("rec-missing-valid");
+    fs::write(
+        backup(&missing_valid),
+        r#"{"blocks": [], "frozen_until": 11.0}"#,
+    )
+    .unwrap();
+    let b1 = load(&missing_valid).unwrap();
+    assert_eq!(b1.persisted.frozen_until, 11.0);
+    let r1 = b1.recovery.expect("missing primary + valid backup notice");
+    assert_eq!(r1.outcome, StateRecoveryOutcome::RestoredFromBackup);
+    assert!(r1.corrupt_path.is_none());
+    assert!(!r1.reason.contains("serde"));
+
+    // Branch 2: Missing primary, corrupt backup -> ResetToEmpty, no corrupt_path.
+    let missing_corrupt = temp("rec-missing-corrupt");
+    fs::write(backup(&missing_corrupt), "{ not json").unwrap();
+    let b2 = load(&missing_corrupt).unwrap();
+    assert!(b2.persisted.blocks.is_empty());
+    let r2 = b2
+        .recovery
+        .expect("missing primary + corrupt backup notice");
+    assert_eq!(r2.outcome, StateRecoveryOutcome::ResetToEmpty);
+    assert!(r2.corrupt_path.is_none());
+    assert!(!r2.reason.contains("serde"));
+
+    // Branch 3: Corrupt primary, valid backup -> RestoredFromBackup, corrupt_path preserved.
+    let corrupt_valid = temp("rec-corrupt-valid");
+    fs::write(&corrupt_valid, "{ broken primary").unwrap();
+    fs::write(
+        backup(&corrupt_valid),
+        r#"{"blocks": [], "frozen_until": 22.0}"#,
+    )
+    .unwrap();
+    let b3 = load(&corrupt_valid).unwrap();
+    assert_eq!(b3.persisted.frozen_until, 22.0);
+    let expected_corrupt_3 = corrupt_valid.with_extension("json.corrupt");
+    assert!(expected_corrupt_3.exists());
+    let r3 = b3.recovery.expect("corrupt primary + valid backup notice");
+    assert_eq!(r3.outcome, StateRecoveryOutcome::RestoredFromBackup);
+    assert_eq!(
+        r3.corrupt_path.as_deref(),
+        Some(expected_corrupt_3.to_string_lossy().as_ref())
+    );
+    assert!(!r3.reason.contains("serde"));
+
+    // Branch 4: Corrupt primary, unusable backup -> ResetToEmpty, corrupt_path preserved.
+    let corrupt_unusable = temp("rec-corrupt-unusable");
+    fs::write(&corrupt_unusable, "{ broken primary").unwrap();
+    fs::write(backup(&corrupt_unusable), "{ broken backup").unwrap();
+    let b4 = load(&corrupt_unusable).unwrap();
+    assert!(b4.persisted.blocks.is_empty());
+    let expected_corrupt_4 = corrupt_unusable.with_extension("json.corrupt");
+    assert!(expected_corrupt_4.exists());
+    let r4 = b4
+        .recovery
+        .expect("corrupt primary + unusable backup notice");
+    assert_eq!(r4.outcome, StateRecoveryOutcome::ResetToEmpty);
+    assert_eq!(
+        r4.corrupt_path.as_deref(),
+        Some(expected_corrupt_4.to_string_lossy().as_ref())
+    );
+    assert!(!r4.reason.contains("serde"));
 }

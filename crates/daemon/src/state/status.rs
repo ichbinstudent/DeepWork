@@ -4,7 +4,9 @@ use deepwork_core::model::{
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
-use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus};
+use deepwork_core::protocol::{
+    BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus, StateRecoveryStatus,
+};
 use serde::Serialize;
 
 use super::Daemon;
@@ -119,6 +121,7 @@ impl Daemon {
             capabilities: &self.caps,
             config_version: self.config_version,
             configs_omitted: omit_configs,
+            state_recovery: self.state_recovery.as_ref(),
         }
     }
 }
@@ -194,6 +197,8 @@ pub(super) struct StatusWire<'a> {
     config_version: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     configs_omitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_recovery: Option<&'a StateRecoveryStatus>,
 }
 
 #[cfg(test)]
@@ -279,6 +284,7 @@ impl From<StatusWire<'_>> for Status {
             capabilities,
             config_version,
             configs_omitted,
+            state_recovery,
         } = wire;
         Self {
             version: version.into(),
@@ -292,6 +298,7 @@ impl From<StatusWire<'_>> for Status {
             capabilities: capabilities.clone(),
             config_version,
             configs_omitted,
+            state_recovery: state_recovery.cloned(),
         }
     }
 }

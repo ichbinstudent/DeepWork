@@ -30,10 +30,9 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
             let ctx = ed.ctx.clone();
             let source = ed.draft.borrow().original.clone();
             ed.ctx.confirm_discard_editor(Rc::new(move || {
-                let return_page = ctx.take_editor_return_page();
                 let return_target = ctx.take_editor_return_target();
                 ctx.blocks_nav.pop();
-                open_duplicate_with_return(&ctx, &source, return_page, return_target);
+                open_duplicate_with_return(&ctx, &source, return_target);
             }));
         });
     }
@@ -163,6 +162,7 @@ pub(super) fn build_editor_page(
         page.connect_hidden(move |_| {
             if let Some(ed) = ed_cancel.upgrade() {
                 ed.cancel_import();
+                ed.cancel_search_announcements();
             }
         });
     }
@@ -171,6 +171,7 @@ pub(super) fn build_editor_page(
         page.connect_destroy(move |_| {
             if let Some(ed) = ed_cancel.upgrade() {
                 ed.cancel_import();
+                ed.cancel_search_announcements();
             }
         });
     }
@@ -213,7 +214,9 @@ fn wire_discard_guard(
                 if r == "discard" {
                     on_discard();
                 } else {
-                    ed2.ctx.go("blocks");
+                    if ed2.ctx.current_page() != "focus" {
+                        ed2.ctx.go("focus");
+                    }
                     if let Some(prev) = &prev_focus
                         && prev.is_visible()
                         && prev.is_sensitive()

@@ -47,6 +47,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         capabilities: Capabilities::all("Linux"),
         config_version,
         configs_omitted: false,
+        state_recovery: None,
     }
 }
 
@@ -128,17 +129,18 @@ fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<
 }
 
 #[test]
-fn editor_returns_to_originating_page_and_preserves_across_unlock() {
+fn editor_pushes_onto_focus_without_switching_sidebar_page() {
     run_on_gtk_thread(|| {
         let idle = make_block("blk-idle", "Social", false, false);
         let locked = make_block("blk-locked", "Deep Focus", true, true);
         let unlocked = make_block("blk-locked", "Deep Focus", true, false);
         let (_app, _store, ctx) = build_test_ctx(vec![idle.clone(), locked.clone()]);
 
-        // 1. Opening editor from Focus and popping returns to Focus.
+        // 1. Opening editor from Focus pushes onto Focus navigation view without changing page.
         assert_eq!(ctx.current_page(), "focus");
+        assert!(find_stack_page(ctx.window.upcast_ref(), "blocks").is_none());
         crate::editor::open(&ctx, None);
-        assert_eq!(ctx.current_page(), "blocks");
+        assert_eq!(ctx.current_page(), "focus");
         assert_ne!(
             ctx.blocks_nav
                 .visible_page()
@@ -148,29 +150,34 @@ fn editor_returns_to_originating_page_and_preserves_across_unlock() {
         );
         assert!(ctx.blocks_nav.pop());
         assert_eq!(ctx.current_page(), "focus");
+        assert_eq!(
+            ctx.blocks_nav
+                .visible_page()
+                .and_then(|p| p.tag())
+                .as_deref(),
+            Some("list")
+        );
 
-        // 2. Opening editor from Blocks and popping stays on Blocks.
-        ctx.go("blocks");
-        assert_eq!(ctx.current_page(), "blocks");
+        // 2. Opening editor for an existing block from Focus stays on Focus.
         crate::editor::open(&ctx, Some(&idle));
-        assert_eq!(ctx.current_page(), "blocks");
+        assert_eq!(ctx.current_page(), "focus");
         assert!(ctx.blocks_nav.pop());
-        assert_eq!(ctx.current_page(), "blocks");
+        assert_eq!(ctx.current_page(), "focus");
 
-        // 3. Unlock-and-reopen from Focus keeps Focus as the return page.
-        ctx.go("focus");
+        // 3. Unlock-and-reopen keeps Focus as the active page.
         crate::editor::open(&ctx, Some(&locked));
-        assert_eq!(ctx.current_page(), "blocks");
-
-        let return_page = ctx.take_editor_return_page();
-        assert_eq!(return_page.as_deref(), Some("focus"));
+        assert_eq!(ctx.current_page(), "focus");
         assert!(ctx.blocks_nav.pop());
-        // Popping for reopen did not prematurely jump back to Focus.
-        assert_eq!(ctx.current_page(), "blocks");
-        crate::editor::open_with_return(&ctx, Some(&unlocked), return_page);
-        assert_eq!(ctx.current_page(), "blocks");
+        crate::editor::open(&ctx, Some(&unlocked));
+        assert_eq!(ctx.current_page(), "focus");
+        assert!(ctx.blocks_nav.pop());
+        assert_eq!(ctx.current_page(), "focus");
 
-        // Closing the reopened editor returns to Focus.
+        // 4. Opening editor from another sidebar page (e.g. Ctrl+N on stats) switches to Focus.
+        ctx.go("stats");
+        assert_eq!(ctx.current_page(), "stats");
+        crate::editor::open(&ctx, None);
+        assert_eq!(ctx.current_page(), "focus");
         assert!(ctx.blocks_nav.pop());
         assert_eq!(ctx.current_page(), "focus");
     });
@@ -254,47 +261,41 @@ fn editor_cold_cache_updates_rows_asynchronously_and_ignores_closed_editor() {
     });
 }
 
-#[test]
-fn blocks_page_renders_start_and_add_time_and_updates_when_active_changes() {
-    run_on_gtk_thread(|| {
-        let idle = make_block("blk-idle", "Social", false, false);
-        let running = make_block("blk-run", "Work", true, false);
-        let (_app, store, ctx) = build_test_ctx(vec![idle.clone(), running.clone()]);
-
-        let blocks_page =
-            find_stack_page(ctx.window.upcast_ref(), "blocks").expect("blocks page in stack");
-
-        let idle_row = find_row_by_key(&blocks_page, "blk-idle").expect("idle row");
-        assert!(find_button_with_label(idle_row.upcast_ref(), "Start").is_some());
-        assert!(find_button_with_label(idle_row.upcast_ref(), "Add time").is_none());
-
-        let running_row = find_row_by_key(&blocks_page, "blk-run").expect("running row");
-        assert!(find_button_with_label(running_row.upcast_ref(), "Add time").is_some());
-        assert!(find_button_with_label(running_row.upcast_ref(), "Start").is_none());
-
-        // Flip blk-idle to active and blk-run to idle; verify buttons update.
-        let now_active = make_block("blk-idle", "Social", true, false);
-        let now_idle = make_block("blk-run", "Work", false, false);
-        store.set_status(Ok(make_status(1, vec![now_active, now_idle])), false);
-
-        let updated_active = find_row_by_key(&blocks_page, "blk-idle").expect("updated active row");
-        assert!(find_button_with_label(updated_active.upcast_ref(), "Add time").is_some());
-        assert!(find_button_with_label(updated_active.upcast_ref(), "Start").is_none());
-
-        let updated_idle = find_row_by_key(&blocks_page, "blk-run").expect("updated idle row");
-        assert!(find_button_with_label(updated_idle.upcast_ref(), "Start").is_some());
-        assert!(find_button_with_label(updated_idle.upcast_ref(), "Add time").is_none());
+fn has_icon_named(root: &gtk::Widget, icon_name: &str) -> bool {
+    let mut found = false;
+    walk_widgets(root, &mut |w| {
+        if !found
+            && let Some(img) = w.downcast_ref::<gtk::Image>()
+            && img.icon_name().as_deref() == Some(icon_name)
+        {
+            found = true;
+        }
     });
+    found
+}
+
+fn find_button_by_name(root: &gtk::Widget, name: &str) -> Option<gtk::Button> {
+    let expected = format!("dw-ctrl:{name}");
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(btn) = w.downcast_ref::<gtk::Button>()
+            && btn.widget_name() == expected
+        {
+            found = Some(btn.clone());
+        }
+    });
+    found
 }
 
 #[test]
-fn focus_page_omits_hero_dropdown_and_activates_running_rows() {
+fn focus_page_renders_chevrons_quick_start_and_activates_running_rows() {
     run_on_gtk_thread(|| {
         let (_app, store, ctx) = build_test_ctx(vec![]);
         let focus_page =
             find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
 
-        // Empty state: Create Your First Block is visible, no dropdown or Start… button.
+        // Empty state: Create Your First Block is visible, quick-start is hidden, no dropdown.
         let mut has_dropdown = false;
         walk_widgets(&focus_page, &mut |w| {
             if w.is::<gtk::DropDown>() {
@@ -309,23 +310,42 @@ fn focus_page_omits_hero_dropdown_and_activates_running_rows() {
         let create_btn = find_button_with_label(&focus_page, "Create Your First Block")
             .expect("Create Your First Block button");
         assert!(create_btn.get_visible());
+        let quick_start_btn = find_button_by_name(&focus_page, "quick-start")
+            .expect("quick-start button exists in hero");
+        assert!(!quick_start_btn.get_visible());
 
-        // Populated state: Create Your First Block is hidden, running row is activatable.
-        let running = make_block("blk-run", "Deep Work", true, false);
+        // Idle state: quick-start button is visible and idle row has go-next chevron.
         let idle = make_block("blk-idle", "Social", false, false);
-        store.set_status(Ok(make_status(2, vec![running, idle])), false);
+        store.set_status(Ok(make_status(2, vec![idle.clone()])), false);
 
         assert!(!create_btn.get_visible());
+        assert!(quick_start_btn.get_visible());
+        assert!(
+            quick_start_btn
+                .label()
+                .is_some_and(|l| l.starts_with("Start Social · "))
+        );
+        let idle_row = find_row_by_key(&focus_page, "blk-idle").expect("idle row on focus");
+        assert!(has_icon_named(idle_row.upcast_ref(), "go-next-symbolic"));
+        assert!(find_button_with_label(idle_row.upcast_ref(), "Start").is_some());
+
+        // Running state: quick-start is hidden, running row has go-next chevron and is activatable.
+        let running = make_block("blk-run", "Deep Work", true, false);
+        store.set_status(Ok(make_status(3, vec![running, idle])), false);
+
+        assert!(!create_btn.get_visible());
+        assert!(!quick_start_btn.get_visible());
         let running_row = find_row_by_key(&focus_page, "blk-run").expect("running row on focus");
         assert!(running_row.is_activatable());
+        assert!(has_icon_named(running_row.upcast_ref(), "go-next-symbolic"));
 
-        // Activating the running row opens the editor and popping returns to Focus.
+        // Activating the running row pushes the editor on Focus without changing sidebar page.
         let running_list = running_row
             .parent()
             .and_then(|p| p.downcast::<gtk::ListBox>().ok())
             .expect("running row parent is ListBox");
         running_list.emit_by_name::<()>("row-activated", &[&running_row]);
-        assert_eq!(ctx.current_page(), "blocks");
+        assert_eq!(ctx.current_page(), "focus");
         assert_ne!(
             ctx.blocks_nav
                 .visible_page()
@@ -339,7 +359,34 @@ fn focus_page_omits_hero_dropdown_and_activates_running_rows() {
 }
 
 #[test]
-fn editor_push_focuses_name_and_pop_restores_blocks_list_focus_gtk() {
+fn focus_quick_start_opens_start_dialog_for_locked_block() {
+    run_on_gtk_thread(|| {
+        let locked_idle = make_block("blk-locked", "Deep Focus", false, true);
+        let (_app, _store, ctx) = build_test_ctx(vec![locked_idle]);
+        let focus_page =
+            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+
+        let quick_start_btn = find_button_by_name(&focus_page, "quick-start")
+            .expect("quick-start button exists in hero");
+        assert!(quick_start_btn.get_visible());
+        assert!(
+            quick_start_btn
+                .label()
+                .is_some_and(|l| l.starts_with("Start Deep Focus · "))
+        );
+
+        quick_start_btn.emit_clicked();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("quick-starting a locked block must open the Start confirmation dialog");
+        assert_eq!(dialog.title(), "Start block");
+        dialog.force_close();
+    });
+}
+
+#[test]
+fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return;
     }
@@ -356,12 +403,11 @@ fn editor_push_focuses_name_and_pop_restores_blocks_list_focus_gtk() {
         let b2 = make_block("blk-2", "Social", false, false);
         let (_app, store, ctx) = build_test_ctx(vec![b1.clone(), b2.clone()]);
         ctx.window.present();
-        ctx.go("blocks");
         pump();
 
-        let blocks_page =
-            find_stack_page(ctx.window.upcast_ref(), "blocks").expect("blocks page in stack");
-        let row2 = find_row_by_key(&blocks_page, "blk-2").expect("blk-2 row");
+        let focus_page =
+            find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page in stack");
+        let row2 = find_row_by_key(&focus_page, "blk-2").expect("blk-2 row");
         assert!(row2.grab_focus());
         pump();
 
@@ -377,7 +423,7 @@ fn editor_push_focuses_name_and_pop_restores_blocks_list_focus_gtk() {
         // 2. Popping editor returns focus to the matching block row (blk-2).
         assert!(ctx.blocks_nav.pop());
         pump();
-        let row2 = find_row_by_key(&blocks_page, "blk-2").expect("blk-2 row after pop");
+        let row2 = find_row_by_key(&focus_page, "blk-2").expect("blk-2 row after pop");
         assert!(
             crate::util::has_focus_within(&row2),
             "popping editor should restore focus to the edited block row"
@@ -389,23 +435,23 @@ fn editor_push_focuses_name_and_pop_restores_blocks_list_focus_gtk() {
         store.set_status(Ok(make_status(2, vec![b1.clone()])), false);
         assert!(ctx.blocks_nav.pop());
         pump();
-        let row1 = find_row_by_key(&blocks_page, "blk-1").expect("blk-1 row");
+        let row1 = find_row_by_key(&focus_page, "blk-1").expect("blk-1 row");
         assert!(
             crate::util::has_focus_within(&row1),
             "deleting blk-2 and popping should focus surviving row blk-1"
         );
 
-        // 4. Deleting the last block and popping focuses the empty-state New Block button.
+        // 4. Deleting the last block and popping focuses the empty-state Create Your First Block button.
         crate::editor::open(&ctx, Some(&b1));
         pump();
         store.set_status(Ok(make_status(3, vec![])), false);
         assert!(ctx.blocks_nav.pop());
         pump();
-        let empty_btn =
-            find_button_with_label(&blocks_page, "New Block").expect("New Block empty button");
+        let empty_btn = find_button_with_label(&focus_page, "Create Your First Block")
+            .expect("Create Your First Block empty button");
         assert!(
             crate::util::has_focus_within(&empty_btn),
-            "deleting last block and popping should focus empty-state New Block button"
+            "deleting last block and popping should focus empty-state Create Your First Block button"
         );
 
         ctx.window.destroy();
@@ -434,12 +480,31 @@ fn offline_presentation_tailors_copy_and_command_visibility() {
     let proto = offline_presentation(Some(&ClientError::Protocol("bad <json> & eof".into())));
     assert_eq!(proto.command, None);
     assert_eq!(proto.icon, "dialog-error-symbolic");
-    assert!(proto.description.contains("&lt;json&gt; &amp; eof"));
+    assert!(!proto.description.contains("bad"));
+    assert!(!proto.description.contains("json"));
+    assert!(!proto.description.contains("eof"));
     assert!(proto.description.contains("Restart or update"));
 
-    let unavail = offline_presentation(Some(&ClientError::Unavailable("timed out".into())));
+    let unavail = offline_presentation(Some(&ClientError::Unavailable(
+        "Broken pipe (os error 32)".into(),
+    )));
     assert_eq!(unavail.command, None);
-    assert!(unavail.description.contains("timed out"));
+    assert!(!unavail.description.contains("Broken pipe"));
+    assert!(!unavail.description.contains("os error"));
+    assert!(unavail.description.contains("currently unavailable"));
+
+    let refused = offline_presentation(Some(&ClientError::Refused {
+        message: "The service is busy & locked.".into(),
+        code: None,
+    }));
+    assert_eq!(refused.command, None);
+    assert_eq!(refused.description, "The service is busy &amp; locked.");
+
+    let blank_refused = offline_presentation(Some(&ClientError::Refused {
+        message: "   ".into(),
+        code: None,
+    }));
+    assert!(blank_refused.description.contains("currently unavailable"));
 
     let states: std::collections::BTreeSet<&str> = [
         not_running.alert_state,
@@ -523,14 +588,14 @@ fn windows_hides_freeze_keeps_settings_visible_and_falls_back_to_focus() {
     let s = status_with_hardcore(1000.0, 0.0);
 
     assert!(page_visible("focus", &caps, Some(&s)));
-    assert!(page_visible("blocks", &caps, Some(&s)));
+    assert!(!page_visible("blocks", &caps, Some(&s)));
     assert!(page_visible("stats", &caps, Some(&s)));
     assert!(!page_visible("freeze", &caps, Some(&s)));
     assert!(page_visible("settings", &caps, Some(&s)));
 
     assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
     assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
-    assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "blocks");
+    assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "focus");
     assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
 }
 
@@ -644,20 +709,25 @@ fn editor_schedule_labels_and_inline_validation_error() {
         // Visible labels match "Start time" and "End time" (no "From" / "to").
         let mut labels = Vec::new();
         let mut day_buttons = Vec::new();
-        let mut dropdowns = Vec::new();
+        let mut spins = Vec::new();
         let mut day_box = None;
         let mut form_error_box = None;
+        let mut overnight_hint = None;
         walk_widgets(&range_builder, &mut |w| {
             if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
-                labels.push(lbl.label().to_string());
+                let text = lbl.label().to_string();
+                if text == "Overnight: continues into the next day" {
+                    overnight_hint = Some(lbl.clone());
+                }
+                labels.push(text);
             }
             if let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
                 && btn.has_css_class("schedule-day-btn")
             {
                 day_buttons.push(btn.clone());
             }
-            if let Some(dd) = w.downcast_ref::<gtk::DropDown>() {
-                dropdowns.push(dd.clone());
+            if let Some(spin) = w.downcast_ref::<gtk::SpinButton>() {
+                spins.push(spin.clone());
             }
             if day_box.is_none() && w.is::<adw::WrapBox>() {
                 day_box = Some(w.clone());
@@ -670,10 +740,11 @@ fn editor_schedule_labels_and_inline_validation_error() {
         assert!(labels.iter().any(|l| l == "End time"));
         assert!(!labels.iter().any(|l| l == "From" || l == "to"));
         assert_eq!(day_buttons.len(), 7);
-        assert_eq!(dropdowns.len(), 2);
+        assert_eq!(spins.len(), 2);
 
         let day_box = day_box.expect("day_box WrapBox");
         let err_box = form_error_box.expect("inline schedule FormError");
+        let overnight_hint = overnight_hint.expect("overnight schedule hint label");
         let err_label = err_box
             .first_child()
             .and_then(|c| c.next_sibling())
@@ -683,6 +754,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
             find_button_with_label(&range_builder, "Add range").expect("Add range button");
 
         assert!(!err_box.get_visible());
+        assert!(!overnight_hint.get_visible());
 
         // Unselect all days and click Add range -> persistent inline error on day_box.
         for btn in &day_buttons {
@@ -698,20 +770,57 @@ fn editor_schedule_labels_and_inline_validation_error() {
         assert!(!err_box.get_visible());
         assert!(!day_box.has_css_class("error"));
 
-        // Invalid time bounds (start 17:00 >= end 09:00) -> inline error on end_dd.
-        let start_dd = &dropdowns[0];
-        let end_dd = &dropdowns[1];
-        start_dd.set_selected(34); // 17:00
-        end_dd.set_selected(17); // 09:00
+        let start_spin = &spins[0];
+        let end_spin = &spins[1];
+        assert_eq!(start_spin.text(), "09:00");
+        assert_eq!(end_spin.text(), "17:00");
+
+        // Invalid start text ("24:00") -> inline error on start_spin.
+        start_spin.set_text("24:00");
         add_range_btn.emit_clicked();
         assert!(err_box.get_visible());
-        assert_eq!(err_label.label(), "End time must be after start time");
-        assert!(end_dd.has_css_class("error"));
+        assert_eq!(err_label.label(), "Start time must be before 24:00");
+        assert!(start_spin.has_css_class("error"));
 
-        // Changing end dropdown clears the error.
-        end_dd.set_selected(35); // 18:00
+        // Editing start time clears the error.
+        start_spin.set_text("17:00");
         assert!(!err_box.get_visible());
-        assert!(!end_dd.has_css_class("error"));
+        assert!(!start_spin.has_css_class("error"));
+
+        // Equal start and end times (17:00 == 17:00) -> inline error on end_spin.
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert_eq!(err_label.label(), "Start and end times must be different");
+        assert!(end_spin.has_css_class("error"));
+
+        // Changing end spin clears the error.
+        end_spin.set_value(1080.0); // 18:00
+        assert!(!err_box.get_visible());
+        assert!(!end_spin.has_css_class("error"));
+
+        // Invalid end text -> inline error on end_spin.
+        end_spin.set_text("bad");
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert!(end_spin.has_css_class("error"));
+
+        // Typing a minute-precision end time clears the error and adds the range.
+        end_spin.set_text("17:45");
+        assert!(!err_box.get_visible());
+        assert!(!end_spin.has_css_class("error"));
+        add_range_btn.emit_clicked();
+        assert!(!err_box.get_visible());
+        assert!(!end_spin.has_css_class("error"));
+
+        // Overnight range (17:00 -> 09:00) shows the overnight hint and succeeds.
+        end_spin.set_value(540.0); // 09:00
+        assert!(overnight_hint.get_visible());
+        add_range_btn.emit_clicked();
+        assert!(!err_box.get_visible());
+        assert!(!end_spin.has_css_class("error"));
+
+        end_spin.set_value(1080.0); // 18:00
+        assert!(!overnight_hint.get_visible());
     });
 }
 
@@ -929,8 +1038,303 @@ fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
     );
 }
 
+fn find_search_entry(root: &gtk::Widget, control_name: &str) -> Option<gtk::SearchEntry> {
+    let target = format!("dw-ctrl:{control_name}");
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && w.widget_name().as_str() == target
+            && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+        {
+            found = Some(entry.clone());
+        }
+    });
+    found
+}
+
+fn find_remove_button(row: &gtk::ListBoxRow) -> Option<gtk::Button> {
+    let mut found = None;
+    walk_widgets(row.upcast_ref(), &mut |w| {
+        if found.is_none()
+            && w.widget_name().as_str() == "dw-ctrl:remove"
+            && let Some(btn) = w.downcast_ref::<gtk::Button>()
+        {
+            found = Some(btn.clone());
+        }
+    });
+    found
+}
+
+fn find_preferences_group_by_prefix(
+    root: &gtk::Widget,
+    prefix: &str,
+) -> Option<adw::PreferencesGroup> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(group) = w.downcast_ref::<adw::PreferencesGroup>()
+            && group.title().as_str().starts_with(prefix)
+        {
+            found = Some(group.clone());
+        }
+    });
+    found
+}
+
+fn list_row_keys_in_group(group: &adw::PreferencesGroup) -> Vec<String> {
+    let mut keys = Vec::new();
+    walk_widgets(group.upcast_ref(), &mut |w| {
+        if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
+            && let Some(key) = row_key(row)
+        {
+            keys.push(key);
+        }
+    });
+    keys
+}
+
+fn set_search_query(entry: &gtk::SearchEntry, query: &str) {
+    entry.set_text(query);
+    entry.emit_by_name::<()>("search-changed", &[]);
+}
+
 #[test]
-fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
+fn website_list_search_pagination_empty_state_and_clean_dirty_guard() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-sites", "Large Block", false, false);
+        block.config.websites = (0..250)
+            .map(|i| {
+                if i == 10 {
+                    "target-old.example.org".to_string()
+                } else {
+                    format!("site-{i:03}.example.com")
+                }
+            })
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let sites_group =
+            find_preferences_group_by_prefix(page.upcast_ref(), "Websites").expect("sites group");
+        let search = find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+
+        assert!(search.property::<bool>("visible"));
+        assert!(search.is_sensitive());
+        assert_eq!(sites_group.title().as_str(), "Websites (250)");
+
+        // Initial page renders 100 websites + Show more + Remove All Websites.
+        let initial_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(initial_keys.len(), 102);
+        assert!(initial_keys.contains(&"site-249.example.com".to_string()));
+        assert!(!initial_keys.contains(&"target-old.example.org".to_string()));
+        assert_eq!(initial_keys[100], "__more__");
+        assert_eq!(initial_keys[101], "__clear__");
+
+        let more_row = find_row_by_key(sites_group.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("interactive Show more ButtonRow");
+        assert_eq!(more_row.title().as_str(), "Show 100 more (150 remaining)");
+
+        // Activating Show more reveals the next 100 entries.
+        more_row.emit_by_name::<()>("activated", &[]);
+        let page2_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(page2_keys.len(), 202);
+        let more_row2 = find_row_by_key(sites_group.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("second Show more ButtonRow");
+        assert_eq!(more_row2.title().as_str(), "Show 50 more (50 remaining)");
+
+        // Activating Show more again reveals all remaining entries and hides Show more.
+        more_row2.emit_by_name::<()>("activated", &[]);
+        let page3_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(page3_keys.len(), 251);
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__more__").is_none());
+        assert!(page3_keys.contains(&"target-old.example.org".to_string()));
+
+        // Typing into search does NOT mark the editor dirty.
+        set_search_query(&search, "TARGET-OLD");
+        assert!(
+            !ctx.has_unsaved_editor_changes(),
+            "typing in website search must not mark editor dirty"
+        );
+        assert_eq!(sites_group.title().as_str(), "Websites (1 of 250)");
+        let filtered_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(filtered_keys, vec!["target-old.example.org", "__clear__"]);
+
+        // Searching for a non-existent domain shows the empty-state row.
+        set_search_query(&search, "does-not-exist");
+        assert_eq!(sites_group.title().as_str(), "Websites (0 of 250)");
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(!ctx.has_unsaved_editor_changes());
+
+        // Search back to target-old and remove only that domain; active filter stays intact.
+        set_search_query(&search, "target-old");
+        let target_row =
+            find_row_by_key(sites_group.upcast_ref(), "target-old.example.org").expect("row");
+        let rm = find_remove_button(&target_row).expect("remove button");
+        assert!(rm.is_sensitive());
+        rm.emit_clicked();
+
+        assert_eq!(search.text().as_str(), "target-old");
+        assert_eq!(sites_group.title().as_str(), "Websites (0 of 249)");
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+        assert!(ctx.has_unsaved_editor_changes());
+
+        // Clearing search resets pagination back to 100 rows.
+        set_search_query(&search, "");
+        assert_eq!(sites_group.title().as_str(), "Websites (249)");
+        let reset_keys = list_row_keys_in_group(&sites_group);
+        assert_eq!(reset_keys.len(), 102);
+
+        assert!(ctx.blocks_nav.pop());
+    });
+}
+
+#[test]
+fn locked_block_mode_search_enforces_tighten_only_for_sites_and_exceptions() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-locked-block", "Strict Block", true, true);
+        block.settings_locked = true;
+        block.config.websites = (0..130)
+            .map(|i| {
+                if i == 5 {
+                    "original-old.example.com".to_string()
+                } else {
+                    format!("blocked-{i:03}.example.com")
+                }
+            })
+            .collect();
+        block.config.website_exceptions = (0..130)
+            .map(|i| {
+                if i == 3 {
+                    "old-exception.example.org".to_string()
+                } else {
+                    format!("exc-{i:03}.example.org")
+                }
+            })
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let sites_group =
+            find_preferences_group_by_prefix(page.upcast_ref(), "Websites").expect("sites group");
+        let exc_group = find_preferences_group_by_prefix(page.upcast_ref(), "Website exceptions")
+            .expect("exceptions group");
+        let sites_search =
+            find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+        let exc_search =
+            find_search_entry(page.upcast_ref(), "exceptions-search").expect("exceptions search");
+
+        assert!(sites_search.is_sensitive());
+        assert!(exc_search.is_sensitive());
+
+        // Original blocked website beyond row 100 is searchable, but Remove is disabled.
+        set_search_query(&sites_search, "original-old");
+        let orig_row = find_row_by_key(sites_group.upcast_ref(), "original-old.example.com")
+            .expect("original old site");
+        let orig_rm = find_remove_button(&orig_row).expect("remove button");
+        assert!(
+            !orig_rm.is_sensitive(),
+            "locked blocked website must keep Remove disabled"
+        );
+
+        // Add a new unsaved website while locked; searching finds it with Remove enabled.
+        let mut add_site_row = None;
+        walk_widgets(sites_group.upcast_ref(), &mut |w| {
+            if add_site_row.is_none()
+                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
+            {
+                add_site_row = Some(entry.clone());
+            }
+        });
+        let add_site = add_site_row.expect("add_site EntryRow");
+        add_site.set_text("unsaved-new.example.net");
+        add_site.emit_by_name::<()>("apply", &[]);
+
+        set_search_query(&sites_search, "unsaved-new");
+        let new_row = find_row_by_key(sites_group.upcast_ref(), "unsaved-new.example.net")
+            .expect("newly added site");
+        let new_rm = find_remove_button(&new_row).expect("remove button");
+        assert!(
+            new_rm.is_sensitive(),
+            "unsaved website added while locked must be removable"
+        );
+        new_rm.emit_clicked();
+        assert_eq!(sites_group.title().as_str(), "Websites (0 of 130)");
+
+        // Older website exception beyond row 100 is searchable and removable while locked.
+        set_search_query(&exc_search, "old-exception");
+        assert_eq!(exc_group.title().as_str(), "Website exceptions (1 of 130)");
+        let exc_row = find_row_by_key(exc_group.upcast_ref(), "old-exception.example.org")
+            .expect("old exception row");
+        let exc_rm = find_remove_button(&exc_row).expect("exception remove button");
+        assert!(
+            exc_rm.is_sensitive(),
+            "website exceptions must stay removable while locked"
+        );
+        exc_rm.emit_clicked();
+        assert_eq!(exc_group.title().as_str(), "Website exceptions (0 of 129)");
+        assert!(find_row_by_key(exc_group.upcast_ref(), "__empty__").is_some());
+
+        // Pagination on exceptions works too.
+        set_search_query(&exc_search, "");
+        assert_eq!(exc_group.title().as_str(), "Website exceptions (129)");
+        let exc_more = find_row_by_key(exc_group.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("exceptions Show more row");
+        assert_eq!(exc_more.title().as_str(), "Show 29 more (29 remaining)");
+        exc_more.emit_by_name::<()>("activated", &[]);
+        assert!(find_row_by_key(exc_group.upcast_ref(), "__more__").is_none());
+
+        assert!(ctx.blocks_nav.pop());
+    });
+}
+
+#[test]
+fn locked_allow_mode_search_removes_older_allowed_website() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-locked-allow", "Allow Only", true, true);
+        block.settings_locked = true;
+        block.config.website_mode = deepwork_core::model::WebsiteMode::Allow;
+        block.config.websites = (0..125)
+            .map(|i| {
+                if i == 2 {
+                    "docs.rs".to_string()
+                } else {
+                    format!("allowed-{i:03}.example.com")
+                }
+            })
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let sites_group = find_preferences_group_by_prefix(page.upcast_ref(), "Allowed websites")
+            .expect("allowed websites group");
+        let search = find_search_entry(page.upcast_ref(), "sites-search").expect("sites search");
+
+        assert!(search.is_sensitive());
+        set_search_query(&search, "docs.rs");
+        assert_eq!(sites_group.title().as_str(), "Allowed websites (1 of 125)");
+
+        let docs_row = find_row_by_key(sites_group.upcast_ref(), "docs.rs").expect("docs.rs row");
+        let rm = find_remove_button(&docs_row).expect("remove button");
+        assert!(
+            rm.is_sensitive(),
+            "allowed websites must be removable in locked Allow mode"
+        );
+        rm.emit_clicked();
+        assert_eq!(sites_group.title().as_str(), "Allowed websites (0 of 124)");
+        assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
+
+        assert!(ctx.blocks_nav.pop());
+    });
+}
+
+#[test]
+fn editor_duplicates_locked_block_into_unlocked_draft() {
     run_on_gtk_thread(|| {
         let mut locked = make_block("blk-locked", "Work", true, true);
         locked.settings_locked = true;
@@ -938,45 +1342,8 @@ fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
         locked.config.protect_until = deepwork_core::now() + 86_400.0;
 
         let (_app, _store, ctx) = build_test_ctx(vec![locked.clone()]);
-        ctx.go("blocks");
 
-        // 1. Blocks page row has a sensitive Duplicate icon button even when locked.
-        let blocks_page =
-            find_stack_page(ctx.window.upcast_ref(), "blocks").expect("blocks stack page exists");
-        let row = find_row_by_key(&blocks_page, "blk-locked").expect("locked block row exists");
-        let mut dup_btn: Option<gtk::Button> = None;
-        walk_widgets(row.upcast_ref(), &mut |w| {
-            if dup_btn.is_none()
-                && let Some(btn) = w.downcast_ref::<gtk::Button>()
-                && btn.icon_name().as_deref() == Some("edit-copy-symbolic")
-            {
-                dup_btn = Some(btn.clone());
-            }
-        });
-        let dup_btn = dup_btn.expect("duplicate icon button exists on block row");
-        assert!(dup_btn.is_sensitive());
-
-        // Clicking Duplicate opens a new unlocked draft with "Work (Copy)" and a Create button.
-        dup_btn.emit_clicked();
-        let dup_page = ctx
-            .blocks_nav
-            .visible_page()
-            .expect("duplicate editor page pushed");
-        assert_eq!(dup_page.title(), "New block");
-        assert!(find_button_with_label(dup_page.upcast_ref(), "Create").is_some());
-        let mut name_text = None;
-        walk_widgets(dup_page.upcast_ref(), &mut |w| {
-            if name_text.is_none()
-                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
-                && entry.title() == "Name"
-            {
-                name_text = Some(entry.text().to_string());
-            }
-        });
-        assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
-        ctx.blocks_nav.pop();
-
-        // 2. Inside the locked block's editor, Duplicate Block is sensitive while Delete Block is not.
+        // Inside the locked block's editor, Duplicate Block is sensitive while Delete Block is not.
         crate::editor::open(&ctx, Some(&locked));
         let edit_page = ctx.blocks_nav.visible_page().expect("edit page pushed");
         let mut dup_row: Option<adw::ButtonRow> = None;
@@ -997,21 +1364,203 @@ fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
 
         // Activating Duplicate Block replaces the locked editor with an unlocked new-block draft.
         dup_row.activate();
-        let dup_page2 = ctx
+        let dup_page = ctx
             .blocks_nav
             .visible_page()
             .expect("duplicate editor page replaced edit page");
-        assert_eq!(dup_page2.title(), "New block");
-        assert!(find_button_with_label(dup_page2.upcast_ref(), "Create").is_some());
+        assert_eq!(dup_page.title(), "New block");
+        assert!(find_button_with_label(dup_page.upcast_ref(), "Create").is_some());
+        let mut name_text = None;
         let mut banner_revealed = None;
-        walk_widgets(dup_page2.upcast_ref(), &mut |w| {
+        walk_widgets(dup_page.upcast_ref(), &mut |w| {
+            if name_text.is_none()
+                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
+                && entry.title() == "Name"
+            {
+                name_text = Some(entry.text().to_string());
+            }
             if banner_revealed.is_none()
                 && let Some(banner) = w.downcast_ref::<adw::Banner>()
             {
                 banner_revealed = Some(banner.is_revealed());
             }
         });
+        assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
         assert_eq!(banner_revealed, Some(false));
         ctx.blocks_nav.pop();
+    });
+}
+
+#[test]
+fn state_recovery_banner_formats_copy_and_optional_corrupt_path() {
+    assert_eq!(state_recovery_banner(None), None);
+
+    let with_path = StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::RestoredFromBackup,
+        reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
+        corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+    };
+    let banner = state_recovery_banner(Some(&with_path)).expect("banner");
+    assert!(banner.title.contains("restored the previous backup"));
+    assert!(
+        banner
+            .title
+            .contains("/var/lib/deepwork/state.json.corrupt")
+    );
+
+    let without_path = StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::ResetToEmpty,
+        reason: String::new(),
+        corrupt_path: None,
+    };
+    let fallback = state_recovery_banner(Some(&without_path)).expect("fallback banner");
+    assert!(fallback.title.contains("started without saved blocks"));
+    assert!(!fallback.title.contains("Unreadable file saved at"));
+}
+
+#[cfg(unix)]
+#[test]
+fn state_recovery_banner_shows_announces_and_dismisses() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use deepwork_core::protocol::{Request, Response};
+
+    run_on_gtk_thread(|| {
+        let sock_path = std::env::temp_dir().join(format!(
+            "dw-gui-recovery-test-{}-{:?}.sock",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+        listener.set_nonblocking(true).expect("set_nonblocking");
+
+        let notice = StateRecoveryStatus {
+            outcome: StateRecoveryOutcome::RestoredFromBackup,
+            reason: "Saved state could not be read, so DeepWork restored the previous backup."
+                .into(),
+            corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+        };
+        let recovery = Arc::new(Mutex::new(Some(notice.clone())));
+        let recovery_bg = recovery.clone();
+        let dismissed = Arc::new(AtomicBool::new(false));
+        let dismissed_bg = dismissed.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let req: Request = serde_json::from_str(&line).unwrap();
+                            let resp = match req {
+                                Request::Status { .. } => {
+                                    let mut status = make_status(1, vec![]);
+                                    status.state_recovery = recovery_bg.lock().unwrap().clone();
+                                    Response::ok(status)
+                                }
+                                Request::DismissStateRecovery => {
+                                    dismissed_bg.store(true, Ordering::SeqCst);
+                                    *recovery_bg.lock().unwrap() = None;
+                                    Response::ok(())
+                                }
+                                _ => Response::err("unexpected request"),
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                            line.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            sock_path.to_string_lossy().into_owned(),
+        )));
+        store.set_ui_visible(true);
+        let mut initial = make_status(1, vec![]);
+        initial.state_recovery = Some(notice.clone());
+        store.set_status(Ok(initial), false);
+        let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+
+        let mut banner_widget: Option<adw::Banner> = None;
+        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
+            if banner_widget.is_none()
+                && let Some(b) = w.downcast_ref::<adw::Banner>()
+                && b.widget_name() == "state-recovery-banner"
+            {
+                banner_widget = Some(b.clone());
+            }
+        });
+        let banner = banner_widget.expect("state-recovery-banner exists");
+        assert!(banner.is_revealed());
+        assert!(banner.title().contains("restored the previous backup"));
+        assert!(
+            banner
+                .title()
+                .contains("/var/lib/deepwork/state.json.corrupt")
+        );
+        assert_eq!(banner.button_label().as_deref(), Some("Dismiss"));
+
+        // Verify the high-priority alert was already emitted for this state (deduplicated on repeat).
+        let expected_banner = state_recovery_banner(Some(&notice)).unwrap();
+        assert!(
+            !ctx.announce_alert(
+                "state_recovery",
+                &expected_banner.alert_state,
+                Some(&expected_banner.title),
+                gtk::AccessibleAnnouncementPriority::High,
+            ),
+            "state_recovery alert should already have been recorded on initial status update"
+        );
+
+        // Clicking Dismiss sends DismissStateRecovery and hides the banner after refresh.
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        let main_ctx = gtk::glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while banner.is_revealed() && Instant::now() < deadline {
+            main_ctx.iteration(false);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(dismissed.load(Ordering::SeqCst));
+        assert!(!banner.is_revealed());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock_path);
     });
 }

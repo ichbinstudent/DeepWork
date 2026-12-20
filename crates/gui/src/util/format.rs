@@ -66,6 +66,34 @@ pub fn log_and_format_client_error(err: &ClientError) -> String {
     format_client_error(err)
 }
 
+/// Log a local file read failure to stderr and return plain-language copy for GUI surfaces.
+pub fn log_and_format_file_read_error(err: &impl std::fmt::Display) -> String {
+    eprintln!("deepwork: failed to read file: {err}");
+    "Couldn't read that file. Check that it exists and you have permission to read it, or choose \
+     another file."
+        .to_string()
+}
+
+/// Log a local file save failure to stderr and return plain-language copy for GUI surfaces.
+pub fn log_and_format_file_save_error(err: &impl std::fmt::Display) -> String {
+    eprintln!("deepwork: failed to save file: {err}");
+    "Couldn't save the file. Check that you have permission to write to that folder and enough \
+     disk space, then try again."
+        .to_string()
+}
+
+/// Log an export file dialog failure to stderr and return plain-language copy for GUI surfaces.
+pub fn log_and_format_export_dialog_error(err: &impl std::fmt::Display) -> String {
+    eprintln!("deepwork: failed to open export dialog: {err}");
+    "Couldn't open the export dialog. Try again.".to_string()
+}
+
+/// Log a JSON serialization failure to stderr and return plain-language copy for GUI surfaces.
+pub fn log_and_format_json_serialize_error(err: &impl std::fmt::Display) -> String {
+    eprintln!("deepwork: failed to serialize export JSON: {err}");
+    "Couldn't prepare the export file. Try again.".to_string()
+}
+
 /// Compact duration for tiles and the ring: "0m", "45m", "2h 05m".
 pub fn short_duration(secs: f64) -> String {
     if secs < 60.0 {

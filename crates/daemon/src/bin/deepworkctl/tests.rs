@@ -50,6 +50,21 @@ fn add_arguments() {
 
     #[cfg(target_os = "linux")]
     {
+        let sandbox = parse_add(
+            "FocusSandbox",
+            &[
+                "only:flatpak:org.mozilla.firefox",
+                "only:snap:obsidian_obsidian",
+            ],
+        )
+        .unwrap();
+        assert_eq!(sandbox.app_mode, AppMode::Allow);
+        assert_eq!(
+            sandbox.apps,
+            ["flatpak:org.mozilla.firefox", "snap:obsidian_obsidian"]
+        );
+        assert!(parse_add("Focus", &["only:flatpak:firefox"]).is_err());
+        assert!(parse_add("Focus", &["only:snap:obsidian"]).is_err());
         assert!(parse_add("Focus", &["only:project-meta"]).is_err());
         assert!(parse_add("Focus", &["only:cmd:project-meta"]).is_err());
         assert!(parse_add("Focus", &["only:/usr/bin/../bin/firefox"]).is_err());
@@ -59,15 +74,32 @@ fn add_arguments() {
 
 #[test]
 fn freeze_arguments() {
-    assert_eq!(parse_freeze(&["15"]), Ok((15, false)));
-    assert_eq!(parse_freeze(&["15", "--yes"]), Ok((15, true)));
-    assert_eq!(parse_freeze(&["--yes", "15"]), Ok((15, true)));
+    assert_eq!(parse_freeze(&["15"]), Ok((DurationArg::Minutes(15), false)));
+    assert_eq!(
+        parse_freeze(&["15", "--yes"]),
+        Ok((DurationArg::Minutes(15), true))
+    );
+    assert_eq!(
+        parse_freeze(&["--yes", "15"]),
+        Ok((DurationArg::Minutes(15), true))
+    );
+    assert_eq!(
+        parse_freeze(&["--until", "23:30"]),
+        Ok((DurationArg::Until("23:30".into()), false))
+    );
+    assert_eq!(
+        parse_freeze(&["--yes", "--until=2026-06-15T23:30"]),
+        Ok((DurationArg::Until("2026-06-15T23:30".into()), true))
+    );
     assert!(parse_freeze(&[]).is_err());
     assert!(parse_freeze(&["--yes"]).is_err());
     assert!(parse_freeze(&["abc"]).is_err());
     assert!(parse_freeze(&["15", "20"]).is_err());
+    assert!(parse_freeze(&["15", "--until", "23:30"]).is_err());
+    assert!(parse_freeze(&["--until"]).is_err());
     assert!(parse_freeze(&["--force", "15"]).is_err());
     assert!(USAGE.contains("freeze [--yes] <min>"));
+    assert!(USAGE.contains("freeze [--yes] --until"));
 }
 
 #[test]
@@ -238,17 +270,89 @@ fn cooldown_add_and_start_flags() {
         .is_err()
     );
 
-    assert_eq!(parse_start(&["Focus", "60"]).unwrap(), ("Focus", 60, false));
+    assert_eq!(
+        parse_start(&["Focus", "60"]).unwrap(),
+        ("Focus", DurationArg::Minutes(60), false)
+    );
     assert_eq!(
         parse_start(&["Focus", "60", "--yes"]).unwrap(),
-        ("Focus", 60, true)
+        ("Focus", DurationArg::Minutes(60), true)
     );
     assert_eq!(
         parse_start(&["-y", "Focus", "45"]).unwrap(),
-        ("Focus", 45, true)
+        ("Focus", DurationArg::Minutes(45), true)
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until", "17:00"]).unwrap(),
+        ("Focus", DurationArg::Until("17:00".into()), false)
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until=2026-06-16T09:00", "--yes"]).unwrap(),
+        ("Focus", DurationArg::Until("2026-06-16T09:00".into()), true)
     );
     assert!(parse_start(&["Focus"]).is_err());
     assert!(parse_start(&["Focus", "abc"]).is_err());
+    assert!(parse_start(&["Focus", "60", "--until", "17:00"]).is_err());
+    assert!(parse_start(&["Focus", "--until"]).is_err());
+}
+
+#[test]
+fn until_resolution_handles_today_tomorrow_extensions_and_freeze_limit() {
+    use deepwork_core::model::fixed_zone;
+
+    let zone = fixed_zone(0);
+    // 2026-06-15 14:00:00 UTC
+    let now_ts = 1_781_532_000.0;
+    let inactive = sample_block("b1", "Work");
+
+    // Future time today (17:00) -> 180 minutes.
+    assert_eq!(
+        resolve_start_minutes(
+            &DurationArg::Until("17:00".into()),
+            &inactive,
+            now_ts,
+            &zone
+        )
+        .unwrap(),
+        180
+    );
+
+    // Past time today (09:00) -> rolls to tomorrow 09:00 -> 19 hours = 1140 minutes.
+    assert_eq!(
+        resolve_start_minutes(
+            &DurationArg::Until("09:00".into()),
+            &inactive,
+            now_ts,
+            &zone
+        )
+        .unwrap(),
+        1140
+    );
+
+    // Active block ending at 16:00 rejects 15:30 and 16:00, accepts 16:30.
+    let mut active = sample_block("b2", "Focus");
+    active.active = true;
+    active.session_until = now_ts + 120.0 * 60.0; // 16:00
+    assert!(
+        resolve_start_minutes(&DurationArg::Until("15:30".into()), &active, now_ts, &zone).is_err()
+    );
+    assert!(
+        resolve_start_minutes(&DurationArg::Until("16:00".into()), &active, now_ts, &zone).is_err()
+    );
+    assert_eq!(
+        resolve_start_minutes(&DurationArg::Until("16:30".into()), &active, now_ts, &zone).unwrap(),
+        150
+    );
+
+    // Freeze --until accepts within 12 hours and rejects > 12 hours.
+    assert_eq!(
+        resolve_freeze_minutes(&DurationArg::Until("23:30".into()), now_ts, &zone).unwrap(),
+        570
+    );
+    // 09:00 tomorrow is 19 hours away -> exceeds 12h freeze limit.
+    let err =
+        resolve_freeze_minutes(&DurationArg::Until("09:00".into()), now_ts, &zone).unwrap_err();
+    assert!(err.contains("12 hours"), "unexpected error: {err}");
 }
 
 #[test]
@@ -434,8 +538,14 @@ fn unlock_prompt_selects_password_or_random_text() {
     pw.config.lock = LockKind::Password;
     pw.lock_reason = Some(LockKind::Password);
     assert_eq!(
-        unlock_prompt(&pw, ""),
-        UnlockPrompt::Masked("Password to unlock “Work”: ".into())
+        unlock_prompt(&pw, UnlockScope::Session, ""),
+        UnlockPrompt::Masked(
+            "Password to unlock the running session for “Work” (5 minutes): ".into()
+        )
+    );
+    assert_eq!(
+        unlock_prompt(&pw, UnlockScope::Settings, ""),
+        UnlockPrompt::Masked("Password to unlock settings for “Work” (15 minutes): ".into())
     );
 
     let mut pw_fallback = sample_block("b2", "Focus");
@@ -443,8 +553,10 @@ fn unlock_prompt_selects_password_or_random_text() {
     pw_fallback.config.lock = LockKind::Password;
     pw_fallback.lock_reason = None;
     assert_eq!(
-        unlock_prompt(&pw_fallback, ""),
-        UnlockPrompt::Masked("Password to unlock “Focus”: ".into())
+        unlock_prompt(&pw_fallback, UnlockScope::Session, ""),
+        UnlockPrompt::Masked(
+            "Password to unlock the running session for “Focus” (5 minutes): ".into()
+        )
     );
 
     let mut rand = sample_block("b3", "Social");
@@ -452,8 +564,101 @@ fn unlock_prompt_selects_password_or_random_text() {
     rand.config.lock = LockKind::Random;
     rand.lock_reason = Some(LockKind::Random);
     assert_eq!(
-        unlock_prompt(&rand, "abc-123"),
-        UnlockPrompt::Visible("Type this text to unlock “Social”:\n\nabc-123\n".into())
+        unlock_prompt(&rand, UnlockScope::Session, "abc-123"),
+        UnlockPrompt::Visible(
+            "Type this text to unlock the running session for “Social” (5 minutes):\n\nabc-123\n"
+                .into()
+        )
+    );
+    assert_eq!(
+        unlock_prompt(&rand, UnlockScope::Settings, "abc-123"),
+        UnlockPrompt::Visible(
+            "Type this text to unlock settings for “Social” (15 minutes):\n\nabc-123\n".into()
+        )
+    );
+}
+
+#[test]
+fn unlock_messages_reflect_scope_grace_and_active_state() {
+    assert_eq!(
+        format_unlock_success("Focus", UnlockScope::Session),
+        "Unlocked the running session for “Focus” for 5 minutes"
+    );
+    assert_eq!(
+        format_unlock_success("Focus", UnlockScope::Settings),
+        "Unlocked settings for “Focus” for 15 minutes"
+    );
+
+    assert_eq!(
+        format_cooldown_command("Focus", UnlockScope::Session),
+        "deepworkctl unlock Focus session"
+    );
+    assert_eq!(
+        format_cooldown_command("Focus", UnlockScope::Settings),
+        "deepworkctl unlock Focus settings"
+    );
+
+    let now = 1_700_000_000.0;
+    let unlock_at = now + 15.0 * 60.0;
+
+    // Active block requesting session cooldown mentions blocking stays active and exact command.
+    let mut active_block = sample_block("b1", "Focus");
+    active_block.active = true;
+    active_block.cooldown_unlock_at = unlock_at;
+    let active_req =
+        format_cooldown_requested(&active_block, "Focus", UnlockScope::Session, unlock_at);
+    assert!(active_req.contains("the running session"), "{active_req}");
+    assert!(active_req.contains("5 minutes"), "{active_req}");
+    assert!(active_req.contains("Blocking stays active"), "{active_req}");
+    assert!(
+        active_req.contains("deepworkctl unlock Focus session"),
+        "{active_req}"
+    );
+
+    let active_pending = format_cooldown_pending(&active_block, "Focus", UnlockScope::Session, now);
+    assert!(
+        active_pending.contains("the running session"),
+        "{active_pending}"
+    );
+    assert!(
+        active_pending.contains("Blocking stays active"),
+        "{active_pending}"
+    );
+    assert!(
+        active_pending.contains("deepworkctl unlock Focus session"),
+        "{active_pending}"
+    );
+
+    // Idle block requesting settings cooldown does not claim blocking stays active and includes `settings`.
+    let mut idle_block = sample_block("b2", "Protected");
+    idle_block.active = false;
+    idle_block.protected = true;
+    idle_block.cooldown_unlock_at = unlock_at;
+    let idle_req =
+        format_cooldown_requested(&idle_block, "Protected", UnlockScope::Settings, unlock_at);
+    assert!(idle_req.contains("settings"), "{idle_req}");
+    assert!(idle_req.contains("15 minutes"), "{idle_req}");
+    assert!(idle_req.contains("Settings stay locked"), "{idle_req}");
+    assert!(!idle_req.contains("Blocking stays active"), "{idle_req}");
+    assert!(
+        idle_req.contains("deepworkctl unlock Protected settings"),
+        "{idle_req}"
+    );
+
+    let idle_pending =
+        format_cooldown_pending(&idle_block, "Protected", UnlockScope::Settings, now);
+    assert!(idle_pending.contains("settings"), "{idle_pending}");
+    assert!(
+        idle_pending.contains("Settings stay locked"),
+        "{idle_pending}"
+    );
+    assert!(
+        !idle_pending.contains("Blocking stays active"),
+        "{idle_pending}"
+    );
+    assert!(
+        idle_pending.contains("deepworkctl unlock Protected settings"),
+        "{idle_pending}"
     );
 }
 
@@ -1250,4 +1455,125 @@ fn run_break_and_end_break_in_process() {
             );
         },
     );
+}
+
+#[test]
+fn status_prints_recovery_warning_above_empty_state_and_shows_corrupt_path() {
+    let clean = Status::default();
+    let mut clean_buf = Vec::new();
+    write_status(&clean, 1_000.0, &mut clean_buf).unwrap();
+    let clean_out = String::from_utf8(clean_buf).unwrap();
+    assert!(!clean_out.contains("Warning:"));
+    assert!(clean_out.contains("No blocks yet."));
+
+    let recovered = Status {
+        state_recovery: Some(StateRecoveryStatus {
+            outcome: StateRecoveryOutcome::ResetToEmpty,
+            reason: "Saved state could not be read and no usable backup was found, so DeepWork started without saved blocks.".into(),
+            corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+        }),
+        ..Default::default()
+    };
+    let mut rec_buf = Vec::new();
+    write_status(&recovered, 1_000.0, &mut rec_buf).unwrap();
+    let rec_out = String::from_utf8(rec_buf).unwrap();
+    let warn_pos = rec_out.find("Warning:").expect("expected Warning line");
+    let corrupt_pos = rec_out
+        .find("/var/lib/deepwork/state.json.corrupt")
+        .expect("expected corrupt path");
+    let empty_pos = rec_out
+        .find("No blocks yet.")
+        .expect("expected empty state line");
+    assert!(warn_pos < corrupt_pos);
+    assert!(corrupt_pos < empty_pos);
+    assert!(rec_out.contains("deepworkctl dismiss-recovery"));
+    assert!(USAGE.contains("dismiss-recovery"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_dismiss_recovery_and_status_dismiss_flag() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-recovery-unit-{}-{:?}-{}.sock",
+        std::process::id(),
+        thread::current().id(),
+        now().to_bits(),
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+
+    let recovery = Arc::new(Mutex::new(Some(StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::RestoredFromBackup,
+        reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
+        corrupt_path: Some("/tmp/state.json.corrupt".into()),
+    })));
+    let recovery_bg = recovery.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => Response::ok(Status {
+                                version: "test".into(),
+                                now: 1_000.0,
+                                state_recovery: recovery_bg.lock().unwrap().clone(),
+                                ..Default::default()
+                            }),
+                            Request::DismissStateRecovery => {
+                                *recovery_bg.lock().unwrap() = None;
+                                Response::ok(())
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    assert!(client.status().unwrap().state_recovery.is_some());
+    assert_eq!(run(&client, &["dismiss-recovery"]), Ok(()));
+    assert!(client.status().unwrap().state_recovery.is_none());
+
+    // Re-arm and verify `status --dismiss-recovery` clears it too.
+    *recovery.lock().unwrap() = Some(StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::ResetToEmpty,
+        reason: "Saved state was missing and its backup could not be read.".into(),
+        corrupt_path: None,
+    });
+    assert_eq!(run(&client, &["status", "--dismiss-recovery"]), Ok(()));
+    assert!(client.status().unwrap().state_recovery.is_none());
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
 }

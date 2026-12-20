@@ -855,3 +855,121 @@ fn enforce_and_meter_reports_all_metered_blocks_without_terminating() {
     assert!(active2.contains("b2"));
     assert!(!active2.contains("b3"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_allow_only_verified_flatpak_and_snap_rules() {
+    let mk =
+        |pid, ppid, exe: &str, system_exe, app_id: &str, unit: &str, verified: Option<&str>| Proc {
+            pid,
+            ppid,
+            comm: basename(exe).into(),
+            exe: exe.into(),
+            system_exe,
+            argv0: exe.into(),
+            cmdline: exe.into(),
+            app_id: Some(app_id.into()),
+            app_unit: Some(unit.into()),
+            verified_sandbox_id: verified.map(str::to_string),
+            start_time: 1,
+            ..Default::default()
+        };
+
+    let processes = vec![
+        // 1. Verified system Flatpak app + child process in the same app unit.
+        mk(
+            100,
+            2,
+            "/app/lib/firefox/firefox",
+            false,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-100.scope",
+            Some("flatpak:org.mozilla.firefox"),
+        ),
+        mk(
+            101,
+            100,
+            "/app/lib/firefox/web-content",
+            false,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-100.scope",
+            None,
+        ),
+        // 2. Verified Snap app + child process in the same snap scope.
+        mk(
+            200,
+            2,
+            "/snap/obsidian/42/obsidian",
+            true,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-200.scope",
+            Some("snap:obsidian_obsidian"),
+        ),
+        mk(
+            201,
+            200,
+            "/snap/obsidian/42/helper",
+            true,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-200.scope",
+            None,
+        ),
+        // 3. Spoofed Flatpak scope (same app_id, no verified_sandbox_id) -> must be closed.
+        mk(
+            300,
+            2,
+            "/home/user/game",
+            false,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-300.scope",
+            None,
+        ),
+        // 4. Spoofed Snap scope (same app_id, no verified_sandbox_id) -> must be closed.
+        mk(
+            301,
+            2,
+            "/usr/bin/game",
+            true,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-301.scope",
+            None,
+        ),
+        // 5. Verified Flatpak app that is NOT in the allowlist -> must be closed.
+        mk(
+            302,
+            2,
+            "/app/bin/discord",
+            false,
+            "com.discordapp.Discord",
+            "app-flatpak-com.discordapp.Discord-302.scope",
+            Some("flatpak:com.discordapp.Discord"),
+        ),
+        // 6. Existing canonical root-owned path rule still works alongside sandbox rules.
+        mk(
+            400,
+            2,
+            "/usr/bin/alacritty",
+            true,
+            "Alacritty",
+            "app-gnome-Alacritty-400.scope",
+            None,
+        ),
+    ];
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = fake_killer(Fake(processes, log.clone()));
+    let rules = AppRules {
+        allow_only: vec![(
+            vec![
+                "/usr/bin/alacritty".to_string(),
+                "flatpak:org.mozilla.firefox".to_string(),
+                "snap:obsidian_obsidian".to_string(),
+            ],
+            "Focus".to_string(),
+        )],
+        ..Default::default()
+    };
+    k.enforce(&rules);
+    let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+    assert_eq!(closed, vec![300, 301, 302]);
+}

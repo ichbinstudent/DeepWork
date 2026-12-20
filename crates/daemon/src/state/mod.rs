@@ -18,11 +18,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, Settings, TimeZone, fixed_zone, today_key, utc_offset,
+    Block, CompiledSchedule, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, TimeZone,
+    fixed_zone, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
-    Response, Stats,
+    Response, StateRecoveryStatus, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,8 +41,6 @@ pub(crate) fn min_typing_seconds(char_count: usize) -> f64 {
     (char_count as f64 * RANDOM_SECONDS_PER_CHAR).max(RANDOM_MIN_TYPING_FLOOR)
 }
 
-const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
-const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 const MAX_EVENTS: usize = 200;
 /// More blocks than anyone needs; keeps the state file bounded.
 const MAX_BLOCKS: usize = 500;
@@ -118,6 +117,15 @@ pub struct Persisted {
     pub guesses: BTreeMap<String, (u32, f64)>,
 }
 
+/// An active website allowlist entry in [`Plan`], paired with its block
+/// identifier and metadata for block pages, notifications, and throttling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanAllowlist {
+    pub block_id: String,
+    pub domains: BTreeSet<String>,
+    pub meta: BlockMeta,
+}
+
 /// What the enforcer should do right now.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Plan {
@@ -131,11 +139,11 @@ pub struct Plan {
     /// win, so adding websites to a locked block, which is allowed, can't
     /// push out ones it already blocked.
     pub priority: Vec<String>,
-    /// Active website allowlist sets (one per enforcing block with
+    /// Active website allowlist entries (one per enforcing block with
     /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
-    /// active: a site is allowed only when *every* set permits it and
+    /// active: a site is allowed only when *every* entry permits it and
     /// `domains` does not deny it.
-    pub allow_domains: Vec<BTreeSet<String>>,
+    pub allow_domains: Vec<PlanAllowlist>,
     /// Effective allowed domains across `allow_domains` (excluding any domain
     /// denied by `domains`), ordered by lock priority for browser policies.
     pub allowed_priority: Vec<String>,
@@ -206,6 +214,8 @@ pub struct Daemon {
     pub net: NetStatus,
     pub browser_policies: BrowserPolicyStatus,
     pub hardcore: HardcoreStatus,
+    /// Startup state recovery notice, cleared by `Request::DismissStateRecovery`.
+    pub state_recovery: Option<StateRecoveryStatus>,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
     /// Monotonic version bumped whenever block configs or settings change.
@@ -342,6 +352,7 @@ impl Daemon {
             net: NetStatus::default(),
             browser_policies: BrowserPolicyStatus::default(),
             hardcore: HardcoreStatus::default(),
+            state_recovery: None,
             caps,
             config_version: 1,
             block_counts,
