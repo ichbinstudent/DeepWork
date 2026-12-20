@@ -1,19 +1,19 @@
 //! The named pipe (`\\.\pipe\deepwork`) that the app and `deepworkctl` use.
 
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -24,14 +24,17 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, OpenThreadToken, WaitForSingleObject,
+};
 
 use deepwork_core::client::is_service_pipe;
 use deepwork_core::windows::{owned_by_admins, sid_string};
@@ -45,27 +48,36 @@ use crate::state::Daemon;
 /// instances, so nobody can pose as the service.
 const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012008b;;;AU)";
 
+/// Maximum time to wait for a newly connected client's first byte before
+/// timing out and releasing its [`Pending`] slot.
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// Read timeout for authenticated connections (matches Unix IPC).
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Write timeout for authenticated connections.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Write timeout for refusal responses so unread refusals cannot stall workers.
+const REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Connections waiting for their first byte so Windows can capture the
 /// client's security context for `ImpersonateNamedPipeClient`.
 const MAX_PENDING: usize = 16;
-static PENDING: AtomicUsize = AtomicUsize::new(0);
 
-/// One of the [`MAX_PENDING`]; freed when dropped.
-struct Pending(());
+/// One of the [`MAX_PENDING`] pre-auth slots for a pipe server; freed when dropped.
+struct Pending(Arc<AtomicUsize>);
 
 impl Pending {
-    fn take() -> Option<Pending> {
-        if PENDING.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
-            PENDING.fetch_sub(1, Ordering::SeqCst);
+    fn take(counter: &Arc<AtomicUsize>) -> Option<Pending> {
+        if counter.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING {
+            counter.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(Pending(()))
+        Some(Pending(Arc::clone(counter)))
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        PENDING.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -109,10 +121,214 @@ impl Drop for ImpersonationGuard {
     }
 }
 
-/// Authenticate and answer one client, then wait until it has read everything
-/// (for a client that never reads, as long as the process lives) and disconnect.
+/// Create an anonymous, manual-reset, initially non-signaled Win32 event for
+/// overlapped I/O.
+fn create_event() -> io::Result<OwnedHandle> {
+    // SAFETY: valid null pointers for default security and unnamed event.
+    let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `event` is a fresh valid handle we own.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event as RawHandle) })
+}
+
+/// Convert a `Duration` into a Win32 millisecond timeout, clamped below
+/// `INFINITE` (`u32::MAX`) so callers always get a bounded wait.
+fn timeout_millis(timeout: Duration) -> u32 {
+    let ms = u32::try_from(timeout.as_millis())
+        .unwrap_or(u32::MAX - 1)
+        .min(u32::MAX - 1);
+    if !timeout.is_zero() && ms == 0 { 1 } else { ms }
+}
+
+/// Wait for a pending overlapped operation on `h` up to `timeout`.
+///
+/// On timeout or wait failure, cancels `ov` with `CancelIoEx` and waits for
+/// `GetOverlappedResult(..., TRUE)` before returning so the kernel cannot
+/// access `ov` or the caller's I/O buffer after the stack frame is popped.
+///
+/// # Safety
+/// `h` must be a valid overlapped handle with an in-flight I/O operation
+/// associated with `ov` and `event`.
+unsafe fn wait_overlapped(
+    h: HANDLE,
+    event: &OwnedHandle,
+    ov: &mut OVERLAPPED,
+    timeout: Duration,
+) -> io::Result<usize> {
+    let mut transferred = 0u32;
+    // SAFETY: `event` is a valid Win32 event handle.
+    let wait =
+        unsafe { WaitForSingleObject(event.as_raw_handle() as HANDLE, timeout_millis(timeout)) };
+    match wait {
+        WAIT_OBJECT_0 => {
+            // SAFETY: `h` and `ov` are valid; `bWait = 1` retrieves completion.
+            if unsafe { GetOverlappedResult(h, ov, &mut transferred, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(transferred as usize)
+        }
+        WAIT_TIMEOUT => {
+            // SAFETY: `h` and `ov` are valid; cancel only this operation and
+            // wait for the kernel to finish before returning.
+            unsafe {
+                CancelIoEx(h, ov);
+                if GetOverlappedResult(h, ov, &mut transferred, 1) != 0 {
+                    return Ok(transferred as usize);
+                }
+                let err = GetLastError();
+                if err == ERROR_OPERATION_ABORTED {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "named pipe operation timed out",
+                    ));
+                }
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
+        }
+        _ => {
+            let wait_err = io::Error::last_os_error();
+            // SAFETY: cancel and drain `ov` before returning so the kernel
+            // cannot write to freed stack memory.
+            unsafe {
+                CancelIoEx(h, ov);
+                let _ = GetOverlappedResult(h, ov, &mut transferred, 1);
+            }
+            Err(wait_err)
+        }
+    }
+}
+
+/// Overlapped `Read`/`Write` adapter for a `FILE_FLAG_OVERLAPPED` named pipe
+/// handle with per-operation timeouts.
+struct OverlappedPipe<'a> {
+    handle: &'a OwnedHandle,
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl<'a> OverlappedPipe<'a> {
+    fn new(handle: &'a OwnedHandle, read_timeout: Duration, write_timeout: Duration) -> Self {
+        Self {
+            handle,
+            read_timeout,
+            write_timeout,
+        }
+    }
+}
+
+impl Read for OverlappedPipe<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let h = self.handle.as_raw_handle() as HANDLE;
+        let event = create_event()?;
+        // SAFETY: `OVERLAPPED` is a plain C struct where all-zeros is valid.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.as_raw_handle() as HANDLE;
+
+        // SAFETY: `h` is a valid overlapped pipe handle, `buf` is valid for
+        // `len` bytes, and `ov` remains on the stack until the I/O completes
+        // or is cancelled and drained by `GetOverlappedResult`.
+        let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), len, null_mut(), &mut ov) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BROKEN_PIPE {
+                return Ok(0);
+            }
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            // SAFETY: `ReadFile` returned `ERROR_IO_PENDING` for `ov`.
+            match unsafe { wait_overlapped(h, &event, &mut ov, self.read_timeout) } {
+                Ok(n) => Ok(n),
+                Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+                Err(e) => Err(e),
+            }
+        } else {
+            let mut transferred = 0u32;
+            // SAFETY: `h` and `ov` are valid and the read completed synchronously.
+            if unsafe { GetOverlappedResult(h, &ov, &mut transferred, 1) } == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            Ok(transferred as usize)
+        }
+    }
+}
+
+impl Write for OverlappedPipe<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let h = self.handle.as_raw_handle() as HANDLE;
+        let event = create_event()?;
+        // SAFETY: `OVERLAPPED` is a plain C struct where all-zeros is valid.
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.as_raw_handle() as HANDLE;
+
+        // SAFETY: `h` is a valid overlapped pipe handle, `buf` is valid for
+        // `len` bytes, and `ov` remains on the stack until the I/O completes
+        // or is cancelled and drained by `GetOverlappedResult`.
+        let ok = unsafe { WriteFile(h, buf.as_ptr(), len, null_mut(), &mut ov) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            // SAFETY: `WriteFile` returned `ERROR_IO_PENDING` for `ov`.
+            unsafe { wait_overlapped(h, &event, &mut ov, self.write_timeout) }
+        } else {
+            let mut transferred = 0u32;
+            // SAFETY: `h` and `ov` are valid and the write completed synchronously.
+            if unsafe { GetOverlappedResult(h, &ov, &mut transferred, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(transferred as usize)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Wait for a client to connect to an overlapped named pipe instance.
+fn connect_pipe(h: HANDLE) -> bool {
+    let Ok(event) = create_event() else {
+        return false;
+    };
+    // SAFETY: `OVERLAPPED` is a plain C struct where all-zeros is valid.
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event.as_raw_handle() as HANDLE;
+    // SAFETY: `h` is a valid overlapped pipe handle and `ov` stays on the
+    // stack until `GetOverlappedResult` completes.
+    if unsafe { ConnectNamedPipe(h, &mut ov) } != 0 {
+        return true;
+    }
+    match unsafe { GetLastError() } {
+        ERROR_PIPE_CONNECTED => true,
+        ERROR_IO_PENDING => {
+            let mut transferred = 0u32;
+            // SAFETY: `h` and `ov` are valid; `bWait = 1` blocks until a
+            // client connects or the pipe fails.
+            unsafe { GetOverlappedResult(h, &ov, &mut transferred, 1) != 0 }
+        }
+        _ => false,
+    }
+}
+
+/// Authenticate and answer one client with bounded overlapped I/O timeouts.
 fn serve_conn(
-    mut pipe: File,
+    pipe: OwnedHandle,
     daemon: Arc<RwLock<Daemon>>,
     saver: Arc<Saver>,
     allowed: Arc<Option<Vec<UserId>>>,
@@ -122,7 +338,10 @@ fn serve_conn(
     // `ImpersonateNamedPipeClient` can capture the client's security context
     // (otherwise it fails with `ERROR_CANNOT_IMPERSONATE`).
     let mut first = [0u8; 1];
-    let read_ok = matches!(pipe.read(&mut first), Ok(1));
+    let read_ok = matches!(
+        OverlappedPipe::new(&pipe, HANDSHAKE_READ_TIMEOUT, REFUSAL_WRITE_TIMEOUT).read(&mut first),
+        Ok(1)
+    );
     let caller = if read_ok { client(&pipe) } else { None };
     drop(pending);
 
@@ -140,9 +359,11 @@ fn serve_conn(
             return;
         };
         let _slot = slot;
+        let reader = OverlappedPipe::new(&pipe, CLIENT_READ_TIMEOUT, CLIENT_WRITE_TIMEOUT);
+        let writer = OverlappedPipe::new(&pipe, CLIENT_READ_TIMEOUT, CLIENT_WRITE_TIMEOUT);
         handle_conn_with_saver(
-            first.as_slice().chain(&pipe),
-            &pipe,
+            first.as_slice().chain(reader),
+            writer,
             daemon,
             saver,
             Some(caller),
@@ -155,13 +376,8 @@ fn serve_conn(
             return;
         };
         let _refusal = refusal;
-        handle_conn_with_saver(io::empty(), &pipe, daemon, saver, None, false);
-    }
-
-    // SAFETY: `pipe` still owns the handle.
-    unsafe {
-        FlushFileBuffers(h);
-        DisconnectNamedPipe(h);
+        let writer = OverlappedPipe::new(&pipe, HANDSHAKE_READ_TIMEOUT, REFUSAL_WRITE_TIMEOUT);
+        handle_conn_with_saver(io::empty(), writer, daemon, saver, None, false);
     }
 }
 
@@ -173,6 +389,7 @@ pub fn serve(
     allowed: Option<Vec<UserId>>,
 ) -> io::Result<()> {
     let allowed = Arc::new(allowed);
+    let pending_count = Arc::new(AtomicUsize::new(0));
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let sddl: Vec<u16> = SDDL.encode_utf16().chain([0]).collect();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -200,6 +417,7 @@ pub fn serve(
     loop {
         // The first instance must be ours: fail if someone else holds the name.
         let open_mode = PIPE_ACCESS_DUPLEX
+            | FILE_FLAG_OVERLAPPED
             | if first {
                 FILE_FLAG_FIRST_PIPE_INSTANCE
             } else {
@@ -243,14 +461,11 @@ pub fn serve(
         }
         first = false;
         // SAFETY: `h` is a fresh handle that we own from here on.
-        let pipe = unsafe { File::from_raw_handle(h as RawHandle) };
-        // SAFETY: valid pipe handle, synchronous mode.
-        let connected = unsafe { ConnectNamedPipe(h, null_mut()) } != 0
-            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-        if !connected {
+        let pipe = unsafe { OwnedHandle::from_raw_handle(h as RawHandle) };
+        if !connect_pipe(h) {
             continue;
         }
-        let Some(pending) = Pending::take() else {
+        let Some(pending) = Pending::take(&pending_count) else {
             // SAFETY: `pipe` still owns the handle.
             unsafe { DisconnectNamedPipe(h) };
             continue;
@@ -278,7 +493,7 @@ fn held_by_admins(path: &Path) -> bool {
 
 /// The caller: an administrator for SYSTEM and active members of the builtin
 /// Administrators group, otherwise their user SID.
-fn client(pipe: &File) -> Option<Caller> {
+fn client(pipe: &OwnedHandle) -> Option<Caller> {
     // SAFETY: plain Win32 calls with valid handles and out pointers;
     // impersonation is reverted by `ImpersonationGuard` on every exit path,
     // and the opened token handle is wrapped in `OwnedHandle`.
