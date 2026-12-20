@@ -19,8 +19,14 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup
+        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Lint shell scripts
+        run: shellcheck install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
+      - name: Lint workflows
+        run: actionlint .github/workflows/*.yml
+      - name: Check Python scripts
+        run: python3 -m py_compile .github/scripts/third_party_notices.py
       - name: Install Rust
         # The version in rust-toolchain.toml.
         run: rustup toolchain install
@@ -135,7 +141,8 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed gtk4 libadwaita
           tar -xzf dist/deepwork-*-linux-x86_64.tar.gz
-          for p in deepwork deepwork-daemon deepworkctl; do deepwork-*/bin/$p --version; done
+          dirs=(deepwork-*)
+          for p in deepwork deepwork-daemon deepworkctl; do "${dirs[0]}/bin/$p" --version; done
 
   # Security advisories, licenses and sources of all dependencies.
   dependencies:
