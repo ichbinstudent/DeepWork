@@ -13,8 +13,8 @@ use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
 use crate::util::{
-    badge, block_summary, decorative_icon, decorative_lock_icon, dot, icon_button, pill,
-    rebuild_listbox, set_control_name, set_row_key, text_button,
+    badge, block_summary, decorative_icon, decorative_lock_icon, dot, focus_listbox, icon_button,
+    pill, rebuild_listbox, set_control_name, set_row_key, text_button,
 };
 use crate::window::Ctx;
 
@@ -104,6 +104,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let tracker = Rc::new(RefCell::new(BlockListTracker::<BlocksRowKey>::default()));
     let update = {
         let ctx = ctx.clone();
+        let list = list.clone();
+        let empty_btn = empty_btn.clone();
+        let new_btn = new_btn.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
             let changed = tracker.borrow_mut().changed(
@@ -182,5 +185,49 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .child(&shell)
         .build();
     ctx.blocks_nav.add(&root);
+    {
+        let ctx_pop = Rc::downgrade(ctx);
+        let list_weak = list.downgrade();
+        let empty_weak = empty_btn.downgrade();
+        let new_weak = new_btn.downgrade();
+        ctx.blocks_nav.connect_popped(move |nav, _| {
+            if nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("list") {
+                return;
+            }
+            let nav_weak = nav.downgrade();
+            let (ctx_pop, list_weak, empty_weak, new_weak) = (
+                ctx_pop.clone(),
+                list_weak.clone(),
+                empty_weak.clone(),
+                new_weak.clone(),
+            );
+            gtk::glib::idle_add_local_once(move || {
+                let (Some(nav), Some(ctx), Some(list), Some(empty_btn), Some(new_btn)) = (
+                    nav_weak.upgrade(),
+                    ctx_pop.upgrade(),
+                    list_weak.upgrade(),
+                    empty_weak.upgrade(),
+                    new_weak.upgrade(),
+                ) else {
+                    return;
+                };
+                if nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("list")
+                    || ctx.current_page() != "blocks"
+                {
+                    return;
+                }
+                let target = ctx.take_editor_return_target();
+                let (block_id, row_index) = target
+                    .map(|t| (t.block_id, t.row_index))
+                    .unwrap_or((None, 0));
+                focus_listbox(
+                    &list,
+                    block_id.as_deref(),
+                    row_index,
+                    &[empty_btn.upcast_ref(), new_btn.upcast_ref()],
+                );
+            });
+        });
+    }
     ctx.blocks_nav.clone().upcast()
 }

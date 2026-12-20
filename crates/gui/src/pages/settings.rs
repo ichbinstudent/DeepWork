@@ -9,8 +9,8 @@ use deepwork_core::protocol::{NetStatus, Status};
 
 use crate::backup;
 use crate::util::{
-    FormError, decorative_icon, decorative_image, has_focus_within, log_and_format_client_error,
-    rebuild_listbox, set_row_key,
+    AsyncFocusGuard, FormError, decorative_icon, decorative_image, has_focus_within,
+    log_and_format_client_error, rebuild_listbox, set_row_key,
 };
 use crate::window::Ctx;
 
@@ -362,6 +362,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             if syncing.get() || in_flight.get() {
                 return;
             }
+            let focus_guard = AsyncFocusGuard::capture(target);
             settings_error.clear();
             in_flight.set(true);
             doh.set_sensitive(false);
@@ -402,6 +403,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     if let Err(e) = res {
                         settings_error.set_for(&target, &log_and_format_client_error(&e));
                     }
+                    focus_guard.restore();
                 },
             );
         }
@@ -444,6 +446,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 https_filter: current.https_filter,
                 warning_minutes: parsed,
             };
+            let focus_guard = AsyncFocusGuard::capture(row);
             warning_in_flight.set(true);
             row.set_sensitive(false);
             let (ctx2, row, warning_error, warning_in_flight, last_synced_warnings) = (
@@ -469,6 +472,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     if let Err(e) = res {
                         warning_error.set(&log_and_format_client_error(&e));
                     }
+                    focus_guard.restore();
                 },
             );
         });

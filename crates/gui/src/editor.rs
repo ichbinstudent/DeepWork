@@ -19,11 +19,12 @@ use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
-    FormError, FormStatus, decorative_icon, dot, icon_button, icon_button_labeled, list_summary,
-    pill, rebuild_listbox, set_control_name, set_row_key, text_button,
+    AsyncFocusGuard, FormError, FormStatus, decorative_icon, dot, has_focus_within, icon_button,
+    icon_button_labeled, list_summary, pill, rebuild_listbox, set_control_name, set_row_key,
+    text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
-use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
+use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget};
 
 mod blocking_rules;
 mod draft;
@@ -332,6 +333,28 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
     }
 }
 
+fn capture_return_target(ctx: &Ctx, existing: Option<&BlockStatus>) -> EditorReturnTarget {
+    let focused = gtk::prelude::GtkWindowExt::focus(&ctx.window);
+    let row_index = focused
+        .as_ref()
+        .and_then(|w| {
+            let mut cur = Some(w.clone());
+            while let Some(node) = cur {
+                if let Some(row) = node.downcast_ref::<gtk::ListBoxRow>() {
+                    return Some(row.index());
+                }
+                cur = node.parent();
+            }
+            None
+        })
+        .unwrap_or(0);
+    EditorReturnTarget {
+        block_id: existing.map(|b| b.id.clone()),
+        row_index,
+        trigger: focused.map(|w| w.downgrade()),
+    }
+}
+
 fn attach_async_app_refresh(
     page: &adw::NavigationPage,
     ed: &Rc<Editor>,
@@ -353,13 +376,30 @@ fn attach_async_app_refresh(
 }
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()), None);
+    let return_target = capture_return_target(ctx, existing);
+    open_with_draft_and_return(
+        ctx,
+        existing,
+        None,
+        Some(ctx.current_page()),
+        Some(return_target),
+        None,
+    );
 }
 
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    open_inner(ctx, None, cfg, None, Some(ctx.current_page()), None);
+    let return_target = capture_return_target(ctx, None);
+    open_inner(
+        ctx,
+        None,
+        cfg,
+        None,
+        Some(ctx.current_page()),
+        Some(return_target),
+        None,
+    );
 }
 
 #[cfg(test)]
@@ -368,7 +408,8 @@ pub(crate) fn open_with_return(
     existing: Option<&BlockStatus>,
     return_page: Option<String>,
 ) {
-    open_with_draft_and_return(ctx, existing, None, return_page, None);
+    let return_target = capture_return_target(ctx, existing);
+    open_with_draft_and_return(ctx, existing, None, return_page, Some(return_target), None);
 }
 
 #[cfg(test)]
@@ -377,11 +418,13 @@ pub(crate) fn open_with_pending_apps(
     existing: Option<&BlockStatus>,
     pending_apps: async_channel::Receiver<apps::InstalledSnapshot>,
 ) {
+    let return_target = capture_return_target(ctx, existing);
     open_with_draft_and_return(
         ctx,
         existing,
         None,
         Some(ctx.current_page()),
+        Some(return_target),
         Some(pending_apps),
     );
 }
@@ -391,6 +434,7 @@ fn open_with_draft_and_return(
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
@@ -400,6 +444,7 @@ fn open_with_draft_and_return(
         original,
         preserved,
         return_page,
+        return_target,
         pending_apps,
     );
 }
@@ -410,6 +455,7 @@ fn open_inner(
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let cfg = preserved
@@ -584,6 +630,7 @@ fn open_inner(
                     password: ed2.password.text().to_string(),
                 };
                 let return_page = ctx2.take_editor_return_page();
+                let return_target = ctx2.take_editor_return_target();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
                     open_with_draft_and_return(
@@ -591,6 +638,7 @@ fn open_inner(
                         Some(&fresh),
                         Some(preserved),
                         return_page,
+                        return_target,
                         None,
                     );
                 } else if let Some(target) = return_page
@@ -1410,6 +1458,7 @@ fn open_inner(
         del.set_sensitive(!locked);
         let ed = ed.clone();
         del.connect_activated(move |del_btn| {
+            let focus_guard = AsyncFocusGuard::capture(del_btn);
             let d = adw::AlertDialog::new(
                 Some("Delete this block?"),
                 Some(&format!(
@@ -1427,8 +1476,13 @@ fn open_inner(
                 {
                     del_btn.set_sensitive(false);
                     let block_name = ed2.draft.borrow().original.name.clone();
-                    let (ed3, del_btn, id_rpc, id_cd) =
-                        (ed2.clone(), del_btn.clone(), id.clone(), id);
+                    let (ed3, del_btn, id_rpc, id_cd, focus_guard) = (
+                        ed2.clone(),
+                        del_btn.clone(),
+                        id.clone(),
+                        id,
+                        focus_guard.clone(),
+                    );
                     ed2.ctx.store.run_and_refresh(
                         move |c| c.delete_block(&id_rpc),
                         move |res| match res {
@@ -1472,6 +1526,7 @@ fn open_inner(
                             Err(e) => {
                                 ed3.ctx.toast(&crate::util::log_and_format_client_error(&e));
                                 del_btn.set_sensitive(true);
+                                focus_guard.restore();
                             }
                         },
                     );
@@ -1657,11 +1712,24 @@ fn open_inner(
             let pw = Some(ed.password.text().to_string()).filter(|p| !p.is_empty());
             let id_opt = ed.id.clone();
             let is_edit = id_opt.is_some();
+            let focus_guard = AsyncFocusGuard::capture(btn);
             let do_save = {
-                let (ed, btn, cfg) = (ed.clone(), btn.clone(), cfg.clone());
+                let (ed, btn, cfg, focus_guard) =
+                    (ed.clone(), btn.clone(), cfg.clone(), focus_guard.clone());
                 move || {
                     btn.set_sensitive(false);
-                    let (ed2, btn, cfg_rpc, cfg_cd, original_cd, pw_rpc, pw_cd, id_rpc, id_cd) = (
+                    let (
+                        ed2,
+                        btn,
+                        cfg_rpc,
+                        cfg_cd,
+                        original_cd,
+                        pw_rpc,
+                        pw_cd,
+                        id_rpc,
+                        id_cd,
+                        focus_guard,
+                    ) = (
                         ed.clone(),
                         btn.clone(),
                         cfg.clone(),
@@ -1671,16 +1739,20 @@ fn open_inner(
                         pw.clone(),
                         id_opt.clone(),
                         id_opt.clone(),
+                        focus_guard.clone(),
                     );
                     ed.ctx.store.run_and_refresh(
                         move |c| match &id_rpc {
-                            Some(id) => c.update_block(id, cfg_rpc, pw_rpc),
-                            None => c.create_block(cfg_rpc, pw_rpc).map(|_| ()),
+                            Some(id) => c.update_block(id, cfg_rpc, pw_rpc).map(|()| None),
+                            None => c.create_block(cfg_rpc, pw_rpc).map(Some),
                         },
                         move |res| {
                             btn.set_sensitive(true);
                             match res {
-                                Ok(()) => {
+                                Ok(created_id) => {
+                                    if let Some(new_id) = created_id {
+                                        ed2.ctx.set_editor_return_block_id(Some(new_id));
+                                    }
                                     ed2.ctx.blocks_nav.pop();
                                     ed2.ctx
                                         .toast(if is_edit { "Saved" } else { "Block created" });
@@ -1740,10 +1812,12 @@ fn open_inner(
                                         );
                                     } else {
                                         ed2.ctx.toast("Cooldown active. Try again shortly.");
+                                        focus_guard.restore();
                                     }
                                 }
                                 Err(e) => {
                                     ed2.ctx.toast(&crate::util::log_and_format_client_error(&e));
+                                    focus_guard.restore();
                                 }
                             }
                         },
@@ -1791,8 +1865,21 @@ fn open_inner(
         });
     }
     ctx.set_editor_return_page(return_page);
+    ctx.set_editor_return_target(return_target);
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
+    let _ = name.grab_focus();
+    let name_weak = name.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(name) = name_weak.upgrade()
+            && name.is_visible()
+            && name.is_sensitive()
+            && name.is_mapped()
+            && !has_focus_within(&name)
+        {
+            let _ = name.grab_focus();
+        }
+    });
 
     if let Some(rx) = pending_apps {
         attach_async_app_refresh(&page, &ed, rx);
