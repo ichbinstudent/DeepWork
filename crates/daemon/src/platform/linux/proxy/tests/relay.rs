@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use super::super::*;
 use super::{LOCAL, drain, http_relay, pair, shared};
+use crate::webfilter::AllowlistRule;
 
 #[test]
 fn later_requests_on_a_connection_are_checked() {
@@ -188,7 +189,15 @@ fn relays_end_when_allowlist_excludes_their_site() {
     proxy.set_blocked(
         WebRules {
             blocked: HashSet::new(),
-            allowlists: vec![["docs.rs".into()].into()],
+            allowlists: vec![AllowlistRule {
+                id: "allow-1".into(),
+                domains: ["docs.rs".into()].into(),
+                meta: BlockMeta {
+                    block_name: "Docs Only".into(),
+                    unblock_at: None,
+                    break_available: false,
+                },
+            }],
         },
         HashMap::new(),
     );

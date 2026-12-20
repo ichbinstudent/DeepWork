@@ -39,6 +39,30 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert!(last.has_css_class("muted-text"));
         assert_eq!(last.wrap_mode(), gtk::pango::WrapMode::WordChar);
 
+        // stat_tile_with_dynamic_subtitle
+        let (dyn_tile, dyn_value, dyn_sub) =
+            stat_tile_with_dynamic_subtitle("WEBSITES BLOCKED (7D)");
+        assert_eq!(dyn_tile.accessible_role(), gtk::AccessibleRole::Group);
+        assert!(dyn_tile.has_css_class("stat-tile"));
+        assert!(dyn_value.has_css_class("stat-value"));
+        assert!(dyn_sub.has_css_class("caption"));
+        assert!(dyn_sub.has_css_class("muted-text"));
+        assert!(!dyn_sub.get_visible());
+        set_stat_tile_subtitle(
+            &dyn_tile,
+            &dyn_value,
+            &dyn_sub,
+            Some("Counting requires Filter all web traffic"),
+        );
+        assert!(dyn_sub.get_visible());
+        assert_eq!(
+            dyn_sub.label().as_str(),
+            "Counting requires Filter all web traffic"
+        );
+        set_stat_tile_subtitle(&dyn_tile, &dyn_value, &dyn_sub, None);
+        assert!(!dyn_sub.get_visible());
+        assert_eq!(dyn_sub.label().as_str(), "");
+
         // label_container
         let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
         label_container(&card, gtk::AccessibleRole::Group, &heading);

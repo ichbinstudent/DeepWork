@@ -431,6 +431,9 @@ impl Client {
             import_stats,
         })
     }
+    pub fn dismiss_state_recovery(&self) -> Result<()> {
+        self.call_unit(&Request::DismissStateRecovery)
+    }
 }
 
 #[cfg(test)]

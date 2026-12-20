@@ -837,3 +837,208 @@ fn terminate_skips_non_user_uid() {
         "child should remain alive when is_user_account rejects its uid"
     );
 }
+
+#[test]
+fn parses_flatpak_info_application_name() {
+    let valid = "\
+[Application]
+name=org.mozilla.firefox
+runtime=org.freedesktop.Platform/x86_64/23.08
+
+[Instance]
+name=ignored.other.Name
+";
+    assert_eq!(flatpak_info_app_name(valid), Some("org.mozilla.firefox"));
+
+    let wrong_section = "\
+[Instance]
+name=org.mozilla.firefox
+";
+    assert_eq!(flatpak_info_app_name(wrong_section), None);
+    assert_eq!(flatpak_info_app_name("[Application]\nname=\n"), None);
+}
+
+#[test]
+fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-linux-proc-sandbox-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let uid = fs::metadata(&base).unwrap().uid();
+    let wrong_uid = uid.wrapping_add(1);
+
+    // --- Flatpak ---
+    let fp_root = base.join("flatpak");
+    let app_files = fp_root.join("app/org.mozilla.firefox/x86_64/stable/abcdef/files");
+    fs::create_dir_all(&app_files).unwrap();
+    let canonical_fp_root = fs::canonicalize(&fp_root).unwrap();
+    let fp_root_str = canonical_fp_root.to_str().unwrap();
+
+    let fp_info = "[Application]\nname=org.mozilla.firefox\n";
+    let fp_mountinfo = format!(
+        "50 40 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
+    );
+    assert!(verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        fp_info,
+        &fp_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Btrfs subvolume prefix in mountinfo root is stripped using super_options.
+    let fp_btrfs_mountinfo = format!(
+        "50 40 0:30 /@{fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - btrfs /dev/sda2 rw,subvol=/@\n"
+    );
+    assert!(verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        fp_info,
+        &fp_btrfs_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Wrong UID (simulating user-installed ~/.local/share/flatpak) fails.
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        fp_info,
+        &fp_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        wrong_uid,
+    ));
+
+    // Mismatched .flatpak-info name fails.
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        "[Application]\nname=com.other.App\n",
+        &fp_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Untrusted tmpfs or spoofed prefix fails.
+    let spoofed_tmpfs = format!(
+        "50 40 0:99 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro - tmpfs tmpfs rw\n"
+    );
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        fp_info,
+        &spoofed_tmpfs,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+    let spoofed_prefix = format!(
+        "50 40 8:1 /tmp/fake{fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro - ext4 /dev/sda1 rw\n"
+    );
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        fp_info,
+        &spoofed_prefix,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Mismatched /proc/<pid>/root/app inode fails.
+    let decoy_app = base.join("decoy-app");
+    fs::create_dir_all(&decoy_app).unwrap();
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        fp_info,
+        &fp_mountinfo,
+        &fp_root,
+        Some(&decoy_app),
+        uid,
+    ));
+
+    // --- Snap ---
+    let snap_root = base.join("snap");
+    let snap_rev = snap_root.join("obsidian/42");
+    fs::create_dir_all(&snap_rev).unwrap();
+    let canonical_snap_root = fs::canonicalize(&snap_root).unwrap();
+    let snap_root_str = canonical_snap_root.to_str().unwrap();
+
+    // Strict snap: squashfs `/` + squashfs `/snap/<pkg>/<rev>`.
+    let strict_snap_mountinfo = format!(
+        "10 1 7:1 / / ro,relatime - squashfs /dev/loop1 ro\n\
+         20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime shared:2 - squashfs /dev/loop2 ro\n"
+    );
+    assert!(verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        "/usr/bin/env",
+        false,
+        &strict_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+
+    // Classic snap: ext4 `/` + root-owned exe under snap mount + squashfs `/snap/<pkg>/<rev>`.
+    let classic_snap_mountinfo = format!(
+        "10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+         20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime shared:2 - squashfs /dev/loop2 ro\n"
+    );
+    assert!(verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &format!("{snap_root_str}/obsidian/42/obsidian"),
+        true,
+        &classic_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+
+    // Spoofed user scope on a host where `/snap/obsidian/42` is mounted: ext4 `/` + non-snap exe -> REJECTED!
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        "/usr/bin/game",
+        true,
+        &classic_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+    // Non-root-owned exe even with matching path string -> REJECTED!
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &format!("{snap_root_str}/obsidian/42/obsidian"),
+        false,
+        &classic_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+    // Non-squashfs mount at `/snap/obsidian/42` -> REJECTED!
+    let fake_snap_fs = format!(
+        "10 1 7:1 / / ro,relatime - squashfs /dev/loop1 ro\n\
+         20 10 8:1 / {snap_root_str}/obsidian/42 ro,nodev,relatime - ext4 /dev/sda1 rw\n"
+    );
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        "/usr/bin/env",
+        false,
+        &fake_snap_fs,
+        &snap_root,
+        uid,
+    ));
+    // Wrong UID owner -> REJECTED!
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        "/usr/bin/env",
+        false,
+        &strict_snap_mountinfo,
+        &snap_root,
+        wrong_uid,
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -611,7 +611,7 @@ fn run() {
         return;
     }
 
-    let persisted = persist::load(&state_file).unwrap_or_else(|e| {
+    let loaded = persist::load(&state_file).unwrap_or_else(|e| {
         eprintln!("deepwork: {e}");
         std::process::exit(1);
     });
@@ -623,7 +623,8 @@ fn run() {
     };
 
     let caps = enforcer.capabilities();
-    let mut daemon_state = Daemon::new(persisted, enforcer.boot_id(), caps.clone());
+    let mut daemon_state = Daemon::new(loaded.persisted, enforcer.boot_id(), caps.clone());
+    daemon_state.state_recovery = loaded.recovery;
     daemon_state.sync_clock_and_zone(
         deepwork_core::now(),
         steady_seconds(),

@@ -25,7 +25,7 @@ mod schedule;
 use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
-use blocking_rules::{build_app_group, build_website_group, render_apps};
+use blocking_rules::{PAGE_SIZE, build_app_group, build_website_group, render_apps};
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
@@ -45,6 +45,12 @@ struct Editor {
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    sites_search: gtk::SearchEntry,
+    exceptions_search: gtk::SearchEntry,
+    sites_limit: Cell<usize>,
+    exceptions_limit: Cell<usize>,
+    sites_announce_debounce: RefCell<Option<glib::SourceId>>,
+    exceptions_announce_debounce: RefCell<Option<glib::SourceId>>,
     add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
@@ -78,6 +84,16 @@ impl Editor {
         let add_site = adw::EntryRow::builder()
             .title("Add website, e.g. reddit.com")
             .show_apply_button(true)
+            .build();
+        let sites_search = gtk::SearchEntry::builder()
+            .placeholder_text("Search websites")
+            .hexpand(true)
+            .margin_top(12)
+            .build();
+        let exceptions_search = gtk::SearchEntry::builder()
+            .placeholder_text("Search website exceptions")
+            .hexpand(true)
+            .margin_top(12)
             .build();
         let add_exception = adw::EntryRow::builder()
             .title("Add exception, e.g. linkedin.com")
@@ -143,6 +159,12 @@ impl Editor {
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
+            sites_search,
+            exceptions_search,
+            sites_limit: Cell::new(PAGE_SIZE),
+            exceptions_limit: Cell::new(PAGE_SIZE),
+            sites_announce_debounce: RefCell::new(None),
+            exceptions_announce_debounce: RefCell::new(None),
             add_site,
             import_sites,
             add_exception,
@@ -190,6 +212,15 @@ impl Editor {
             cancellable.cancel();
         }
         self.importing.set(false);
+    }
+
+    pub(super) fn cancel_search_announcements(&self) {
+        if let Some(id) = self.sites_announce_debounce.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
+            id.remove();
+        }
     }
 }
 
@@ -262,42 +293,19 @@ fn attach_async_app_refresh(
 
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(
-        ctx,
-        existing,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        None,
-    );
+    open_with_draft_and_return(ctx, existing, None, Some(return_target), None);
 }
 
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
     let return_target = capture_return_target(ctx, None);
-    open_inner(
-        ctx,
-        None,
-        cfg,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        None,
-    );
-}
-
-/// Open the block editor for a new unlocked block pre-populated as a duplicate
-/// of `source`, with `protect_until` reset and a unique copy name.
-pub fn open_duplicate(ctx: &Rc<Ctx>, source: &BlockConfig) {
-    let return_target = capture_return_target(ctx, None);
-    open_duplicate_with_return(ctx, source, Some(ctx.current_page()), Some(return_target));
+    open_inner(ctx, None, cfg, None, Some(return_target), None);
 }
 
 pub(super) fn open_duplicate_with_return(
     ctx: &Rc<Ctx>,
     source: &BlockConfig,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
 ) {
     let status = ctx.store.status();
@@ -305,17 +313,7 @@ pub(super) fn open_duplicate_with_return(
         .iter()
         .flat_map(|s| s.blocks.iter().map(|b| b.config.name.as_str()));
     let cfg = source.duplicate(existing_names);
-    open_inner(ctx, None, cfg, None, return_page, return_target, None);
-}
-
-#[cfg(test)]
-pub(crate) fn open_with_return(
-    ctx: &Rc<Ctx>,
-    existing: Option<&BlockStatus>,
-    return_page: Option<String>,
-) {
-    let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(ctx, existing, None, return_page, Some(return_target), None);
+    open_inner(ctx, None, cfg, None, return_target, None);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -325,21 +323,13 @@ pub(crate) fn open_with_pending_apps(
     pending_apps: async_channel::Receiver<apps::InstalledSnapshot>,
 ) {
     let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(
-        ctx,
-        existing,
-        None,
-        Some(ctx.current_page()),
-        Some(return_target),
-        Some(pending_apps),
-    );
+    open_with_draft_and_return(ctx, existing, None, Some(return_target), Some(pending_apps));
 }
 
 fn open_with_draft_and_return(
     ctx: &Rc<Ctx>,
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
@@ -349,7 +339,6 @@ fn open_with_draft_and_return(
         existing,
         original,
         preserved,
-        return_page,
         return_target,
         pending_apps,
     );
@@ -360,7 +349,6 @@ fn open_inner(
     existing: Option<&BlockStatus>,
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
-    return_page: Option<String>,
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
@@ -429,9 +417,10 @@ fn open_inner(
 
     let page = build_editor_page(&ed, &page_box, &prefs, &name, password_error, has_password);
 
-    ctx.set_editor_return_page(return_page);
     ctx.set_editor_return_target(return_target);
-    ctx.go("blocks");
+    if ctx.current_page() != "focus" {
+        ctx.go("focus");
+    }
     ctx.blocks_nav.push(&page);
     let _ = name.grab_focus();
     let name_weak = name.downgrade();

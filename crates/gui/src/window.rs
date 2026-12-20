@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::client::{self, ClientError};
-use deepwork_core::protocol::{Capabilities, Status};
+use deepwork_core::protocol::{Capabilities, StateRecoveryOutcome, StateRecoveryStatus, Status};
 use gtk::gio;
 
 use crate::a11y;
@@ -39,7 +39,7 @@ pub struct Ctx {
     pub store: Rc<Store>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
-    /// Navigation stack of the "Blocks" page (the editor is pushed here).
+    /// Navigation stack of the "Focus" page (the block editor is pushed here).
     pub blocks_nav: adw::NavigationView,
     /// Fires when the window gets narrow, so pages can adapt.
     pub narrow: adw::Breakpoint,
@@ -47,7 +47,6 @@ pub struct Ctx {
     pub compact: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
     current_page: RefCell<String>,
-    editor_return_page: RefCell<Option<String>>,
     editor_return_target: RefCell<Option<EditorReturnTarget>>,
     announcer: RefCell<Announcer>,
     editor_guards: RefCell<Vec<EditorGuard>>,
@@ -152,16 +151,6 @@ impl Ctx {
         self.current_page.borrow().clone()
     }
 
-    /// Record the sidebar page to return to when the block editor closes.
-    pub fn set_editor_return_page(&self, page: Option<String>) {
-        *self.editor_return_page.borrow_mut() = page;
-    }
-
-    /// Take and clear the recorded editor return page.
-    pub fn take_editor_return_page(&self) -> Option<String> {
-        self.editor_return_page.borrow_mut().take()
-    }
-
     /// Record the focus target to restore when the block editor closes.
     pub fn set_editor_return_target(&self, target: Option<EditorReturnTarget>) {
         *self.editor_return_target.borrow_mut() = target;
@@ -246,12 +235,6 @@ const NAV: &[NavItem] = &[
         title: "Focus",
         icon: "dw-focus-symbolic",
         action: "nav-focus",
-    },
-    NavItem {
-        name: "blocks",
-        title: "Blocks",
-        icon: "dw-shield-symbolic",
-        action: "nav-blocks",
     },
     NavItem {
         name: "freeze",
@@ -421,41 +404,27 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
             retry_failed_toast: "Still can't connect: another program is posing as the DeepWork \
                 service.",
         },
-        OfflineCategory::Protocol(detail) => {
-            let description = if detail.trim().is_empty() {
-                "The app received an invalid or incompatible response from the service. Restart \
-                 or update both the DeepWork app and the background service."
-                    .to_string()
-            } else {
-                format!(
-                    "The app received an invalid or incompatible response from the service ({}). \
-                     Restart or update both the DeepWork app and the background service.",
-                    gtk::glib::markup_escape_text(detail.trim())
-                )
-            };
-            OfflinePresentation {
-                icon: "dialog-error-symbolic",
-                title: "Couldn't understand the DeepWork service",
-                description,
-                command: None,
-                sidebar_label: "Protocol error",
-                alert_state: "offline:protocol",
-                alert_message: "Couldn't understand the response from the DeepWork service.",
-                retry_failed_toast: "Still can't connect: invalid response from the DeepWork \
-                    service.",
-            }
-        }
-        OfflineCategory::Unavailable(detail) => {
-            let description = if detail.trim().is_empty() {
-                "The DeepWork service is currently unavailable. Try again in a moment, or check \
-                 that the service is running properly."
-                    .to_string()
-            } else {
-                format!(
-                    "The DeepWork service is currently unavailable ({}). Try again in a moment, \
-                     or check that the service is running properly.",
-                    gtk::glib::markup_escape_text(detail.trim())
-                )
+        OfflineCategory::Protocol(_) => OfflinePresentation {
+            icon: "dialog-error-symbolic",
+            title: "Couldn't understand the DeepWork service",
+            description: "The app received an invalid or incompatible response from the service. \
+                 Restart or update both the DeepWork app and the background service."
+                .to_string(),
+            command: None,
+            sidebar_label: "Protocol error",
+            alert_state: "offline:protocol",
+            alert_message: "Couldn't understand the response from the DeepWork service.",
+            retry_failed_toast: "Still can't connect: invalid response from the DeepWork \
+                service.",
+        },
+        OfflineCategory::Unavailable(_) => {
+            let description = match error {
+                Some(ClientError::Refused { message, .. }) if !message.trim().is_empty() => {
+                    crate::util::glib_escape(message.trim())
+                }
+                _ => "The DeepWork service is currently unavailable. Try again in a moment, or \
+                     check that the service is running properly."
+                    .to_string(),
             };
             OfflinePresentation {
                 icon: "dialog-error-symbolic",
@@ -508,6 +477,47 @@ fn version_mismatch_banner(
             show_quit_button: false,
         }),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateRecoveryBanner {
+    title: String,
+    alert_state: String,
+}
+
+fn state_recovery_banner(recovery: Option<&StateRecoveryStatus>) -> Option<StateRecoveryBanner> {
+    let recovery = recovery?;
+    let mut title = if recovery.reason.trim().is_empty() {
+        match recovery.outcome {
+            StateRecoveryOutcome::RestoredFromBackup => {
+                "DeepWork restored your previous backup after a state file problem.".to_string()
+            }
+            StateRecoveryOutcome::ResetToEmpty => {
+                "DeepWork could not load your saved state and started without saved blocks."
+                    .to_string()
+            }
+            StateRecoveryOutcome::Unknown => {
+                "DeepWork recovered from a state file problem on startup.".to_string()
+            }
+        }
+    } else {
+        recovery.reason.trim().to_string()
+    };
+    if let Some(path) = recovery
+        .corrupt_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        title.push_str(&format!(" Unreadable file saved at {path}."));
+    }
+    let alert_state = format!(
+        "recovery:{:?}:{}:{}",
+        recovery.outcome,
+        recovery.reason.trim(),
+        recovery.corrupt_path.as_deref().unwrap_or("")
+    );
+    Some(StateRecoveryBanner { title, alert_state })
 }
 
 #[derive(Clone)]
@@ -689,7 +699,6 @@ pub fn build(
         compact: compact.clone(),
         go_to: RefCell::new(None),
         current_page: RefCell::new(NAV[0].name.to_string()),
-        editor_return_page: RefCell::new(None),
         editor_return_target: RefCell::new(None),
         announcer: RefCell::new(Announcer::new()),
         editor_guards: RefCell::new(Vec::new()),
@@ -703,31 +712,6 @@ pub fn build(
         });
     }
 
-    {
-        let ctx_pop = ctx.clone();
-        ctx.blocks_nav.connect_popped(move |nav, _| {
-            if nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list")
-                && let Some(target) = ctx_pop.take_editor_return_page()
-                && target != ctx_pop.current_page()
-            {
-                ctx_pop.go(&target);
-                if let Some(return_target) = ctx_pop.take_editor_return_target()
-                    && let Some(trigger_weak) = return_target.trigger
-                {
-                    gtk::glib::idle_add_local_once(move || {
-                        if let Some(trigger) = trigger_weak.upgrade()
-                            && trigger.is_visible()
-                            && trigger.is_sensitive()
-                            && trigger.is_mapped()
-                        {
-                            let _ = trigger.grab_focus();
-                        }
-                    });
-                }
-            }
-        });
-    }
-
     // ---------------------------------------------------------------- content
     // Not homogeneous: the window's minimum size follows the visible page only.
     let stack = gtk::Stack::builder()
@@ -736,7 +720,6 @@ pub fn build(
         .vhomogeneous(false)
         .build();
     stack.add_named(&pages::dashboard::build(&ctx), Some("focus"));
-    stack.add_named(&pages::blocks::build(&ctx), Some("blocks"));
     stack.add_named(&pages::freeze::build(&ctx), Some("freeze"));
     stack.add_named(&pages::stats::build(&ctx), Some("stats"));
     stack.add_named(&pages::settings::build(&ctx), Some("settings"));
@@ -901,14 +884,27 @@ pub fn build(
             }
         });
     }
+    let recovery_banner = adw::Banner::builder()
+        .name("state-recovery-banner")
+        .button_label("Dismiss")
+        .use_markup(false)
+        .build();
+    {
+        let ctx = ctx.clone();
+        recovery_banner.connect_button_clicked(move |_| {
+            ctx.act(|client| client.dismiss_state_recovery(), |_| {});
+        });
+    }
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&mismatch);
+    column.append(&recovery_banner);
     column.append(&top);
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
     window.set_content(Some(&toasts));
 
     let was_online = Cell::new(None::<bool>);
+    let last_offline_error = RefCell::new(None::<String>);
     let update = {
         let ctx = ctx.clone();
         let store = store.clone();
@@ -918,6 +914,7 @@ pub fn build(
         let content = content.clone();
         let split = split.clone();
         let mismatch = mismatch.clone();
+        let recovery_banner = recovery_banner.clone();
         let offline = offline.clone();
         move || {
             if !store.loaded() {
@@ -937,6 +934,7 @@ pub fn build(
                 row.grab_focus();
             }
             if online {
+                last_offline_error.borrow_mut().take();
                 offline.clear_retry_status();
                 ctx.announce_change(
                     "service",
@@ -980,6 +978,19 @@ pub fn build(
                     ctx.record_announcement_state("mismatch", "ok");
                 }
                 mismatch.set_revealed(banner.is_some());
+                let recovery = state_recovery_banner(s.state_recovery.as_ref());
+                if let Some(banner) = &recovery {
+                    recovery_banner.set_title(&banner.title);
+                    ctx.announce_alert(
+                        "state_recovery",
+                        &banner.alert_state,
+                        Some(&banner.title),
+                        gtk::AccessibleAnnouncementPriority::High,
+                    );
+                } else {
+                    ctx.record_announcement_state("state_recovery", "ok");
+                }
+                recovery_banner.set_revealed(recovery.is_some());
                 let now = deepwork_core::now();
                 let n = s.blocks.iter().filter(|b| b.enforcing).count();
                 service_dot.remove_css_class("offline");
@@ -994,7 +1005,20 @@ pub fn build(
                     "Service running".to_string()
                 });
             } else {
+                recovery_banner.set_revealed(false);
                 let err = store.error();
+                if let Some(ref e) = err
+                    && !matches!(e, ClientError::Refused { .. })
+                {
+                    let detail = e.to_string();
+                    let mut last = last_offline_error.borrow_mut();
+                    if last.as_deref() != Some(detail.as_str()) {
+                        eprintln!("deepwork: service offline: {detail}");
+                        *last = Some(detail);
+                    }
+                } else {
+                    last_offline_error.borrow_mut().take();
+                }
                 let presentation = offline_presentation(err.as_ref());
                 offline.apply(&presentation);
                 service_dot.add_css_class("offline");
