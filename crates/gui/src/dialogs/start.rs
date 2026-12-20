@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -6,6 +6,7 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{format_duration, format_time};
 
+use super::timers::DebounceTimer;
 use super::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell, vbox};
 use crate::a11y;
 use crate::announce::format_duration_announcement;
@@ -169,7 +170,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     });
     let total = Rc::new(Cell::new(initial));
     let updating = Rc::new(Cell::new(false));
-    let debounce: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::default();
+    let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     let in_flight = Rc::new(Cell::new(false));
     let refresh = {
         let (ctx, big, ends, total, go, block, debounce, in_flight) = (
@@ -179,7 +180,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             total.clone(),
             go.clone(),
             block.clone(),
-            debounce.clone(),
+            debounce,
             in_flight.clone(),
         );
         move |announce: bool| {
@@ -193,27 +194,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             ends.set_label(&ends_text);
             go.set_sensitive(!in_flight.get() && m > 0);
             if announce {
-                if let Some(id) = debounce.borrow_mut().take() {
-                    id.remove();
-                }
                 let msg = format_duration_announcement(&duration, &ends_text);
-                let (ctx, debounce_cb) = (ctx.clone(), debounce.clone());
-                let id = gtk::glib::timeout_add_local_once(DEBOUNCE, move || {
-                    debounce_cb.borrow_mut().take();
+                let ctx = ctx.clone();
+                debounce.schedule(move || {
                     ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                 });
-                *debounce.borrow_mut() = Some(id);
             }
         }
     };
-    {
-        let debounce = debounce.clone();
-        dialog.connect_closed(move |_| {
-            if let Some(id) = debounce.borrow_mut().take() {
-                id.remove();
-            }
-        });
-    }
     let set_total = {
         let (hours, minutes, toggles, total, updating, refresh) = (
             hours.clone(),
