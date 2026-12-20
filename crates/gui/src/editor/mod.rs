@@ -193,7 +193,7 @@ impl Editor {
             choose_app: gtk::Button::builder()
                 .child(
                     &adw::ButtonContent::builder()
-                        .label("Choose app")
+                        .label("Choose apps")
                         .icon_name("view-app-grid-symbolic")
                         .build(),
                 )

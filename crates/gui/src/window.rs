@@ -1105,11 +1105,26 @@ fn debug_hooks(ctx: &Rc<Ctx>) {
                         .collect();
                     eprintln!("{kind} apps ({}): {}", list.len(), list.join("; "));
                 }
+                let chosen: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
                 crate::dialogs::choose_app(
                     &ctx2,
                     &installed,
                     deepwork_core::model::AppMode::Block,
-                    |_| {},
+                    vec![],
+                    vec![],
+                    move |entry, active| {
+                        let mut list = chosen.borrow_mut();
+                        if active {
+                            for r in &entry.rules {
+                                if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                                    list.push(r.clone());
+                                }
+                            }
+                        } else {
+                            list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+                        }
+                        Ok(list.clone())
+                    },
                 );
             }
             (Ok("lists"), Some(b)) => {

@@ -1109,7 +1109,15 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
-            let mode = ed.draft.borrow().config.app_mode;
+            let (mode, selected, fixed) = {
+                let draft = ed.draft.borrow();
+                let fixed = if draft.locked && draft.original.app_mode == AppMode::Block {
+                    draft.original.apps.clone()
+                } else {
+                    vec![]
+                };
+                (draft.config.app_mode, draft.config.apps.clone(), fixed)
+            };
             if ed.installed.borrow().is_empty()
                 && let Some(cached) = apps::cached_installed()
             {
@@ -1117,26 +1125,52 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             }
             let ed2 = ed.clone();
             let installed = ed.installed.borrow();
-            dialogs::choose_app(&ed.ctx, &installed, mode, move |entry| {
-                let result = if cfg!(target_os = "linux") && mode == AppMode::Allow {
-                    match &entry.allow_path {
-                        Some(path) => ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path)),
-                        None => Err(
-                            "Allow-only mode on Linux requires a root-owned system executable, system Flatpak, or Snap."
-                                .into(),
-                        ),
+            dialogs::choose_app(
+                &ed.ctx,
+                &installed,
+                mode,
+                selected,
+                fixed,
+                move |entry, active| {
+                    let result = if active {
+                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                            match &entry.allow_path {
+                                Some(path) => {
+                                    ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path))
+                                }
+                                None => Err(
+                                    "Allow-only mode on Linux requires a root-owned system executable, system Flatpak, or Snap."
+                                        .into(),
+                                ),
+                            }
+                        } else {
+                            ed2.draft.borrow_mut().add_apps(&entry.rules)
+                        }
+                    } else {
+                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                            if let Some(path) = &entry.allow_path {
+                                ed2.draft
+                                    .borrow_mut()
+                                    .remove_apps(std::slice::from_ref(path));
+                            }
+                        } else {
+                            ed2.draft.borrow_mut().remove_apps(&entry.rules);
+                        }
+                        Ok(())
+                    };
+                    match result {
+                        Ok(()) => {
+                            ed2.app_error.clear();
+                            render_apps(&ed2);
+                            Ok(ed2.draft.borrow().config.apps.clone())
+                        }
+                        Err(e) => {
+                            ed2.app_error.set(&e);
+                            Err(e)
+                        }
                     }
-                } else {
-                    ed2.draft.borrow_mut().add_apps(&entry.rules)
-                };
-                match result {
-                    Ok(_) => {
-                        ed2.app_error.clear();
-                        render_apps(&ed2);
-                    }
-                    Err(e) => ed2.app_error.set(&e),
-                }
-            });
+                },
+            );
         });
     }
     ed.apps_group.set_header_suffix(Some(&choose));

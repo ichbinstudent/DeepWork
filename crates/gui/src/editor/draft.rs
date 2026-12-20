@@ -382,6 +382,17 @@ impl BlockDraft {
         }
     }
 
+    pub(super) fn remove_apps(&mut self, rules: &[String]) {
+        let locked_block = self.locked && self.original.app_mode == AppMode::Block;
+        let original_apps = &self.original.apps;
+        self.config.apps.retain(|a| {
+            if !rules.iter().any(|r| a.eq_ignore_ascii_case(r)) {
+                return true;
+            }
+            locked_block && original_apps.iter().any(|o| o.eq_ignore_ascii_case(a))
+        });
+    }
+
     pub(super) fn can_add_apps(&self) -> bool {
         !self.locked || self.original.app_mode == AppMode::Block
     }
