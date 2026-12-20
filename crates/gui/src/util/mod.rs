@@ -1,0 +1,63 @@
+//! Small widget helpers.
+
+mod focus;
+mod format;
+mod forms;
+mod lists;
+mod widgets;
+
+pub use focus::{
+    AsyncFocusGuard, has_focus_within, present_dialog_with_focus, set_visible_with_fallback,
+};
+pub use format::{
+    all_apps_but, all_websites_but, badge, block_summary, list_summary, live_line,
+    log_and_format_client_error, plural, short_duration,
+};
+// Preserved as public `crate::util` exports even though current callers go through wrappers.
+#[allow(unused_imports)]
+pub use format::{format_client_error, list_summary_for};
+pub use forms::{FormError, FormStatus};
+pub use lists::{
+    focus_listbox, rebuild_listbox, row_key, set_control_name, set_row_key, signature,
+};
+#[allow(unused_imports)]
+pub use widgets::color_rgba_for_theme;
+pub use widgets::{
+    WrapToggleGroup, color_rgba, decorative_gicon, decorative_icon, decorative_image,
+    decorative_lock_icon, dot, icon_button, icon_button_labeled, pill, text_button,
+    text_button_labeled,
+};
+
+/// Groups of the current user that give root-equivalent access (e.g.
+/// `docker`), which hardcore mode can't take away.
+pub fn root_equivalent_groups() -> Vec<String> {
+    const RISKY: &[&str] = &["docker", "lxd", "incus-admin", "disk"];
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let Some(uid) = read("/proc/self/status").lines().find_map(|l| {
+        l.strip_prefix("Uid:")
+            .and_then(|v| v.split_whitespace().next().map(str::to_string))
+    }) else {
+        return vec![];
+    };
+    let passwd = read("/etc/passwd");
+    let Some((name, gid)) = passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 3 && f[2] == uid).then(|| (f[0].to_string(), f[3].to_string()))
+    }) else {
+        return vec![];
+    };
+    read("/etc/group")
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            if f.len() < 4 || !RISKY.contains(&f[0]) {
+                return None;
+            }
+            let member = f[2] == gid || f[3].split(',').any(|m| m == name);
+            member.then(|| f[0].to_string())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

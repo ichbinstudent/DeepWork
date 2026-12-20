@@ -1,0 +1,177 @@
+//! Small reusable GTK4 / libadwaita widget builders and color helpers.
+
+use adw::prelude::*;
+use deepwork_core::model::LockKind;
+use gtk::gdk;
+
+pub fn color_rgba_for_theme(name: &str, dark: bool) -> gdk::RGBA {
+    let hex = crate::theme::block_color_hex(name, dark);
+    gdk::RGBA::parse(hex).unwrap_or(gdk::RGBA::BLUE)
+}
+
+pub fn color_rgba(name: &str) -> gdk::RGBA {
+    color_rgba_for_theme(name, adw::StyleManager::default().is_dark())
+}
+
+pub fn dot(color: &str) -> gtk::Box {
+    let d = gtk::Box::builder()
+        .valign(gtk::Align::Center)
+        .halign(gtk::Align::Center)
+        .build();
+    d.add_css_class("dot");
+    d.add_css_class(color);
+    d
+}
+
+pub fn pill(text: &str, class: &str) -> gtk::Label {
+    let l = gtk::Label::builder()
+        .label(text)
+        .valign(gtk::Align::Center)
+        .build();
+    l.add_css_class("pill-label");
+    if !class.is_empty() {
+        l.add_css_class(class);
+    }
+    l
+}
+
+/// Decorative lock indicator paired with visible lock text in the row subtitle.
+pub fn decorative_lock_icon(lock: LockKind) -> gtk::Image {
+    let img = gtk::Image::builder()
+        .icon_name("changes-prevent-symbolic")
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .tooltip_text(format!("Lock: {}", lock.label()))
+        .build();
+    img.add_css_class("dimmed");
+    img
+}
+
+pub fn decorative_icon(icon_name: &str) -> gtk::Image {
+    gtk::Image::builder()
+        .icon_name(icon_name)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build()
+}
+
+pub fn decorative_image() -> gtk::Image {
+    gtk::Image::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build()
+}
+
+pub fn decorative_gicon(
+    icon: Option<&gtk::gio::Icon>,
+    fallback_icon_name: &str,
+    pixel_size: i32,
+) -> gtk::Image {
+    let img = match icon {
+        Some(icon) => gtk::Image::from_gicon(icon),
+        None => gtk::Image::from_icon_name(fallback_icon_name),
+    };
+    img.set_pixel_size(pixel_size);
+    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    img
+}
+
+pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+    icon_button_labeled(icon, tooltip, tooltip)
+}
+
+pub fn icon_button_labeled(icon: &str, tooltip: &str, accessible_name: &str) -> gtk::Button {
+    let b = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .valign(gtk::Align::Center)
+        .build();
+    b.add_css_class("flat");
+    crate::a11y::set_label(&b, accessible_name);
+    b
+}
+
+pub fn text_button(label: &str, classes: &[&str]) -> gtk::Button {
+    let b = gtk::Button::builder()
+        .label(label)
+        .valign(gtk::Align::Center)
+        .build();
+    for c in classes {
+        b.add_css_class(c);
+    }
+    b
+}
+
+pub fn text_button_labeled(label: &str, classes: &[&str], accessible_name: &str) -> gtk::Button {
+    let b = text_button(label, classes);
+    crate::a11y::set_label(&b, accessible_name);
+    b
+}
+
+/// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
+#[derive(Clone)]
+pub struct WrapToggleGroup {
+    pub widget: adw::WrapBox,
+    buttons: Vec<(u32, gtk::ToggleButton)>,
+    syncing: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl WrapToggleGroup {
+    pub fn new(choices: &[(u32, &str)]) -> Self {
+        let widget = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(6)
+            .align(0.5)
+            .accessible_role(gtk::AccessibleRole::Group)
+            .build();
+        let mut buttons = Vec::with_capacity(choices.len());
+        let mut first: Option<gtk::ToggleButton> = None;
+        for &(val, label) in choices {
+            let b = gtk::ToggleButton::builder().label(label).build();
+            b.add_css_class("pill");
+            if let Some(f) = &first {
+                b.set_group(Some(f));
+            } else {
+                first = Some(b.clone());
+            }
+            widget.append(&b);
+            buttons.push((val, b));
+        }
+        Self {
+            widget,
+            buttons,
+            syncing: std::rc::Rc::new(std::cell::Cell::new(false)),
+        }
+    }
+
+    pub fn set_active(&self, value: Option<u32>) {
+        self.syncing.set(true);
+        let mut matched = false;
+        for (val, b) in &self.buttons {
+            if value == Some(*val) {
+                b.set_active(true);
+                matched = true;
+            }
+        }
+        if !matched {
+            for (_, b) in &self.buttons {
+                if b.is_active() {
+                    b.set_active(false);
+                }
+            }
+        }
+        self.syncing.set(false);
+    }
+
+    pub fn connect_changed(&self, f: impl Fn(u32) + 'static) {
+        let f = std::rc::Rc::new(f);
+        for (val, b) in &self.buttons {
+            let (val, f, syncing) = (*val, f.clone(), self.syncing.clone());
+            b.connect_toggled(move |btn| {
+                if !syncing.get() && btn.is_active() {
+                    f(val);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

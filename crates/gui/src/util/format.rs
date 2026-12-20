@@ -1,0 +1,212 @@
+//! Plain-language formatting for client errors, durations, summaries, and status badges.
+
+use deepwork_core::client::ClientError;
+use deepwork_core::lists::{FilterList, TargetOs};
+use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::protocol::BlockStatus;
+use deepwork_core::{describe_schedule, format_clock, format_time};
+
+/// Convert a [`ClientError`] into plain-language copy suitable for desktop GUI
+/// surfaces (toasts, tray notifications, inline form errors).
+///
+/// Human-written daemon refusals (`ClientError::Refused`) are preserved as-is,
+/// while transport/OS and protocol errors are translated into actionable
+/// messages free of raw `std::io::Error` or `serde_json` details.
+pub fn format_client_error(err: &ClientError) -> String {
+    match err {
+        ClientError::Refused { message, .. } => {
+            if message.trim().is_empty() {
+                "The DeepWork service couldn't complete that request.".to_string()
+            } else {
+                message.clone()
+            }
+        }
+        ClientError::ServiceNotRunning => {
+            "Couldn't reach the DeepWork service. Check that it's running and try again."
+                .to_string()
+        }
+        ClientError::PermissionDenied => {
+            "You don't have permission to connect to the DeepWork service.".to_string()
+        }
+        ClientError::SpoofedService => {
+            "Another program is posing as the DeepWork service. Restart your computer, and if \
+             that doesn't help, ask an administrator to look for it."
+                .to_string()
+        }
+        ClientError::Unavailable(detail) => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("posing as") {
+                "Another program is posing as the DeepWork service. Restart your computer, and if \
+                 that doesn't help, ask an administrator to look for it."
+                    .to_string()
+            } else if lower.contains("aren't allowed")
+                || lower.contains("not allowed")
+                || lower.contains("permission")
+            {
+                "You don't have permission to connect to the DeepWork service.".to_string()
+            } else {
+                "Couldn't reach the DeepWork service. Check that it's running and try again."
+                    .to_string()
+            }
+        }
+        ClientError::Protocol(_) => {
+            "Received an unexpected reply from the DeepWork service. Try restarting the app or \
+             service."
+                .to_string()
+        }
+    }
+}
+
+/// Log raw transport/protocol failure details to stderr for troubleshooting and
+/// return the plain-language GUI message from [`format_client_error`].
+pub fn log_and_format_client_error(err: &ClientError) -> String {
+    if !matches!(err, ClientError::Refused { .. }) {
+        eprintln!("deepwork: {err}");
+    }
+    format_client_error(err)
+}
+
+/// Compact duration for tiles and the ring: "0m", "45m", "2h 05m".
+pub fn short_duration(secs: f64) -> String {
+    if secs < 60.0 {
+        return "0m".into();
+    }
+    deepwork_core::format_duration(secs)
+        .replace(" min", "m")
+        .replace(" h ", "h ")
+        .replace(" d ", "d ")
+}
+
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// "22 websites · 2 apps" for a filter list on `os`, counting distinct
+/// OS-relevant applications.
+pub fn list_summary_for(l: &FilterList, os: TargetOs) -> String {
+    let mut parts = vec![];
+    if !l.websites.is_empty() {
+        parts.push(plural(l.websites.len(), "website", "websites"));
+    }
+    let app_count = l
+        .apps_for(os)
+        .map(|a| a.label.unwrap_or(a.rule))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if app_count > 0 {
+        parts.push(plural(app_count, "app", "apps"));
+    }
+    parts.join(" · ")
+}
+
+/// "22 websites · 2 apps" for a filter list on the current OS.
+pub fn list_summary(l: &FilterList) -> String {
+    list_summary_for(l, TargetOs::current())
+}
+
+/// "all apps but 2" for a block that allows only some apps.
+pub fn all_websites_but(allowed: usize) -> String {
+    match allowed {
+        0 => "all websites".into(),
+        n => format!("all websites but {n}"),
+    }
+}
+
+pub fn all_apps_but(allowed: usize) -> String {
+    match allowed {
+        0 => "all apps".into(),
+        n => format!("all apps but {n}"),
+    }
+}
+
+/// "2 lists · 46 websites · 22 apps · Weekdays 09:00–17:00 · Lock: Strict"
+pub fn block_summary(cfg: &BlockConfig) -> String {
+    let mut parts = vec![];
+    if !cfg.lists.is_empty() {
+        parts.push(plural(cfg.lists.len(), "list", "lists"));
+    }
+    let (sites, apps) = (cfg.effective_websites().len(), cfg.effective_apps().len());
+    match cfg.allowed_websites() {
+        Some(allowed) => parts.push(all_websites_but(allowed.len())),
+        None if sites > 0 => parts.push(plural(sites, "website", "websites")),
+        None => {}
+    }
+    match cfg.allowed_apps() {
+        Some(allowed) => parts.push(all_apps_but(allowed.len())),
+        None if apps > 0 => parts.push(plural(apps, "app", "apps")),
+        None => {}
+    }
+    if parts.is_empty() {
+        parts.push("Empty".into());
+    }
+    if cfg.schedule_enabled && !cfg.schedule.is_empty() {
+        parts.push(describe_schedule(&cfg.schedule));
+    }
+    if cfg.lock != LockKind::None {
+        parts.push(format!("Lock: {}", cfg.lock.label()));
+    }
+    parts.join(" · ")
+}
+
+/// One-line live state for an active block.
+pub fn live_line(b: &BlockStatus, now: f64) -> String {
+    if b.paused {
+        return format!("On a break · back in {}", format_clock(b.pause_until - now));
+    }
+    if let Some((true, left)) = b.pomodoro {
+        return format!("Pomodoro break · back in {}", format_clock(left));
+    }
+    let mut s = match b.window_end {
+        Some(end) => format!(
+            "{} left · until {}",
+            format_clock(end - now),
+            format_time(end)
+        ),
+        None => "Off".into(),
+    };
+    if let Some((false, left)) = b.pomodoro {
+        s.push_str(&format!(" · break in {}", format_clock(left)));
+    }
+    if b.undo_grace_until > now {
+        s.push_str(&format!(
+            " · undo for {}",
+            format_clock(b.undo_grace_until - now)
+        ));
+    } else if b.cooldown_claim_until > now {
+        s.push_str(&format!(
+            " · confirm unlock within {}",
+            format_clock(b.cooldown_claim_until - now)
+        ));
+    } else if b.cooldown_unlock_at > now {
+        s.push_str(&format!(
+            " · cooldown {}",
+            format_clock(b.cooldown_unlock_at - now)
+        ));
+    }
+    s
+}
+
+/// Badge for a block: (text, css class).
+pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
+    if b.on_break {
+        ("Break", "break")
+    } else if b.active
+        && b.session_locked
+        && b.config.lock == deepwork_core::model::LockKind::Hardcore
+    {
+        ("Hardcore", "locked")
+    } else if b.active && b.session_locked {
+        ("Locked", "locked")
+    } else if b.active {
+        ("Active", "active")
+    } else if b.protected && b.settings_locked {
+        ("Protected", "locked")
+    } else if b.config.schedule_enabled && !b.config.schedule.is_empty() {
+        ("Scheduled", "")
+    } else {
+        ("Off", "")
+    }
+}
+
+#[cfg(test)]
+mod tests;
