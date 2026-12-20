@@ -159,8 +159,17 @@ impl Enforcer {
     /// What this platform supports (taken before the pieces were moved in).
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = self.platform.capabilities();
-        caps.browser_policies = self.policies.is_some();
+        caps.chromium_policies = self
+            .policies
+            .as_ref()
+            .is_some_and(|p| p.layout.has_chromium());
+        caps.firefox_policies = self
+            .policies
+            .as_ref()
+            .is_some_and(|p| p.layout.has_firefox());
+        caps.browser_policies = caps.chromium_policies || caps.firefox_policies;
         caps.website_allowlist = caps.browser_policies || caps.https_filter;
+        caps.website_allowlist_network = caps.https_filter;
         caps.apps = self.killer.is_some();
         caps.app_allowlist = self.killer.as_ref().is_some_and(Killer::knows_apps);
         caps
