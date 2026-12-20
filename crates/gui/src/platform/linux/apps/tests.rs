@@ -170,3 +170,22 @@ fn resolve_running_populates_allow_path_from_proc_when_installed_has_none() {
     );
     assert_eq!(resolved[1].allow_path, None);
 }
+
+#[test]
+fn sandbox_allow_rule_from_cgroup_extracts_flatpak_and_snap_rules() {
+    let fp = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-1234.scope";
+    assert_eq!(
+        sandbox_allow_rule_from_cgroup(fp).as_deref(),
+        Some("flatpak:org.mozilla.firefox")
+    );
+
+    let snap = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.obsidian.obsidian-1f2e.scope";
+    assert_eq!(
+        sandbox_allow_rule_from_cgroup(snap).as_deref(),
+        Some("snap:obsidian_obsidian")
+    );
+
+    let gnome =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-5678.scope";
+    assert_eq!(sandbox_allow_rule_from_cgroup(gnome), None);
+}

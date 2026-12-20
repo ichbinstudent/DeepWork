@@ -35,11 +35,11 @@ const USAGE: &str = "usage: deepworkctl <command>
                          lock the whole computer for <min> minutes or until a local time
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
-  add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:PATH>...
+  add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:RULE>...
                          create a block (defaults to --lock random), e.g. add Social list:social
-                         reddit.com app:steam; only:PATH blocks every app except the ones named
+                         reddit.com app:steam; only:RULE blocks every app except the ones named
                          so (on Linux, a canonical root-owned executable path such as
-                         /usr/bin/firefox)
+                         /usr/bin/firefox, flatpak:org.mozilla.firefox, or snap:obsidian_obsidian)
   delete <block>         delete a block (unlocked active blocks require a cooldown)
   clone <block> [new-name]
                          duplicate a block with a unique copy name (or <new-name>)
@@ -1286,7 +1286,7 @@ fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), CliExit> {
     #[cfg(target_os = "linux")]
     if cfg.app_mode == AppMode::Allow {
         for app in &cfg.apps {
-            if let Err(e) = deepwork_core::model::verify_linux_allow_path(app) {
+            if let Err(e) = deepwork_core::model::verify_linux_allow_rule(app) {
                 return Err(CliExit::fail(format!("only:{app}: {e}")));
             }
         }
