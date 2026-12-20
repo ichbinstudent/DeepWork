@@ -8,8 +8,8 @@ use super::lock::{
     UnlockScope, random_text,
 };
 use super::schedule::{
-    CompiledSchedule, TimeZone, current_zone, next_schedule_start_from, next_schedule_start_in,
-    schedule_window_in, today_key,
+    CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
+    next_schedule_start_in, schedule_window_in, today_key, today_key_in,
 };
 use super::validation::{domain_matches, domain_matches_set};
 
@@ -84,6 +84,10 @@ pub struct BlockConfig {
     pub cooldown_minutes: u32,
     /// Minutes per day the block may be paused.
     pub allowance_minutes: u32,
+    /// Whether automatic daily usage metering and enforcement is enabled.
+    pub usage_limit_enabled: bool,
+    /// Daily usage quota in minutes before the block enforces until midnight (0 = off).
+    pub usage_limit_minutes: u32,
     /// Pomodoro: focus minutes before a break (0 = off).
     pub break_every: u32,
     /// Pomodoro: break minutes.
@@ -110,6 +114,8 @@ impl Default for BlockConfig {
             random_length: 32,
             cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
             allowance_minutes: 0,
+            usage_limit_enabled: false,
+            usage_limit_minutes: 0,
             break_every: 0,
             break_length: 0,
             protect_until: 0.0,
@@ -335,6 +341,9 @@ pub struct BlockRuntime {
     pub exit_cooldowns: BTreeMap<ExitCooldownAction, f64>,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
     pub allowance_used: BTreeMap<String, f64>,
+    /// date (YYYY-MM-DD) -> seconds of active usage metered toward the daily usage limit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage_used: BTreeMap<String, f64>,
 }
 
 /// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.
@@ -502,10 +511,12 @@ impl Block {
             },
             self.rt.session_until,
         ));
-        match (session, sched) {
+        let usage = self.usage_window(now);
+        let merge = |a: Option<(f64, f64)>, b: Option<(f64, f64)>| match (a, b) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             (a, b) => a.or(b),
-        }
+        };
+        merge(merge(session, sched), usage)
     }
 
     pub fn in_window(&self, now: f64) -> bool {
@@ -691,5 +702,64 @@ impl Block {
             .copied()
             .unwrap_or(0.0);
         (self.config.allowance_minutes as f64 * 60.0 - used).max(0.0)
+    }
+
+    /// Whether this block has an active daily usage limit configured.
+    pub fn usage_limit_active(&self) -> bool {
+        self.config.usage_limit_enabled && self.config.usage_limit_minutes > 0
+    }
+
+    /// Active usage seconds metered today in the current time zone.
+    pub fn usage_used_today(&self, now: f64) -> f64 {
+        self.usage_used_today_in(now, &current_zone())
+    }
+
+    /// Active usage seconds metered today in `zone`.
+    pub fn usage_used_today_in(&self, now: f64, zone: &TimeZone) -> f64 {
+        self.rt
+            .usage_used
+            .get(&today_key_in(now, zone))
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    /// Remaining daily usage seconds before automatic enforcement activates.
+    pub fn usage_left(&self, now: f64) -> f64 {
+        self.usage_left_in(now, &current_zone())
+    }
+
+    /// [`Block::usage_left`] in `zone`.
+    pub fn usage_left_in(&self, now: f64, zone: &TimeZone) -> f64 {
+        if !self.usage_limit_active() {
+            return 0.0;
+        }
+        let limit = self.config.usage_limit_minutes as f64 * 60.0;
+        (limit - self.usage_used_today_in(now, zone)).max(0.0)
+    }
+
+    /// Whether today's daily usage quota has been exhausted.
+    pub fn usage_exhausted(&self, now: f64) -> bool {
+        self.usage_exhausted_in(now, &current_zone())
+    }
+
+    /// [`Block::usage_exhausted`] in `zone`.
+    pub fn usage_exhausted_in(&self, now: f64, zone: &TimeZone) -> bool {
+        self.usage_limit_active()
+            && self.usage_used_today_in(now, zone) >= self.config.usage_limit_minutes as f64 * 60.0
+    }
+
+    /// Enforcement window `(local_day_start, next_local_midnight)` when today's
+    /// daily usage quota is exhausted (unless skipped early via `skip_until`).
+    pub fn usage_window(&self, now: f64) -> Option<(f64, f64)> {
+        self.usage_window_in(now, &current_zone())
+    }
+
+    /// [`Block::usage_window`] in `zone`.
+    pub fn usage_window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+        if !self.usage_exhausted_in(now, zone) || self.rt.skip_until > now {
+            return None;
+        }
+        local_day_bounds_in(now, zone)
     }
 }

@@ -6,16 +6,16 @@ use std::time::{Duration, Instant};
 use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 use deepwork_core::model::{
-    AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES,
-    MIN_COOLDOWN_MINUTES, TimeZone, current_zone, normalize_app_rule, normalize_domain,
-    parse_schedule_pause_until,
+    AppMode, BlockConfig, CompiledSchedule, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES,
+    MAX_SESSION_MINUTES, MIN_COOLDOWN_MINUTES, TimeZone, current_zone, normalize_app_rule,
+    normalize_domain, parse_schedule_pause_until, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{
     BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME,
     StateRecoveryOutcome, StateRecoveryStatus, Status, UnlockScope,
 };
 use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
-use deepwork_core::{format_duration, format_time, now};
+use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
 
@@ -43,6 +43,12 @@ const USAGE: &str = "usage: deepworkctl <command>
   freeze [--yes] <min>
   freeze [--yes] --until <HH:MM|YYYY-MM-DDTHH:MM>
                          lock the whole computer for <min> minutes or until a local time
+  freeze show            show the recurring freeze schedule and next freeze time
+  freeze enable|disable  enable or disable the recurring freeze schedule
+  freeze set [--enable] <days>:<HH:MM>-<HH:MM>...
+                         set recurring freeze windows (e.g. mon-fri:23:00-07:00)
+  freeze clear           clear and disable the recurring freeze schedule
+  freeze skip            skip the next upcoming scheduled freeze window
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
   add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:RULE>...
@@ -56,7 +62,7 @@ const USAGE: &str = "usage: deepworkctl <command>
   export [--include-stats] [FILE|-]
                          export blocks, settings (and optionally stats) as JSON
   import [--mode merge|replace] [--include-stats] <FILE|->
-                         import a JSON backup (defaults to --mode merge)
+                         import a JSON backup, Cold Turkey .ctb, or LeechBlock export (defaults to --mode merge)
   --help, -h, help       show this help
   --version              show the version
 
@@ -212,7 +218,63 @@ fn parse_import_args(args: &[&str]) -> Result<ImportArgs, String> {
     })
 }
 
-fn read_bounded_bundle(mut reader: impl Read) -> Result<ExportBundle, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompetitorSummary {
+    format: lists::CompetitorFormat,
+    imported_domains: usize,
+    imported_exceptions: usize,
+    skipped_rules: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LoadedImport {
+    bundle: ExportBundle,
+    competitor: Option<CompetitorSummary>,
+}
+
+impl std::ops::Deref for LoadedImport {
+    type Target = ExportBundle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bundle
+    }
+}
+
+fn plural_word(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+fn format_competitor_import_note(summary: &CompetitorSummary) -> String {
+    let mut parts = vec![plural_word(summary.imported_domains, "domain", "domains")];
+    if summary.imported_exceptions > 0 {
+        parts.push(plural_word(
+            summary.imported_exceptions,
+            "exception",
+            "exceptions",
+        ));
+    }
+    if summary.skipped_rules > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural_word(
+                summary.skipped_rules,
+                "unsupported rule",
+                "unsupported rules"
+            )
+        ));
+    }
+    format!(
+        "Converted from {}: {}",
+        summary.format.label(),
+        parts.join(", ")
+    )
+}
+
+fn read_bounded_bundle(mut reader: impl Read) -> Result<LoadedImport, String> {
     let mut buf = Vec::new();
     reader
         .by_ref()
@@ -225,7 +287,30 @@ fn read_bounded_bundle(mut reader: impl Read) -> Result<ExportBundle, String> {
             MAX_IPC_FRAME >> 20
         ));
     }
-    serde_json::from_slice(&buf).map_err(|e| format!("invalid backup JSON: {e}"))
+    match serde_json::from_slice::<ExportBundle>(&buf) {
+        Ok(bundle) => Ok(LoadedImport {
+            bundle,
+            competitor: None,
+        }),
+        Err(json_err) => match lists::parse_competitor_import(&buf) {
+            Ok(comp) => Ok(LoadedImport {
+                bundle: comp.bundle,
+                competitor: Some(CompetitorSummary {
+                    format: comp.format,
+                    imported_domains: comp.imported_domains,
+                    imported_exceptions: comp.imported_exceptions,
+                    skipped_rules: comp.skipped_rules,
+                }),
+            }),
+            Err(comp_err) => {
+                if std::str::from_utf8(&buf).is_ok_and(|s| s.contains("\"format_version\"")) {
+                    Err(format!("invalid backup JSON: {json_err}"))
+                } else {
+                    Err(comp_err)
+                }
+            }
+        },
+    }
 }
 
 fn format_import_summary(report: &ImportReport) -> String {
@@ -256,6 +341,119 @@ fn format_import_summary(report: &ImportReport) -> String {
 enum DurationArg {
     Minutes(u32),
     Until(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FreezeCmd {
+    Now { target: DurationArg, yes: bool },
+    Show,
+    Enable,
+    Disable,
+    Set { ranges: Vec<[u32; 2]>, enable: bool },
+    Clear,
+    Skip,
+}
+
+fn parse_day_name(token: &str) -> Result<u32, String> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Ok(0),
+        "tue" | "tues" | "tuesday" => Ok(1),
+        "wed" | "wednesday" => Ok(2),
+        "thu" | "thur" | "thurs" | "thursday" => Ok(3),
+        "fri" | "friday" => Ok(4),
+        "sat" | "saturday" => Ok(5),
+        "sun" | "sunday" => Ok(6),
+        other => Err(format!(
+            "unknown day “{other}” (use mon..sun, weekdays, weekends, or daily)"
+        )),
+    }
+}
+
+fn parse_days_spec(spec: &str) -> Result<Vec<u32>, String> {
+    let lower = spec.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err("missing day specification (e.g. mon-fri:23:00-07:00)".into());
+    }
+    match lower.as_str() {
+        "daily" | "everyday" | "all" => return Ok((0..7).collect()),
+        "weekdays" | "weekday" => return Ok((0..5).collect()),
+        "weekends" | "weekend" => return Ok(vec![5, 6]),
+        _ => {}
+    }
+    let mut days = Vec::new();
+    for part in lower.split(',') {
+        let part = part.trim();
+        if let Some((a, b)) = part.split_once('-') {
+            let start = parse_day_name(a)?;
+            let end = parse_day_name(b)?;
+            if start <= end {
+                days.extend(start..=end);
+            } else {
+                days.extend(start..7);
+                days.extend(0..=end);
+            }
+        } else {
+            days.push(parse_day_name(part)?);
+        }
+    }
+    days.sort_unstable();
+    days.dedup();
+    Ok(days)
+}
+
+fn parse_hhmm(token: &str, allow_24: bool) -> Result<u32, String> {
+    let (h_str, m_str) = token
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| format!("invalid time “{token}” (expected HH:MM)"))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| format!("invalid hour in “{token}”"))?;
+    let m: u32 = m_str
+        .parse()
+        .map_err(|_| format!("invalid minute in “{token}”"))?;
+    if allow_24 && h == 24 && m == 0 {
+        return Ok(24 * 60);
+    }
+    if h >= 24 || m >= 60 {
+        return Err(format!(
+            "time “{token}” out of range (expected 00:00–23:59)"
+        ));
+    }
+    Ok(h * 60 + m)
+}
+
+/// Parse a schedule spec like `mon-fri:23:00-07:00` or `daily:12:00-13:00`.
+fn parse_freeze_schedule_spec(spec: &str) -> Result<Vec<[u32; 2]>, String> {
+    let (days_part, times_part) = spec
+        .split_once(':')
+        .or_else(|| spec.split_once('@'))
+        .ok_or_else(|| {
+            format!("invalid schedule “{spec}” (expected <days>:<HH:MM>-<HH:MM>, e.g. mon-fri:23:00-07:00)")
+        })?;
+    let (start_str, end_str) = times_part
+        .split_once('-')
+        .ok_or_else(|| format!("invalid time range “{times_part}” (expected HH:MM-HH:MM)"))?;
+    let days = parse_days_spec(days_part)?;
+    let start = parse_hhmm(start_str, false)?;
+    let end = parse_hhmm(end_str, true)?;
+    if start == end {
+        return Err("start and end time must differ".into());
+    }
+    let mut ranges = Vec::new();
+    for d in days {
+        if end > start {
+            ranges.push([d * 1440 + start, d * 1440 + end]);
+        } else {
+            // Overnight range wraps onto the following day.
+            ranges.push([d * 1440 + start, (d + 1) * 1440]);
+            if end > 0 {
+                let next_d = (d + 1) % 7;
+                ranges.push([next_d * 1440, next_d * 1440 + end]);
+            }
+        }
+    }
+    Ok(ranges)
 }
 
 /// Parse arguments for `freeze [--yes] <min>` or `freeze [--yes] --until <HH:MM|YYYY-MM-DDTHH:MM>`.
@@ -311,6 +509,49 @@ fn resolve_freeze_minutes(target: &DurationArg, now: f64, zone: &TimeZone) -> Re
         DurationArg::Until(spec) => {
             let (_, target_ts) = parse_until_spec_in(spec, now, zone)?;
             target_to_minutes(target_ts, now, MAX_FREEZE_MINUTES, None, "12 hours")
+        }
+    }
+}
+
+/// Parse arguments for `deepworkctl freeze ...`.
+fn parse_freeze_cmd(args: &[&str]) -> Result<FreezeCmd, String> {
+    match args {
+        ["show"] => Ok(FreezeCmd::Show),
+        ["enable"] => Ok(FreezeCmd::Enable),
+        ["disable"] => Ok(FreezeCmd::Disable),
+        ["clear"] => Ok(FreezeCmd::Clear),
+        ["skip"] => Ok(FreezeCmd::Skip),
+        ["set", rest @ ..] => {
+            let mut enable = false;
+            let mut ranges = Vec::new();
+            let mut spec_count = 0usize;
+            for &a in rest {
+                if a == "--enable" {
+                    enable = true;
+                } else if a.starts_with('-') {
+                    return Err(format!("unknown flag “{a}” (expected --enable)"));
+                } else {
+                    ranges.extend(parse_freeze_schedule_spec(a)?);
+                    spec_count += 1;
+                }
+            }
+            if spec_count == 0 {
+                return Err(
+                    "usage: deepworkctl freeze set [--enable] <days>:<HH:MM>-<HH:MM>...".into(),
+                );
+            }
+            let validated = validate_freeze_schedule(&ranges).map_err(|e| e.0)?;
+            Ok(FreezeCmd::Set {
+                ranges: validated,
+                enable,
+            })
+        }
+        ["show" | "enable" | "disable" | "clear" | "skip", ..] => {
+            Err(format!("usage: deepworkctl freeze {}", args[0]))
+        }
+        _ => {
+            let (target, yes) = parse_freeze(args)?;
+            Ok(FreezeCmd::Now { target, yes })
         }
     }
 }
@@ -1533,28 +1774,135 @@ fn cmd_delete(client: &Client, key: &str) -> Result<(), CliExit> {
 }
 
 fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (target, yes) = parse_freeze(rest).map_err(CliExit::fail)?;
-    let now_ts = now();
-    let m = resolve_freeze_minutes(&target, now_ts, &current_zone()).map_err(CliExit::fail)?;
-    let confirmed = confirm_freeze(
-        m,
-        yes,
-        std::io::stdin().is_terminal(),
-        &mut std::io::stdin().lock(),
-        &mut std::io::stderr(),
-    )
-    .map_err(CliExit::fail)?;
-    if !confirmed {
-        println!("Cancelled.");
-        return Ok(());
+    match parse_freeze_cmd(rest).map_err(CliExit::fail)? {
+        FreezeCmd::Now { target, yes } => {
+            let now_ts = now();
+            let minutes =
+                resolve_freeze_minutes(&target, now_ts, &current_zone()).map_err(CliExit::fail)?;
+            let confirmed = confirm_freeze(
+                minutes,
+                yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            )
+            .map_err(CliExit::fail)?;
+            if !confirmed {
+                println!("Cancelled.");
+                return Ok(());
+            }
+            client.freeze(minutes).map_err(CliExit::fail)?;
+            let until = format_time(now() + minutes as f64 * 60.0);
+            println!(
+                "Freezing for {} (until {until})",
+                format_duration(minutes as f64 * 60.0)
+            );
+            Ok(())
+        }
+        FreezeCmd::Show => {
+            let s = client.status().map_err(CliExit::fail)?;
+            let t = if s.now > 0.0 { s.now } else { now() };
+            if !s.capabilities.freeze {
+                println!("Freeze isn't available on {} yet.", s.capabilities.os);
+                return Ok(());
+            }
+            if s.frozen_until > t {
+                println!(
+                    "Active freeze: until {} ({} remaining)",
+                    format_time(s.frozen_until),
+                    format_duration(s.frozen_until - t)
+                );
+            }
+            let state = if s.settings.freeze_schedule_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            println!(
+                "Freeze schedule: {state} ({})",
+                describe_schedule(&s.settings.freeze_schedule)
+            );
+            if s.freeze_skip_until > t {
+                println!(
+                    "Next occurrence skipped until {}.",
+                    format_time(s.freeze_skip_until)
+                );
+            }
+            if s.settings.freeze_schedule_enabled && !s.settings.freeze_schedule.is_empty() {
+                let compiled = CompiledSchedule::new(&s.settings.freeze_schedule);
+                let zone = current_zone();
+                let next = if s.freeze_skip_until > t {
+                    compiled.next_start_from_in(s.freeze_skip_until, true, &zone)
+                } else {
+                    compiled.next_start_from_in(t, false, &zone)
+                };
+                if let Some(next_at) = next {
+                    println!(
+                        "Next scheduled freeze: {} (in {})",
+                        format_time(next_at),
+                        format_duration(next_at - t)
+                    );
+                }
+            }
+            Ok(())
+        }
+        FreezeCmd::Enable => {
+            let s = client.status().map_err(CliExit::fail)?;
+            let mut settings = s.settings;
+            settings.freeze_schedule_enabled = true;
+            let empty = settings.freeze_schedule.is_empty();
+            client.set_settings(settings).map_err(CliExit::fail)?;
+            if empty {
+                println!(
+                    "Freeze schedule enabled (no times configured yet — use `deepworkctl freeze set <days>:<HH:MM>-<HH:MM>`)."
+                );
+            } else {
+                println!("Freeze schedule enabled.");
+            }
+            Ok(())
+        }
+        FreezeCmd::Disable => {
+            let s = client.status().map_err(CliExit::fail)?;
+            let mut settings = s.settings;
+            settings.freeze_schedule_enabled = false;
+            client.set_settings(settings).map_err(CliExit::fail)?;
+            println!("Freeze schedule disabled.");
+            Ok(())
+        }
+        FreezeCmd::Set { ranges, enable } => {
+            let s = client.status().map_err(CliExit::fail)?;
+            let mut settings = s.settings;
+            settings.freeze_schedule = ranges.clone();
+            if enable {
+                settings.freeze_schedule_enabled = true;
+            }
+            let enabled = settings.freeze_schedule_enabled;
+            client.set_settings(settings).map_err(CliExit::fail)?;
+            println!(
+                "Freeze schedule updated ({}; {}).",
+                describe_schedule(&ranges),
+                if enabled { "enabled" } else { "disabled" }
+            );
+            Ok(())
+        }
+        FreezeCmd::Clear => {
+            let s = client.status().map_err(CliExit::fail)?;
+            let mut settings = s.settings;
+            settings.freeze_schedule.clear();
+            settings.freeze_schedule_enabled = false;
+            client.set_settings(settings).map_err(CliExit::fail)?;
+            println!("Freeze schedule cleared and disabled.");
+            Ok(())
+        }
+        FreezeCmd::Skip => {
+            let until = client.skip_next_freeze().map_err(CliExit::fail)?;
+            println!(
+                "Skipped the next scheduled freeze (until {}).",
+                format_time(until)
+            );
+            Ok(())
+        }
     }
-    client.freeze(m).map_err(CliExit::fail)?;
-    let until = format_time(now() + m as f64 * 60.0);
-    println!(
-        "Freezing for {} (until {until})",
-        format_duration(m as f64 * 60.0)
-    );
-    Ok(())
 }
 
 fn cmd_export(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
@@ -1589,7 +1937,7 @@ fn cmd_export(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
 
 fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     let parsed = parse_import_args(rest).map_err(CliExit::fail)?;
-    let bundle = if parsed.input == "-" {
+    let loaded = if parsed.input == "-" {
         read_bounded_bundle(std::io::stdin().lock())
     } else {
         let file = std::fs::File::open(&parsed.input)
@@ -1598,8 +1946,11 @@ fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     }
     .map_err(CliExit::fail)?;
     let report = client
-        .import_config(bundle, parsed.mode, parsed.include_stats)
+        .import_config(loaded.bundle, parsed.mode, parsed.include_stats)
         .map_err(CliExit::fail)?;
+    if let Some(summary) = &loaded.competitor {
+        println!("{}", format_competitor_import_note(summary));
+    }
     println!("{}", format_import_summary(&report));
     for w in &report.warnings {
         eprintln!("warning: {w}");

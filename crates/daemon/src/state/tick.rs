@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, current_zone,
-    minute_of_week_in, system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
+    current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -11,7 +11,7 @@ use crate::platform::WindowClose;
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
-use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, seconds_text};
+use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
     /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines.
@@ -44,8 +44,12 @@ impl Daemon {
         for b in &self.p.blocks {
             windows.push(self.block_window_at(b, now, mow));
         }
+        if self.p.freeze_skip_until != 0.0 && self.p.freeze_skip_until <= now {
+            self.p.freeze_skip_until = 0.0;
+            self.runtime_dirty = true;
+        }
         self.advance_blocks(now, &windows);
-        let plan = self.build_plan(now, &windows);
+        let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
         self.update_stats(now, mono_dt, plan.frozen);
@@ -150,6 +154,83 @@ impl Daemon {
         }
         if recorded {
             self.stats_dirty = true;
+        }
+    }
+
+    /// Record metered active app/website usage observed during the latest tick.
+    ///
+    /// Uses a bounded monotonic delta (`0..=5s`) so system sleep or clock jumps
+    /// cannot drain a user's daily quota in a single tick.
+    pub fn record_metered_usage(&mut self, now: f64, mono_dt: f64, active_blocks: HashSet<String>) {
+        let dt = mono_dt.clamp(0.0, 5.0);
+        let today = today_key(now);
+        self.sent_usage_warnings.retain(|(_, day, _)| day == &today);
+
+        let mut actively_metering = HashSet::new();
+        let mut pending_warnings: Vec<(String, u32)> = Vec::new();
+        let warning_minutes = self.p.settings.warning_minutes.clone();
+
+        for b in &mut self.p.blocks {
+            if !b.usage_limit_active()
+                || self.was_enforcing.contains(&b.id)
+                || self.was_on_break.contains(&b.id)
+                || !active_blocks.contains(&b.id)
+            {
+                continue;
+            }
+            let limit_secs = b.config.usage_limit_minutes as f64 * 60.0;
+            let entry = b.rt.usage_used.entry(today.clone()).or_insert(0.0);
+            let prev = entry.max(0.0);
+            if prev >= limit_secs {
+                continue;
+            }
+            actively_metering.insert(b.id.clone());
+            if dt <= 0.0 {
+                continue;
+            }
+            let next = (prev + dt).min(limit_secs);
+            *entry = next;
+            self.stats_dirty = true;
+
+            // Persist immediately on exhaustion or every 10-second boundary so
+            // usage survives sudden daemon restarts.
+            if next >= limit_secs || (next / 10.0).floor() > (prev / 10.0).floor() {
+                self.runtime_dirty = true;
+            }
+            if next >= limit_secs {
+                self.plan_dirty = true;
+                actively_metering.remove(&b.id);
+                continue;
+            }
+
+            let prev_left = limit_secs - prev;
+            let next_left = limit_secs - next;
+            for &lead in &warning_minutes {
+                if lead == 0 || lead > MAX_WARNING_MINUTES {
+                    continue;
+                }
+                let lead_secs = lead as f64 * 60.0;
+                if limit_secs > lead_secs
+                    && next_left <= lead_secs
+                    && prev_left > (lead_secs - 60.0).max(0.0)
+                    && self
+                        .sent_usage_warnings
+                        .insert((b.id.clone(), today.clone(), lead))
+                {
+                    pending_warnings.push((b.config.name.clone(), lead));
+                }
+            }
+        }
+
+        self.active_metered_blocks = actively_metering;
+        for (name, lead) in pending_warnings {
+            let mins = minutes_text(lead);
+            self.push_event(
+                now,
+                "usage_warning",
+                format!("{name} limit almost reached"),
+                format!("{mins} of daily usage left before blocking starts."),
+            );
         }
     }
 }
@@ -285,6 +366,11 @@ fn expire_block_timers(
         plan_dirty = true;
     }
     b.rt.allowance_used.retain(|k, _| k.as_str() > cutoff);
+    let before_usage = b.rt.usage_used.len();
+    b.rt.usage_used.retain(|k, _| k.as_str() > cutoff);
+    if b.rt.usage_used.len() != before_usage {
+        runtime_dirty = true;
+    }
     (runtime_dirty, plan_dirty)
 }
 

@@ -149,3 +149,203 @@ fn parses_large_mixed_list_preserving_order_dedup_and_skipped() {
     let unique: BTreeSet<&str> = domains.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), domains.len());
 }
+
+#[test]
+fn parse_domain_list_with_exceptions_supports_cold_turkey_and_leechblock() {
+    let text = "\
+# Mixed list with hosts, Adblock, Cold Turkey @@, and LeechBlock +domain
+127.0.0.1 localhost
+0.0.0.0 ads.example.com tracker.example.com
+||adblock.example^$third-party
+@@docs.reddit.com
+@@||allowed.example^
++mail.google.com
++*.sub.allowed.org
+https://www.root-only.org/
+youtube.com/shorts
++reddit.com/r/rust
+/regex.*pattern/
+*wildcard*
+plain.example.net # trailing comment
+plain.example.net
++mail.google.com
+! adblock comment
+[Adblock Plus 2.0]
+not a domain
+";
+    let parsed = parse_domain_list_with_exceptions(text);
+    assert_eq!(
+        parsed.domains,
+        vec![
+            "ads.example.com",
+            "tracker.example.com",
+            "adblock.example",
+            "root-only.org",
+            "plain.example.net",
+        ]
+    );
+    assert_eq!(
+        parsed.exceptions,
+        vec![
+            "docs.reddit.com",
+            "allowed.example",
+            "mail.google.com",
+            "sub.allowed.org"
+        ]
+    );
+    // Skipped: localhost, youtube.com/shorts, +reddit.com/r/rust, /regex.*pattern/, *wildcard*, not a domain
+    assert_eq!(parsed.skipped, 6);
+}
+
+#[test]
+fn parse_competitor_import_cold_turkey_single_block() {
+    let ctb = br#"{
+        "name": "Social & Video",
+        "type": "blacklist",
+        "web": [
+            "reddit.com",
+            "*.twitter.com",
+            "@@docs.reddit.com",
+            "youtube.com/shorts/*",
+            "/.*gaming.*/",
+            "reddit.com"
+        ],
+        "exceptions": [
+            "mail.google.com",
+            "@@docs.reddit.com",
+            "reddit.com/r/rust"
+        ],
+        "win": ["Discord", "Steam"],
+        "apps": ["C:\\Program Files\\Steam\\steam.exe"],
+        "schedule": [{"day": "mon", "start": "09:00"}]
+    }"#;
+
+    let imported = parse_competitor_import(ctb).expect("Cold Turkey .ctb should parse");
+    assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
+    assert_eq!(imported.imported_domains, 2);
+    assert_eq!(imported.imported_exceptions, 2);
+    // Skipped: youtube.com/shorts/*, /.*gaming.*/, reddit.com/r/rust, 2 win, 1 app, 1 schedule = 7
+    assert_eq!(imported.skipped_rules, 7);
+    assert_eq!(imported.bundle.format_version, EXPORT_FORMAT_VERSION);
+    assert_eq!(imported.bundle.blocks.len(), 1);
+    let block = &imported.bundle.blocks[0];
+    assert_eq!(block.config.name, "Social & Video");
+    assert_eq!(block.config.website_mode, WebsiteMode::Block);
+    assert_eq!(block.config.websites, vec!["reddit.com", "twitter.com"]);
+    assert_eq!(
+        block.config.website_exceptions,
+        vec!["docs.reddit.com", "mail.google.com"]
+    );
+    crate::model::validate_config_at(block.config.clone(), 0.0)
+        .expect("imported Cold Turkey block must pass daemon validation");
+}
+
+#[test]
+fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
+    let ctb = br#"{
+        "blocks": {
+            "Distractions": {
+                "web": ["facebook.com", "@@developers.facebook.com"]
+            },
+            "Work Allowlist": {
+                "type": "whitelist",
+                "web": ["docs.rs", "github.com"],
+                "exceptions": ["ignored.example.com"]
+            }
+        }
+    }"#;
+
+    let imported = parse_competitor_import(ctb).expect("multi-block Cold Turkey should parse");
+    assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
+    assert_eq!(imported.bundle.blocks.len(), 2);
+    assert_eq!(imported.imported_domains, 3);
+    assert_eq!(imported.imported_exceptions, 1);
+    assert_eq!(imported.skipped_rules, 1);
+    let allow_block = imported
+        .bundle
+        .blocks
+        .iter()
+        .find(|b| b.config.name == "Work Allowlist")
+        .expect("Work Allowlist block");
+    assert_eq!(allow_block.config.website_mode, WebsiteMode::Allow);
+    assert_eq!(allow_block.config.websites, vec!["docs.rs", "github.com"]);
+    assert!(allow_block.config.website_exceptions.is_empty());
+}
+
+#[test]
+fn parse_competitor_import_leechblock_options() {
+    let options = b"\xEF\xBB\xBFnumSets=3\r\n\
+setName1=Social Media\r\n\
+sites1=facebook.com *.reddit.com +developers.facebook.com +reddit.com/r/rust youtube.com/shorts/* *\r\n\
+times1=0900-1700\r\n\
+limitMins1=30\r\n\
+regexpBlock1=.*shorts.*\r\n\
+setName2=Unused Set\r\n\
+sites2=\r\n\
+times2=0900-1700\r\n\
+setName3=\r\n\
+sites3=news.ycombinator.com +docs.ycombinator.com\r\n\
+regexpAllow3=^https://ok\\.example/\r\n";
+
+    let imported = parse_competitor_import(options).expect("LeechBlockOptions.txt should parse");
+    assert_eq!(imported.format, CompetitorFormat::LeechBlock);
+    assert_eq!(imported.bundle.blocks.len(), 2);
+    assert_eq!(imported.imported_domains, 3);
+    assert_eq!(imported.imported_exceptions, 2);
+    // Set 1 skipped: +reddit.com/r/rust, youtube.com/shorts/*, *, times1, limitMins1, regexpBlock1 = 6
+    // Set 2 unused (sites2 empty) -> 0
+    // Set 3 skipped: regexpAllow3 = 1
+    assert_eq!(imported.skipped_rules, 7);
+
+    let b1 = &imported.bundle.blocks[0];
+    assert_eq!(b1.config.name, "Social Media");
+    assert_eq!(b1.config.websites, vec!["facebook.com", "reddit.com"]);
+    assert_eq!(
+        b1.config.website_exceptions,
+        vec!["developers.facebook.com"]
+    );
+
+    let b2 = &imported.bundle.blocks[1];
+    assert_eq!(b2.config.name, "LeechBlock Set 3");
+    assert_eq!(b2.config.websites, vec!["news.ycombinator.com"]);
+    assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
+
+    for b in &imported.bundle.blocks {
+        crate::model::validate_config_at(b.config.clone(), 0.0)
+            .expect("imported LeechBlock block must pass daemon validation");
+    }
+}
+
+#[test]
+fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
+    assert!(parse_competitor_import(b"not json or leechblock").is_err());
+    assert!(parse_competitor_import(br#"{"foo": "bar"}"#).is_err());
+    // Native ExportBundle (even malformed) must not be misidentified as Cold Turkey.
+    assert!(parse_competitor_import(br#"{"format_version": 1, "web": ["a.com"]}"#).is_err());
+    // Competitor export with only unsupported rules returns an error.
+    let only_unsupported = br#"{"name": "Empty", "web": ["youtube.com/shorts", "/regex/"]}"#;
+    let err = parse_competitor_import(only_unsupported).unwrap_err();
+    assert!(
+        err.contains("2 unsupported rules skipped"),
+        "unexpected: {err}"
+    );
+}
+
+#[test]
+fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
+    let ctb =
+        br#"{"name": "Social", "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"]}"#;
+    let parsed = parse_website_import_bytes(ctb);
+    assert_eq!(parsed.domains, vec!["reddit.com"]);
+    assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
+    assert_eq!(parsed.skipped, 1);
+
+    let text = b"example.com\n+allowed.example.com\n@@other.example.com\n";
+    let parsed = parse_website_import_bytes(text);
+    assert_eq!(parsed.domains, vec!["example.com"]);
+    assert_eq!(
+        parsed.exceptions,
+        vec!["allowed.example.com", "other.example.com"]
+    );
+    assert_eq!(parsed.skipped, 0);
+}

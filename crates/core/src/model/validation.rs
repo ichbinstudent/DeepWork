@@ -987,6 +987,10 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
         .cooldown_minutes
         .clamp(MIN_COOLDOWN_MINUTES, MAX_COOLDOWN_MINUTES);
     c.allowance_minutes = c.allowance_minutes.min(24 * 60);
+    c.usage_limit_minutes = c.usage_limit_minutes.min(24 * 60);
+    if c.usage_limit_minutes == 0 {
+        c.usage_limit_enabled = false;
+    }
     c.break_every = c.break_every.min(24 * 60);
     c.break_length = c.break_length.min(24 * 60);
     if !c.protect_until.is_finite() || c.protect_until < 0.0 {
@@ -1092,6 +1096,15 @@ pub fn weakening_reasons(
     }
     if new.allowance_minutes > old.allowance_minutes {
         reasons.push("increase the allowance");
+    }
+    let old_usage_limit = old.usage_limit_enabled && old.usage_limit_minutes > 0;
+    let new_usage_limit = new.usage_limit_enabled && new.usage_limit_minutes > 0;
+    if old_usage_limit {
+        if !new_usage_limit {
+            reasons.push("turn off the daily usage limit");
+        } else if new.usage_limit_minutes > old.usage_limit_minutes {
+            reasons.push("increase the daily usage limit");
+        }
     }
     let old_breaks = old.break_every > 0 && old.break_length > 0;
     let new_breaks = new.break_every > 0 && new.break_length > 0;

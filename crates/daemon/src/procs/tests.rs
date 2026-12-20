@@ -804,6 +804,58 @@ fn killer_spares_own_pid() {
     assert_eq!(*log.lock().unwrap(), vec![(other, false)]);
 }
 
+#[test]
+fn enforce_and_meter_reports_all_metered_blocks_without_terminating() {
+    let processes = vec![
+        Proc {
+            pid: 10,
+            comm: "discord".into(),
+            exe: "/usr/bin/discord".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+        Proc {
+            pid: 11,
+            comm: "steam".into(),
+            exe: "/usr/bin/steam".into(),
+            start_time: 1,
+            ..Default::default()
+        },
+    ];
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = fake_killer(Fake(processes, log.clone()));
+
+    let enforce = AppRules {
+        block: vec![("steam".into(), "BlockedGames".into())],
+        ..Default::default()
+    };
+    let meter = MeterAppRules {
+        block: vec![
+            ("b1".into(), vec!["discord".into()]),
+            ("b2".into(), vec!["DISCORD".into()]),
+            ("b3".into(), vec!["spotify".into()]),
+        ],
+        ..Default::default()
+    };
+
+    let (reported, active) = k.enforce_and_meter(&enforce, &meter);
+    // Only the enforced app (steam) was terminated; discord was metered only.
+    assert_eq!(*log.lock().unwrap(), vec![(11, false)]);
+    assert_eq!(reported, vec![("steam".into(), "BlockedGames".into())]);
+    assert!(active.contains("b1"));
+    assert!(active.contains("b2"));
+    assert!(!active.contains("b3"));
+
+    // Metering without any enforce rules also works and touches no processes.
+    log.lock().unwrap().clear();
+    let (reported2, active2) = k.enforce_and_meter(&AppRules::default(), &meter);
+    assert!(reported2.is_empty());
+    assert!(log.lock().unwrap().is_empty());
+    assert!(active2.contains("b1"));
+    assert!(active2.contains("b2"));
+    assert!(!active2.contains("b3"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_allow_only_verified_flatpak_and_snap_rules() {

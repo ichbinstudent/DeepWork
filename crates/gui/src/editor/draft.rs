@@ -320,6 +320,46 @@ impl BlockDraft {
         Ok(())
     }
 
+    /// Import pre-deduplicated normalized exception domains while enforcing
+    /// lock rules and [`MAX_WEBSITES`].
+    pub(super) fn import_unique_exceptions(&mut self, domains: Vec<String>) -> (usize, usize) {
+        if !self.can_add_exceptions() {
+            return (0, 0);
+        }
+        let mut room = MAX_WEBSITES.saturating_sub(self.config.website_exceptions.len());
+        if self.exception_set.is_empty() {
+            let total = domains.len();
+            let to_add = total.min(room);
+            let dropped = total - to_add;
+            self.exception_set.reserve(to_add);
+            self.config.website_exceptions.reserve(to_add);
+            for domain in domains.into_iter().take(to_add) {
+                self.exception_set.insert(domain.clone());
+                self.config.website_exceptions.push(domain);
+            }
+            return (to_add, dropped);
+        }
+        let mut added = 0;
+        let mut dropped = 0;
+        let to_reserve = room.min(domains.len());
+        self.exception_set.reserve(to_reserve);
+        self.config.website_exceptions.reserve(to_reserve);
+        for domain in domains {
+            if self.exception_set.contains(&domain) {
+                continue;
+            }
+            if room > 0 {
+                self.exception_set.insert(domain.clone());
+                self.config.website_exceptions.push(domain);
+                room -= 1;
+                added += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        (added, dropped)
+    }
+
     pub(super) fn remove_exception(&mut self, site: &str) {
         if self.removable_exception(site) && self.exception_set.remove(site) {
             self.config.website_exceptions.retain(|w| w != site);
@@ -340,6 +380,17 @@ impl BlockDraft {
         if self.removable_app(rule) {
             self.config.apps.retain(|a| a != rule);
         }
+    }
+
+    pub(super) fn remove_apps(&mut self, rules: &[String]) {
+        let locked_block = self.locked && self.original.app_mode == AppMode::Block;
+        let original_apps = &self.original.apps;
+        self.config.apps.retain(|a| {
+            if !rules.iter().any(|r| a.eq_ignore_ascii_case(r)) {
+                return true;
+            }
+            locked_block && original_apps.iter().any(|o| o.eq_ignore_ascii_case(a))
+        });
     }
 
     pub(super) fn can_add_apps(&self) -> bool {

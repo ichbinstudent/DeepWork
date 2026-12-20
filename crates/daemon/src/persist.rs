@@ -55,6 +55,8 @@ pub(crate) struct PersistedRuntime {
     pub format: u32,
     pub blocks: BTreeMap<String, BlockRuntime>,
     pub frozen_until: f64,
+    #[serde(default)]
+    pub freeze_skip_until: f64,
     pub stats: Stats,
     pub hardcore_since: f64,
     pub hardcore_last: f64,
@@ -286,6 +288,7 @@ fn split_runtime_from_legacy(legacy: Persisted) -> PersistedRuntime {
         format: legacy.format,
         blocks: legacy.blocks.into_iter().map(|b| (b.id, b.rt)).collect(),
         frozen_until: legacy.frozen_until,
+        freeze_skip_until: legacy.freeze_skip_until,
         stats: legacy.stats,
         hardcore_since: legacy.hardcore_since,
         hardcore_last: legacy.hardcore_last,
@@ -315,6 +318,7 @@ fn assemble(cfg: PersistedConfig, mut rt: PersistedRuntime) -> Persisted {
         format: cfg.format.max(rt.format),
         blocks,
         frozen_until: rt.frozen_until,
+        freeze_skip_until: rt.freeze_skip_until,
         stats: rt.stats,
         settings: cfg.settings,
         hardcore_since: rt.hardcore_since,
@@ -466,6 +470,7 @@ fn snapshot_runtime(d: &Daemon) -> PersistedRuntime {
             .map(|b| (b.id.clone(), b.rt.clone()))
             .collect(),
         frozen_until: d.p.frozen_until,
+        freeze_skip_until: d.p.freeze_skip_until,
         stats: d.p.stats.clone(),
         hardcore_since: d.p.hardcore_since,
         hardcore_last: d.p.hardcore_last,

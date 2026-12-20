@@ -67,6 +67,13 @@ impl Daemon {
             break_cooldown_until: effective_break_cooldown_until(b, now),
             pomodoro,
             allowance_left: b.allowance_left(now),
+            usage_left: b.usage_left(now),
+            usage_metering: self.active_metered_blocks.contains(&b.id)
+                && b.usage_limit_active()
+                && !b.usage_exhausted(now)
+                && !enforcing
+                && !on_break,
+            usage_exhausted: b.usage_exhausted(now),
             lock_reason: locked.then_some(b.config.lock),
             protected,
             effective_website_count,
@@ -111,8 +118,9 @@ impl Daemon {
         StatusWire {
             version: deepwork_core::VERSION,
             now,
-            frozen_until: if self.p.frozen_until > now {
-                self.p.frozen_until
+            frozen_until: self.effective_frozen_until_at(now, mow),
+            freeze_skip_until: if self.p.freeze_skip_until > now {
+                self.p.freeze_skip_until
             } else {
                 0.0
             },
@@ -167,7 +175,9 @@ pub(super) struct BlockStatusWire<'a> {
     on_break: bool,
     paused: bool,
     session_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_end: Option<f64>,
     #[serde(skip_serializing_if = "is_zero_f64")]
     schedule_paused_until: f64,
@@ -175,8 +185,16 @@ pub(super) struct BlockStatusWire<'a> {
     next_sched_start: Option<f64>,
     pause_until: f64,
     break_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pomodoro: Option<(bool, f64)>,
     allowance_left: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    usage_left: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usage_metering: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    usage_exhausted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lock_reason: Option<LockKind>,
     protected: bool,
     effective_website_count: usize,
@@ -194,6 +212,8 @@ pub(super) struct StatusWire<'a> {
     version: &'static str,
     now: f64,
     frozen_until: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    freeze_skip_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
     settings: &'a Settings,
     net: &'a NetStatus,
@@ -230,6 +250,9 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             break_cooldown_until,
             pomodoro,
             allowance_left,
+            usage_left,
+            usage_metering,
+            usage_exhausted,
             lock_reason,
             protected,
             effective_website_count,
@@ -260,6 +283,9 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             break_cooldown_until,
             pomodoro,
             allowance_left,
+            usage_left,
+            usage_metering,
+            usage_exhausted,
             lock_reason,
             protected,
             effective_website_count,
@@ -280,6 +306,7 @@ impl From<StatusWire<'_>> for Status {
             version,
             now,
             frozen_until,
+            freeze_skip_until,
             blocks,
             settings,
             net,
@@ -294,6 +321,7 @@ impl From<StatusWire<'_>> for Status {
             version: version.into(),
             now,
             frozen_until,
+            freeze_skip_until,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             settings: settings.clone(),
             net: net.clone(),

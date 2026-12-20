@@ -506,6 +506,59 @@ fn bounded_bundle_reader_enforces_size_and_json() {
     assert!(err.contains("4 MiB"), "unexpected error: {err}");
 }
 
+#[test]
+fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
+    let ctb = br#"{
+        "name": "Social",
+        "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"],
+        "win": ["Discord"]
+    }"#;
+    let loaded = read_bounded_bundle(&ctb[..]).expect("Cold Turkey .ctb should import");
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.website_exceptions,
+        vec!["docs.reddit.com"]
+    );
+    let summary = loaded
+        .competitor
+        .expect("competitor summary should be populated");
+    assert_eq!(summary.format, lists::CompetitorFormat::ColdTurkey);
+    assert_eq!(summary.imported_domains, 1);
+    assert_eq!(summary.imported_exceptions, 1);
+    assert_eq!(summary.skipped_rules, 2);
+    assert_eq!(
+        format_competitor_import_note(&summary),
+        "Converted from Cold Turkey Blocker: 1 domain, 1 exception, 2 unsupported rules skipped"
+    );
+
+    let lb = b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\ntimes1=0900-1700\n";
+    let loaded = read_bounded_bundle(&lb[..]).expect("LeechBlockOptions.txt should import");
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.name, "News");
+    assert_eq!(loaded.blocks[0].config.websites, vec!["cnn.com", "bbc.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.website_exceptions,
+        vec!["docs.bbc.com"]
+    );
+    let summary = loaded.competitor.expect("LeechBlock summary");
+    assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
+    assert_eq!(
+        format_competitor_import_note(&summary),
+        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 unsupported rule skipped"
+    );
+
+    // Native ExportBundle takes precedence and has no competitor summary.
+    let native = br#"{"format_version":1,"blocks":[]}"#;
+    let loaded = read_bounded_bundle(&native[..]).unwrap();
+    assert!(loaded.competitor.is_none());
+
+    // Malformed native ExportBundle reports invalid backup JSON.
+    let bad_native = br#"{"format_version":1,"blocks":"oops"}"#;
+    let err = read_bounded_bundle(&bad_native[..]).unwrap_err();
+    assert!(err.contains("invalid backup JSON"), "unexpected: {err}");
+}
+
 fn sample_block(id: &str, name: &str) -> BlockStatus {
     BlockStatus {
         id: id.into(),
@@ -1492,6 +1545,52 @@ fn pause_schedule_cli_parsing_and_status_display() {
     assert!(USAGE.contains("pause-schedule"));
     assert!(USAGE.contains("skip-next"));
     assert!(USAGE.contains("resume-schedule"));
+}
+
+#[test]
+fn freeze_schedule_subcommands_parse_and_validate() {
+    assert_eq!(parse_freeze_cmd(&["show"]), Ok(FreezeCmd::Show));
+    assert_eq!(parse_freeze_cmd(&["enable"]), Ok(FreezeCmd::Enable));
+    assert_eq!(parse_freeze_cmd(&["disable"]), Ok(FreezeCmd::Disable));
+    assert_eq!(parse_freeze_cmd(&["clear"]), Ok(FreezeCmd::Clear));
+    assert_eq!(parse_freeze_cmd(&["skip"]), Ok(FreezeCmd::Skip));
+    assert_eq!(
+        parse_freeze_cmd(&["--yes", "30"]),
+        Ok(FreezeCmd::Now {
+            target: DurationArg::Minutes(30),
+            yes: true
+        })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["--yes", "--until", "23:30"]),
+        Ok(FreezeCmd::Now {
+            target: DurationArg::Until("23:30".into()),
+            yes: true
+        })
+    );
+
+    // Overnight bedtime schedule on weekdays wraps onto the next day.
+    let set_cmd = parse_freeze_cmd(&["set", "--enable", "mon-fri:23:00-07:00"]).unwrap();
+    match set_cmd {
+        FreezeCmd::Set { ranges, enable } => {
+            assert!(enable);
+            assert!(!ranges.is_empty());
+            // Mon 23:00-24:00 -> [1380, 1440], Tue 00:00-07:00 -> [1440, 1860], merged as [1380, 1860].
+            assert!(ranges.contains(&[1380, 1860]), "got: {ranges:?}");
+        }
+        other => panic!("expected Set, got {other:?}"),
+    }
+
+    // Invalid >12h window rejected at parse time.
+    assert!(parse_freeze_cmd(&["set", "mon:08:00-21:00"]).is_err());
+    // Invalid <30m gap rejected at parse time.
+    assert!(parse_freeze_cmd(&["set", "mon:08:00-10:00", "mon:10:15-12:00"]).is_err());
+    // Missing specs rejected.
+    assert!(parse_freeze_cmd(&["set"]).is_err());
+    // Extra args on simple subcommands rejected.
+    assert!(parse_freeze_cmd(&["skip", "extra"]).is_err());
+    assert!(USAGE.contains("freeze show"));
+    assert!(USAGE.contains("freeze skip"));
 }
 
 #[test]

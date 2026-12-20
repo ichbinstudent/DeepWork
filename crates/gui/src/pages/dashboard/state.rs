@@ -7,7 +7,7 @@ use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
-use crate::util::{all_apps_but, all_websites_but, plural, short_duration};
+use crate::util::{all_apps_but, all_websites_but, plural, short_duration, usage_quota_label};
 use crate::widgets::ring::{RingColor, RingMode};
 
 /// Tracks the denominator for the hero break countdown ring without requiring
@@ -111,6 +111,9 @@ pub(crate) struct DashboardBlockKey {
     pub protected: bool,
     pub schedule_paused_until_sec: i64,
     pub next_sched_start_sec: Option<i64>,
+    pub usage_metering: bool,
+    pub usage_exhausted: bool,
+    pub usage_label: Option<String>,
 }
 
 fn active_deadline_sec(deadline: f64, now: f64) -> i64 {
@@ -137,6 +140,9 @@ impl DashboardBlockKey {
             protected: b.protected,
             schedule_paused_until_sec: active_deadline_sec(b.schedule_paused_until, now),
             next_sched_start_sec: b.next_sched_start.map(|t| t.round() as i64),
+            usage_metering: b.usage_metering,
+            usage_exhausted: b.usage_exhausted,
+            usage_label: usage_quota_label(b),
         }
     }
 
@@ -154,6 +160,9 @@ impl DashboardBlockKey {
             && self.protected == b.protected
             && self.schedule_paused_until_sec == active_deadline_sec(b.schedule_paused_until, now)
             && self.next_sched_start_sec == b.next_sched_start.map(|t| t.round() as i64)
+            && self.usage_metering == b.usage_metering
+            && self.usage_exhausted == b.usage_exhausted
+            && self.usage_label == usage_quota_label(b)
     }
 }
 
