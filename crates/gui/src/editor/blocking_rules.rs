@@ -1,6 +1,8 @@
 //! Website and application controls for the block editor.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::lists;
@@ -9,12 +11,107 @@ use deepwork_core::protocol::{Capabilities, WebsiteAllowlistCoverage};
 use gtk::{gio, glib};
 
 use super::Editor;
+use crate::a11y;
+use crate::announce::format_domain_search_announcement;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
     decorative_gicon, decorative_icon, icon_button_labeled, plural, rebuild_listbox,
     set_control_name, set_row_key,
 };
+
+pub(super) const PAGE_SIZE: usize = 100;
+pub(super) const SEARCH_THRESHOLD: usize = 10;
+const SEARCH_ANNOUNCE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+pub(super) struct DomainPage<'a> {
+    pub(super) visible: Vec<&'a str>,
+    pub(super) matched_total: usize,
+    pub(super) remaining: usize,
+}
+
+pub(super) fn slice_domains<'a>(
+    domains: &'a [String],
+    query: &str,
+    limit: usize,
+) -> DomainPage<'a> {
+    let q = query.trim().to_lowercase();
+    let mut matched_total = 0usize;
+    let mut visible = Vec::with_capacity(limit.min(domains.len()));
+    for site in domains.iter().rev() {
+        if q.is_empty() || site.to_lowercase().contains(q.as_str()) {
+            if visible.len() < limit {
+                visible.push(site.as_str());
+            }
+            matched_total += 1;
+        }
+    }
+    let remaining = matched_total.saturating_sub(visible.len());
+    DomainPage {
+        visible,
+        matched_total,
+        remaining,
+    }
+}
+
+fn schedule_debounced_announce(
+    slot: &RefCell<Option<glib::SourceId>>,
+    ed: &Rc<Editor>,
+    build_msg: impl Fn(&Editor) -> Option<String> + 'static,
+) {
+    if let Some(id) = slot.borrow_mut().take() {
+        id.remove();
+    }
+    let ed_weak = Rc::downgrade(ed);
+    let id = glib::timeout_add_local_once(SEARCH_ANNOUNCE_DEBOUNCE, move || {
+        let Some(ed) = ed_weak.upgrade() else {
+            return;
+        };
+        if let Some(msg) = build_msg(&ed) {
+            ed.ctx
+                .announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+        }
+    });
+    *slot.borrow_mut() = Some(id);
+}
+
+fn schedule_sites_announce(ed: &Rc<Editor>) {
+    schedule_debounced_announce(&ed.sites_announce_timer, ed, |ed| {
+        ed.sites_announce_timer.borrow_mut().take();
+        if !ed.sites_search.is_visible() {
+            return None;
+        }
+        let query = ed.sites_search.text();
+        let draft = ed.draft.borrow();
+        let page = slice_domains(&draft.config.websites, query.as_str(), 0);
+        let (singular, plural_label) = match draft.config.website_mode {
+            WebsiteMode::Block => ("website", "websites"),
+            WebsiteMode::Allow => ("allowed website", "allowed websites"),
+        };
+        Some(format_domain_search_announcement(
+            page.matched_total,
+            singular,
+            plural_label,
+        ))
+    });
+}
+
+fn schedule_exceptions_announce(ed: &Rc<Editor>) {
+    schedule_debounced_announce(&ed.exceptions_announce_timer, ed, |ed| {
+        ed.exceptions_announce_timer.borrow_mut().take();
+        if !ed.exceptions_search.is_visible() {
+            return None;
+        }
+        let query = ed.exceptions_search.text();
+        let draft = ed.draft.borrow();
+        let page = slice_domains(&draft.config.website_exceptions, query.as_str(), 0);
+        Some(format_domain_search_announcement(
+            page.matched_total,
+            "website exception",
+            "website exceptions",
+        ))
+    });
+}
 
 fn platform_label(caps: &Capabilities) -> &str {
     if caps.os.is_empty() {
@@ -108,31 +205,58 @@ fn allow_only_subtitle(caps: &Capabilities) -> String {
 }
 
 fn render_sites(ed: &Rc<Editor>) {
-    const MAX_ROWS: usize = 100;
-    let (total, mode, can_add, can_clear, visible) = {
+    let (total, mode, can_add, can_clear) = {
         let draft = ed.draft.borrow();
-        let total = draft.config.websites.len();
-        let visible: Vec<_> = draft
-            .config
-            .websites
-            .iter()
-            .rev()
-            .take(MAX_ROWS)
-            .map(|site| (site.clone(), draft.removable_site(site)))
-            .collect();
         (
-            total,
+            draft.config.websites.len(),
             draft.config.website_mode,
             draft.can_add_sites(),
             !draft.locked || draft.original.website_mode == WebsiteMode::Allow,
-            visible,
         )
+    };
+    let show_search = total > SEARCH_THRESHOLD;
+    let search_label = match mode {
+        WebsiteMode::Block => "Search websites",
+        WebsiteMode::Allow => "Search allowed websites",
+    };
+    ed.sites_search.set_placeholder_text(Some(search_label));
+    a11y::set_label(&ed.sites_search, search_label);
+    ed.sites_search.set_visible(show_search);
+    if !show_search {
+        ed.sites_page_limit.set(PAGE_SIZE);
+        if !ed.sites_search.text().is_empty() {
+            ed.sites_search.set_text("");
+        }
+    }
+    let query = if show_search {
+        ed.sites_search.text().to_string()
+    } else {
+        String::new()
+    };
+    let limit = ed.sites_page_limit.get().max(PAGE_SIZE);
+    let (visible, matched_total, remaining) = {
+        let draft = ed.draft.borrow();
+        let page = slice_domains(&draft.config.websites, &query, limit);
+        let visible: Vec<_> = page
+            .visible
+            .into_iter()
+            .map(|site| (site.to_string(), draft.removable_site(site)))
+            .collect();
+        (visible, page.matched_total, page.remaining)
     };
     let caps = ed.ctx.store.capabilities();
     let description = website_group_description(mode, &caps);
-    let (title, add_title) = match mode {
-        WebsiteMode::Block => ("Websites", "Add website, e.g. reddit.com"),
-        WebsiteMode::Allow => ("Allowed websites", "Allow website, e.g. docs.rs"),
+    let (title, add_title, empty_label) = match mode {
+        WebsiteMode::Block => (
+            "Websites",
+            "Add website, e.g. reddit.com",
+            format_domain_search_announcement(0, "website", "websites"),
+        ),
+        WebsiteMode::Allow => (
+            "Allowed websites",
+            "Allow website, e.g. docs.rs",
+            format_domain_search_announcement(0, "allowed website", "allowed websites"),
+        ),
     };
     if ed.sites_group.is_sensitive() {
         ed.sites_group.set_description(Some(&description));
@@ -147,87 +271,121 @@ fn render_sites(ed: &Rc<Editor>) {
         format!("{title} ({total})")
     });
     ed.exceptions_group.set_visible(mode == WebsiteMode::Block);
-    rebuild_listbox(&ed.sites, &[ed.add_site.upcast_ref()], |sites_box| {
-        sites_box.set_visible(total > 0);
-        for (site, removable) in visible {
-            let row = adw::ActionRow::builder().title(site.as_str()).build();
-            set_row_key(&row, &site);
-            row.add_prefix(&decorative_icon("dw-globe-symbolic"));
-            let rm = icon_button_labeled(
-                "user-trash-symbolic",
-                "Remove",
-                &format!("Remove website {site}"),
-            );
-            set_control_name(&rm, "remove");
-            rm.set_sensitive(removable);
-            let ed2 = ed.clone();
-            rm.connect_clicked(move |_| {
-                ed2.draft.borrow_mut().remove_site(&site);
-                render_sites(&ed2);
-            });
-            row.add_suffix(&rm);
-            sites_box.append(&row);
-        }
-        if total > MAX_ROWS {
-            let more = adw::ActionRow::builder()
-                .title(format!("…and {} more", total - MAX_ROWS))
-                .build();
-            set_row_key(&more, "__more__");
-            more.add_css_class("muted-text");
-            sites_box.append(&more);
-        }
-        if total > 10 && can_clear {
-            let clear = adw::ButtonRow::builder()
-                .title("Remove All Websites")
-                .start_icon_name("edit-clear-all-symbolic")
-                .build();
-            set_row_key(&clear, "__clear__");
-            clear.add_css_class("destructive-action");
-            let ed2 = ed.clone();
-            clear.connect_activated(move |_| {
-                let count = ed2.draft.borrow().config.websites.len();
-                let d = adw::AlertDialog::new(
-                    Some("Remove all websites?"),
-                    Some(&format!(
-                        "This will remove {} from this block. You can still cancel by leaving \
-                         the editor without saving.",
-                        plural(count, "website", "websites")
-                    )),
+    rebuild_listbox(
+        &ed.sites,
+        &[ed.sites_search.upcast_ref(), ed.add_site.upcast_ref()],
+        |sites_box| {
+            sites_box.set_visible(total > 0);
+            if total > 0 && matched_total == 0 {
+                let empty = adw::ActionRow::builder().title(&empty_label).build();
+                set_row_key(&empty, "__empty__");
+                empty.add_css_class("muted-text");
+                sites_box.append(&empty);
+            }
+            for (site, removable) in visible {
+                let row = adw::ActionRow::builder().title(site.as_str()).build();
+                set_row_key(&row, &site);
+                row.add_prefix(&decorative_icon("dw-globe-symbolic"));
+                let rm = icon_button_labeled(
+                    "user-trash-symbolic",
+                    "Remove",
+                    &format!("Remove website {site}"),
                 );
-                d.add_response("cancel", "Cancel");
-                d.add_response("remove", "Remove All");
-                d.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-                d.set_default_response(Some("cancel"));
-                d.set_close_response("cancel");
-                let ed3 = ed2.clone();
-                d.connect_response(None, move |_, r| {
-                    if r == "remove" {
-                        ed3.draft.borrow_mut().clear_sites();
-                        render_sites(&ed3);
-                    }
+                set_control_name(&rm, "remove");
+                rm.set_sensitive(removable);
+                let ed2 = ed.clone();
+                rm.connect_clicked(move |_| {
+                    ed2.draft.borrow_mut().remove_site(&site);
+                    render_sites(&ed2);
                 });
-                d.present(Some(&ed2.ctx.window));
-            });
-            sites_box.append(&clear);
-        }
-    });
+                row.add_suffix(&rm);
+                sites_box.append(&row);
+            }
+            if remaining > 0 {
+                let more = adw::ButtonRow::builder()
+                    .title(format!("Show more ({remaining} remaining)"))
+                    .build();
+                set_row_key(&more, "__more__");
+                let ed2 = ed.clone();
+                more.connect_activated(move |_| {
+                    ed2.sites_page_limit
+                        .set(ed2.sites_page_limit.get().saturating_add(PAGE_SIZE));
+                    render_sites(&ed2);
+                });
+                sites_box.append(&more);
+            }
+            if total > SEARCH_THRESHOLD && can_clear {
+                let clear = adw::ButtonRow::builder()
+                    .title("Remove All Websites")
+                    .start_icon_name("edit-clear-all-symbolic")
+                    .build();
+                set_row_key(&clear, "__clear__");
+                clear.add_css_class("destructive-action");
+                let ed2 = ed.clone();
+                clear.connect_activated(move |_| {
+                    let count = ed2.draft.borrow().config.websites.len();
+                    let d = adw::AlertDialog::new(
+                        Some("Remove all websites?"),
+                        Some(&format!(
+                            "This will remove {} from this block. You can still cancel by leaving \
+                             the editor without saving.",
+                            plural(count, "website", "websites")
+                        )),
+                    );
+                    d.add_response("cancel", "Cancel");
+                    d.add_response("remove", "Remove All");
+                    d.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+                    d.set_default_response(Some("cancel"));
+                    d.set_close_response("cancel");
+                    let ed3 = ed2.clone();
+                    d.connect_response(None, move |_, r| {
+                        if r == "remove" {
+                            ed3.draft.borrow_mut().clear_sites();
+                            render_sites(&ed3);
+                        }
+                    });
+                    d.present(Some(&ed2.ctx.window));
+                });
+                sites_box.append(&clear);
+            }
+        },
+    );
 }
 
 fn render_exceptions(ed: &Rc<Editor>) {
-    const MAX_ROWS: usize = 100;
-    let (total, can_add, visible) = {
+    let (total, can_add) = {
         let draft = ed.draft.borrow();
-        let total = draft.config.website_exceptions.len();
-        let visible: Vec<_> = draft
-            .config
-            .website_exceptions
-            .iter()
-            .rev()
-            .take(MAX_ROWS)
-            .map(|site| (site.clone(), draft.removable_exception(site)))
-            .collect();
-        (total, draft.can_add_exceptions(), visible)
+        (
+            draft.config.website_exceptions.len(),
+            draft.can_add_exceptions(),
+        )
     };
+    let show_search = total > SEARCH_THRESHOLD;
+    ed.exceptions_search.set_visible(show_search);
+    if !show_search {
+        ed.exceptions_page_limit.set(PAGE_SIZE);
+        if !ed.exceptions_search.text().is_empty() {
+            ed.exceptions_search.set_text("");
+        }
+    }
+    let query = if show_search {
+        ed.exceptions_search.text().to_string()
+    } else {
+        String::new()
+    };
+    let limit = ed.exceptions_page_limit.get().max(PAGE_SIZE);
+    let (visible, matched_total, remaining) = {
+        let draft = ed.draft.borrow();
+        let page = slice_domains(&draft.config.website_exceptions, &query, limit);
+        let visible: Vec<_> = page
+            .visible
+            .into_iter()
+            .map(|site| (site.to_string(), draft.removable_exception(site)))
+            .collect();
+        (visible, page.matched_total, page.remaining)
+    };
+    let empty_label =
+        format_domain_search_announcement(0, "website exception", "website exceptions");
     ed.add_exception.set_sensitive(can_add);
     ed.exceptions_group.set_title(&if total == 0 {
         "Website exceptions".to_string()
@@ -236,9 +394,18 @@ fn render_exceptions(ed: &Rc<Editor>) {
     });
     rebuild_listbox(
         &ed.exceptions,
-        &[ed.add_exception.upcast_ref()],
+        &[
+            ed.exceptions_search.upcast_ref(),
+            ed.add_exception.upcast_ref(),
+        ],
         |exceptions_box| {
             exceptions_box.set_visible(total > 0);
+            if total > 0 && matched_total == 0 {
+                let empty = adw::ActionRow::builder().title(&empty_label).build();
+                set_row_key(&empty, "__empty__");
+                empty.add_css_class("muted-text");
+                exceptions_box.append(&empty);
+            }
             for (site, removable) in visible {
                 let row = adw::ActionRow::builder().title(site.as_str()).build();
                 set_row_key(&row, &site);
@@ -258,12 +425,17 @@ fn render_exceptions(ed: &Rc<Editor>) {
                 row.add_suffix(&rm);
                 exceptions_box.append(&row);
             }
-            if total > MAX_ROWS {
-                let more = adw::ActionRow::builder()
-                    .title(format!("…and {} more", total - MAX_ROWS))
+            if remaining > 0 {
+                let more = adw::ButtonRow::builder()
+                    .title(format!("Show more ({remaining} remaining)"))
                     .build();
                 set_row_key(&more, "__more__");
-                more.add_css_class("muted-text");
+                let ed2 = ed.clone();
+                more.connect_activated(move |_| {
+                    ed2.exceptions_page_limit
+                        .set(ed2.exceptions_page_limit.get().saturating_add(PAGE_SIZE));
+                    render_exceptions(&ed2);
+                });
                 exceptions_box.append(&more);
             }
         },
@@ -667,6 +839,10 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 WebsiteMode::Block
             };
             if ed.draft.borrow_mut().set_website_mode(mode) {
+                ed.sites_page_limit.set(PAGE_SIZE);
+                if !ed.sites_search.text().is_empty() {
+                    ed.sites_search.set_text("");
+                }
                 render_sites(&ed);
             }
         });
@@ -696,6 +872,19 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     ed.sites_group.add(&add_site);
     ed.sites_group.add(ed.site_error.widget());
     ed.sites_group.add(ed.site_status.widget());
+    let sites_search = ed.sites_search.clone();
+    {
+        let ed = ed.clone();
+        sites_search.connect_search_changed(move |_| {
+            if !ed.sites_search.is_visible() {
+                return;
+            }
+            ed.sites_page_limit.set(PAGE_SIZE);
+            render_sites(&ed);
+            schedule_sites_announce(&ed);
+        });
+    }
+    ed.sites_group.add(&sites_search);
     ed.sites_group.add(&ed.sites);
 
     let add_exception = ed.add_exception.clone();
@@ -714,6 +903,19 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     }
     ed.exceptions_group.add(&add_exception);
     ed.exceptions_group.add(ed.exception_error.widget());
+    let exceptions_search = ed.exceptions_search.clone();
+    {
+        let ed = ed.clone();
+        exceptions_search.connect_search_changed(move |_| {
+            if !ed.exceptions_search.is_visible() {
+                return;
+            }
+            ed.exceptions_page_limit.set(PAGE_SIZE);
+            render_exceptions(&ed);
+            schedule_exceptions_announce(&ed);
+        });
+    }
+    ed.exceptions_group.add(&exceptions_search);
     ed.exceptions_group.add(&ed.exceptions);
 
     render_sites(ed);
@@ -760,7 +962,15 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
-            let mode = ed.draft.borrow().config.app_mode;
+            let (mode, selected, fixed) = {
+                let draft = ed.draft.borrow();
+                let fixed = if draft.locked && draft.original.app_mode == AppMode::Block {
+                    draft.original.apps.clone()
+                } else {
+                    vec![]
+                };
+                (draft.config.app_mode, draft.config.apps.clone(), fixed)
+            };
             if ed.installed.borrow().is_empty()
                 && let Some(cached) = apps::cached_installed()
             {
@@ -768,26 +978,52 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             }
             let ed2 = ed.clone();
             let installed = ed.installed.borrow();
-            dialogs::choose_app(&ed.ctx, &installed, mode, move |entry| {
-                let result = if cfg!(target_os = "linux") && mode == AppMode::Allow {
-                    match &entry.allow_path {
-                        Some(path) => ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path)),
-                        None => Err(
-                            "Allow-only mode on Linux requires a root-owned system executable."
-                                .into(),
-                        ),
+            dialogs::choose_app(
+                &ed.ctx,
+                &installed,
+                mode,
+                selected,
+                fixed,
+                move |entry, active| {
+                    let result = if active {
+                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                            match &entry.allow_path {
+                                Some(path) => {
+                                    ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path))
+                                }
+                                None => Err(
+                                    "Allow-only mode on Linux requires a root-owned system executable."
+                                        .into(),
+                                ),
+                            }
+                        } else {
+                            ed2.draft.borrow_mut().add_apps(&entry.rules)
+                        }
+                    } else {
+                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                            if let Some(path) = &entry.allow_path {
+                                ed2.draft
+                                    .borrow_mut()
+                                    .remove_apps(std::slice::from_ref(path));
+                            }
+                        } else {
+                            ed2.draft.borrow_mut().remove_apps(&entry.rules);
+                        }
+                        Ok(())
+                    };
+                    match result {
+                        Ok(()) => {
+                            ed2.app_error.clear();
+                            render_apps(&ed2);
+                            Ok(ed2.draft.borrow().config.apps.clone())
+                        }
+                        Err(e) => {
+                            ed2.app_error.set(&e);
+                            Err(e)
+                        }
                     }
-                } else {
-                    ed2.draft.borrow_mut().add_apps(&entry.rules)
-                };
-                match result {
-                    Ok(_) => {
-                        ed2.app_error.clear();
-                        render_apps(&ed2);
-                    }
-                    Err(e) => ed2.app_error.set(&e),
-                }
-            });
+                },
+            );
         });
     }
     ed.apps_group.set_header_suffix(Some(&choose));

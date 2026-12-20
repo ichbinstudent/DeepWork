@@ -1,16 +1,90 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::AppMode;
+use gtk::glib;
 
 use super::timers::DebounceTimer;
 use super::{DEBOUNCE, loading_view};
 use crate::a11y;
 use crate::announce::{count_search_matches, format_search_announcement};
 use crate::apps::{self, AppEntry};
-use crate::util::{decorative_gicon, decorative_icon, glib_escape, present_dialog_with_focus};
+use crate::util::{decorative_gicon, glib_escape, present_dialog_with_focus};
 use crate::window::Ctx;
+
+type OnAppToggle = Rc<dyn Fn(&AppEntry, bool) -> Result<Vec<String>, String>>;
+
+struct PickerState {
+    selected: Vec<String>,
+    fixed: Vec<String>,
+    checks: Vec<(Vec<String>, glib::WeakRef<gtk::CheckButton>)>,
+}
+
+struct PickerController {
+    syncing: Cell<bool>,
+    state: RefCell<PickerState>,
+}
+
+impl PickerController {
+    fn new(selected: Vec<String>, fixed: Vec<String>) -> Self {
+        Self {
+            syncing: Cell::new(false),
+            state: RefCell::new(PickerState {
+                selected,
+                fixed,
+                checks: Vec::new(),
+            }),
+        }
+    }
+
+    fn sync_checks(&self) {
+        let updates: Vec<(gtk::CheckButton, bool)> = {
+            let mut st = self.state.borrow_mut();
+            let mut out = Vec::new();
+            let fixed = st.fixed.clone();
+            let selected = st.selected.clone();
+            st.checks.retain(|(rules, weak)| {
+                let Some(check) = weak.upgrade() else {
+                    return false;
+                };
+                let locked = is_entry_matched(rules, &fixed);
+                let active = locked || is_entry_matched(rules, &selected);
+                if check.is_active() != active {
+                    out.push((check, active));
+                }
+                true
+            });
+            out
+        };
+        for (check, active) in updates {
+            check.set_active(active);
+        }
+    }
+}
+
+pub(crate) fn entry_effective_rules(entry: &AppEntry, mode: AppMode) -> Option<Vec<String>> {
+    if cfg!(target_os = "linux") && mode == AppMode::Allow {
+        entry.allow_path.as_ref().map(|path| vec![path.clone()])
+    } else {
+        Some(entry.rules.clone())
+    }
+}
+
+pub(crate) fn is_entry_matched(rules: &[String], target: &[String]) -> bool {
+    !rules.is_empty()
+        && rules
+            .iter()
+            .any(|r| target.iter().any(|t| t.eq_ignore_ascii_case(r)))
+}
+
+pub(crate) fn app_list_placeholder_text(query: &str, tab_label: &str) -> String {
+    if query.is_empty() {
+        "Nothing here".to_string()
+    } else {
+        format_search_announcement(0, tab_label)
+    }
+}
 
 fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
     let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
@@ -37,8 +111,10 @@ fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
 fn app_list(
     entries: &[AppEntry],
     names: Rc<Vec<String>>,
+    tab_label: &'static str,
     mode: AppMode,
-    on_pick: Rc<dyn Fn(&AppEntry)>,
+    controller: Rc<PickerController>,
+    on_toggle: OnAppToggle,
     search: &gtk::SearchEntry,
 ) -> gtk::Widget {
     let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
@@ -48,6 +124,7 @@ fn app_list(
         .build();
     list.add_css_class("boxed-list");
     for e in entries {
+        let effective_rules = entry_effective_rules(e, mode);
         let (subtitle, compatible) = if linux_allow {
             match &e.allow_path {
                 Some(path) => (glib_escape(path), true),
@@ -69,26 +146,64 @@ fn app_list(
             "application-x-executable-symbolic",
             32,
         ));
-        if compatible {
-            row.add_suffix(&decorative_icon("list-add-symbolic"));
-            let (e, f) = (e.clone(), on_pick.clone());
-            row.connect_activated(move |_| f(&e));
+        if let Some(rules) = effective_rules {
+            let (checked, locked) = {
+                let st = controller.state.borrow();
+                let locked = is_entry_matched(&rules, &st.fixed);
+                let checked = locked || is_entry_matched(&rules, &st.selected);
+                (checked, locked)
+            };
+            let check = gtk::CheckButton::builder()
+                .active(checked)
+                .valign(gtk::Align::Center)
+                .build();
+            if locked {
+                check.set_sensitive(false);
+                row.set_tooltip_text(Some("The block is locked, so this app can't be removed"));
+            }
+            row.add_suffix(&check);
+            row.set_activatable_widget(Some(&check));
+            controller
+                .state
+                .borrow_mut()
+                .checks
+                .push((rules, check.downgrade()));
+            let (e, controller, on_toggle) = (e.clone(), controller.clone(), on_toggle.clone());
+            check.connect_toggled(move |c| {
+                if controller.syncing.get() {
+                    return;
+                }
+                controller.syncing.set(true);
+                let active = c.is_active();
+                match on_toggle(&e, active) {
+                    Ok(updated) => {
+                        controller.state.borrow_mut().selected = updated;
+                        controller.sync_checks();
+                    }
+                    Err(_) => {
+                        if c.is_active() == active {
+                            c.set_active(!active);
+                        }
+                    }
+                }
+                controller.syncing.set(false);
+            });
         } else {
             row.set_sensitive(false);
         }
         list.append(&row);
     }
-    if entries.is_empty() {
-        list.set_placeholder(Some(
-            &gtk::Label::builder()
-                .label("Nothing here")
-                .margin_top(24)
-                .margin_bottom(24)
-                .css_classes(["muted-text"])
-                .build(),
-        ));
-    }
-    let query = Rc::new(RefCell::new(search.text().to_lowercase()));
+
+    let initial_query = search.text();
+    let placeholder = gtk::Label::builder()
+        .label(app_list_placeholder_text(initial_query.as_str(), tab_label))
+        .margin_top(24)
+        .margin_bottom(24)
+        .css_classes(["muted-text"])
+        .build();
+    list.set_placeholder(Some(&placeholder));
+
+    let query = Rc::new(RefCell::new(initial_query.to_lowercase()));
     {
         let (q, names) = (query.clone(), names.clone());
         list.set_filter_func(move |row| {
@@ -102,7 +217,9 @@ fn app_list(
     {
         let list = list.clone();
         search.connect_search_changed(move |s| {
-            *query.borrow_mut() = s.text().to_lowercase();
+            let text = s.text();
+            placeholder.set_label(&app_list_placeholder_text(text.as_str(), tab_label));
+            *query.borrow_mut() = text.to_lowercase();
             list.invalidate_filter();
         });
     }
@@ -121,25 +238,33 @@ fn app_list(
         .upcast()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_app_bin(
     bin: &adw::Bin,
     names: &Rc<RefCell<Option<Rc<Vec<String>>>>>,
     entries: &[AppEntry],
+    tab_label: &'static str,
     mode: AppMode,
-    pick: Rc<dyn Fn(&AppEntry)>,
+    controller: Rc<PickerController>,
+    on_toggle: OnAppToggle,
     search: &gtk::SearchEntry,
 ) {
     let haystacks = app_haystacks(entries, mode);
     *names.borrow_mut() = Some(haystacks.clone());
-    bin.set_child(Some(&app_list(entries, haystacks, mode, pick, search)));
+    bin.set_child(Some(&app_list(
+        entries, haystacks, tab_label, mode, controller, on_toggle, search,
+    )));
 }
 
-pub fn choose_app(
+fn build_choose_app_dialog(
     ctx: &Rc<Ctx>,
     installed: &[AppEntry],
+    preloaded_running: Option<&[AppEntry]>,
     mode: AppMode,
-    on_pick: impl Fn(&AppEntry) + 'static,
-) {
+    selected: Vec<String>,
+    fixed: Vec<String>,
+    on_toggle: OnAppToggle,
+) -> adw::Dialog {
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search apps")
         .hexpand(true)
@@ -147,17 +272,11 @@ pub fn choose_app(
     a11y::set_label(&search, "Search apps");
     let stack = adw::ViewStack::new();
     let dialog = adw::Dialog::builder()
-        .title("Choose an app")
+        .title("Choose apps")
         .content_width(520)
         .content_height(640)
         .build();
-    let pick: Rc<dyn Fn(&AppEntry)> = {
-        let dialog = dialog.clone();
-        Rc::new(move |e: &AppEntry| {
-            on_pick(e);
-            dialog.close();
-        })
-    };
+    let state = Rc::new(PickerController::new(selected, fixed));
     let installed_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
     let running_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
@@ -194,24 +313,38 @@ pub fn choose_app(
         }
     };
 
-    let installed_cached = !installed.is_empty() || apps::is_installed_cached();
+    let installed_cached =
+        preloaded_running.is_some() || !installed.is_empty() || apps::is_installed_cached();
     let installed_bin = adw::Bin::builder().vexpand(true).build();
     if installed_cached {
         populate_app_bin(
             &installed_bin,
             &installed_names,
             installed,
+            "installed",
             mode,
-            pick.clone(),
+            state.clone(),
+            on_toggle.clone(),
             &search,
         );
     } else {
         installed_bin.set_child(Some(&loading_view("Loading installed apps…")));
     }
-    let running_bin = adw::Bin::builder()
-        .vexpand(true)
-        .child(&loading_view("Loading running apps…"))
-        .build();
+    let running_bin = adw::Bin::builder().vexpand(true).build();
+    if let Some(running) = preloaded_running {
+        populate_app_bin(
+            &running_bin,
+            &running_names,
+            running,
+            "running",
+            mode,
+            state.clone(),
+            on_toggle.clone(),
+            &search,
+        );
+    } else {
+        running_bin.set_child(Some(&loading_view("Loading running apps…")));
+    }
     stack.add_titled_with_icon(
         &installed_bin,
         Some("installed"),
@@ -225,14 +358,14 @@ pub fn choose_app(
         "media-playback-start-symbolic",
     );
 
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        // Picker opened before startup preloading finished: load both off the UI thread.
-        let scanned_installed = (!installed_cached).then(apps::scan_installed);
-        let scanned_running = apps::scan_running();
-        let _ = tx.send_blocking((scanned_installed, scanned_running));
-    });
-    {
+    if preloaded_running.is_none() {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            // Picker opened before startup preloading finished: load both off the UI thread.
+            let scanned_installed = (!installed_cached).then(apps::scan_installed);
+            let scanned_running = apps::scan_running();
+            let _ = tx.send_blocking((scanned_installed, scanned_running));
+        });
         let cached_installed = installed_cached.then(|| installed.to_vec());
         let dialog_weak = dialog.downgrade();
         let installed_weak = installed_bin.downgrade();
@@ -242,7 +375,7 @@ pub fn choose_app(
         let installed_names = installed_names.clone();
         let running_names = running_names.clone();
         let schedule_announce = schedule_announce.clone();
-        gtk::glib::spawn_future_local(async move {
+        glib::spawn_future_local(async move {
             let Ok((scanned_installed, scanned_running)) = rx.recv().await else {
                 return;
             };
@@ -263,8 +396,10 @@ pub fn choose_app(
                         &installed_bin,
                         &installed_names,
                         &resolved,
+                        "installed",
                         mode,
-                        pick.clone(),
+                        state.clone(),
+                        on_toggle.clone(),
                         &search,
                     );
                     resolved
@@ -276,8 +411,10 @@ pub fn choose_app(
                 &running_bin,
                 &running_names,
                 &resolved_running,
+                "running",
                 mode,
-                pick,
+                state,
+                on_toggle,
                 &search,
             );
             if !search.text().is_empty()
@@ -322,4 +459,48 @@ pub fn choose_app(
     tv.set_content(Some(&stack));
     dialog.set_child(Some(&tv));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&search));
+    dialog
+}
+
+/// Pick installed or running apps. `selected` rules start checked; `fixed`
+/// rules are shown checked and can't be unchecked (the block is locked).
+/// Toggling updates rules live via `on_toggle` without closing the dialog.
+pub fn choose_app(
+    ctx: &Rc<Ctx>,
+    installed: &[AppEntry],
+    mode: AppMode,
+    selected: Vec<String>,
+    fixed: Vec<String>,
+    on_toggle: impl Fn(&AppEntry, bool) -> Result<Vec<String>, String> + 'static,
+) {
+    let _ = build_choose_app_dialog(
+        ctx,
+        installed,
+        None,
+        mode,
+        selected,
+        fixed,
+        Rc::new(on_toggle),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn choose_app_with_lists(
+    ctx: &Rc<Ctx>,
+    installed: &[AppEntry],
+    running: &[AppEntry],
+    mode: AppMode,
+    selected: Vec<String>,
+    fixed: Vec<String>,
+    on_toggle: impl Fn(&AppEntry, bool) -> Result<Vec<String>, String> + 'static,
+) -> adw::Dialog {
+    build_choose_app_dialog(
+        ctx,
+        installed,
+        Some(running),
+        mode,
+        selected,
+        fixed,
+        Rc::new(on_toggle),
+    )
 }

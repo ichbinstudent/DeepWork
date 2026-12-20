@@ -7,7 +7,10 @@ use deepwork_core::protocol::Capabilities;
 use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 
-use super::{ReadImportError, allow_only_subtitle, import_file_async, website_group_description};
+use super::{
+    PAGE_SIZE, ReadImportError, allow_only_subtitle, import_file_async, slice_domains,
+    website_group_description,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -190,4 +193,37 @@ fn legacy_daemon_allowlist_copy_falls_back_gracefully() {
     assert!(desc.contains("Restart already-open Firefox windows"));
     assert!(sub.contains("unmanaged browsers"));
     assert!(sub.contains("restart"));
+}
+
+#[test]
+fn slice_domains_filters_case_insensitively_before_paging_and_handles_20k_entries() {
+    let domains: Vec<String> = (0..20_000)
+        .map(|i| format!("site-{i:05}.example.com"))
+        .collect();
+
+    // Default first page returns the newest 100 entries (reversed order).
+    let page1 = slice_domains(&domains, "", PAGE_SIZE);
+    assert_eq!(page1.visible.len(), PAGE_SIZE);
+    assert_eq!(page1.matched_total, 20_000);
+    assert_eq!(page1.remaining, 19_900);
+    assert_eq!(page1.visible[0], "site-19999.example.com");
+    assert_eq!(page1.visible[99], "site-19900.example.com");
+
+    // Increasing limit by PAGE_SIZE loads the next 100 entries.
+    let page2 = slice_domains(&domains, "", PAGE_SIZE * 2);
+    assert_eq!(page2.visible.len(), 200);
+    assert_eq!(page2.remaining, 19_800);
+    assert_eq!(page2.visible[199], "site-19800.example.com");
+
+    // Case-insensitive search finds an older entry far past index 100.
+    let found = slice_domains(&domains, "  SITE-00007.EXAMPLE  ", PAGE_SIZE);
+    assert_eq!(found.matched_total, 1);
+    assert_eq!(found.remaining, 0);
+    assert_eq!(found.visible, vec!["site-00007.example.com"]);
+
+    // Non-matching query returns an empty page with zero remaining.
+    let empty = slice_domains(&domains, "no-such-domain", PAGE_SIZE);
+    assert!(empty.visible.is_empty());
+    assert_eq!(empty.matched_total, 0);
+    assert_eq!(empty.remaining, 0);
 }

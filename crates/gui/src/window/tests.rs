@@ -1013,3 +1013,267 @@ fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
         ctx.blocks_nav.pop();
     });
 }
+
+#[test]
+fn choose_app_shows_empty_placeholder_syncs_tabs_and_respects_locks() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let make_app = |name: &str, rule: &str| crate::apps::AppEntry {
+            name: name.into(),
+            icon: crate::apps::LazyIcon::none(),
+            rules: vec![rule.into()],
+            allow_path: None,
+            detail: rule.into(),
+        };
+        let installed = vec![
+            make_app("Firefox", "firefox"),
+            make_app("Discord", "discord"),
+            make_app("Steam", "steam"),
+        ];
+        let running = vec![
+            make_app("Firefox", "firefox"),
+            make_app("Discord", "discord"),
+        ];
+
+        let state = Rc::new(std::cell::RefCell::new(vec!["steam".to_string()]));
+        let state_cb = state.clone();
+        let dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &running,
+            deepwork_core::model::AppMode::Block,
+            vec!["steam".into()],
+            vec!["steam".into()],
+            move |entry, active| {
+                let mut list = state_cb.borrow_mut();
+                if active {
+                    for r in &entry.rules {
+                        if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                            list.push(r.clone());
+                        }
+                    }
+                } else {
+                    list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+                }
+                Ok(list.clone())
+            },
+        );
+
+        let mut search: Option<gtk::SearchEntry> = None;
+        let mut stack: Option<adw::ViewStack> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if search.is_none()
+                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search = Some(s.clone());
+            }
+            if stack.is_none()
+                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
+            {
+                stack = Some(st.clone());
+            }
+        });
+        let search = search.expect("search entry in choose_app");
+        let stack = stack.expect("view stack in choose_app");
+
+        let find_tab_list = |tab: &str| -> gtk::ListBox {
+            let page = stack.child_by_name(tab).expect("tab page");
+            let mut found = None;
+            walk_widgets(page.upcast_ref(), &mut |w| {
+                if found.is_none()
+                    && let Some(lb) = w.downcast_ref::<gtk::ListBox>()
+                {
+                    found = Some(lb.clone());
+                }
+            });
+            found.expect("listbox in tab")
+        };
+
+        let find_row_check =
+            |list: &gtk::ListBox, title: &str| -> (adw::ActionRow, gtk::CheckButton) {
+                let mut i = 0;
+                while let Some(row) = list.row_at_index(i) {
+                    if let Ok(action) = row.downcast::<adw::ActionRow>()
+                        && action.title().as_str() == title
+                    {
+                        let check = action
+                            .activatable_widget()
+                            .and_then(|w| w.downcast::<gtk::CheckButton>().ok())
+                            .expect("check button suffix");
+                        return (action, check);
+                    }
+                    i += 1;
+                }
+                panic!("row {title} not found");
+            };
+
+        let installed_list = find_tab_list("installed");
+        let running_list = find_tab_list("running");
+
+        // 1. Locked app ("Steam") starts checked, insensitive, and has a lock tooltip.
+        let (steam_row, steam_check) = find_row_check(&installed_list, "Steam");
+        assert!(steam_check.is_active());
+        assert!(!steam_check.is_sensitive());
+        assert!(
+            steam_row
+                .tooltip_text()
+                .is_some_and(|t| t.contains("locked"))
+        );
+
+        // 2. Toggling Firefox in Installed updates state live without closing dialog and syncs Running tab.
+        let (_ff_inst_row, ff_inst_check) = find_row_check(&installed_list, "Firefox");
+        let (_ff_run_row, ff_run_check) = find_row_check(&running_list, "Firefox");
+        let (_disc_inst_row, disc_inst_check) = find_row_check(&installed_list, "Discord");
+        let (_disc_run_row, disc_run_check) = find_row_check(&running_list, "Discord");
+
+        assert!(!ff_inst_check.is_active());
+        assert!(!ff_run_check.is_active());
+        ff_inst_check.set_active(true);
+        assert!(ff_run_check.is_active());
+        assert!(state.borrow().iter().any(|r| r == "firefox"));
+
+        // Toggling Discord in Running syncs back to Installed without closing dialog.
+        disc_run_check.set_active(true);
+        assert!(disc_inst_check.is_active());
+        assert_eq!(state.borrow().len(), 3);
+
+        // Unchecking Firefox in Running unchecks Installed and removes it from state.
+        ff_run_check.set_active(false);
+        assert!(!ff_inst_check.is_active());
+        assert!(!state.borrow().iter().any(|r| r == "firefox"));
+
+        let find_placeholder = |list: &gtk::ListBox| -> gtk::Label {
+            let mut child = list.first_child();
+            while let Some(c) = child {
+                if let Ok(label) = c.clone().downcast::<gtk::Label>() {
+                    return label;
+                }
+                child = c.next_sibling();
+            }
+            panic!("placeholder label not found on listbox");
+        };
+
+        // 3. Non-matching search updates placeholders on both Installed and Running tabs.
+        search.set_text("zzzz-no-match");
+        search.emit_by_name::<()>("search-changed", &[]);
+        let installed_ph = find_placeholder(&installed_list);
+        let running_ph = find_placeholder(&running_list);
+        assert_eq!(installed_ph.label().as_str(), "No matching installed apps");
+        assert_eq!(running_ph.label().as_str(), "No matching running apps");
+
+        // Clearing search restores empty-list placeholder text.
+        search.set_text("");
+        search.emit_by_name::<()>("search-changed", &[]);
+        assert_eq!(installed_ph.label().as_str(), "Nothing here");
+        assert_eq!(running_ph.label().as_str(), "Nothing here");
+
+        dialog.close();
+    });
+}
+
+#[test]
+fn editor_inline_search_and_paging_for_websites_and_exceptions() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-large", "Large", false, false);
+        block.config.websites = (0..150)
+            .map(|i| format!("site-{i:03}.example.com"))
+            .collect();
+        block.config.website_exceptions = (0..120)
+            .map(|i| format!("exc-{i:03}.example.com"))
+            .collect();
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+
+        let find_search = |placeholder: &str| -> gtk::SearchEntry {
+            let mut found = None;
+            walk_widgets(page.upcast_ref(), &mut |w| {
+                if found.is_none()
+                    && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
+                    && s.placeholder_text().as_deref() == Some(placeholder)
+                {
+                    found = Some(s.clone());
+                }
+            });
+            found.expect("search entry")
+        };
+
+        let sites_search = find_search("Search websites");
+        let exc_search = find_search("Search website exceptions");
+        assert!(sites_search.is_visible());
+        assert!(exc_search.is_visible());
+
+        // Initially only the newest 100 sites are rendered (site-149 down to site-050),
+        // so site-005 is hidden behind the interactive Show more ButtonRow.
+        assert!(find_row_by_key(page.upcast_ref(), "site-149.example.com").is_some());
+        assert!(find_row_by_key(page.upcast_ref(), "site-005.example.com").is_none());
+        let more_row = find_row_by_key(page.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("interactive Show more button row");
+        assert_eq!(more_row.title().as_str(), "Show more (50 remaining)");
+
+        // Clicking Show more loads the remaining 50 rows and removes the overflow row for websites.
+        more_row.activate();
+        assert!(find_row_by_key(page.upcast_ref(), "site-005.example.com").is_some());
+
+        // Typing a search query resets paging and finds an older website beyond index 100,
+        // allowing individual removal.
+        sites_search.set_text("SITE-005");
+        sites_search.emit_by_name::<()>("search-changed", &[]);
+        let row_005 = find_row_by_key(page.upcast_ref(), "site-005.example.com")
+            .expect("matching older site row");
+        assert!(find_row_by_key(page.upcast_ref(), "site-149.example.com").is_none());
+
+        // Remove site-005 individually.
+        let mut rm_btn: Option<gtk::Button> = None;
+        walk_widgets(row_005.upcast_ref(), &mut |w| {
+            if rm_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+            {
+                rm_btn = Some(btn.clone());
+            }
+        });
+        rm_btn
+            .expect("remove button on matching site")
+            .emit_clicked();
+        assert!(find_row_by_key(page.upcast_ref(), "site-005.example.com").is_none());
+        // Now the query matches zero websites, so the empty-state row is shown.
+        let empty_row = find_row_by_key(page.upcast_ref(), "__empty__")
+            .and_then(|r| r.downcast::<adw::ActionRow>().ok())
+            .expect("empty state row on zero-match website search");
+        assert_eq!(empty_row.title().as_str(), "No matching websites");
+
+        // Clearing search resets page limit back to 100 rows (149 total -> 49 remaining).
+        sites_search.set_text("");
+        sites_search.emit_by_name::<()>("search-changed", &[]);
+        assert!(find_row_by_key(page.upcast_ref(), "site-004.example.com").is_none());
+        let more_after = find_row_by_key(page.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("Show more row after search reset");
+        assert_eq!(more_after.title().as_str(), "Show more (49 remaining)");
+
+        // Same for website exceptions: search finds exc-003 beyond index 100 and removes it.
+        assert!(find_row_by_key(page.upcast_ref(), "exc-003.example.com").is_none());
+        exc_search.set_text("EXC-003");
+        exc_search.emit_by_name::<()>("search-changed", &[]);
+        let exc_row = find_row_by_key(page.upcast_ref(), "exc-003.example.com")
+            .expect("matching older exception row");
+        let mut exc_rm: Option<gtk::Button> = None;
+        walk_widgets(exc_row.upcast_ref(), &mut |w| {
+            if exc_rm.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+            {
+                exc_rm = Some(btn.clone());
+            }
+        });
+        exc_rm.expect("remove button on exception").emit_clicked();
+        assert!(find_row_by_key(page.upcast_ref(), "exc-003.example.com").is_none());
+        let exc_empty = find_row_by_key(page.upcast_ref(), "__empty__")
+            .and_then(|r| r.downcast::<adw::ActionRow>().ok())
+            .expect("empty state row on zero-match exception search");
+        assert_eq!(exc_empty.title().as_str(), "No matching website exceptions");
+
+        ctx.blocks_nav.pop();
+    });
+}

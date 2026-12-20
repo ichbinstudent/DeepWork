@@ -19,6 +19,8 @@ use adw::prelude::*;
 use crate::window::Ctx;
 
 pub use apps::choose_app;
+#[cfg(test)]
+pub(crate) use apps::choose_app_with_lists;
 pub use confirm::{CooldownDialogSpec, confirm_action_with_cooldown, confirm_stop};
 #[cfg(test)]
 pub(crate) use exit_cooldown::{

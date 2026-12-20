@@ -81,6 +81,19 @@ fn search_match_counting_and_formatting() {
         format_search_announcement(4, "installed"),
         "4 matching installed apps"
     );
+
+    assert_eq!(
+        format_domain_search_announcement(0, "website", "websites"),
+        "No matching websites"
+    );
+    assert_eq!(
+        format_domain_search_announcement(1, "website", "websites"),
+        "1 matching website"
+    );
+    assert_eq!(
+        format_domain_search_announcement(7, "website exception", "website exceptions"),
+        "7 matching website exceptions"
+    );
 }
 
 #[test]
