@@ -642,7 +642,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
         // Visible labels match "Start time" and "End time" (no "From" / "to").
         let mut labels = Vec::new();
         let mut day_buttons = Vec::new();
-        let mut dropdowns = Vec::new();
+        let mut spins = Vec::new();
         let mut day_box = None;
         let mut form_error_box = None;
         walk_widgets(&range_builder, &mut |w| {
@@ -654,8 +654,8 @@ fn editor_schedule_labels_and_inline_validation_error() {
             {
                 day_buttons.push(btn.clone());
             }
-            if let Some(dd) = w.downcast_ref::<gtk::DropDown>() {
-                dropdowns.push(dd.clone());
+            if let Some(spin) = w.downcast_ref::<gtk::SpinButton>() {
+                spins.push(spin.clone());
             }
             if day_box.is_none() && w.is::<adw::WrapBox>() {
                 day_box = Some(w.clone());
@@ -668,7 +668,7 @@ fn editor_schedule_labels_and_inline_validation_error() {
         assert!(labels.iter().any(|l| l == "End time"));
         assert!(!labels.iter().any(|l| l == "From" || l == "to"));
         assert_eq!(day_buttons.len(), 7);
-        assert_eq!(dropdowns.len(), 2);
+        assert_eq!(spins.len(), 2);
 
         let day_box = day_box.expect("day_box WrapBox");
         let err_box = form_error_box.expect("inline schedule FormError");
@@ -696,20 +696,47 @@ fn editor_schedule_labels_and_inline_validation_error() {
         assert!(!err_box.get_visible());
         assert!(!day_box.has_css_class("error"));
 
-        // Invalid time bounds (start 17:00 >= end 09:00) -> inline error on end_dd.
-        let start_dd = &dropdowns[0];
-        let end_dd = &dropdowns[1];
-        start_dd.set_selected(34); // 17:00
-        end_dd.set_selected(17); // 09:00
+        let start_spin = &spins[0];
+        let end_spin = &spins[1];
+        assert_eq!(start_spin.text(), "09:00");
+        assert_eq!(end_spin.text(), "17:00");
+
+        // Invalid start text ("24:00") -> inline error on start_spin.
+        start_spin.set_text("24:00");
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert_eq!(err_label.label(), "Start time must be before 24:00");
+        assert!(start_spin.has_css_class("error"));
+
+        // Editing start time clears the error.
+        start_spin.set_text("17:00");
+        assert!(!err_box.get_visible());
+        assert!(!start_spin.has_css_class("error"));
+
+        // Invalid time bounds (start 17:00 >= end 09:00) -> inline error on end_spin.
+        end_spin.set_value(540.0); // 09:00
         add_range_btn.emit_clicked();
         assert!(err_box.get_visible());
         assert_eq!(err_label.label(), "End time must be after start time");
-        assert!(end_dd.has_css_class("error"));
+        assert!(end_spin.has_css_class("error"));
 
-        // Changing end dropdown clears the error.
-        end_dd.set_selected(35); // 18:00
+        // Changing end spin clears the error.
+        end_spin.set_value(1080.0); // 18:00
         assert!(!err_box.get_visible());
-        assert!(!end_dd.has_css_class("error"));
+        assert!(!end_spin.has_css_class("error"));
+
+        // Invalid end text -> inline error on end_spin.
+        end_spin.set_text("bad");
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert!(end_spin.has_css_class("error"));
+
+        // Typing a minute-precision end time clears the error and adds the range.
+        end_spin.set_text("17:45");
+        assert!(!err_box.get_visible());
+        assert!(!end_spin.has_css_class("error"));
+        add_range_btn.emit_clicked();
+        assert!(!err_box.get_visible());
     });
 }
 

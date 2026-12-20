@@ -5,6 +5,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::describe_schedule;
 use deepwork_core::model::LockKind;
+use gtk::glib;
 
 use super::draft::{RangeLockState, per_day_schedule_ranges};
 use super::{Editor, boxed_list, group};
@@ -26,6 +27,73 @@ const FULL_DAY_NAMES: [&str; 7] = [
 
 fn format_hm(min: u32) -> String {
     format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+pub(super) fn parse_hm(text: &str, allow_24: bool) -> Result<u32, &'static str> {
+    let s = text.trim();
+    let invalid_fmt = if allow_24 {
+        "Enter a time as HH:MM (00:00–24:00)"
+    } else {
+        "Enter a time as HH:MM (00:00–23:59)"
+    };
+    let Some((h_str, m_str)) = s.split_once(':') else {
+        return Err(invalid_fmt);
+    };
+    if !(1..=2).contains(&h_str.len())
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid_fmt);
+    }
+    let hours: u32 = h_str.parse().map_err(|_| invalid_fmt)?;
+    let mins: u32 = m_str.parse().map_err(|_| invalid_fmt)?;
+    if hours == 24 && mins == 0 {
+        if allow_24 {
+            return Ok(1440);
+        }
+        return Err("Start time must be before 24:00");
+    }
+    if hours >= 24 || mins >= 60 {
+        return Err(invalid_fmt);
+    }
+    Ok(hours * 60 + mins)
+}
+
+fn make_time_spin(
+    initial: u32,
+    min: u32,
+    max: u32,
+    allow_24: bool,
+    schedule_error: &FormError,
+) -> gtk::SpinButton {
+    let adj = gtk::Adjustment::new(initial as f64, min as f64, max as f64, 5.0, 30.0, 0.0);
+    let spin = gtk::SpinButton::builder()
+        .adjustment(&adj)
+        .climb_rate(1.0)
+        .digits(0)
+        .numeric(false)
+        .width_chars(5)
+        .build();
+    spin.connect_output(|s| {
+        let mins = s.value().round().clamp(0.0, 1440.0) as u32;
+        let formatted = format_hm(mins);
+        if s.text().as_str() != formatted {
+            s.set_text(&formatted);
+        }
+        glib::Propagation::Stop
+    });
+    spin.connect_input(move |s| match parse_hm(&s.text(), allow_24) {
+        Ok(mins) => Some(Ok(mins as f64)),
+        Err(_) => Some(Err(())),
+    });
+    spin.set_text(&format_hm(initial));
+    {
+        let err = schedule_error.clone();
+        spin.connect_value_changed(move |_| err.clear());
+    }
+    schedule_error.clear_on_changed(&spin);
+    spin
 }
 
 fn schedule_subtitle(ranges: &[[u32; 2]], schedule_locked: bool) -> String {
@@ -313,23 +381,8 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     }
     range_builder.append(&day_box);
 
-    let start_labels: Vec<String> = (0..48).map(|i| format_hm(i * 30)).collect();
-    let start_strs: Vec<&str> = start_labels.iter().map(String::as_str).collect();
-    let start_dd = gtk::DropDown::from_strings(&start_strs);
-    start_dd.set_selected(18); // 09:00
-    {
-        let err = schedule_error.clone();
-        start_dd.connect_selected_notify(move |_| err.clear());
-    }
-
-    let end_labels: Vec<String> = (1..=48).map(|i| format_hm(i * 30)).collect();
-    let end_strs: Vec<&str> = end_labels.iter().map(String::as_str).collect();
-    let end_dd = gtk::DropDown::from_strings(&end_strs);
-    end_dd.set_selected(33); // 17:00
-    {
-        let err = schedule_error.clone();
-        end_dd.connect_selected_notify(move |_| err.clear());
-    }
+    let start_spin = make_time_spin(540, 0, 1439, false, &schedule_error);
+    let end_spin = make_time_spin(1020, 1, 1440, true, &schedule_error);
 
     {
         let ed = ed.clone();
@@ -337,8 +390,8 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         let sub = sched_switch.clone();
         let render = render_ranges.clone();
         let day_box = day_box.clone();
-        let start_dd = start_dd.clone();
-        let end_dd = end_dd.clone();
+        let start_spin = start_spin.clone();
+        let end_spin = end_spin.clone();
         let schedule_error = schedule_error.clone();
         add_range_btn.connect_clicked(move |_| {
             let selected_days: Vec<usize> = day_buttons
@@ -346,8 +399,24 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
                 .enumerate()
                 .filter_map(|(i, b)| b.is_active().then_some(i))
                 .collect();
-            let start_min = start_dd.selected() * 30;
-            let end_min = (end_dd.selected() + 1) * 30;
+            if selected_days.is_empty() {
+                schedule_error.set_for(&day_box, "Select at least one day");
+                return;
+            }
+            let start_min = match parse_hm(&start_spin.text(), false) {
+                Ok(m) => m,
+                Err(msg) => {
+                    schedule_error.set_for(&start_spin, msg);
+                    return;
+                }
+            };
+            let end_min = match parse_hm(&end_spin.text(), true) {
+                Ok(m) => m,
+                Err(msg) => {
+                    schedule_error.set_for(&end_spin, msg);
+                    return;
+                }
+            };
             let res = {
                 let mut draft = ed.draft.borrow_mut();
                 draft
@@ -356,17 +425,15 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
             };
             match res {
                 Ok((merged, sched_locked)) => {
+                    start_spin.set_value(start_min as f64);
+                    end_spin.set_value(end_min as f64);
                     schedule_error.clear();
                     grid.set_ranges(&merged);
                     sub.set_subtitle(&schedule_subtitle(&merged, sched_locked));
                     render();
                 }
                 Err(msg) => {
-                    if selected_days.is_empty() {
-                        schedule_error.set_for(&day_box, &msg);
-                    } else {
-                        schedule_error.set_for(&end_dd, &msg);
-                    }
+                    schedule_error.set_for(&end_spin, &msg);
                 }
             }
         });
@@ -384,14 +451,14 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         .label("End time")
         .valign(gtk::Align::Center)
         .build();
-    a11y::set_labelled_by(&start_dd, &[from_lbl.upcast_ref()]);
-    a11y::set_labelled_by(&end_dd, &[to_lbl.upcast_ref()]);
+    a11y::set_labelled_by(&start_spin, &[from_lbl.upcast_ref()]);
+    a11y::set_labelled_by(&end_spin, &[to_lbl.upcast_ref()]);
     let start_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     start_pair.append(&from_lbl);
-    start_pair.append(&start_dd);
+    start_pair.append(&start_spin);
     let end_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     end_pair.append(&to_lbl);
-    end_pair.append(&end_dd);
+    end_pair.append(&end_spin);
     time_row.append(&start_pair);
     time_row.append(&end_pair);
     time_row.append(&add_range_btn);
@@ -427,3 +494,6 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
 
     (sched_group, sched_hint)
 }
+
+#[cfg(test)]
+mod tests;
