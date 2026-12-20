@@ -99,6 +99,7 @@ impl TestHarness {
             system: Box::new(fake),
             browsers: None,
             processes: None,
+            windows: None,
             net: None,
             admin: None,
         };

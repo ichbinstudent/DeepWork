@@ -25,7 +25,7 @@ mod schedule;
 use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
-use blocking_rules::{build_app_group, build_website_group, render_apps};
+use blocking_rules::{build_app_group, build_website_group, build_window_title_group, render_apps};
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
@@ -42,18 +42,22 @@ struct Editor {
     sites: gtk::ListBox,
     exceptions: gtk::ListBox,
     apps: gtk::ListBox,
+    window_titles: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    window_titles_group: adw::PreferencesGroup,
     add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
     add_app: adw::EntryRow,
+    add_window_title: adw::EntryRow,
     password: adw::PasswordEntryRow,
     site_error: FormError,
     site_status: FormStatus,
     exception_error: FormError,
     app_error: FormError,
+    window_title_error: FormError,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
@@ -84,6 +88,10 @@ impl Editor {
             .show_apply_button(true)
             .build();
         let add_app = adw::EntryRow::builder().show_apply_button(true).build();
+        let add_window_title = adw::EntryRow::builder()
+            .title("Add window title pattern, e.g. *sports*")
+            .show_apply_button(true)
+            .build();
         let password = adw::PasswordEntryRow::builder()
             .title(if has_password {
                 "New password (leave empty to keep)"
@@ -95,6 +103,7 @@ impl Editor {
             add_site.set_text(&p.add_site);
             add_exception.set_text(&p.add_exception);
             add_app.set_text(&p.add_app);
+            add_window_title.set_text(&p.add_window_title);
             password.set_text(&p.password);
         }
         let import_sites = gtk::Button::builder()
@@ -111,6 +120,7 @@ impl Editor {
         site_status.set_dismiss_focus_fallback(&import_sites);
         let exception_error = FormError::new(&add_exception);
         let app_error = FormError::new(&add_app);
+        let window_title_error = FormError::new(&add_window_title);
         let (initial_installed, needs_app_scan) = if has_pending_apps {
             (Vec::new(), false)
         } else {
@@ -128,6 +138,7 @@ impl Editor {
             sites: boxed_list(),
             exceptions: boxed_list(),
             apps: boxed_list(),
+            window_titles: boxed_list(),
             lists: boxed_list(),
             lists_group: group(
                 "Filter lists",
@@ -143,15 +154,18 @@ impl Editor {
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
+            window_titles_group: group("Window titles", ""),
             add_site,
             import_sites,
             add_exception,
             add_app,
+            add_window_title,
             password,
             site_error,
             site_status,
             exception_error,
             app_error,
+            window_title_error,
             choose_app: gtk::Button::builder()
                 .child(
                     &adw::ButtonContent::builder()
@@ -181,6 +195,7 @@ impl Editor {
             self.add_site.text().as_str(),
             self.add_exception.text().as_str(),
             self.add_app.text().as_str(),
+            self.add_window_title.text().as_str(),
             self.password.text().as_str(),
         )
     }
@@ -198,6 +213,7 @@ struct PreservedDraft {
     add_site: String,
     add_exception: String,
     add_app: String,
+    add_window_title: String,
     password: String,
 }
 
@@ -412,6 +428,8 @@ fn open_inner(
     prefs.add(&ed.exceptions_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
+    build_window_title_group(&ed, &caps);
+    prefs.add(&ed.window_titles_group);
 
     let (sched_group, sched_hint) = build_schedule_group(&ed);
     prefs.add(&sched_group);

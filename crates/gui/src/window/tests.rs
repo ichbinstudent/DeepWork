@@ -495,6 +495,7 @@ fn windows_caps() -> Capabilities {
         firefox_policies: true,
         apps: true,
         app_allowlist: true,
+        window_titles: true,
         encrypted_dns: false,
         https_filter: false,
         tunnels: false,

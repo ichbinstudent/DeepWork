@@ -429,8 +429,8 @@ fn format_diagnostics(status: Option<&Status>, caps: &Capabilities, app_version:
         format!(
             "Capabilities: websites={}, website_allowlist={}, browser_policies={}, \
              chromium_policies={}, firefox_policies={}, apps={}, app_allowlist={}, \
-             encrypted_dns={}, https_filter={}, tunnels={}, freeze={}, restart_lock={}, \
-             hardcore={}",
+             window_titles={}, encrypted_dns={}, https_filter={}, tunnels={}, freeze={}, \
+             restart_lock={}, hardcore={}",
             caps.websites,
             caps.website_allowlist,
             caps.browser_policies,
@@ -438,6 +438,7 @@ fn format_diagnostics(status: Option<&Status>, caps: &Capabilities, app_version:
             caps.firefox_policies,
             caps.apps,
             caps.app_allowlist,
+            caps.window_titles,
             caps.encrypted_dns,
             caps.https_filter,
             caps.tunnels,

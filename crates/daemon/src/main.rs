@@ -444,6 +444,11 @@ fn main() {
         platform::windows::procs::close_windows_command(std::env::args().nth(2));
         return;
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(platform::windows::procs::CLOSE_WINDOW_TITLES) {
+        platform::windows::procs::close_window_titles_command(std::env::args().nth(2));
+        return;
+    }
     run();
 }
 
@@ -647,6 +652,7 @@ fn run() {
     }
     let missing: Vec<&str> = [
         ("apps", caps.apps),
+        ("window titles", caps.window_titles),
         ("browser policies", caps.browser_policies),
         ("encrypted DNS blocking", caps.encrypted_dns),
         ("HTTPS filter", caps.https_filter),
@@ -703,6 +709,9 @@ fn run_enforcement_loop(
             }
             if !outcome.site_blocks.is_empty() {
                 d.record_site_blocks(wall, outcome.site_blocks);
+            }
+            if !outcome.window_closes.is_empty() {
+                d.record_window_closes(wall, outcome.window_closes);
             }
             if !website_blocks.is_empty() {
                 d.record_website_blocks(wall, website_blocks);

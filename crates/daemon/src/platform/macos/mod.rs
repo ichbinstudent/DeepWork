@@ -46,6 +46,7 @@ pub fn platform(opts: &Options) -> Platform {
             )),
         }),
         processes: None,
+        windows: None,
         net: None,
         admin: None,
     }

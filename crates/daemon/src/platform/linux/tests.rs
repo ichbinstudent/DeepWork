@@ -353,6 +353,7 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         processes: Some(Box::new(CountingProcs {
             lists: Arc::clone(&lists),
         })),
+        windows: None,
         net: Some(Box::new(net)),
         admin: Some(Box::new(admin)),
     };
