@@ -12,13 +12,14 @@ use deepwork_core::{DAY_NAMES, describe_schedule};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::a11y;
 use crate::theme::{
     CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, ERASE_BORDER_ALPHA,
     FILLED_CELL_STROKE_ALPHA, FOCUS_RING_WIDTH, PREVIEW_BORDER_ALPHA, now_marker_colors,
 };
 
 use super::{
-    a11y, accent, clamp_callout_rect, connect_theme_redraw, draw_callout, is_dark, measure_text,
+    accent, clamp_callout_rect, connect_theme_redraw, draw_callout, is_dark, measure_text,
     on_font_change, rounded_rect, set_source_alpha, set_source_opaque, text,
 };
 

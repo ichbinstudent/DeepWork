@@ -18,8 +18,7 @@ use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
     FormError, FormStatus, decorative_icon, dot, icon_button, icon_button_labeled, list_summary,
-    pill, rebuild_listbox, set_accessible_name, set_control_name, set_labelled_by, set_row_key,
-    text_button,
+    pill, rebuild_listbox, set_control_name, set_row_key, text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
@@ -621,7 +620,7 @@ fn open_inner(
     let colors = a11y::radio_group(4, &color_row);
     colors.set_valign(gtk::Align::Center);
     colors.set_align(1.0);
-    set_accessible_name(&colors, "Color");
+    a11y::set_label(colors.upcast_ref::<gtk::Widget>(), "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
         let b = a11y::radio_toggle(&dot(c), &format!("Color: {c}"));
@@ -879,7 +878,7 @@ fn open_inner(
         .line_spacing(6)
         .accessible_role(gtk::AccessibleRole::Group)
         .build();
-    set_accessible_name(&day_box, "Days of week");
+    a11y::set_label(day_box.upcast_ref::<gtk::Widget>(), "Days of week");
     let mut day_buttons = Vec::with_capacity(7);
     for (idx, short_name) in deepwork_core::DAY_NAMES.iter().enumerate() {
         let btn = gtk::ToggleButton::builder()
@@ -967,8 +966,8 @@ fn open_inner(
         .label("End time")
         .valign(gtk::Align::Center)
         .build();
-    set_labelled_by(&start_dd, &[&from_lbl]);
-    set_labelled_by(&end_dd, &[&to_lbl]);
+    a11y::set_labelled_by(&start_dd, &[from_lbl.upcast_ref()]);
+    a11y::set_labelled_by(&end_dd, &[to_lbl.upcast_ref()]);
     let start_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     start_pair.append(&from_lbl);
     start_pair.append(&start_dd);
@@ -1111,7 +1110,7 @@ fn open_inner(
     };
     set_protect_subtitle(cfg.protect_until);
     let cal = gtk::Calendar::new();
-    set_accessible_name(&cal, "Protect until date");
+    a11y::set_label(&cal, "Protect until date");
     let protect_error = FormError::new(&cal);
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
@@ -1150,7 +1149,7 @@ fn open_inner(
         .popover(&pop)
         .valign(gtk::Align::Center)
         .build();
-    set_accessible_name(&date_btn, "Choose protect-until date");
+    a11y::set_label(&date_btn, "Choose protect-until date");
     date_btn.add_css_class("flat");
     date_btn.set_sensitive(cfg.lock != LockKind::None);
     protect_row.add_suffix(&date_btn);
