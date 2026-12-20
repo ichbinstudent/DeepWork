@@ -574,3 +574,230 @@ fn find_matches_exact_id_and_rejects_duplicate_names() {
     let missing = find(&blocks, "nope").unwrap_err();
     assert!(missing.contains("no such block"), "got: {missing}");
 }
+
+#[test]
+fn cli_exit_constructors_format_codes_and_messages() {
+    assert_eq!(
+        CliExit::fail("something broke"),
+        CliExit {
+            code: 1,
+            message: Some("deepworkctl: something broke".into()),
+        }
+    );
+    assert_eq!(
+        CliExit::raw(1, "Cancelled."),
+        CliExit {
+            code: 1,
+            message: Some("Cancelled.".into()),
+        }
+    );
+    assert_eq!(
+        CliExit::silent(2),
+        CliExit {
+            code: 2,
+            message: None,
+        }
+    );
+}
+
+#[test]
+fn run_dispatches_offline_commands_and_argument_errors() {
+    let client = Client::new("/nonexistent/deepworkctl-unit-test.sock");
+
+    // Help, version, and lists succeed without contacting the daemon.
+    for argv in [
+        &["--help"][..],
+        &["-h"][..],
+        &["help"][..],
+        &["--version"][..],
+        &["version"][..],
+        &["lists"][..],
+    ] {
+        assert_eq!(run(&client, argv), Ok(()), "expected Ok for {argv:?}");
+    }
+
+    // Unknown commands and missing required positional arguments exit with code 2.
+    for argv in [
+        &["bogus"][..],
+        &["stop"][..],
+        &["delete"][..],
+        &["cancel-unlock"][..],
+        &["unlock"][..],
+        &["help", "extra"][..],
+    ] {
+        assert_eq!(
+            run(&client, argv),
+            Err(CliExit::silent(2)),
+            "expected exit 2 for {argv:?}"
+        );
+    }
+
+    // `locked` exits with code 2 when the daemon cannot be reached.
+    assert_eq!(run(&client, &["locked"]), Err(CliExit::silent(2)));
+
+    // Subcommand argument validation failures exit with code 1 and prefixed message.
+    for (argv, expected_substr) in [
+        (&["start"][..], "usage: deepworkctl start"),
+        (&["start", "Focus", "notanumber"][..], "minutes must be"),
+        (&["add", "Empty"][..], "name at least one"),
+        (&["add", "Bad", "--lock", "bogus", "a.com"][..], "--lock"),
+        (&["freeze"][..], "usage: deepworkctl freeze"),
+        (&["freeze", "--nope", "10"][..], "unknown flag"),
+        (&["export", "--nope"][..], "unknown export option"),
+        (&["import"][..], "import requires a file path"),
+    ] {
+        let err = run(&client, argv).unwrap_err();
+        assert_eq!(err.code, 1, "expected exit 1 for {argv:?}");
+        let msg = err.message.expect("expected error message");
+        assert!(
+            msg.starts_with("deepworkctl: "),
+            "missing prefix for {argv:?}: {msg}"
+        );
+        assert!(
+            msg.contains(expected_substr),
+            "expected {expected_substr:?} in {msg:?} for {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn handle_cooldown_result_branches_cleanly() {
+    // Success returns Ok(()) without triggering cooldown reporting.
+    let mut called = false;
+    assert_eq!(
+        handle_cooldown_result(Ok(()), "Stopped", "Social", |_| called = true),
+        Ok(())
+    );
+    assert!(!called);
+
+    // Cooldown refusal invokes on_cooldown with the daemon message and returns silent exit 1.
+    let mut captured = None;
+    let err = handle_cooldown_result(
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message: "cooldown active".into(),
+        }),
+        "Stopped",
+        "Social",
+        |msg| captured = Some(msg.to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(captured.as_deref(), Some("cooldown active"));
+    assert_eq!(err, CliExit::silent(1));
+
+    // Other refused errors (different code or no code) return prefixed CliExit::fail(1).
+    for other in [
+        ClientError::Refused {
+            code: Some(ErrorCode::Locked),
+            message: "block is locked".into(),
+        },
+        ClientError::Refused {
+            code: None,
+            message: "refused".into(),
+        },
+        ClientError::ServiceNotRunning,
+    ] {
+        let mut called = false;
+        let expected = CliExit::fail(&other);
+        let err =
+            handle_cooldown_result(Err(other), "Deleted", "Social", |_| called = true).unwrap_err();
+        assert!(!called);
+        assert_eq!(err, expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    fn with_mock_daemon(cooldown_refuse: bool, f: impl FnOnce(&Client)) {
+        let sock_path = std::env::temp_dir().join(format!(
+            "deepworkctl-unit-{}-{:?}-{}.sock",
+            std::process::id(),
+            thread::current().id(),
+            cooldown_refuse
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking on listener");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            let req: Request = serde_json::from_str(&line).unwrap();
+                            let resp = match req {
+                                Request::Status { .. } => {
+                                    let mut blk = sample_block("blk-1", "Social");
+                                    blk.active = true;
+                                    if cooldown_refuse {
+                                        blk.exit_cooldown_until = now() + 300.0;
+                                    }
+                                    Response::ok(Status {
+                                        version: "test".into(),
+                                        blocks: vec![blk],
+                                        ..Default::default()
+                                    })
+                                }
+                                Request::StopBlock { .. } | Request::DeleteBlock { .. } => {
+                                    if cooldown_refuse {
+                                        Response::refusal(
+                                            ErrorCode::Cooldown,
+                                            "wait for exit cooldown",
+                                        )
+                                    } else {
+                                        Response::ok(())
+                                    }
+                                }
+                                _ => Response::err("unexpected request"),
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                            line.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = Client::new(sock_path.to_string_lossy().into_owned());
+        f(&client);
+        drop(client);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    with_mock_daemon(false, |client| {
+        assert_eq!(run(client, &["stop", "Social"]), Ok(()));
+        assert_eq!(run(client, &["delete", "Social"]), Ok(()));
+    });
+
+    with_mock_daemon(true, |client| {
+        assert_eq!(run(client, &["stop", "Social"]), Err(CliExit::silent(1)));
+        assert_eq!(run(client, &["delete", "Social"]), Err(CliExit::silent(1)));
+    });
+}
