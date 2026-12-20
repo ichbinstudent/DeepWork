@@ -337,6 +337,22 @@ pub(crate) fn is_shell_package(family: &str) -> bool {
 /// e.g. `cmd:net.minecraft.client.main.Main` for a Java game.
 pub const CMD_PREFIX: &str = "cmd:";
 
+/// Prefix for verified Linux system Flatpak allow-only rules,
+/// e.g. `flatpak:org.mozilla.firefox`.
+pub const FLATPAK_PREFIX: &str = "flatpak:";
+
+/// Prefix for verified Linux Snap allow-only rules,
+/// e.g. `snap:obsidian_obsidian`.
+pub const SNAP_PREFIX: &str = "snap:";
+
+/// A parsed Linux allow-only rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxAllowRule<'a> {
+    Path(&'a str),
+    Flatpak(&'a str),
+    Snap { pkg: &'a str, app: &'a str },
+}
+
 /// Whether `path` is a canonical absolute Unix path (starts with `/`, has no
 /// empty segments, and has no `.` or `..` segments).
 pub fn is_canonical_linux_path(path: &str) -> bool {
@@ -349,6 +365,78 @@ pub fn is_canonical_linux_path(path: &str) -> bool {
         && rest
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Whether `id` is a syntactically valid reverse-DNS Flatpak application ID
+/// (e.g. `org.mozilla.firefox`, `com.1password.1Password`).
+pub fn is_valid_flatpak_app_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 255 {
+        return false;
+    }
+    let mut segments = id.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    if first.is_empty()
+        || !first
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        || !first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let mut count = 1usize;
+    for seg in segments {
+        if seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// Parse a Snap allow-only ID of the form `<pkg>_<app>` into `(pkg, app)`.
+pub fn parse_snap_app_id(id: &str) -> Option<(&str, &str)> {
+    let (pkg, app) = id.split_once('_')?;
+    let pkg_ok = !pkg.is_empty()
+        && pkg.len() <= 64
+        && !pkg.starts_with('-')
+        && !pkg.ends_with('-')
+        && !pkg.contains("--")
+        && pkg.bytes().any(|b| b.is_ascii_lowercase())
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let app_ok = !app.is_empty()
+        && app.len() <= 64
+        && !app.starts_with('-')
+        && !app.ends_with('-')
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (pkg_ok && app_ok).then_some((pkg, app))
+}
+
+/// Parse a Linux allow-only rule into a canonical path, Flatpak app ID, or
+/// Snap `<pkg>_<app>` rule.
+pub fn parse_linux_allow_rule(rule: &str) -> Option<LinuxAllowRule<'_>> {
+    if is_canonical_linux_path(rule) {
+        return Some(LinuxAllowRule::Path(rule));
+    }
+    if let Some(id) = rule.strip_prefix(FLATPAK_PREFIX) {
+        return is_valid_flatpak_app_id(id).then_some(LinuxAllowRule::Flatpak(id));
+    }
+    if let Some(id) = rule.strip_prefix(SNAP_PREFIX) {
+        return parse_snap_app_id(id).map(|(pkg, app)| LinuxAllowRule::Snap { pkg, app });
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -407,6 +495,206 @@ fn validate_linux_allow_path(
     Ok(canonical_str.to_string())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_flatpak_app_under(
+    root: &std::path::Path,
+    app_id: &str,
+    expected_uid: u32,
+) -> Result<(), ValidationError> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !is_valid_flatpak_app_id(app_id) {
+        return invalid(format!(
+            "“{FLATPAK_PREFIX}{app_id}” is not a valid Flatpak application ID (e.g. flatpak:org.mozilla.firefox)"
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| {
+        ValidationError(format!(
+            "“{FLATPAK_PREFIX}{app_id}”: system Flatpak directory “{}” does not exist",
+            root.display()
+        ))
+    })?;
+    let root_meta = std::fs::metadata(&canonical_root).map_err(|_| {
+        ValidationError(format!(
+            "“{FLATPAK_PREFIX}{app_id}”: system Flatpak directory “{}” cannot be inspected",
+            root.display()
+        ))
+    })?;
+    if !root_meta.is_dir() || root_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{FLATPAK_PREFIX}{app_id}”: system Flatpak directory “{}” must be a root-owned directory",
+            root.display()
+        ));
+    }
+    let app_dir = canonical_root.join("app").join(app_id);
+    let app_meta = std::fs::metadata(&app_dir).map_err(|_| {
+        ValidationError(format!(
+            "“{FLATPAK_PREFIX}{app_id}” is not installed as a system Flatpak under “{}”",
+            root.display()
+        ))
+    })?;
+    if !app_meta.is_dir() || app_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{FLATPAK_PREFIX}{app_id}” is not a root-owned system Flatpak under “{}”",
+            root.display()
+        ));
+    }
+    let active_dir = app_dir.join("current").join("active");
+    let canonical_active = std::fs::canonicalize(&active_dir).map_err(|_| {
+        ValidationError(format!(
+            "“{FLATPAK_PREFIX}{app_id}” has no active system Flatpak deployment under “{}”",
+            root.display()
+        ))
+    })?;
+    if !canonical_active.starts_with(&canonical_root) {
+        return invalid(format!(
+            "“{FLATPAK_PREFIX}{app_id}” resolves outside the system Flatpak directory"
+        ));
+    }
+    let active_meta = std::fs::metadata(&canonical_active).map_err(|_| {
+        ValidationError(format!(
+            "“{FLATPAK_PREFIX}{app_id}” active deployment cannot be inspected"
+        ))
+    })?;
+    if !active_meta.is_dir() || active_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{FLATPAK_PREFIX}{app_id}” active deployment is not owned by root"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn snap_yaml_has_app(yaml: &str, app: &str) -> bool {
+    let mut in_apps = false;
+    let mut app_indent: Option<usize> = None;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_apps = trimmed == "apps:"
+                || trimmed
+                    .strip_prefix("apps:")
+                    .is_some_and(|rest| rest.trim().is_empty() || rest.trim().starts_with('#'));
+            app_indent = None;
+            continue;
+        }
+        if !in_apps {
+            continue;
+        }
+        let target_indent = *app_indent.get_or_insert(indent);
+        if indent != target_indent {
+            continue;
+        }
+        let Some((key, _)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().trim_matches(['"', '\'']);
+        if key == app {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_snap_app_under(
+    root: &std::path::Path,
+    pkg: &str,
+    app: &str,
+    expected_uid: u32,
+) -> Result<(), ValidationError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let id = format!("{pkg}_{app}");
+    if parse_snap_app_id(&id).is_none() {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}” is not a valid Snap application rule (e.g. snap:obsidian_obsidian)"
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| {
+        ValidationError(format!(
+            "“{SNAP_PREFIX}{id}”: system Snap directory “{}” does not exist",
+            root.display()
+        ))
+    })?;
+    let root_meta = std::fs::metadata(&canonical_root).map_err(|_| {
+        ValidationError(format!(
+            "“{SNAP_PREFIX}{id}”: system Snap directory “{}” cannot be inspected",
+            root.display()
+        ))
+    })?;
+    if !root_meta.is_dir() || root_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}”: system Snap directory “{}” must be a root-owned directory",
+            root.display()
+        ));
+    }
+    let pkg_dir = canonical_root.join(pkg);
+    let pkg_meta = std::fs::metadata(&pkg_dir).map_err(|_| {
+        ValidationError(format!(
+            "“{SNAP_PREFIX}{id}”: Snap package “{pkg}” is not installed under “{}”",
+            root.display()
+        ))
+    })?;
+    if !pkg_meta.is_dir() || pkg_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}”: Snap package “{pkg}” is not owned by root"
+        ));
+    }
+    let current_dir = pkg_dir.join("current");
+    let canonical_current = std::fs::canonicalize(&current_dir).map_err(|_| {
+        ValidationError(format!(
+            "“{SNAP_PREFIX}{id}”: Snap package “{pkg}” has no active revision under “{}”",
+            root.display()
+        ))
+    })?;
+    if !canonical_current.starts_with(&pkg_dir) {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}” resolves outside the system Snap directory"
+        ));
+    }
+    let current_meta = std::fs::metadata(&canonical_current).map_err(|_| {
+        ValidationError(format!(
+            "“{SNAP_PREFIX}{id}” active Snap revision cannot be inspected"
+        ))
+    })?;
+    if !current_meta.is_dir() || current_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}” active Snap revision is not owned by root"
+        ));
+    }
+    let snap_yaml_path = canonical_current.join("meta").join("snap.yaml");
+    let yaml_meta = std::fs::metadata(&snap_yaml_path).map_err(|_| {
+        ValidationError(format!(
+            "“{SNAP_PREFIX}{id}”: Snap metadata “{}” is missing",
+            snap_yaml_path.display()
+        ))
+    })?;
+    if !yaml_meta.is_file() || yaml_meta.uid() != expected_uid {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}”: Snap metadata is not a root-owned file"
+        ));
+    }
+    let yaml = std::fs::read_to_string(&snap_yaml_path).map_err(|_| {
+        ValidationError(format!("“{SNAP_PREFIX}{id}”: Snap metadata cannot be read"))
+    })?;
+    let desktop_exists = canonical_current
+        .join("meta")
+        .join("gui")
+        .join(format!("{app}.desktop"))
+        .is_file();
+    if !snap_yaml_has_app(&yaml, app) && !desktop_exists {
+        return invalid(format!(
+            "“{SNAP_PREFIX}{id}”: Snap package “{pkg}” does not define app “{app}”"
+        ));
+    }
+    Ok(())
+}
+
 /// Verify that a Linux allow-only rule refers to an existing, canonical,
 /// root-owned executable file on disk.
 #[cfg(target_os = "linux")]
@@ -417,6 +705,27 @@ pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
         ));
     }
     validate_linux_allow_path(path, LinuxAllowPathMode::StrictCanonical).map(|_| ())
+}
+
+/// Verify that a Linux allow-only rule refers to an existing root-owned
+/// executable path, a system-installed Flatpak under `/var/lib/flatpak`, or a
+/// Snap under `/snap`.
+#[cfg(target_os = "linux")]
+pub fn verify_linux_allow_rule(rule: &str) -> Result<(), ValidationError> {
+    match parse_linux_allow_rule(rule) {
+        Some(LinuxAllowRule::Path(path)) => {
+            validate_linux_allow_path(path, LinuxAllowPathMode::StrictCanonical).map(|_| ())
+        }
+        Some(LinuxAllowRule::Flatpak(app_id)) => {
+            verify_flatpak_app_under(std::path::Path::new("/var/lib/flatpak"), app_id, 0)
+        }
+        Some(LinuxAllowRule::Snap { pkg, app }) => {
+            verify_snap_app_under(std::path::Path::new("/snap"), pkg, app, 0)
+        }
+        None => invalid(format!(
+            "“{rule}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox), system Flatpak IDs (e.g. flatpak:org.mozilla.firefox), or Snap IDs (e.g. snap:obsidian_obsidian)"
+        )),
+    }
 }
 
 /// Resolve a user-entered Linux allow-only path (following symlinks via
@@ -433,6 +742,24 @@ pub fn resolve_linux_allow_path(path: &str) -> Result<String, ValidationError> {
     validate_linux_allow_path(trimmed, LinuxAllowPathMode::ResolveSymlinks)
 }
 
+/// Resolve a user-entered Linux allow-only rule: canonical root-owned path
+/// (resolving symlinks), system-installed Flatpak (`flatpak:<app_id>`), or
+/// Snap (`snap:<pkg>_<app>`).
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_allow_rule(rule: &str) -> Result<String, ValidationError> {
+    let trimmed = rule.trim();
+    if trimmed.starts_with(FLATPAK_PREFIX) || trimmed.starts_with(SNAP_PREFIX) {
+        verify_linux_allow_rule(trimmed)?;
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.starts_with('/') && !trimmed.contains('\0') && !trimmed.contains('\n') {
+        return validate_linux_allow_path(trimmed, LinuxAllowPathMode::ResolveSymlinks);
+    }
+    invalid(format!(
+        "“{trimmed}”: allow-only rules on Linux must be absolute executable paths (e.g. /usr/bin/firefox), system Flatpak IDs (e.g. flatpak:org.mozilla.firefox), or Snap IDs (e.g. snap:obsidian_obsidian)"
+    ))
+}
+
 /// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
 pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
     normalize_app_rule(raw, AppMode::Block)
@@ -447,9 +774,9 @@ pub fn normalize_app_rule(raw: &str, mode: AppMode) -> Result<String, Validation
         if s.is_empty() || s.len() > 4096 || s.contains('\0') || s.contains('\n') {
             return invalid(format!("“{s}” is not a valid application"));
         }
-        if !is_canonical_linux_path(s) {
+        if parse_linux_allow_rule(s).is_none() {
             return invalid(format!(
-                "“{s}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox)"
+                "“{s}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox), system Flatpak IDs (e.g. flatpak:org.mozilla.firefox), or Snap IDs (e.g. snap:obsidian_obsidian)"
             ));
         }
         return Ok(s.to_string());

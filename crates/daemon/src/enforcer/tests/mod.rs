@@ -16,6 +16,7 @@ mod freeze;
 mod hosts_sync;
 mod policies;
 mod resolver;
+mod web_rules;
 
 pub(super) struct FakeSystem {
     pub(super) hosts: PathBuf,

@@ -165,6 +165,7 @@ pub(super) fn build_editor_page(
         page.connect_hidden(move |_| {
             if let Some(ed) = ed_cancel.upgrade() {
                 ed.cancel_import();
+                ed.cancel_search_announcements();
             }
         });
     }
@@ -173,6 +174,7 @@ pub(super) fn build_editor_page(
         page.connect_destroy(move |_| {
             if let Some(ed) = ed_cancel.upgrade() {
                 ed.cancel_import();
+                ed.cancel_search_announcements();
             }
         });
     }

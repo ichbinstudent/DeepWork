@@ -130,8 +130,9 @@ pub trait NetGuard: Send {
     fn supported(&self) -> NetWant;
     /// Called every tick; should be cheap when nothing changed.
     fn apply(&mut self, want: NetWant);
-    /// Website rules (deny set and active allowlists) enforced by the web filter,
-    /// along with active block metadata for denied domains.
+    /// Website rules (deny set and active allowlists with per-allowlist
+    /// metadata) enforced by the web filter, along with active block metadata
+    /// for denied domains.
     fn set_blocked(&mut self, rules: WebRules, meta: HashMap<String, BlockMeta>);
     /// Drain throttled blocked-site refusal events recorded by the web filter.
     fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {

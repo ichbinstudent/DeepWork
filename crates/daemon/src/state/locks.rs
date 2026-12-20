@@ -3,10 +3,6 @@ use deepwork_core::protocol::{ErrorCode, Response};
 
 use super::{Daemon, R, RequestError, UnlockStep, min_typing_seconds, seconds_text, wrap};
 
-/// How long a session unlock lasts before re-locking automatically.
-pub(super) const SESSION_UNLOCK_GRACE: f64 = 5.0 * 60.0;
-/// How long a settings unlock lasts before re-locking automatically.
-pub(super) const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 /// Wrong passwords for a block in a row before the service makes everyone
 /// wait between guesses, from [`FIRST_GUESS_WAIT`] doubling up to
 /// [`MAX_GUESS_WAIT`] seconds. That leaves typos alone, but keeps someone
@@ -488,12 +484,13 @@ impl Daemon {
 }
 
 fn grant_unlock_grace(b: &mut Block, scope: UnlockScope, now: f64) {
+    let until = now + scope.grace_seconds();
     match scope {
         UnlockScope::Session => {
-            b.rt.session_unlocked_until = now + SESSION_UNLOCK_GRACE;
+            b.rt.session_unlocked_until = until;
         }
         UnlockScope::Settings => {
-            b.rt.settings_unlocked_until = now + UNLOCK_GRACE;
+            b.rt.settings_unlocked_until = until;
         }
     }
 }

@@ -416,41 +416,27 @@ fn offline_presentation(error: Option<&ClientError>) -> OfflinePresentation {
             retry_failed_toast: "Still can't connect: another program is posing as the DeepWork \
                 service.",
         },
-        OfflineCategory::Protocol(detail) => {
-            let description = if detail.trim().is_empty() {
-                "The app received an invalid or incompatible response from the service. Restart \
-                 or update both the DeepWork app and the background service."
-                    .to_string()
-            } else {
-                format!(
-                    "The app received an invalid or incompatible response from the service ({}). \
-                     Restart or update both the DeepWork app and the background service.",
-                    gtk::glib::markup_escape_text(detail.trim())
-                )
-            };
-            OfflinePresentation {
-                icon: "dialog-error-symbolic",
-                title: "Couldn't understand the DeepWork service",
-                description,
-                command: None,
-                sidebar_label: "Protocol error",
-                alert_state: "offline:protocol",
-                alert_message: "Couldn't understand the response from the DeepWork service.",
-                retry_failed_toast: "Still can't connect: invalid response from the DeepWork \
-                    service.",
-            }
-        }
-        OfflineCategory::Unavailable(detail) => {
-            let description = if detail.trim().is_empty() {
-                "The DeepWork service is currently unavailable. Try again in a moment, or check \
-                 that the service is running properly."
-                    .to_string()
-            } else {
-                format!(
-                    "The DeepWork service is currently unavailable ({}). Try again in a moment, \
-                     or check that the service is running properly.",
-                    gtk::glib::markup_escape_text(detail.trim())
-                )
+        OfflineCategory::Protocol(_) => OfflinePresentation {
+            icon: "dialog-error-symbolic",
+            title: "Couldn't understand the DeepWork service",
+            description: "The app received an invalid or incompatible response from the service. \
+                 Restart or update both the DeepWork app and the background service."
+                .to_string(),
+            command: None,
+            sidebar_label: "Protocol error",
+            alert_state: "offline:protocol",
+            alert_message: "Couldn't understand the response from the DeepWork service.",
+            retry_failed_toast: "Still can't connect: invalid response from the DeepWork \
+                service.",
+        },
+        OfflineCategory::Unavailable(_) => {
+            let description = match error {
+                Some(ClientError::Refused { message, .. }) if !message.trim().is_empty() => {
+                    crate::util::glib_escape(message.trim())
+                }
+                _ => "The DeepWork service is currently unavailable. Try again in a moment, or \
+                     check that the service is running properly."
+                    .to_string(),
             };
             OfflinePresentation {
                 icon: "dialog-error-symbolic",
@@ -904,6 +890,7 @@ pub fn build(
     window.set_content(Some(&toasts));
 
     let was_online = Cell::new(None::<bool>);
+    let last_offline_error = RefCell::new(None::<String>);
     let update = {
         let ctx = ctx.clone();
         let store = store.clone();
@@ -932,6 +919,7 @@ pub fn build(
                 row.grab_focus();
             }
             if online {
+                last_offline_error.borrow_mut().take();
                 offline.clear_retry_status();
                 ctx.announce_change(
                     "service",
@@ -990,6 +978,18 @@ pub fn build(
                 });
             } else {
                 let err = store.error();
+                if let Some(ref e) = err
+                    && !matches!(e, ClientError::Refused { .. })
+                {
+                    let detail = e.to_string();
+                    let mut last = last_offline_error.borrow_mut();
+                    if last.as_deref() != Some(detail.as_str()) {
+                        eprintln!("deepwork: service offline: {detail}");
+                        *last = Some(detail);
+                    }
+                } else {
+                    last_offline_error.borrow_mut().take();
+                }
                 let presentation = offline_presentation(err.as_ref());
                 offline.apply(&presentation);
                 service_dot.add_css_class("offline");
