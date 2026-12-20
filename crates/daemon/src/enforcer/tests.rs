@@ -16,6 +16,7 @@ struct FakeSystem {
     cuts: Arc<Mutex<Vec<Vec<IpAddr>>>>,
     flushes: Arc<AtomicUsize>,
     locks: Arc<AtomicUsize>,
+    lock_result: Arc<Mutex<Result<(), String>>>,
 }
 
 impl System for FakeSystem {
@@ -35,8 +36,9 @@ impl System for FakeSystem {
         true
     }
 
-    fn lock_screen(&self) {
+    fn lock_screen(&self) -> Result<(), String> {
         self.locks.fetch_add(1, Ordering::SeqCst);
+        self.lock_result.lock().unwrap().clone()
     }
 }
 
@@ -46,6 +48,7 @@ struct TestHarness {
     cuts: Arc<Mutex<Vec<Vec<IpAddr>>>>,
     flushes: Arc<AtomicUsize>,
     locks: Arc<AtomicUsize>,
+    lock_result: Arc<Mutex<Result<(), String>>>,
     enforcer: Enforcer,
 }
 
@@ -68,6 +71,7 @@ impl TestHarness {
         let cuts = Arc::new(Mutex::new(Vec::new()));
         let flushes = Arc::new(AtomicUsize::new(0));
         let locks = Arc::new(AtomicUsize::new(0));
+        let lock_result = Arc::new(Mutex::new(Ok(())));
         let platform = Platform {
             os: "test",
             system: Box::new(FakeSystem {
@@ -75,6 +79,7 @@ impl TestHarness {
                 cuts: Arc::clone(&cuts),
                 flushes: Arc::clone(&flushes),
                 locks: Arc::clone(&locks),
+                lock_result: Arc::clone(&lock_result),
             }),
             browsers: None,
             processes: None,
@@ -97,6 +102,7 @@ impl TestHarness {
             cuts,
             flushes,
             locks,
+            lock_result,
             enforcer,
         }
     }
@@ -709,6 +715,56 @@ fn toggling_doh_with_unchanged_priority_skips_browser_policies() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn freeze_lock_errors_surface_on_transitions_and_clear_on_recovery() {
+    let mut h = TestHarness::immediate("lock-errors");
+    let frozen = Plan {
+        frozen: true,
+        ..Plan::default()
+    };
+
+    // First failure records the error and emits once.
+    *h.lock_result.lock().unwrap() = Err("no locker".into());
+    h.enforcer.apply(&frozen);
+    assert_eq!(h.locks.load(Ordering::SeqCst), 1);
+    assert_eq!(h.enforcer.last_lock_error.as_deref(), Some("no locker"));
+
+    // Repeating the same error suppresses duplicate log output.
+    assert_eq!(h.enforcer.record_lock_result(Err("no locker".into())), None);
+    // A different error message surfaces on transition.
+    assert_eq!(
+        h.enforcer.record_lock_result(Err("loginctl failed".into())),
+        Some("loginctl failed")
+    );
+    assert_eq!(
+        h.enforcer.last_lock_error.as_deref(),
+        Some("loginctl failed")
+    );
+
+    // Retry after 2s with recovery clears last_lock_error.
+    *h.lock_result.lock().unwrap() = Ok(());
+    h.enforcer.last_lock = Some(Instant::now() - Duration::from_secs(3));
+    h.enforcer.apply(&frozen);
+    assert_eq!(h.locks.load(Ordering::SeqCst), 2);
+    assert_eq!(h.enforcer.last_lock_error, None);
+
+    // Failing again after recovery emits again.
+    assert_eq!(
+        h.enforcer.record_lock_result(Err("no locker".into())),
+        Some("no locker")
+    );
+
+    // Thawing resets last_lock and last_lock_error so a new freeze locks immediately.
+    h.enforcer.apply(&Plan::default());
+    assert!(h.enforcer.last_lock.is_none());
+    assert!(h.enforcer.last_lock_error.is_none());
+
+    *h.lock_result.lock().unwrap() = Err("still broken".into());
+    h.enforcer.apply(&frozen);
+    assert_eq!(h.locks.load(Ordering::SeqCst), 3);
+    assert_eq!(h.enforcer.last_lock_error.as_deref(), Some("still broken"));
+}
+
 struct FlakyStore {
     calls: Arc<AtomicUsize>,
     fail_remaining: Arc<AtomicUsize>,
@@ -826,6 +882,87 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn capabilities_distinguish_network_chromium_and_firefox_coverage() {
+    use crate::browser::{Layout, PolicyStore};
+    use deepwork_core::protocol::WebsiteAllowlistCoverage;
+
+    struct DummyStore;
+    impl PolicyStore for DummyStore {
+        fn apply(&self, _domains: &[String], _allowed: Option<&[String]>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_enforcer = |os: &'static str, browsers: Option<Layout>| {
+        let dir = std::env::temp_dir().join(format!("dw-caps-{os}-{}", std::process::id()));
+        let platform = Platform {
+            os,
+            system: Box::new(FakeSystem {
+                hosts: dir.join("hosts"),
+                cuts: Arc::new(Mutex::new(Vec::new())),
+                flushes: Arc::new(AtomicUsize::new(0)),
+                locks: Arc::new(AtomicUsize::new(0)),
+                lock_result: Arc::new(Mutex::new(Ok(()))),
+            }),
+            browsers,
+            processes: None,
+            net: None,
+            admin: None,
+        };
+        let opts = Options {
+            root: dir.clone(),
+            state_dir: dir.join("state"),
+            sandbox: true,
+            force_net: false,
+            filter_uid_min: 1000,
+            filter_ports: (0, 0),
+        };
+        Enforcer::new(platform, &opts)
+    };
+
+    // macOS-style layout: Firefox only, no Chromium, no network filter.
+    let mac = make_enforcer(
+        "macOS",
+        Some(Layout {
+            chromium: &[],
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        }),
+    );
+    let mac_caps = mac.capabilities();
+    assert!(mac_caps.browser_policies);
+    assert!(!mac_caps.chromium_policies);
+    assert!(mac_caps.firefox_policies);
+    assert!(mac_caps.website_allowlist);
+    assert!(!mac_caps.website_allowlist_network);
+    assert!(!mac_caps.https_filter);
+    assert_eq!(
+        mac_caps.website_allowlist_coverage(),
+        WebsiteAllowlistCoverage::BrowserOnly
+    );
+
+    // Windows-style layout: Chromium PolicyStore + Firefox, no network filter.
+    let win = make_enforcer(
+        "Windows",
+        Some(Layout {
+            chromium: &[],
+            chromium_store: Some(Box::new(DummyStore)),
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        }),
+    );
+    let win_caps = win.capabilities();
+    assert!(win_caps.browser_policies);
+    assert!(win_caps.chromium_policies);
+    assert!(win_caps.firefox_policies);
+    assert!(win_caps.website_allowlist);
+    assert!(!win_caps.website_allowlist_network);
+    assert_eq!(
+        win_caps.website_allowlist_coverage(),
+        WebsiteAllowlistCoverage::BrowserOnly
+    );
 }
 
 #[test]
