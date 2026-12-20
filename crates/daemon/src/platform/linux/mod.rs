@@ -13,6 +13,7 @@ mod net;
 mod netfilter;
 mod procs;
 mod proxy;
+mod x11;
 
 use std::collections::HashSet;
 use std::fs;
@@ -65,6 +66,7 @@ pub fn platform(opts: &Options) -> Platform {
             opts.filter_uid_min,
             opts.root.join("etc/xdg/autostart"),
         ))),
+        windows: Some(Box::new(x11::X11WindowGuard::new(opts.filter_uid_min))),
         net,
         admin: Some(Box::new(hardcore::Hardcore::new(
             hardcore::Paths::new(&opts.root, &opts.state_dir),

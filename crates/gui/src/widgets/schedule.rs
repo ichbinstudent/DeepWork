@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use deepwork_core::model::minute_of_week;
+use deepwork_core::model::{minute_of_week, normalize_schedule};
 use deepwork_core::{DAY_NAMES, describe_schedule};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -144,6 +144,7 @@ pub fn slots_from_ranges(ranges: &[[u32; 2]]) -> Slots {
     s
 }
 
+#[cfg(test)]
 pub fn ranges_from_slots(s: &Slots) -> Vec<[u32; 2]> {
     let mut out: Vec<[u32; 2]> = vec![];
     for (i, on) in s.iter().enumerate() {
@@ -210,6 +211,7 @@ pub(crate) fn horizontal_scroll_for_col(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn toggle_slot(slots: &mut Slots, fixed: &Slots, cursor: (usize, usize)) -> bool {
     let i = slot_index(cursor.0, cursor.1);
     if fixed[i] {
@@ -220,6 +222,7 @@ pub(crate) fn toggle_slot(slots: &mut Slots, fixed: &Slots, cursor: (usize, usiz
     true
 }
 
+#[cfg(test)]
 pub(crate) fn apply_rect(
     slots: &mut Slots,
     fixed: &Slots,
@@ -243,6 +246,7 @@ pub(crate) fn apply_rect(
     changed
 }
 
+#[cfg(test)]
 pub(crate) fn apply_shift_move(
     slots: &mut Slots,
     fixed: &Slots,
@@ -257,6 +261,94 @@ pub(crate) fn apply_shift_move(
         paint: !slots[slot_index(cursor.0, cursor.1)],
     });
     let changed = apply_rect(slots, fixed, anchor.pos, next, anchor.paint);
+    (next, anchor, changed)
+}
+
+fn rect_intervals(a: GridCell, b: GridCell) -> Vec<[u32; 2]> {
+    let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
+    let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
+    let mut intervals = Vec::with_capacity(r1 - r0 + 1);
+    for row in r0..=r1 {
+        let day_start = row as u32 * 24 * 60;
+        let start = day_start + c0 as u32 * SLOT_MIN;
+        let end = day_start + (c1 as u32 + 1) * SLOT_MIN;
+        intervals.push([start, end]);
+    }
+    intervals
+}
+
+fn subtract_ranges(ranges: &[[u32; 2]], remove: &[[u32; 2]]) -> Vec<[u32; 2]> {
+    let mut current = normalize_schedule(ranges);
+    for rem in normalize_schedule(remove) {
+        let mut next = Vec::with_capacity(current.len());
+        for r in current {
+            if r[1] <= rem[0] || r[0] >= rem[1] {
+                next.push(r);
+            } else {
+                if r[0] < rem[0] {
+                    next.push([r[0], rem[0]]);
+                }
+                if r[1] > rem[1] {
+                    next.push([rem[1], r[1]]);
+                }
+            }
+        }
+        current = next;
+    }
+    normalize_schedule(&current)
+}
+
+pub(crate) fn apply_rect_ranges(
+    ranges: &mut Vec<[u32; 2]>,
+    fixed_ranges: &[[u32; 2]],
+    a: GridCell,
+    b: GridCell,
+    paint: bool,
+) -> bool {
+    let delta = rect_intervals(a, b);
+    let mut next = if paint {
+        let mut merged = ranges.clone();
+        merged.extend(delta);
+        merged
+    } else {
+        subtract_ranges(ranges, &delta)
+    };
+    next.extend(fixed_ranges.iter().copied());
+    let next = normalize_schedule(&next);
+    if *ranges == next {
+        return false;
+    }
+    *ranges = next;
+    true
+}
+
+pub(crate) fn toggle_slot_ranges(
+    ranges: &mut Vec<[u32; 2]>,
+    fixed_ranges: &[[u32; 2]],
+    cursor: GridCell,
+) -> bool {
+    let slots = slots_from_ranges(ranges);
+    let paint = !slots[slot_index(cursor.0, cursor.1)];
+    apply_rect_ranges(ranges, fixed_ranges, cursor, cursor, paint)
+}
+
+pub(crate) fn apply_shift_move_ranges(
+    ranges: &mut Vec<[u32; 2]>,
+    fixed_ranges: &[[u32; 2]],
+    cursor: GridCell,
+    anchor: Option<ShiftAnchor>,
+    dr: isize,
+    dc: isize,
+) -> (GridCell, ShiftAnchor, bool) {
+    let next = move_cursor(cursor, dr, dc);
+    let anchor = anchor.unwrap_or_else(|| {
+        let slots = slots_from_ranges(ranges);
+        ShiftAnchor {
+            pos: cursor,
+            paint: !slots[slot_index(cursor.0, cursor.1)],
+        }
+    });
+    let changed = apply_rect_ranges(ranges, fixed_ranges, anchor.pos, next, anchor.paint);
     (next, anchor, changed)
 }
 
@@ -384,6 +476,9 @@ pub struct ScheduleGrid {
     pub widget: gtk::ScrolledWindow,
     area: gtk::DrawingArea,
     metrics: Rc<Cell<GridMetrics>>,
+    ranges: Rc<RefCell<Vec<[u32; 2]>>>,
+    /// Exact minute ranges that can't be removed (block is locked).
+    fixed_ranges: Rc<RefCell<Vec<[u32; 2]>>>,
     slots: Rc<RefCell<Slots>>,
     /// Slots that can't be removed (block is locked).
     fixed: Rc<RefCell<Slots>>,
@@ -465,6 +560,8 @@ impl ScheduleGrid {
             widget,
             area,
             metrics: Rc::new(Cell::new(initial)),
+            ranges: Rc::new(RefCell::new(Vec::new())),
+            fixed_ranges: Rc::new(RefCell::new(Vec::new())),
             slots: Rc::new(RefCell::new([false; SLOTS])),
             fixed: Rc::new(RefCell::new([false; SLOTS])),
             drag: Rc::new(Cell::new(None)),
@@ -505,13 +602,17 @@ impl ScheduleGrid {
     }
 
     pub fn set_ranges(&self, ranges: &[[u32; 2]]) {
-        *self.slots.borrow_mut() = slots_from_ranges(ranges);
-        update_accessible_label(&self.area, ranges);
+        let normalized = normalize_schedule(ranges);
+        *self.slots.borrow_mut() = slots_from_ranges(&normalized);
+        update_accessible_label(&self.area, &normalized);
+        *self.ranges.borrow_mut() = normalized;
         self.area.queue_draw();
     }
 
     pub fn set_fixed(&self, ranges: &[[u32; 2]]) {
-        *self.fixed.borrow_mut() = slots_from_ranges(ranges);
+        let normalized = normalize_schedule(ranges);
+        *self.fixed.borrow_mut() = slots_from_ranges(&normalized);
+        *self.fixed_ranges.borrow_mut() = normalized;
         self.area.queue_draw();
     }
 
@@ -814,9 +915,10 @@ impl ScheduleGrid {
             });
         }
         {
-            let (slots, fixed, drag, callout, area, cb) = (
+            let (ranges, fixed_ranges, slots, drag, callout, area, cb) = (
+                self.ranges.clone(),
+                self.fixed_ranges.clone(),
                 self.slots.clone(),
-                self.fixed.clone(),
                 self.drag.clone(),
                 self.callout.clone(),
                 self.area.clone(),
@@ -824,19 +926,17 @@ impl ScheduleGrid {
             );
             gesture.connect_drag_end(move |_, _, _| {
                 let Some(d) = drag.take() else { return };
-                apply_rect(
-                    &mut slots.borrow_mut(),
-                    &fixed.borrow(),
-                    d.start,
-                    d.current,
-                    d.paint,
-                );
+                let next_ranges = {
+                    let mut r = ranges.borrow_mut();
+                    apply_rect_ranges(&mut r, &fixed_ranges.borrow(), d.start, d.current, d.paint);
+                    r.clone()
+                };
+                *slots.borrow_mut() = slots_from_ranges(&next_ranges);
                 callout.borrow_mut().clear_visible();
-                let ranges = ranges_from_slots(&slots.borrow());
-                update_accessible_label(&area, &ranges);
+                update_accessible_label(&area, &next_ranges);
                 area.queue_draw();
                 if let Some(f) = cb.borrow().as_ref() {
-                    f(ranges);
+                    f(next_ranges);
                 }
             });
         }
@@ -888,7 +988,21 @@ impl ScheduleGrid {
 
     fn setup_keyboard(&self) {
         let controller = gtk::EventControllerKey::new();
-        let (slots, fixed, cursor, shift_anchor, callout, widget, area, metrics, cb) = (
+        let (
+            ranges,
+            fixed_ranges,
+            slots,
+            fixed,
+            cursor,
+            shift_anchor,
+            callout,
+            widget,
+            area,
+            metrics,
+            cb,
+        ) = (
+            self.ranges.clone(),
+            self.fixed_ranges.clone(),
             self.slots.clone(),
             self.fixed.clone(),
             self.cursor.clone(),
@@ -918,14 +1032,21 @@ impl ScheduleGrid {
             if let Some((dr, dc)) = arrow {
                 let prev = cursor.get();
                 if shift {
-                    let (next, anchor, changed) = apply_shift_move(
-                        &mut slots.borrow_mut(),
-                        &fixed.borrow(),
-                        prev,
-                        shift_anchor.get(),
-                        dr,
-                        dc,
-                    );
+                    let (next, anchor, changed, next_ranges) = {
+                        let mut r = ranges.borrow_mut();
+                        let (next, anchor, changed) = apply_shift_move_ranges(
+                            &mut r,
+                            &fixed_ranges.borrow(),
+                            prev,
+                            shift_anchor.get(),
+                            dr,
+                            dc,
+                        );
+                        (next, anchor, changed, r.clone())
+                    };
+                    if changed {
+                        *slots.borrow_mut() = slots_from_ranges(&next_ranges);
+                    }
                     cursor.set(next);
                     shift_anchor.set(Some(anchor));
                     if next != prev {
@@ -936,10 +1057,9 @@ impl ScheduleGrid {
                     ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     if changed {
-                        let ranges = ranges_from_slots(&slots.borrow());
-                        update_accessible_label(&area, &ranges);
+                        update_accessible_label(&area, &next_ranges);
                         if let Some(f) = cb.borrow().as_ref() {
-                            f(ranges);
+                            f(next_ranges);
                         }
                     }
                     announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
@@ -981,16 +1101,22 @@ impl ScheduleGrid {
                 }
                 gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
                     let pos = cursor.get();
-                    let changed = toggle_slot(&mut slots.borrow_mut(), &fixed.borrow(), pos);
+                    let (changed, next_ranges) = {
+                        let mut r = ranges.borrow_mut();
+                        let changed = toggle_slot_ranges(&mut r, &fixed_ranges.borrow(), pos);
+                        (changed, r.clone())
+                    };
+                    if changed {
+                        *slots.borrow_mut() = slots_from_ranges(&next_ranges);
+                    }
                     let active = slots.borrow()[slot_index(pos.0, pos.1)];
                     shift_anchor.set(Some(ShiftAnchor { pos, paint: active }));
                     area.queue_draw();
                     if changed {
-                        let ranges = ranges_from_slots(&slots.borrow());
-                        update_accessible_label(&area, &ranges);
+                        update_accessible_label(&area, &next_ranges);
                         announce_slot(&area, &slots.borrow(), &fixed.borrow(), pos, None);
                         if let Some(f) = cb.borrow().as_ref() {
-                            f(ranges);
+                            f(next_ranges);
                         }
                     } else {
                         announce_slot(

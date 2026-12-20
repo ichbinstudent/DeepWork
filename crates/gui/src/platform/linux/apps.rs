@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use adw::prelude::*;
-use deepwork_core::model::{is_protected_process, verify_linux_allow_path};
-use deepwork_core::procinfo::app_id_from_cgroup;
+use deepwork_core::model::{
+    FLATPAK_PREFIX, SNAP_PREFIX, is_protected_process, is_valid_flatpak_app_id, parse_snap_app_id,
+    verify_linux_allow_path, verify_linux_allow_rule,
+};
+use deepwork_core::procinfo::{app_id_from_cgroup, app_unit_from_cgroup};
 use gtk::gio;
 
 use crate::apps::{AppEntry, LazyIcon};
@@ -95,11 +98,36 @@ pub fn installed() -> Vec<AppEntry> {
     resolve_installed(scan_installed())
 }
 
+fn sandbox_allow_rule_from_cgroup(cgroup: &str) -> Option<String> {
+    let unit = app_unit_from_cgroup(cgroup)?;
+    let app_id = app_id_from_cgroup(cgroup)?;
+    if unit.starts_with("app-flatpak-") && is_valid_flatpak_app_id(&app_id) {
+        Some(format!("{FLATPAK_PREFIX}{app_id}"))
+    } else if unit.starts_with("snap.")
+        && unit.ends_with(".scope")
+        && parse_snap_app_id(&app_id).is_some()
+    {
+        Some(format!("{SNAP_PREFIX}{app_id}"))
+    } else {
+        None
+    }
+}
+
+fn verified_snap_rule(desktop_id: Option<&str>) -> Option<String> {
+    let id = desktop_id?;
+    parse_snap_app_id(id)?;
+    let rule = format!("{SNAP_PREFIX}{id}");
+    verify_linux_allow_rule(&rule).is_ok().then_some(rule)
+}
+
 fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
     let mut rules = vec![];
     let mut allow_path = None;
-    if let Some(id) = info.id() {
-        rules.push(id.trim_end_matches(".desktop").to_string());
+    let desktop_id = info
+        .id()
+        .map(|id| id.trim_end_matches(".desktop").to_string());
+    if let Some(id) = desktop_id.as_ref() {
+        rules.push(id.clone());
     }
     // Also match the real binary so the app is caught when started from a terminal.
     let Some(exe) = info.executable() else {
@@ -109,12 +137,31 @@ fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    if base == "flatpak" {
+        if let Some(id) = desktop_id.as_deref()
+            && is_valid_flatpak_app_id(id)
+        {
+            let rule = format!("{FLATPAK_PREFIX}{id}");
+            if verify_linux_allow_rule(&rule).is_ok() {
+                allow_path = Some(rule);
+            }
+        }
+        return (rules, allow_path);
+    }
+    if base == "snap" || base == "env" || exe.starts_with("/snap/bin") {
+        allow_path = verified_snap_rule(desktop_id.as_deref());
+        return (rules, allow_path);
+    }
     if !base.is_empty()
-        && !matches!(base.as_str(), "flatpak" | "env" | "sh" | "bash" | "snap")
+        && !matches!(base.as_str(), "sh" | "bash")
         && let Some(real) = which(&exe).and_then(|p| fs::canonicalize(p).ok())
         && is_elf(&real)
     {
         let name = real.file_name().unwrap().to_string_lossy().to_string();
+        if name == "snap" {
+            allow_path = verified_snap_rule(desktop_id.as_deref());
+            return (rules, allow_path);
+        }
         if !is_protected_process(&name) && !rules.iter().any(|r| r.eq_ignore_ascii_case(&name)) {
             rules.push(name);
         }
@@ -163,10 +210,14 @@ pub fn scan_running() -> RunningSnapshot {
         {
             continue;
         }
-        let allow_path = fs::read_link(format!("{base}/exe"))
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_string))
-            .filter(|p| verify_linux_allow_path(p).is_ok());
+        let allow_path = if let Some(rule) = sandbox_allow_rule_from_cgroup(&cgroup) {
+            verify_linux_allow_rule(&rule).is_ok().then_some(rule)
+        } else {
+            fs::read_link(format!("{base}/exe"))
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_string))
+                .filter(|p| verify_linux_allow_path(p).is_ok())
+        };
         seen.entry(app_id.clone())
             .and_modify(|p: &mut RunningProcess| {
                 if p.allow_path.is_none() {

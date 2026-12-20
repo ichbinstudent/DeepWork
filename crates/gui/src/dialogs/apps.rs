@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::AppMode;
+use deepwork_core::model::{AppMode, FLATPAK_PREFIX, SNAP_PREFIX};
 use gtk::glib;
 
 use super::timers::DebounceTimer;
@@ -108,6 +108,16 @@ fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
     )
 }
 
+fn format_allow_subtitle(rule: &str) -> String {
+    if rule.starts_with(FLATPAK_PREFIX) {
+        format!("Flatpak · {rule}")
+    } else if rule.starts_with(SNAP_PREFIX) {
+        format!("Snap · {rule}")
+    } else {
+        rule.to_string()
+    }
+}
+
 fn app_list(
     entries: &[AppEntry],
     names: Rc<Vec<String>>,
@@ -127,9 +137,11 @@ fn app_list(
         let effective_rules = entry_effective_rules(e, mode);
         let (subtitle, compatible) = if linux_allow {
             match &e.allow_path {
-                Some(path) => (glib_escape(path), true),
+                Some(path) => (glib_escape(&format_allow_subtitle(path)), true),
                 None => (
-                    glib_escape("Requires a root-owned system executable for allow-only mode"),
+                    glib_escape(
+                        "Requires a root-owned system executable, system Flatpak, or Snap for allow-only mode",
+                    ),
                     false,
                 ),
             }

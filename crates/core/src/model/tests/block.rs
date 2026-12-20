@@ -355,6 +355,7 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
         website_exceptions: vec!["docs.rs".into()],
         apps: vec!["steam".into()],
         app_mode: AppMode::Block,
+        window_titles: vec!["*sports*".into()],
         lists: vec!["social".into()],
         schedule: vec![[540, 1020]],
         schedule_enabled: true,
@@ -376,6 +377,7 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
     assert_eq!(copy.website_exceptions, source.website_exceptions);
     assert_eq!(copy.apps, source.apps);
     assert_eq!(copy.app_mode, source.app_mode);
+    assert_eq!(copy.window_titles, source.window_titles);
     assert_eq!(copy.lists, source.lists);
     assert_eq!(copy.schedule, source.schedule);
     assert_eq!(copy.schedule_enabled, source.schedule_enabled);
@@ -390,5 +392,21 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
     assert_eq!(renamed.name, "Weekend Work");
     assert_eq!(renamed.protect_until, 0.0);
     assert_eq!(renamed.websites, source.websites);
+    assert_eq!(renamed.window_titles, source.window_titles);
     assert_eq!(renamed.lock, source.lock);
+}
+
+#[test]
+fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
+    let titles_only = BlockConfig {
+        window_titles: vec!["*sports*".into()],
+        ..Default::default()
+    };
+    assert!(!titles_only.blocks_nothing());
+
+    // Legacy JSON without `window_titles` deserializes cleanly with an empty list.
+    let legacy = r#"{"name": "Legacy", "websites": ["example.com"], "apps": ["steam"]}"#;
+    let parsed: BlockConfig = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.name, "Legacy");
+    assert!(parsed.window_titles.is_empty());
 }

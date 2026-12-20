@@ -1,4 +1,3 @@
-pub mod blocks;
 pub mod dashboard;
 pub mod freeze;
 pub mod settings;

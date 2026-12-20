@@ -9,7 +9,9 @@ use deepwork_core::{format_clock, format_time};
 use super::timers::attach_periodic_timer;
 use super::unlock::after_unlock;
 use super::{big_button, dialog_shell, vbox};
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{
+    AsyncFocusGuard, FormError, log_and_format_client_error, present_dialog_with_focus,
+};
 use crate::window::Ctx;
 
 pub(super) fn unlock_cooldown(
@@ -31,10 +33,12 @@ pub(super) fn unlock_cooldown(
         .build();
     let primary_btn = big_button("Start Cooldown", "destructive-action");
     let cancel_btn = big_button("Cancel Cooldown", "flat");
+    let error = FormError::new(&primary_btn);
 
     content.append(&status_label);
     content.append(&timer_label);
     content.append(&detail_label);
+    content.append(error.widget());
     content.append(&primary_btn);
     content.append(&cancel_btn);
 
@@ -160,7 +164,7 @@ pub(super) fn unlock_cooldown(
     }
 
     {
-        let (ctx, dialog, id, name, in_flight, refresh, then, cancel_btn) = (
+        let (ctx, dialog, id, name, in_flight, refresh, then, cancel_btn, error) = (
             ctx.clone(),
             dialog.clone(),
             block.id.clone(),
@@ -169,11 +173,13 @@ pub(super) fn unlock_cooldown(
             refresh.clone(),
             then.clone(),
             cancel_btn.clone(),
+            error.clone(),
         );
         primary_btn.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
             }
+            error.clear();
             let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             refresh();
@@ -183,7 +189,7 @@ pub(super) fn unlock_cooldown(
                 .block(&id)
                 .is_some_and(|b| b.cooldown_claim_until > now);
             if in_claim {
-                let (ctx2, dialog, id_rpc, name, in_flight, refresh, then, cancel_btn) = (
+                let (ctx2, dialog, id_rpc, name, in_flight, refresh, then, cancel_btn, error) = (
                     ctx.clone(),
                     dialog.clone(),
                     id.clone(),
@@ -192,6 +198,7 @@ pub(super) fn unlock_cooldown(
                     refresh.clone(),
                     then.clone(),
                     cancel_btn.clone(),
+                    error.clone(),
                 );
                 ctx.store.run_and_refresh(
                     move |c| c.unlock(&id_rpc, "", scope),
@@ -199,13 +206,15 @@ pub(super) fn unlock_cooldown(
                         in_flight.set(false);
                         match res {
                             Ok(_) => {
+                                error.clear();
                                 dialog.close();
                                 then();
                                 after_unlock(&ctx2, scope, &name);
                             }
                             Err(e) => {
-                                ctx2.toast(&e.to_string());
+                                let err_msg = log_and_format_client_error(&e);
                                 refresh();
+                                error.set(&err_msg);
                                 if !focus_guard.restore() {
                                     focus_guard.restore_to(&cancel_btn);
                                 }
@@ -235,17 +244,19 @@ pub(super) fn unlock_cooldown(
     }
 
     {
-        let (ctx, dialog, id, in_flight, refresh) = (
+        let (ctx, dialog, id, in_flight, refresh, error) = (
             ctx.clone(),
             dialog.clone(),
             block.id.clone(),
             in_flight.clone(),
             refresh.clone(),
+            error.clone(),
         );
         cancel_btn.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
             }
+            error.clear();
             let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             refresh();

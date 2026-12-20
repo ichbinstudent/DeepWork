@@ -195,6 +195,12 @@ impl Daemon {
                     .allow_only
                     .push((allowed.to_vec(), b.config.name.clone()));
             }
+            plan.window_titles.extend(
+                b.config
+                    .window_titles
+                    .iter()
+                    .map(|t| (t.clone(), b.config.name.clone())),
+            );
             let meta = BlockMeta {
                 block_name: b.config.name.clone(),
                 unblock_at: window.map(|(_, end)| end),
