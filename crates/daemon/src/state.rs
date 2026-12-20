@@ -7,16 +7,18 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, HARDCORE_LIST, LockKind, MAX_HARDCORE_SECONDS,
-    MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES,
-    WebsiteMode, domain_matches_set, fixed_zone, hash_password, pin_zone, random_text,
-    schedule_minutes, settings_weakening, system_zone, today_key, today_key_in, utc_offset,
-    validate_config_at, validate_settings, verify_password, weakening_reasons, zones_differ,
+    EXIT_COOLDOWN_SECONDS, ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind,
+    MAX_HARDCORE_SECONDS, MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope,
+    WEEK_MINUTES, WebsiteMode, domain_matches_set, fixed_zone, hash_password, pin_zone,
+    random_text, schedule_minutes, settings_weakening, system_zone, today_key, today_key_in,
+    utc_offset, validate_config_at, validate_settings, verify_password, weakening_reasons,
+    zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Request, Response, Stats,
+    Capabilities, DayStats, EXPORT_FORMAT_VERSION, ErrorCode, Event, ExportBlock, ExportBundle,
+    HardcoreStatus, ImportMode, ImportReport, MAX_IPC_FRAME, NetStatus, Request, Response, Stats,
 };
 use deepwork_core::{format_duration, format_time};
 use serde::{Deserialize, Serialize};
@@ -420,6 +422,16 @@ impl Daemon {
         })
     }
 
+    fn block_blocks_nothing(&self, b: &Block) -> bool {
+        if b.config.allowed_websites().is_some() || b.config.allowed_apps().is_some() {
+            return false;
+        }
+        match self.block_counts.get(&b.id) {
+            Some(&(websites, apps)) => websites == 0 && apps == 0,
+            None => b.config.blocks_nothing(),
+        }
+    }
+
     pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
         self.events.push_back(Event {
             seq: self.next_seq,
@@ -562,7 +574,11 @@ impl Daemon {
                 {
                     b.rt.cooldown_unlock_at += skew;
                 }
-                shift(&mut b.rt.exit_cooldown_until);
+                for until in b.rt.exit_cooldowns.values_mut() {
+                    if *until > 0.0 && *until + EXIT_COOLDOWN_GRACE > now - skew {
+                        *until += skew;
+                    }
+                }
                 shift(&mut b.config.protect_until);
                 if let Some((start, end)) = window {
                     let remaining = end - real_now;
@@ -651,14 +667,14 @@ impl Daemon {
                     || b.rt.session_until != 0.0
                     || b.rt.cycle_start != 0.0
                     || b.rt.undo_grace_until != 0.0
-                    || b.rt.exit_cooldown_until != 0.0
+                    || !b.rt.exit_cooldowns.is_empty()
                 {
                     b.rt.lock_boot_id.clear();
                     b.rt.session_until = 0.0;
                     b.rt.session_start = 0.0;
                     b.rt.cycle_start = 0.0;
                     b.rt.undo_grace_until = 0.0;
-                    b.rt.exit_cooldown_until = 0.0;
+                    b.rt.exit_cooldowns.clear();
                     self.dirty = true;
                 }
             }
@@ -682,11 +698,13 @@ impl Daemon {
                 b.rt.settings_unlocked_until = 0.0;
                 self.dirty = true;
             }
-            if b.rt.exit_cooldown_until != 0.0
-                && now > b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
-            {
-                b.rt.exit_cooldown_until = 0.0;
-                self.dirty = true;
+            if !b.rt.exit_cooldowns.is_empty() {
+                let before = b.rt.exit_cooldowns.len();
+                b.rt.exit_cooldowns
+                    .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+                if b.rt.exit_cooldowns.len() != before {
+                    self.dirty = true;
+                }
             }
             if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
                 if has_break_cooldown(b.config.lock) {
@@ -928,18 +946,25 @@ impl Daemon {
             self.sent_warnings.clear();
             return;
         }
-        let now_sec = now.round() as i64;
-        let live_ids: HashSet<&str> = self.p.blocks.iter().map(|b| b.id.as_str()).collect();
-        self.sent_warnings.retain(|k| {
-            live_ids.contains(k.block_id.as_str())
-                && k.target_sec > now_sec
-                && k.target_sec - now_sec <= k.lead_minutes as i64 * 60 + 60
-        });
+        if !self.sent_warnings.is_empty() {
+            let now_sec = now.round() as i64;
+            let blocks = &self.p.blocks;
+            let block_counts = &self.block_counts;
+            self.sent_warnings.retain(|k| {
+                (block_counts.contains_key(&k.block_id)
+                    || blocks.iter().any(|b| b.id == k.block_id))
+                    && k.target_sec > now_sec
+                    && k.target_sec - now_sec <= k.lead_minutes as i64 * 60 + 60
+            });
+        }
 
-        let leads = self.p.settings.warning_minutes.clone();
         let mut pending: Vec<(String, WarningKind, u32)> = Vec::new();
         for b in &self.p.blocks {
-            let Some((kind, target)) = next_enforcement_start(b, now) else {
+            if self.was_enforcing.contains(&b.id) {
+                continue;
+            }
+            let Some((kind, target)) = next_enforcement_start(b, now, self.block_blocks_nothing(b))
+            else {
                 continue;
             };
             let remaining = target - now;
@@ -947,7 +972,7 @@ impl Daemon {
                 continue;
             }
             let target_sec = target.round() as i64;
-            for &lead in &leads {
+            for &lead in &self.p.settings.warning_minutes {
                 if lead == 0 || lead > MAX_WARNING_MINUTES {
                     continue;
                 }
@@ -1265,6 +1290,7 @@ impl Daemon {
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
+        let exit_cooldown = active_exit_cooldown(b, now);
         BlockStatusWire {
             id: &b.id,
             config: (!omit_config).then_some(&b.config),
@@ -1303,7 +1329,8 @@ impl Daemon {
             } else {
                 0.0
             },
-            exit_cooldown_until: active_exit_cooldown(b, now),
+            exit_cooldown_until: exit_cooldown.map_or(0.0, |(_, until)| until),
+            exit_cooldown_action: exit_cooldown.map(|(action, _)| action),
         }
     }
 
@@ -1362,6 +1389,11 @@ impl Daemon {
                         .filter(|(k, _)| **k > cutoff)
                         .collect::<BTreeMap<_, _>>(),
                 ))
+            }
+            Request::ExportConfig { include_stats } => {
+                let (_, mut wire) = self.export_config_wire(*include_stats, now);
+                wire.push(b'\n');
+                Some(wire)
             }
             _ => None,
         }
@@ -1434,7 +1466,11 @@ impl Daemon {
     ) -> Vec<u8> {
         let mutating = !matches!(
             req,
-            Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
+            Request::Ping
+                | Request::Status { .. }
+                | Request::Events { .. }
+                | Request::Stats { .. }
+                | Request::ExportConfig { .. }
         );
         let (ok, mut wire) = self.dispatch_prehashed_wire(req, password_hash, now);
         if mutating && ok {
@@ -1519,6 +1555,12 @@ impl Daemon {
             Request::EndBreak { id } => wrap(self.end_break(&id, now)),
             Request::Freeze { minutes } => wrap(self.freeze(minutes, now)),
             Request::SetSettings { settings } => wrap(self.set_settings(settings, now)),
+            Request::ExportConfig { include_stats } => self.export_config_wire(include_stats, now),
+            Request::ImportConfig {
+                bundle,
+                mode,
+                import_stats,
+            } => wrap(self.import_config(bundle, mode, import_stats, now)),
         }
     }
 
@@ -1731,43 +1773,42 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
-        let needs_exit_cooldown = if b.settings_locked(now, &boot) {
-            let reasons = weakening_reasons(&b.config, &new, password_hash.is_some());
-            if !reasons.is_empty() {
-                let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
-                    (WebsiteMode::Block, AppMode::Block) => {
-                        "You can still add websites, apps or schedule time."
-                    }
-                    (WebsiteMode::Block, AppMode::Allow) => {
-                        "You can still add websites or schedule time, or remove allowed apps."
-                    }
-                    (WebsiteMode::Allow, AppMode::Block) => {
-                        "You can still add apps or schedule time, or remove allowed websites."
-                    }
-                    (WebsiteMode::Allow, AppMode::Allow) => {
-                        "You can still add schedule time, or remove allowed websites or apps."
-                    }
-                };
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "“{}” is locked, so you can't {}. {allowed_edits}",
-                        b.config.name,
-                        join_human(&reasons)
-                    ),
-                ));
-            }
-            false
+        let settings_locked = b.settings_locked(now, &boot);
+        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+        let reasons = if settings_locked || unlocked_active {
+            weakening_reasons(&b.config, &new, password_hash.is_some())
         } else {
-            b.config.lock == LockKind::None
-                && b.in_window(now)
-                && !weakening_reasons(&b.config, &new, password_hash.is_some()).is_empty()
+            Vec::new()
         };
+        if settings_locked && !reasons.is_empty() {
+            let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
+                (WebsiteMode::Block, AppMode::Block) => {
+                    "You can still add websites, apps or schedule time."
+                }
+                (WebsiteMode::Block, AppMode::Allow) => {
+                    "You can still add websites or schedule time, or remove allowed apps."
+                }
+                (WebsiteMode::Allow, AppMode::Block) => {
+                    "You can still add apps or schedule time, or remove allowed websites."
+                }
+                (WebsiteMode::Allow, AppMode::Allow) => {
+                    "You can still add schedule time, or remove allowed websites or apps."
+                }
+            };
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked, so you can't {}. {allowed_edits}",
+                    b.config.name,
+                    join_human(&reasons)
+                ),
+            ));
+        }
         if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
-        if needs_exit_cooldown {
-            self.require_exit_cooldown(id, "Weakening", now)?;
+        if unlocked_active && !reasons.is_empty() {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
         }
         let b = self.block_mut(id)?;
         let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
@@ -1778,7 +1819,7 @@ impl Daemon {
             b.password_hash.clear();
         }
         if new.lock != LockKind::None {
-            b.rt.exit_cooldown_until = 0.0;
+            b.rt.exit_cooldowns.clear();
         }
         // (Re)starting or extending a protection ties a restart lock to this boot.
         if new.protect_until > now && new.protect_until != b.config.protect_until {
@@ -1819,19 +1860,26 @@ impl Daemon {
         Ok(())
     }
 
-    fn require_exit_cooldown(&mut self, id: &str, verb: &str, now: f64) -> R<()> {
+    fn require_exit_cooldown(
+        &mut self,
+        id: &str,
+        action: ExitCooldownAction,
+        verb: &str,
+        now: f64,
+    ) -> R<()> {
         let b = self.block_mut(id)?;
         if b.config.lock != LockKind::None || !b.in_window(now) {
             return Ok(());
         }
-        let until = b.rt.exit_cooldown_until;
+        let until = b.rt.exit_cooldowns.get(&action).copied().unwrap_or(0.0);
         if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
-            b.rt.exit_cooldown_until = 0.0;
+            b.rt.exit_cooldowns.remove(&action);
             return Ok(());
         }
         let name = b.config.name.clone();
         if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
-            b.rt.exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
+            b.rt.exit_cooldowns
+                .insert(action, now + EXIT_COOLDOWN_SECONDS);
             self.dirty = true;
             return Err(RequestError::new(
                 ErrorCode::Cooldown,
@@ -1854,24 +1902,32 @@ impl Daemon {
 
     fn cancel_exit(&mut self, id: &str) -> R<()> {
         let b = self.block_mut(id)?;
-        b.rt.exit_cooldown_until = 0.0;
+        b.rt.exit_cooldowns.clear();
         Ok(())
     }
 
     fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
         let b = self.block_mut(id)?;
-        let until = b.rt.exit_cooldown_until;
-        if b.config.lock == LockKind::None
-            && b.in_window(now)
-            && until > 0.0
-            && now >= until
-            && now <= until + EXIT_COOLDOWN_GRACE
-        {
-            b.rt.exit_cooldown_until = now;
-            return Ok(());
-        }
         let name = b.config.name.clone();
-        if until > now {
+        if b.config.lock == LockKind::None && b.in_window(now) {
+            let mut extended = false;
+            for until in b.rt.exit_cooldowns.values_mut() {
+                if *until > 0.0 && now >= *until && now <= *until + EXIT_COOLDOWN_GRACE {
+                    *until = now;
+                    extended = true;
+                }
+            }
+            if extended {
+                return Ok(());
+            }
+        }
+        if let Some(until) =
+            b.rt.exit_cooldowns
+                .values()
+                .copied()
+                .filter(|&until| until > now)
+                .max_by(|a, b| a.total_cmp(b))
+        {
             let remaining = until - now;
             return Err(RequestError::new(
                 ErrorCode::Cooldown,
@@ -1881,8 +1937,10 @@ impl Daemon {
                 ),
             ));
         }
-        if until > 0.0 && now > until + EXIT_COOLDOWN_GRACE {
-            b.rt.exit_cooldown_until = 0.0;
+        let before = b.rt.exit_cooldowns.len();
+        b.rt.exit_cooldowns
+            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        if b.rt.exit_cooldowns.len() != before {
             self.dirty = true;
         }
         Err(RequestError::new(
@@ -1904,7 +1962,7 @@ impl Daemon {
                 ),
             ));
         }
-        self.require_exit_cooldown(id, "Deleting", now)?;
+        self.require_exit_cooldown(id, ExitCooldownAction::Delete, "Deleting", now)?;
         self.p.blocks.retain(|b| b.id != id);
         self.block_counts.remove(id);
         self.challenges.remove(id);
@@ -1934,14 +1992,14 @@ impl Daemon {
             let end = now + minutes as f64 * 60.0;
             self.check_hardcore_length(&b.config.name, start, end, now)?;
         }
-        let b = self.block_mut(id)?;
-        if b.config.blocks_nothing() {
+        if self.block_blocks_nothing(b) {
             return Err(format!(
                 "“{}” has nothing to block yet. Add a website or an app first.",
                 b.config.name
             )
             .into());
         }
+        let b = self.block_mut(id)?;
         let was_in_window = b.in_window(now);
         if !was_in_window {
             b.rt.cycle_start = now;
@@ -1956,7 +2014,7 @@ impl Daemon {
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
-        b.rt.exit_cooldown_until = 0.0;
+        b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot;
         self.plan_dirty = true;
         Ok(())
@@ -1972,7 +2030,7 @@ impl Daemon {
                 format!("“{}” is locked. Unlock it first.", b.config.name),
             ));
         }
-        self.require_exit_cooldown(id, "Stopping", now)?;
+        self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
         let b = self.block_mut(id)?;
         if let Some((_, end)) = b.sched_window(now) {
             b.rt.skip_until = end.min(now + DAY);
@@ -1982,7 +2040,7 @@ impl Daemon {
         b.rt.undo_grace_until = 0.0;
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;
-        b.rt.exit_cooldown_until = 0.0;
+        b.rt.exit_cooldowns.clear();
         b.rt.pause_until = 0.0;
         b.rt.pause_grant = 0.0;
         b.rt.pause_key.clear();
@@ -2476,6 +2534,8 @@ impl Daemon {
         if left < MIN_BREAK_CHARGE {
             return Err("You've used today's allowance".into());
         }
+        self.require_exit_cooldown(id, ExitCooldownAction::Break, "Taking a break from", now)?;
+        let b = self.block_mut(id)?;
         let grant = (minutes.max(1) as f64 * 60.0).min(left);
         let key = today_key(now);
         b.rt.pause_until = now + grant;
@@ -2518,12 +2578,11 @@ impl Daemon {
         Ok(())
     }
 
-    fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
-        let settings = validate_settings(settings).map_err(|e| e.0)?;
-        let boot = self.boot_id.clone();
-        let reasons = settings_weakening(&self.p.settings, &settings);
+    fn check_settings_change(&self, settings: &Settings, now: f64) -> R<()> {
+        let boot = &self.boot_id;
+        let reasons = settings_weakening(&self.p.settings, settings);
         if !reasons.is_empty() {
-            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, &boot)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, boot)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -2533,7 +2592,7 @@ impl Daemon {
                     ),
                 ));
             }
-            if let Some(b) = self.p.blocks.iter().find(|b| b.enforcing(now)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.in_window(now)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -2550,10 +2609,366 @@ impl Daemon {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
+        let settings = validate_settings(settings).map_err(|e| e.0)?;
+        self.check_settings_change(&settings, now)?;
         self.p.settings = settings;
         self.bump_config_version();
         self.plan_dirty = true;
         Ok(())
+    }
+
+    fn export_bundle(&self, include_stats: bool, now: f64) -> ExportBundle {
+        ExportBundle {
+            format_version: EXPORT_FORMAT_VERSION,
+            exported_at: Some(now),
+            deepwork_version: Some(deepwork_core::VERSION.into()),
+            blocks: self
+                .p
+                .blocks
+                .iter()
+                .map(|b| ExportBlock {
+                    id: Some(b.id.clone()),
+                    config: b.config.clone(),
+                    had_password: !b.password_hash.is_empty(),
+                })
+                .collect(),
+            settings: self.p.settings.clone(),
+            stats: include_stats.then(|| self.p.stats.clone()),
+        }
+    }
+
+    fn export_config_wire(&self, include_stats: bool, now: f64) -> (bool, Vec<u8>) {
+        let bundle = self.export_bundle(include_stats, now);
+        let wire = serde_json::to_vec(&Response::typed_ok(bundle)).unwrap_or_default();
+        if wire.len() + 1 > MAX_IPC_FRAME {
+            let err = Response::refusal(
+                ErrorCode::InvalidInput,
+                format!(
+                    "Export exceeds the {} MiB transfer limit. Try exporting without statistics.",
+                    MAX_IPC_FRAME >> 20
+                ),
+            );
+            return (false, serde_json::to_vec(&err).unwrap_or_default());
+        }
+        (true, wire)
+    }
+
+    fn import_config(
+        &mut self,
+        bundle: ExportBundle,
+        mode: ImportMode,
+        import_stats: bool,
+        now: f64,
+    ) -> R<ImportReport> {
+        if bundle.format_version > EXPORT_FORMAT_VERSION {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "This backup was created by a newer version of DeepWork (format {}, this \
+                     version reads up to {EXPORT_FORMAT_VERSION}). Update DeepWork before \
+                     importing it.",
+                    bundle.format_version
+                ),
+            ));
+        }
+        if bundle.format_version == 0 {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!("Unsupported backup format version 0 (expected {EXPORT_FORMAT_VERSION})."),
+            ));
+        }
+
+        let boot = self.boot_id.clone();
+        if mode == ImportMode::Replace {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &boot)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked, so you can't replace all blocks right now.",
+                        b.config.name
+                    ),
+                ));
+            }
+            if self.p.frozen_until > now {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    "Configuration can't be replaced during a freeze.",
+                ));
+            }
+        }
+
+        let settings = validate_settings(bundle.settings).map_err(|e| e.0)?;
+        self.check_settings_change(&settings, now)?;
+
+        let mut staged_blocks: Vec<Block> = match mode {
+            ImportMode::Merge => self.p.blocks.clone(),
+            ImportMode::Replace => Vec::new(),
+        };
+        let mut report = ImportReport::default();
+
+        for entry in bundle.blocks {
+            let match_idx = if mode == ImportMode::Merge {
+                entry
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| staged_blocks.iter().position(|b| b.id == id))
+                    .or_else(|| {
+                        staged_blocks
+                            .iter()
+                            .position(|b| b.config.name.eq_ignore_ascii_case(&entry.config.name))
+                    })
+            } else {
+                None
+            };
+
+            let mut cfg = entry.config;
+            let keep_existing_password = match_idx.is_some_and(|idx| {
+                cfg.lock == LockKind::Password && !staged_blocks[idx].password_hash.is_empty()
+            });
+
+            if cfg.lock == LockKind::Password && !keep_existing_password {
+                cfg.lock = LockKind::None;
+                if cfg.protect_until > 0.0 {
+                    cfg.protect_until = 0.0;
+                }
+                let display_name = if cfg.name.trim().is_empty() {
+                    "Unnamed block"
+                } else {
+                    cfg.name.trim()
+                };
+                report.warnings.push(format!(
+                    "“{display_name}” used a password lock, which is not included in backups. \
+                     It was imported without a lock — set a new password in the block editor."
+                ));
+            } else if cfg.protect_until > 0.0 && cfg.protect_until <= now {
+                cfg.protect_until = 0.0;
+            }
+
+            let new_cfg = validate_config_at(cfg, now).map_err(|e| e.0)?;
+            check_protection(&new_cfg, now)?;
+
+            if let Some(idx) = match_idx {
+                let old_lock = staged_blocks[idx].config.lock;
+                let old_website_mode = staged_blocks[idx].config.website_mode;
+                let old_app_mode = staged_blocks[idx].config.app_mode;
+                self.check_supported(
+                    &new_cfg,
+                    Some(old_lock),
+                    Some(old_website_mode),
+                    Some(old_app_mode),
+                )?;
+
+                if staged_blocks[idx].config == new_cfg {
+                    report.blocks_skipped += 1;
+                    continue;
+                }
+
+                if staged_blocks[idx].settings_locked(now, &boot) {
+                    let reasons = weakening_reasons(&staged_blocks[idx].config, &new_cfg, false);
+                    if !reasons.is_empty() {
+                        let allowed_edits = match (
+                            staged_blocks[idx].config.website_mode,
+                            staged_blocks[idx].config.app_mode,
+                        ) {
+                            (WebsiteMode::Block, AppMode::Block) => {
+                                "You can still add websites, apps or schedule time."
+                            }
+                            (WebsiteMode::Block, AppMode::Allow) => {
+                                "You can still add websites or schedule time, or remove allowed apps."
+                            }
+                            (WebsiteMode::Allow, AppMode::Block) => {
+                                "You can still add apps or schedule time, or remove allowed websites."
+                            }
+                            (WebsiteMode::Allow, AppMode::Allow) => {
+                                "You can still add schedule time, or remove allowed websites or apps."
+                            }
+                        };
+                        return Err(RequestError::new(
+                            ErrorCode::Locked,
+                            format!(
+                                "“{}” is locked, so you can't {}. {allowed_edits}",
+                                staged_blocks[idx].config.name,
+                                join_human(&reasons)
+                            ),
+                        ));
+                    }
+                }
+
+                let b = &mut staged_blocks[idx];
+                if new_cfg.lock != LockKind::Password {
+                    b.password_hash.clear();
+                }
+                if new_cfg.protect_until > now && new_cfg.protect_until != b.config.protect_until {
+                    b.rt.protect_boot_id = boot.clone();
+                }
+                if let Some((start, _)) = b.window(now) {
+                    let same = (b.config.break_every, b.config.break_length)
+                        == (new_cfg.break_every, new_cfg.break_length);
+                    b.rt.cycle_start = if !same {
+                        now
+                    } else if (start..=now).contains(&b.rt.cycle_start) {
+                        b.rt.cycle_start
+                    } else {
+                        start
+                    };
+                }
+                b.config = new_cfg;
+                report.blocks_updated += 1;
+            } else {
+                self.check_supported(&new_cfg, None, None, None)?;
+                let mut b = Block::new(new_cfg);
+                if b.config.protect_until > now {
+                    b.rt.protect_boot_id = boot.clone();
+                }
+                staged_blocks.push(b);
+                report.blocks_added += 1;
+            }
+        }
+
+        if staged_blocks.len() > MAX_BLOCKS {
+            return Err(format!(
+                "There can be at most {MAX_BLOCKS} blocks (import would result in {})",
+                staged_blocks.len()
+            )
+            .into());
+        }
+
+        let total_websites: usize = staged_blocks
+            .iter()
+            .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
+            .sum();
+        if total_websites > MAX_TOTAL_WEBSITES {
+            return Err(format!(
+                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                 (import would bring the total to {total_websites})"
+            )
+            .into());
+        }
+
+        // Combined hardcore schedule check across the entire resulting block set.
+        let mut hardcore_minutes = BTreeSet::new();
+        for b in &staged_blocks {
+            if b.config.lock == LockKind::Hardcore && b.config.schedule_enabled {
+                hardcore_minutes.extend(schedule_minutes(&b.config.schedule));
+            }
+        }
+        if hardcore_minutes.len() >= WEEK_MINUTES as usize {
+            return Err(
+                "Hardcore schedules must leave some time free every week, so \
+                 administrator rights come back now and then (e.g. for updates)"
+                    .into(),
+            );
+        }
+
+        // Hardcore duration check for any resulting hardcore block active right now.
+        for b in &staged_blocks {
+            if b.config.lock == LockKind::Hardcore
+                && let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now))
+            {
+                let prev_end = self
+                    .p
+                    .blocks
+                    .iter()
+                    .find(|old| old.id == b.id)
+                    .and_then(|old| old.hardcore_until(now))
+                    .unwrap_or(0.0);
+                if end > prev_end {
+                    self.check_hardcore_length(&b.config.name, start, end, now)?;
+                }
+            }
+        }
+
+        let staged_stats = if import_stats {
+            if let Some(imported) = bundle.stats {
+                for (date, day) in &imported {
+                    if !day.focus_seconds.is_finite() || day.focus_seconds < 0.0 {
+                        return Err(RequestError::new(
+                            ErrorCode::InvalidInput,
+                            format!("Invalid focus_seconds for stats date “{date}”"),
+                        ));
+                    }
+                }
+                match mode {
+                    ImportMode::Replace => {
+                        report.stats_days_merged = imported.len();
+                        Some(imported)
+                    }
+                    ImportMode::Merge => {
+                        let mut merged = self.p.stats.clone();
+                        for (date, imp) in imported {
+                            merged
+                                .entry(date)
+                                .and_modify(|cur| {
+                                    cur.focus_seconds = cur.focus_seconds.max(imp.focus_seconds);
+                                    cur.blocked_apps = cur.blocked_apps.max(imp.blocked_apps);
+                                    for (app, count) in &imp.apps {
+                                        let entry = cur.apps.entry(app.clone()).or_default();
+                                        *entry = (*entry).max(*count);
+                                    }
+                                    cur.blocked_websites =
+                                        cur.blocked_websites.max(imp.blocked_websites);
+                                    for (site, count) in &imp.websites {
+                                        let entry = cur.websites.entry(site.clone()).or_default();
+                                        *entry = (*entry).max(*count);
+                                    }
+                                })
+                                .or_insert(imp);
+                            report.stats_days_merged += 1;
+                        }
+                        Some(merged)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // All validations succeeded — commit atomically.
+        self.order_locked_sites(now);
+        self.p.blocks = staged_blocks;
+        self.p.settings = settings;
+        report.settings_applied = true;
+        if let Some(stats) = staged_stats {
+            self.p.stats = stats;
+        }
+        self.block_counts = self
+            .p
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.id.clone(),
+                    (
+                        b.config.effective_websites().len(),
+                        b.config.effective_apps().len(),
+                    ),
+                )
+            })
+            .collect();
+        if mode == ImportMode::Replace {
+            self.challenges.clear();
+            self.p.guesses.clear();
+            self.verifying.clear();
+        } else {
+            self.p.guesses.retain(|id, _| {
+                self.p
+                    .blocks
+                    .iter()
+                    .any(|b| b.id == *id && b.config.lock == LockKind::Password)
+            });
+        }
+        self.order_locked_sites(now);
+        self.bump_config_version();
+        self.plan_dirty = true;
+        self.dirty = true;
+        Ok(report)
     }
 
     fn freeze(&mut self, minutes: u32, now: f64) -> R<()> {
@@ -2623,8 +3038,8 @@ fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
     }
 }
 
-fn next_enforcement_start(b: &Block, now: f64) -> Option<(WarningKind, f64)> {
-    if b.config.blocks_nothing() || b.enforcing(now) {
+fn next_enforcement_start(b: &Block, now: f64, blocks_nothing: bool) -> Option<(WarningKind, f64)> {
+    if b.enforcing(now) || blocks_nothing {
         return None;
     }
     if let Some((_, window_end)) = b.window(now) {
@@ -2709,15 +3124,15 @@ fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {
     parts.join(" · ")
 }
 
-fn active_exit_cooldown(b: &Block, now: f64) -> f64 {
-    if b.in_window(now)
-        && b.rt.exit_cooldown_until > 0.0
-        && now <= b.rt.exit_cooldown_until + EXIT_COOLDOWN_GRACE
-    {
-        b.rt.exit_cooldown_until
-    } else {
-        0.0
+fn active_exit_cooldown(b: &Block, now: f64) -> Option<(ExitCooldownAction, f64)> {
+    if !b.in_window(now) {
+        return None;
     }
+    b.rt.exit_cooldowns
+        .iter()
+        .filter(|&(_, &until)| until > 0.0 && now <= until + EXIT_COOLDOWN_GRACE)
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(&action, &until)| (action, until))
 }
 
 /// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.
@@ -2766,6 +3181,8 @@ struct BlockStatusWire<'a> {
     cooldown_claim_until: f64,
     undo_grace_until: f64,
     exit_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_cooldown_action: Option<ExitCooldownAction>,
 }
 
 #[derive(Serialize)]
@@ -2812,6 +3229,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             cooldown_claim_until,
             undo_grace_until,
             exit_cooldown_until,
+            exit_cooldown_action,
         } = wire;
         Self {
             id: id.to_owned(),
@@ -2839,6 +3257,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             cooldown_claim_until,
             undo_grace_until,
             exit_cooldown_until,
+            exit_cooldown_action,
         }
     }
 }

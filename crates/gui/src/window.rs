@@ -33,6 +33,8 @@ pub struct Ctx {
     pub blocks_nav: adw::NavigationView,
     /// Fires when the window gets narrow, so pages can adapt.
     pub narrow: adw::Breakpoint,
+    /// Fires when the window gets compact, so pages can tighten padding and stack layouts.
+    pub compact: adw::Breakpoint,
     go_to: RefCell<Option<GoTo>>,
     current_page: RefCell<String>,
     editor_return_page: RefCell<Option<String>>,
@@ -593,6 +595,8 @@ fn loading_page() -> gtk::Widget {
         .build();
     let label = gtk::Label::builder()
         .label("Connecting to DeepWork service…")
+        .wrap(true)
+        .justify(gtk::Justification::Center)
         .css_classes(["muted-text"])
         .build();
     let inner = gtk::Box::builder()
@@ -629,7 +633,17 @@ pub fn build(
     let narrow = adw::Breakpoint::new(
         adw::BreakpointCondition::parse("max-width: 720sp").expect("condition"),
     );
+    let compact = adw::Breakpoint::new(
+        adw::BreakpointCondition::parse("max-width: 480sp").expect("condition"),
+    );
+    {
+        let win_apply = window.clone();
+        compact.connect_apply(move |_| win_apply.add_css_class("compact"));
+        let win_unapply = window.clone();
+        compact.connect_unapply(move |_| win_unapply.remove_css_class("compact"));
+    }
     window.add_breakpoint(narrow.clone());
+    window.add_breakpoint(compact.clone());
 
     let ctx = Rc::new(Ctx {
         store: store.clone(),
@@ -637,6 +651,7 @@ pub fn build(
         toasts: toasts.clone(),
         blocks_nav: adw::NavigationView::new(),
         narrow: narrow.clone(),
+        compact: compact.clone(),
         go_to: RefCell::new(None),
         current_page: RefCell::new(NAV[0].name.to_string()),
         editor_return_page: RefCell::new(None),
@@ -732,6 +747,7 @@ pub fn build(
         .max_sidebar_width(260.0)
         .build();
     narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+    compact.add_setter(&split, "collapsed", Some(&true.to_value()));
 
     {
         let stack = stack.clone();
@@ -818,6 +834,8 @@ pub fn build(
     // ---------------------------------------------------------------- online / offline
     let top = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
         .build();
     let offline = offline_page(&ctx);
     top.add_named(&loading_page(), Some("loading"));

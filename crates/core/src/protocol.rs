@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::model::UnlockScope;
 use crate::model::{BlockConfig, LockKind, Settings};
+pub use crate::model::{ExitCooldownAction, UnlockScope};
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_SOCKET: &str = "/run/deepwork/deepwork.sock";
@@ -21,8 +21,66 @@ pub const DEFAULT_SOCKET: &str = r"\\.\pipe\deepwork";
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub const DEFAULT_SOCKET: &str = "/var/run/deepwork.sock";
 
+/// Maximum serialized IPC frame size (4 MiB), enforced by both client and daemon.
+pub const MAX_IPC_FRAME: usize = 4 << 20;
+
+/// Current version of the portable JSON backup bundle format.
+pub const EXPORT_FORMAT_VERSION: u32 = 1;
+
 pub fn socket_path() -> String {
     std::env::var("DEEPWORK_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_string())
+}
+
+/// Portable representation of a single block in an [`ExportBundle`].
+///
+/// Omits daemon runtime state (`BlockRuntime`) and password hashes (`password_hash`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub config: BlockConfig,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_password: bool,
+}
+
+/// Versioned JSON backup of DeepWork blocks, settings, and optional statistics.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExportBundle {
+    pub format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepwork_version: Option<String>,
+    #[serde(default)]
+    pub blocks: Vec<ExportBlock>,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Stats>,
+}
+
+/// How [`Request::ImportConfig`] reconciles imported blocks with existing ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportMode {
+    /// Add new blocks and update matching existing blocks without removing others.
+    #[default]
+    Merge,
+    /// Replace all existing blocks (and stats when requested) with the bundle.
+    Replace,
+}
+
+/// Summary returned by [`Request::ImportConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportReport {
+    pub blocks_added: usize,
+    pub blocks_updated: usize,
+    pub blocks_skipped: usize,
+    pub settings_applied: bool,
+    pub stats_days_merged: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +151,17 @@ pub enum Request {
     },
     SetSettings {
         settings: Settings,
+    },
+    ExportConfig {
+        #[serde(default)]
+        include_stats: bool,
+    },
+    ImportConfig {
+        bundle: ExportBundle,
+        #[serde(default)]
+        mode: ImportMode,
+        #[serde(default)]
+        import_stats: bool,
     },
 }
 
@@ -198,6 +267,9 @@ pub struct BlockStatus {
     pub undo_grace_until: f64,
     /// Pending exit cooldown deadline for an active unlocked block (0 = none).
     pub exit_cooldown_until: f64,
+    /// Action kind for the pending exit cooldown (`None` = no active exit cooldown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_cooldown_action: Option<ExitCooldownAction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
