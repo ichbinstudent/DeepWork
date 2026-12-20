@@ -9,7 +9,7 @@ use deepwork_core::protocol::Capabilities;
 
 use crate::a11y;
 use crate::editor;
-use crate::util::{dot, plural, set_accessible_name, text_button};
+use crate::util::{dot, plural, text_button};
 use crate::window::Ctx;
 
 /// A curated starter block backed by built-in filter list IDs.
@@ -169,7 +169,7 @@ fn starter_card(
 
     let add_btn = text_button("Add", &["suggested-action"]);
     add_btn.set_tooltip_text(Some(&format!("Create {} block", template.name)));
-    set_accessible_name(&add_btn, &format!("Add {} block", template.name));
+    a11y::set_label(&add_btn, &format!("Add {} block", template.name));
     {
         let ctx = ctx.clone();
         add_btn.connect_clicked(move |btn| {
@@ -190,7 +190,7 @@ fn starter_card(
 
     let customize_btn = text_button("Customize", &[]);
     customize_btn.set_tooltip_text(Some(&format!("Customize {} before saving", template.name)));
-    set_accessible_name(
+    a11y::set_label(
         &customize_btn,
         &format!("Customize {} block", template.name),
     );

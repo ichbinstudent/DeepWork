@@ -2818,6 +2818,237 @@ fn status_omits_configs_only_when_known_version_matches() {
 }
 
 #[test]
+fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let session_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    lock: LockKind::Strict,
+                    ..sites()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    let hardcore_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Hardcore".into(),
+                    websites: vec!["x.com".into()],
+                    lock: LockKind::Hardcore,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: session_id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: hardcore_id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    // Advance past the 60s Strict/Hardcore undo grace window so Hardcore is armed.
+    let t_armed = T + 65.0;
+    assert!(d.handle(Request::Freeze { minutes: 10 }, t_armed).ok);
+    let initial = d.tick(t_armed, 65.0, 65.0);
+    assert!(initial.frozen);
+    assert!(initial.hardcore_until > t_armed);
+
+    // Twenty consecutive +25-second wall-clock steps at 1-second monotonic intervals
+    // (total +500s wall skew, +20s real monotonic time).
+    let mut wall = t_armed;
+    let mut last_plan = initial;
+    for _ in 0..20 {
+        wall += 26.0;
+        last_plan = d.tick(wall, 26.0, 1.0);
+    }
+
+    let expected_session_rem = 3600.0 - 65.0 - 20.0;
+    let expected_freeze_rem = 600.0 - 20.0;
+
+    let session_block = d.p.blocks.iter().find(|b| b.id == session_id).unwrap();
+    let hardcore_block = d.p.blocks.iter().find(|b| b.id == hardcore_id).unwrap();
+
+    assert!(
+        ((session_block.rt.session_until - wall) - expected_session_rem).abs() < 1e-6,
+        "session remaining should be preserved: got {}",
+        session_block.rt.session_until - wall
+    );
+    assert!(
+        ((hardcore_block.rt.session_until - wall) - expected_session_rem).abs() < 1e-6,
+        "hardcore session remaining should be preserved: got {}",
+        hardcore_block.rt.session_until - wall
+    );
+    assert!(
+        ((last_plan.hardcore_until - wall) - expected_session_rem).abs() < 1e-6,
+        "hardcore plan deadline should be preserved: got {}",
+        last_plan.hardcore_until - wall
+    );
+    assert!(last_plan.frozen);
+    assert!(
+        ((d.p.frozen_until - wall) - expected_freeze_rem).abs() < 1e-6,
+        "freeze remaining should be preserved: got {}",
+        d.p.frozen_until - wall
+    );
+}
+
+#[test]
+fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    d.tick(T, 1.0, 1.0);
+
+    // 100 ticks of normal 400 ppm NTP slew should never emit a clock event.
+    let mut wall = T;
+    for _ in 0..100 {
+        wall += 1.0004;
+        d.tick(wall, 1.0004, 1.0);
+    }
+    assert!(
+        !d.events.iter().any(|e| e.kind == "clock"),
+        "normal NTP slew must not trigger clock-change events"
+    );
+
+    // Ten consecutive +2s skew steps (each below the 3s threshold) accumulate and compensate.
+    let rem_before = d.p.blocks[0].rt.session_until - wall;
+    for _ in 0..10 {
+        wall += 3.0;
+        d.tick(wall, 3.0, 1.0);
+    }
+    let rem_after = d.p.blocks[0].rt.session_until - wall;
+    assert!(
+        d.events.iter().any(|e| e.kind == "clock"),
+        "cumulative +2s steps should trigger compensation"
+    );
+    // 10s monotonic elapsed, at most <3s uncompensated residual skew.
+    assert!(
+        (rem_before - rem_after - 10.0).abs() < CLOCK_SKEW_THRESHOLD,
+        "remaining duration should only drop by ~10s monotonic time: before={rem_before}, after={rem_after}"
+    );
+}
+
+#[test]
+fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight() {
+    use deepwork_core::model::{fixed_zone, pin_zone};
+
+    let utc = fixed_zone(0);
+    pin_zone(utc.clone());
+    // 23:50 UTC so a +20 minute clock jump crosses midnight into the next day.
+    let late = T - (T % DAY) + 23.0 * 3600.0 + 50.0 * 60.0;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            allowance_minutes: 10,
+            ..sites()
+        },
+        Some("secret"),
+    );
+    d.zone = Some(utc.clone());
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            late
+        )
+        .ok
+    );
+
+    // Exhaust today's break allowance.
+    assert!(d.take_break(&id, 10, late).is_ok());
+    assert_eq!(d.p.blocks[0].allowance_left(late), 0.0);
+
+    // Trigger password backoff (FREE_GUESSES wrong passwords => 5s wait).
+    for _ in 0..FREE_GUESSES {
+        let r = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: "wrong".into(),
+                scope: UnlockScope::Session,
+            },
+            late,
+        );
+        assert!(!r.ok);
+    }
+    let (_, next_before) = d.p.guesses[&id];
+    assert!((next_before - (late + FIRST_GUESS_WAIT)).abs() < 1e-6);
+
+    // Jump wall clock forward by +20 minutes (crossing midnight) while only 1s monotonic passes.
+    let jumped = late + 1201.0;
+    d.adjust_for_clock_jump(jumped, 1201.0, 1.0);
+
+    // Password backoff deadline shifted so remaining wait is still ~4s.
+    let (_, next_after) = d.p.guesses[&id];
+    assert!(
+        ((next_after - jumped) - (FIRST_GUESS_WAIT - 1.0)).abs() < 1e-6,
+        "backoff remaining should be ~4s, got {}",
+        next_after - jumped
+    );
+    let locked_out = d.begin_unlock(&id, "secret", UnlockScope::Session, jumped);
+    match locked_out {
+        UnlockStep::Done(resp) => {
+            assert!(!resp.ok);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Too many wrong passwords"),
+                "unexpected error: {:?}",
+                resp.error
+            );
+        }
+        UnlockStep::VerifyPassword { .. } => panic!("backoff should still block verification"),
+    }
+
+    // Daily break allowance carried over to the new calendar day.
+    assert_eq!(d.p.blocks[0].allowance_left(jumped), 0.0);
+    assert!(d.take_break(&id, 1, jumped).is_err());
+
+    // Jumping backward across midnight also carries over allowance_used.
+    let back = jumped - 2.0 * DAY;
+    d.adjust_for_clock_jump(back, -2.0 * DAY + 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].allowance_left(back), 0.0);
+
+    pin_zone(system_zone());
+}
+
+#[test]
 fn random_unlock_rejects_instant_and_rotates_on_failure() {
     let (mut d, id) = daemon_with(
         BlockConfig {
@@ -4265,6 +4496,207 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
     // When the Hardcore window ends, tunnel blocking stops too.
     let plan = d.tick(T + 61.0 * 60.0, 1.0, 1.0);
     assert!(!plan.block_tunnels);
+}
+
+#[test]
+fn freeze_blocks_mutations_and_allows_safe_requests() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        allowance_minutes: 10,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    // Start a break before the freeze so we can verify EndBreak is still allowed during freeze.
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+
+    // Freeze for 10 minutes.
+    assert!(d.handle(Request::Freeze { minutes: 10 }, T + 2.0).ok);
+
+    let now = T + 3.0;
+    // All mutating block commands must be rejected with ErrorCode::Locked during a freeze.
+    let upd = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: BlockConfig {
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                ..cfg.clone()
+            },
+            password: None,
+        },
+        now,
+    );
+    assert!(!upd.ok);
+    assert_eq!(upd.error_code, Some(ErrorCode::Locked));
+
+    let del = d.handle(Request::DeleteBlock { id: id.clone() }, now);
+    assert!(!del.ok);
+    assert_eq!(del.error_code, Some(ErrorCode::Locked));
+
+    let stop = d.handle(Request::StopBlock { id: id.clone() }, now);
+    assert!(!stop.ok);
+    assert_eq!(stop.error_code, Some(ErrorCode::Locked));
+
+    let chal = d.handle(
+        Request::UnlockChallenge {
+            id: id.clone(),
+            scope: UnlockScope::Session,
+        },
+        now,
+    );
+    assert!(!chal.ok);
+    assert_eq!(chal.error_code, Some(ErrorCode::Locked));
+
+    let unlock = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: "anything".into(),
+            scope: UnlockScope::Session,
+        },
+        now,
+    );
+    assert!(!unlock.ok);
+    assert_eq!(unlock.error_code, Some(ErrorCode::Locked));
+
+    let cooldown_unlock = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, now);
+    assert!(!cooldown_unlock.ok);
+    assert_eq!(cooldown_unlock.error_code, Some(ErrorCode::Locked));
+    assert!(
+        cooldown_unlock
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("freeze")),
+        "unexpected error: {:?}",
+        cooldown_unlock.error
+    );
+
+    // Safe / read-only / tightening requests continue to work during a freeze.
+    assert!(d.handle(Request::Ping, now).ok);
+    assert!(
+        d.handle(
+            Request::Status {
+                known_config_version: None
+            },
+            now
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Events { since: 0 }, now).ok);
+    assert!(d.handle(Request::Stats { days: 7 }, now).ok);
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, now).ok);
+
+    // TakeBreak must still be rejected while frozen (now that the block is no longer paused).
+    let brk = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 2,
+        },
+        now + 1.0,
+    );
+    assert!(!brk.ok);
+    assert_eq!(brk.error_code, Some(ErrorCode::Locked));
+
+    // CreateBlock, StartBlock, and extending Freeze remain allowed.
+    let created = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Extra".into(),
+                websites: vec!["example.com".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        now + 1.0,
+    );
+    assert!(created.ok);
+    let extra_id = created.data.as_str().unwrap().to_string();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: extra_id.clone(),
+                minutes: 5,
+            },
+            now + 1.0,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::Freeze { minutes: 15 }, now + 1.0).ok);
+
+    // Once the freeze expires, mutations succeed again.
+    let after = now + 1.0 + 16.0 * 60.0;
+    assert!(
+        d.handle(
+            Request::StopBlock {
+                id: extra_id.clone(),
+            },
+            after,
+        )
+        .ok
+    );
+    assert!(d.handle(Request::DeleteBlock { id: extra_id }, after).ok);
+}
+
+#[test]
+fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
+    let (pw, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&pw));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Phase 1 begins before the freeze.
+    let hash = match d.begin_unlock(&id, &pw, UnlockScope::Session, T + 1.0) {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+
+    // A freeze starts while off-lock PBKDF2 verification is running.
+    assert!(d.handle(Request::Freeze { minutes: 5 }, T + 2.0).ok);
+
+    // Phase 3 must reject the unlock with ErrorCode::Locked and clear `verifying`.
+    let resp = d.finish_password_unlock(&id, &hash, true, UnlockScope::Session, T + 3.0);
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+    assert!(!d.verifying.contains(&id));
+    assert!(d.p.blocks[0].locked(T + 3.0, "boot-1"));
+
+    // A fresh begin_unlock during the freeze is also rejected immediately.
+    match d.begin_unlock(&id, &pw, UnlockScope::Session, T + 4.0) {
+        UnlockStep::Done(r) => {
+            assert!(!r.ok);
+            assert_eq!(r.error_code, Some(ErrorCode::Locked));
+        }
+        UnlockStep::VerifyPassword { .. } => panic!("begin_unlock should reject during freeze"),
+    }
 }
 
 #[test]
@@ -5872,6 +6304,75 @@ fn website_allowlist_capability_is_enforced() {
 }
 
 #[test]
+fn visit_effective_websites_matches_effective_websites_across_modes_and_exceptions() {
+    let vpn_domain = deepwork_core::lists::get(HARDCORE_LIST).unwrap().websites[0];
+    let cases = [
+        // Plain block without exceptions.
+        BlockConfig {
+            websites: vec!["reddit.com".into(), "sub.reddit.com".into()],
+            lists: vec!["social".into()],
+            ..Default::default()
+        },
+        // Block with exact, subdomain, and non-matching exceptions.
+        BlockConfig {
+            websites: vec![
+                "example.com".into(),
+                "a.b.example.com".into(),
+                "notexample.com".into(),
+                "keep.org".into(),
+            ],
+            lists: vec!["social".into()],
+            website_exceptions: vec!["example.com".into(), "instagram.com".into()],
+            ..Default::default()
+        },
+        // Hardcore block with exceptions targeting both HARDCORE_LIST and non-hardcore domains.
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            websites: vec![
+                "example.com".into(),
+                "sub.example.com".into(),
+                format!("sub.{vpn_domain}"),
+            ],
+            lists: vec!["social".into()],
+            website_exceptions: vec![
+                vpn_domain.into(),
+                "example.com".into(),
+                "instagram.com".into(),
+            ],
+            ..Default::default()
+        },
+        // Allowlist mode with filter lists and non-empty website_exceptions (ignored in Allow mode).
+        BlockConfig {
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            lists: vec!["social".into()],
+            website_exceptions: vec!["instagram.com".into()],
+            ..Default::default()
+        },
+        // Hardcore allowlist mode.
+        BlockConfig {
+            lock: LockKind::Hardcore,
+            website_mode: WebsiteMode::Allow,
+            websites: vec!["docs.rs".into()],
+            website_exceptions: vec![vpn_domain.into()],
+            ..Default::default()
+        },
+    ];
+
+    for (idx, cfg) in cases.iter().enumerate() {
+        let mut visited = BTreeSet::new();
+        visit_effective_websites(cfg, |site| {
+            visited.insert(site.to_string());
+        });
+        assert_eq!(
+            visited,
+            cfg.effective_websites(),
+            "case {idx}: visit_effective_websites diverged from BlockConfig::effective_websites"
+        );
+    }
+}
+
+#[test]
 fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
     let (mut d, id) = daemon_with(
         BlockConfig {
@@ -6100,6 +6601,124 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         ]
     );
     assert_eq!(plan.allowed_priority, expected);
+}
+
+#[test]
+fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
+    use std::collections::HashSet;
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "b1".into(),
+        Capabilities::all("Linux"),
+    );
+
+    // Block 1: Allow parent domain example.com and unrelated docs.rs.
+    let id1: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "AllowParent".into(),
+                    website_mode: WebsiteMode::Allow,
+                    websites: vec!["example.com".into(), "docs.rs".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    // Block 2: Deny subdomain bad.example.com.
+    let id2: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "DenySubdomain".into(),
+                    website_mode: WebsiteMode::Block,
+                    websites: vec!["bad.example.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    for id in [&id1, &id2] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 60,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T + 1.0, 0.0, 0.0);
+    assert!(plan.domains.contains("bad.example.com"));
+    assert_eq!(plan.priority, vec!["bad.example.com".to_string()]);
+    assert_eq!(
+        plan.allowed_priority,
+        vec!["docs.rs".to_string(), "example.com".to_string()]
+    );
+
+    // Linux WebRules evaluates blocked before allowlists.
+    let rules = crate::webfilter::WebRules {
+        blocked: plan.domains.iter().cloned().collect::<HashSet<_>>(),
+        allowlists: plan
+            .allow_domains
+            .iter()
+            .map(|s| s.iter().cloned().collect::<HashSet<_>>())
+            .collect(),
+    };
+    assert!(!rules.is_blocked("example.com"));
+    assert!(!rules.is_blocked("good.example.com"));
+    assert!(rules.is_blocked("bad.example.com"));
+    assert!(rules.is_blocked("deep.bad.example.com"));
+    assert!(rules.is_blocked("other.org"));
+
+    // Chromium policy preserves "*" + denied subdomain in URLBlocklist and parent in URLAllowlist.
+    let chrome = crate::browser::chromium_policy(&plan.priority, Some(&plan.allowed_priority));
+    assert_eq!(
+        chrome["URLBlocklist"],
+        serde_json::json!(["*", "bad.example.com"])
+    );
+    assert_eq!(
+        chrome["URLAllowlist"],
+        serde_json::json!(["docs.rs", "example.com"])
+    );
+
+    // Firefox policy writes bad.example.com to Block and omits *://*.example.com/* from Exceptions.
+    let ff = crate::browser::firefox_policy(
+        &serde_json::json!({"policies": {}}),
+        &serde_json::json!({"policies": {}}),
+        &plan.priority,
+        Some(&plan.allowed_priority),
+    );
+    let block = ff
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let exceptions = ff
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block.contains(&serde_json::json!("<all_urls>")));
+    assert!(block.contains(&serde_json::json!("*://bad.example.com/*")));
+    assert!(block.contains(&serde_json::json!("*://*.bad.example.com/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://example.com/*")));
+    assert!(!exceptions.contains(&serde_json::json!("*://*.example.com/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://docs.rs/*")));
+    assert!(exceptions.contains(&serde_json::json!("*://*.docs.rs/*")));
 }
 
 #[test]

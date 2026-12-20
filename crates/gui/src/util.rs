@@ -127,6 +127,25 @@ impl FormError {
         &self.container
     }
 
+    /// Wrap the inline error in a non-interactive `adw::PreferencesRow` whose
+    /// visibility tracks the error, so it can be placed between rows inside an
+    /// `adw::PreferencesGroup` in exact visual and reading order.
+    pub fn list_row(&self) -> adw::PreferencesRow {
+        let row = adw::PreferencesRow::builder()
+            .activatable(false)
+            .selectable(false)
+            .focusable(false)
+            .visible(self.container.get_visible())
+            .child(&self.container)
+            .css_classes(["form-error-row"])
+            .build();
+        let row_ref = row.clone();
+        self.container.connect_visible_notify(move |c| {
+            row_ref.set_visible(c.get_visible());
+        });
+        row
+    }
+
     /// Returns true if the error is currently visible with the exact same message.
     pub fn is_showing(&self, message: &str) -> bool {
         self.container.is_visible() && self.label.label() == message
@@ -181,6 +200,101 @@ impl FormError {
     pub fn clear_on_changed(&self, editable: &impl IsA<gtk::Editable>) {
         let error = self.clone();
         editable.connect_changed(move |_| error.clear());
+    }
+}
+
+/// Persistent dismissible inline status banner for multi-part summaries and
+/// non-error form feedback that must not auto-dismiss.
+///
+/// Renders an informational icon, wrapping status text, and an explicit dismiss
+/// button, and announces updates politely via GTK 4.14 `Accessible::announce`.
+#[derive(Clone)]
+pub struct FormStatus {
+    container: gtk::Box,
+    label: gtk::Label,
+    dismiss_focus_fallback: Rc<RefCell<Option<gtk::Widget>>>,
+}
+
+impl Default for FormStatus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FormStatus {
+    /// Create a hidden inline status banner with a dismiss button.
+    pub fn new() -> Self {
+        let icon = gtk::Image::builder()
+            .icon_name("dialog-information-symbolic")
+            .valign(gtk::Align::Start)
+            .margin_top(2)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let label = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .hexpand(true)
+            .max_width_chars(48)
+            .css_classes(["caption"])
+            .build();
+        let dismiss =
+            icon_button_labeled("window-close-symbolic", "Dismiss", "Dismiss status message");
+        let container = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .visible(false)
+            .css_classes(["form-status"])
+            .build();
+        container.append(&icon);
+        container.append(&label);
+        container.append(&dismiss);
+        let status = Self {
+            container,
+            label,
+            dismiss_focus_fallback: Rc::new(RefCell::new(None)),
+        };
+        {
+            let status = status.clone();
+            dismiss.connect_clicked(move |_| {
+                let had_focus = has_focus_within(&status.container);
+                status.clear();
+                if had_focus && let Some(fallback) = status.dismiss_focus_fallback.borrow().as_ref()
+                {
+                    focus_widget(fallback);
+                }
+            });
+        }
+        status
+    }
+
+    /// Set a widget to receive keyboard focus if the banner is dismissed while focused.
+    pub fn set_dismiss_focus_fallback(&self, widget: &impl IsA<gtk::Widget>) {
+        *self.dismiss_focus_fallback.borrow_mut() = Some(widget.clone().upcast());
+    }
+
+    /// The inline status container to pack inside the form or preferences group.
+    pub fn widget(&self) -> &gtk::Box {
+        &self.container
+    }
+
+    /// Returns true if the banner is currently visible with the exact same message.
+    #[allow(dead_code)]
+    pub fn is_showing(&self, message: &str) -> bool {
+        self.container.is_visible() && self.label.label() == message
+    }
+
+    /// Show `message` persistently and announce it politely to assistive technologies.
+    pub fn set(&self, message: &str) {
+        self.label.set_label(message);
+        self.container.set_visible(true);
+        self.container
+            .announce(message, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
+    /// Hide the inline status banner and clear its text.
+    pub fn clear(&self) {
+        self.label.set_label("");
+        self.container.set_visible(false);
     }
 }
 
@@ -579,44 +693,31 @@ pub fn badge(b: &BlockStatus) -> (&'static str, &'static str) {
     }
 }
 
-pub fn set_accessible_name(widget: &impl IsA<gtk::Widget>, name: &str) {
-    widget
-        .upcast_ref::<gtk::Widget>()
-        .update_property(&[gtk::accessible::Property::Label(name)]);
-}
-
-#[allow(dead_code)]
-pub fn set_accessible_description(widget: &impl IsA<gtk::Widget>, description: &str) {
-    widget
-        .upcast_ref::<gtk::Widget>()
-        .update_property(&[gtk::accessible::Property::Description(description)]);
-}
-
-pub fn set_labelled_by(widget: &impl IsA<gtk::Widget>, labels: &[&impl IsA<gtk::Widget>]) {
-    let refs: Vec<&gtk::Accessible> = labels
-        .iter()
-        .map(|w| w.upcast_ref::<gtk::Widget>().upcast_ref())
-        .collect();
-    widget
-        .upcast_ref::<gtk::Widget>()
-        .update_relation(&[gtk::accessible::Relation::LabelledBy(&refs)]);
-}
-
-pub fn set_described_by(widget: &impl IsA<gtk::Widget>, descriptions: &[&impl IsA<gtk::Widget>]) {
-    let refs: Vec<&gtk::Accessible> = descriptions
-        .iter()
-        .map(|w| w.upcast_ref::<gtk::Widget>().upcast_ref())
-        .collect();
-    widget
-        .upcast_ref::<gtk::Widget>()
-        .update_relation(&[gtk::accessible::Relation::DescribedBy(&refs)]);
-}
-
 pub fn decorative_icon(icon_name: &str) -> gtk::Image {
     gtk::Image::builder()
         .icon_name(icon_name)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build()
+}
+
+pub fn decorative_image() -> gtk::Image {
+    gtk::Image::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build()
+}
+
+pub fn decorative_gicon(
+    icon: Option<&gtk::gio::Icon>,
+    fallback_icon_name: &str,
+    pixel_size: i32,
+) -> gtk::Image {
+    let img = match icon {
+        Some(icon) => gtk::Image::from_gicon(icon),
+        None => gtk::Image::from_icon_name(fallback_icon_name),
+    };
+    img.set_pixel_size(pixel_size);
+    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    img
 }
 
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -630,7 +731,7 @@ pub fn icon_button_labeled(icon: &str, tooltip: &str, accessible_name: &str) -> 
         .valign(gtk::Align::Center)
         .build();
     b.add_css_class("flat");
-    set_accessible_name(&b, accessible_name);
+    crate::a11y::set_label(&b, accessible_name);
     b
 }
 
@@ -642,6 +743,12 @@ pub fn text_button(label: &str, classes: &[&str]) -> gtk::Button {
     for c in classes {
         b.add_css_class(c);
     }
+    b
+}
+
+pub fn text_button_labeled(label: &str, classes: &[&str], accessible_name: &str) -> gtk::Button {
+    let b = text_button(label, classes);
+    crate::a11y::set_label(&b, accessible_name);
     b
 }
 
@@ -659,6 +766,7 @@ impl WrapToggleGroup {
             .child_spacing(6)
             .line_spacing(6)
             .align(0.5)
+            .accessible_role(gtk::AccessibleRole::Group)
             .build();
         let mut buttons = Vec::with_capacity(choices.len());
         let mut first: Option<gtk::ToggleButton> = None;

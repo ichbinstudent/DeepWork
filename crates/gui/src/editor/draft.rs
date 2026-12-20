@@ -218,6 +218,7 @@ impl BlockDraft {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn import_sites(&mut self, domains: Vec<String>) -> (usize, usize) {
         if !self.can_add_sites() {
             return (0, 0);
@@ -236,6 +237,47 @@ impl BlockDraft {
                 room -= 1;
                 added += 1;
             } else if overflow_seen.insert(domain) {
+                dropped += 1;
+            }
+        }
+        (added, dropped)
+    }
+
+    /// Import pre-deduplicated normalized domains (such as the output of
+    /// `lists::parse_domain_list`) without allocating an overflow `HashSet`
+    /// on the GTK main thread.
+    pub(super) fn import_unique_sites(&mut self, domains: Vec<String>) -> (usize, usize) {
+        if !self.can_add_sites() {
+            return (0, 0);
+        }
+        let mut room = MAX_WEBSITES.saturating_sub(self.config.websites.len());
+        if self.site_set.is_empty() {
+            let total = domains.len();
+            let to_add = total.min(room);
+            let dropped = total - to_add;
+            self.site_set.reserve(to_add);
+            self.config.websites.reserve(to_add);
+            for domain in domains.into_iter().take(to_add) {
+                self.site_set.insert(domain.clone());
+                self.config.websites.push(domain);
+            }
+            return (to_add, dropped);
+        }
+        let mut added = 0;
+        let mut dropped = 0;
+        let to_reserve = room.min(domains.len());
+        self.site_set.reserve(to_reserve);
+        self.config.websites.reserve(to_reserve);
+        for domain in domains {
+            if self.site_set.contains(&domain) {
+                continue;
+            }
+            if room > 0 {
+                self.site_set.insert(domain.clone());
+                self.config.websites.push(domain);
+                room -= 1;
+                added += 1;
+            } else {
                 dropped += 1;
             }
         }

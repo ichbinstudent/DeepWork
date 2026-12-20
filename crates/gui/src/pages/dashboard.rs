@@ -16,7 +16,7 @@ use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_lock_icon, dot, icon_button, icon_button_labeled, live_line,
     pill, plural, rebuild_listbox, row_key, set_control_name, set_row_key, short_duration,
-    text_button,
+    text_button, text_button_labeled,
 };
 use crate::widgets::ring::{Ring, RingColor, RingMode};
 use crate::window::Ctx;
@@ -109,7 +109,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         .label(live_line(b, deepwork_core::now()))
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["subtitle", "dimmed", "caption"])
+        .css_classes(["subtitle", "muted-text", "caption"])
         .build();
     let text_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -138,7 +138,11 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     actions.append(&pill(text, class));
 
     if b.paused {
-        let btn = text_button("End Break", &["flat"]);
+        let btn = text_button_labeled(
+            "End Break",
+            &["flat"],
+            &format!("End break for {}", b.config.name),
+        );
         set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |b| {
@@ -200,7 +204,11 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         );
         let claimable = b.config.lock == LockKind::Cooldown && b.cooldown_claim_until > now;
         if unlockable && claimable {
-            let btn = text_button("Confirm Unlock", &["flat", "error"]);
+            let btn = text_button_labeled(
+                "Confirm Unlock",
+                &["flat", "error"],
+                &format!("Confirm unlock for {}", b.config.name),
+            );
             set_control_name(&btn, "unlock");
             let (ctx, id) = (ctx.clone(), b.id.clone());
             btn.connect_clicked(move |_| {
@@ -233,7 +241,12 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
             actions.append(&btn);
         }
     } else {
-        let stop = text_button(if in_grace { "Undo" } else { "Stop" }, &["flat", "error"]);
+        let (label, accessible) = if in_grace {
+            ("Undo", format!("Undo {}", b.config.name))
+        } else {
+            ("Stop", format!("Stop {}", b.config.name))
+        };
+        let stop = text_button_labeled(label, &["flat", "error"], &accessible);
         set_control_name(&stop, "stop");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         stop.connect_clicked(move |_| {
@@ -275,7 +288,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> adw::ActionRow {
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
-    let start = text_button("Start", &[]);
+    let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
     set_control_name(&start, "start");
     {
         let (ctx, b) = (ctx.clone(), b.clone());
@@ -592,29 +605,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                                             .map(|list| list.iter().cloned().collect())
                                             .collect();
                                     let allowed_site_count =
-                                        (!allow_site_lists.is_empty()).then(|| {
-                                            let candidates: std::collections::BTreeSet<&str> =
-                                                allow_site_lists
-                                                    .iter()
-                                                    .flat_map(|s| s.iter().map(String::as_str))
-                                                    .collect();
-                                            candidates
-                                                .into_iter()
-                                                .filter(|site| {
-                                                    !sites.iter().any(|d| {
-                                                        deepwork_core::model::domain_matches(
-                                                            site, d,
-                                                        )
-                                                    }) && allow_site_lists.iter().all(|allow| {
-                                                        allow.iter().any(|a| {
-                                                            deepwork_core::model::domain_matches(
-                                                                site, a,
-                                                            )
-                                                        })
-                                                    })
-                                                })
-                                                .count()
-                                        });
+                                        count_allowed_sites(&sites, &allow_site_lists);
                                     let apps: std::collections::BTreeSet<String> = enforcing
                                         .iter()
                                         .flat_map(|b| b.config.effective_apps())
@@ -743,6 +734,29 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     ctx.store.subscribe_ui(update);
 
     crate::pages::page_shell(&content, &header).upcast()
+}
+
+/// Count candidate allowed websites permitted by every active allowlist and not
+/// denied by any active blocklist.
+fn count_allowed_sites(
+    sites: &std::collections::BTreeSet<String>,
+    allow_site_lists: &[std::collections::BTreeSet<String>],
+) -> Option<usize> {
+    (!allow_site_lists.is_empty()).then(|| {
+        let candidates: std::collections::BTreeSet<&str> = allow_site_lists
+            .iter()
+            .flat_map(|s| s.iter().map(String::as_str))
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|site| {
+                !deepwork_core::model::domain_matches_set(site, sites)
+                    && allow_site_lists
+                        .iter()
+                        .all(|allow| deepwork_core::model::domain_matches_set(site, allow))
+            })
+            .count()
+    })
 }
 
 #[cfg(test)]

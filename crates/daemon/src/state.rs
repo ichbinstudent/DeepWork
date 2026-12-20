@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_WARNING_MINUTES,
-    STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES, WebsiteMode, hash_password,
-    pin_zone, random_text, schedule_minutes, settings_weakening, system_zone, today_key,
-    today_key_in, validate_config_at, validate_settings, verify_password, weakening_reasons,
-    zones_differ,
+    EXIT_COOLDOWN_SECONDS, HARDCORE_BREAK, HARDCORE_LIST, LockKind, MAX_HARDCORE_SECONDS,
+    MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, TimeZone, UnlockScope, WEEK_MINUTES,
+    WebsiteMode, domain_matches_set, fixed_zone, hash_password, pin_zone, random_text,
+    schedule_minutes, settings_weakening, system_zone, today_key, today_key_in, utc_offset,
+    validate_config_at, validate_settings, verify_password, weakening_reasons, zones_differ,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -45,6 +45,31 @@ const UNLOCK_GRACE: f64 = 15.0 * 60.0;
 const FREE_GUESSES: u32 = 5;
 const FIRST_GUESS_WAIT: f64 = 5.0;
 const MAX_GUESS_WAIT: f64 = 300.0;
+/// Cumulative or single-step wall-vs-monotonic skew (seconds) that triggers
+/// timer compensation.
+const CLOCK_SKEW_THRESHOLD: f64 = 3.0;
+/// Maximum normal NTP slew rate (500 ppm) tolerated without accumulating skew.
+const NTP_SLEW_RATE: f64 = 0.0005;
+/// Upper bound (seconds) on per-step drift tolerance so long sleeps cannot hide
+/// a deliberate multi-second clock jump.
+const MAX_STEP_DRIFT_TOLERANCE: f64 = 1.5;
+
+fn accumulate_skew(skew_acc: f64, wall_dt: f64, mono_dt: f64) -> f64 {
+    let mono_dt = mono_dt.max(0.0);
+    let step_skew = wall_dt - mono_dt;
+    let tol = (mono_dt * NTP_SLEW_RATE).min(MAX_STEP_DRIFT_TOLERANCE);
+    if step_skew.abs() <= tol {
+        let bleed = tol.max(0.001);
+        if skew_acc.abs() <= bleed {
+            0.0
+        } else {
+            skew_acc - skew_acc.signum() * bleed
+        }
+    } else {
+        skew_acc + step_skew
+    }
+}
+
 /// Minimum human typing speed assumed for random-text unlocks (110 ms/char)
 /// with a short floor so instant pastes or scripts are always rejected.
 const RANDOM_SECONDS_PER_CHAR: f64 = 0.11;
@@ -103,6 +128,32 @@ fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
 /// formats (tested with the files in `tests/data`).
 pub const STATE_FORMAT: u32 = 1;
 
+/// Serializable representation of the system time zone for persistence across
+/// daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedZone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iana: Option<String>,
+    #[serde(default)]
+    pub offset_secs: i32,
+}
+
+impl PersistedZone {
+    pub fn from_zone(zone: &TimeZone, now: f64) -> Self {
+        Self {
+            iana: zone.iana_name().map(str::to_string),
+            offset_secs: utc_offset(zone, now),
+        }
+    }
+
+    pub fn to_zone(&self) -> TimeZone {
+        self.iana
+            .as_deref()
+            .and_then(|name| TimeZone::get(name).ok())
+            .unwrap_or_else(|| fixed_zone(self.offset_secs))
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Persisted {
@@ -122,6 +173,18 @@ pub struct Persisted {
     /// locked (see [`Plan::priority`]).
     pub lock_order: BTreeMap<String, u64>,
     pub next_lock_order: u64,
+    /// Last synced wall-clock timestamp (Unix seconds) for cross-restart skew detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wall: Option<f64>,
+    /// Last synced boot-time monotonic seconds for same-boot cross-restart skew detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mono: Option<f64>,
+    /// Boot id when `last_wall` / `last_mono` were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_boot_id: Option<String>,
+    /// Last observed system time zone for cross-restart zone-change detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_zone: Option<PersistedZone>,
     /// Block id -> wrong passwords in a row, and when the next guess may come.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guesses: BTreeMap<String, (u32, f64)>,
@@ -204,6 +267,16 @@ pub struct Daemon {
     plan_generation: u64,
     /// The time zone of the last tick; schedules follow the system's.
     zone: Option<TimeZone>,
+    /// Last synced wall-clock timestamp (shared by ticks and IPC requests).
+    last_wall: Option<f64>,
+    /// Last synced monotonic clock timestamp (shared by ticks and IPC requests).
+    last_mono: Option<f64>,
+    /// Monotonic timestamp of the last `tick_clock` call (used for focus stats).
+    last_tick_mono: Option<f64>,
+    /// Accumulated `(wall_dt - mono_dt)` skew not yet compensated.
+    skew_acc: f64,
+    /// Whether a clock jump was compensated since the last `tick_clock` call.
+    clock_jumped_since_tick: bool,
     /// Reported by the enforcer after each tick.
     pub net: NetStatus,
     pub hardcore: HardcoreStatus,
@@ -290,6 +363,14 @@ impl Daemon {
                 )
             })
             .collect();
+        let same_boot = !boot_id.is_empty() && p.last_boot_id.as_deref() == Some(boot_id.as_str());
+        let last_wall = p.last_wall.filter(|t| t.is_finite() && *t > 0.0);
+        let last_mono = if same_boot && crate::STEADY_IS_BOOT_TIME {
+            p.last_mono.filter(|t| t.is_finite() && *t >= 0.0)
+        } else {
+            None
+        };
+        let zone = p.last_zone.as_ref().map(PersistedZone::to_zone);
         Self {
             p,
             boot_id,
@@ -312,7 +393,12 @@ impl Daemon {
             cached_plan: None,
             plan_dirty: true,
             plan_generation: 0,
-            zone: None,
+            zone,
+            last_wall,
+            last_mono,
+            last_tick_mono: None,
+            skew_acc: 0.0,
+            clock_jumped_since_tick: false,
             net: NetStatus::default(),
             hardcore: HardcoreStatus::default(),
             caps,
@@ -372,8 +458,72 @@ impl Daemon {
 
     // ------------------------------------------------------------------ tick
 
+    /// Whether [`Self::sync_clock_and_zone`] would need to mutate clock state
+    /// (initialize baselines, handle a counter reset/backward jump, or apply
+    /// cumulative skew compensation).
+    pub fn needs_clock_sync(&self, wall: f64, mono: f64) -> bool {
+        match (self.last_wall, self.last_mono) {
+            (Some(prev_wall), Some(prev_mono)) if mono >= prev_mono => {
+                let next_skew = accumulate_skew(self.skew_acc, wall - prev_wall, mono - prev_mono);
+                next_skew.abs() >= CLOCK_SKEW_THRESHOLD
+            }
+            _ => true,
+        }
+    }
+
+    /// Synchronize wall/monotonic clock baselines and system time zone.
+    /// Shared by startup reconciliation, the tick loop, and IPC requests.
+    pub fn sync_clock_and_zone(&mut self, wall: f64, mono: f64, zone: TimeZone) {
+        let prev_zone = self.zone.clone().unwrap_or_else(|| zone.clone());
+        let jumped = match (self.last_wall, self.last_mono) {
+            (Some(prev_wall), Some(prev_mono)) if mono >= prev_mono => {
+                pin_zone(prev_zone);
+                self.adjust_for_clock_jump(wall, wall - prev_wall, mono - prev_mono)
+            }
+            (Some(prev_wall), _) => {
+                // Cross-restart without a usable monotonic delta (different boot,
+                // counter reset, or platform without a boot-time counter). A
+                // backward wall-clock jump is still unambiguously clock tampering.
+                if wall < prev_wall - CLOCK_SKEW_THRESHOLD {
+                    pin_zone(prev_zone);
+                    self.skew_acc = 0.0;
+                    self.adjust_for_clock_jump(wall, wall - prev_wall, 0.0)
+                } else {
+                    false
+                }
+            }
+            (None, _) => false,
+        };
+        if jumped {
+            self.clock_jumped_since_tick = true;
+        }
+        self.last_wall = Some(wall);
+        self.last_mono = Some(mono);
+        self.p.last_wall = Some(wall);
+        self.p.last_mono = crate::STEADY_IS_BOOT_TIME.then_some(mono);
+        self.p.last_boot_id = (!self.boot_id.is_empty()).then(|| self.boot_id.clone());
+        self.follow_zone_with(zone, wall);
+    }
+
+    /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines.
+    pub fn tick_clock(&mut self, wall: f64, mono: f64) -> Arc<Plan> {
+        let stats_mono_dt = self
+            .last_tick_mono
+            .map(|prev| (mono - prev).max(0.0))
+            .unwrap_or(0.0);
+        self.last_tick_mono = Some(mono);
+        self.sync_clock_and_zone(wall, mono, system_zone());
+        let clock_jumped = std::mem::take(&mut self.clock_jumped_since_tick);
+        self.advance_blocks(wall);
+        let plan = self.build_plan(wall);
+        self.emit_warnings(wall, clock_jumped);
+        self.update_stats(wall, stats_mono_dt, plan.frozen);
+        plan
+    }
+
     /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
     /// the last tick according to the wall clock and the monotonic clock.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
         let clock_jumped = self.adjust_for_clock_jump(now, wall_dt, mono_dt);
         self.follow_zone(now);
@@ -385,22 +535,27 @@ impl Daemon {
     }
 
     fn adjust_for_clock_jump(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> bool {
-        // Clock tamper protection: if the wall clock jumped, shift every
-        // timer so the remaining durations stay the same.
-        let skew = wall_dt - mono_dt;
-        if skew.abs() > 30.0 {
+        // Clock tamper protection: accumulate wall-vs-monotonic skew across
+        // ticks and shift every active timer once cumulative skew crosses the
+        // threshold so remaining durations stay intact.
+        self.skew_acc = accumulate_skew(self.skew_acc, wall_dt, mono_dt);
+        if self.skew_acc.abs() >= CLOCK_SKEW_THRESHOLD {
+            let skew = self.skew_acc;
+            self.skew_acc = 0.0;
+            let real_now = now - skew;
             let shift = |t: &mut f64| {
-                if *t > now - skew {
+                if *t > real_now {
                     *t += skew;
                 }
             };
-            let prev = now - wall_dt;
+            let old_key = today_key(real_now);
+            let new_key = today_key(now);
             for b in &mut self.p.blocks {
                 // Schedules follow the wall clock, so a jump forward could
                 // skip the rest of a scheduled window. Keep it running for
                 // the time it had left by turning it into a session.
                 let window = if skew > 0.0 {
-                    b.sched_window(prev)
+                    b.sched_window(real_now)
                 } else {
                     None
                 };
@@ -420,7 +575,6 @@ impl Daemon {
                 shift(&mut b.rt.exit_cooldown_until);
                 shift(&mut b.config.protect_until);
                 if let Some((start, end)) = window {
-                    let real_now = prev + mono_dt;
                     let remaining = end - real_now;
                     if remaining > 0.0 {
                         if !b.session_active(now) {
@@ -428,6 +582,30 @@ impl Daemon {
                         }
                         b.rt.session_until = b.rt.session_until.max(now + remaining);
                     }
+                }
+                if old_key != new_key
+                    && let Some(&old_used) = b.rt.allowance_used.get(&old_key)
+                    && old_used > 0.0
+                {
+                    let entry = b.rt.allowance_used.entry(new_key.clone()).or_default();
+                    if old_used > *entry {
+                        *entry = old_used;
+                    }
+                }
+            }
+            for (_, next) in self.p.guesses.values_mut() {
+                shift(next);
+            }
+            for (_, next) in self.random_backoff.values_mut() {
+                shift(next);
+            }
+            for c in self.challenges.values_mut() {
+                c.issued_at += skew;
+                c.expires_at += skew;
+            }
+            for recent in self.challenge_requests.values_mut() {
+                for ts in recent.iter_mut() {
+                    *ts += skew;
                 }
             }
             shift(&mut self.p.frozen_until);
@@ -725,11 +903,11 @@ impl Daemon {
             plan.allowed_priority = candidates
                 .into_iter()
                 .filter(|site| {
-                    !set_matches_domain(&plan.domains, site)
+                    !domain_matches_set(site, &plan.domains)
                         && plan
                             .allow_domains
                             .iter()
-                            .all(|allow| set_matches_domain(allow, site))
+                            .all(|allow| domain_matches_set(site, allow))
                 })
                 .collect();
             if !self.p.lock_order.is_empty() {
@@ -1032,6 +1210,10 @@ impl Daemon {
 
     pub fn follow_zone_with(&mut self, zone: TimeZone, now: f64) {
         pin_zone(zone.clone());
+        let persisted = PersistedZone::from_zone(&zone, now);
+        if self.p.last_zone.as_ref() != Some(&persisted) {
+            self.p.last_zone = Some(persisted);
+        }
         if let Some(old) = self.zone.replace(zone.clone())
             && zones_differ(&old, &zone, now)
         {
@@ -1320,6 +1502,17 @@ impl Daemon {
         now: f64,
     ) -> Vec<u8> {
         self.follow_zone(now);
+        self.handle_prehashed_to_wire_synced(req, password_hash, now)
+    }
+
+    /// Same as [`Self::handle_prehashed_to_wire`], assuming the caller already
+    /// ran [`Self::sync_clock_and_zone`] for `now`.
+    pub(crate) fn handle_prehashed_to_wire_synced(
+        &mut self,
+        req: Request,
+        password_hash: Option<String>,
+        now: f64,
+    ) -> Vec<u8> {
         let mutating = !matches!(
             req,
             Request::Ping | Request::Status { .. } | Request::Events { .. } | Request::Stats { .. }
@@ -1573,6 +1766,16 @@ impl Daemon {
         Ok(id)
     }
 
+    fn check_not_frozen(&self, now: f64) -> R<()> {
+        if self.p.frozen_until > now {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Blocks can't be changed during a freeze",
+            ));
+        }
+        Ok(())
+    }
+
     fn update(
         &mut self,
         id: &str,
@@ -1580,6 +1783,7 @@ impl Daemon {
         password_hash: Option<String>,
         now: f64,
     ) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let new = validate_config_at(config, now).map_err(|e| e.0)?;
         self.check_total_websites(Some(id), new.websites.len() + new.website_exceptions.len())?;
@@ -1769,6 +1973,7 @@ impl Daemon {
     }
 
     fn delete(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.settings_locked(now, &boot) {
@@ -1839,6 +2044,7 @@ impl Daemon {
     }
 
     fn stop(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if b.session_locked(now, &boot) {
@@ -1912,6 +2118,7 @@ impl Daemon {
     }
 
     fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked_for(scope, now, &boot) {
@@ -2018,6 +2225,21 @@ impl Daemon {
         now: f64,
     ) -> UnlockStep {
         self.follow_zone(now);
+        self.begin_unlock_synced(id, response, scope, now)
+    }
+
+    /// Same as [`Self::begin_unlock`], assuming the caller already ran
+    /// [`Self::sync_clock_and_zone`] for `now`.
+    pub(crate) fn begin_unlock_synced(
+        &mut self,
+        id: &str,
+        response: &str,
+        scope: UnlockScope,
+        now: f64,
+    ) -> UnlockStep {
+        if let Err(e) = self.check_not_frozen(now) {
+            return UnlockStep::Done(wrap::<()>(Err(e)));
+        }
         let boot = self.boot_id.clone();
         let challenge = self.challenges.get(id).cloned();
         let b = match self.block_mut(id) {
@@ -2186,6 +2408,7 @@ impl Daemon {
     }
 
     fn request_cooldown_unlock(&mut self, id: &str, now: f64) -> R<f64> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked(now, &boot) {
@@ -2225,8 +2448,21 @@ impl Daemon {
         scope: UnlockScope,
         now: f64,
     ) -> Response {
-        self.verifying.remove(id);
         self.follow_zone(now);
+        self.finish_password_unlock_synced(id, expected_hash, matched, scope, now)
+    }
+
+    /// Same as [`Self::finish_password_unlock`], assuming the caller already
+    /// ran [`Self::sync_clock_and_zone`] for `now`.
+    pub(crate) fn finish_password_unlock_synced(
+        &mut self,
+        id: &str,
+        expected_hash: &str,
+        matched: bool,
+        scope: UnlockScope,
+        now: f64,
+    ) -> Response {
+        self.verifying.remove(id);
         let res = self.apply_password_unlock(id, expected_hash, matched, scope, now);
         if res.is_ok() {
             self.dirty = true;
@@ -2247,6 +2483,7 @@ impl Daemon {
         scope: UnlockScope,
         now: f64,
     ) -> R<()> {
+        self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
         let b = self.block_mut(id)?;
         if !b.locked_for(scope, now, &boot) {
@@ -2295,6 +2532,7 @@ impl Daemon {
     }
 
     fn take_break(&mut self, id: &str, minutes: u32, now: f64) -> R<f64> {
+        self.check_not_frozen(now)?;
         let b = self.block_mut(id)?;
         if b.config.allowance_minutes == 0 {
             return Err("This block has no break allowance".into());
@@ -2433,37 +2671,35 @@ fn break_resume_time(b: &Block, now: f64) -> Option<f64> {
     }
 }
 
-/// Whether `set` contains `domain` or any parent domain of `domain`.
-fn set_matches_domain(set: &BTreeSet<String>, domain: &str) -> bool {
-    let mut s = domain;
-    loop {
-        if set.contains(s) {
-            return true;
-        }
-        match s.find('.') {
-            Some(i) => s = &s[i + 1..],
-            None => return false,
-        }
-    }
-}
-
 /// Iterate a block's effective denied websites without allocating an
-/// intermediate `BTreeSet<String>` in the common case (no exceptions).
+/// intermediate `BTreeSet<String>`.
 fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
-    if cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty() {
-        for w in cfg.effective_websites() {
-            f(w.as_str());
-        }
-        return;
-    }
+    let exceptions: Option<HashSet<&str>> = (cfg.website_mode == WebsiteMode::Block
+        && !cfg.website_exceptions.is_empty())
+    .then(|| cfg.website_exceptions.iter().map(String::as_str).collect());
+    let excluded = |w: &str| {
+        exceptions
+            .as_ref()
+            .is_some_and(|ex| domain_matches_set(w, ex))
+    };
     if cfg.website_mode == WebsiteMode::Block {
         for w in &cfg.websites {
-            f(w.as_str());
+            if !excluded(w.as_str()) {
+                f(w.as_str());
+            }
         }
     }
     for l in cfg.effective_lists() {
-        for &w in l.websites {
-            f(w);
+        if cfg.lock == LockKind::Hardcore && l.id == HARDCORE_LIST {
+            for &w in l.websites {
+                f(w);
+            }
+        } else {
+            for &w in l.websites {
+                if !excluded(w) {
+                    f(w);
+                }
+            }
         }
     }
 }

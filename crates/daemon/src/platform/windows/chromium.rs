@@ -197,7 +197,13 @@ impl RegistryPolicies {
                 };
                 desired.insert(name.clone(), target);
             }
-            if cache.written.get(path) == Some(&desired) {
+            if cache.written.get(path) == Some(&desired)
+                && Key::open(self.hive.hkey(), path, false).is_some_and(|key| {
+                    desired
+                        .iter()
+                        .all(|(name, target)| key.matches_written(name, target))
+                })
+            {
                 continue;
             }
             let key = Key::create(self.hive.hkey(), path)?;
@@ -226,7 +232,8 @@ impl RegistryPolicies {
                 any_changed = true;
             }
             for (name, target) in desired {
-                if prev.get(&name) == Some(&target) {
+                if key.matches_written(&name, &target) {
+                    prev.insert(name, target);
                     continue;
                 }
                 match &target {
@@ -496,6 +503,16 @@ impl Key {
             }
         }
         Some(out)
+    }
+
+    fn matches_written(&self, name: &str, target: &WrittenValue) -> bool {
+        match target {
+            WrittenValue::Sz(s) => matches!(self.get(name), Some(Saved::Sz(ref cur)) if cur == s),
+            WrittenValue::Dword(d) => {
+                matches!(self.get(name), Some(Saved::Dword(cur)) if cur == *d)
+            }
+            WrittenValue::List(l) => self.read_list(name).as_deref() == Some(l.as_slice()),
+        }
     }
 
     fn write_list(&self, name: &str, items: &[String]) -> io::Result<()> {

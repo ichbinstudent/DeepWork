@@ -12,14 +12,7 @@
   min-height: 12px;
   border-radius: 999px;
 }
-.dot.blue { background: var(--blue-3); }
-.dot.teal { background: #2190a4; }
-.dot.green { background: var(--green-4); }
-.dot.yellow { background: var(--yellow-4); }
-.dot.orange { background: var(--orange-3); }
-.dot.red { background: var(--red-3); }
-.dot.pink { background: #e64b9d; }
-.dot.purple { background: var(--purple-3); }
+/* Theme-aware .dot.<color> fills are loaded dynamically from theme::dot_stylesheet. */
 
 .color-choice {
   padding: 4px;
@@ -169,5 +162,17 @@
   color: var(--error-color);
   margin-top: 6px;
   margin-bottom: 2px;
+}
+
+.form-error-row {
+  padding: 4px 12px 6px 12px;
+}
+
+.form-status {
+  margin-top: 6px;
+  margin-bottom: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
 }
 
