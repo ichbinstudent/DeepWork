@@ -159,10 +159,13 @@ pub(super) struct BlockStatusWire<'a> {
     on_break: bool,
     paused: bool,
     session_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_end: Option<f64>,
     pause_until: f64,
     break_cooldown_until: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pomodoro: Option<(bool, f64)>,
     allowance_left: f64,
     #[serde(skip_serializing_if = "is_zero")]
@@ -171,6 +174,7 @@ pub(super) struct BlockStatusWire<'a> {
     usage_metering: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     usage_exhausted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lock_reason: Option<LockKind>,
     protected: bool,
     effective_website_count: usize,

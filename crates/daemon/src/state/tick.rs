@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, MAX_WARNING_MINUTES, current_zone,
-    minute_of_week_in, system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
+    current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
+use crate::platform::WindowClose;
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
-use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text};
+use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
     /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines.
@@ -54,18 +55,29 @@ impl Daemon {
     fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
         let boot = &self.boot_id;
         let cutoff = today_key(now - 8.0 * DAY);
+        let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
         for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
-            let (rt_dirty, plan_dirty) =
-                expire_block_timers(b, window.is_some(), now, boot, &cutoff);
+            let (rt_dirty, plan_dirty) = expire_block_timers(
+                b,
+                window.is_some(),
+                now,
+                boot,
+                &cutoff,
+                &mut self.announced_cooldowns,
+                &mut cooldown_events,
+            );
             if rt_dirty {
                 self.runtime_dirty = true;
             }
             if plan_dirty {
                 self.plan_dirty = true;
             }
+        }
+        for (kind, title, body) in cooldown_events {
+            self.push_event(now, kind, title, body);
         }
     }
 
@@ -107,6 +119,17 @@ impl Daemon {
             let title = format!("{} is blocked", ev.host);
             let body = format_site_block_body(ev.meta.as_ref(), now);
             self.push_event(now, "site_blocked", title, body);
+        }
+    }
+
+    pub fn record_window_closes(&mut self, now: f64, closes: Vec<WindowClose>) {
+        for ev in closes {
+            self.push_event(
+                now,
+                "window_blocked",
+                format!("Closed “{}”", ev.title),
+                format!("Matched “{}” in “{}”", ev.rule, ev.block),
+            );
         }
     }
 
@@ -247,6 +270,8 @@ fn expire_block_timers(
     now: f64,
     boot: &str,
     cutoff: &str,
+    announced_cooldowns: &mut HashMap<String, i64>,
+    cooldown_events: &mut Vec<(&'static str, String, String)>,
 ) -> (bool, bool) {
     let mut runtime_dirty = false;
     let mut plan_dirty = false;
@@ -254,12 +279,44 @@ fn expire_block_timers(
         b.rt.undo_grace_until = 0.0;
         runtime_dirty = true;
     }
-    if b.rt.cooldown_unlock_at != 0.0
-        && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
-            || !b.locked_for_window(now, boot, in_window))
-    {
-        b.rt.cooldown_unlock_at = 0.0;
-        runtime_dirty = true;
+    if b.rt.cooldown_unlock_at != 0.0 {
+        let still_locked = b.locked_for_window(now, boot, in_window);
+        if !still_locked || b.config.lock != LockKind::Cooldown {
+            b.rt.cooldown_unlock_at = 0.0;
+            announced_cooldowns.remove(&b.id);
+            runtime_dirty = true;
+        } else if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
+            b.rt.cooldown_unlock_at = 0.0;
+            announced_cooldowns.remove(&b.id);
+            runtime_dirty = true;
+            cooldown_events.push((
+                "cooldown_expired",
+                format!("{} unlock window expired", b.config.name),
+                "The 5-minute claim window ended and the block stayed locked.".into(),
+            ));
+        } else if now >= b.rt.cooldown_unlock_at {
+            let unlock_key = b.rt.cooldown_unlock_at.round() as i64;
+            if announced_cooldowns.get(&b.id) != Some(&unlock_key) {
+                announced_cooldowns.insert(b.id.clone(), unlock_key);
+                let claim_end = b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
+                let rem = seconds_text(claim_end - now);
+                let at = format_time(claim_end);
+                let body = if at.is_empty() {
+                    format!("The claim window is open for {rem}. Open Focus to confirm unlock.")
+                } else {
+                    format!(
+                        "The claim window is open for {rem} (until {at}). Open Focus to confirm unlock."
+                    )
+                };
+                cooldown_events.push((
+                    "cooldown_ready",
+                    format!("{} is ready to unlock", b.config.name),
+                    body,
+                ));
+            }
+        }
+    } else {
+        announced_cooldowns.remove(&b.id);
     }
     if b.rt.session_unlocked_until != 0.0 && (b.rt.session_unlocked_until <= now || !in_window) {
         b.rt.session_unlocked_until = 0.0;

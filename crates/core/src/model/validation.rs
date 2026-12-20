@@ -2,7 +2,9 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hash};
 
-use super::block::{AppMode, BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES};
+use super::block::{
+    AppMode, BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES, MAX_WINDOW_TITLES,
+};
 use super::lock::{
     LockKind, MAX_COOLDOWN_MINUTES, MAX_PROTECT_DAYS, MAX_PROTECT_SECONDS, MAX_RANDOM_LENGTH,
     MIN_COOLDOWN_MINUTES, MIN_RANDOM_LENGTH,
@@ -809,6 +811,91 @@ pub fn normalize_app_rule(raw: &str, mode: AppMode) -> Result<String, Validation
     Ok(s.to_string())
 }
 
+/// Minimum number of non-wildcard, non-whitespace characters required in a
+/// window-title pattern so bare wildcards or overly short patterns cannot
+/// lock out the desktop.
+pub const MIN_WINDOW_TITLE_LEN: usize = 3;
+
+/// Maximum character length of a single window-title pattern.
+pub const MAX_WINDOW_TITLE_CHARS: usize = 256;
+
+/// Normalize and validate a wildcard window-title pattern.
+///
+/// Trims surrounding whitespace, collapses consecutive `*` wildcards, rejects
+/// control characters (`\0`, `\n`, `\r`), and requires at least
+/// [`MIN_WINDOW_TITLE_LEN`] non-wildcard, non-whitespace characters.
+pub fn normalize_window_title(raw: &str) -> Result<String, ValidationError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return invalid("Window title pattern cannot be empty");
+    }
+    if s.chars().count() > MAX_WINDOW_TITLE_CHARS {
+        return invalid(format!(
+            "Window title pattern can be at most {MAX_WINDOW_TITLE_CHARS} characters"
+        ));
+    }
+    if s.contains(['\0', '\n', '\r']) {
+        return invalid("Window title pattern cannot contain control or newline characters");
+    }
+    let mut normalized = String::with_capacity(s.len());
+    let mut prev_star = false;
+    let mut literal_chars = 0usize;
+    for ch in s.chars() {
+        if ch == '*' {
+            if !prev_star {
+                normalized.push('*');
+                prev_star = true;
+            }
+        } else {
+            prev_star = false;
+            if !ch.is_whitespace() {
+                literal_chars += 1;
+            }
+            normalized.push(ch);
+        }
+    }
+    if literal_chars < MIN_WINDOW_TITLE_LEN {
+        return invalid(format!(
+            "“{s}”: a window title pattern needs at least {MIN_WINDOW_TITLE_LEN} non-wildcard characters"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Case-insensitive wildcard matching for window titles (`*` matches zero or
+/// more characters).
+pub fn window_title_matches(title: &str, pattern: &str) -> bool {
+    if title.is_empty() || pattern.is_empty() {
+        return false;
+    }
+    let text: Vec<char> = title.to_lowercase().chars().collect();
+    let pat: Vec<char> = pattern.to_lowercase().chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            ti += 1;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 /// Validate and normalize a config coming from a client.
 pub fn validate_config(c: BlockConfig) -> Result<BlockConfig, ValidationError> {
     validate_config_at(c, crate::now())
@@ -853,6 +940,16 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
         .into_iter()
         .filter(|a| seen.insert(a.to_lowercase()))
         .collect();
+    let mut seen = BTreeSet::new();
+    c.window_titles = c
+        .window_titles
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| normalize_window_title(t))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|t| seen.insert(t.to_lowercase()))
+        .collect();
     if c.websites.len() > MAX_WEBSITES {
         return invalid(format!(
             "A block can hold at most {MAX_WEBSITES} websites (this one has {})",
@@ -869,6 +966,12 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
         return invalid(format!(
             "A block can hold at most {MAX_APPS} apps (this one has {})",
             c.apps.len()
+        ));
+    }
+    if c.window_titles.len() > MAX_WINDOW_TITLES {
+        return invalid(format!(
+            "A block can hold at most {MAX_WINDOW_TITLES} window titles (this one has {})",
+            c.window_titles.len()
         ));
     }
     let mut seen = BTreeSet::new();
@@ -966,6 +1069,14 @@ pub fn weakening_reasons(
             }
         }
         _ => reasons.push("switch between blocking and allowing applications"),
+    }
+    let new_titles: BTreeSet<_> = new.window_titles.iter().map(|t| t.to_lowercase()).collect();
+    if old
+        .window_titles
+        .iter()
+        .any(|t| !new_titles.contains(&t.to_lowercase()))
+    {
+        reasons.push("remove window titles");
     }
     if old.schedule_enabled {
         if !new.schedule_enabled {

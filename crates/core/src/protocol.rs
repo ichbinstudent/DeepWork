@@ -368,6 +368,9 @@ pub struct Capabilities {
     /// Tell apps apart from the rest of the system, so a block can close
     /// every app except some ([`crate::model::AppMode::Allow`]).
     pub app_allowlist: bool,
+    /// Politely close visible windows whose title matches wildcard patterns
+    /// (supported on Windows and Linux X11).
+    pub window_titles: bool,
     /// Block encrypted DNS servers.
     pub encrypted_dns: bool,
     /// Check the site name of every web connection.
@@ -399,6 +402,7 @@ impl Capabilities {
             firefox_policies: true,
             apps: true,
             app_allowlist: true,
+            window_titles: true,
             encrypted_dns: true,
             https_filter: true,
             tunnels: true,

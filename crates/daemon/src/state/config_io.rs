@@ -179,12 +179,14 @@ impl Daemon {
             let old_website_mode = staged_blocks[idx].config.website_mode;
             let old_app_mode = staged_blocks[idx].config.app_mode;
             let old_usage_limit_enabled = staged_blocks[idx].config.usage_limit_enabled;
+            let old_window_titles = staged_blocks[idx].config.window_titles.as_slice();
             self.check_supported(
                 &new_cfg,
                 Some(old_lock),
                 Some(old_website_mode),
                 Some(old_app_mode),
                 Some(old_usage_limit_enabled),
+                Some(old_window_titles),
             )?;
 
             if *staged_blocks[idx].config == new_cfg {
@@ -220,7 +222,7 @@ impl Daemon {
             b.config = Arc::new(new_cfg);
             report.blocks_updated += 1;
         } else {
-            self.check_supported(&new_cfg, None, None, None, None)?;
+            self.check_supported(&new_cfg, None, None, None, None, None)?;
             let mut b = Block::new(new_cfg);
             if b.config.protect_until > now {
                 b.rt.protect_boot_id = self.boot_id.clone();

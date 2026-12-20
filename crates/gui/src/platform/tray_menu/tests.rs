@@ -402,6 +402,7 @@ fn freeze_item_omitted_when_unsupported_on_windows() {
         firefox_policies: true,
         apps: true,
         app_allowlist: true,
+        window_titles: true,
         encrypted_dns: false,
         https_filter: false,
         tunnels: false,

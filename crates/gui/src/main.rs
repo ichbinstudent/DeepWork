@@ -78,6 +78,8 @@ fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
         | "usage_limit_reached"
         | "break_started"
         | "break_ended"
+        | "cooldown_ready"
+        | "cooldown_expired"
         | "frozen"
         | "thawed"
         | "clock" => Some(NotificationUrgency::Info),
@@ -101,7 +103,7 @@ fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
 
 fn notification_default_action(kind: &str) -> &'static str {
     match kind {
-        "site_blocked" => "app.open-focus",
+        "site_blocked" | "cooldown_ready" | "cooldown_expired" => "app.open-focus",
         _ => "app.show",
     }
 }

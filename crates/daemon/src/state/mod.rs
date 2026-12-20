@@ -152,6 +152,8 @@ pub struct Plan {
     pub meter_apps: MeterAppRules,
     /// Usage-limited block website rules to observe via the transparent proxy.
     pub meter_websites: HashMap<String, WebRules>,
+    /// Active `(pattern, block_name)` window-title rules to enforce.
+    pub window_titles: Vec<(String, String)>,
     pub frozen: bool,
     /// Block encrypted DNS servers (only while websites are blocked).
     pub block_doh: bool,
@@ -194,6 +196,8 @@ pub struct Daemon {
     sent_usage_warnings: HashSet<(String, String, u32)>,
     /// Usage-limited blocks with active app or website usage observed on the latest tick.
     active_metered_blocks: HashSet<String>,
+    /// Block id -> rounded `cooldown_unlock_at` timestamp already announced via `cooldown_ready`.
+    announced_cooldowns: HashMap<String, i64>,
     cached_plan: Option<Arc<Plan>>,
     plan_dirty: bool,
     #[allow(dead_code)]
@@ -340,6 +344,7 @@ impl Daemon {
             sent_warnings: HashSet::new(),
             sent_usage_warnings: HashSet::new(),
             active_metered_blocks: HashSet::new(),
+            announced_cooldowns: HashMap::new(),
             cached_plan: None,
             plan_dirty: true,
             plan_generation: 0,
@@ -383,7 +388,10 @@ impl Daemon {
     }
 
     fn block_blocks_nothing(&self, b: &Block) -> bool {
-        if b.config.allowed_websites().is_some() || b.config.allowed_apps().is_some() {
+        if b.config.allowed_websites().is_some()
+            || b.config.allowed_apps().is_some()
+            || !b.config.window_titles.is_empty()
+        {
             return false;
         }
         match self.block_counts.get(&b.id) {

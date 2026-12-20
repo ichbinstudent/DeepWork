@@ -54,6 +54,7 @@ pub(super) fn build_locked_banner(
                     add_site: ed2.add_site.text().to_string(),
                     add_exception: ed2.add_exception.text().to_string(),
                     add_app: ed2.add_app.text().to_string(),
+                    add_window_title: ed2.add_window_title.text().to_string(),
                     password: ed2.password.text().to_string(),
                 };
                 let return_target = ctx2.take_editor_return_target();

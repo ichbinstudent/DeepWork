@@ -41,6 +41,7 @@ pub enum AppMode {
 /// Upper limit for a block's own websites (imports can be large).
 pub const MAX_WEBSITES: usize = 20_000;
 pub const MAX_APPS: usize = 2_000;
+pub const MAX_WINDOW_TITLES: usize = 500;
 /// Maximum duration of a single manual block session (30 days).
 pub const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 /// Maximum duration of a screen freeze (12 hours).
@@ -67,6 +68,10 @@ pub struct BlockConfig {
     /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
     pub apps: Vec<String>,
     pub app_mode: AppMode,
+    /// Wildcard patterns (case-insensitive, `*` matches any characters) for
+    /// visible top-level window titles to politely close.
+    #[serde(default)]
+    pub window_titles: Vec<String>,
     /// Ids of built-in filter lists (see [`crate::lists`]).
     pub lists: Vec<String>,
     /// `[start, end)` ranges in minutes of the week, Monday 00:00 = 0.
@@ -101,6 +106,7 @@ impl Default for BlockConfig {
             website_exceptions: vec![],
             apps: vec![],
             app_mode: AppMode::Block,
+            window_titles: vec![],
             lists: vec![],
             schedule: vec![],
             schedule_enabled: false,
@@ -185,7 +191,7 @@ impl BlockConfig {
         if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
             return false;
         }
-        if !self.apps.is_empty() {
+        if !self.apps.is_empty() || !self.window_titles.is_empty() {
             return false;
         }
         if self.lock == LockKind::Hardcore
