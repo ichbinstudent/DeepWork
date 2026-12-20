@@ -346,6 +346,20 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     );
 }
 
+/// Open the block editor for a brand-new block pre-filled with `cfg` without
+/// saving it to the daemon until the user clicks Create.
+pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
+    let return_target = capture_return_target(ctx, None);
+    open_inner(
+        ctx,
+        None,
+        cfg,
+        None,
+        Some(ctx.current_page()),
+        Some(return_target),
+    );
+}
+
 #[cfg(test)]
 pub(crate) fn open_with_return(
     ctx: &Rc<Ctx>,
@@ -364,6 +378,24 @@ fn open_with_draft_and_return(
     return_target: Option<EditorReturnTarget>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
+    open_inner(
+        ctx,
+        existing,
+        original,
+        preserved,
+        return_page,
+        return_target,
+    );
+}
+
+fn open_inner(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    original: BlockConfig,
+    preserved: Option<PreservedDraft>,
+    return_page: Option<String>,
+    return_target: Option<EditorReturnTarget>,
+) {
     let cfg = preserved
         .as_ref()
         .map(|p| p.config.clone())

@@ -11,6 +11,7 @@ use deepwork_core::{format_clock, format_duration, format_time, model::today_key
 use crate::a11y;
 use crate::dialogs;
 use crate::editor;
+use crate::starters::StarterSection;
 use crate::util::{
     AsyncFocusGuard, badge, block_summary, decorative_lock_icon, dot, icon_button,
     icon_button_labeled, live_line, pill, plural, rebuild_listbox, row_key, set_control_name,
@@ -341,6 +342,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     );
     content.append(&hero);
 
+    let starters = StarterSection::new(ctx);
+    content.append(starters.widget());
     {
         let ctx = ctx.clone();
         create_btn.connect_clicked(move |_| editor::open(&ctx, None));
@@ -495,6 +498,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 ];
                 if s.blocks.is_empty() {
                     create_btn.set_visible(true);
+                    starters.sync(true, &ctx.store.capabilities());
                 }
                 live_rows.borrow_mut().clear();
                 rebuild_listbox(&running_list, &running_fallbacks, |list| {
@@ -512,15 +516,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                     others.set_visible(!idle.is_empty());
                 });
                 if !s.blocks.is_empty() {
-                    set_visible_with_fallback(
-                        &create_btn,
-                        false,
-                        &[
-                            running_list.upcast_ref(),
-                            others_list.upcast_ref(),
-                            new_btn.upcast_ref(),
-                        ],
-                    );
+                    let empty_hide_fallbacks: [&gtk::Widget; 3] = [
+                        running_list.upcast_ref(),
+                        others_list.upcast_ref(),
+                        new_btn.upcast_ref(),
+                    ];
+                    set_visible_with_fallback(&create_btn, false, &empty_hide_fallbacks);
+                    set_visible_with_fallback(starters.widget(), false, &empty_hide_fallbacks);
+                    starters.sync(false, &ctx.store.capabilities());
                 }
             }
             for (subtitle, id) in live_rows.borrow().iter() {
