@@ -14,11 +14,11 @@ use gtk::{gdk, glib};
 
 use crate::theme::{
     CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA, CELL_BORDER_ALPHA, ERASE_BORDER_ALPHA,
-    FILLED_CELL_STROKE_ALPHA, PREVIEW_BORDER_ALPHA, now_marker_colors,
+    FILLED_CELL_STROKE_ALPHA, FOCUS_RING_WIDTH, PREVIEW_BORDER_ALPHA, now_marker_colors,
 };
 
 use super::{
-    accent, clamp_callout_rect, connect_theme_redraw, draw_callout, is_dark, measure_text,
+    a11y, accent, clamp_callout_rect, connect_theme_redraw, draw_callout, is_dark, measure_text,
     on_font_change, rounded_rect, set_source_alpha, set_source_opaque, text,
 };
 
@@ -167,6 +167,47 @@ pub(crate) fn move_cursor(cursor: (usize, usize), dr: isize, dc: isize) -> (usiz
     (row, col)
 }
 
+/// Compute the target horizontal scroll offset (`hadjustment` value) needed to
+/// keep `col` and its 2px focus outline fully inside the horizontal viewport.
+/// Returns the clamped current offset unchanged when the cell is already in view.
+pub(crate) fn horizontal_scroll_for_col(
+    metrics: GridMetrics,
+    total_w: f64,
+    col: usize,
+    current_scroll: f64,
+    page_size: f64,
+) -> f64 {
+    let max_scroll = (total_w - page_size).max(0.0);
+    if page_size <= 0.0 || max_scroll <= 0.0 {
+        return 0.0;
+    }
+    let col = col.min(SLOTS_PER_DAY - 1);
+    let cw = metrics.cell_width(total_w);
+    let fx = metrics.left + col as f64 * cw + if col.is_multiple_of(2) { 1.0 } else { 0.0 };
+    let fw = (cw - 1.5).max(1.0);
+    // Focus outline rect is expanded by 1px around the cell and stroked with FOCUS_RING_WIDTH.
+    let outline_pad = 1.0 + FOCUS_RING_WIDTH / 2.0;
+    let target_left = if col == 0 {
+        0.0
+    } else {
+        (fx - outline_pad).max(0.0)
+    };
+    let target_right = if col == SLOTS_PER_DAY - 1 {
+        total_w
+    } else {
+        (fx + fw + outline_pad).min(total_w)
+    };
+
+    let current = current_scroll.clamp(0.0, max_scroll);
+    if target_left < current {
+        target_left.clamp(0.0, max_scroll)
+    } else if target_right > current + page_size {
+        (target_right - page_size).clamp(0.0, max_scroll)
+    } else {
+        current
+    }
+}
+
 pub(crate) fn toggle_slot(slots: &mut Slots, fixed: &Slots, cursor: (usize, usize)) -> bool {
     let i = slot_index(cursor.0, cursor.1);
     if fixed[i] {
@@ -309,6 +350,27 @@ fn in_rect(d: &Drag, row: usize, col: usize) -> bool {
 fn update_accessible_label(widget: &gtk::DrawingArea, ranges: &[[u32; 2]]) {
     let label = grid_accessible_label(ranges);
     widget.update_property(&[gtk::accessible::Property::Label(&label)]);
+}
+
+fn ensure_cursor_visible(
+    scrolled: &gtk::ScrolledWindow,
+    area: &gtk::DrawingArea,
+    metrics: GridMetrics,
+    col: usize,
+) {
+    let adj = scrolled.hadjustment();
+    let page_size = adj.page_size();
+    if page_size <= 0.0 {
+        return;
+    }
+    let total_w = (area.width() as f64)
+        .max(adj.upper())
+        .max(metrics.min_width);
+    let current = adj.value();
+    let target = horizontal_scroll_for_col(metrics, total_w, col, current, page_size);
+    if (target - current).abs() > 1e-6 {
+        adj.set_value(target);
+    }
 }
 
 fn announce_slot(
@@ -556,10 +618,7 @@ impl ScheduleGrid {
                 let fx = m.left + fc as f64 * cw + if fc % 2 == 0 { 1.0 } else { 0.0 };
                 let fy = m.top + fr as f64 * (m.row_h + m.gap);
                 let fw = (cw - 1.5).max(1.0);
-                cr.set_line_width(2.0);
-                set_source_alpha(cr, &fg, 0.95);
-                rounded_rect(cr, fx - 1.0, fy - 1.0, fw + 2.0, m.row_h + 2.0, 4.0);
-                let _ = cr.stroke();
+                a11y::draw_focus_rect(cr, &fg, fx - 1.0, fy - 1.0, fw + 2.0, m.row_h + 2.0, 4.0);
             }
 
             // Subtle outline around the hovered cell when not dragging.
@@ -727,12 +786,14 @@ impl ScheduleGrid {
 
     fn setup_keyboard(&self) {
         let controller = gtk::EventControllerKey::new();
-        let (slots, fixed, cursor, shift_anchor, area, cb) = (
+        let (slots, fixed, cursor, shift_anchor, widget, area, metrics, cb) = (
             self.slots.clone(),
             self.fixed.clone(),
             self.cursor.clone(),
             self.shift_anchor.clone(),
+            self.widget.clone(),
             self.area.clone(),
+            self.metrics.clone(),
             self.on_change.clone(),
         );
         controller.connect_key_pressed(move |_, keyval, _, state| {
@@ -756,6 +817,7 @@ impl ScheduleGrid {
                     );
                     cursor.set(next);
                     shift_anchor.set(Some(anchor));
+                    ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     if changed {
                         let ranges = ranges_from_slots(&slots.borrow());
@@ -769,6 +831,7 @@ impl ScheduleGrid {
                     let next = move_cursor(cursor.get(), dr, dc);
                     cursor.set(next);
                     shift_anchor.set(None);
+                    ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
                 }
@@ -785,6 +848,7 @@ impl ScheduleGrid {
                     let next = (row, col);
                     cursor.set(next);
                     shift_anchor.set(None);
+                    ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
                     glib::Propagation::Stop
@@ -822,15 +886,19 @@ impl ScheduleGrid {
     fn setup_focus(&self) {
         let controller = gtk::EventControllerFocus::new();
         {
-            let (slots, fixed, cursor, area) = (
+            let (slots, fixed, cursor, widget, area, metrics) = (
                 self.slots.clone(),
                 self.fixed.clone(),
                 self.cursor.clone(),
+                self.widget.clone(),
                 self.area.clone(),
+                self.metrics.clone(),
             );
             controller.connect_enter(move |_| {
+                let pos = cursor.get();
+                ensure_cursor_visible(&widget, &area, metrics.get(), pos.1);
                 area.queue_draw();
-                announce_slot(&area, &slots.borrow(), &fixed.borrow(), cursor.get(), None);
+                announce_slot(&area, &slots.borrow(), &fixed.borrow(), pos, None);
             });
         }
         {

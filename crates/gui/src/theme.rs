@@ -22,6 +22,8 @@ pub const PREVIEW_BORDER_ALPHA: f64 = 0.85;
 pub const ERASE_BORDER_ALPHA: f64 = 0.65;
 pub const CAIRO_LABEL_ALPHA: f64 = 0.62;
 pub const CAIRO_LABEL_HIGHLIGHT_ALPHA: f64 = 0.90;
+pub const FOCUS_RING_ALPHA: f64 = 0.95;
+pub const FOCUS_RING_WIDTH: f64 = 2.0;
 
 /// CSS mixing percentages mirrored in `resources/style.css`.
 #[cfg(test)]
@@ -436,6 +438,31 @@ mod tests {
                 contrast_ratio(core, t.card_bg),
                 MIN_GRAPHIC_CONTRAST,
             );
+        }
+    }
+
+    #[test]
+    fn focus_ring_meets_non_text_contrast() {
+        const {
+            assert!(
+                FOCUS_RING_WIDTH >= 2.0,
+                "focus ring width must be at least 2px (WCAG 2.2 SC 2.4.13)"
+            );
+        }
+        for t in ThemeTokens::all_themes() {
+            for (surface_name, surface) in [
+                ("card", t.card_bg),
+                ("hero.active", t.hero_active_bg()),
+                ("hero.frozen", t.hero_frozen_bg()),
+            ] {
+                let ring = blend(t.fg_rgb, FOCUS_RING_ALPHA, surface);
+                let ratio = contrast_ratio(ring, surface);
+                assert_min_contrast(
+                    &format!("{} focus ring on {}", t.name, surface_name),
+                    ratio,
+                    MIN_GRAPHIC_CONTRAST,
+                );
+            }
         }
     }
 
