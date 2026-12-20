@@ -271,6 +271,10 @@ impl Daemon {
             b.rt.exit_cooldowns.clear();
             runtime_changed = true;
         }
+        if new.lock != LockKind::Cooldown && b.rt.cooldown_unlock_at != 0.0 {
+            b.rt.cooldown_unlock_at = 0.0;
+            runtime_changed = true;
+        }
         // (Re)starting or extending a protection ties a restart lock to this boot.
         if new.protect_until > now && new.protect_until != b.config.protect_until {
             b.rt.protect_boot_id = boot;
@@ -299,6 +303,7 @@ impl Daemon {
         let challenge_invalidated =
             new.lock != LockKind::Random || new.random_length != b.config.random_length;
         let left_random_lock = new.lock != LockKind::Random;
+        let left_cooldown_lock = new.lock != LockKind::Cooldown;
         b.config = Arc::new(new);
         if challenge_invalidated {
             self.challenges.remove(id);
@@ -306,6 +311,9 @@ impl Daemon {
         if left_random_lock {
             self.random_backoff.remove(id);
             self.challenge_requests.remove(id);
+        }
+        if left_cooldown_lock {
+            self.announced_cooldowns.remove(id);
         }
         if clear_guesses && self.p.guesses.remove(id).is_some() {
             runtime_changed = true;
@@ -436,6 +444,7 @@ impl Daemon {
         self.challenge_requests.remove(id);
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
+        self.announced_cooldowns.remove(id);
         self.bump_config_version();
         self.config_dirty = true;
         self.runtime_dirty = true;
@@ -483,6 +492,7 @@ impl Daemon {
         b.rt.skip_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot;
+        self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())
@@ -514,6 +524,7 @@ impl Daemon {
         b.rt.pause_key.clear();
         b.rt.break_cooldown_until = 0.0;
         self.sent_warnings.retain(|k| k.block_id != id);
+        self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())

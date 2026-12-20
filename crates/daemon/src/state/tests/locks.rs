@@ -1800,3 +1800,239 @@ fn startup_clamps_future_guess_deadlines_on_clock_jump() {
     assert_eq!(count, 10);
     assert_eq!(next, T + MAX_GUESS_WAIT);
 }
+
+#[test]
+fn cooldown_ready_emits_once_and_cooldown_expired_resets_unlock_at() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+
+    let req_t = T + 10.0;
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, req_t)
+        .data
+        .as_f64()
+        .unwrap();
+    assert_eq!(unlock_at, req_t + 5.0 * 60.0);
+
+    // Before the cooldown finishes, no cooldown events are emitted.
+    d.tick(unlock_at - 1.0, 1.0, 1.0);
+    assert!(
+        !d.events
+            .iter()
+            .any(|e| e.kind == "cooldown_ready" || e.kind == "cooldown_expired")
+    );
+
+    // Entering the claim window emits exactly one `cooldown_ready` across repeated ticks.
+    d.tick(unlock_at, 1.0, 1.0);
+    d.tick(unlock_at + 10.0, 10.0, 10.0);
+    d.tick(unlock_at + 60.0, 50.0, 50.0);
+    let ready: Vec<&Event> = d
+        .events
+        .iter()
+        .filter(|e| e.kind == "cooldown_ready")
+        .collect();
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].title.contains("ready to unlock"));
+    assert!(ready[0].body.contains("claim window"));
+    assert!(d.announced_cooldowns.contains_key(&id));
+
+    // Missing the 5-minute claim window emits one `cooldown_expired` and resets `cooldown_unlock_at`.
+    let expired_t = unlock_at + COOLDOWN_CLAIM_WINDOW;
+    d.tick(expired_t, 1.0, 1.0);
+    d.tick(expired_t + 10.0, 10.0, 10.0);
+    let expired: Vec<&Event> = d
+        .events
+        .iter()
+        .filter(|e| e.kind == "cooldown_expired")
+        .collect();
+    assert_eq!(expired.len(), 1);
+    assert!(expired[0].title.contains("expired"));
+    assert!(expired[0].body.contains("stayed locked"));
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert!(!d.announced_cooldowns.contains_key(&id));
+    assert!(d.status(expired_t + 10.0).blocks[0].session_locked);
+
+    // Requesting a fresh cooldown emits a new `cooldown_ready` when its window opens.
+    let second_req = expired_t + 20.0;
+    let second_unlock_at = d
+        .handle(
+            Request::RequestCooldownUnlock { id: id.clone() },
+            second_req,
+        )
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(second_unlock_at, 1.0, 1.0);
+    let ready_count = d
+        .events
+        .iter()
+        .filter(|e| e.kind == "cooldown_ready")
+        .count();
+    assert_eq!(ready_count, 2);
+}
+
+#[test]
+fn cooldown_expired_not_emitted_on_cancel_unlock_or_natural_block_end() {
+    // 1. Cancel cooldown during claim window -> no cooldown_expired.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 1.0)
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(unlock_at, 1.0, 1.0);
+    assert!(d.announced_cooldowns.contains_key(&id));
+    assert!(
+        d.handle(
+            Request::CancelCooldownUnlock { id: id.clone() },
+            unlock_at + 5.0,
+        )
+        .ok
+    );
+    assert!(!d.announced_cooldowns.contains_key(&id));
+    d.tick(unlock_at + COOLDOWN_CLAIM_WINDOW + 10.0, 1.0, 1.0);
+    assert!(!d.events.iter().any(|e| e.kind == "cooldown_expired"));
+
+    // 2. Confirm unlock during claim window -> no cooldown_expired.
+    let req2 = unlock_at + COOLDOWN_CLAIM_WINDOW + 20.0;
+    let unlock_at2 = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, req2)
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(unlock_at2, 1.0, 1.0);
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            unlock_at2 + 5.0,
+        )
+        .ok
+    );
+    assert!(!d.announced_cooldowns.contains_key(&id));
+    d.tick(unlock_at2 + COOLDOWN_CLAIM_WINDOW + 10.0, 1.0, 1.0);
+    assert!(!d.events.iter().any(|e| e.kind == "cooldown_expired"));
+
+    // 3. Block session ends naturally while claim window is open -> no cooldown_expired.
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 7,
+            },
+            T,
+        )
+        .ok
+    );
+    d2.tick(T, 1.0, 1.0);
+    let unlock_at3 = d2
+        .handle(Request::RequestCooldownUnlock { id: id2.clone() }, T + 1.0)
+        .data
+        .as_f64()
+        .unwrap();
+    d2.tick(unlock_at3, 1.0, 1.0);
+    assert_eq!(
+        d2.events
+            .iter()
+            .filter(|e| e.kind == "cooldown_ready")
+            .count(),
+        1
+    );
+    // Session ends at T + 420.0 (before claim window ends at T + 601.0).
+    d2.tick(T + 425.0, 1.0, 1.0);
+    assert_eq!(d2.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert!(!d2.announced_cooldowns.contains_key(&id2));
+    assert!(!d2.events.iter().any(|e| e.kind == "cooldown_expired"));
+}
+
+#[test]
+fn cooldown_ready_is_not_duplicated_across_clock_jump() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 1.0)
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(unlock_at, 1.0, 1.0);
+    assert_eq!(
+        d.events
+            .iter()
+            .filter(|e| e.kind == "cooldown_ready")
+            .count(),
+        1
+    );
+
+    // Jump wall clock forward by 60 seconds while monotonic only advances 1 second.
+    d.tick(unlock_at + 60.0, 60.0, 1.0);
+    assert_eq!(
+        d.events
+            .iter()
+            .filter(|e| e.kind == "cooldown_ready")
+            .count(),
+        1
+    );
+}
