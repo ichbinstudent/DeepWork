@@ -33,7 +33,9 @@ fn engage_and_release() {
     let (dir, paths) = sandbox();
     let mut h = Hardcore::new(paths, false);
     h.apply(1000.0);
-    assert!(h.warnings.is_empty(), "{:?}", h.warnings);
+    h.wait_idle();
+    let warnings = h.warnings();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let sudoers = dir.join("etc/sudoers");
     assert_eq!(
         fs::read_to_string(&sudoers).unwrap(),
@@ -54,10 +56,12 @@ fn engage_and_release() {
 
     // A later end only moves the safety net's deadline.
     h.apply(2000.0);
+    h.wait_idle();
     let script = fs::read_to_string(dir.join("state/hardcore-release.sh")).unwrap();
     assert!(script.contains("-ge 2060 ]"));
 
     h.apply(0.0);
+    h.wait_idle();
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), SUDOERS_MAIN);
     assert!(!dir.join("etc/polkit-1/rules.d").join(POLKIT_NAME).exists());
     assert_eq!(
@@ -82,6 +86,7 @@ fn startup_cleans_up_leftovers() {
     fs::write(&sudoers, with_section(SUDOERS_MAIN, SUDOERS)).unwrap();
     let mut h = Hardcore::new(paths, false);
     h.apply(0.0);
+    h.wait_idle();
     assert!(!drop_in.exists());
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), SUDOERS_MAIN);
     let _ = fs::remove_dir_all(&dir);
@@ -102,13 +107,16 @@ fn sudo_rule_comes_last() {
     .unwrap();
     let mut h = Hardcore::new(paths, false);
     h.apply(1000.0);
+    h.wait_idle();
     let text = fs::read_to_string(&sudoers).unwrap();
     assert!(text.starts_with(&format!("{main}\n{BEGIN}\n")), "{text}");
     assert!(text.ends_with("ALL, !root ALL=(ALL:ALL) !ALL\n# END deepwork hardcore\n"));
     // Checked again later: still once, still last.
     h.apply(2000.0);
+    h.wait_idle();
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), text);
     h.apply(0.0);
+    h.wait_idle();
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), format!("{main}\n"));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -138,6 +146,7 @@ deny eve
     fs::write(&doas, conf).unwrap();
     let mut h = Hardcore::new(paths, false);
     h.apply(1000.0);
+    h.wait_idle();
     let text = fs::read_to_string(&doas).unwrap();
     assert!(text.starts_with(conf));
     for who in [":wheel", "bob", "carol", "dave", ":ops", "alice"] {
@@ -145,6 +154,7 @@ deny eve
     }
     assert!(!text.contains("deny root"));
     h.apply(0.0);
+    h.wait_idle();
     assert_eq!(fs::read_to_string(&doas).unwrap(), conf);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -257,5 +267,116 @@ fn release_script_validates_sudoers_with_visudo_and_replaces_atomically() {
     assert_eq!(fs::read_to_string(&sudoers).unwrap(), locked_sudoers);
     assert!(!dir.join("etc/sudoers.deepwork-release").exists());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct BlockingRunnerState {
+    gate: (Mutex<bool>, Condvar),
+    entered: (Mutex<bool>, Condvar),
+    fail_systemctl: Mutex<Option<String>>,
+}
+
+struct BlockingRunner(Arc<BlockingRunnerState>);
+
+impl BlockingRunner {
+    fn new() -> (Self, Arc<BlockingRunnerState>) {
+        let state = Arc::new(BlockingRunnerState {
+            gate: (Mutex::new(false), Condvar::new()),
+            entered: (Mutex::new(false), Condvar::new()),
+            fail_systemctl: Mutex::new(None),
+        });
+        (Self(Arc::clone(&state)), state)
+    }
+}
+
+impl CmdRunner for BlockingRunner {
+    fn run(&self, cmd: &str, _args: &[&str]) -> Result<(), String> {
+        {
+            let mut e = self.0.entered.0.lock().unwrap();
+            *e = true;
+            self.0.entered.1.notify_all();
+        }
+        let mut open = self.0.gate.0.lock().unwrap();
+        while !*open {
+            open = self.0.gate.1.wait(open).unwrap();
+        }
+        if cmd == "systemctl"
+            && let Some(err) = self.0.fail_systemctl.lock().unwrap().clone()
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn apply_is_non_blocking_coalesces_deadlines_and_publishes_warnings() {
+    let (dir, paths) = sandbox();
+    fs::write(dir.join("etc/shadow"), "root:!locked:19000::::::\n").unwrap();
+    let (runner, state) = BlockingRunner::new();
+    let mut h = Hardcore::with_runner(paths, true, Box::new(runner));
+    let live = Arc::clone(&h.live_workers);
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let start = Instant::now();
+    h.apply(1000.0);
+    assert!(
+        start.elapsed() < Duration::from_millis(50),
+        "Hardcore::apply must return immediately"
+    );
+
+    // Wait until worker is blocked inside the first subprocess call.
+    {
+        let mut e = state.entered.0.lock().unwrap();
+        while !*e {
+            e = state.entered.1.wait(e).unwrap();
+        }
+    }
+
+    // warnings() must return immediately while worker is blocked.
+    let warn_start = Instant::now();
+    assert!(h.warnings().is_empty());
+    assert!(warn_start.elapsed() < Duration::from_millis(50));
+
+    // Fire rapid deadline updates while worker is blocked; intermediate deadlines coalesce.
+    let rapid_start = Instant::now();
+    h.apply(2000.0);
+    h.apply(3000.0);
+    h.apply(4000.0);
+    assert!(rapid_start.elapsed() < Duration::from_millis(50));
+
+    // Simulate a systemctl timeout and release the gate.
+    *state.fail_systemctl.lock().unwrap() = Some("systemctl timed out after 5s".into());
+    {
+        let mut open = state.gate.0.lock().unwrap();
+        *open = true;
+        state.gate.1.notify_all();
+    }
+    h.wait_idle();
+
+    // Final coalesced deadline (4000 + 60 = 4060) must be written in the safety net script.
+    let script = fs::read_to_string(dir.join("state/hardcore-release.sh")).unwrap();
+    assert!(
+        script.contains("-ge 4060 ]"),
+        "expected coalesced final deadline 4060, got:\n{script}"
+    );
+    let warnings = h.warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("systemctl timed out")),
+        "expected timeout warning, got {warnings:?}"
+    );
+
+    // Synchronous release clears warnings and removes hardcore files.
+    h.release();
+    assert!(h.warnings().is_empty());
+    assert!(!dir.join("state/hardcore-release.sh").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("etc/sudoers")).unwrap(),
+        SUDOERS_MAIN
+    );
+
+    // Dropping Hardcore stops and joins the worker thread cleanly.
+    drop(h);
+    assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
     let _ = fs::remove_dir_all(&dir);
 }

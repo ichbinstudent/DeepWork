@@ -2,44 +2,47 @@
 //! an open window.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
-use adw::prelude::*;
 use deepwork_core::procinfo::start_menu_rules;
-use gtk::{gdk, gio, glib};
 
 use super::start_apps::{self, ICON, StartApp};
-use crate::apps::AppEntry;
+use crate::apps::{AppEntry, LazyIcon};
+use crate::platform::app_cache::SyncedAppCache;
+
+#[cfg(test)]
+mod tests;
 
 pub type InstalledSnapshot = Vec<StartApp>;
 pub type RunningSnapshot = Vec<start_apps::OpenApp>;
 
-/// The last list. Reading it takes a moment, so it is read in the background
-/// ahead of time, and again whenever it was used.
-static APPS: OnceLock<Mutex<Vec<StartApp>>> = OnceLock::new();
+static APPS: OnceLock<SyncedAppCache<StartApp>> = OnceLock::new();
 
-/// Start reading the installed apps.
+fn cache() -> &'static SyncedAppCache<StartApp> {
+    APPS.get_or_init(SyncedAppCache::new)
+}
+
+/// Start reading the installed apps on a background thread if no scan is running
+/// and the cache is empty or stale.
 pub fn preload() {
-    std::thread::spawn(|| {
-        let apps = start_apps::installed();
-        match APPS.get() {
-            Some(list) => *list.lock().unwrap_or_else(|e| e.into_inner()) = apps,
-            None => {
-                let _ = APPS.set(Mutex::new(apps));
-            }
-        }
-    });
+    cache().preload(start_apps::installed);
 }
 
+/// Whether the installed-apps cache has been populated at least once.
 pub fn is_cached() -> bool {
-    APPS.get().is_some()
+    cache().is_cached()
 }
 
+/// Return cached installed apps without blocking if already populated
+/// (triggering a guarded background refresh if stale), or `None` when cold.
+pub fn cached_installed() -> Option<InstalledSnapshot> {
+    cache().cached_installed(preload)
+}
+
+/// Return cached installed apps (triggering a background refresh if stale),
+/// or scan once and populate the cache if it is still empty.
 pub fn scan_installed() -> InstalledSnapshot {
-    let list = APPS.get_or_init(|| Mutex::new(start_apps::installed()));
-    let apps = list.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    preload();
-    apps
+    cache().scan_installed(start_apps::installed, preload)
 }
 
 pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {
@@ -49,7 +52,10 @@ pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {
             .entry(app.rules[0].to_lowercase())
             .or_insert_with(|| AppEntry {
                 name: app.name,
-                icon: app.icon.as_deref().map(icon),
+                icon: app
+                    .icon
+                    .map(|pixels| LazyIcon::from_bgra(ICON as i32, ICON as i32, pixels))
+                    .unwrap_or_else(LazyIcon::none),
                 detail: app.rules.join(", "),
                 rules: app.rules,
                 allow_path: None,
@@ -60,17 +66,6 @@ pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {
 
 pub fn installed() -> Vec<AppEntry> {
     resolve_installed(scan_installed())
-}
-
-fn icon(pixels: &[u8]) -> gio::Icon {
-    gdk::MemoryTexture::new(
-        ICON as i32,
-        ICON as i32,
-        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &glib::Bytes::from(pixels),
-        ICON * 4,
-    )
-    .upcast()
 }
 
 /// Scan programs with an open window off the UI thread.
@@ -103,7 +98,7 @@ pub fn resolve_running(scanned: RunningSnapshot, installed: &[AppEntry]) -> Vec<
                 .next()
                 .unwrap_or(&rules[0])
                 .to_string(),
-            icon: None,
+            icon: LazyIcon::none(),
             detail: format!("process “{}”", rules[0]),
             rules,
             allow_path: None,
