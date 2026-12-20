@@ -399,12 +399,93 @@ fn block_page_omits_break_hint_when_unavailable_and_falls_back_without_meta() {
     assert!(!fallback.contains("break is available"));
 }
 
+fn allowlist_rule(id: &str, domains: &[&str], meta: BlockMeta) -> AllowlistRule {
+    AllowlistRule {
+        id: id.into(),
+        domains: domains.iter().map(|&d| d.to_string()).collect(),
+        meta,
+    }
+}
+
+#[test]
+fn block_meta_merge_uses_longest_unblock_and_conservative_break() {
+    let mut a = BlockMeta {
+        block_name: "Short".into(),
+        unblock_at: Some(1_700_001_000.0),
+        break_available: true,
+    };
+    let b = BlockMeta {
+        block_name: "Long".into(),
+        unblock_at: Some(1_700_003_600.0),
+        break_available: false,
+    };
+    a.merge(&b);
+    assert_eq!(a.block_name, "Long");
+    assert_eq!(a.unblock_at, Some(1_700_003_600.0));
+    assert!(!a.break_available);
+
+    // Shorter unblock does not replace owner, and false break_available stays false.
+    let c = BlockMeta {
+        block_name: "Shorter".into(),
+        unblock_at: Some(1_700_002_000.0),
+        break_available: true,
+    };
+    a.merge(&c);
+    assert_eq!(a.block_name, "Long");
+    assert_eq!(a.unblock_at, Some(1_700_003_600.0));
+    assert!(!a.break_available);
+
+    // None unblock_at is replaced by Some(_).
+    let mut indefinite = BlockMeta {
+        block_name: "No End".into(),
+        unblock_at: None,
+        break_available: true,
+    };
+    indefinite.merge(&c);
+    assert_eq!(indefinite.block_name, "Shorter");
+    assert_eq!(indefinite.unblock_at, Some(1_700_002_000.0));
+    assert!(indefinite.break_available);
+}
+
+#[test]
+fn block_page_renders_single_and_merged_allowlist_metadata() {
+    let now = 1_700_000_000.0;
+    let mut single = BlockMeta {
+        block_name: "Study Allowlist".into(),
+        unblock_at: Some(now + 30.0 * 60.0),
+        break_available: true,
+    };
+    let page = block_page("news.example", Some(&single), now);
+    assert!(page.contains("news.example"));
+    assert!(page.contains("<dt class=label>Active block</dt><dd class=val>Study Allowlist</dd>"));
+    assert!(page.contains("30 min"));
+    assert!(page.contains("break is available in DeepWork"));
+
+    let strict_longer = BlockMeta {
+        block_name: "Exam Allowlist".into(),
+        unblock_at: Some(now + 90.0 * 60.0),
+        break_available: false,
+    };
+    single.merge(&strict_longer);
+    let merged_page = block_page("news.example", Some(&single), now);
+    assert!(
+        merged_page.contains("<dt class=label>Active block</dt><dd class=val>Exam Allowlist</dd>")
+    );
+    assert!(merged_page.contains("1 h 30 min"));
+    assert!(!merged_page.contains("break is available"));
+}
+
 #[test]
 fn webfilter_allowlist_and_intersection_rules() {
+    let meta = BlockMeta {
+        block_name: "Focus".into(),
+        unblock_at: Some(1_700_003_600.0),
+        break_available: true,
+    };
     // Empty allowlist blocks everything.
     let block_all = WebRules {
         blocked: HashSet::new(),
-        allowlists: vec![HashSet::new()],
+        allowlists: vec![allowlist_rule("empty", &[], meta.clone())],
     };
     assert!(block_all.is_active());
     assert!(block_all.is_blocked("docs.rs"));
@@ -413,7 +494,11 @@ fn webfilter_allowlist_and_intersection_rules() {
     // Single allowlist permits listed domains and subdomains, denies everything else.
     let single = WebRules {
         blocked: HashSet::new(),
-        allowlists: vec![["docs.rs".into(), "rust-lang.org".into()].into()],
+        allowlists: vec![allowlist_rule(
+            "single",
+            &["docs.rs", "rust-lang.org"],
+            meta.clone(),
+        )],
     };
     assert!(!single.is_blocked("docs.rs"));
     assert!(!single.is_blocked("api.docs.rs."));
@@ -425,8 +510,8 @@ fn webfilter_allowlist_and_intersection_rules() {
     let multi = WebRules {
         blocked: ["ads.docs.rs".into(), "github.com".into()].into(),
         allowlists: vec![
-            ["docs.rs".into(), "github.com".into()].into(),
-            ["sub.docs.rs".into(), "github.com".into()].into(),
+            allowlist_rule("a", &["docs.rs", "github.com"], meta.clone()),
+            allowlist_rule("b", &["sub.docs.rs", "github.com"], meta),
         ],
     };
     assert!(!multi.is_blocked("sub.docs.rs"));

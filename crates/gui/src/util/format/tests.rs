@@ -82,6 +82,31 @@ fn format_client_error_translates_transport_and_protocol_errors() {
 }
 
 #[test]
+fn local_io_and_dialog_error_helpers_omit_raw_technical_details() {
+    let read_msg = log_and_format_file_read_error(&"Error opening file /etc/shadow: EACCES");
+    assert!(!read_msg.contains("/etc/shadow"));
+    assert!(!read_msg.contains("EACCES"));
+    assert!(read_msg.to_ascii_lowercase().contains("permission"));
+
+    let save_msg = log_and_format_file_save_error(&"ENOSPC: No space left on device (os error 28)");
+    assert!(!save_msg.contains("ENOSPC"));
+    assert!(!save_msg.contains("os error"));
+    assert!(save_msg.to_ascii_lowercase().contains("save"));
+
+    let dialog_msg =
+        log_and_format_export_dialog_error(&"GtkDialogError::Failed: portal unavailable");
+    assert!(!dialog_msg.contains("GtkDialogError"));
+    assert!(!dialog_msg.contains("portal"));
+    assert!(dialog_msg.to_ascii_lowercase().contains("export dialog"));
+
+    let json_msg =
+        log_and_format_json_serialize_error(&"serde_json::Error: key must be a string at line 1");
+    assert!(!json_msg.contains("serde_json"));
+    assert!(!json_msg.contains("line 1"));
+    assert!(json_msg.to_ascii_lowercase().contains("export"));
+}
+
+#[test]
 fn list_summary_for_counts_only_os_relevant_apps() {
     let social = deepwork_core::lists::get("social").expect("social list");
     assert_eq!(

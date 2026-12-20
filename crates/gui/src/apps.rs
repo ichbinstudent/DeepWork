@@ -123,7 +123,8 @@ pub struct AppEntry {
     pub icon: LazyIcon,
     /// Rules to add to a block for this app.
     pub rules: Vec<String>,
-    /// Canonical root-owned executable path for Linux allow-only mode, if available.
+    /// Canonical root-owned executable path or verified sandbox ID
+    /// (`flatpak:...`, `snap:...`) for Linux allow-only mode, if available.
     pub allow_path: Option<String>,
     pub detail: String,
 }
@@ -185,11 +186,16 @@ pub fn describe_rule(rule: &str, installed: &[AppEntry]) -> (String, Option<gio:
     if let Some(needle) = rule.strip_prefix(deepwork_core::model::CMD_PREFIX) {
         return (format!("Command line contains “{needle}”"), None);
     }
+    let bare_sandbox_id = rule
+        .strip_prefix(deepwork_core::model::FLATPAK_PREFIX)
+        .or_else(|| rule.strip_prefix(deepwork_core::model::SNAP_PREFIX));
     installed
         .iter()
         .find(|a| {
             a.rules.iter().any(|r| r.eq_ignore_ascii_case(rule))
                 || a.allow_path.as_deref() == Some(rule)
+                || bare_sandbox_id
+                    .is_some_and(|id| a.rules.iter().any(|r| r.eq_ignore_ascii_case(id)))
         })
         .map(|a| (a.name.clone(), a.icon()))
         .unwrap_or_else(|| (rule.to_string(), None))

@@ -415,3 +415,43 @@ fn parse_schedule_pause_until_supports_durations_and_datetimes() {
     assert!(parse_schedule_pause_until_in("0m", now, &utc).is_err());
     assert!(parse_schedule_pause_until_in("not-a-date", now, &utc).is_err());
 }
+
+#[test]
+fn split_schedule_ranges_handles_overnight_wraparound_and_validation() {
+    assert!(split_schedule_ranges(&[], 540, 1020).is_err());
+    assert!(split_schedule_ranges(&[0], 1020, 1020).is_err());
+    assert!(split_schedule_ranges(&[0], 1440, 1440).is_err());
+    assert!(split_schedule_ranges(&[0], 540, 1500).is_err());
+
+    // Same-day range.
+    assert_eq!(
+        split_schedule_ranges(&[0, 1], 540, 1020).unwrap(),
+        vec![[540, 1020], [1440 + 540, 1440 + 1020]]
+    );
+
+    // Mon-Fri 22:00 to 07:00 splits across adjacent days and normalizes into contiguous overnight spans.
+    let weekday_overnight =
+        normalize_schedule(&split_schedule_ranges(&[0, 1, 2, 3, 4], 1320, 420).unwrap());
+    assert_eq!(
+        weekday_overnight,
+        vec![
+            [1320, 1440 + 420],
+            [1440 + 1320, 2 * 1440 + 420],
+            [2 * 1440 + 1320, 3 * 1440 + 420],
+            [3 * 1440 + 1320, 4 * 1440 + 420],
+            [4 * 1440 + 1320, 5 * 1440 + 420],
+        ]
+    );
+
+    // Sunday 22:00 to Monday 07:00 wraps Sunday -> Monday and merges in CompiledSchedule.
+    let sun_overnight = normalize_schedule(&split_schedule_ranges(&[6], 1320, 420).unwrap());
+    assert_eq!(sun_overnight, vec![[0, 420], [6 * 1440 + 1320, 7 * 1440]]);
+
+    let utc = TimeZone::UTC;
+    let sun_2300 = ts_in(2026, 11, MON - 1, 23, 0, &utc);
+    let sun_2200 = ts_in(2026, 11, MON - 1, 22, 0, &utc);
+    let mon_0700 = ts_in(2026, 11, MON, 7, 0, &utc);
+    let (w_start, w_end) = schedule_window_in(&sun_overnight, sun_2300, &utc).unwrap();
+    assert!((w_start - sun_2200).abs() < 1e-6);
+    assert!((w_end - mon_0700).abs() < 1e-6);
+}

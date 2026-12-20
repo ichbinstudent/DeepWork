@@ -104,3 +104,29 @@ fn describe_rule_matches_allow_path_when_set() {
     assert_eq!(fallback_name, "/usr/bin/other");
     assert!(fallback_icon.is_none());
 }
+
+#[test]
+fn describe_rule_matches_flatpak_and_snap_allow_rules() {
+    let installed = vec![
+        sample_with_allow(
+            "Firefox",
+            "org.mozilla.firefox",
+            Some("flatpak:org.mozilla.firefox"),
+        ),
+        sample_with_allow("Obsidian", "obsidian_obsidian", None),
+    ];
+
+    let (fp_name, fp_icon) = describe_rule("flatpak:org.mozilla.firefox", &installed);
+    assert_eq!(fp_name, "Firefox");
+    assert!(fp_icon.is_some());
+
+    // Matches bare desktop ID in rules even when allow_path is not set.
+    let (snap_name, snap_icon) = describe_rule("snap:obsidian_obsidian", &installed);
+    assert_eq!(snap_name, "Obsidian");
+    assert!(snap_icon.is_some());
+
+    // Unmatched sandbox rule falls back to the raw rule without an icon.
+    let (unknown_name, unknown_icon) = describe_rule("flatpak:org.example.Unknown", &installed);
+    assert_eq!(unknown_name, "flatpak:org.example.Unknown");
+    assert!(unknown_icon.is_none());
+}

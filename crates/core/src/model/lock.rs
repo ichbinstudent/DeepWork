@@ -107,6 +107,11 @@ pub const EXIT_COOLDOWN_GRACE: f64 = 60.0;
 pub const MIN_RANDOM_LENGTH: u32 = 24;
 pub const MAX_RANDOM_LENGTH: u32 = 500;
 
+/// How long a session unlock lasts before re-locking automatically.
+pub const SESSION_UNLOCK_GRACE: f64 = 5.0 * 60.0;
+/// How long a settings unlock lasts before re-locking automatically.
+pub const SETTINGS_UNLOCK_GRACE: f64 = 15.0 * 60.0;
+
 /// Which lock scope an unlock challenge or unlock response applies to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,6 +121,88 @@ pub enum UnlockScope {
     Session,
     /// Temporarily allow weakening block settings, deleting the block, or relaxing app settings.
     Settings,
+}
+
+impl UnlockScope {
+    /// How long an unlock for this scope lasts (in seconds) before re-locking.
+    pub const fn grace_seconds(self) -> f64 {
+        match self {
+            UnlockScope::Session => SESSION_UNLOCK_GRACE,
+            UnlockScope::Settings => SETTINGS_UNLOCK_GRACE,
+        }
+    }
+
+    /// How long an unlock for this scope lasts (in whole minutes).
+    pub const fn grace_minutes(self) -> u32 {
+        match self {
+            UnlockScope::Session => 5,
+            UnlockScope::Settings => 15,
+        }
+    }
+
+    /// Plain-language grace duration (e.g. `"5 minutes"` or `"15 minutes"`).
+    pub const fn grace_label(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "5 minutes",
+            UnlockScope::Settings => "15 minutes",
+        }
+    }
+
+    /// Plain-language scope label (`"Session"` or `"Settings"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "Session",
+            UnlockScope::Settings => "Settings",
+        }
+    }
+
+    /// Plain-language dialog title (`"Unlock session"` or `"Unlock settings"`).
+    pub const fn dialog_title(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "Unlock session",
+            UnlockScope::Settings => "Unlock settings",
+        }
+    }
+
+    /// Plain-language cooldown dialog title.
+    pub const fn cooldown_dialog_title(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "Session cooldown unlock",
+            UnlockScope::Settings => "Settings cooldown unlock",
+        }
+    }
+
+    /// Primary submit button label (`"Unlock Session"` or `"Unlock Settings"`).
+    pub const fn action_label(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "Unlock Session",
+            UnlockScope::Settings => "Unlock Settings",
+        }
+    }
+
+    /// Cooldown confirmation button label.
+    pub const fn confirm_action_label(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "Confirm Session Unlock",
+            UnlockScope::Settings => "Confirm Settings Unlock",
+        }
+    }
+
+    /// Plain-language target description for unlock prompts and status copy.
+    pub const fn target_phrase(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "the running session",
+            UnlockScope::Settings => "settings",
+        }
+    }
+
+    /// CLI scope argument accepted by `deepworkctl unlock <block> <scope>`.
+    pub const fn cli_arg(self) -> &'static str {
+        match self {
+            UnlockScope::Session => "session",
+            UnlockScope::Settings => "settings",
+        }
+    }
 }
 
 /// Which action on an active unlocked (`LockKind::None`) block an exit
