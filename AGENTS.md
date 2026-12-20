@@ -183,17 +183,17 @@ rpmlint dist/*.rpm
 
 `.github/scripts/windows-e2e.ps1` exercises the Windows installer, service, CLI, app blocking, Defender scan, GUI screenshots, update flow, and uninstall flow. It must be run from an **elevated (Administrator) PowerShell** session on Windows against a built installer (`*-setup.exe` produced by `.github/scripts/package-windows.ps1`).
 
-### Fast mode (matches pull request CI)
+### Fast mode (matches normal pull request CI)
 
-Skips slow checks (Microsoft Defender custom scan and informational FPS logging):
+Skips slow checks (Microsoft Defender custom scan and informational FPS logging) on pull requests that do not modify `.github/scripts/windows-e2e.ps1` or `.github/workflows/ci.yml`:
 
 ```powershell
 ./.github/scripts/windows-e2e.ps1 -Setup dist\deepwork-windows-x64-setup.exe -Fast
 ```
 
-### Full mode (matches `main` push and release CI)
+### Full mode (matches `main` push, release CI, and CI/E2E script pull requests)
 
-Runs the full suite including the Microsoft Defender custom scan (falling back to `MpCmdRun.exe` if the `Start-MpScan` WMI provider fails, e.g. on `windows-11-arm`) and FPS logging:
+Runs the full suite including the Microsoft Defender custom scan (falling back to `MpCmdRun.exe` if `Start-MpScan` fails, e.g. on `windows-11-arm`) and FPS logging. Pull requests that modify `.github/scripts/windows-e2e.ps1` or `.github/workflows/ci.yml` automatically run in full mode so Defender scan changes are exercised before merge:
 
 ```powershell
 ./.github/scripts/windows-e2e.ps1 -Setup dist\deepwork-windows-x64-setup.exe
