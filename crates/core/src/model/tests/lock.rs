@@ -181,3 +181,43 @@ fn cooldown_config_validation_weakening_and_serde_defaults() {
     );
     assert!(!LockKind::Cooldown.is_strict());
 }
+
+#[test]
+fn unlock_scope_presentation_and_grace_durations() {
+    assert_eq!(SESSION_UNLOCK_GRACE, 300.0);
+    assert_eq!(SETTINGS_UNLOCK_GRACE, 900.0);
+
+    assert_eq!(UnlockScope::Session.grace_seconds(), SESSION_UNLOCK_GRACE);
+    assert_eq!(UnlockScope::Session.grace_minutes(), 5);
+    assert_eq!(UnlockScope::Session.grace_label(), "5 minutes");
+    assert_eq!(UnlockScope::Session.label(), "Session");
+    assert_eq!(UnlockScope::Session.dialog_title(), "Unlock session");
+    assert_eq!(
+        UnlockScope::Session.cooldown_dialog_title(),
+        "Session cooldown unlock"
+    );
+    assert_eq!(UnlockScope::Session.action_label(), "Unlock Session");
+    assert_eq!(
+        UnlockScope::Session.confirm_action_label(),
+        "Confirm Session Unlock"
+    );
+    assert_eq!(UnlockScope::Session.target_phrase(), "the running session");
+    assert_eq!(UnlockScope::Session.cli_arg(), "session");
+
+    assert_eq!(UnlockScope::Settings.grace_seconds(), SETTINGS_UNLOCK_GRACE);
+    assert_eq!(UnlockScope::Settings.grace_minutes(), 15);
+    assert_eq!(UnlockScope::Settings.grace_label(), "15 minutes");
+    assert_eq!(UnlockScope::Settings.label(), "Settings");
+    assert_eq!(UnlockScope::Settings.dialog_title(), "Unlock settings");
+    assert_eq!(
+        UnlockScope::Settings.cooldown_dialog_title(),
+        "Settings cooldown unlock"
+    );
+    assert_eq!(UnlockScope::Settings.action_label(), "Unlock Settings");
+    assert_eq!(
+        UnlockScope::Settings.confirm_action_label(),
+        "Confirm Settings Unlock"
+    );
+    assert_eq!(UnlockScope::Settings.target_phrase(), "settings");
+    assert_eq!(UnlockScope::Settings.cli_arg(), "settings");
+}

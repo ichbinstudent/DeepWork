@@ -25,7 +25,7 @@ mod schedule;
 use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
-use blocking_rules::{build_app_group, build_website_group, render_apps};
+use blocking_rules::{PAGE_SIZE, build_app_group, build_website_group, render_apps};
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
@@ -45,6 +45,12 @@ struct Editor {
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
+    sites_search: gtk::SearchEntry,
+    exceptions_search: gtk::SearchEntry,
+    sites_limit: Cell<usize>,
+    exceptions_limit: Cell<usize>,
+    sites_announce_debounce: RefCell<Option<glib::SourceId>>,
+    exceptions_announce_debounce: RefCell<Option<glib::SourceId>>,
     add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
@@ -78,6 +84,16 @@ impl Editor {
         let add_site = adw::EntryRow::builder()
             .title("Add website, e.g. reddit.com")
             .show_apply_button(true)
+            .build();
+        let sites_search = gtk::SearchEntry::builder()
+            .placeholder_text("Search websites")
+            .hexpand(true)
+            .margin_top(12)
+            .build();
+        let exceptions_search = gtk::SearchEntry::builder()
+            .placeholder_text("Search website exceptions")
+            .hexpand(true)
+            .margin_top(12)
             .build();
         let add_exception = adw::EntryRow::builder()
             .title("Add exception, e.g. linkedin.com")
@@ -143,6 +159,12 @@ impl Editor {
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
+            sites_search,
+            exceptions_search,
+            sites_limit: Cell::new(PAGE_SIZE),
+            exceptions_limit: Cell::new(PAGE_SIZE),
+            sites_announce_debounce: RefCell::new(None),
+            exceptions_announce_debounce: RefCell::new(None),
             add_site,
             import_sites,
             add_exception,
@@ -190,6 +212,15 @@ impl Editor {
             cancellable.cancel();
         }
         self.importing.set(false);
+    }
+
+    pub(super) fn cancel_search_announcements(&self) {
+        if let Some(id) = self.sites_announce_debounce.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
+            id.remove();
+        }
     }
 }
 

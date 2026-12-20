@@ -381,8 +381,37 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     }
     range_builder.append(&day_box);
 
+    let overnight_hint = gtk::Label::builder()
+        .label("Overnight: continues into the next day")
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["caption", "muted-text"])
+        .build();
+
     let start_spin = make_time_spin(540, 0, 1439, false, &schedule_error);
     let end_spin = make_time_spin(1020, 1, 1440, true, &schedule_error);
+
+    let sync_overnight_hint = {
+        let (start_spin, end_spin, overnight_hint) =
+            (start_spin.clone(), end_spin.clone(), overnight_hint.clone());
+        move || {
+            let overnight = match (
+                parse_hm(&start_spin.text(), false),
+                parse_hm(&end_spin.text(), true),
+            ) {
+                (Ok(start_min), Ok(end_min)) => end_min > 0 && end_min < start_min,
+                _ => false,
+            };
+            overnight_hint.set_visible(overnight);
+        }
+    };
+    for spin in [&start_spin, &end_spin] {
+        let sync_val = sync_overnight_hint.clone();
+        spin.connect_value_changed(move |_| sync_val());
+        let sync_txt = sync_overnight_hint.clone();
+        spin.connect_changed(move |_| sync_txt());
+    }
 
     {
         let ed = ed.clone();
@@ -463,6 +492,7 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     time_row.append(&end_pair);
     time_row.append(&add_range_btn);
     range_builder.append(&time_row);
+    range_builder.append(&overnight_hint);
     range_builder.append(schedule_error.widget());
 
     sched_group.add(&range_builder);

@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, Settings, TimeZone, fixed_zone, today_key, utc_offset,
+    Block, CompiledSchedule, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, TimeZone,
+    fixed_zone, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
@@ -40,8 +41,6 @@ pub(crate) fn min_typing_seconds(char_count: usize) -> f64 {
     (char_count as f64 * RANDOM_SECONDS_PER_CHAR).max(RANDOM_MIN_TYPING_FLOOR)
 }
 
-const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
-const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 const MAX_EVENTS: usize = 200;
 /// More blocks than anyone needs; keeps the state file bounded.
 const MAX_BLOCKS: usize = 500;
