@@ -44,6 +44,23 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.4.0" date="2026-12-20">
+      <description>
+        <p>
+          A major update with website allowlists, daily usage limits, window-title blocking,
+          cooldown locks, recurring freeze schedules, and comprehensive accessibility, performance,
+          and security improvements.
+        </p>
+        <ul>
+          <li>Website allowlist mode, per-block exceptions, and automatic daily usage limits</li>
+          <li>Window-title blocking, recurring freeze schedules, and schedule pause or skip-next controls</li>
+          <li>Cooldown locks, split session/settings unlock scopes, and live undo-grace dialogs</li>
+          <li>Cold Turkey and LeechBlock blocklist import, JSON config export/import, and block duplication</li>
+          <li>Unified Focus view, blocked-site statistics, and WCAG 2.2 accessibility improvements</li>
+          <li>Background IPC and caching performance improvements plus hardened enforcement and tamper resistance</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-10">
       <description>
         <p>Scheduled blocks end on time after the computer wakes from sleep on Linux.</p>
