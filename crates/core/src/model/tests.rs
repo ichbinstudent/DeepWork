@@ -617,16 +617,39 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
     let root_bin_str = root_bin.to_str().unwrap();
     assert!(verify_linux_allow_path(root_bin_str).is_ok());
 
-    // Rejects nonexistent paths.
-    assert!(verify_linux_allow_path("/usr/bin/deepwork-definitely-missing-bin").is_err());
+    // Rejects untrimmed paths as non-canonical syntax.
+    let untrimmed = format!("  {root_bin_str}  ");
+    let err = verify_linux_allow_path(&untrimmed).unwrap_err();
+    assert!(
+        err.0
+            .contains("must be canonical absolute executable paths"),
+        "unexpected error: {}",
+        err.0
+    );
 
-    // Rejects directories.
-    assert!(verify_linux_allow_path("/usr/bin").is_err());
+    // Rejects nonexistent paths with expected message and path interpolation.
+    let missing = "/usr/bin/deepwork-definitely-missing-bin";
+    let err = verify_linux_allow_path(missing).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{missing}”"))
+            && err.0.contains("does not exist or cannot be resolved"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // Rejects directories with expected message and path interpolation.
+    let err = verify_linux_allow_path("/usr/bin").unwrap_err();
+    assert!(
+        err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
+        "unexpected error: {}",
+        err.0
+    );
 
     // Rejects symlinks to root-owned binaries (not canonical).
     let dir = std::env::temp_dir().join(format!("deepwork-allow-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    let link = dir.join("sh-link");
+    let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+    let link = canonical_dir.join("sh-link");
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&root_bin, &link).unwrap();
     let err = verify_linux_allow_path(link.to_str().unwrap()).unwrap_err();
@@ -636,10 +659,32 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
         err.0
     );
 
-    // Rejects non-root-owned user files (when test runs unprivileged).
-    let user_file = dir.join("fake-firefox");
+    // Rejects symlinks to directories as non-canonical before checking file type.
+    let dir_link = canonical_dir.join("usr-bin-link");
+    let _ = std::fs::remove_file(&dir_link);
+    std::os::unix::fs::symlink("/usr/bin", &dir_link).unwrap();
+    let err = verify_linux_allow_path(dir_link.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.0.contains("not a canonical path"),
+        "expected non-canonical error before file-type check, got: {}",
+        err.0
+    );
+
+    // Rejects non-root-owned user files (when test runs unprivileged),
+    // and rejects symlinks to non-root files as non-canonical before checking ownership.
+    let user_file = canonical_dir.join("fake-firefox");
     std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
     let user_canonical = std::fs::canonicalize(&user_file).unwrap();
+    let user_link = canonical_dir.join("fake-firefox-link");
+    let _ = std::fs::remove_file(&user_link);
+    std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
+    let err = verify_linux_allow_path(user_link.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.0.contains("not a canonical path"),
+        "expected non-canonical error before ownership check, got: {}",
+        err.0
+    );
+
     let meta = std::fs::metadata(&user_canonical).unwrap();
     use std::os::unix::fs::MetadataExt;
     if meta.uid() != 0 {
@@ -658,30 +703,79 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
 fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
     use std::os::unix::fs::MetadataExt;
 
-    // Canonical root-owned file resolves to itself.
+    // Canonical root-owned file resolves to itself (including with surrounding whitespace).
     let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
     let root_bin_str = root_bin.to_str().unwrap();
     assert_eq!(
         resolve_linux_allow_path(root_bin_str).unwrap(),
         root_bin_str
     );
+    assert_eq!(
+        resolve_linux_allow_path(&format!("  {root_bin_str}\t\n")).unwrap(),
+        root_bin_str
+    );
 
-    // Symlink to a root-owned file resolves to the canonical target.
+    // Symlink to a root-owned file resolves to the canonical target (including when trimmed).
     let dir = std::env::temp_dir().join(format!("deepwork-resolve-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let link = dir.join("sh-link");
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&root_bin, &link).unwrap();
+    let link_str = link.to_str().unwrap();
+    assert_eq!(resolve_linux_allow_path(link_str).unwrap(), root_bin_str);
     assert_eq!(
-        resolve_linux_allow_path(link.to_str().unwrap()).unwrap(),
+        resolve_linux_allow_path(&format!("  {link_str}  ")).unwrap(),
         root_bin_str
     );
 
-    // Rejects missing paths, relative names, and directories.
-    assert!(resolve_linux_allow_path("/usr/bin/deepwork-definitely-missing-bin").is_err());
+    // Rejects missing paths (with trimmed path interpolation), relative names, and directories.
+    let missing = "/usr/bin/deepwork-definitely-missing-bin";
+    let err = resolve_linux_allow_path(missing).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{missing}”"))
+            && err.0.contains("does not exist or cannot be resolved"),
+        "unexpected error: {}",
+        err.0
+    );
+    let err = resolve_linux_allow_path(&format!("  {missing}  ")).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{missing}”"))
+            && err.0.contains("does not exist or cannot be resolved"),
+        "expected trimmed path in error, got: {}",
+        err.0
+    );
     assert!(resolve_linux_allow_path("firefox").is_err());
     assert!(resolve_linux_allow_path("./sh").is_err());
-    assert!(resolve_linux_allow_path("/usr/bin").is_err());
+    let err = resolve_linux_allow_path("/usr/bin").unwrap_err();
+    assert!(
+        err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
+        "unexpected error: {}",
+        err.0
+    );
+    let err = resolve_linux_allow_path("  /usr/bin  ").unwrap_err();
+    assert!(
+        err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
+        "expected trimmed path in directory error, got: {}",
+        err.0
+    );
+
+    // Rejects symlinks whose resolved target is not a canonical UTF-8 path (e.g. contains `\n`)
+    // before inspecting metadata or ownership.
+    let newline_target = dir.join("bad\nname");
+    let _ = std::fs::create_dir_all(&newline_target);
+    let newline_link = dir.join("newline-link");
+    let _ = std::fs::remove_file(&newline_link);
+    std::os::unix::fs::symlink(&newline_target, &newline_link).unwrap();
+    let newline_link_str = newline_link.to_str().unwrap();
+    let err = resolve_linux_allow_path(&format!("  {newline_link_str}  ")).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{newline_link_str}”"))
+            && err
+                .0
+                .contains("does not resolve to a valid UTF-8 canonical path"),
+        "expected UTF-8/canonical target error before metadata check, got: {}",
+        err.0
+    );
 
     // Rejects non-root files and symlinks to non-root files (when test runs unprivileged).
     let user_file = dir.join("user-bin");
@@ -697,9 +791,10 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
         let user_link = dir.join("user-link");
         let _ = std::fs::remove_file(&user_link);
         std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
-        let err = resolve_linux_allow_path(user_link.to_str().unwrap()).unwrap_err();
+        let user_link_str = user_link.to_str().unwrap();
+        let err = resolve_linux_allow_path(&format!("  {user_link_str}  ")).unwrap_err();
         assert!(
-            err.0.contains("not owned by root"),
+            err.0.contains(&format!("“{user_link_str}”")) && err.0.contains("not owned by root"),
             "unexpected error: {}",
             err.0
         );
