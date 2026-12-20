@@ -19,6 +19,38 @@ struct AutostartCache {
     ids: HashSet<String>,
 }
 
+/// Live executable identity and raw command line used to revalidate cached
+/// process entries across `execve(2)`.
+#[derive(PartialEq, Eq)]
+struct LiveExec {
+    exe_link: PathBuf,
+    exe_dev: u64,
+    exe_ino: u64,
+    exe_uid: u32,
+    cmdline: Vec<u8>,
+}
+
+impl LiveExec {
+    fn read(base: &str) -> Option<Self> {
+        let exe_path = format!("{base}/exe");
+        let exe_meta = fs::metadata(&exe_path).ok()?;
+        let exe_link = fs::read_link(&exe_path).ok()?;
+        let cmdline = fs::read(format!("{base}/cmdline")).unwrap_or_default();
+        Some(Self {
+            exe_link,
+            exe_dev: exe_meta.dev(),
+            exe_ino: exe_meta.ino(),
+            exe_uid: exe_meta.uid(),
+            cmdline,
+        })
+    }
+}
+
+struct CachedProc {
+    proc: Proc,
+    exec: LiveExec,
+}
+
 /// Lists processes from `/proc`. Only processes of people's user accounts
 /// count as closable; root and system accounts (services such as databases,
 /// web servers or systemd-resolved) are never closed, whatever a block says.
@@ -29,9 +61,10 @@ pub struct ProcFs {
     /// (input methods, applets, agents), not an app to close.
     autostart: PathBuf,
     autostart_cache: Mutex<Option<AutostartCache>>,
-    /// User processes seen on the previous tick (pid to raw [`Proc`]), so
-    /// unchanged processes only need `metadata` and `stat` on later ticks.
-    known: Mutex<HashMap<u32, Proc>>,
+    /// User processes seen on the previous tick (pid to cached [`Proc`] and live
+    /// exec identity), so unchanged processes skip cgroup parsing and string
+    /// reconstruction while `execve(2)` or command-line changes invalidate the entry.
+    known: Mutex<HashMap<u32, CachedProc>>,
 }
 
 impl ProcFs {
@@ -162,27 +195,37 @@ impl ProcessTable for ProcFs {
             let Some((comm, ppid, start_time)) = parse_stat(&stat) else {
                 continue;
             };
-            let p = match known.remove(&pid) {
-                Some(mut cached) if cached.start_time == start_time && cached.comm == comm => {
-                    cached.ppid = ppid;
+            let Some(exec) = LiveExec::read(&base) else {
+                continue;
+            };
+            let entry = match known.remove(&pid) {
+                Some(mut cached)
+                    if cached.proc.start_time == start_time
+                        && cached.proc.comm == comm
+                        && cached.exec == exec =>
+                {
+                    cached.proc.ppid = ppid;
                     cached
                 }
                 _ => {
-                    let Some(p) =
-                        read_proc_details(pid, &base, uid, self.uid_min, comm, ppid, start_time)
-                    else {
-                        continue;
-                    };
-                    p
+                    let proc = build_proc_details(
+                        pid,
+                        &base,
+                        uid,
+                        self.uid_min,
+                        (comm, ppid, start_time),
+                        &exec,
+                    );
+                    CachedProc { proc, exec }
                 }
             };
-            now.insert(pid, p);
+            now.insert(pid, entry);
         }
         *known = now;
         known
             .values()
-            .cloned()
-            .map(|mut p| {
+            .map(|cached| {
+                let mut p = cached.proc.clone();
                 clear_autostart_unit(&mut p, &system);
                 p
             })
@@ -251,28 +294,26 @@ fn read_proc_identity(pid: u32) -> Option<(u32, u32, u64)> {
     Some((uid, ppid, start_time))
 }
 
-fn read_proc_details(
+fn build_proc_details(
     pid: u32,
     base: &str,
     uid: u32,
     uid_min: u32,
-    comm: String,
-    ppid: u32,
-    start_time: u64,
-) -> Option<Proc> {
-    let exe = fs::read_link(format!("{base}/exe"))
-        .ok()?
+    (comm, ppid, start_time): (String, u32, u64),
+    exec: &LiveExec,
+) -> Proc {
+    let exe = exec
+        .exe_link
         .to_string_lossy()
         .trim_end_matches(" (deleted)")
         .to_string();
-    // The kernel's link to the running file, so a rename or a replaced file
-    // can't lie about who owns it.
-    let system_exe = fs::metadata(format!("{base}/exe")).is_ok_and(|m| m.uid() == 0);
-    let cmdline = fs::read(format!("{base}/cmdline")).unwrap_or_default();
-    let argv0 =
-        String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).to_string();
+    // Derived from the kernel's link metadata to the running file, so a rename
+    // or a replaced file can't lie about who owns it.
+    let system_exe = exec.exe_uid == 0;
+    let argv0 = String::from_utf8_lossy(exec.cmdline.split(|b| *b == 0).next().unwrap_or_default())
+        .to_string();
     let cgroup = fs::read_to_string(format!("{base}/cgroup")).unwrap_or_default();
-    Some(Proc {
+    Proc {
         pid,
         ppid,
         privileged: !is_user_account(uid, uid_min),
@@ -280,7 +321,7 @@ fn read_proc_details(
         exe,
         system_exe,
         argv0,
-        cmdline: String::from_utf8_lossy(&cmdline)
+        cmdline: String::from_utf8_lossy(&exec.cmdline)
             .split('\0')
             .filter(|a| !a.is_empty())
             .collect::<Vec<_>>()
@@ -288,7 +329,7 @@ fn read_proc_details(
         app_id: app_id_from_cgroup(&cgroup),
         app_unit: app_unit_from_cgroup(&cgroup).map(str::to_string),
         start_time,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -296,8 +337,16 @@ pub fn read_proc(pid: u32, uid_min: u32) -> Option<Proc> {
     let base = format!("/proc/{pid}");
     let uid = fs::metadata(&base).ok()?.uid();
     let stat = fs::read_to_string(format!("{base}/stat")).ok()?;
-    let (comm, ppid, start_time) = parse_stat(&stat)?;
-    read_proc_details(pid, &base, uid, uid_min, comm, ppid, start_time)
+    let stat_fields = parse_stat(&stat)?;
+    let exec = LiveExec::read(&base)?;
+    Some(build_proc_details(
+        pid,
+        &base,
+        uid,
+        uid_min,
+        stat_fields,
+        &exec,
+    ))
 }
 
 #[cfg(test)]

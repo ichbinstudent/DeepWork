@@ -784,17 +784,16 @@ struct UnlockSubmit {
 }
 
 impl UnlockSubmit {
-    fn run(&self, response: String, on_error: impl FnOnce() + 'static) {
+    fn run(&self, response: String, on_error: impl FnOnce(String) + 'static) {
         if self.in_flight.get() {
             return;
         }
         self.in_flight.set(true);
         self.go.set_sensitive(false);
         self.input.set_sensitive(false);
-        let (ctx, dialog, input, error, id, name, scope, in_flight, then) = (
+        let (ctx, dialog, error, id, name, scope, in_flight, then) = (
             self.ctx.clone(),
             self.dialog.clone(),
-            self.input.clone(),
             self.error.clone(),
             self.id.clone(),
             self.name.clone(),
@@ -804,23 +803,26 @@ impl UnlockSubmit {
         );
         self.ctx.store.run_and_refresh(
             move |c| c.unlock(&id, &response, scope),
-            move |res| {
-                in_flight.set(false);
-                match res {
-                    Ok(_) => {
-                        error.clear();
-                        dialog.close();
-                        then();
-                        after_unlock(&ctx, scope, &name);
-                    }
-                    Err(e) => {
-                        input.set_sensitive(true);
-                        error.set(&crate::util::log_and_format_client_error(&e));
-                        on_error();
-                    }
+            move |res| match res {
+                Ok(_) => {
+                    in_flight.set(false);
+                    error.clear();
+                    dialog.close();
+                    then();
+                    after_unlock(&ctx, scope, &name);
+                }
+                Err(e) => {
+                    let err_msg = crate::util::log_and_format_client_error(&e);
+                    error.set(&err_msg);
+                    on_error(err_msg);
                 }
             },
         );
+    }
+
+    fn finish_error(&self) {
+        self.in_flight.set(false);
+        self.input.set_sensitive(true);
     }
 }
 
@@ -895,14 +897,18 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                 dialog.close();
                 return;
             };
-            shown.set_label(&challenge);
-            progress.set_label(&format!("0 / {} correct", challenge.chars().count()));
+            let current_challenge = Rc::new(RefCell::new(challenge));
+            shown.set_label(&current_challenge.borrow());
+            progress.set_label(&format!(
+                "0 / {} correct",
+                current_challenge.borrow().chars().count()
+            ));
             let last = Rc::new(RefCell::new(String::new()));
             let guard = Rc::new(Cell::new(false));
             let in_flight = Rc::new(Cell::new(false));
             {
-                let (challenge, go, progress, last, guard, in_flight, entry_error) = (
-                    challenge.clone(),
+                let (current_challenge, go, progress, last, guard, in_flight, entry_error) = (
+                    current_challenge.clone(),
                     go.clone(),
                     progress.clone(),
                     last.clone(),
@@ -926,6 +932,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                         return;
                     }
                     *last.borrow_mut() = text.clone();
+                    let challenge = current_challenge.borrow();
                     let correct = challenge
                         .chars()
                         .zip(text.chars())
@@ -946,7 +953,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                     } else {
                         entry_error.clear();
                     }
-                    go.set_sensitive(!in_flight.get() && text == challenge);
+                    go.set_sensitive(!in_flight.get() && text.as_str() == challenge.as_str());
                 });
             }
             let submitter = Rc::new(UnlockSubmit {
@@ -962,13 +969,56 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                 then: then.clone(),
             });
             let submit: Rc<dyn Fn()> = {
-                let (submitter, entry, go, challenge) =
-                    (submitter, entry.clone(), go.clone(), challenge.clone());
+                let (submitter, shown, entry, progress, current_challenge, last, guard) = (
+                    submitter,
+                    shown.clone(),
+                    entry.clone(),
+                    progress.clone(),
+                    current_challenge.clone(),
+                    last.clone(),
+                    guard.clone(),
+                );
                 Rc::new(move || {
                     let response = entry.text().to_string();
-                    let (entry, go, challenge) = (entry.clone(), go.clone(), challenge.clone());
-                    submitter.run(response, move || {
-                        go.set_sensitive(entry.text().as_str() == challenge.as_str());
+                    let (submitter2, shown, entry, progress, current_challenge, last, guard) = (
+                        submitter.clone(),
+                        shown.clone(),
+                        entry.clone(),
+                        progress.clone(),
+                        current_challenge.clone(),
+                        last.clone(),
+                        guard.clone(),
+                    );
+                    submitter.run(response, move |err_msg| {
+                        let ctx = submitter2.ctx.clone();
+                        let id_refresh = submitter2.id.clone();
+                        let scope = submitter2.scope;
+                        ctx.store.run_and_refresh(
+                            move |c| c.unlock_challenge(&id_refresh, scope),
+                            move |refresh_res| {
+                                if let Ok(next_challenge) = refresh_res {
+                                    *current_challenge.borrow_mut() = next_challenge.clone();
+                                    shown.set_label(&next_challenge);
+                                    guard.set(true);
+                                    last.borrow_mut().clear();
+                                    entry.set_text("");
+                                    guard.set(false);
+                                    progress.set_label(&format!(
+                                        "0 / {} correct",
+                                        next_challenge.chars().count()
+                                    ));
+                                    submitter2.go.set_sensitive(false);
+                                } else {
+                                    submitter2.go.set_sensitive(
+                                        entry.text().as_str()
+                                            == current_challenge.borrow().as_str(),
+                                    );
+                                }
+                                submitter2.finish_error();
+                                submitter2.error.set(&err_msg);
+                                entry.grab_focus();
+                            },
+                        );
                     });
                 })
             };
@@ -1025,12 +1075,13 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
         then,
     });
     let submit: Rc<dyn Fn()> = {
-        let (submitter, pw, go) = (submitter, pw.clone(), go.clone());
+        let (submitter, pw) = (submitter, pw.clone());
         Rc::new(move || {
             let text = pw.text().to_string();
-            let (pw, go) = (pw.clone(), go.clone());
-            submitter.run(text, move || {
-                go.set_sensitive(true);
+            let (submitter2, pw) = (submitter.clone(), pw.clone());
+            submitter.run(text, move |_| {
+                submitter2.finish_error();
+                submitter2.go.set_sensitive(true);
                 pw.grab_focus();
             });
         })
