@@ -432,7 +432,10 @@ fn passwords_roundtrip() {
     let password = random_text(12);
     let other = password[1..].to_string();
     let h = hash_password(&password);
+    let h2 = hash_password(&password);
+    assert_ne!(h, h2);
     assert!(verify_password(&password, &h));
+    assert!(verify_password(&password, &h2));
     assert!(!verify_password(&other, &h));
     assert!(!verify_password(&password, "garbage"));
 }
@@ -456,6 +459,7 @@ fn schedules_in_other_time_zones() {
 
 #[test]
 fn random_text_uses_alphabet() {
+    assert_eq!(random_text(0), "");
     let t = random_text(50);
     assert_eq!(t.len(), 50);
     assert!(t.bytes().all(|c| RANDOM_ALPHABET.contains(&c)));
@@ -1063,4 +1067,48 @@ fn warning_minutes_validation_parsing_and_serde() {
         ..old.clone()
     };
     assert!(settings_weakening(&old, &new).is_empty());
+}
+
+#[test]
+fn upgrading_from_no_lock_is_not_weakening() {
+    let old = validate_config(BlockConfig {
+        websites: vec!["example.com".into()],
+        lock: LockKind::None,
+        random_length: 40,
+        cooldown_minutes: 30,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for lock in [
+        LockKind::Random,
+        LockKind::Password,
+        LockKind::Cooldown,
+        LockKind::Restart,
+        LockKind::Strict,
+        LockKind::Hardcore,
+    ] {
+        let mut upgraded = old.clone();
+        upgraded.lock = lock;
+        if lock == LockKind::Random {
+            upgraded.random_length = 12;
+        }
+        if lock == LockKind::Cooldown {
+            upgraded.cooldown_minutes = MIN_COOLDOWN_MINUTES;
+        }
+        let upgraded = validate_config(upgraded).unwrap();
+        assert!(
+            weakening_reasons(&old, &upgraded, lock == LockKind::Password).is_empty(),
+            "upgrading from None to {lock:?} should not be weakening"
+        );
+    }
+
+    // Upgrading the lock while also removing a website is still weakening.
+    let mut mixed = old.clone();
+    mixed.lock = LockKind::Hardcore;
+    mixed.websites.clear();
+    assert_eq!(
+        weakening_reasons(&old, &mixed, false),
+        vec!["remove websites"]
+    );
 }

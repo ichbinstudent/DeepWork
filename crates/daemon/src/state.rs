@@ -159,6 +159,8 @@ pub struct Daemon {
     events: VecDeque<Event>,
     next_seq: u64,
     was_enforcing: HashSet<String>,
+    was_active: HashSet<String>,
+    was_on_break: HashSet<String>,
     was_locked: HashSet<String>,
     was_frozen: bool,
     was_hardcore: bool,
@@ -267,6 +269,8 @@ impl Daemon {
             events: VecDeque::new(),
             next_seq: 1,
             was_enforcing: HashSet::new(),
+            was_active: HashSet::new(),
+            was_on_break: HashSet::new(),
             was_locked: HashSet::new(),
             was_frozen: false,
             was_hardcore: false,
@@ -500,7 +504,16 @@ impl Daemon {
     }
 
     fn build_plan(&mut self, now: f64) -> Arc<Plan> {
+        enum Transition {
+            BlockStarted(String),
+            BlockEnded(String),
+            BreakStarted(String, Option<f64>),
+            BreakEnded(String),
+        }
+
         let mut enforcing_now = HashSet::new();
+        let mut active_now = HashSet::new();
+        let mut on_break_now = HashSet::new();
         let mut locked_now = HashSet::new();
         let mut transitions = Vec::new();
         let mut hardcore_wanted: f64 = 0.0;
@@ -513,30 +526,65 @@ impl Daemon {
             if b.settings_locked(now, &self.boot_id) {
                 locked_now.insert(b.id.clone());
             }
-            if b.enforcing(now) {
-                enforcing_now.insert(b.id.clone());
-                if !self.was_enforcing.contains(&b.id) {
-                    transitions.push((true, b.config.name.clone()));
+            let in_window = b.in_window(now);
+            let on_break = in_window && b.on_break(now);
+            let was_active = self.was_active.contains(&b.id);
+            let was_on_break = self.was_on_break.contains(&b.id);
+            if in_window {
+                active_now.insert(b.id.clone());
+                if on_break {
+                    on_break_now.insert(b.id.clone());
+                    if !was_active || !was_on_break {
+                        transitions.push(Transition::BreakStarted(
+                            b.config.name.clone(),
+                            break_resume_time(b, now),
+                        ));
+                    }
+                } else {
+                    enforcing_now.insert(b.id.clone());
+                    if !was_active {
+                        transitions.push(Transition::BlockStarted(b.config.name.clone()));
+                    } else if was_on_break {
+                        transitions.push(Transition::BreakEnded(b.config.name.clone()));
+                    }
                 }
-            } else if self.was_enforcing.contains(&b.id) {
-                transitions.push((false, b.config.name.clone()));
+            } else if was_active {
+                transitions.push(Transition::BlockEnded(b.config.name.clone()));
             }
         }
-        for (started, name) in transitions {
-            if started {
-                self.push_event(
-                    now,
-                    "block_started",
-                    format!("{name} is on"),
-                    "Time to focus.".into(),
-                );
-            } else {
-                self.push_event(
-                    now,
-                    "block_ended",
-                    format!("{name} is off"),
-                    "Distractions are unblocked.".into(),
-                );
+        for t in transitions {
+            match t {
+                Transition::BlockStarted(name) => {
+                    self.push_event(
+                        now,
+                        "block_started",
+                        format!("{name} is on"),
+                        "Time to focus.".into(),
+                    );
+                }
+                Transition::BlockEnded(name) => {
+                    self.push_event(
+                        now,
+                        "block_ended",
+                        format!("{name} is off"),
+                        "Distractions are unblocked.".into(),
+                    );
+                }
+                Transition::BreakStarted(name, resume) => {
+                    let body = match resume {
+                        Some(until) => format!("Blocking resumes at {}.", format_time(until)),
+                        None => "Blocking is paused for a break.".into(),
+                    };
+                    self.push_event(now, "break_started", format!("{name} is on a break"), body);
+                }
+                Transition::BreakEnded(name) => {
+                    self.push_event(
+                        now,
+                        "break_ended",
+                        format!("{name} resumed"),
+                        "Break is over. Time to focus.".into(),
+                    );
+                }
             }
         }
 
@@ -560,6 +608,8 @@ impl Daemon {
             });
 
         self.was_enforcing = enforcing_now;
+        self.was_active = active_now;
+        self.was_on_break = on_break_now;
         self.was_locked = locked_now;
         self.was_frozen = frozen;
 
@@ -571,107 +621,63 @@ impl Daemon {
             block_tunnels,
             ..Plan::default()
         };
-        {
-            let Persisted {
-                blocks,
-                lock_order,
-                next_lock_order,
-                ..
-            } = &mut self.p;
-            let mut locked_sites: HashSet<String> = HashSet::new();
-            let mut new_locked: Vec<String> = Vec::new();
-            for b in blocks.iter() {
-                let enforcing = self.was_enforcing.contains(&b.id);
-                let locked = self.was_locked.contains(&b.id);
-                if enforcing {
-                    plan.apps.block.extend(
-                        b.config
-                            .effective_apps()
-                            .into_iter()
-                            .map(|a| (a, b.config.name.clone())),
-                    );
-                    if let Some(allowed) = b.config.allowed_apps() {
-                        plan.apps
-                            .allow_only
-                            .push((allowed.to_vec(), b.config.name.clone()));
+        for b in &self.p.blocks {
+            if !self.was_enforcing.contains(&b.id) {
+                continue;
+            }
+            plan.apps.block.extend(
+                b.config
+                    .effective_apps()
+                    .into_iter()
+                    .map(|a| (a, b.config.name.clone())),
+            );
+            if let Some(allowed) = b.config.allowed_apps() {
+                plan.apps
+                    .allow_only
+                    .push((allowed.to_vec(), b.config.name.clone()));
+            }
+            if let Some(allowed) = b.config.allowed_websites() {
+                plan.allow_domains.push(allowed.iter().cloned().collect());
+            }
+            let meta = BlockMeta {
+                block_name: b.config.name.clone(),
+                unblock_at: b.window(now).map(|(_, end)| end),
+                break_available: b.config.allowance_minutes > 0
+                    && b.allowance_left(now) >= MIN_BREAK_CHARGE
+                    && effective_break_cooldown_until(b, now) == 0.0,
+            };
+            visit_effective_websites(&b.config, |site| {
+                if !plan.domains.contains(site) {
+                    plan.domains.insert(site.to_string());
+                }
+                match plan.domain_meta.get_mut(site) {
+                    Some(existing) => {
+                        let replace_owner = match (existing.unblock_at, meta.unblock_at) {
+                            (Some(a), Some(b)) => b > a,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if replace_owner {
+                            existing.block_name = meta.block_name.clone();
+                            existing.unblock_at = meta.unblock_at;
+                        }
+                        existing.break_available &= meta.break_available;
                     }
-                    if let Some(allowed) = b.config.allowed_websites() {
-                        plan.allow_domains.push(allowed.iter().cloned().collect());
+                    None => {
+                        plan.domain_meta.insert(site.to_string(), meta.clone());
                     }
                 }
-                if enforcing || locked {
-                    let meta = enforcing.then(|| BlockMeta {
-                        block_name: b.config.name.clone(),
-                        unblock_at: b.window(now).map(|(_, end)| end),
-                        break_available: b.config.allowance_minutes > 0
-                            && b.allowance_left(now) >= MIN_BREAK_CHARGE
-                            && effective_break_cooldown_until(b, now) == 0.0,
-                    });
-                    new_locked.clear();
-                    visit_effective_websites(&b.config, |site| {
-                        if let Some(meta) = &meta {
-                            if !plan.domains.contains(site) {
-                                plan.domains.insert(site.to_string());
-                            }
-                            match plan.domain_meta.get_mut(site) {
-                                Some(existing) => {
-                                    let replace_owner = match (existing.unblock_at, meta.unblock_at)
-                                    {
-                                        (Some(a), Some(b)) => b > a,
-                                        (None, Some(_)) => true,
-                                        _ => false,
-                                    };
-                                    if replace_owner {
-                                        existing.block_name = meta.block_name.clone();
-                                        existing.unblock_at = meta.unblock_at;
-                                    }
-                                    existing.break_available &= meta.break_available;
-                                }
-                                None => {
-                                    plan.domain_meta.insert(site.to_string(), meta.clone());
-                                }
-                            }
-                        }
-                        if locked {
-                            if !lock_order.contains_key(site) {
-                                new_locked.push(site.to_string());
-                            }
-                            locked_sites.insert(site.to_string());
-                        }
-                    });
-                    if locked && let Some(allowed) = b.config.allowed_websites() {
-                        for site in allowed {
-                            if !lock_order.contains_key(site.as_str()) {
-                                new_locked.push(site.clone());
-                            }
-                            locked_sites.insert(site.clone());
-                        }
-                    }
-                    if !new_locked.is_empty() {
-                        new_locked.sort_unstable();
-                        new_locked.dedup();
-                        for site in &new_locked {
-                            lock_order.insert(site.clone(), *next_lock_order);
-                            *next_lock_order += 1;
-                            self.dirty = true;
-                        }
-                    }
-                }
-            }
-            let before = lock_order.len();
-            lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
-            if lock_order.len() != before {
-                self.dirty = true;
-            }
-            if lock_order.is_empty() {
-                *next_lock_order = 0;
-            }
+            });
         }
+        self.order_locked_sites(now);
 
         plan.priority = plan.domains.iter().cloned().collect();
-        // Stable: the rest stays in alphabetical order.
-        plan.priority
-            .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+        if !self.p.lock_order.is_empty() {
+            // Stable: the rest stays in alphabetical order.
+            plan.priority.sort_by_cached_key(|site| {
+                self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
+            });
+        }
         if !plan.allow_domains.is_empty() {
             let candidates: BTreeSet<String> = plan
                 .allow_domains
@@ -688,8 +694,11 @@ impl Daemon {
                             .all(|allow| set_matches_domain(allow, site))
                 })
                 .collect();
-            plan.allowed_priority
-                .sort_by_key(|site| self.p.lock_order.get(site).copied().unwrap_or(u64::MAX));
+            if !self.p.lock_order.is_empty() {
+                plan.allowed_priority.sort_by_cached_key(|site| {
+                    self.p.lock_order.get(site).copied().unwrap_or(u64::MAX)
+                });
+            }
         }
         plan.hardcore_until = hardcore_until;
         plan.frozen = frozen;
@@ -1191,11 +1200,6 @@ impl Daemon {
     /// intermediate `serde_json::Value`. Caller must ensure the current time
     /// zone has been pinned and checked with [`Self::needs_zone_update`].
     pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
-        fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
-            let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
-            out.push(b'\n');
-            out
-        }
         match req {
             Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
             Request::Status {
@@ -1231,37 +1235,6 @@ impl Daemon {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         match req {
-            Request::CreateBlock { config, password } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::CreateBlock {
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
-            Request::UpdateBlock {
-                id,
-                config,
-                password,
-            } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::UpdateBlock {
-                        id,
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
             Request::Unlock {
                 id,
                 response,
@@ -1282,7 +1255,10 @@ impl Daemon {
                 wire.push(b'\n');
                 wire
             }
-            other => self.handle_prehashed_to_wire(other, None, now),
+            mut other => {
+                let hash = take_non_empty_password(&mut other).map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(other, hash, now)
+            }
         }
     }
 
@@ -2213,6 +2189,18 @@ impl Daemon {
     }
 }
 
+/// When a block currently on a manual or pomodoro break is scheduled to resume.
+fn break_resume_time(b: &Block, now: f64) -> Option<f64> {
+    let manual = b.paused(now).then_some(b.rt.pause_until);
+    let pomodoro = b
+        .pomodoro(now)
+        .and_then(|(on_break, left)| on_break.then_some(now + left));
+    match (manual, pomodoro) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Whether `set` contains `domain` or any parent domain of `domain`.
 fn set_matches_domain(set: &BTreeSet<String>, domain: &str) -> bool {
     let mut s = domain;
@@ -2343,6 +2331,24 @@ fn active_exit_cooldown(b: &Block, now: f64) -> Option<(ExitCooldownAction, f64)
         .filter(|&(_, &until)| until > 0.0 && now <= until + EXIT_COOLDOWN_GRACE)
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(&action, &until)| (action, until))
+}
+
+/// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.
+pub(crate) fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+/// Remove and return a non-empty password from requests that carry one,
+/// clearing the field to `None` even when it was `Some("")`.
+pub(crate) fn take_non_empty_password(req: &mut Request) -> Option<String> {
+    match req {
+        Request::CreateBlock { password, .. } | Request::UpdateBlock { password, .. } => {
+            password.take().filter(|p| !p.is_empty())
+        }
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
