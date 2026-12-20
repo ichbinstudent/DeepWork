@@ -8,7 +8,7 @@ use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, CompiledSchedule, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES,
     MAX_SESSION_MINUTES, MIN_COOLDOWN_MINUTES, TimeZone, current_zone, normalize_app_rule,
-    normalize_domain, validate_freeze_schedule,
+    normalize_website_rule, parse_schedule_pause_until, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{
     BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME,
@@ -30,6 +30,12 @@ const USAGE: &str = "usage: deepworkctl <command>
                          Strict/Hardcore blocks can be undone within 60s)
   break <block> <min>    take a break from an active block for <min> minutes
   end-break <block>      end a manual break early and resume blocking
+  pause-schedule <block> <duration|datetime>
+                         pause a block's schedule until a duration (e.g. 2h, 3d, 1w)
+                         or local date/time (e.g. 2026-12-28 09:00, 17:30)
+  skip-next <block>      skip the next scheduled occurrence of a block
+  resume-schedule <block>
+                         resume a paused or skipped schedule immediately
   unlock <block> [session|settings]
                          unlock a block's session (default) or settings with a
                          random-text, password, or cooldown lock
@@ -136,7 +142,7 @@ fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
                 .push(normalize_app_rule(app, mode).map_err(|e| format!("{a}: {e}"))?);
         } else {
             cfg.websites
-                .push(normalize_domain(a).map_err(|e| format!("{a}: {e}"))?);
+                .push(normalize_website_rule(a).map_err(|e| format!("{a}: {e}"))?);
         }
     }
     if cfg.websites.is_empty() && cfg.lists.is_empty() && cfg.apps.is_empty() {
@@ -662,6 +668,19 @@ fn parse_break<'a>(rest: &[&'a str]) -> Result<(&'a str, u32), String> {
     Ok((key, m))
 }
 
+/// Parse `pause-schedule` arguments: `<block> <duration|datetime>`.
+fn parse_pause_schedule<'a>(rest: &[&'a str], now: f64) -> Result<(&'a str, f64, String), String> {
+    let (key, spec) = match rest {
+        [key, spec] => (*key, (*spec).to_string()),
+        [key, date, time] => (*key, format!("{date} {time}")),
+        _ => {
+            return Err("usage: deepworkctl pause-schedule <block> <duration|datetime>".into());
+        }
+    };
+    let until = parse_schedule_pause_until(&spec, now)?;
+    Ok((key, until, spec))
+}
+
 fn confirm_strict_start(
     block: &BlockStatus,
     minutes: u32,
@@ -763,9 +782,20 @@ fn format_status_line(b: &BlockStatus, now: f64) -> String {
         }
     } else if let Some(end) = b.window_end.filter(|_| b.active) {
         format!("active, {} left", format_duration(end - now))
+    } else if b.schedule_paused_until > now {
+        format!(
+            "schedule paused until {}",
+            format_time(b.schedule_paused_until)
+        )
     } else {
         "off".to_string()
     };
+    if b.active && b.schedule_paused_until > now {
+        state.push_str(&format!(
+            " (schedule paused until {})",
+            format_time(b.schedule_paused_until)
+        ));
+    }
     if b.undo_grace_until > now {
         state.push_str(&format!(
             " (undo grace: {}s)",
@@ -1328,6 +1358,9 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
         ["stop", key] => cmd_stop(client, key),
         ["break", rest @ ..] => cmd_break(client, rest),
         ["end-break", key] => cmd_end_break(client, key),
+        ["pause-schedule", rest @ ..] => cmd_pause_schedule(client, rest),
+        ["skip-next", key] => cmd_skip_next(client, key),
+        ["resume-schedule", key] => cmd_resume_schedule(client, key),
         ["unlock", key] | ["unlock", key, "session"] => {
             cmd_unlock(client, key, UnlockScope::Session)
         }
@@ -1486,6 +1519,88 @@ fn cmd_end_break(client: &Client, key: &str) -> Result<(), CliExit> {
     let after_status = client.status().map_err(CliExit::fail)?;
     let after = after_status.blocks.iter().find(|x| x.id == b.id);
     println!("{}", format_end_break_message(b, after));
+    Ok(())
+}
+
+fn cmd_pause_schedule(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let t = now();
+    let (key, until, spec) = parse_pause_schedule(rest, t).map_err(CliExit::fail)?;
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    match client.pause_schedule(&b.id, until) {
+        Ok(()) => {}
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            report_cooldown(
+                client,
+                &b.id,
+                &format!("{key} {spec}"),
+                "pause-schedule",
+                &message,
+            );
+            return Err(CliExit::silent(1));
+        }
+        Err(e) => return Err(CliExit::fail(e)),
+    }
+    println!(
+        "Paused schedule for “{}” until {}",
+        b.config.name,
+        format_time(until)
+    );
+    Ok(())
+}
+
+fn cmd_skip_next(client: &Client, key: &str) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    match client.skip_next_schedule(&b.id) {
+        Ok(()) => {}
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            report_cooldown(client, &b.id, key, "skip-next", &message);
+            return Err(CliExit::silent(1));
+        }
+        Err(e) => return Err(CliExit::fail(e)),
+    }
+    let after_status = client.status().map_err(CliExit::fail)?;
+    let after = after_status.blocks.iter().find(|x| x.id == b.id);
+    let t = if after_status.now > 0.0 {
+        after_status.now
+    } else {
+        now()
+    };
+    if let Some(a) = after
+        && a.schedule_paused_until > t
+    {
+        if let Some(next) = a.next_sched_start {
+            println!(
+                "Skipped next scheduled window for “{}” (paused until {}, next at {})",
+                b.config.name,
+                format_time(a.schedule_paused_until),
+                format_time(next)
+            );
+        } else {
+            println!(
+                "Skipped next scheduled window for “{}” (paused until {})",
+                b.config.name,
+                format_time(a.schedule_paused_until)
+            );
+        }
+    } else {
+        println!("Skipped next scheduled window for “{}”", b.config.name);
+    }
+    Ok(())
+}
+
+fn cmd_resume_schedule(client: &Client, key: &str) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    client.resume_schedule(&b.id).map_err(CliExit::fail)?;
+    println!("Resumed schedule for “{}”", b.config.name);
     Ok(())
 }
 

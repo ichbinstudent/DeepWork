@@ -10,7 +10,7 @@ use gtk::{gio, glib};
 
 use crate::apps::{self, AppEntry};
 use crate::util::{FormError, FormStatus, has_focus_within};
-use crate::window::{Ctx, EditorReturnTarget};
+use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
 mod banner;
 mod blocking_rules;
@@ -88,7 +88,7 @@ impl Editor {
         let locked = existing.is_some_and(|b| b.settings_locked);
         let has_password = existing.is_some_and(|b| b.has_password);
         let add_site = adw::EntryRow::builder()
-            .title("Add website, e.g. reddit.com")
+            .title("Add website or URL path, e.g. reddit.com or youtube.com/shorts")
             .show_apply_button(true)
             .build();
         let sites_search = gtk::SearchEntry::builder()
@@ -102,7 +102,7 @@ impl Editor {
             .margin_top(12)
             .build();
         let add_exception = adw::EntryRow::builder()
-            .title("Add exception, e.g. linkedin.com")
+            .title("Add exception or path, e.g. youtube.com/@mitocw")
             .show_apply_button(true)
             .build();
         let add_app = adw::EntryRow::builder().show_apply_button(true).build();
@@ -168,7 +168,8 @@ impl Editor {
             ),
             exceptions_group: group(
                 "Website exceptions",
-                "Domains excluded from this block's filter lists. Subdomains are included; \
+                "Domains or URL paths excluded from this block's websites and filter lists. \
+                 Subdomains are included; path exceptions apply in supported browsers only, and \
                  hardcore blocks still block VPNs.",
             ),
             apps_group: group("Applications", ""),
@@ -315,16 +316,80 @@ fn attach_async_app_refresh(
     });
 }
 
+fn replace_or_open(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    open_fn: impl Fn(&Rc<Ctx>, Option<EditorReturnTarget>) + 'static,
+) {
+    let existing_is_some = existing.is_some();
+    let invoked_target = capture_return_target(ctx, existing);
+    if !ctx.has_active_editor() {
+        open_fn(ctx, Some(invoked_target));
+        return;
+    }
+    let ctx_replace = ctx.clone();
+    ctx.confirm_discard_editor(Rc::new(move || {
+        // Clear return target before popping so `blocks_nav.connect_popped`
+        // does not consume it mid-replacement.
+        let prev_return_target = ctx_replace.take_editor_return_target();
+        ctx_replace.blocks_nav.pop_to_tag("list");
+        let return_target = if existing_is_some {
+            Some(invoked_target.clone())
+        } else {
+            prev_return_target.or_else(|| Some(invoked_target.clone()))
+        };
+        open_fn(&ctx_replace, return_target);
+    }));
+}
+
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    let return_target = capture_return_target(ctx, existing);
-    open_with_draft_and_return(ctx, existing, None, Some(return_target), None);
+    let requested_target = existing
+        .map(|b| EditorTarget::Block(b.id.clone()))
+        .unwrap_or(EditorTarget::New);
+    let reuse_active = match (&requested_target, ctx.active_editor_target()) {
+        (EditorTarget::Block(id), Some(EditorTarget::Block(active_id))) => *id == active_id,
+        (EditorTarget::New, Some(EditorTarget::New)) => !ctx.has_unsaved_editor_changes(),
+        _ => false,
+    };
+    if reuse_active {
+        ctx.focus_active_editor();
+        return;
+    }
+
+    let existing_owned = existing.cloned();
+    replace_or_open(ctx, existing, move |ctx, return_target| {
+        let fresh = existing_owned
+            .as_ref()
+            .map(|b| ctx.store.block(&b.id).unwrap_or_else(|| b.clone()));
+        open_with_draft_and_return(ctx, fresh.as_ref(), None, return_target, None);
+    });
+}
+
+struct OpenRequest<'a> {
+    existing: Option<&'a BlockStatus>,
+    original: BlockConfig,
+    preserved: Option<PreservedDraft>,
+    target: EditorTarget,
+    return_target: Option<EditorReturnTarget>,
+    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 }
 
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    let return_target = capture_return_target(ctx, None);
-    open_inner(ctx, None, cfg, None, Some(return_target), None);
+    replace_or_open(ctx, None, move |ctx, return_target| {
+        open_inner(
+            ctx,
+            OpenRequest {
+                existing: None,
+                original: cfg.clone(),
+                preserved: None,
+                target: EditorTarget::Draft,
+                return_target,
+                pending_apps: None,
+            },
+        );
+    });
 }
 
 pub(super) fn open_duplicate_with_return(
@@ -337,7 +402,17 @@ pub(super) fn open_duplicate_with_return(
         .iter()
         .flat_map(|s| s.blocks.iter().map(|b| b.config.name.as_str()));
     let cfg = source.duplicate(existing_names);
-    open_inner(ctx, None, cfg, None, return_target, None);
+    open_inner(
+        ctx,
+        OpenRequest {
+            existing: None,
+            original: cfg,
+            preserved: None,
+            target: EditorTarget::Draft,
+            return_target,
+            pending_apps: None,
+        },
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -358,24 +433,31 @@ fn open_with_draft_and_return(
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
+    let target = existing
+        .map(|b| EditorTarget::Block(b.id.clone()))
+        .unwrap_or(EditorTarget::New);
     open_inner(
         ctx,
-        existing,
-        original,
-        preserved,
-        return_target,
-        pending_apps,
+        OpenRequest {
+            existing,
+            original,
+            preserved,
+            target,
+            return_target,
+            pending_apps,
+        },
     );
 }
 
-fn open_inner(
-    ctx: &Rc<Ctx>,
-    existing: Option<&BlockStatus>,
-    original: BlockConfig,
-    preserved: Option<PreservedDraft>,
-    return_target: Option<EditorReturnTarget>,
-    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
-) {
+fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
+    let OpenRequest {
+        existing,
+        original,
+        preserved,
+        target,
+        return_target,
+        pending_apps,
+    } = req;
     let cfg = preserved
         .as_ref()
         .map(|p| p.config.clone())
@@ -443,23 +525,31 @@ fn open_inner(
 
     let page = build_editor_page(&ed, &page_box, &prefs, &name, password_error, has_password);
 
+    let focus_editor: Rc<dyn Fn()> = {
+        let name = name.clone();
+        Rc::new(move || {
+            let _ = name.grab_focus();
+            let name_weak = name.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(name) = name_weak.upgrade()
+                    && name.is_visible()
+                    && name.is_sensitive()
+                    && name.is_mapped()
+                    && !has_focus_within(&name)
+                {
+                    let _ = name.grab_focus();
+                }
+            });
+        })
+    };
+
     ctx.set_editor_return_target(return_target);
+    ctx.set_active_editor(&page, target, focus_editor.clone());
     if ctx.current_page() != "focus" {
         ctx.go("focus");
     }
     ctx.blocks_nav.push(&page);
-    let _ = name.grab_focus();
-    let name_weak = name.downgrade();
-    glib::idle_add_local_once(move || {
-        if let Some(name) = name_weak.upgrade()
-            && name.is_visible()
-            && name.is_sensitive()
-            && name.is_mapped()
-            && !has_focus_within(&name)
-        {
-            let _ = name.grab_focus();
-        }
-    });
+    focus_editor();
 
     if let Some(rx) = pending_apps {
         attach_async_app_refresh(&page, &ed, rx);

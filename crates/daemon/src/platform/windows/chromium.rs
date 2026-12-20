@@ -92,8 +92,13 @@ struct Backup {
 }
 
 impl PolicyStore for RegistryPolicies {
-    fn apply(&self, domains: &[String], allowed: Option<&[String]>) -> io::Result<()> {
-        let changed = self.write(domains, allowed)?;
+    fn apply(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+    ) -> io::Result<()> {
+        let changed = self.write(domains, allowed, exceptions)?;
         if changed && matches!(self.hive, Hive::Machine) {
             announce_policy_change();
         }
@@ -167,13 +172,18 @@ impl RegistryPolicies {
         }
     }
 
-    fn write(&self, domains: &[String], allowed: Option<&[String]>) -> io::Result<bool> {
+    fn write(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+    ) -> io::Result<bool> {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let cache = &mut *guard;
         if domains.is_empty() && allowed.is_none() {
             return self.restore_locked(cache);
         }
-        let policy = chromium_policy(domains, allowed);
+        let policy = chromium_policy(domains, allowed, exceptions);
         let Some(policy) = policy.as_object() else {
             return Ok(false);
         };

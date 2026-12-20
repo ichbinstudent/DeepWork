@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::lists;
-use deepwork_core::model::{AppMode, MAX_WEBSITES, WebsiteMode};
+use deepwork_core::model::{AppMode, MAX_WEBSITES, WebsiteMode, is_path_or_wildcard_rule};
 use deepwork_core::protocol::{Capabilities, WebsiteAllowlistCoverage};
 use gtk::{gio, glib};
 
@@ -14,7 +14,7 @@ use crate::a11y;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    decorative_gicon, decorative_icon, icon_button_labeled, plural, rebuild_listbox,
+    decorative_gicon, decorative_icon, icon_button_labeled, pill, plural, rebuild_listbox,
     set_control_name, set_row_key,
 };
 
@@ -276,6 +276,57 @@ fn website_group_description(mode: WebsiteMode, caps: &Capabilities) -> String {
     }
 }
 
+fn browser_scoped_rules_note(caps: &Capabilities) -> String {
+    let os = platform_label(caps);
+    match (caps.chromium_policies, caps.firefox_policies) {
+        (true, true) => "URL path rules, wildcard rules, and domains with path exceptions apply \
+             in Chrome, Edge, Brave, Chromium, and Firefox only — unmanaged browsers and other \
+             apps aren't filtered. Restart already-open Firefox windows for policy changes to \
+             take effect."
+            .to_string(),
+        (false, true) => format!(
+            "URL path rules, wildcard rules, and domains with path exceptions apply in Firefox \
+             only on {os} — Chrome, Edge, Brave, Safari, other unmanaged browsers, and other apps \
+             aren't filtered. Restart already-open Firefox windows for policy changes to take \
+             effect."
+        ),
+        (true, false) => format!(
+            "URL path rules, wildcard rules, and domains with path exceptions apply in Chrome, \
+             Edge, Brave, and Chromium only on {os} — Firefox, other unmanaged browsers, and \
+             other apps aren't filtered."
+        ),
+        (false, false) if caps.browser_policies => format!(
+            "URL path rules, wildcard rules, and domains with path exceptions apply in supported \
+             browsers only on {os} — unmanaged browsers and other apps aren't filtered. Restart \
+             already-open Firefox windows for policy changes to take effect."
+        ),
+        (false, false) => format!(
+            "URL path rules, wildcard rules, and domains with path exceptions require browser \
+             policies, which aren't available on {os}."
+        ),
+    }
+}
+
+fn website_group_description_for_rules(
+    mode: WebsiteMode,
+    caps: &Capabilities,
+    has_browser_scoped: bool,
+) -> String {
+    let base = website_group_description(mode, caps);
+    if !has_browser_scoped {
+        return base;
+    }
+    let needs_note = match mode {
+        WebsiteMode::Block => true,
+        WebsiteMode::Allow => caps.website_allowlist_coverage() == WebsiteAllowlistCoverage::Full,
+    };
+    if needs_note {
+        format!("{base} {}", browser_scoped_rules_note(caps))
+    } else {
+        base
+    }
+}
+
 fn allow_only_subtitle(caps: &Capabilities) -> String {
     let os = platform_label(caps);
     match caps.website_allowlist_coverage() {
@@ -322,13 +373,30 @@ pub(super) fn update_exceptions_visibility(ed: &Editor) {
 fn render_sites(ed: &Rc<Editor>) {
     let query = ed.sites_search.text().to_string();
     let limit = ed.sites_limit.get().max(PAGE_SIZE);
-    let (total, matched, remaining, filtering, mode, can_add, can_clear, visible) = {
+    let (
+        total,
+        matched,
+        remaining,
+        filtering,
+        mode,
+        can_add,
+        can_clear,
+        has_browser_scoped,
+        visible,
+    ) = {
         let draft = ed.draft.borrow();
+        let has_browser_scoped = draft.has_browser_scoped_rules();
         let page = filter_and_paginate(&draft.config.websites, &query, limit);
         let visible: Vec<_> = page
             .visible
             .into_iter()
-            .map(|site| (site.to_string(), draft.removable_site(site)))
+            .map(|site| {
+                (
+                    site.to_string(),
+                    draft.removable_site(site),
+                    draft.browser_scoped_site_reason(site),
+                )
+            })
             .collect();
         (
             page.total,
@@ -338,21 +406,22 @@ fn render_sites(ed: &Rc<Editor>) {
             draft.config.website_mode,
             draft.can_add_sites(),
             !draft.locked || draft.original.website_mode == WebsiteMode::Allow,
+            has_browser_scoped,
             visible,
         )
     };
     let caps = ed.ctx.store.capabilities();
-    let description = website_group_description(mode, &caps);
+    let description = website_group_description_for_rules(mode, &caps, has_browser_scoped);
     let (title, add_title, search_label, empty_title) = match mode {
         WebsiteMode::Block => (
             "Websites",
-            "Add website, e.g. reddit.com",
+            "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
             "Search websites",
             "No matching websites",
         ),
         WebsiteMode::Allow => (
             "Allowed websites",
-            "Allow website, e.g. docs.rs",
+            "Allow website or URL path, e.g. docs.rs or youtube.com/@mitocw",
             "Search allowed websites",
             "No matching allowed websites",
         ),
@@ -395,10 +464,16 @@ fn render_sites(ed: &Rc<Editor>) {
                 empty.add_css_class("muted-text");
                 sites_box.append(&empty);
             }
-            for (site, removable) in visible {
-                let row = adw::ActionRow::builder().title(site.as_str()).build();
+            for (site, removable, browser_reason) in visible {
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&site).as_str())
+                    .build();
                 set_row_key(&row, &site);
                 row.add_prefix(&decorative_icon("dw-globe-symbolic"));
+                if let Some(reason) = browser_reason {
+                    row.set_subtitle(reason);
+                    row.add_suffix(&pill("Browser-only", ""));
+                }
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
                     "Remove",
@@ -524,9 +599,15 @@ fn render_exceptions(ed: &Rc<Editor>) {
                 exceptions_box.append(&empty);
             }
             for (site, removable) in visible {
-                let row = adw::ActionRow::builder().title(site.as_str()).build();
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&site).as_str())
+                    .build();
                 set_row_key(&row, &site);
                 row.add_prefix(&decorative_icon("dw-globe-symbolic"));
+                if is_path_or_wildcard_rule(&site) {
+                    row.set_subtitle("Path exception — enforced in supported browsers only");
+                    row.add_suffix(&pill("Browser-only", ""));
+                }
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
                     "Remove",
@@ -538,6 +619,7 @@ fn render_exceptions(ed: &Rc<Editor>) {
                 rm.connect_clicked(move |_| {
                     ed2.draft.borrow_mut().remove_exception(&site);
                     render_exceptions(&ed2);
+                    render_sites(&ed2);
                 });
                 row.add_suffix(&rm);
                 exceptions_box.append(&row);
@@ -940,6 +1022,7 @@ pub(super) fn commit_pending_exception(ed: &Rc<Editor>) -> bool {
             ed.add_exception.set_text("");
             ed.exception_error.clear();
             render_exceptions(ed);
+            render_sites(ed);
             true
         }
         Err(e) => {

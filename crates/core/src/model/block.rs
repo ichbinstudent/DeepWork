@@ -11,7 +11,10 @@ use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
     next_schedule_start_in, schedule_window_in, today_key, today_key_in,
 };
-use super::validation::{domain_matches, domain_matches_set};
+use super::validation::{
+    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
+    website_rule_host,
+};
 
 /// What a block's own website rules mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -136,9 +139,31 @@ impl BlockConfig {
             out.extend(l.websites.iter().map(|w| w.to_string()));
         }
         if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
-            let exceptions: HashSet<&str> =
-                self.website_exceptions.iter().map(String::as_str).collect();
-            out.retain(|d| !domain_matches_set(d, &exceptions));
+            let bare_exceptions: HashSet<&str> = self
+                .website_exceptions
+                .iter()
+                .filter(|w| is_bare_domain_rule(w))
+                .map(String::as_str)
+                .collect();
+            let path_exceptions: Vec<&str> = self
+                .website_exceptions
+                .iter()
+                .filter(|w| is_path_or_wildcard_rule(w))
+                .map(String::as_str)
+                .collect();
+            out.retain(|d| {
+                if domain_matches_set(website_rule_host(d), &bare_exceptions) {
+                    return false;
+                }
+                if is_path_or_wildcard_rule(d)
+                    && path_exceptions
+                        .iter()
+                        .any(|ex| website_rule_covered_by(d, ex))
+                {
+                    return false;
+                }
+                true
+            });
             if self.lock == LockKind::Hardcore
                 && let Some(hc) = crate::lists::get(HARDCORE_LIST)
             {
@@ -221,7 +246,7 @@ impl BlockConfig {
         let excluded = |d: &str| {
             self.website_exceptions
                 .iter()
-                .any(|ex| domain_matches(d, ex))
+                .any(|ex| website_rule_covered_by(d, ex))
         };
         if self.websites.iter().any(|d| !excluded(d)) {
             return false;
@@ -305,6 +330,9 @@ pub struct BlockRuntime {
     pub session_until: f64,
     /// A scheduled window was stopped early; ignore the schedule until then.
     pub skip_until: f64,
+    /// Schedule is temporarily paused or next occurrence skipped until this timestamp.
+    #[serde(default)]
+    pub schedule_paused_until: f64,
     /// Temporary unlock window for stopping an active session.
     pub session_unlocked_until: f64,
     /// Temporary unlock window for weakening or deleting protected settings.
@@ -394,9 +422,24 @@ impl Block {
         self.sched_window_in(now, &current_zone())
     }
 
+    /// Effective schedule suppression deadline (`max(skip_until, schedule_paused_until)`).
+    pub fn schedule_suppressed_until(&self) -> f64 {
+        let skip = if self.rt.skip_until.is_finite() {
+            self.rt.skip_until
+        } else {
+            0.0
+        };
+        let paused = if self.rt.schedule_paused_until.is_finite() {
+            self.rt.schedule_paused_until
+        } else {
+            0.0
+        };
+        skip.max(paused).max(0.0)
+    }
+
     /// [`Block::sched_window`] as if the system were in another time zone.
     pub fn sched_window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
-        if !self.config.schedule_enabled || self.rt.skip_until > now {
+        if !self.config.schedule_enabled || self.schedule_suppressed_until() > now {
             return None;
         }
         schedule_window_in(&self.config.schedule, now, zone)
@@ -410,14 +453,14 @@ impl Block {
         compiled: &CompiledSchedule,
         mow: f64,
     ) -> Option<(f64, f64)> {
-        if !self.config.schedule_enabled || self.rt.skip_until > now {
+        if !self.config.schedule_enabled || self.schedule_suppressed_until() > now {
             return None;
         }
         compiled.window_at_mow(now, mow)
     }
 
     /// Timestamp of the next upcoming scheduled window start after `now`,
-    /// ignoring starts covered by `skip_until`.
+    /// ignoring starts covered by `skip_until` or `schedule_paused_until`.
     pub fn next_sched_start(&self, now: f64) -> Option<f64> {
         self.next_sched_start_in(now, &current_zone())
     }
@@ -428,8 +471,9 @@ impl Block {
             return None;
         }
         let start = next_schedule_start_in(&self.config.schedule, now, zone)?;
-        if self.rt.skip_until > start {
-            return next_schedule_start_from(&self.config.schedule, self.rt.skip_until, true, zone);
+        let suppressed_until = self.schedule_suppressed_until();
+        if suppressed_until > start {
+            return next_schedule_start_from(&self.config.schedule, suppressed_until, true, zone);
         }
         Some(start)
     }
@@ -447,8 +491,9 @@ impl Block {
             return None;
         }
         let start = compiled.next_start_at_mow(now, mow, false)?;
-        if self.rt.skip_until > start {
-            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        let suppressed_until = self.schedule_suppressed_until();
+        if suppressed_until > start {
+            return compiled.next_start_from_in(suppressed_until, true, zone);
         }
         Some(start)
     }
@@ -464,8 +509,9 @@ impl Block {
             return None;
         }
         let start = compiled.next_start_from_in(now, false, zone)?;
-        if self.rt.skip_until > start {
-            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        let suppressed_until = self.schedule_suppressed_until();
+        if suppressed_until > start {
+            return compiled.next_start_from_in(suppressed_until, true, zone);
         }
         Some(start)
     }
