@@ -134,10 +134,11 @@ function ServiceUp {
 }
 function Invoke-DefenderScan([string]$Path) {
     try {
-        Start-MpScan -ScanType CustomScan -ScanPath $Path
+        Start-MpScan -ScanType CustomScan -ScanPath $Path -ErrorAction Stop
         return
-    } catch [Microsoft.Management.Infrastructure.CimException] {
-        Write-Host "note: Start-MpScan failed ($($_.Exception.Message)); falling back to MpCmdRun.exe"
+    } catch {
+        $errType = if ($_.Exception) { $_.Exception.GetType().FullName } else { 'UnknownError' }
+        Write-Host "note: Start-MpScan failed ($($errType): $($_.Exception.Message)); falling back to MpCmdRun.exe"
     }
 
     $platformGlob = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform\*\MpCmdRun.exe'

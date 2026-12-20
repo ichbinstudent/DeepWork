@@ -4,34 +4,35 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::format_time;
-use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind, WebsiteMode};
-use deepwork_core::protocol::{BlockStatus, UnlockScope};
+use deepwork_core::model::BlockConfig;
+use deepwork_core::protocol::BlockStatus;
 use gtk::{gio, glib};
 
-use crate::a11y;
 use crate::apps::{self, AppEntry};
-use crate::dialogs;
-use crate::util::{FormError, FormStatus, dot, has_focus_within, icon_button};
+use crate::util::{FormError, FormStatus, has_focus_within};
 use crate::window::{Ctx, EditorReturnTarget};
 
+mod banner;
 mod blocking_rules;
 mod breaks;
 mod draft;
 mod filter_lists;
+mod general;
 mod lock;
 mod save;
 mod schedule;
 
+use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
 use blocking_rules::{build_app_group, build_website_group, render_apps};
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
+use general::build_general_group;
 use lock::build_lock_group;
 pub(crate) use lock::needs_hardcore_confirm;
-use save::{build_delete_group, wire_discard_guard, wire_save_button};
+use save::{build_delete_group, build_editor_page};
 use schedule::build_schedule_group;
 
 struct Editor {
@@ -64,6 +65,118 @@ struct Editor {
 }
 
 impl Editor {
+    fn new(
+        ctx: &Rc<Ctx>,
+        existing: Option<&BlockStatus>,
+        original: BlockConfig,
+        cfg: &BlockConfig,
+        preserved: Option<&PreservedDraft>,
+        has_pending_apps: bool,
+    ) -> (Rc<Self>, bool) {
+        let locked = existing.is_some_and(|b| b.settings_locked);
+        let has_password = existing.is_some_and(|b| b.has_password);
+        let add_site = adw::EntryRow::builder()
+            .title("Add website or URL path, e.g. reddit.com or youtube.com/shorts")
+            .show_apply_button(true)
+            .build();
+        let add_exception = adw::EntryRow::builder()
+            .title("Add exception or path, e.g. youtube.com/@mitocw")
+            .show_apply_button(true)
+            .build();
+        let add_app = adw::EntryRow::builder().show_apply_button(true).build();
+        let password = adw::PasswordEntryRow::builder()
+            .title(if has_password {
+                "New password (leave empty to keep)"
+            } else {
+                "Password"
+            })
+            .build();
+        if let Some(p) = preserved {
+            add_site.set_text(&p.add_site);
+            add_exception.set_text(&p.add_exception);
+            add_app.set_text(&p.add_app);
+            password.set_text(&p.password);
+        }
+        let import_sites = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .label("Import…")
+                    .icon_name("document-open-symbolic")
+                    .build(),
+            )
+            .tooltip_text("Import websites from a text, hosts or adblock list")
+            .build();
+        let site_error = FormError::new(&add_site);
+        let site_status = FormStatus::new();
+        site_status.set_dismiss_focus_fallback(&import_sites);
+        let exception_error = FormError::new(&add_exception);
+        let app_error = FormError::new(&add_app);
+        let (initial_installed, needs_app_scan) = if has_pending_apps {
+            (Vec::new(), false)
+        } else {
+            let cached_apps = apps::cached_installed();
+            let needs_scan = cached_apps.is_none();
+            (
+                cached_apps.map(apps::resolve_installed).unwrap_or_default(),
+                needs_scan,
+            )
+        };
+        let ed = Rc::new(Self {
+            ctx: ctx.clone(),
+            id: existing.map(|b| b.id.clone()),
+            draft: RefCell::new(BlockDraft::from_baseline(original, cfg.clone(), locked)),
+            sites: boxed_list(),
+            exceptions: boxed_list(),
+            apps: boxed_list(),
+            lists: boxed_list(),
+            lists_group: group(
+                "Filter lists",
+                "Ready-made collections of websites and apps, kept up to date with DeepWork.",
+            ),
+            sites_group: group(
+                "Websites",
+                "Blocked in every browser. Subdomains are included.",
+            ),
+            exceptions_group: group(
+                "Website exceptions",
+                "Domains or URL paths excluded from this block's websites and filter lists. \
+                 Subdomains are included; path exceptions apply in supported browsers only, and \
+                 hardcore blocks still block VPNs.",
+            ),
+            apps_group: group("Applications", ""),
+            add_site,
+            import_sites,
+            add_exception,
+            add_app,
+            password,
+            site_error,
+            site_status,
+            exception_error,
+            app_error,
+            choose_app: gtk::Button::builder()
+                .child(
+                    &adw::ButtonContent::builder()
+                        .label("Choose app")
+                        .icon_name("view-app-grid-symbolic")
+                        .build(),
+                )
+                .build(),
+            add_lists: gtk::Button::builder()
+                .child(
+                    &adw::ButtonContent::builder()
+                        .label("Add lists")
+                        .icon_name("view-list-symbolic")
+                        .build(),
+                )
+                .build(),
+            installed: RefCell::new(initial_installed),
+            discard_dialog_open: Cell::new(false),
+            importing: Cell::new(false),
+            import_cancellable: RefCell::new(None),
+        });
+        (ed, needs_app_scan)
+    }
+
     fn is_dirty(&self) -> bool {
         self.draft.borrow().is_dirty(
             self.add_site.text().as_str(),
@@ -237,109 +350,14 @@ fn open_inner(
         .unwrap_or_else(|| original.clone());
     let locked = existing.is_some_and(|b| b.settings_locked);
     let has_password = existing.is_some_and(|b| b.has_password);
-    let add_site = adw::EntryRow::builder()
-        .title("Add website or URL path, e.g. reddit.com or youtube.com/shorts")
-        .show_apply_button(true)
-        .build();
-    let add_exception = adw::EntryRow::builder()
-        .title("Add exception or path, e.g. youtube.com/@mitocw")
-        .show_apply_button(true)
-        .build();
-    let add_app = adw::EntryRow::builder().show_apply_button(true).build();
-    let password = adw::PasswordEntryRow::builder()
-        .title(if has_password {
-            "New password (leave empty to keep)"
-        } else {
-            "Password"
-        })
-        .build();
-    if let Some(p) = &preserved {
-        add_site.set_text(&p.add_site);
-        add_exception.set_text(&p.add_exception);
-        add_app.set_text(&p.add_app);
-        password.set_text(&p.password);
-    }
-    let import_sites = gtk::Button::builder()
-        .child(
-            &adw::ButtonContent::builder()
-                .label("Import…")
-                .icon_name("document-open-symbolic")
-                .build(),
-        )
-        .tooltip_text("Import websites from a text, hosts or adblock list")
-        .build();
-    let site_error = FormError::new(&add_site);
-    let site_status = FormStatus::new();
-    site_status.set_dismiss_focus_fallback(&import_sites);
-    let exception_error = FormError::new(&add_exception);
-    let app_error = FormError::new(&add_app);
-    let (initial_installed, needs_app_scan) = if pending_apps.is_some() {
-        (Vec::new(), false)
-    } else {
-        let cached_apps = apps::cached_installed();
-        let needs_scan = cached_apps.is_none();
-        (
-            cached_apps.map(apps::resolve_installed).unwrap_or_default(),
-            needs_scan,
-        )
-    };
-    let ed = Rc::new(Editor {
-        ctx: ctx.clone(),
-        id: existing.map(|b| b.id.clone()),
-        draft: RefCell::new(BlockDraft::from_baseline(
-            original.clone(),
-            cfg.clone(),
-            locked,
-        )),
-        sites: boxed_list(),
-        exceptions: boxed_list(),
-        apps: boxed_list(),
-        lists: boxed_list(),
-        lists_group: group(
-            "Filter lists",
-            "Ready-made collections of websites and apps, kept up to date with DeepWork.",
-        ),
-        sites_group: group(
-            "Websites",
-            "Blocked in every browser. Subdomains are included.",
-        ),
-        exceptions_group: group(
-            "Website exceptions",
-            "Domains or URL paths excluded from this block's websites and filter lists. \
-             Subdomains are included; path exceptions apply in supported browsers only, and \
-             hardcore blocks still block VPNs.",
-        ),
-        apps_group: group("Applications", ""),
-        add_site,
-        import_sites,
-        add_exception,
-        add_app,
-        password,
-        site_error,
-        site_status,
-        exception_error,
-        app_error,
-        choose_app: gtk::Button::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .label("Choose app")
-                    .icon_name("view-app-grid-symbolic")
-                    .build(),
-            )
-            .build(),
-        add_lists: gtk::Button::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .label("Add lists")
-                    .icon_name("view-list-symbolic")
-                    .build(),
-            )
-            .build(),
-        installed: RefCell::new(initial_installed),
-        discard_dialog_open: Cell::new(false),
-        importing: Cell::new(false),
-        import_cancellable: RefCell::new(None),
-    });
+    let (ed, needs_app_scan) = Editor::new(
+        ctx,
+        existing,
+        original,
+        &cfg,
+        preserved.as_ref(),
+        pending_apps.is_some(),
+    );
     // Features the service can't provide on this OS.
     let caps = ctx.store.capabilities();
     for (group, ok, what) in [
@@ -358,113 +376,12 @@ fn open_inner(
     }
 
     let page_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let locked_hint = match (cfg.website_mode, cfg.app_mode) {
-        (WebsiteMode::Block, AppMode::Block) => {
-            "You can add lists, websites, apps and times, but not remove anything."
-        }
-        (WebsiteMode::Block, AppMode::Allow) => {
-            "You can add lists, websites and times, or remove allowed apps, but not weaken the block."
-        }
-        (WebsiteMode::Allow, AppMode::Block) => {
-            "You can add lists, apps and times, or remove allowed websites, but not weaken the block."
-        }
-        (WebsiteMode::Allow, AppMode::Allow) => {
-            "You can add lists and times, or remove allowed websites or apps, but not weaken the block."
-        }
-    };
-    let banner = adw::Banner::new(&match existing {
-        Some(b) if b.settings_locked && !b.active && b.protected => format!(
-            "Protected until {}. {locked_hint}",
-            format_time(b.config.protect_until)
-        ),
-        _ => format!("This block is locked. {locked_hint}"),
-    });
-    banner.set_revealed(locked);
-    if let Some(b) = existing.filter(|b| {
-        b.settings_locked
-            && matches!(
-                b.config.lock,
-                LockKind::Random | LockKind::Password | LockKind::Cooldown
-            )
-    }) {
-        banner.set_button_label(Some("Unlock…"));
-        let (ctx, b, ed_unlock) = (ctx.clone(), b.clone(), ed.clone());
-        banner.connect_button_clicked(move |_| {
-            let ctx2 = ctx.clone();
-            let id = b.id.clone();
-            let ed2 = ed_unlock.clone();
-            // Reopen the editor so it reflects the unlocked state while keeping
-            // unsaved edits and the original return page.
-            let reopen: Rc<dyn Fn()> = Rc::new(move || {
-                let preserved = PreservedDraft {
-                    config: ed2.draft.borrow().config.clone(),
-                    add_site: ed2.add_site.text().to_string(),
-                    add_exception: ed2.add_exception.text().to_string(),
-                    add_app: ed2.add_app.text().to_string(),
-                    password: ed2.password.text().to_string(),
-                };
-                let return_page = ctx2.take_editor_return_page();
-                let return_target = ctx2.take_editor_return_target();
-                ctx2.blocks_nav.pop();
-                if let Some(fresh) = ctx2.store.block(&id) {
-                    open_with_draft_and_return(
-                        &ctx2,
-                        Some(&fresh),
-                        Some(preserved),
-                        return_page,
-                        return_target,
-                        None,
-                    );
-                } else if let Some(target) = return_page
-                    && target != ctx2.current_page()
-                {
-                    ctx2.go(&target);
-                }
-            });
-            dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);
-        });
-    }
-    page_box.append(&banner);
+    page_box.append(&build_locked_banner(&ed, existing, &cfg, locked));
     let prefs = adw::PreferencesPage::new();
     prefs.set_vexpand(true);
     page_box.append(&prefs);
 
-    // ------------------------------------------------------------- general
-    let general = group("", "");
-    let name = adw::EntryRow::builder()
-        .title("Name")
-        .text(&cfg.name)
-        .build();
-    {
-        let ed = ed.clone();
-        name.connect_changed(move |e| ed.draft.borrow_mut().config.name = e.text().to_string());
-    }
-    general.add(&name);
-    let color_row = adw::ActionRow::builder().title("Color").build();
-    let colors = a11y::radio_group(4, &color_row);
-    colors.set_valign(gtk::Align::Center);
-    colors.set_align(1.0);
-    a11y::set_label(colors.upcast_ref::<gtk::Widget>(), "Color");
-    let mut first: Option<gtk::ToggleButton> = None;
-    for c in COLORS {
-        let b = a11y::radio_toggle(&dot(c), &format!("Color: {c}"));
-        b.add_css_class("color-choice");
-        if let Some(f) = &first {
-            b.set_group(Some(f));
-        } else {
-            first = Some(b.clone());
-        }
-        b.set_active(cfg.color == *c);
-        let (ed, c) = (ed.clone(), c.to_string());
-        b.connect_toggled(move |b| {
-            if b.is_active() {
-                ed.draft.borrow_mut().config.color = c.clone();
-            }
-        });
-        colors.append(&b);
-    }
-    color_row.add_suffix(&colors);
-    general.add(&color_row);
+    let (general, name) = build_general_group(&ed, &cfg);
     prefs.add(&general);
 
     build_lists_group(&ed);
@@ -490,48 +407,7 @@ fn open_inner(
 
     render_lists(&ed);
 
-    // ------------------------------------------------------------- header + save
-    let save = gtk::Button::builder()
-        .label(if existing.is_some() { "Save" } else { "Create" })
-        .build();
-    save.add_css_class("suggested-action");
-    let header = adw::HeaderBar::new();
-    header.set_show_back_button(false);
-    let back_btn = icon_button("go-previous-symbolic", "Back");
-    header.pack_start(&back_btn);
-    header.pack_end(&save);
-    let tv = adw::ToolbarView::new();
-    tv.add_top_bar(&header);
-    tv.set_content(Some(&page_box));
-    let title = if existing.is_some() {
-        cfg.name.clone()
-    } else {
-        "New block".into()
-    };
-    let page = adw::NavigationPage::builder()
-        .title(&title)
-        .child(&tv)
-        .can_pop(false)
-        .build();
-    {
-        let ed_cancel = Rc::downgrade(&ed);
-        page.connect_hidden(move |_| {
-            if let Some(ed) = ed_cancel.upgrade() {
-                ed.cancel_import();
-            }
-        });
-    }
-    {
-        let ed_cancel = Rc::downgrade(&ed);
-        page.connect_destroy(move |_| {
-            if let Some(ed) = ed_cancel.upgrade() {
-                ed.cancel_import();
-            }
-        });
-    }
-
-    wire_discard_guard(&ed, &page, &back_btn, &prefs, &name);
-    wire_save_button(&ed, &page, &save, password_error, has_password);
+    let page = build_editor_page(&ed, &page_box, &prefs, &name, password_error, has_password);
 
     ctx.set_editor_return_page(return_page);
     ctx.set_editor_return_target(return_target);
