@@ -1,0 +1,1802 @@
+use super::*;
+
+#[test]
+fn random_lock_flow() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 10,
+            ..sites()
+        },
+        None,
+    );
+    d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 60,
+        },
+        T,
+    );
+    d.tick(T, 1.0, 1.0);
+    let r = d.handle(Request::StopBlock { id: id.clone() }, T + 5.0);
+    assert!(!r.ok);
+    assert!(
+        !d.handle(Request::DeleteBlock { id: id.clone() }, T + 5.0)
+            .ok
+    );
+    // weakening edit refused, strengthening accepted
+    let mut cfg = (*d.p.blocks[0].config).clone();
+    cfg.websites.clear();
+    assert!(
+        !d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: cfg,
+                password: None
+            },
+            T + 5.0
+        )
+        .ok
+    );
+    let mut cfg = (*d.p.blocks[0].config).clone();
+    cfg.websites.push("youtube.com".into());
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: cfg,
+                password: None
+            },
+            T + 5.0
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 6.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(text.len(), deepwork_core::model::MIN_RANDOM_LENGTH as usize);
+    // Wrong answer is rejected and rotates the challenge.
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text[1..].to_string(),
+                scope: UnlockScope::Session,
+            },
+            T + 12.0
+        )
+        .ok
+    );
+    let rotated = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 12.5,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(rotated, text);
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: rotated,
+                scope: UnlockScope::Session,
+            },
+            T + 20.0
+        )
+        .ok
+    );
+    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 21.0).ok);
+    assert!(d.tick(T + 22.0, 1.0, 1.0).domains.is_empty());
+}
+
+#[test]
+fn password_lock_flow() {
+    let (password, wrong) = test_password();
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            ..sites()
+        },
+        Some(&password),
+    );
+    d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 60,
+        },
+        T,
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong,
+                scope: UnlockScope::Session,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: password,
+                scope: UnlockScope::Session,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+    assert!(!d.status(T + 2.0).blocks[0].session_locked);
+    assert!(d.status(T + 2.0).blocks[0].settings_locked);
+}
+
+#[test]
+fn password_lock_requires_password() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                lock: LockKind::Password,
+                ..sites()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!r.ok);
+}
+
+#[test]
+fn strict_cannot_be_unlocked() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 60,
+        },
+        T,
+    );
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    assert!(
+        !d.handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            after_grace
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            after_grace
+        )
+        .ok
+    );
+    assert!(d.handle(Request::StopBlock { id }, T + 3601.0).ok);
+}
+
+#[test]
+fn restart_lock_survives_until_new_boot() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            ..sites()
+        },
+        None,
+    );
+    d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 60,
+        },
+        T,
+    );
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+    // simulate reboot: reload persisted state with a new boot id
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(d2.handle(Request::StopBlock { id }, T + 101.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            schedule: vec![[0, WEEK_MINUTES]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot while the scheduled window is still active.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Starting a manual session on the new boot must rebind the restart lock.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
+}
+
+#[test]
+fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Restart,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(!d.handle(Request::StopBlock { id: id.clone() }, T + 1.0).ok);
+
+    // Simulate reboot: the manual session is still active, but unlocked on the new boot.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut d2 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+    );
+    d2.tick(T + 100.0, 1.0, 1.0);
+    assert!(!d2.p.blocks[0].locked(T + 100.0, "boot-2"));
+
+    // Calling StartBlock on the reboot-unlocked manual session re-locks it to boot-2.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 101.0,
+        )
+        .ok
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, T + 102.0)
+            .ok
+    );
+
+    // Another reboot unlocks it again.
+    let json = serde_json::to_string(&d2.p).unwrap();
+    let mut d3 = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "boot-3".into(),
+        Capabilities::all("test"),
+    );
+    d3.tick(T + 200.0, 1.0, 1.0);
+    assert!(d3.handle(Request::StopBlock { id }, T + 201.0).ok);
+}
+
+/// Wrong passwords: a few are free, then everyone waits longer and longer
+/// between guesses, up to five minutes.
+#[test]
+fn guessing_passwords_gets_slow() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    let start = Request::StartBlock {
+        id: id.clone(),
+        minutes: 600,
+    };
+    assert!(d.handle(start, T).ok);
+    let unlock = |d: &mut Daemon, response: &str, t: f64| {
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: response.into(),
+                scope: UnlockScope::Session,
+            },
+            t,
+        )
+        .error
+        .unwrap_or_default()
+    };
+    for _ in 0..4 {
+        assert_eq!(unlock(&mut d, &wrong, T), "Wrong password");
+    }
+    assert_eq!(
+        unlock(&mut d, &wrong, T),
+        "Wrong password. Try again in 5 seconds."
+    );
+    assert_eq!(
+        unlock(&mut d, &password, T + 4.0),
+        "Too many wrong passwords. Try again in 1 second.",
+        "not even the right one"
+    );
+    assert_eq!(
+        unlock(&mut d, &wrong, T + 5.0),
+        "Wrong password. Try again in 10 seconds."
+    );
+    // Many guesses later, the wait stops growing.
+    d.p.guesses.insert(id.clone(), (40, 0.0));
+    assert_eq!(
+        unlock(&mut d, &wrong, T + 15.0),
+        "Wrong password. Try again in 5 minutes."
+    );
+    // After the wait the right password works, and the count starts over.
+    assert_eq!(unlock(&mut d, &password, T + 315.0), "");
+    assert!(d.p.guesses.is_empty());
+}
+
+#[test]
+fn stale_password_verification_is_rejected_if_hash_changed() {
+    let (password, _) = test_password();
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            ..sites()
+        },
+        Some(&password),
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let hash = match d.begin_unlock(&id, &password, UnlockScope::Session, T + 1.0) {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+    // Simulate password hash changing while verification was in flight.
+    d.p.blocks[0].password_hash = "pbkdf2$00$00".into();
+    let resp = d.finish_password_unlock(&id, &hash, true, UnlockScope::Session, T + 2.0);
+    assert!(!resp.ok);
+    assert!(d.status(T + 2.0).blocks[0].locked);
+    assert!(!d.verifying.contains(&id));
+}
+
+#[test]
+fn random_unlock_rejects_instant_and_rotates_on_failure() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T
+        )
+        .ok
+    );
+
+    let first = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first.len(), 24);
+
+    // Instant submission (0.2s < min_typing_seconds(24)) is rejected and rotates challenge.
+    let fast = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: first.clone(),
+            scope: UnlockScope::Session,
+        },
+        T + 1.2,
+    );
+    assert!(!fast.ok);
+    assert!(
+        fast.error.as_deref().unwrap_or("").contains("too quickly"),
+        "unexpected error: {:?}",
+        fast.error
+    );
+
+    // Re-submitting the old challenge even after waiting still fails because it was rotated.
+    let stale = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: first.clone(),
+            scope: UnlockScope::Session,
+        },
+        T + 20.0,
+    );
+    assert!(!stale.ok);
+
+    // Fetching the rotated challenge succeeds immediately without tripping rate limits.
+    let second = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 20.1,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(second.len(), 24);
+    assert_ne!(second, first);
+
+    // Submitting at human typing speed (>= min_typing_seconds(24)) unlocks the block.
+    let wait = min_typing_seconds(second.len()) + 0.5;
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: second,
+                scope: UnlockScope::Session,
+            },
+            T + 20.1 + wait
+        )
+        .ok
+    );
+    assert!(!d.status(T + 25.0).blocks[0].session_locked);
+}
+
+#[test]
+fn random_unlock_expires_stale_challenge() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // After RANDOM_CHALLENGE_TTL, the challenge is expired and rejected.
+    let expired_at = T + 1.0 + RANDOM_CHALLENGE_TTL + 1.0;
+    let r = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: text.clone(),
+            scope: UnlockScope::Session,
+        },
+        expired_at,
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("expired"),
+        "unexpected error: {:?}",
+        r.error
+    );
+
+    // Client can fetch the rotated challenge and unlock normally.
+    let fresh = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            expired_at + 0.1,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(fresh, text);
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: fresh,
+                scope: UnlockScope::Session,
+            },
+            expired_at + 10.0
+        )
+        .ok
+    );
+}
+
+#[test]
+fn random_unlock_enforces_exponential_backoff() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let mut now = T + 1.0;
+    // First (RANDOM_FREE_ATTEMPTS - 1) failures do not trigger backoff yet.
+    for _ in 0..(RANDOM_FREE_ATTEMPTS - 1) {
+        let ch = d
+            .handle(
+                Request::UnlockChallenge {
+                    id: id.clone(),
+                    scope: UnlockScope::Session,
+                },
+                now,
+            )
+            .data
+            .as_str()
+            .unwrap()
+            .to_string();
+        let r = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: ch,
+                scope: UnlockScope::Session,
+            },
+            now + 0.1, // too fast
+        );
+        assert!(!r.ok);
+        assert!(
+            !r.error.as_deref().unwrap_or("").contains("try again in"),
+            "unexpected early backoff: {:?}",
+            r.error
+        );
+        now += 0.2;
+    }
+
+    // Attempt RANDOM_FREE_ATTEMPTS triggers FIRST_GUESS_WAIT (5s) backoff.
+    let ch = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            now,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: ch,
+            scope: UnlockScope::Session,
+        },
+        now + 0.1,
+    );
+    assert!(!r.ok);
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("5 seconds"),
+        "expected 5s backoff: {:?}",
+        r.error
+    );
+
+    // Submitting during the backoff window is refused even with the right rotated text.
+    let rotated = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            now + 0.2,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blocked = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: rotated.clone(),
+            scope: UnlockScope::Session,
+        },
+        now + 4.0,
+    );
+    assert!(!blocked.ok);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many failed unlock attempts"),
+        "expected backoff refusal: {:?}",
+        blocked.error
+    );
+
+    // Next failure after backoff expires doubles the wait to 10 seconds.
+    now += FIRST_GUESS_WAIT + 4.0;
+    let r2 = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: "wrong".into(),
+            scope: UnlockScope::Session,
+        },
+        now,
+    );
+    assert!(!r2.ok);
+    assert!(
+        r2.error.as_deref().unwrap_or("").contains("10 seconds"),
+        "expected 10s doubled backoff: {:?}",
+        r2.error
+    );
+
+    // After waiting out the 10s backoff and typing the rotated challenge, unlock succeeds.
+    let final_ch = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            now + 0.5,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: final_ch,
+                scope: UnlockScope::Session,
+            },
+            now + 11.0
+        )
+        .ok
+    );
+}
+
+#[test]
+fn random_unlock_challenge_requests_are_rate_limited() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // First request succeeds.
+    assert!(
+        d.handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+
+    // Immediate second request while an active challenge is already delivered is rate-limited.
+    let rapid = d.handle(
+        Request::UnlockChallenge {
+            id: id.clone(),
+            scope: UnlockScope::Session,
+        },
+        T + 2.0,
+    );
+    assert!(!rapid.ok);
+    assert!(
+        rapid.error.as_deref().unwrap_or("").contains("Please wait"),
+        "unexpected rapid challenge error: {:?}",
+        rapid.error
+    );
+
+    // Repeated spaced requests hit the per-window cap (MAX_CHALLENGE_REQUESTS in CHALLENGE_RATE_WINDOW).
+    let mut now = T + 1.0 + CHALLENGE_MIN_INTERVAL + 0.5;
+    for _ in 1..MAX_CHALLENGE_REQUESTS {
+        assert!(
+            d.handle(
+                Request::UnlockChallenge {
+                    id: id.clone(),
+                    scope: UnlockScope::Session,
+                },
+                now,
+            )
+            .ok
+        );
+        now += CHALLENGE_MIN_INTERVAL + 0.5;
+    }
+    let capped = d.handle(
+        Request::UnlockChallenge {
+            id: id.clone(),
+            scope: UnlockScope::Session,
+        },
+        now,
+    );
+    assert!(!capped.ok);
+    assert!(
+        capped
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many challenge requests"),
+        "unexpected window cap error: {:?}",
+        capped.error
+    );
+}
+
+#[test]
+fn legacy_short_random_length_persisted_state_loads_and_unlocks() {
+    let mut block = Block::new(BlockConfig {
+        lock: LockKind::Random,
+        random_length: 8,
+        ..sites()
+    });
+    block.rt.session_start = T;
+    block.rt.session_until = T + 1800.0;
+    let id = block.id.clone();
+    let persisted = Persisted {
+        format: STATE_FORMAT,
+        blocks: vec![block],
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&persisted).unwrap();
+    let loaded: Persisted = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.blocks[0].config.random_length, 8);
+
+    let mut d = Daemon::new(loaded, "boot-1".into(), Capabilities::all("test"));
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(text.len(), 8);
+    // Floor still blocks instant submission on legacy short challenges.
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text,
+                scope: UnlockScope::Session,
+            },
+            T + 1.1
+        )
+        .ok
+    );
+    let rotated = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.5,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: rotated,
+                scope: UnlockScope::Session,
+            },
+            T + 1.5 + min_typing_seconds(8) + 0.5
+        )
+        .ok
+    );
+}
+
+#[test]
+fn session_unlock_does_not_allow_weakening_or_deleting_protected_block() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        random_length: 24,
+        protect_until: T + 7.0 * DAY,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    block_doh: true,
+                    https_filter: true,
+                    ..Settings::default()
+                },
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text,
+                scope: UnlockScope::Session,
+            },
+            T + 10.0
+        )
+        .ok
+    );
+
+    let st = &d.status(T + 11.0).blocks[0];
+    assert!(!st.session_locked);
+    assert!(st.settings_locked);
+    assert!(st.locked);
+
+    // Weakening config, deleting block, and relaxing global settings are all still locked.
+    let mut weakened = cfg.clone();
+    weakened.websites.clear();
+    let r_upd = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: weakened,
+            password: None,
+        },
+        T + 11.0,
+    );
+    assert!(!r_upd.ok && r_upd.error_code == Some(ErrorCode::Locked));
+
+    let r_del = d.handle(Request::DeleteBlock { id: id.clone() }, T + 11.0);
+    assert!(!r_del.ok && r_del.error_code == Some(ErrorCode::Locked));
+
+    let r_set = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                block_doh: false,
+                https_filter: false,
+                ..Settings::default()
+            },
+        },
+        T + 11.0,
+    );
+    assert!(!r_set.ok && r_set.error_code == Some(ErrorCode::Locked));
+
+    // Stopping the active session is allowed, and settings protection remains active afterwards.
+    assert!(d.handle(Request::StopBlock { id: id.clone() }, T + 12.0).ok);
+    let after = &d.status(T + 13.0).blocks[0];
+    assert!(!after.active);
+    assert!(!after.session_locked);
+    assert!(after.settings_locked);
+    assert!(after.protected);
+}
+
+#[test]
+fn settings_unlock_does_not_allow_stopping_active_session() {
+    let cfg = BlockConfig {
+        lock: LockKind::Random,
+        random_length: 24,
+        protect_until: T + 7.0 * DAY,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    let text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: text,
+                scope: UnlockScope::Settings,
+            },
+            T + 10.0
+        )
+        .ok
+    );
+
+    let st = &d.status(T + 11.0).blocks[0];
+    assert!(st.session_locked);
+    assert!(!st.settings_locked);
+    assert!(st.locked);
+
+    // Stopping is still refused while only settings are unlocked.
+    let r_stop = d.handle(Request::StopBlock { id: id.clone() }, T + 11.0);
+    assert!(!r_stop.ok && r_stop.error_code == Some(ErrorCode::Locked));
+
+    // Weakening settings is permitted during the 15-minute settings window.
+    let mut weakened = cfg.clone();
+    weakened.websites.clear();
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: weakened,
+                password: None,
+            },
+            T + 12.0
+        )
+        .ok
+    );
+
+    // Completing a session unlock now permits stopping the active session.
+    let s_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 13.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: s_text,
+                scope: UnlockScope::Session,
+            },
+            T + 22.0
+        )
+        .ok
+    );
+    assert!(d.handle(Request::StopBlock { id }, T + 23.0).ok);
+}
+
+#[test]
+fn unlock_grace_windows_are_capped_on_long_sessions_and_full_week_schedules() {
+    // 30-day session with Random lock.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: MAX_SESSION_MINUTES,
+            },
+            T
+        )
+        .ok
+    );
+
+    let s_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: s_text,
+                scope: UnlockScope::Session,
+            },
+            T + 10.0
+        )
+        .ok
+    );
+    assert!(!d.status(T + 10.0 + SESSION_UNLOCK_GRACE - 1.0).blocks[0].session_locked);
+    d.tick(T + 10.0 + SESSION_UNLOCK_GRACE + 1.0, 1.0, 1.0);
+    assert!(d.status(T + 10.0 + SESSION_UNLOCK_GRACE + 1.0).blocks[0].session_locked);
+
+    let cfg_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 20.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: cfg_text,
+                scope: UnlockScope::Settings,
+            },
+            T + 30.0
+        )
+        .ok
+    );
+    assert!(!d.status(T + 30.0 + UNLOCK_GRACE - 1.0).blocks[0].settings_locked);
+    d.tick(T + 30.0 + UNLOCK_GRACE + 1.0, 1.0, 1.0);
+    assert!(d.status(T + 30.0 + UNLOCK_GRACE + 1.0).blocks[0].settings_locked);
+
+    // Full-week schedule with Password lock.
+    let (password, _) = test_password();
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            schedule: vec![[0, WEEK_MINUTES]],
+            schedule_enabled: true,
+            ..sites()
+        },
+        Some(&password),
+    );
+    assert!(
+        d2.handle(
+            Request::Unlock {
+                id: id2.clone(),
+                response: password.clone(),
+                scope: UnlockScope::Session,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(!d2.status(T + SESSION_UNLOCK_GRACE - 1.0).blocks[0].session_locked);
+    assert!(d2.status(T + SESSION_UNLOCK_GRACE + 1.0).blocks[0].session_locked);
+
+    assert!(
+        d2.handle(
+            Request::Unlock {
+                id: id2,
+                response: password,
+                scope: UnlockScope::Settings,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(!d2.status(T + UNLOCK_GRACE - 1.0).blocks[0].settings_locked);
+    assert!(d2.status(T + UNLOCK_GRACE + 1.0).blocks[0].settings_locked);
+}
+
+#[test]
+fn challenge_scope_isolation_and_cross_scope_password_backoff() {
+    // Random challenge issued for Session cannot unlock Settings.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Random,
+            random_length: 24,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    let s_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Session,
+            },
+            T + 1.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: s_text.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 10.0
+        )
+        .ok
+    );
+    // Requesting a Settings challenge invalidates the prior Session challenge.
+    let _cfg_text = d
+        .handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            T + 11.0,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id,
+                response: s_text,
+                scope: UnlockScope::Session,
+            },
+            T + 20.0
+        )
+        .ok
+    );
+    // Password guess backoff triggered on Session also blocks Settings.
+    let (password, wrong) = test_password();
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Password,
+            ..sites()
+        },
+        Some(&password),
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+    for _ in 0..FREE_GUESSES {
+        assert!(
+            !d2.handle(
+                Request::Unlock {
+                    id: id2.clone(),
+                    response: wrong.clone(),
+                    scope: UnlockScope::Session,
+                },
+                T + 1.0
+            )
+            .ok
+        );
+    }
+    let blocked = d2.handle(
+        Request::Unlock {
+            id: id2,
+            response: password,
+            scope: UnlockScope::Settings,
+        },
+        T + 2.0,
+    );
+    assert!(!blocked.ok);
+    assert!(blocked.error.unwrap().contains("Too many wrong passwords"));
+}
+
+#[test]
+fn legacy_state_format_1_with_unlocked_until_loads_cleanly() {
+    let raw = r#"{
+        "format": 1,
+        "blocks": [{
+            "id": "legacy1",
+            "config": {
+                "name": "Focus",
+                "websites": ["reddit.com"],
+                "lock": "random",
+                "protect_until": 2000000000.0
+            },
+            "rt": {
+                "session_start": 1700000000.0,
+                "session_until": 1800000000.0,
+                "unlocked_until": 1900000000.0
+            }
+        }]
+    }"#;
+    let persisted: Persisted = serde_json::from_str(raw).unwrap();
+    let d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("test"));
+    let st = &d.status(1_750_000_000.0).blocks[0];
+    assert!(st.session_locked);
+    assert!(st.settings_locked);
+    assert!(st.locked);
+}
+
+#[test]
+fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 10,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan = d.tick(T, 1.0, 1.0);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(d.status(T).blocks[0].locked);
+
+    // Cannot unlock before requesting cooldown.
+    let early = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: String::new(),
+            scope: UnlockScope::Session,
+        },
+        T + 1.0,
+    );
+    assert!(!early.ok);
+    assert_eq!(early.error_code, Some(ErrorCode::Locked));
+
+    // Request cooldown unlock (10 min = 600s).
+    let req = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 5.0);
+    assert!(req.ok);
+    let unlock_at = req.data.as_f64().unwrap();
+    assert_eq!(unlock_at, T + 605.0);
+
+    // Calling request again does not reset or shorten the countdown.
+    let req2 = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 100.0);
+    assert!(req2.ok);
+    assert_eq!(req2.data.as_f64().unwrap(), unlock_at);
+
+    // Blocking remains active during countdown, and unlock fails early.
+    let plan = d.tick(T + 300.0, 1.0, 1.0);
+    assert!(plan.domains.contains("reddit.com"));
+    assert!(d.status(T + 300.0).blocks[0].locked);
+    assert_eq!(d.status(T + 300.0).blocks[0].cooldown_unlock_at, unlock_at);
+    assert_eq!(d.status(T + 300.0).blocks[0].cooldown_claim_until, 0.0);
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            T + 300.0,
+        )
+        .ok
+    );
+
+    // Simulated daemon restart preserves the persisted cooldown timestamp.
+    let saved = serde_json::to_string(&d.p).unwrap();
+    let mut d = Daemon::new(
+        serde_json::from_str(&saved).unwrap(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(d.tick(T + 500.0, 1.0, 1.0).domains.contains("reddit.com"));
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            T + 500.0,
+        )
+        .ok
+    );
+
+    // Once countdown finishes, blocking STILL stays active until user confirms within claim window.
+    let ready_at = unlock_at + 10.0;
+    assert!(d.tick(ready_at, 1.0, 1.0).domains.contains("reddit.com"));
+    let st = d.status(ready_at);
+    assert!(st.blocks[0].locked);
+    assert_eq!(st.blocks[0].cooldown_unlock_at, unlock_at);
+    assert_eq!(
+        st.blocks[0].cooldown_claim_until,
+        unlock_at + COOLDOWN_CLAIM_WINDOW
+    );
+
+    // Confirm unlock during claim window succeeds, allowing stop.
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            ready_at,
+        )
+        .ok
+    );
+    let unlocked_st = d.status(ready_at + 1.0);
+    assert!(!unlocked_st.blocks[0].session_locked);
+    assert!(unlocked_st.blocks[0].settings_locked);
+    assert!(
+        d.handle(Request::StopBlock { id: id.clone() }, ready_at + 1.0)
+            .ok
+    );
+    assert!(d.tick(ready_at + 2.0, 1.0, 1.0).domains.is_empty());
+}
+
+#[test]
+fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Request, then cancel -> stays locked and cannot unlock.
+    assert!(
+        d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 1.0)
+            .ok
+    );
+    assert!(
+        d.handle(Request::CancelCooldownUnlock { id: id.clone() }, T + 10.0)
+            .ok
+    );
+    assert_eq!(d.status(T + 10.0).blocks[0].cooldown_unlock_at, 0.0);
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            T + 400.0,
+        )
+        .ok
+    );
+
+    // Request again, then let claim window expire -> stays locked, unlock rejected.
+    let req = d.handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 500.0);
+    let unlock_at = req.data.as_f64().unwrap();
+    let expired = unlock_at + COOLDOWN_CLAIM_WINDOW + 1.0;
+    assert!(d.tick(expired, 1.0, 1.0).domains.contains("reddit.com"));
+    assert!(d.status(expired).blocks[0].locked);
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            expired,
+        )
+        .ok
+    );
+
+    // Clock jump forward does not bypass a pending cooldown.
+    let req = d.handle(
+        Request::RequestCooldownUnlock { id: id.clone() },
+        expired + 10.0,
+    );
+    let before_jump = req.data.as_f64().unwrap();
+    let jumped = expired + 10.0 + 3600.0;
+    d.tick(jumped, 3600.0, 1.0);
+    assert!(d.p.blocks[0].rt.cooldown_unlock_at > jumped);
+    assert!(
+        d.p.blocks[0].rt.cooldown_unlock_at > before_jump + 3500.0,
+        "cooldown timer should shift with wall clock jump"
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            jumped + 1.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
+    let (pw, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&pw));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Phase 1 begins before the freeze.
+    let hash = match d.begin_unlock(&id, &pw, UnlockScope::Session, T + 1.0) {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+
+    // A freeze starts while off-lock PBKDF2 verification is running.
+    assert!(d.handle(Request::Freeze { minutes: 5 }, T + 2.0).ok);
+
+    // Phase 3 must reject the unlock with ErrorCode::Locked and clear `verifying`.
+    let resp = d.finish_password_unlock(&id, &hash, true, UnlockScope::Session, T + 3.0);
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+    assert!(!d.verifying.contains(&id));
+    assert!(d.p.blocks[0].locked(T + 3.0, "boot-1"));
+
+    // A fresh begin_unlock during the freeze is also rejected immediately.
+    match d.begin_unlock(&id, &pw, UnlockScope::Session, T + 4.0) {
+        UnlockStep::Done(r) => {
+            assert!(!r.ok);
+            assert_eq!(r.error_code, Some(ErrorCode::Locked));
+        }
+        UnlockStep::VerifyPassword { .. } => panic!("begin_unlock should reject during freeze"),
+    }
+}
+
+#[test]
+fn failed_password_guess_marks_dirty_and_survives_restart() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // Each failed guess marks runtime_dirty even though Unlock returns an error.
+    for i in 0..5 {
+        d.config_dirty = false;
+        d.runtime_dirty = false;
+        let resp = d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+                scope: UnlockScope::Session,
+            },
+            T,
+        );
+        assert!(!resp.ok);
+        assert!(
+            d.runtime_dirty,
+            "failed guess #{i} must mark runtime state dirty"
+        );
+        assert!(!d.config_dirty);
+    }
+
+    // Roundtrip Persisted through JSON (simulating daemon restart).
+    let json = serde_json::to_vec(&d.p).unwrap();
+    let reloaded: Persisted = serde_json::from_slice(&json).unwrap();
+    assert_eq!(reloaded.format, STATE_FORMAT);
+    let mut restarted = Daemon::new_at(
+        reloaded,
+        "boot-2".into(),
+        Capabilities::all("test"),
+        T + 1.0,
+    );
+
+    // Immediately after restart, even the right password is blocked by the 5s backoff.
+    let blocked = restarted.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: password.clone(),
+            scope: UnlockScope::Session,
+        },
+        T + 1.0,
+    );
+    assert!(!blocked.ok);
+    assert!(
+        blocked
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Too many wrong passwords"),
+        "unexpected error: {:?}",
+        blocked.error
+    );
+
+    // After the 5s window elapses, the right password unlocks and clears persisted guesses.
+    let ok = restarted.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: password,
+            scope: UnlockScope::Session,
+        },
+        T + 5.0,
+    );
+    assert!(ok.ok, "{:?}", ok.error);
+    assert!(restarted.p.guesses.is_empty());
+}
+
+#[test]
+fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
+    let (password, wrong) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), Some(&password));
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+                scope: UnlockScope::Session,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(d.p.guesses.contains_key(&id));
+
+    // After session ends, changing the password clears backoff state.
+    let after = T + 700.0;
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: cfg.clone(),
+                password: Some("new-secret-password".into()),
+            },
+            after
+        )
+        .ok
+    );
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // Record another failed guess, then switch lock away from Password -> clears backoff.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            after
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: wrong.clone(),
+                scope: UnlockScope::Session,
+            },
+            after
+        )
+        .ok
+    );
+    assert!(d.p.guesses.contains_key(&id));
+    let after2 = after + 700.0;
+    let unlocked_cfg = BlockConfig {
+        lock: LockKind::None,
+        ..cfg
+    };
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: unlocked_cfg,
+                password: None,
+            },
+            after2
+        )
+        .ok
+    );
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // Deleting a block clears any remaining guess entry.
+    d.p.guesses.insert(id.clone(), (3, after2 + 10.0));
+    assert!(d.handle(Request::DeleteBlock { id: id.clone() }, after2).ok);
+    assert!(!d.p.guesses.contains_key(&id));
+}
+
+#[test]
+fn startup_clamps_future_guess_deadlines_on_clock_jump() {
+    let (password, _) = test_password();
+    let cfg = BlockConfig {
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    d.p.guesses.insert(id.clone(), (10, T + 86_400.0));
+    d.p.guesses.insert("deleted-block".into(), (5, T + 100.0));
+
+    let clamped = Daemon::new_at(d.p.clone(), "boot-2".into(), Capabilities::all("test"), T);
+    assert!(!clamped.p.guesses.contains_key("deleted-block"));
+    let (count, next) = clamped.p.guesses[&id];
+    assert_eq!(count, 10);
+    assert_eq!(next, T + MAX_GUESS_WAIT);
+}
