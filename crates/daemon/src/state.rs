@@ -1556,7 +1556,7 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
-        if b.settings_locked(now, &boot) {
+        let needs_exit_cooldown = if b.settings_locked(now, &boot) {
             let reasons = weakening_reasons(&b.config, &new, password_hash.is_some());
             if !reasons.is_empty() {
                 let allowed_edits = match (b.config.website_mode, b.config.app_mode) {
@@ -1582,16 +1582,28 @@ impl Daemon {
                     ),
                 ));
             }
-        }
+            false
+        } else {
+            b.config.lock == LockKind::None
+                && b.in_window(now)
+                && !weakening_reasons(&b.config, &new, password_hash.is_some()).is_empty()
+        };
         if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
             return Err("A password lock needs a password".into());
         }
+        if needs_exit_cooldown {
+            self.require_exit_cooldown(id, "Weakening", now)?;
+        }
+        let b = self.block_mut(id)?;
         let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         if let Some(hash) = password_hash {
             b.password_hash = hash;
         }
         if new.lock != LockKind::Password {
             b.password_hash.clear();
+        }
+        if new.lock != LockKind::None {
+            b.rt.exit_cooldown_until = 0.0;
         }
         // (Re)starting or extending a protection ties a restart lock to this boot.
         if new.protect_until > now && new.protect_until != b.config.protect_until {
