@@ -16,8 +16,8 @@ use crate::browser::Policies;
 use crate::hosts;
 use crate::platform::{NetWant, Options, Platform};
 use crate::procs::Killer;
-use crate::state::Plan;
-use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
+use crate::state::{Plan, PlanAllowlist};
+use crate::webfilter::{AllowlistRule, BlockMeta, SiteBlockEvent, WebRules};
 
 /// Enforcement events produced during a single [`Enforcer::apply`] tick.
 #[derive(Debug, Default)]
@@ -86,7 +86,7 @@ struct PlanSnapshot {
     last_domains: Option<BTreeSet<String>>,
     last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
-    last_allow_domains: Option<Vec<BTreeSet<String>>>,
+    last_allow_domains: Option<Vec<PlanAllowlist>>,
     last_doh: bool,
 }
 
@@ -464,10 +464,14 @@ impl Enforcer {
                 if plan.block_doh {
                     blocked.extend(DOH_HOSTS.iter().map(|h| (*h).to_string()));
                 }
-                let allowlists: Vec<HashSet<String>> = plan
+                let allowlists: Vec<AllowlistRule> = plan
                     .allow_domains
                     .iter()
-                    .map(|set| set.iter().cloned().collect())
+                    .map(|allow| AllowlistRule {
+                        id: allow.block_id.clone(),
+                        domains: allow.domains.iter().cloned().collect(),
+                        meta: allow.meta.clone(),
+                    })
                     .collect();
                 let meta: HashMap<String, BlockMeta> = plan
                     .domain_meta

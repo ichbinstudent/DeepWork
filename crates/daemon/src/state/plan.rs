@@ -10,7 +10,7 @@ use deepwork_core::model::{
 use crate::webfilter::BlockMeta;
 
 use super::breaks::{MIN_BREAK_CHARGE, break_resume_time, effective_break_cooldown_until};
-use super::{Daemon, Persisted, Plan};
+use super::{Daemon, Persisted, Plan, PlanAllowlist};
 
 enum Transition {
     BlockStarted(String),
@@ -208,9 +208,6 @@ impl Daemon {
                     .allow_only
                     .push((allowed.to_vec(), b.config.name.clone()));
             }
-            if let Some(allowed) = b.config.allowed_websites() {
-                plan.allow_domains.push(allowed.iter().cloned().collect());
-            }
             let meta = BlockMeta {
                 block_name: b.config.name.clone(),
                 unblock_at: window.map(|(_, end)| end),
@@ -218,23 +215,19 @@ impl Daemon {
                     && b.allowance_left(now) >= MIN_BREAK_CHARGE
                     && effective_break_cooldown_until(b, now) == 0.0,
             };
+            if let Some(allowed) = b.config.allowed_websites() {
+                plan.allow_domains.push(PlanAllowlist {
+                    block_id: b.id.clone(),
+                    domains: allowed.iter().cloned().collect(),
+                    meta: meta.clone(),
+                });
+            }
             visit_effective_websites(&b.config, |site| {
                 if !plan.domains.contains(site) {
                     plan.domains.insert(site.to_string());
                 }
                 match plan.domain_meta.get_mut(site) {
-                    Some(existing) => {
-                        let replace_owner = match (existing.unblock_at, meta.unblock_at) {
-                            (Some(a), Some(b)) => b > a,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if replace_owner {
-                            existing.block_name = meta.block_name.clone();
-                            existing.unblock_at = meta.unblock_at;
-                        }
-                        existing.break_available &= meta.break_available;
-                    }
+                    Some(existing) => existing.merge(&meta),
                     None => {
                         plan.domain_meta.insert(site.to_string(), meta.clone());
                     }
@@ -255,7 +248,7 @@ impl Daemon {
             let candidates: BTreeSet<String> = plan
                 .allow_domains
                 .iter()
-                .flat_map(|s| s.iter().cloned())
+                .flat_map(|allow| allow.domains.iter().cloned())
                 .collect();
             plan.allowed_priority = candidates
                 .into_iter()
@@ -264,7 +257,7 @@ impl Daemon {
                         && plan
                             .allow_domains
                             .iter()
-                            .all(|allow| domain_matches_set(site, allow))
+                            .all(|allow| domain_matches_set(site, &allow.domains))
                 })
                 .collect();
             if !self.p.lock_order.is_empty() {

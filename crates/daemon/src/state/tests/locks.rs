@@ -1219,6 +1219,14 @@ fn unlock_grace_windows_are_capped_on_long_sessions_and_full_week_schedules() {
 }
 
 #[test]
+fn daemon_unlock_grace_matches_core_unlock_scope() {
+    assert_eq!(SESSION_UNLOCK_GRACE, UnlockScope::Session.grace_seconds());
+    assert_eq!(UNLOCK_GRACE, UnlockScope::Settings.grace_seconds());
+    assert_eq!(SESSION_UNLOCK_GRACE, 5.0 * 60.0);
+    assert_eq!(UNLOCK_GRACE, 15.0 * 60.0);
+}
+
+#[test]
 fn challenge_scope_isolation_and_cross_scope_password_backoff() {
     // Random challenge issued for Session cannot unlock Settings.
     let (mut d, id) = daemon_with(

@@ -6,19 +6,23 @@ use std::time::{Duration, Instant};
 use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 use deepwork_core::model::{
-    AppMode, BlockConfig, CompiledSchedule, LockKind, MAX_COOLDOWN_MINUTES, MIN_COOLDOWN_MINUTES,
-    current_zone, normalize_app_rule, normalize_domain, validate_freeze_schedule,
+    AppMode, BlockConfig, CompiledSchedule, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES,
+    MAX_SESSION_MINUTES, MIN_COOLDOWN_MINUTES, TimeZone, current_zone, normalize_app_rule,
+    normalize_domain, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{
     BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, UnlockScope,
 };
+use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
 
   status                 show blocks and what's running
   start <block> <min> [--yes]
-                         start a block for <min> minutes (--yes skips Strict/Hardcore prompt)
+  start <block> --until <HH:MM|YYYY-MM-DDTHH:MM> [--yes]
+                         start a block for <min> minutes or until a local time
+                         (--yes skips Strict/Hardcore prompt)
   stop <block>           stop a block (unlocked active blocks require a cooldown;
                          Strict/Hardcore blocks can be undone within 60s)
   break <block> <min>    take a break from an active block for <min> minutes
@@ -27,7 +31,9 @@ const USAGE: &str = "usage: deepworkctl <command>
                          unlock a block's session (default) or settings with a
                          random-text, password, or cooldown lock
   cancel-unlock <block>  cancel a pending cooldown unlock request
-  freeze [--yes] <min>   lock the whole computer for <min> minutes
+  freeze [--yes] <min>
+  freeze [--yes] --until <HH:MM|YYYY-MM-DDTHH:MM>
+                         lock the whole computer for <min> minutes or until a local time
   freeze show            show the recurring freeze schedule and next freeze time
   freeze enable|disable  enable or disable the recurring freeze schedule
   freeze set [--enable] <days>:<HH:MM>-<HH:MM>...
@@ -244,8 +250,14 @@ fn format_import_summary(report: &ImportReport) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum DurationArg {
+    Minutes(u32),
+    Until(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FreezeCmd {
-    Now { minutes: u32, yes: bool },
+    Now { target: DurationArg, yes: bool },
     Show,
     Enable,
     Disable,
@@ -356,17 +368,37 @@ fn parse_freeze_schedule_spec(spec: &str) -> Result<Vec<[u32; 2]>, String> {
     Ok(ranges)
 }
 
-/// Parse arguments for `freeze [--yes] <min>`.
-fn parse_freeze(args: &[&str]) -> Result<(u32, bool), String> {
+/// Parse arguments for `freeze [--yes] <min>` or `freeze [--yes] --until <HH:MM|YYYY-MM-DDTHH:MM>`.
+fn parse_freeze(args: &[&str]) -> Result<(DurationArg, bool), String> {
+    const USAGE_MSG: &str =
+        "usage: deepworkctl freeze [--yes] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>)";
     let mut minutes: Option<u32> = None;
+    let mut until: Option<String> = None;
     let mut yes = false;
-    for &a in args {
-        if a == "--yes" {
+    let mut iter = args.iter().copied();
+    while let Some(a) = iter.next() {
+        if a == "--yes" || a == "-y" {
             yes = true;
+        } else if a == "--until" {
+            if until.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            let val = iter
+                .next()
+                .ok_or_else(|| "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
+            until = Some(val.to_string());
+        } else if let Some(val) = a.strip_prefix("--until=") {
+            if until.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            if val.is_empty() {
+                return Err("--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
+            }
+            until = Some(val.to_string());
         } else if a.starts_with('-') {
-            return Err(format!("unknown flag “{a}” (expected --yes)"));
+            return Err(format!("unknown flag “{a}” (expected --yes or --until)"));
         } else if minutes.is_some() {
-            return Err("usage: deepworkctl freeze [--yes] <min>".into());
+            return Err(USAGE_MSG.into());
         } else {
             minutes = Some(
                 a.parse()
@@ -374,8 +406,23 @@ fn parse_freeze(args: &[&str]) -> Result<(u32, bool), String> {
             );
         }
     }
-    let m = minutes.ok_or_else(|| "usage: deepworkctl freeze [--yes] <min>".to_string())?;
-    Ok((m, yes))
+    match (minutes, until) {
+        (Some(m), None) => Ok((DurationArg::Minutes(m), yes)),
+        (None, Some(u)) => Ok((DurationArg::Until(u), yes)),
+        (Some(_), Some(_)) => Err("specify either minutes or --until, not both".into()),
+        (None, None) => Err(USAGE_MSG.into()),
+    }
+}
+
+/// Resolve a freeze target argument into minutes from `now`.
+fn resolve_freeze_minutes(target: &DurationArg, now: f64, zone: &TimeZone) -> Result<u32, String> {
+    match target {
+        DurationArg::Minutes(m) => Ok(*m),
+        DurationArg::Until(spec) => {
+            let (_, target_ts) = parse_until_spec_in(spec, now, zone)?;
+            target_to_minutes(target_ts, now, MAX_FREEZE_MINUTES, None, "12 hours")
+        }
+    }
 }
 
 /// Parse arguments for `deepworkctl freeze ...`.
@@ -415,8 +462,8 @@ fn parse_freeze_cmd(args: &[&str]) -> Result<FreezeCmd, String> {
             Err(format!("usage: deepworkctl freeze {}", args[0]))
         }
         _ => {
-            let (minutes, yes) = parse_freeze(args)?;
-            Ok(FreezeCmd::Now { minutes, yes })
+            let (target, yes) = parse_freeze(args)?;
+            Ok(FreezeCmd::Now { target, yes })
         }
     }
 }
@@ -436,9 +483,10 @@ fn confirm_freeze(
         return Err("refusing to freeze without a terminal; pass --yes to confirm".into());
     }
     let duration = format_duration(minutes as f64 * 60.0);
+    let until = format_time(now() + minutes as f64 * 60.0);
     write!(
         writer,
-        "Freeze this computer for {duration}? It will stay locked until the timer ends. [y/N] "
+        "Freeze this computer for {duration} (until {until})? It will stay locked until the timer ends. [y/N] "
     )
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
@@ -448,24 +496,74 @@ fn confirm_freeze(
     Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
 }
 
-/// Parse `start` arguments: `<block> <min>` plus optional `--yes` / `-y`.
-fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, u32, bool), String> {
+/// Parse `start` arguments: `<block> <min>` or `<block> --until <spec>`, plus optional `--yes` / `-y`.
+fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, DurationArg, bool), String> {
+    const USAGE_MSG: &str =
+        "usage: deepworkctl start <block> (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]";
     let mut yes = false;
+    let mut until: Option<String> = None;
     let mut positional = Vec::new();
-    for &arg in rest {
+    let mut iter = rest.iter().copied();
+    while let Some(arg) = iter.next() {
         if arg == "--yes" || arg == "-y" {
             yes = true;
+        } else if arg == "--until" {
+            if until.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            let val = iter
+                .next()
+                .ok_or_else(|| "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
+            until = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("--until=") {
+            if until.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            if val.is_empty() {
+                return Err("--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
+            }
+            until = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag “{arg}” (expected --yes or --until)"));
         } else {
             positional.push(arg);
         }
     }
-    let [key, mins] = positional.as_slice() else {
-        return Err("usage: deepworkctl start <block> <min> [--yes]".into());
-    };
-    let m: u32 = mins
-        .parse()
-        .map_err(|_| "minutes must be a number".to_string())?;
-    Ok((key, m, yes))
+    if let Some(spec) = until {
+        match positional.as_slice() {
+            [key] => Ok((key, DurationArg::Until(spec), yes)),
+            [_, _] => Err("specify either minutes or --until, not both".into()),
+            _ => Err(USAGE_MSG.into()),
+        }
+    } else {
+        let [key, mins] = positional.as_slice() else {
+            return Err(USAGE_MSG.into());
+        };
+        let m: u32 = mins
+            .parse()
+            .map_err(|_| "minutes must be a number".to_string())?;
+        Ok((key, DurationArg::Minutes(m), yes))
+    }
+}
+
+/// Resolve a block start target argument into minutes from `now`, guarding active block extensions.
+fn resolve_start_minutes(
+    target: &DurationArg,
+    block: &BlockStatus,
+    now: f64,
+    zone: &TimeZone,
+) -> Result<u32, String> {
+    match target {
+        DurationArg::Minutes(m) => Ok(*m),
+        DurationArg::Until(spec) => {
+            let (_, target_ts) = parse_until_spec_in(spec, now, zone)?;
+            let min_after = block
+                .active
+                .then(|| block.session_until.max(block.window_end.unwrap_or(0.0)))
+                .filter(|&end| end > now);
+            target_to_minutes(target_ts, now, MAX_SESSION_MINUTES, min_after, "30 days")
+        }
+    }
 }
 
 /// Parse `break` arguments: `<block> <min>`.
@@ -721,19 +819,78 @@ enum UnlockPrompt {
     Visible(String),
 }
 
-fn unlock_prompt(block: &BlockStatus, challenge: &str) -> UnlockPrompt {
+fn unlock_prompt(block: &BlockStatus, scope: UnlockScope, challenge: &str) -> UnlockPrompt {
     let lock = block
         .lock_reason
         .filter(|&k| k != LockKind::None)
         .unwrap_or(block.config.lock);
     if lock == LockKind::Password {
-        UnlockPrompt::Masked(format!("Password to unlock “{}”: ", block.config.name))
+        UnlockPrompt::Masked(format!(
+            "Password to unlock {} for “{}” ({}): ",
+            scope.target_phrase(),
+            block.config.name,
+            scope.grace_label(),
+        ))
     } else {
         UnlockPrompt::Visible(format!(
-            "Type this text to unlock “{}”:\n\n{challenge}\n",
-            block.config.name
+            "Type this text to unlock {} for “{}” ({}):\n\n{challenge}\n",
+            scope.target_phrase(),
+            block.config.name,
+            scope.grace_label(),
         ))
     }
+}
+
+fn format_unlock_success(name: &str, scope: UnlockScope) -> String {
+    format!(
+        "Unlocked {} for “{name}” for {}",
+        scope.target_phrase(),
+        scope.grace_label(),
+    )
+}
+
+fn format_cooldown_command(key: &str, scope: UnlockScope) -> String {
+    format!("deepworkctl unlock {key} {}", scope.cli_arg())
+}
+
+fn format_cooldown_pending(b: &BlockStatus, key: &str, scope: UnlockScope, now: f64) -> String {
+    let wait_note = if b.active {
+        "Blocking stays active until you confirm during the claim window."
+    } else {
+        "Settings stay locked until you confirm during the claim window."
+    };
+    format!(
+        "Cooldown unlock for {} of “{}” is counting down ({} left, ready at {}).\n\
+         {wait_note}\n\
+         Run “{}” during the 5-minute claim window to confirm, or “deepworkctl cancel-unlock {key}” to abort.",
+        scope.target_phrase(),
+        b.config.name,
+        format_duration(b.cooldown_unlock_at - now),
+        format_time(b.cooldown_unlock_at),
+        format_cooldown_command(key, scope),
+    )
+}
+
+fn format_cooldown_requested(
+    b: &BlockStatus,
+    key: &str,
+    scope: UnlockScope,
+    unlock_at: f64,
+) -> String {
+    let wait_note = if b.active {
+        format!("Blocking stays active until {}.", format_time(unlock_at))
+    } else {
+        format!("Settings stay locked until {}.", format_time(unlock_at))
+    };
+    format!(
+        "Cooldown unlock requested for {} of “{}” ({}).\n\
+         {wait_note} Run “{}” during the \
+         5-minute claim window to confirm, or “deepworkctl cancel-unlock {key}” to abort.",
+        scope.target_phrase(),
+        b.config.name,
+        scope.grace_label(),
+        format_cooldown_command(key, scope),
+    )
 }
 
 const PASTE_REJECTED_MSG: &str =
@@ -1121,15 +1278,17 @@ fn cmd_status(client: &Client) -> Result<(), CliExit> {
 }
 
 fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (key, m, yes) = parse_start(rest).map_err(CliExit::fail)?;
+    let (key, target, yes) = parse_start(rest).map_err(CliExit::fail)?;
     let s = client.status().map_err(CliExit::fail)?;
     let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    let now_ts = now();
+    let m = resolve_start_minutes(&target, b, now_ts, &current_zone()).map_err(CliExit::fail)?;
     if b.config.lock.is_strict() && !yes {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         let mut stdout = std::io::stdout();
         let confirmed =
-            confirm_strict_start(b, m, now(), &mut reader, &mut stdout).map_err(CliExit::fail)?;
+            confirm_strict_start(b, m, now_ts, &mut reader, &mut stdout).map_err(CliExit::fail)?;
         if !confirmed {
             return Err(CliExit::raw(1, "Cancelled."));
         }
@@ -1222,30 +1381,14 @@ fn unlock_cooldown(
 ) -> Result<(), CliExit> {
     if b.cooldown_claim_until > t {
         client.unlock(&b.id, "", scope).map_err(CliExit::fail)?;
-        println!("Unlocked “{}”", b.config.name);
+        println!("{}", format_unlock_success(&b.config.name, scope));
     } else if b.cooldown_unlock_at > t {
-        println!(
-            "Cooldown unlock for “{}” is counting down ({} left, ready at {}).\n\
-             Blocking stays active until you confirm during the claim window.\n\
-             Run “deepworkctl cancel-unlock {}” to abort.",
-            b.config.name,
-            format_duration(b.cooldown_unlock_at - t),
-            format_time(b.cooldown_unlock_at),
-            key,
-        );
+        println!("{}", format_cooldown_pending(b, key, scope, t));
     } else {
         let unlock_at = client
             .request_cooldown_unlock(&b.id)
             .map_err(CliExit::fail)?;
-        println!(
-            "Cooldown unlock requested for “{}”.\n\
-             Blocking stays active until {}. Run “deepworkctl unlock {}” during the \
-             5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
-            b.config.name,
-            format_time(unlock_at),
-            key,
-            key,
-        );
+        println!("{}", format_cooldown_requested(b, key, scope, unlock_at));
     }
     Ok(())
 }
@@ -1258,7 +1401,7 @@ fn unlock_with_challenge(
     let text = client
         .unlock_challenge(&b.id, scope)
         .map_err(CliExit::fail)?;
-    let answer = match unlock_prompt(b, &text) {
+    let answer = match unlock_prompt(b, scope, &text) {
         UnlockPrompt::Masked(prompt) => {
             eprint!("{prompt}");
             let _ = io::stderr().flush();
@@ -1274,7 +1417,7 @@ fn unlock_with_challenge(
     client
         .unlock(&b.id, answer.trim_end_matches(['\r', '\n']), scope)
         .map_err(CliExit::fail)?;
-    println!("Unlocked “{}”", b.config.name);
+    println!("{}", format_unlock_success(&b.config.name, scope));
     Ok(())
 }
 
@@ -1384,7 +1527,10 @@ fn cmd_delete(client: &Client, key: &str) -> Result<(), CliExit> {
 
 fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     match parse_freeze_cmd(rest).map_err(CliExit::fail)? {
-        FreezeCmd::Now { minutes, yes } => {
+        FreezeCmd::Now { target, yes } => {
+            let now_ts = now();
+            let minutes =
+                resolve_freeze_minutes(&target, now_ts, &current_zone()).map_err(CliExit::fail)?;
             let confirmed = confirm_freeze(
                 minutes,
                 yes,
@@ -1398,7 +1544,11 @@ fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
                 return Ok(());
             }
             client.freeze(minutes).map_err(CliExit::fail)?;
-            println!("Freezing for {}", format_duration(minutes as f64 * 60.0));
+            let until = format_time(now() + minutes as f64 * 60.0);
+            println!(
+                "Freezing for {} (until {until})",
+                format_duration(minutes as f64 * 60.0)
+            );
             Ok(())
         }
         FreezeCmd::Show => {

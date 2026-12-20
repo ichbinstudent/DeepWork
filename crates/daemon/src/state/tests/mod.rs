@@ -1,7 +1,7 @@
 use super::clock::CLOCK_SKEW_THRESHOLD;
 use super::locks::{
     CHALLENGE_MIN_INTERVAL, FIRST_GUESS_WAIT, FREE_GUESSES, MAX_CHALLENGE_REQUESTS, MAX_GUESS_WAIT,
-    RANDOM_CHALLENGE_TTL, RANDOM_FREE_ATTEMPTS, SESSION_UNLOCK_GRACE, UNLOCK_GRACE,
+    RANDOM_CHALLENGE_TTL, RANDOM_FREE_ATTEMPTS,
 };
 use super::plan::visit_effective_websites;
 use super::*;
@@ -10,8 +10,9 @@ use crate::webfilter::{BlockMeta, SiteBlockEvent};
 use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, BlockConfig, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
-    ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind, STRICT_UNDO_GRACE, UnlockScope,
-    WEEK_MINUTES, WebsiteMode, minute_of_week_in, random_text, system_zone, today_key,
+    ExitCooldownAction, HARDCORE_BREAK, HARDCORE_LIST, LockKind, SESSION_UNLOCK_GRACE,
+    SETTINGS_UNLOCK_GRACE as UNLOCK_GRACE, STRICT_UNDO_GRACE, UnlockScope, WEEK_MINUTES,
+    WebsiteMode, minute_of_week_in, random_text, system_zone, today_key,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ExportBlock, ExportBundle, ImportMode, ImportReport, Request, Status,
