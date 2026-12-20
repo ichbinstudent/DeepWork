@@ -337,7 +337,7 @@ fn browser_protection_display(
             warnings,
             state_key,
             priority: gtk::AccessibleAnnouncementPriority::Medium,
-            alert: true,
+            alert: false,
         }
     } else if bp.browsers.is_empty() {
         BrowserProtectionDisplay {
@@ -1349,6 +1349,21 @@ mod tests {
                 .iter()
                 .any(|(t, s)| t == "Firefox domain limit reached" && s.contains("15 blocked"))
         );
+
+        // Truncation-only (e.g. large filter list): shown as warning without
+        // firing an urgent startup alert on unrelated pages.
+        let truncated_only = BrowserPolicyStatus {
+            browsers: vec![BrowserEntry {
+                name: "Chrome".into(),
+                state: BrowserEnforcementState::Enforcing,
+            }],
+            chromium_blocked_truncated: 250,
+            ..Default::default()
+        };
+        let d = browser_protection_display(&truncated_only, &caps);
+        assert!(d.summary.contains("1,000-entry"));
+        assert!(!d.alert);
+        assert_eq!(d.warnings.len(), 1);
 
         // Skipped non-admin Firefox directory.
         let skipped = BrowserPolicyStatus {
