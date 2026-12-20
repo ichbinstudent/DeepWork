@@ -602,102 +602,56 @@ impl Daemon {
             block_tunnels,
             ..Plan::default()
         };
-        {
-            let Persisted {
-                blocks,
-                lock_order,
-                next_lock_order,
-                ..
-            } = &mut self.p;
-            let mut locked_sites: HashSet<String> = HashSet::new();
-            let mut new_locked: Vec<String> = Vec::new();
-            for (b, &window) in blocks.iter().zip(windows) {
-                let enforcing = self.was_enforcing.contains(&b.id);
-                let locked = self.was_locked.contains(&b.id);
-                if enforcing {
-                    plan.apps.block.extend(
-                        b.config
-                            .effective_apps()
-                            .into_iter()
-                            .map(|a| (a, b.config.name.clone())),
-                    );
-                    if let Some(allowed) = b.config.allowed_apps() {
-                        plan.apps
-                            .allow_only
-                            .push((allowed.to_vec(), b.config.name.clone()));
+        for (b, &window) in self.p.blocks.iter().zip(windows) {
+            if !self.was_enforcing.contains(&b.id) {
+                continue;
+            }
+            plan.apps.block.extend(
+                b.config
+                    .effective_apps()
+                    .into_iter()
+                    .map(|a| (a, b.config.name.clone())),
+            );
+            if let Some(allowed) = b.config.allowed_apps() {
+                plan.apps
+                    .allow_only
+                    .push((allowed.to_vec(), b.config.name.clone()));
+            }
+            if let Some(allowed) = b.config.allowed_websites() {
+                plan.allow_domains.push(allowed.iter().cloned().collect());
+            }
+            let meta = BlockMeta {
+                block_name: b.config.name.clone(),
+                unblock_at: window.map(|(_, end)| end),
+                break_available: b.config.allowance_minutes > 0
+                    && b.allowance_left(now) >= MIN_BREAK_CHARGE
+                    && effective_break_cooldown_until(b, now) == 0.0,
+            };
+            visit_effective_websites(&b.config, |site| {
+                if !plan.domains.contains(site) {
+                    plan.domains.insert(site.to_string());
+                }
+                match plan.domain_meta.get_mut(site) {
+                    Some(existing) => {
+                        let replace_owner = match (existing.unblock_at, meta.unblock_at) {
+                            (Some(a), Some(b)) => b > a,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if replace_owner {
+                            existing.block_name = meta.block_name.clone();
+                            existing.unblock_at = meta.unblock_at;
+                        }
+                        existing.break_available &= meta.break_available;
                     }
-                    if let Some(allowed) = b.config.allowed_websites() {
-                        plan.allow_domains.push(allowed.iter().cloned().collect());
+                    None => {
+                        plan.domain_meta.insert(site.to_string(), meta.clone());
                     }
                 }
-                if enforcing || locked {
-                    let meta = enforcing.then(|| BlockMeta {
-                        block_name: b.config.name.clone(),
-                        unblock_at: window.map(|(_, end)| end),
-                        break_available: b.config.allowance_minutes > 0
-                            && b.allowance_left(now) >= MIN_BREAK_CHARGE
-                            && effective_break_cooldown_until(b, now) == 0.0,
-                    });
-                    new_locked.clear();
-                    visit_effective_websites(&b.config, |site| {
-                        if let Some(meta) = &meta {
-                            if !plan.domains.contains(site) {
-                                plan.domains.insert(site.to_string());
-                            }
-                            match plan.domain_meta.get_mut(site) {
-                                Some(existing) => {
-                                    let replace_owner = match (existing.unblock_at, meta.unblock_at)
-                                    {
-                                        (Some(a), Some(b)) => b > a,
-                                        (None, Some(_)) => true,
-                                        _ => false,
-                                    };
-                                    if replace_owner {
-                                        existing.block_name = meta.block_name.clone();
-                                        existing.unblock_at = meta.unblock_at;
-                                    }
-                                    existing.break_available &= meta.break_available;
-                                }
-                                None => {
-                                    plan.domain_meta.insert(site.to_string(), meta.clone());
-                                }
-                            }
-                        }
-                        if locked {
-                            if !lock_order.contains_key(site) {
-                                new_locked.push(site.to_string());
-                            }
-                            locked_sites.insert(site.to_string());
-                        }
-                    });
-                    if locked && let Some(allowed) = b.config.allowed_websites() {
-                        for site in allowed {
-                            if !lock_order.contains_key(site.as_str()) {
-                                new_locked.push(site.clone());
-                            }
-                            locked_sites.insert(site.clone());
-                        }
-                    }
-                    if !new_locked.is_empty() {
-                        new_locked.sort_unstable();
-                        new_locked.dedup();
-                        for site in &new_locked {
-                            lock_order.insert(site.clone(), *next_lock_order);
-                            *next_lock_order += 1;
-                            self.dirty = true;
-                        }
-                    }
-                }
-            }
-            let before = lock_order.len();
-            lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
-            if lock_order.len() != before {
-                self.dirty = true;
-            }
-            if lock_order.is_empty() {
-                *next_lock_order = 0;
-            }
+            });
         }
+        let was_locked = &self.was_locked;
+        order_locked_sites_inner(&mut self.p, &mut self.dirty, |b| was_locked.contains(&b.id));
 
         plan.priority = plan.domains.iter().cloned().collect();
         if !self.p.lock_order.is_empty() {
@@ -958,51 +912,16 @@ impl Daemon {
     /// isn't running too: websites added to it then must still go behind
     /// the ones it had.
     fn order_locked_sites(&mut self, now: f64) {
-        let Persisted {
-            blocks,
-            lock_order,
-            next_lock_order,
-            ..
-        } = &mut self.p;
-        let mut locked_sites: HashSet<String> = HashSet::new();
-        let mut new_locked: Vec<String> = Vec::new();
-        for b in blocks.iter() {
-            if !b.settings_locked(now, &self.boot_id) {
-                continue;
-            }
-            new_locked.clear();
-            visit_effective_websites(&b.config, |site| {
-                if !lock_order.contains_key(site) {
-                    new_locked.push(site.to_string());
-                }
-                locked_sites.insert(site.to_string());
-            });
-            if let Some(allowed) = b.config.allowed_websites() {
-                for site in allowed {
-                    if !lock_order.contains_key(site.as_str()) {
-                        new_locked.push(site.clone());
-                    }
-                    locked_sites.insert(site.clone());
-                }
-            }
-            if !new_locked.is_empty() {
-                new_locked.sort_unstable();
-                new_locked.dedup();
-                for site in &new_locked {
-                    lock_order.insert(site.clone(), *next_lock_order);
-                    *next_lock_order += 1;
-                    self.dirty = true;
-                }
-            }
-        }
-        let before = lock_order.len();
-        lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
-        if lock_order.len() != before {
-            self.dirty = true;
-        }
-        if lock_order.is_empty() {
-            *next_lock_order = 0;
-        }
+        let mow = minute_of_week_in(now, &current_zone());
+        let compiled_schedules = &self.compiled_schedules;
+        let boot_id = &self.boot_id;
+        order_locked_sites_inner(&mut self.p, &mut self.dirty, |b| {
+            let in_window = compiled_schedules
+                .get(&b.id)
+                .map_or_else(|| b.window(now), |c| b.window_at(now, c, mow))
+                .is_some();
+            b.settings_locked_for_window(now, boot_id, in_window)
+        });
     }
 
     /// Whether `follow_zone_with` would mutate state for `zone` at `now`.
@@ -1259,11 +1178,6 @@ impl Daemon {
     /// intermediate `serde_json::Value`. Caller must ensure the current time
     /// zone has been pinned and checked with [`Self::needs_zone_update`].
     pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
-        fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
-            let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
-            out.push(b'\n');
-            out
-        }
         match req {
             Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
             Request::Status {
@@ -1299,37 +1213,6 @@ impl Daemon {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         match req {
-            Request::CreateBlock { config, password } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::CreateBlock {
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
-            Request::UpdateBlock {
-                id,
-                config,
-                password,
-            } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::UpdateBlock {
-                        id,
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
             Request::Unlock {
                 id,
                 response,
@@ -1350,7 +1233,10 @@ impl Daemon {
                 wire.push(b'\n');
                 wire
             }
-            other => self.handle_prehashed_to_wire(other, None, now),
+            mut other => {
+                let hash = take_non_empty_password(&mut other).map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(other, hash, now)
+            }
         }
     }
 
@@ -2355,6 +2241,58 @@ fn next_enforcement_start(
     Some((WarningKind::Schedule, next))
 }
 
+fn order_locked_sites_inner(
+    p: &mut Persisted,
+    dirty: &mut bool,
+    mut is_locked: impl FnMut(&Block) -> bool,
+) {
+    let Persisted {
+        blocks,
+        lock_order,
+        next_lock_order,
+        ..
+    } = p;
+    let mut locked_sites: HashSet<String> = HashSet::new();
+    let mut new_locked: Vec<String> = Vec::new();
+    for b in blocks.iter() {
+        if !is_locked(b) {
+            continue;
+        }
+        new_locked.clear();
+        visit_effective_websites(&b.config, |site| {
+            if !lock_order.contains_key(site) {
+                new_locked.push(site.to_string());
+            }
+            locked_sites.insert(site.to_string());
+        });
+        if let Some(allowed) = b.config.allowed_websites() {
+            for site in allowed {
+                if !lock_order.contains_key(site.as_str()) {
+                    new_locked.push(site.clone());
+                }
+                locked_sites.insert(site.clone());
+            }
+        }
+        if !new_locked.is_empty() {
+            new_locked.sort_unstable();
+            new_locked.dedup();
+            for site in &new_locked {
+                lock_order.insert(site.clone(), *next_lock_order);
+                *next_lock_order += 1;
+                *dirty = true;
+            }
+        }
+    }
+    let before = lock_order.len();
+    lock_order.retain(|site, _| locked_sites.contains(site.as_str()));
+    if lock_order.len() != before {
+        *dirty = true;
+    }
+    if lock_order.is_empty() {
+        *next_lock_order = 0;
+    }
+}
+
 fn minutes_text(minutes: u32) -> String {
     if minutes == 1 {
         "1 minute".into()
@@ -2412,6 +2350,24 @@ fn active_exit_cooldown_for_window(b: &Block, now: f64, in_window: bool) -> f64 
         b.rt.exit_cooldown_until
     } else {
         0.0
+    }
+}
+
+/// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.
+pub(crate) fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+/// Remove and return a non-empty password from requests that carry one,
+/// clearing the field to `None` even when it was `Some("")`.
+pub(crate) fn take_non_empty_password(req: &mut Request) -> Option<String> {
+    match req {
+        Request::CreateBlock { password, .. } | Request::UpdateBlock { password, .. } => {
+            password.take().filter(|p| !p.is_empty())
+        }
+        _ => None,
     }
 }
 
