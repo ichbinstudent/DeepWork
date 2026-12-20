@@ -416,6 +416,9 @@ impl Client {
     pub fn freeze(&self, minutes: u32) -> Result<()> {
         self.call_unit(&Request::Freeze { minutes })
     }
+    pub fn skip_next_freeze(&self) -> Result<f64> {
+        self.call(&Request::SkipNextFreeze)
+    }
     pub fn export_config(&self, include_stats: bool) -> Result<ExportBundle> {
         self.call(&Request::ExportConfig { include_stats })
     }

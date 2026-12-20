@@ -324,6 +324,107 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
 }
 
 #[test]
+fn metered_tls_and_http_observe_hosts_without_blocking_and_respect_inactivity_timeout() {
+    use crate::webfilter::tests::client_hello;
+
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dst = upstream_listener.local_addr().unwrap();
+
+    let shared = Arc::new(Shared::new(vec![], 4));
+    shared
+        .names
+        .has_with("old.reddit.com", LOCAL, |_| vec![LOCAL]);
+    shared
+        .names
+        .has_with("news.example", LOCAL, |_| vec![LOCAL]);
+    shared.set_metered(HashMap::from([
+        (
+            "b-social".into(),
+            WebRules {
+                blocked: ["reddit.com".into()].into(),
+                allowlists: vec![],
+            },
+        ),
+        (
+            "b-news".into(),
+            WebRules {
+                blocked: ["news.example".into()].into(),
+                allowlists: vec![],
+            },
+        ),
+    ]));
+
+    // 1. TLS ClientHello for metered host is observed and relayed without refusal.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+    let hello = client_hello("old.reddit.com");
+    (&browser).write_all(&hello).unwrap();
+    let (server, _) = upstream_listener.accept().unwrap();
+    let mut got = vec![0u8; hello.len()];
+    (&server).read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
+    assert_eq!(shared.refused.load(Ordering::Relaxed), 0);
+    let active = shared.active_metered_blocks_at(Instant::now(), USAGE_INACTIVITY_TIMEOUT);
+    assert!(active.contains("b-social"));
+    assert!(!active.contains("b-news"));
+    let _ = browser.shutdown(Shutdown::Both);
+    let _ = server.shutdown(Shutdown::Both);
+    done.join().unwrap().unwrap();
+
+    // 2. HTTP request for metered host is observed and relayed without refusal.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, dst, &s));
+    let req = b"GET / HTTP/1.1\r\nHost: news.example\r\n\r\n";
+    (&browser).write_all(req).unwrap();
+    let (server, _) = upstream_listener.accept().unwrap();
+    let mut got_http = vec![0u8; req.len()];
+    (&server).read_exact(&mut got_http).unwrap();
+    assert_eq!(got_http, req);
+    assert_eq!(shared.refused.load(Ordering::Relaxed), 0);
+    let active = shared.active_metered_blocks_at(Instant::now(), USAGE_INACTIVITY_TIMEOUT);
+    assert!(active.contains("b-news"));
+    let _ = browser.shutdown(Shutdown::Both);
+    let _ = server.shutdown(Shutdown::Both);
+    done.join().unwrap().unwrap();
+
+    // 3. Inactivity timeout: active within 3 minutes, inactive after 3 minutes, resumes on traffic.
+    let shared_time = Arc::new(Shared::new(vec![], 4));
+    shared_time.set_metered(HashMap::from([(
+        "b-social".into(),
+        WebRules {
+            blocked: ["reddit.com".into()].into(),
+            allowlists: vec![],
+        },
+    )]));
+    let t0 = Instant::now();
+    shared_time.record_metered_host_at("www.reddit.com", t0);
+    assert!(
+        shared_time
+            .active_metered_blocks_at(t0 + Duration::from_secs(179), USAGE_INACTIVITY_TIMEOUT)
+            .contains("b-social")
+    );
+    assert!(
+        !shared_time
+            .active_metered_blocks_at(
+                t0 + USAGE_INACTIVITY_TIMEOUT + Duration::from_secs(1),
+                USAGE_INACTIVITY_TIMEOUT,
+            )
+            .contains("b-social")
+    );
+
+    // Resumed traffic activates metering again.
+    let t1 = t0 + USAGE_INACTIVITY_TIMEOUT + Duration::from_secs(10);
+    shared_time.record_metered_host_at("reddit.com", t1);
+    assert!(
+        shared_time
+            .active_metered_blocks_at(t1 + Duration::from_secs(5), USAGE_INACTIVITY_TIMEOUT)
+            .contains("b-social")
+    );
+}
+
+#[test]
 fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
     let meta_a = BlockMeta {
         block_name: "Docs Session".into(),

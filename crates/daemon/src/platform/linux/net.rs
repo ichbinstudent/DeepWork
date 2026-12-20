@@ -1,6 +1,6 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -64,6 +64,7 @@ pub struct LinuxNet {
     last_proxy_try: Instant,
     rules: WebRules,
     blocked_meta: HashMap<String, BlockMeta>,
+    metered: HashMap<String, WebRules>,
     last_check: Instant,
     shared: Arc<(Mutex<NetWorkerState>, Condvar)>,
     worker: Option<JoinHandle<()>>,
@@ -117,6 +118,7 @@ impl LinuxNet {
             last_proxy_try: Instant::now(),
             rules: WebRules::default(),
             blocked_meta: HashMap::new(),
+            metered: HashMap::new(),
             last_check: Instant::now(),
             shared,
             worker: Some(worker),
@@ -142,6 +144,7 @@ impl LinuxNet {
         match Proxy::start(tls, http) {
             Ok(p) => {
                 p.set_blocked(self.rules.clone(), self.blocked_meta.clone());
+                p.set_metered(self.metered.clone());
                 self.proxy = Some(p);
                 self.proxy_error = None;
             }
@@ -290,6 +293,20 @@ impl NetGuard for LinuxNet {
         }
         self.rules = rules;
         self.blocked_meta = meta;
+    }
+
+    fn set_metered(&mut self, rules: HashMap<String, WebRules>) {
+        if let Some(p) = &self.proxy {
+            p.set_metered(rules.clone());
+        }
+        self.metered = rules;
+    }
+
+    fn active_metered_blocks(&self) -> HashSet<String> {
+        self.proxy
+            .as_ref()
+            .map(Proxy::active_metered_blocks)
+            .unwrap_or_default()
     }
 
     fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, CompiledSchedule, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, TimeZone,
-    fixed_zone, today_key, utc_offset,
+    current_zone, fixed_zone, minute_of_week_in, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
@@ -27,8 +27,8 @@ use deepwork_core::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::procs::AppRules;
-use crate::webfilter::BlockMeta;
+use crate::procs::{AppRules, MeterAppRules};
+use crate::webfilter::{BlockMeta, WebRules};
 
 pub(crate) use requests::{encode_ok_wire, take_non_empty_password};
 
@@ -88,6 +88,9 @@ pub struct Persisted {
     pub format: u32,
     pub blocks: Vec<Block>,
     pub frozen_until: f64,
+    /// End of a skipped upcoming scheduled freeze window (`0.0` = none).
+    #[serde(default)]
+    pub freeze_skip_until: f64,
     pub stats: Stats,
     pub settings: Settings,
     /// Start of the current stretch of hardcore mode: administrator rights
@@ -148,6 +151,10 @@ pub struct Plan {
     /// denied by `domains`), ordered by lock priority for browser policies.
     pub allowed_priority: Vec<String>,
     pub apps: AppRules,
+    /// Usage-limited block app rules to observe without terminating.
+    pub meter_apps: MeterAppRules,
+    /// Usage-limited block website rules to observe via the transparent proxy.
+    pub meter_websites: HashMap<String, WebRules>,
     /// Active `(pattern, block_name)` window-title rules to enforce.
     pub window_titles: Vec<(String, String)>,
     pub frozen: bool,
@@ -188,6 +195,12 @@ pub struct Daemon {
     was_hardcore: bool,
     /// Already-emitted advance warnings keyed by `(block_id, kind, target_sec, lead_minutes)`.
     sent_warnings: HashSet<WarningKey>,
+    /// Already-emitted low-quota usage warnings keyed by `(block_id, today_key, lead_minutes)`.
+    sent_usage_warnings: HashSet<(String, String, u32)>,
+    /// Usage-limited blocks with active app or website usage observed on the latest tick.
+    active_metered_blocks: HashSet<String>,
+    /// Block id -> rounded `cooldown_unlock_at` timestamp already announced via `cooldown_ready`.
+    announced_cooldowns: HashMap<String, i64>,
     cached_plan: Option<Arc<Plan>>,
     plan_dirty: bool,
     #[allow(dead_code)]
@@ -218,6 +231,8 @@ pub struct Daemon {
     block_counts: HashMap<String, (usize, usize)>,
     /// Precomputed 3-week merged schedules per block id.
     compiled_schedules: HashMap<String, CompiledSchedule>,
+    /// Precomputed 3-week merged recurring freeze schedule.
+    compiled_freeze_schedule: CompiledSchedule,
     /// Reusable scratch buffer holding each block's active window during a tick.
     tick_windows: Vec<Option<(f64, f64)>>,
 }
@@ -302,6 +317,7 @@ impl Daemon {
             .iter()
             .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
             .collect();
+        let compiled_freeze_schedule = CompiledSchedule::new(&p.settings.freeze_schedule);
         let tick_windows = Vec::with_capacity(p.blocks.len());
         let same_boot = !boot_id.is_empty() && p.last_boot_id.as_deref() == Some(boot_id.as_str());
         let last_wall = p.last_wall.filter(|t| t.is_finite() && *t > 0.0);
@@ -332,6 +348,9 @@ impl Daemon {
             was_frozen: false,
             was_hardcore: false,
             sent_warnings: HashSet::new(),
+            sent_usage_warnings: HashSet::new(),
+            active_metered_blocks: HashSet::new(),
+            announced_cooldowns: HashMap::new(),
             cached_plan: None,
             plan_dirty: true,
             plan_generation: 0,
@@ -349,6 +368,7 @@ impl Daemon {
             config_version: 1,
             block_counts,
             compiled_schedules,
+            compiled_freeze_schedule,
             tick_windows,
         }
     }
@@ -413,8 +433,77 @@ impl Daemon {
             .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))
     }
 
+    pub(super) fn scheduled_freeze_window_at(&self, now: f64, mow: f64) -> Option<(f64, f64)> {
+        if !self.caps.freeze
+            || !self.p.settings.freeze_schedule_enabled
+            || self.compiled_freeze_schedule.is_empty()
+            || now < self.p.freeze_skip_until
+        {
+            return None;
+        }
+        self.compiled_freeze_schedule.window_at_mow(now, mow)
+    }
+
+    pub(super) fn effective_frozen_until_at(&self, now: f64, mow: f64) -> f64 {
+        let manual = if self.p.frozen_until > now {
+            self.p.frozen_until
+        } else {
+            0.0
+        };
+        let scheduled = self
+            .scheduled_freeze_window_at(now, mow)
+            .map_or(0.0, |(_, end)| end);
+        manual.max(scheduled)
+    }
+
+    pub(super) fn effective_frozen_until(&self, now: f64) -> f64 {
+        let manual = if self.p.frozen_until > now {
+            self.p.frozen_until
+        } else {
+            0.0
+        };
+        if !self.caps.freeze
+            || !self.p.settings.freeze_schedule_enabled
+            || self.compiled_freeze_schedule.is_empty()
+            || now < self.p.freeze_skip_until
+        {
+            return manual;
+        }
+        let mow = minute_of_week_in(now, &current_zone());
+        let scheduled = self
+            .compiled_freeze_schedule
+            .window_at_mow(now, mow)
+            .map_or(0.0, |(_, end)| end);
+        manual.max(scheduled)
+    }
+
+    pub(super) fn is_frozen(&self, now: f64) -> bool {
+        self.effective_frozen_until(now) > now
+    }
+
+    pub(super) fn next_scheduled_freeze_window(
+        &self,
+        now: f64,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> Option<(f64, f64)> {
+        if !self.caps.freeze
+            || !self.p.settings.freeze_schedule_enabled
+            || self.compiled_freeze_schedule.is_empty()
+        {
+            return None;
+        }
+        if self.p.freeze_skip_until > now {
+            self.compiled_freeze_schedule
+                .next_window_from_in(self.p.freeze_skip_until, true, zone)
+        } else {
+            self.compiled_freeze_schedule
+                .next_window_at_mow(now, mow, false)
+        }
+    }
+
     fn check_not_frozen(&self, now: f64) -> R<()> {
-        if self.p.frozen_until > now {
+        if self.is_frozen(now) {
             return Err(RequestError::new(
                 ErrorCode::Locked,
                 "Blocks can't be changed during a freeze",

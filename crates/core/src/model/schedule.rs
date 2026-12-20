@@ -155,6 +155,21 @@ pub fn today_key_in(ts: f64, zone: &TimeZone) -> String {
         .to_string()
 }
 
+/// `(start, end)` Unix timestamps of the local calendar day containing `ts`
+/// in `zone`, where `end` is the next local midnight.
+pub fn local_day_bounds_in(ts: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+    let d = local_time_in(ts, zone)?;
+    let start = d.start_of_day().ok()?.timestamp().as_second() as f64;
+    let end = d
+        .tomorrow()
+        .ok()?
+        .start_of_day()
+        .ok()?
+        .timestamp()
+        .as_second() as f64;
+    (end > start).then_some((start, end))
+}
+
 fn merged_unrolled_schedule(ranges: &[[u32; 2]]) -> Vec<[f64; 2]> {
     SCHEDULE_COMPILATIONS.set(SCHEDULE_COMPILATIONS.get().wrapping_add(1));
     if ranges.is_empty() {
@@ -227,9 +242,9 @@ impl CompiledSchedule {
         self.window_at_mow(now, minute_of_week_in(now, zone))
     }
 
-    /// Timestamp of the next scheduled window start after (or at, if
-    /// `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
-    pub fn next_start_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<f64> {
+    /// `(start, end)` timestamps of the next scheduled window starting after
+    /// (or at, if `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
+    pub fn next_window_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<(f64, f64)> {
         if self.merged.is_empty() || !mow.is_finite() {
             return None;
         }
@@ -240,7 +255,26 @@ impl CompiledSchedule {
             self.merged.partition_point(|r| r[0] <= pos)
         };
         let w = self.merged.get(idx)?;
-        Some(at + (w[0] - pos) * 60.0)
+        Some((at + (w[0] - pos) * 60.0, at + (w[1] - pos) * 60.0))
+    }
+
+    /// [`Self::next_window_at_mow`] evaluated in `zone`.
+    pub fn next_window_from_in(
+        &self,
+        at: f64,
+        inclusive: bool,
+        zone: &TimeZone,
+    ) -> Option<(f64, f64)> {
+        if self.merged.is_empty() {
+            return None;
+        }
+        self.next_window_at_mow(at, minute_of_week_in(at, zone), inclusive)
+    }
+
+    /// Timestamp of the next scheduled window start after (or at, if
+    /// `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
+    pub fn next_start_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<f64> {
+        self.next_window_at_mow(at, mow, inclusive).map(|(s, _)| s)
     }
 
     /// [`Self::next_start_at_mow`] evaluated in `zone`.

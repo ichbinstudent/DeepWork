@@ -8,6 +8,7 @@ mod lists;
 mod start;
 mod take_break;
 mod timers;
+mod undo_grace;
 mod unlock;
 mod unlock_cooldown;
 
@@ -19,6 +20,8 @@ use adw::prelude::*;
 use crate::window::Ctx;
 
 pub use apps::choose_app;
+#[cfg(test)]
+pub(crate) use apps::choose_app_with_lists;
 pub use confirm::{CooldownDialogSpec, confirm_action_with_cooldown, confirm_stop};
 #[cfg(test)]
 pub(crate) use exit_cooldown::{
@@ -121,3 +124,6 @@ pub(super) fn loading_view(label: &str) -> gtk::Widget {
     );
     content.upcast()
 }
+
+#[cfg(test)]
+mod tests;

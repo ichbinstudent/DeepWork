@@ -231,6 +231,8 @@ pub trait Sites {
     fn reaches(&self, _host: &str) -> bool {
         true
     }
+    /// Called when a non-blocked request for `host` is accepted.
+    fn observed(&self, _host: &str) {}
 }
 
 impl Sites for HashSet<String> {
@@ -514,6 +516,9 @@ impl HttpGate {
                     // A switch of protocols is only followed on a fresh connection.
                     if head.websocket && self.started {
                         break Err(Stop::Invalid);
+                    }
+                    for h in &head.hosts {
+                        sites.observed(h);
                     }
                     out.extend_from_slice(&head.bytes);
                     pos += end + 4;

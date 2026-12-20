@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, current_zone, minute_of_week_in,
-    system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
+    current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -11,7 +11,7 @@ use crate::platform::WindowClose;
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
-use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan};
+use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
     /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines.
@@ -44,8 +44,12 @@ impl Daemon {
         for b in &self.p.blocks {
             windows.push(self.block_window_at(b, now, mow));
         }
+        if self.p.freeze_skip_until != 0.0 && self.p.freeze_skip_until <= now {
+            self.p.freeze_skip_until = 0.0;
+            self.runtime_dirty = true;
+        }
         self.advance_blocks(now, &windows);
-        let plan = self.build_plan(now, &windows);
+        let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
         self.update_stats(now, mono_dt, plan.frozen);
@@ -55,18 +59,29 @@ impl Daemon {
     fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
         let boot = &self.boot_id;
         let cutoff = today_key(now - 8.0 * DAY);
+        let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
         for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
-            let (rt_dirty, plan_dirty) =
-                expire_block_timers(b, window.is_some(), now, boot, &cutoff);
+            let (rt_dirty, plan_dirty) = expire_block_timers(
+                b,
+                window.is_some(),
+                now,
+                boot,
+                &cutoff,
+                &mut self.announced_cooldowns,
+                &mut cooldown_events,
+            );
             if rt_dirty {
                 self.runtime_dirty = true;
             }
             if plan_dirty {
                 self.plan_dirty = true;
             }
+        }
+        for (kind, title, body) in cooldown_events {
+            self.push_event(now, kind, title, body);
         }
     }
 
@@ -141,6 +156,83 @@ impl Daemon {
             self.stats_dirty = true;
         }
     }
+
+    /// Record metered active app/website usage observed during the latest tick.
+    ///
+    /// Uses a bounded monotonic delta (`0..=5s`) so system sleep or clock jumps
+    /// cannot drain a user's daily quota in a single tick.
+    pub fn record_metered_usage(&mut self, now: f64, mono_dt: f64, active_blocks: HashSet<String>) {
+        let dt = mono_dt.clamp(0.0, 5.0);
+        let today = today_key(now);
+        self.sent_usage_warnings.retain(|(_, day, _)| day == &today);
+
+        let mut actively_metering = HashSet::new();
+        let mut pending_warnings: Vec<(String, u32)> = Vec::new();
+        let warning_minutes = self.p.settings.warning_minutes.clone();
+
+        for b in &mut self.p.blocks {
+            if !b.usage_limit_active()
+                || self.was_enforcing.contains(&b.id)
+                || self.was_on_break.contains(&b.id)
+                || !active_blocks.contains(&b.id)
+            {
+                continue;
+            }
+            let limit_secs = b.config.usage_limit_minutes as f64 * 60.0;
+            let entry = b.rt.usage_used.entry(today.clone()).or_insert(0.0);
+            let prev = entry.max(0.0);
+            if prev >= limit_secs {
+                continue;
+            }
+            actively_metering.insert(b.id.clone());
+            if dt <= 0.0 {
+                continue;
+            }
+            let next = (prev + dt).min(limit_secs);
+            *entry = next;
+            self.stats_dirty = true;
+
+            // Persist immediately on exhaustion or every 10-second boundary so
+            // usage survives sudden daemon restarts.
+            if next >= limit_secs || (next / 10.0).floor() > (prev / 10.0).floor() {
+                self.runtime_dirty = true;
+            }
+            if next >= limit_secs {
+                self.plan_dirty = true;
+                actively_metering.remove(&b.id);
+                continue;
+            }
+
+            let prev_left = limit_secs - prev;
+            let next_left = limit_secs - next;
+            for &lead in &warning_minutes {
+                if lead == 0 || lead > MAX_WARNING_MINUTES {
+                    continue;
+                }
+                let lead_secs = lead as f64 * 60.0;
+                if limit_secs > lead_secs
+                    && next_left <= lead_secs
+                    && prev_left > (lead_secs - 60.0).max(0.0)
+                    && self
+                        .sent_usage_warnings
+                        .insert((b.id.clone(), today.clone(), lead))
+                {
+                    pending_warnings.push((b.config.name.clone(), lead));
+                }
+            }
+        }
+
+        self.active_metered_blocks = actively_metering;
+        for (name, lead) in pending_warnings {
+            let mins = minutes_text(lead);
+            self.push_event(
+                now,
+                "usage_warning",
+                format!("{name} limit almost reached"),
+                format!("{mins} of daily usage left before blocking starts."),
+            );
+        }
+    }
 }
 
 fn sync_block_window_state(
@@ -182,6 +274,8 @@ fn expire_block_timers(
     now: f64,
     boot: &str,
     cutoff: &str,
+    announced_cooldowns: &mut HashMap<String, i64>,
+    cooldown_events: &mut Vec<(&'static str, String, String)>,
 ) -> (bool, bool) {
     let mut runtime_dirty = false;
     let mut plan_dirty = false;
@@ -189,12 +283,44 @@ fn expire_block_timers(
         b.rt.undo_grace_until = 0.0;
         runtime_dirty = true;
     }
-    if b.rt.cooldown_unlock_at != 0.0
-        && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
-            || !b.locked_for_window(now, boot, in_window))
-    {
-        b.rt.cooldown_unlock_at = 0.0;
-        runtime_dirty = true;
+    if b.rt.cooldown_unlock_at != 0.0 {
+        let still_locked = b.locked_for_window(now, boot, in_window);
+        if !still_locked || b.config.lock != LockKind::Cooldown {
+            b.rt.cooldown_unlock_at = 0.0;
+            announced_cooldowns.remove(&b.id);
+            runtime_dirty = true;
+        } else if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
+            b.rt.cooldown_unlock_at = 0.0;
+            announced_cooldowns.remove(&b.id);
+            runtime_dirty = true;
+            cooldown_events.push((
+                "cooldown_expired",
+                format!("{} unlock window expired", b.config.name),
+                "The 5-minute claim window ended and the block stayed locked.".into(),
+            ));
+        } else if now >= b.rt.cooldown_unlock_at {
+            let unlock_key = b.rt.cooldown_unlock_at.round() as i64;
+            if announced_cooldowns.get(&b.id) != Some(&unlock_key) {
+                announced_cooldowns.insert(b.id.clone(), unlock_key);
+                let claim_end = b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
+                let rem = seconds_text(claim_end - now);
+                let at = format_time(claim_end);
+                let body = if at.is_empty() {
+                    format!("The claim window is open for {rem}. Open Focus to confirm unlock.")
+                } else {
+                    format!(
+                        "The claim window is open for {rem} (until {at}). Open Focus to confirm unlock."
+                    )
+                };
+                cooldown_events.push((
+                    "cooldown_ready",
+                    format!("{} is ready to unlock", b.config.name),
+                    body,
+                ));
+            }
+        }
+    } else {
+        announced_cooldowns.remove(&b.id);
     }
     if b.rt.session_unlocked_until != 0.0 && (b.rt.session_unlocked_until <= now || !in_window) {
         b.rt.session_unlocked_until = 0.0;
@@ -230,6 +356,11 @@ fn expire_block_timers(
         plan_dirty = true;
     }
     b.rt.allowance_used.retain(|k, _| k.as_str() > cutoff);
+    let before_usage = b.rt.usage_used.len();
+    b.rt.usage_used.retain(|k, _| k.as_str() > cutoff);
+    if b.rt.usage_used.len() != before_usage {
+        runtime_dirty = true;
+    }
     (runtime_dirty, plan_dirty)
 }
 

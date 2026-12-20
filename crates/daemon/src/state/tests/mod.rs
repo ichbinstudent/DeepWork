@@ -22,11 +22,13 @@ mod blocks;
 mod breaks;
 mod clock;
 mod config_io;
+mod freeze_schedule;
 mod hardcore;
 mod locks;
 mod plan;
 mod stats_events;
 mod status;
+mod usage_limits;
 mod warnings;
 
 const T: f64 = 1_800_000_000.0;

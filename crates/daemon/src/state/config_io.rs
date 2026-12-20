@@ -115,7 +115,7 @@ impl Daemon {
                     ),
                 ));
             }
-            if self.p.frozen_until > now {
+            if self.is_frozen(now) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     "Configuration can't be replaced during a freeze.",
@@ -178,12 +178,14 @@ impl Daemon {
             let old_lock = staged_blocks[idx].config.lock;
             let old_website_mode = staged_blocks[idx].config.website_mode;
             let old_app_mode = staged_blocks[idx].config.app_mode;
+            let old_usage_limit_enabled = staged_blocks[idx].config.usage_limit_enabled;
             let old_window_titles = staged_blocks[idx].config.window_titles.as_slice();
             self.check_supported(
                 &new_cfg,
                 Some(old_lock),
                 Some(old_website_mode),
                 Some(old_app_mode),
+                Some(old_usage_limit_enabled),
                 Some(old_window_titles),
             )?;
 
@@ -220,7 +222,7 @@ impl Daemon {
             b.config = Arc::new(new_cfg);
             report.blocks_updated += 1;
         } else {
-            self.check_supported(&new_cfg, None, None, None, None)?;
+            self.check_supported(&new_cfg, None, None, None, None, None)?;
             let mut b = Block::new(new_cfg);
             if b.config.protect_until > now {
                 b.rt.protect_boot_id = self.boot_id.clone();
@@ -371,6 +373,12 @@ impl Daemon {
             .iter()
             .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
             .collect();
+        self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
+        self.sent_warnings
+            .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
+        if !self.p.settings.freeze_schedule_enabled || self.p.settings.freeze_schedule.is_empty() {
+            self.p.freeze_skip_until = 0.0;
+        }
         if mode == ImportMode::Replace {
             self.challenges.clear();
             self.p.guesses.clear();
