@@ -506,6 +506,59 @@ fn bounded_bundle_reader_enforces_size_and_json() {
     assert!(err.contains("4 MiB"), "unexpected error: {err}");
 }
 
+#[test]
+fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
+    let ctb = br#"{
+        "name": "Social",
+        "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"],
+        "win": ["Discord"]
+    }"#;
+    let loaded = read_bounded_bundle(&ctb[..]).expect("Cold Turkey .ctb should import");
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.website_exceptions,
+        vec!["docs.reddit.com"]
+    );
+    let summary = loaded
+        .competitor
+        .expect("competitor summary should be populated");
+    assert_eq!(summary.format, lists::CompetitorFormat::ColdTurkey);
+    assert_eq!(summary.imported_domains, 1);
+    assert_eq!(summary.imported_exceptions, 1);
+    assert_eq!(summary.skipped_rules, 2);
+    assert_eq!(
+        format_competitor_import_note(&summary),
+        "Converted from Cold Turkey Blocker: 1 domain, 1 exception, 2 unsupported rules skipped"
+    );
+
+    let lb = b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\ntimes1=0900-1700\n";
+    let loaded = read_bounded_bundle(&lb[..]).expect("LeechBlockOptions.txt should import");
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.name, "News");
+    assert_eq!(loaded.blocks[0].config.websites, vec!["cnn.com", "bbc.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.website_exceptions,
+        vec!["docs.bbc.com"]
+    );
+    let summary = loaded.competitor.expect("LeechBlock summary");
+    assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
+    assert_eq!(
+        format_competitor_import_note(&summary),
+        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 unsupported rule skipped"
+    );
+
+    // Native ExportBundle takes precedence and has no competitor summary.
+    let native = br#"{"format_version":1,"blocks":[]}"#;
+    let loaded = read_bounded_bundle(&native[..]).unwrap();
+    assert!(loaded.competitor.is_none());
+
+    // Malformed native ExportBundle reports invalid backup JSON.
+    let bad_native = br#"{"format_version":1,"blocks":"oops"}"#;
+    let err = read_bounded_bundle(&bad_native[..]).unwrap_err();
+    assert!(err.contains("invalid backup JSON"), "unexpected: {err}");
+}
+
 fn sample_block(id: &str, name: &str) -> BlockStatus {
     BlockStatus {
         id: id.into(),
