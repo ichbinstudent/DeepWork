@@ -695,6 +695,57 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
 }
 
 #[test]
+fn random_length_floor_enforced_and_legacy_deserializes() {
+    // New/updated configs below 24 characters are clamped up to MIN_RANDOM_LENGTH (24).
+    for short in [0, 1, 8, 10, 23] {
+        let cfg = validate_config(BlockConfig {
+            random_length: short,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.random_length, MIN_RANDOM_LENGTH,
+            "random_length {short} should clamp to {MIN_RANDOM_LENGTH}"
+        );
+    }
+
+    // Valid values in 24..=500 are preserved; values > 500 clamp to 500.
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 24,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        24
+    );
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 64,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        64
+    );
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 999,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        MAX_RANDOM_LENGTH
+    );
+
+    // Legacy persisted BlockConfig JSON with random_length < 24 still deserializes cleanly.
+    let legacy_json = r#"{"name":"Legacy","lock":"random","random_length":8}"#;
+    let legacy: BlockConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.random_length, 8);
+    assert_eq!(legacy.lock, LockKind::Random);
+}
+
+#[test]
 fn cooldown_config_validation_weakening_and_serde_defaults() {
     let now = 1_700_000_000.0;
     // Serde backward compatibility: old JSON without cooldown_minutes or runtime fields loads cleanly.
@@ -1067,4 +1118,48 @@ fn warning_minutes_validation_parsing_and_serde() {
         ..old.clone()
     };
     assert!(settings_weakening(&old, &new).is_empty());
+}
+
+#[test]
+fn upgrading_from_no_lock_is_not_weakening() {
+    let old = validate_config(BlockConfig {
+        websites: vec!["example.com".into()],
+        lock: LockKind::None,
+        random_length: 40,
+        cooldown_minutes: 30,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for lock in [
+        LockKind::Random,
+        LockKind::Password,
+        LockKind::Cooldown,
+        LockKind::Restart,
+        LockKind::Strict,
+        LockKind::Hardcore,
+    ] {
+        let mut upgraded = old.clone();
+        upgraded.lock = lock;
+        if lock == LockKind::Random {
+            upgraded.random_length = 12;
+        }
+        if lock == LockKind::Cooldown {
+            upgraded.cooldown_minutes = MIN_COOLDOWN_MINUTES;
+        }
+        let upgraded = validate_config(upgraded).unwrap();
+        assert!(
+            weakening_reasons(&old, &upgraded, lock == LockKind::Password).is_empty(),
+            "upgrading from None to {lock:?} should not be weakening"
+        );
+    }
+
+    // Upgrading the lock while also removing a website is still weakening.
+    let mut mixed = old.clone();
+    mixed.lock = LockKind::Hardcore;
+    mixed.websites.clear();
+    assert_eq!(
+        weakening_reasons(&old, &mixed, false),
+        vec!["remove websites"]
+    );
 }

@@ -6,14 +6,17 @@
 //! systemd-resolved (including DNS over TLS configured there) keep working.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use deepwork_core::doh::{DOH_IPV4, DOH_IPV6};
 use serde_json::Value;
 
+use super::cmd;
 use super::proxy::MARK;
 use crate::platform::NetWant;
+
+/// Upper bound on any single `nft` subprocess invocation.
+const NFT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const TABLE: &str = "deepwork";
 
@@ -122,23 +125,14 @@ pub fn ruleset(cfg: &Config, want: NetWant) -> String {
 }
 
 fn nft_output(input: Option<&str>, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("nft")
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run nft: {e}"))?;
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = cmd::run_with_timeout(
+        "nft",
+        args,
+        input.map(str::as_bytes),
+        true,
+        true,
+        NFT_TIMEOUT,
+    )?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -147,23 +141,14 @@ fn nft_output(input: Option<&str>, args: &[&str]) -> Result<String, String> {
 }
 
 fn nft(input: Option<&str>, args: &[&str]) -> Result<(), String> {
-    let mut child = Command::new("nft")
-        .args(args)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run nft: {e}"))?;
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = cmd::run_with_timeout(
+        "nft",
+        args,
+        input.map(str::as_bytes),
+        false,
+        true,
+        NFT_TIMEOUT,
+    )?;
     if out.status.success() {
         Ok(())
     } else {

@@ -14,7 +14,6 @@ use crate::a11y;
 use crate::apps;
 use crate::util::{
     AsyncFocusGuard, icon_button_labeled, plural, rebuild_listbox, set_row_key, short_duration,
-    signature,
 };
 use crate::widgets::a11y as widget_a11y;
 use crate::widgets::chart::{Bar, BarChart};
@@ -245,6 +244,39 @@ fn export_stats(ctx: &Rc<Ctx>) {
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatsRenderKey {
+    pub stats_version: u64,
+    pub today: String,
+    pub https_filter: bool,
+    pub installed_len: usize,
+}
+
+pub(crate) fn should_rebuild_stats(
+    last: &mut Option<StatsRenderKey>,
+    stats_version: u64,
+    now: f64,
+    https_filter: bool,
+    installed_len: usize,
+) -> bool {
+    let today = today_key(now);
+    if let Some(prev) = last.as_ref()
+        && prev.stats_version == stats_version
+        && prev.today == today
+        && prev.https_filter == https_filter
+        && prev.installed_len == installed_len
+    {
+        return false;
+    }
+    *last = Some(StatsRenderKey {
+        stats_version,
+        today,
+        https_filter,
+        installed_len,
+    });
+    true
+}
+
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let export = icon_button_labeled(
@@ -334,29 +366,30 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&top);
 
     let installed: Rc<RefCell<Vec<apps::AppEntry>>> = Rc::default();
-    let sig = Rc::new(RefCell::new(String::new()));
+    let last_render: Rc<RefCell<Option<StatsRenderKey>>> = Rc::default();
     let update: Rc<dyn Fn()> = {
         let ctx = ctx.clone();
         let refresh = refresh.clone();
         let installed = installed.clone();
-        let sig = sig.clone();
+        let last_render = last_render.clone();
         let top = top.clone();
         let top_list = top_list.clone();
         let t5 = t5.clone();
         Rc::new(move || {
-            let stats: Stats = ctx.store.stats();
+            let now = deepwork_core::now();
+            let stats_version = ctx.store.stats_version();
             let https_filter = ctx.store.capabilities().https_filter;
             let installed_ref = installed.borrow();
-            let s = format!(
-                "{https_filter}:{}:{}",
-                signature(&stats),
-                installed_ref.len()
-            );
-            if *sig.borrow() == s {
+            if !should_rebuild_stats(
+                &mut last_render.borrow_mut(),
+                stats_version,
+                now,
+                https_filter,
+                installed_ref.len(),
+            ) {
                 return;
             }
-            *sig.borrow_mut() = s;
-            let now = deepwork_core::now();
+            let stats = ctx.store.stats();
             let get = |k: &str| stats.get(k).cloned().unwrap_or_default();
 
             today
@@ -409,7 +442,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         let value = gtk::Label::builder()
                             .label(format_table_row_value(&row_data, https_filter))
                             .valign(gtk::Align::Center)
-                            .css_classes(["numeric", "dim-label"])
+                            .css_classes(["numeric", "dimmed"])
                             .build();
                         row.add_suffix(&value);
                         list.append(&row);
@@ -489,7 +522,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         });
         let top_weak = top_list.downgrade();
         let installed = installed.clone();
-        let sig = sig.clone();
+        let last_render = last_render.clone();
         let update = update.clone();
         gtk::glib::spawn_future_local(async move {
             let Ok(scanned) = rx.recv().await else {
@@ -500,7 +533,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             let resolved = apps::resolve_installed(scanned);
             *installed.borrow_mut() = resolved;
-            sig.borrow_mut().clear();
+            *last_render.borrow_mut() = None;
             update();
         });
     }
@@ -719,5 +752,151 @@ mod tests {
         assert!(json.contains('\n'), "export JSON should be pretty-printed");
         let parsed: Stats = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, stats);
+    }
+
+    #[test]
+    fn render_guard_skips_unchanged_ticks_and_rebuilds_on_version_or_day_change() {
+        let mut last = None;
+
+        // First call always rebuilds.
+        assert!(should_rebuild_stats(&mut last, 0, SAMPLE_NOW, true, 0));
+
+        // Subsequent 1-second ticks with identical version/day/capabilities/installed skip rebuild.
+        assert!(!should_rebuild_stats(
+            &mut last,
+            0,
+            SAMPLE_NOW + 1.0,
+            true,
+            0
+        ));
+        assert!(!should_rebuild_stats(
+            &mut last,
+            0,
+            SAMPLE_NOW + 29.0,
+            true,
+            0
+        ));
+
+        // Version increment triggers rebuild, then steady-state skips again.
+        assert!(should_rebuild_stats(
+            &mut last,
+            1,
+            SAMPLE_NOW + 30.0,
+            true,
+            0
+        ));
+        assert!(!should_rebuild_stats(
+            &mut last,
+            1,
+            SAMPLE_NOW + 31.0,
+            true,
+            0
+        ));
+
+        // Midnight date rollover triggers rebuild even with unchanged stats_version.
+        let next_day = SAMPLE_NOW + DAY;
+        assert!(should_rebuild_stats(&mut last, 1, next_day, true, 0));
+        assert!(!should_rebuild_stats(&mut last, 1, next_day + 1.0, true, 0));
+
+        // Capability change triggers rebuild.
+        assert!(should_rebuild_stats(&mut last, 1, next_day + 2.0, false, 0));
+        assert!(!should_rebuild_stats(
+            &mut last,
+            1,
+            next_day + 3.0,
+            false,
+            0
+        ));
+
+        // Installed app scan completion (len change or explicit reset) triggers rebuild.
+        assert!(should_rebuild_stats(
+            &mut last,
+            1,
+            next_day + 4.0,
+            false,
+            12
+        ));
+        last = None;
+        assert!(should_rebuild_stats(
+            &mut last,
+            1,
+            next_day + 5.0,
+            false,
+            12
+        ));
+    }
+
+    #[test]
+    fn unchanged_tick_access_is_o1_on_60_day_stats() {
+        use std::time::Instant;
+
+        // Build a realistic 60-day Stats map with per-day blocked apps and websites.
+        let mut stats = Stats::new();
+        for i in 0..60 {
+            let mut apps = BTreeMap::new();
+            let mut websites = BTreeMap::new();
+            for j in 0..20 {
+                apps.insert(format!("app-{j}.desktop"), (j + 1) as u32);
+                websites.insert(format!("site-{j}.example.com"), (j + 2) as u32);
+            }
+            stats.insert(
+                day_key(i, SAMPLE_NOW),
+                DayStats {
+                    focus_seconds: 7200.0 + i as f64,
+                    blocked_apps: 210,
+                    apps,
+                    blocked_websites: 230,
+                    websites,
+                },
+            );
+        }
+
+        let shared = Rc::new(stats.clone());
+        let ticks = 100u64;
+
+        // New path: Rc<Stats> lookup (dashboard) + O(1) render guard (stats page).
+        let mut guard = None;
+        assert!(should_rebuild_stats(&mut guard, 1, SAMPLE_NOW, true, 10));
+        let t_new = Instant::now();
+        let mut focus_sum = 0.0;
+        let mut rebuilds = 0usize;
+        for t in 1..=ticks {
+            let now = SAMPLE_NOW + t as f64;
+            let handle = Rc::clone(&shared);
+            assert!(Rc::ptr_eq(&handle, &shared));
+            focus_sum += handle
+                .get(&today_key(now))
+                .map(|d| d.focus_seconds)
+                .unwrap_or(0.0);
+            if should_rebuild_stats(&mut guard, 1, now, true, 10) {
+                rebuilds += 1;
+            }
+        }
+        let new_elapsed = t_new.elapsed();
+        assert_eq!(rebuilds, 0);
+        assert!(focus_sum > 0.0);
+
+        // Legacy path: deep Stats::clone + serde_json::to_string via signature(&stats).
+        let t_old = Instant::now();
+        let mut sig_len = 0usize;
+        for _ in 1..=ticks {
+            let cloned_dash = stats.clone();
+            let _ = cloned_dash
+                .get(&today_key(SAMPLE_NOW))
+                .map(|d| d.focus_seconds)
+                .unwrap_or(0.0);
+            let cloned_stats = stats.clone();
+            sig_len += crate::util::signature(&cloned_stats).len();
+        }
+        let old_elapsed = t_old.elapsed();
+        assert!(sig_len > 0);
+
+        eprintln!(
+            "60-day stats x {ticks} unchanged ticks: new={new_elapsed:?} vs legacy={old_elapsed:?}"
+        );
+        assert!(
+            new_elapsed < old_elapsed,
+            "expected Rc + version guard ({new_elapsed:?}) to beat deep clone + JSON signature ({old_elapsed:?})"
+        );
     }
 }

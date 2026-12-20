@@ -6,13 +6,13 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::LockKind;
 
+use super::BlockListTracker;
 use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, focus_listbox, icon_button,
-    pill, rebuild_listbox, set_accessible_name, set_control_name, set_row_key, signature,
-    text_button,
+    pill, rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
 };
 use crate::window::Ctx;
 
@@ -85,14 +85,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         active: bool,
         badge: (&'static str, &'static str),
     }
-    #[derive(Default)]
-    struct BlocksSig {
-        initialized: bool,
-        config_version: u64,
-        blocks: Vec<BlocksRowKey>,
-        legacy_config_sig: String,
-    }
-    let sig = Rc::new(RefCell::new(BlocksSig::default()));
+    let tracker = Rc::new(RefCell::new(BlockListTracker::<BlocksRowKey>::default()));
     let update = {
         let ctx = ctx.clone();
         let list = list.clone();
@@ -100,44 +93,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let new_btn = new_btn.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
-            let legacy_sig = (s.config_version == 0).then(|| {
-                signature(
-                    &s.blocks
-                        .iter()
-                        .map(|b| (&b.id, &b.config))
-                        .collect::<Vec<_>>(),
-                )
-            });
-            let unchanged =
-                {
-                    let prev = sig.borrow();
-                    prev.initialized
-                        && prev.config_version == s.config_version
-                        && legacy_sig
-                            .as_deref()
-                            .is_none_or(|ls| prev.legacy_config_sig == ls)
-                        && prev.blocks.len() == s.blocks.len()
-                        && prev.blocks.iter().zip(&s.blocks).all(|(k, b)| {
-                            k.id == b.id && k.active == b.active && k.badge == badge(b)
-                        })
-                };
-            if unchanged {
+            let changed = tracker.borrow_mut().changed(
+                &s,
+                |k, b| k.id == b.id && k.active == b.active && k.badge == badge(b),
+                |b| BlocksRowKey {
+                    id: b.id.clone(),
+                    active: b.active,
+                    badge: badge(b),
+                },
+            );
+            if !changed {
                 return;
-            }
-            {
-                let mut prev = sig.borrow_mut();
-                prev.initialized = true;
-                prev.config_version = s.config_version;
-                prev.legacy_config_sig = legacy_sig.unwrap_or_default();
-                prev.blocks = s
-                    .blocks
-                    .iter()
-                    .map(|b| BlocksRowKey {
-                        id: b.id.clone(),
-                        active: b.active,
-                        badge: badge(b),
-                    })
-                    .collect();
             }
             rebuild_listbox(
                 &list,

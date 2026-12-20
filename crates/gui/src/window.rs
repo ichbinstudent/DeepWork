@@ -113,6 +113,11 @@ impl Ctx {
         self.announcer.borrow_mut().record(key, state);
     }
 
+    /// Clear the recorded state for `key` so a reopened dialog announces fresh transitions.
+    pub fn clear_announcement_state(&self, key: &'static str) {
+        self.announcer.borrow_mut().clear(key);
+    }
+
     /// Run a daemon request on the background worker, refresh state, show any
     /// error as a toast, and run `on_done` on the GTK main thread.
     pub fn act<T: Send + 'static>(
@@ -625,7 +630,7 @@ fn loading_page() -> gtk::Widget {
         .build();
     let label = gtk::Label::builder()
         .label("Connecting to DeepWork service…")
-        .css_classes(["dim-label"])
+        .css_classes(["dimmed"])
         .build();
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
