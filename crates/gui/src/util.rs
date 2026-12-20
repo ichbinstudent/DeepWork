@@ -639,16 +639,6 @@ pub fn decorative_gicon(
     img
 }
 
-#[allow(dead_code)]
-pub fn status_icon(icon_name: &str, label: &str) -> gtk::Image {
-    let img = gtk::Image::builder()
-        .icon_name(icon_name)
-        .tooltip_text(label)
-        .build();
-    set_accessible_name(&img, label);
-    img
-}
-
 pub fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     icon_button_labeled(icon, tooltip, tooltip)
 }
