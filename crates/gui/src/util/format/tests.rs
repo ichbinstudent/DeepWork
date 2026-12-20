@@ -105,3 +105,11 @@ fn list_summary_for_counts_only_os_relevant_apps() {
         "12 websites · 2 apps"
     );
 }
+
+#[test]
+fn glib_escape_escapes_pango_markup_characters() {
+    assert_eq!(
+        glib_escape("Focus & <Work> \"Now\" '1'"),
+        "Focus &amp; &lt;Work&gt; &quot;Now&quot; &apos;1&apos;"
+    );
+}

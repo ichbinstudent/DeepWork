@@ -98,7 +98,7 @@ jobs:
             Where-Object { $_ -ne '' }
           if (-not $packages) { throw '.github/msys2-packages.txt has no packages' }
           "pacboy=$($packages -join ' ')" >> $env:GITHUB_OUTPUT
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: ${{ matrix.msystem }}
           update: true
