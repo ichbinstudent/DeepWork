@@ -75,7 +75,7 @@ pub struct Enforcer {
     last_allow_domains: Option<Vec<BTreeSet<String>>>,
     last_allowed_priority: Option<Vec<String>>,
     last_doh: bool,
-    cached_section: Option<String>,
+    cached_section: Option<Vec<u8>>,
     last_hosts_stat: Option<HostsStat>,
     last_hosts_check: Instant,
     last_policies_check: Instant,
@@ -90,9 +90,9 @@ pub struct Enforcer {
     /// Generation of the active background lookup batch whose results are still
     /// accepted into `cutting`.
     active_resolve_gen: Option<u64>,
-    /// Newly added domains temporarily withheld from `/etc/hosts` until the
-    /// active lookup batch finishes or the deadline expires.
-    deferred_hosts: Option<(HashSet<String>, Instant)>,
+    /// Deadline until which `/etc/hosts` updates are deferred while the active
+    /// background DNS lookup batch resolves newly added domains.
+    deferred_hosts: Option<Instant>,
     hosts_defer_deadline: Duration,
 }
 
@@ -204,6 +204,7 @@ impl Enforcer {
             resolve_done = self.drain_resolver(&mut resolved_ips);
         }
 
+        let mut added_deferred = false;
         if changed {
             let added: Vec<String> = plan
                 .priority
@@ -221,10 +222,8 @@ impl Enforcer {
                 // without blocking the enforcement loop.
                 let generation = self.resolver.submit(&added);
                 self.active_resolve_gen = Some(generation);
-                self.deferred_hosts = Some((
-                    added.into_iter().collect(),
-                    Instant::now() + self.hosts_defer_deadline,
-                ));
+                self.deferred_hosts = Some(Instant::now() + self.hosts_defer_deadline);
+                added_deferred = true;
                 resolve_done = self.drain_resolver(&mut resolved_ips);
             }
         }
@@ -247,40 +246,35 @@ impl Enforcer {
         }
 
         let mut hosts_deferral_ended = false;
-        if let Some((_, deadline)) = &self.deferred_hosts
-            && (resolve_done || Instant::now() >= *deadline)
+        if let Some(deadline) = self.deferred_hosts
+            && (resolve_done || Instant::now() >= deadline)
         {
             self.deferred_hosts = None;
             hosts_deferral_ended = true;
         }
 
+        let defer_hosts_write =
+            self.deferred_hosts.is_some() && !unblocked && !(doh_changed && !added_deferred);
         let force_hosts = changed || hosts_deferral_ended || self.cached_section.is_none();
-        if force_hosts || self.last_hosts_check.elapsed() > Duration::from_secs(5) {
+        if !defer_hosts_write
+            && (force_hosts || self.last_hosts_check.elapsed() > Duration::from_secs(5))
+        {
             self.last_hosts_check = Instant::now();
             if force_hosts {
+                self.deferred_hosts = None;
                 let exact: &[&str] = if plan.block_doh { DOH_HOSTS } else { &[] };
-                self.cached_section = Some(if let Some((deferred, _)) = &self.deferred_hosts {
-                    let hosts_domains: Vec<String> = plan
-                        .priority
-                        .iter()
-                        .filter(|d| !deferred.contains(*d))
-                        .cloned()
-                        .collect();
-                    hosts::render_section(&hosts_domains, exact)
-                } else {
-                    hosts::render_section(&plan.priority, exact)
-                });
+                self.cached_section = Some(hosts::render_section_bytes(&plan.priority, exact));
             }
             match self.sync_hosts(force_hosts) {
                 Ok(true) => self.platform.system.flush_dns(),
                 Ok(false) => {}
                 Err(e) => eprintln!("deepwork: cannot update the hosts file: {e}"),
             }
-            if changed {
-                self.last_domains = Some(plan.domains.clone());
-                self.last_priority = Some(plan.priority.clone());
-                self.last_doh = plan.block_doh;
-            }
+        }
+        if changed {
+            self.last_domains = Some(plan.domains.clone());
+            self.last_priority = Some(plan.priority.clone());
+            self.last_doh = plan.block_doh;
         }
         if changed || allow_changed || meta_changed {
             self.last_allow_domains = Some(plan.allow_domains.clone());
@@ -458,22 +452,22 @@ impl Enforcer {
         }
         self.last_hosts_stat = None;
         let current = match fs::read(path) {
-            Ok(bytes) => hosts::from_bytes(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let section = self.cached_section.as_deref().unwrap_or("");
+        let section = self.cached_section.as_deref().unwrap_or(&[]);
         // Nothing of ours to add or take out: don't touch the file at all.
-        if section.is_empty() && !hosts::has_section(&current) {
+        if section.is_empty() && !hosts::has_section_bytes(&current) {
             self.last_hosts_stat = HostsStat::of(path);
             return Ok(false);
         }
-        let wanted = hosts::apply_section(&current, section);
+        let wanted = hosts::apply_section_bytes(&current, section);
         if wanted == current {
             self.last_hosts_stat = HostsStat::of(path);
             return Ok(false);
         }
-        crate::write_atomic(path, &hosts::to_bytes(&wanted), 0o644)?;
+        crate::write_atomic(path, &wanted, 0o644)?;
         self.last_hosts_stat = HostsStat::of(path);
         Ok(true)
     }

@@ -486,6 +486,153 @@ fn rate_limit_rejects_password_burst_without_blocking_other_callers() {
 }
 
 #[test]
+fn update_block_enforces_password_rate_limit_and_empty_password_bypass() {
+    use deepwork_core::model::{BlockConfig, LockKind};
+    use deepwork_core::protocol::Capabilities;
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        crate::state::Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    )));
+    let limiter = HashRateLimiter::new(1, Duration::from_secs(60));
+    let mut cfg = BlockConfig {
+        name: "Editable".into(),
+        websites: vec!["example.com".into()],
+        lock: LockKind::None,
+        ..Default::default()
+    };
+
+    // Empty password on CreateBlock does not consume a rate-limiter token.
+    let created = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::CreateBlock {
+            config: cfg.clone(),
+            password: Some(String::new()),
+        },
+    );
+    assert!(created.ok, "{:?}", created.error);
+    let id = created.data.as_str().unwrap().to_string();
+
+    // Empty password on UpdateBlock also does not consume a token.
+    cfg.websites.push("example.org".into());
+    let empty_update = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::UpdateBlock {
+            id: id.clone(),
+            config: cfg.clone(),
+            password: Some(String::new()),
+        },
+    );
+    assert!(empty_update.ok, "{:?}", empty_update.error);
+
+    // First non-empty password UpdateBlock consumes Uid(1000)'s single token and succeeds.
+    cfg.lock = LockKind::Password;
+    let first_pw_update = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::UpdateBlock {
+            id: id.clone(),
+            config: cfg.clone(),
+            password: Some("secret-one".into()),
+        },
+    );
+    assert!(first_pw_update.ok, "{:?}", first_pw_update.error);
+
+    // Second immediate non-empty password UpdateBlock is throttled.
+    let throttled_update = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::UpdateBlock {
+            id: id.clone(),
+            config: cfg.clone(),
+            password: Some("secret-two".into()),
+        },
+    );
+    assert!(!throttled_update.ok);
+    assert!(
+        throttled_update
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Too many password changes")
+    );
+
+    // Empty password on UpdateBlock still bypasses the exhausted bucket.
+    cfg.websites.push("example.net".into());
+    let bypass_update = send_req(
+        &daemon,
+        Caller::Uid(1000),
+        &limiter,
+        &Request::UpdateBlock {
+            id: id.clone(),
+            config: cfg.clone(),
+            password: Some(String::new()),
+        },
+    );
+    assert!(bypass_update.ok, "{:?}", bypass_update.error);
+
+    // Caller::Admin is unaffected by Uid(1000)'s exhausted bucket.
+    let admin_update = send_req(
+        &daemon,
+        Caller::Admin,
+        &limiter,
+        &Request::UpdateBlock {
+            id,
+            config: cfg,
+            password: Some("admin-secret".into()),
+        },
+    );
+    assert!(admin_update.ok, "{:?}", admin_update.error);
+}
+
+#[test]
+fn take_non_empty_password_clears_empty_and_non_empty_fields() {
+    use deepwork_core::model::BlockConfig;
+
+    let mut create_empty = Request::CreateBlock {
+        config: BlockConfig::default(),
+        password: Some(String::new()),
+    };
+    assert_eq!(take_non_empty_password(&mut create_empty), None);
+    assert!(matches!(
+        create_empty,
+        Request::CreateBlock { password: None, .. }
+    ));
+
+    let mut update_empty = Request::UpdateBlock {
+        id: "b1".into(),
+        config: BlockConfig::default(),
+        password: Some(String::new()),
+    };
+    assert_eq!(take_non_empty_password(&mut update_empty), None);
+    assert!(matches!(
+        update_empty,
+        Request::UpdateBlock { password: None, .. }
+    ));
+
+    let mut update_pw = Request::UpdateBlock {
+        id: "b1".into(),
+        config: BlockConfig::default(),
+        password: Some("secret".into()),
+    };
+    assert_eq!(
+        take_non_empty_password(&mut update_pw).as_deref(),
+        Some("secret")
+    );
+    assert!(matches!(
+        update_pw,
+        Request::UpdateBlock { password: None, .. }
+    ));
+}
+
+#[test]
 fn concurrent_reads_stay_fast_during_password_operations() {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};

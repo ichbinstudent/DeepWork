@@ -391,16 +391,22 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     );
     assert_eq!(h.enforcer.resolver.spawned_workers, RESOLVER_WORKERS);
 
-    // Domains beyond MAX_RESOLVE_DOMAINS are not deferred and must be written
-    // to `/etc/hosts` immediately on the first tick.
+    // Coalescing defers the entire `/etc/hosts` write until background DNS
+    // resolution completes or `hosts_defer_deadline` expires, avoiding two
+    // full writes and two `fsync` calls on block start.
     let initial_hosts = h.hosts_text();
     assert!(
         !initial_hosts.contains("0.0.0.0 d000.example"),
         "in-flight domain should be deferred on tick 1"
     );
     assert!(
-        initial_hosts.contains(&format!("0.0.0.0 d{:03}.example", MAX_RESOLVE_DOMAINS)),
-        "domains beyond MAX_RESOLVE_DOMAINS should be written immediately"
+        !initial_hosts.contains(&format!("0.0.0.0 d{:03}.example", MAX_RESOLVE_DOMAINS)),
+        "block-start hosts write should be coalesced while deferral is active"
+    );
+    assert_eq!(
+        h.flushes.load(Ordering::SeqCst),
+        0,
+        "no hosts write or DNS flush should occur before deferral ends"
     );
 
     // Release the gate and drive ticks until background resolution finishes.
@@ -427,10 +433,12 @@ fn large_blocklist_tick_latency_caps_domains_and_bounds_concurrency() {
     assert!(seen.contains("www.d000.example"));
     assert!(!seen.contains(&format!("d{:03}.example", MAX_RESOLVE_DOMAINS)));
 
-    // Once finished, deferred domains are flushed to `/etc/hosts` and IPs were cut.
+    // Once finished, all 200 domains are written in a single coalesced pass.
     let final_hosts = h.hosts_text();
     assert!(final_hosts.contains("0.0.0.0 d000.example"));
-    assert!(h.flushes.load(Ordering::SeqCst) >= 2);
+    assert!(final_hosts.contains(&format!("0.0.0.0 d{:03}.example", MAX_RESOLVE_DOMAINS)));
+    assert!(final_hosts.contains("0.0.0.0 d199.example"));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
     assert!(!h.all_cut_ips().is_empty());
 }
 
@@ -874,4 +882,138 @@ fn browser_policies_retry_after_error_and_recover_external_edits() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn non_utf8_hosts_preserved_across_block_doh_toggle_and_unblock() {
+    let mut h = TestHarness::immediate("non-utf8-roundtrip");
+    let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9 # Latin-1 \xff\n";
+    fs::write(&h.hosts, original).unwrap();
+
+    // Block a domain without DoH.
+    h.enforcer.apply(&plan_for(&["example.com"], false));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    let blocked = fs::read(&h.hosts).unwrap();
+    assert!(blocked.starts_with(original));
+    assert!(hosts::has_section_bytes(&blocked));
+
+    // Toggle DoH on immediately on tick 1 without new deferred domains.
+    h.enforcer.apply(&plan_for(&["example.com"], true));
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
+    let with_doh = fs::read(&h.hosts).unwrap();
+    assert!(with_doh.starts_with(original));
+    assert!(
+        with_doh
+            .windows(b"0.0.0.0 dns.google\n".len())
+            .any(|w| w == b"0.0.0.0 dns.google\n")
+    );
+
+    // Unblock everything and confirm every non-managed byte is intact.
+    h.enforcer.apply(&Plan::default());
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read(&h.hosts).unwrap(), original);
+}
+
+#[test]
+fn unblock_during_active_deferral_cancels_and_updates_hosts_immediately() {
+    let gate = Gate::new();
+    let _gate_guard = gate.guard();
+    let lookup_gate = Arc::clone(&gate);
+    let lookup: LookupFn = Arc::new(move |_| {
+        lookup_gate.wait();
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]
+    });
+
+    let mut h = TestHarness::new(
+        "unblock-during-deferral",
+        lookup,
+        2,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let original = b"127.0.0.1 localhost\n10.0.0.2 caf\xe9\n";
+    fs::write(&h.hosts, original).unwrap();
+
+    // First establish an existing blocked domain (wait for deferral to finish).
+    let initial = plan_for(&["keep.example"], false);
+    h.enforcer.apply(&initial);
+    gate.release();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.enforcer.deferred_hosts.is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+        h.enforcer.apply(&initial);
+    }
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+
+    // Now start a new deferred batch with a fresh closed gate.
+    let gate2 = Gate::new();
+    let _gate2_guard = gate2.guard();
+    let lookup_gate2 = Arc::clone(&gate2);
+    h.enforcer.resolver = Resolver::new(
+        Arc::new(move |_| {
+            lookup_gate2.wait();
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 43))]
+        }),
+        2,
+        Duration::from_secs(5),
+    );
+
+    // Add a new domain: write is deferred while DNS is in-flight.
+    h.enforcer
+        .apply(&plan_for(&["keep.example", "new.example"], false));
+    assert!(h.enforcer.deferred_hosts.is_some());
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+
+    // Unblock `keep.example` while deferral is active: must cancel deferral
+    // and strip/update `/etc/hosts` immediately on the same tick.
+    h.enforcer.apply(&Plan::default());
+    assert!(h.enforcer.deferred_hosts.is_none());
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read(&h.hosts).unwrap(), original);
+
+    gate2.release();
+}
+
+#[test]
+fn block_start_with_doh_coalesces_to_single_write() {
+    let gate = Gate::new();
+    let _gate_guard = gate.guard();
+    let lookup_gate = Arc::clone(&gate);
+    let lookup: LookupFn = Arc::new(move |_| {
+        lookup_gate.wait();
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))]
+    });
+
+    let mut h = TestHarness::new(
+        "coalesce-doh",
+        lookup,
+        RESOLVER_WORKERS,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    fs::write(&h.hosts, "127.0.0.1 localhost\n").unwrap();
+
+    let domains: Vec<String> = (0..150).map(|i| format!("s{i:03}.example")).collect();
+    let mut plan = plan_with_domains(&domains);
+    plan.block_doh = true;
+
+    // Tick 1: both new domains and block_doh = true; write must be coalesced.
+    h.enforcer.apply(&plan);
+    assert!(h.enforcer.deferred_hosts.is_some());
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 0);
+
+    gate.release();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.enforcer.deferred_hosts.is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+        h.enforcer.apply(&plan);
+    }
+
+    assert_eq!(h.flushes.load(Ordering::SeqCst), 1);
+    let text = h.hosts_text();
+    assert!(text.contains("0.0.0.0 s000.example\n"));
+    assert!(text.contains("0.0.0.0 s149.example\n"));
+    assert!(text.contains("0.0.0.0 dns.google\n"));
 }

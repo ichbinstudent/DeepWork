@@ -7,6 +7,7 @@
 //! - freeze: `loginctl lock-sessions`
 //! - hardcore: sudoers, doas, polkit and root's password
 
+mod cmd;
 mod hardcore;
 mod net;
 mod netfilter;
@@ -18,9 +19,15 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::{Options, Paths, Platform, System, spawn_quiet};
 use crate::browser::{ChromiumFlavor, Layout};
+
+/// Upper bound on any single `ss -tnHe` socket scan.
+const SS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn paths() -> Paths {
     Paths {
@@ -44,11 +51,11 @@ pub fn platform(opts: &Options) -> Platform {
     };
     Platform {
         os: "Linux",
-        system: Box::new(LinuxSystem {
-            hosts: opts.root.join("etc/hosts"),
+        system: Box::new(LinuxSystem::new(
+            opts.root.join("etc/hosts"),
             run,
-            uid_min: opts.filter_uid_min,
-        }),
+            opts.filter_uid_min,
+        )),
         browsers: Some(Layout {
             chromium: CHROMIUM_FLAVORS,
             chromium_store: None,
@@ -66,12 +73,188 @@ pub fn platform(opts: &Options) -> Platform {
     }
 }
 
+trait SocketCutter: Send + 'static {
+    fn list_established(&self) -> Result<String, String>;
+    fn kill_chunk(&self, filter: &str);
+}
+
+struct SystemSocketCutter;
+
+impl SocketCutter for SystemSocketCutter {
+    fn list_established(&self) -> Result<String, String> {
+        let out = cmd::run_with_timeout(
+            "ss",
+            &["-tnHe", "state", "established", WEB_PORTS],
+            None,
+            true,
+            false,
+            SS_TIMEOUT,
+        )?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!("ss failed ({})", out.status))
+        }
+    }
+
+    fn kill_chunk(&self, filter: &str) {
+        spawn_quiet("ss", &["-K", "-tn", "state", "established", filter]);
+    }
+}
+
+struct CutState {
+    pending: Option<HashSet<IpAddr>>,
+    busy: bool,
+    shutdown: bool,
+}
+
+struct CutWorker {
+    shared: Arc<(Mutex<CutState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    live_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CutWorker {
+    fn new(uid_min: u32, cutter: Box<dyn SocketCutter>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(CutState {
+                pending: None,
+                busy: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        #[cfg(test)]
+        let live_workers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        #[cfg(test)]
+        let worker_live = Arc::clone(&live_workers);
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for LiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _guard = LiveGuard(worker_live);
+            cut_worker_loop(worker_shared, uid_min, cutter);
+        });
+        Self {
+            shared,
+            worker: Some(worker),
+            #[cfg(test)]
+            live_workers,
+        }
+    }
+
+    fn enqueue(&self, ips: &[IpAddr]) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return;
+        }
+        state
+            .pending
+            .get_or_insert_default()
+            .extend(ips.iter().map(IpAddr::to_canonical));
+        drop(state);
+        self.shared.1.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (state.pending.is_some() || state.busy) && !state.shutdown {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for CutWorker {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.pending = None;
+        drop(state);
+        self.shared.1.notify_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn cut_worker_loop(
+    shared: Arc<(Mutex<CutState>, Condvar)>,
+    uid_min: u32,
+    cutter: Box<dyn SocketCutter>,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let ips = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if let Some(ips) = state.pending.take() {
+                    state.busy = true;
+                    break ips;
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match cutter.list_established() {
+            Ok(listing) => {
+                for chunk in web_connections(&listing, &ips, uid_min).chunks(16) {
+                    let filter = chunk
+                        .iter()
+                        .map(|(local, peer)| format!("( src {local} dst {peer} )"))
+                        .collect::<Vec<_>>()
+                        .join(" or ");
+                    cutter.kill_chunk(&filter);
+                }
+            }
+            Err(e) => {
+                eprintln!("deepwork: connection cut scan failed: {e}");
+            }
+        }
+
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.busy = false;
+        cvar.notify_all();
+    }
+}
+
 struct LinuxSystem {
     hosts: PathBuf,
     /// Run system commands (off in the sandbox).
     run: bool,
-    /// Lowest uid of a person's account: only their connections are cut.
-    uid_min: u32,
+    cut_worker: Option<CutWorker>,
+}
+
+impl LinuxSystem {
+    fn new(hosts: PathBuf, run: bool, uid_min: u32) -> Self {
+        let cut_worker = run.then(|| CutWorker::new(uid_min, Box::new(SystemSocketCutter)));
+        Self {
+            hosts,
+            run,
+            cut_worker,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_cutter(hosts: PathBuf, uid_min: u32, cutter: Box<dyn SocketCutter>) -> Self {
+        Self {
+            hosts,
+            run: true,
+            cut_worker: Some(CutWorker::new(uid_min, cutter)),
+        }
+    }
 }
 
 /// `ss` filter for connections to websites.
@@ -112,26 +295,11 @@ impl System for LinuxSystem {
     }
 
     fn cut_connections(&self, ips: &[IpAddr]) {
-        if !self.run || ips.is_empty() {
+        if ips.is_empty() {
             return;
         }
-        let Ok(out) = Command::new("ss")
-            .args(["-tnHe", "state", "established", WEB_PORTS])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            return;
-        };
-        let ips: HashSet<IpAddr> = ips.iter().map(IpAddr::to_canonical).collect();
-        let listing = String::from_utf8_lossy(&out.stdout);
-        for chunk in web_connections(&listing, &ips, self.uid_min).chunks(16) {
-            let filter = chunk
-                .iter()
-                .map(|(local, peer)| format!("( src {local} dst {peer} )"))
-                .collect::<Vec<_>>()
-                .join(" or ");
-            spawn_quiet("ss", &["-K", "-tn", "state", "established", &filter]);
+        if let Some(worker) = &self.cut_worker {
+            worker.enqueue(ips);
         }
     }
 

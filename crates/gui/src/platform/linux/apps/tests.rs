@@ -16,7 +16,7 @@ fn cached(name: &str, rule: &str) -> CachedApp {
 fn entry(name: &str, rules: &[&str], allow_path: Option<&str>) -> AppEntry {
     AppEntry {
         name: name.to_string(),
-        icon: gio::Icon::for_string("application-x-executable").ok(),
+        icon: LazyIcon::from_gio_string("application-x-executable".to_string()),
         rules: rules.iter().map(|r| r.to_string()).collect(),
         allow_path: allow_path.map(str::to_string),
         detail: rules.join(", "),
@@ -124,7 +124,7 @@ fn resolve_running_reuses_passed_installed_slice_and_sorts_and_dedups() {
     // Unknown process fallback formatting and allow_path preservation across dedup.
     assert_eq!(resolved[0].rules, vec!["alacritty"]);
     assert_eq!(resolved[0].detail, "process “alacritty”");
-    assert!(resolved[0].icon.is_none());
+    assert!(resolved[0].icon().is_none());
     assert_eq!(
         resolved[0].allow_path.as_deref(),
         Some("/usr/bin/alacritty")
@@ -132,10 +132,10 @@ fn resolve_running_reuses_passed_installed_slice_and_sorts_and_dedups() {
 
     // Known entries reuse the exact rules, detail, and icon from the passed installed slice.
     assert_eq!(resolved[1].rules, vec!["com.discordapp.Discord", "Discord"]);
-    assert!(resolved[1].icon.is_some());
+    assert!(resolved[1].icon().is_some());
     assert_eq!(resolved[1].allow_path, None);
     assert_eq!(resolved[2].rules, vec!["org.mozilla.firefox", "firefox"]);
-    assert!(resolved[2].icon.is_some());
+    assert!(resolved[2].icon().is_some());
     assert_eq!(
         resolved[2].allow_path.as_deref(),
         Some("/usr/lib/firefox/firefox")
