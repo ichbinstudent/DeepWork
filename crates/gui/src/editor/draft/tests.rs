@@ -557,3 +557,36 @@ fn has_removable_schedule_ranges_respects_empty_and_locked_schedules() {
     assert_eq!(locked.set_schedule(vec![]), vec![[540, 720]]);
     assert!(!locked.has_removable_schedule_ranges());
 }
+
+#[test]
+fn duplicating_locked_protected_block_yields_unlocked_clean_draft() {
+    let source = BlockConfig {
+        name: "Focus".into(),
+        websites: vec!["reddit.com".into(), "x.com".into()],
+        apps: vec!["steam".into()],
+        lists: vec!["social".into()],
+        schedule: vec![[540, 1020]],
+        schedule_enabled: true,
+        lock: deepwork_core::model::LockKind::Strict,
+        protect_until: 2_000_000_000.0,
+        ..Default::default()
+    };
+
+    let duplicated = source.duplicate(["Focus"]);
+    assert_eq!(duplicated.name, "Focus (Copy)");
+    assert_eq!(duplicated.protect_until, 0.0);
+
+    let mut draft = BlockDraft::new(duplicated, false);
+    assert!(!draft.locked);
+    assert!(!draft.is_dirty("", "", "", ""));
+    assert!(draft.removable_site("reddit.com"));
+    assert!(draft.removable_app("steam"));
+    assert!(draft.has_removable_schedule_ranges());
+
+    // Rules can be freely modified in the duplicated draft.
+    draft.remove_site("reddit.com");
+    draft.remove_app("steam");
+    assert_eq!(draft.config.websites, ["x.com"]);
+    assert!(draft.config.apps.is_empty());
+    assert!(draft.is_dirty("", "", "", ""));
+}

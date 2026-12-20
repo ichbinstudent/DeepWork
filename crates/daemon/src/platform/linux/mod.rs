@@ -422,6 +422,7 @@ fn verify_sessions_locked(sessions: &[(String, SessionInfo)]) -> Result<(), Stri
 /// Policy directories and the files whose presence means the browser is installed.
 const CHROMIUM_FLAVORS: &[ChromiumFlavor] = &[
     ChromiumFlavor {
+        name: "Chrome",
         dir: "/etc/opt/chrome/policies/managed",
         markers: &[
             "/opt/google/chrome",
@@ -430,6 +431,7 @@ const CHROMIUM_FLAVORS: &[ChromiumFlavor] = &[
         ],
     },
     ChromiumFlavor {
+        name: "Chromium",
         dir: "/etc/chromium/policies/managed",
         markers: &[
             "/usr/bin/chromium",
@@ -438,6 +440,7 @@ const CHROMIUM_FLAVORS: &[ChromiumFlavor] = &[
         ],
     },
     ChromiumFlavor {
+        name: "Brave",
         dir: "/etc/brave/policies/managed",
         markers: &[
             "/opt/brave.com",
@@ -447,6 +450,7 @@ const CHROMIUM_FLAVORS: &[ChromiumFlavor] = &[
         ],
     },
     ChromiumFlavor {
+        name: "Edge",
         dir: "/etc/opt/edge/policies/managed",
         markers: &[
             "/opt/microsoft/msedge",
@@ -455,6 +459,7 @@ const CHROMIUM_FLAVORS: &[ChromiumFlavor] = &[
         ],
     },
     ChromiumFlavor {
+        name: "Vivaldi",
         dir: "/etc/opt/vivaldi/policies/managed",
         markers: &[
             "/opt/vivaldi",

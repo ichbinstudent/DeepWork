@@ -4,7 +4,7 @@ use deepwork_core::model::{
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
-use deepwork_core::protocol::{Capabilities, HardcoreStatus, NetStatus};
+use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus};
 use serde::Serialize;
 
 use super::Daemon;
@@ -107,6 +107,7 @@ impl Daemon {
                 .collect(),
             settings: &self.p.settings,
             net: &self.net,
+            browser_policies: &self.browser_policies,
             hardcore: &self.hardcore,
             capabilities: &self.caps,
             config_version: self.config_version,
@@ -170,6 +171,7 @@ pub(super) struct StatusWire<'a> {
     blocks: Vec<BlockStatusWire<'a>>,
     settings: &'a Settings,
     net: &'a NetStatus,
+    browser_policies: &'a BrowserPolicyStatus,
     hardcore: &'a HardcoreStatus,
     capabilities: &'a Capabilities,
     config_version: u64,
@@ -249,6 +251,7 @@ impl From<StatusWire<'_>> for Status {
             blocks,
             settings,
             net,
+            browser_policies,
             hardcore,
             capabilities,
             config_version,
@@ -261,6 +264,7 @@ impl From<StatusWire<'_>> for Status {
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             settings: settings.clone(),
             net: net.clone(),
+            browser_policies: browser_policies.clone(),
             hardcore: hardcore.clone(),
             capabilities: capabilities.clone(),
             config_version,

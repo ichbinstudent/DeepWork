@@ -4,10 +4,11 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::format_time;
-use deepwork_core::model::{AppMode, BlockConfig, LockKind, WebsiteMode};
+use deepwork_core::model::{AppMode, BlockConfig, WebsiteMode};
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 
 use super::{Editor, PreservedDraft, open_with_draft_and_return};
+use crate::block_actions::is_unlockable_lock;
 use crate::dialogs;
 
 pub(super) fn build_locked_banner(
@@ -38,13 +39,7 @@ pub(super) fn build_locked_banner(
         _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);
-    if let Some(b) = existing.filter(|b| {
-        b.settings_locked
-            && matches!(
-                b.config.lock,
-                LockKind::Random | LockKind::Password | LockKind::Cooldown
-            )
-    }) {
+    if let Some(b) = existing.filter(|b| b.settings_locked && is_unlockable_lock(b.config.lock)) {
         banner.set_button_label(Some("Unlock…"));
         let (ctx, b, ed_unlock) = (ed.ctx.clone(), b.clone(), ed.clone());
         banner.connect_button_clicked(move |_| {

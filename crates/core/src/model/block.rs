@@ -45,6 +45,8 @@ pub const MAX_APPS: usize = 2_000;
 pub const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 /// Maximum duration of a screen freeze (12 hours).
 pub const MAX_FREEZE_MINUTES: u32 = 60 * 12;
+/// Maximum character length of a block name enforced by validation.
+pub const MAX_BLOCK_NAME_CHARS: usize = 80;
 
 pub const COLORS: &[&str] = &[
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
@@ -219,6 +221,68 @@ impl BlockConfig {
         }
         true
     }
+
+    /// Return a duplicated config ready for creating a new block:
+    /// clones all curated rules, schedules, and lock settings, resets
+    /// `protect_until` to `0.0`, and assigns a unique copy name.
+    pub fn duplicate<'a>(&self, existing_names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut copy = self.clone();
+        copy.name = unique_copy_name(&self.name, existing_names);
+        copy.protect_until = 0.0;
+        copy
+    }
+
+    /// Return a duplicated config with an explicit name, resetting
+    /// `protect_until` to `0.0`.
+    pub fn duplicate_with_name(&self, name: impl Into<String>) -> Self {
+        let mut copy = self.clone();
+        copy.name = name.into();
+        copy.protect_until = 0.0;
+        copy
+    }
+}
+
+/// Build a unique copy name derived from `base` that does not collide
+/// (case-insensitively) with any name in `existing_names`, while staying
+/// within [`MAX_BLOCK_NAME_CHARS`] characters.
+///
+/// Appends ` (Copy)` first, then ` (Copy 2)`, ` (Copy 3)`, ..., truncating
+/// the base name before the suffix so collisions never reoccur after
+/// 80-character validation trimming.
+pub fn unique_copy_name<'a>(
+    base: &str,
+    existing_names: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let existing: HashSet<String> = existing_names
+        .into_iter()
+        .map(|n| n.trim().to_lowercase())
+        .collect();
+    let trimmed = base.trim();
+    let base_name = if trimmed.is_empty() {
+        "Untitled block"
+    } else {
+        trimmed
+    };
+
+    let build_candidate = |suffix: &str| -> String {
+        let suffix_chars = suffix.chars().count();
+        let max_prefix = MAX_BLOCK_NAME_CHARS.saturating_sub(suffix_chars);
+        let prefix: String = base_name.chars().take(max_prefix).collect();
+        let prefix = prefix.trim_end();
+        format!("{prefix}{suffix}")
+    };
+
+    let first = build_candidate(" (Copy)");
+    if !existing.contains(&first.to_lowercase()) {
+        return first;
+    }
+    for n in 2usize.. {
+        let candidate = build_candidate(&format!(" (Copy {n})"));
+        if !existing.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded copy counter always finds an unused name")
 }
 
 /// State that only the daemon writes.

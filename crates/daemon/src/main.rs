@@ -708,6 +708,7 @@ fn run_enforcement_loop(
                 d.record_website_blocks(wall, website_blocks);
             }
             d.net = enforcer.net_status();
+            d.browser_policies = enforcer.browser_policy_status();
             d.hardcore = enforcer.hardcore_status();
         }
         saver.save_if_needed(daemon);

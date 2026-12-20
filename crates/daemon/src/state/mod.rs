@@ -22,7 +22,8 @@ use deepwork_core::model::{
     fixed_zone, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
-    Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Response, Stats,
+    BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
+    Response, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -194,6 +195,7 @@ pub struct Daemon {
     clock_jumped_since_tick: bool,
     /// Reported by the enforcer after each tick.
     pub net: NetStatus,
+    pub browser_policies: BrowserPolicyStatus,
     pub hardcore: HardcoreStatus,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
@@ -327,6 +329,7 @@ impl Daemon {
             skew_acc: 0.0,
             clock_jumped_since_tick: false,
             net: NetStatus::default(),
+            browser_policies: BrowserPolicyStatus::default(),
             hardcore: HardcoreStatus::default(),
             caps,
             config_version: 1,
