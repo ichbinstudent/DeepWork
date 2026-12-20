@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hash};
 
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -313,6 +313,9 @@ pub struct BlockConfig {
     /// Settings cannot be weakened before this timestamp.
     pub protect_until: f64,
 }
+
+pub const MIN_RANDOM_LENGTH: u32 = 24;
+pub const MAX_RANDOM_LENGTH: u32 = 500;
 
 impl Default for BlockConfig {
     fn default() -> Self {
@@ -934,7 +937,7 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
     }
     c.lists.retain(|id| seen.insert(id.clone()));
     c.schedule = normalize_schedule(&c.schedule);
-    c.random_length = c.random_length.clamp(8, 500);
+    c.random_length = c.random_length.clamp(MIN_RANDOM_LENGTH, MAX_RANDOM_LENGTH);
     c.cooldown_minutes = c
         .cooldown_minutes
         .clamp(MIN_COOLDOWN_MINUTES, MAX_COOLDOWN_MINUTES);
@@ -1025,13 +1028,13 @@ pub fn weakening_reasons(
             reasons.push("shrink the schedule");
         }
     }
-    if new.lock != old.lock {
+    if new.lock != old.lock && old.lock != LockKind::None {
         reasons.push("change the lock type");
     }
-    if new.random_length < old.random_length {
+    if old.lock == LockKind::Random && new.random_length < old.random_length {
         reasons.push("shorten the unlock text");
     }
-    if new.cooldown_minutes < old.cooldown_minutes {
+    if old.lock == LockKind::Cooldown && new.cooldown_minutes < old.cooldown_minutes {
         reasons.push("shorten the cooldown delay");
     }
     if new.allowance_minutes > old.allowance_minutes {
@@ -1232,7 +1235,7 @@ fn derive(password: &str, salt: &[u8]) -> [u8; 32] {
 }
 
 pub fn hash_password(password: &str) -> String {
-    let salt: [u8; 16] = rand::thread_rng().r#gen();
+    let salt: [u8; 16] = rand::rng().random();
     format!("pbkdf2${}${}", hex(&salt), hex(&derive(password, &salt)))
 }
 
@@ -1259,9 +1262,9 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 pub const RANDOM_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 pub fn random_text(len: usize) -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..len)
-        .map(|_| RANDOM_ALPHABET[rng.gen_range(0..RANDOM_ALPHABET.len())] as char)
+        .map(|_| RANDOM_ALPHABET[rng.random_range(0..RANDOM_ALPHABET.len())] as char)
         .collect()
 }
 

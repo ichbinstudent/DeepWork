@@ -7,7 +7,7 @@ use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, COLORS, LockKind, MAX_COOLDOWN_MINUTES, MAX_PROTECT_SECONDS,
-    MIN_COOLDOWN_MINUTES, WebsiteMode,
+    MAX_RANDOM_LENGTH, MIN_COOLDOWN_MINUTES, MIN_RANDOM_LENGTH, WebsiteMode,
 };
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use deepwork_core::{describe_schedule, format_time};
@@ -316,6 +316,12 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
     open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()));
 }
 
+/// Open the block editor for a brand-new block pre-filled with `cfg` without
+/// saving it to the daemon until the user clicks Create.
+pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
+    open_inner(ctx, None, cfg, None, Some(ctx.current_page()));
+}
+
 #[cfg(test)]
 pub(crate) fn open_with_return(
     ctx: &Rc<Ctx>,
@@ -332,6 +338,16 @@ fn open_with_draft_and_return(
     return_page: Option<String>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
+    open_inner(ctx, existing, original, preserved, return_page);
+}
+
+fn open_inner(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    original: BlockConfig,
+    preserved: Option<PreservedDraft>,
+    return_page: Option<String>,
+) {
     let cfg = preserved
         .as_ref()
         .map(|p| p.config.clone())
@@ -898,7 +914,8 @@ fn open_with_draft_and_return(
         .build();
     lock_row.set_selected(kinds.iter().position(|l| *l == cfg.lock).unwrap_or(0) as u32);
     lock_row.set_subtitle(cfg.lock.description());
-    let random_len = adw::SpinRow::with_range(8.0, 500.0, 8.0);
+    let random_len =
+        adw::SpinRow::with_range(MIN_RANDOM_LENGTH as f64, MAX_RANDOM_LENGTH as f64, 8.0);
     random_len.set_title("Characters to type");
     random_len.set_subtitle("Longer is harder to get through on a whim");
     random_len.set_value(cfg.random_length as f64);
@@ -983,7 +1000,7 @@ fn open_with_draft_and_return(
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["caption", "dim-label"])
+        .css_classes(["caption", "dimmed"])
         .build();
     let clear = text_button("Turn Off", &["flat"]);
     clear.set_sensitive(!locked);
@@ -1180,7 +1197,7 @@ fn open_with_draft_and_return(
         password.set_sensitive(false);
         random_len
             .adjustment()
-            .set_lower(original.random_length as f64);
+            .set_lower((original.random_length as f64).max(MIN_RANDOM_LENGTH as f64));
         cooldown_mins
             .adjustment()
             .set_lower(original.cooldown_minutes as f64);

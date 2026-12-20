@@ -90,3 +90,15 @@ fn duration_announcement_is_plain_text() {
     assert!(!msg.contains('·'));
     assert!(!msg.contains('<'));
 }
+
+#[test]
+fn clear_resets_tracked_key_for_reopened_dialog() {
+    let mut a = Announcer::new();
+    a.record("exit_cooldown", "starting");
+    assert!(a.check_change("exit_cooldown", "counting", false));
+    assert!(!a.check_change("exit_cooldown", "counting", false));
+
+    a.clear("exit_cooldown");
+    a.record("exit_cooldown", "starting");
+    assert!(a.check_change("exit_cooldown", "counting", false));
+}

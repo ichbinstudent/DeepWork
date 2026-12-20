@@ -12,7 +12,6 @@
   min-height: 12px;
   border-radius: 999px;
 }
-.dot.large { min-width: 16px; min-height: 16px; }
 .dot.blue { background: var(--blue-3); }
 .dot.teal { background: #2190a4; }
 .dot.green { background: var(--green-4); }
@@ -117,7 +116,7 @@
   color: var(--dw-muted-fg-color);
 }
 
-.chart-card, .schedule-card {
+.chart-card, .schedule-card, .starter-card {
   padding: 16px;
   border-radius: 16px;
   background: var(--card-bg-color);

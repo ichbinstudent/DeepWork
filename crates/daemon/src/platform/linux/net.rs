@@ -1,6 +1,8 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use deepwork_core::protocol::NetStatus;
@@ -10,7 +12,7 @@ use super::proxy::Proxy;
 use crate::platform::{NetGuard, NetWant, Options};
 use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
-trait Firewall: Send {
+pub(super) trait Firewall: Send + 'static {
     fn matches(&self, cfg: &netfilter::Config, want: NetWant) -> bool;
     fn apply(&self, cfg: &netfilter::Config, want: NetWant) -> Result<(), String>;
     fn remove(&self);
@@ -32,6 +34,26 @@ impl Firewall for NftFirewall {
     }
 }
 
+struct NetRequest {
+    cfg: netfilter::Config,
+    want: NetWant,
+}
+
+struct NetWorkerState {
+    pending: Option<NetRequest>,
+    in_flight: Option<(NetWant, Option<FilterPorts>)>,
+    applied: Option<NetWant>,
+    applied_ports: Option<FilterPorts>,
+    firewall_error: Option<String>,
+    cleanup_requested: bool,
+    shutdown: bool,
+}
+
+enum WorkerTask {
+    Cleanup,
+    Apply { req: NetRequest, same: bool },
+}
+
 pub struct LinuxNet {
     uid_min: u32,
     /// Ports asked for on the command line (0: any free port).
@@ -42,11 +64,11 @@ pub struct LinuxNet {
     last_proxy_try: Instant,
     rules: WebRules,
     blocked_meta: HashMap<String, BlockMeta>,
-    applied: Option<NetWant>,
-    applied_ports: Option<FilterPorts>,
     last_check: Instant,
-    firewall_error: Option<String>,
-    firewall: Box<dyn Firewall>,
+    shared: Arc<(Mutex<NetWorkerState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    live_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LinuxNet {
@@ -56,7 +78,37 @@ impl LinuxNet {
         net
     }
 
-    fn with_firewall(opts: &Options, firewall: Box<dyn Firewall>) -> Self {
+    pub(super) fn with_firewall(opts: &Options, firewall: Box<dyn Firewall>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(NetWorkerState {
+                pending: None,
+                in_flight: None,
+                applied: None,
+                applied_ports: None,
+                firewall_error: None,
+                cleanup_requested: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        #[cfg(test)]
+        let live_workers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        #[cfg(test)]
+        let worker_live = Arc::clone(&live_workers);
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for LiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _guard = LiveGuard(worker_live);
+            firewall_worker_loop(worker_shared, firewall);
+        });
         LinuxNet {
             uid_min: opts.filter_uid_min,
             requested_ports: opts.filter_ports,
@@ -65,11 +117,22 @@ impl LinuxNet {
             last_proxy_try: Instant::now(),
             rules: WebRules::default(),
             blocked_meta: HashMap::new(),
-            applied: None,
-            applied_ports: None,
             last_check: Instant::now(),
-            firewall_error: None,
-            firewall,
+            shared,
+            worker: Some(worker),
+            #[cfg(test)]
+            live_workers,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_idle(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (state.pending.is_some() || state.in_flight.is_some() || state.cleanup_requested)
+            && !state.shutdown
+        {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -88,6 +151,85 @@ impl LinuxNet {
                     "HTTPS filter unavailable ({e}); web traffic is refused while it should be \
                      filtered"
                 ));
+            }
+        }
+    }
+}
+
+impl Drop for LinuxNet {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.pending = None;
+        state.cleanup_requested = false;
+        drop(state);
+        self.shared.1.notify_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn firewall_worker_loop(
+    shared: Arc<(Mutex<NetWorkerState>, Condvar)>,
+    firewall: Box<dyn Firewall>,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let task = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if state.cleanup_requested {
+                    state.pending = None;
+                    break WorkerTask::Cleanup;
+                }
+                if let Some(req) = state.pending.take() {
+                    let same = state.applied == Some(req.want)
+                        && (!req.want.filter || req.cfg.filter == state.applied_ports);
+                    state.in_flight = Some((req.want, req.cfg.filter));
+                    break WorkerTask::Apply { req, same };
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match task {
+            WorkerTask::Cleanup => {
+                firewall.remove();
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.applied = Some(NetWant::default());
+                state.applied_ports = None;
+                state.firewall_error = None;
+                state.cleanup_requested = false;
+                cvar.notify_all();
+            }
+            WorkerTask::Apply { req, same } => {
+                let result = if same && firewall.matches(&req.cfg, req.want) {
+                    None
+                } else {
+                    Some(firewall.apply(&req.cfg, req.want))
+                };
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.in_flight = None;
+                if let Some(res) = result {
+                    match res {
+                        Ok(()) => {
+                            state.applied = Some(req.want);
+                            state.applied_ports = req.cfg.filter;
+                            state.firewall_error = None;
+                        }
+                        Err(e) => {
+                            eprintln!("deepwork: firewall update failed: {e}");
+                            state.firewall_error =
+                                Some(format!("Firewall rules could not be applied: {e}"));
+                            state.applied = None;
+                        }
+                    }
+                }
+                cvar.notify_all();
             }
         }
     }
@@ -115,30 +257,31 @@ impl NetGuard for LinuxNet {
         let ports = self.proxy.as_ref().map(Proxy::ports);
         // Somebody may have flushed or altered the ruleset; check now and then.
         let recheck = want.any() && self.last_check.elapsed() > Duration::from_secs(10);
-        let same = self.applied == Some(want) && (!want.filter || ports == self.applied_ports);
-        if same && !recheck {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let same_applied =
+            state.applied == Some(want) && (!want.filter || ports == state.applied_ports);
+        let same_queued = state
+            .pending
+            .as_ref()
+            .is_some_and(|r| r.want == want && (!want.filter || r.cfg.filter == ports))
+            || (state.pending.is_none()
+                && state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(w, p)| *w == want && (!want.filter || *p == ports)));
+        if (same_applied || same_queued) && !recheck {
             return;
         }
         self.last_check = Instant::now();
-        let cfg = netfilter::Config {
-            uid_min: self.uid_min,
-            filter: ports,
-        };
-        if same && self.firewall.matches(&cfg, want) {
-            return;
-        }
-        match self.firewall.apply(&cfg, want) {
-            Ok(()) => {
-                self.applied = Some(want);
-                self.applied_ports = ports;
-                self.firewall_error = None;
-            }
-            Err(e) => {
-                eprintln!("deepwork: firewall update failed: {e}");
-                self.firewall_error = Some(format!("Firewall rules could not be applied: {e}"));
-                self.applied = None;
-            }
-        }
+        state.pending = Some(NetRequest {
+            cfg: netfilter::Config {
+                uid_min: self.uid_min,
+                filter: ports,
+            },
+            want,
+        });
+        drop(state);
+        self.shared.1.notify_all();
     }
 
     fn set_blocked(&mut self, rules: WebRules, meta: HashMap<String, BlockMeta>) {
@@ -157,17 +300,17 @@ impl NetGuard for LinuxNet {
     }
 
     fn status(&self) -> NetStatus {
-        let applied = self.applied.unwrap_or_default();
+        let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let applied = state.applied.unwrap_or_default();
+        let firewall_error = state.firewall_error.clone();
+        drop(state);
         NetStatus {
             firewall_available: true,
             doh_blocked: applied.doh,
             filtering: applied.filter,
             tunnels_blocked: applied.tunnels,
             filtered_connections: self.proxy.as_ref().map(|p| p.refused()).unwrap_or(0),
-            error: self
-                .firewall_error
-                .clone()
-                .or_else(|| self.proxy_error.clone()),
+            error: firewall_error.or_else(|| self.proxy_error.clone()),
         }
     }
 
@@ -179,8 +322,17 @@ impl NetGuard for LinuxNet {
     }
 
     fn cleanup(&mut self) {
-        self.firewall.remove();
-        self.applied = Some(NetWant::default());
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return;
+        }
+        state.pending = None;
+        state.cleanup_requested = true;
+        cvar.notify_all();
+        while state.cleanup_requested && !state.shutdown {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
