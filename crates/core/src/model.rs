@@ -5,7 +5,7 @@
 //! of the state; the GUI only ever sees [`crate::protocol::BlockStatus`].
 
 use std::borrow::{Borrow, Cow};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
@@ -866,29 +866,44 @@ pub fn is_canonical_linux_path(path: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// Verify that a Linux allow-only rule refers to an existing, canonical,
-/// root-owned executable file on disk.
 #[cfg(target_os = "linux")]
-pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
+enum LinuxAllowPathMode {
+    StrictCanonical,
+    ResolveSymlinks,
+}
+
+#[cfg(target_os = "linux")]
+fn validate_linux_allow_path(
+    path: &str,
+    mode: LinuxAllowPathMode,
+) -> Result<String, ValidationError> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
-    if !is_canonical_linux_path(path) {
-        return invalid(format!(
-            "“{path}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox)"
-        ));
-    }
     let canonical = std::fs::canonicalize(path).map_err(|_| {
         ValidationError(format!(
             "“{path}” does not exist or cannot be resolved; allow-only rules on Linux require a canonical root-owned executable path"
         ))
     })?;
-    if canonical != Path::new(path) {
-        return invalid(format!(
-            "“{path}” is not a canonical path (resolves to “{}”); use the canonical path instead",
-            canonical.display()
-        ));
-    }
+    let canonical_str = match mode {
+        LinuxAllowPathMode::StrictCanonical => {
+            if canonical != Path::new(path) {
+                return invalid(format!(
+                    "“{path}” is not a canonical path (resolves to “{}”); use the canonical path instead",
+                    canonical.display()
+                ));
+            }
+            path
+        }
+        LinuxAllowPathMode::ResolveSymlinks => canonical
+            .to_str()
+            .filter(|s| is_canonical_linux_path(s))
+            .ok_or_else(|| {
+                ValidationError(format!(
+                    "“{path}” does not resolve to a valid UTF-8 canonical path"
+                ))
+            })?,
+    };
     let meta = std::fs::metadata(&canonical).map_err(|_| {
         ValidationError(format!(
             "“{path}” cannot be inspected; allow-only rules on Linux require a canonical root-owned executable path"
@@ -904,7 +919,19 @@ pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
             "“{path}” is not owned by root; allow-only rules on Linux require a canonical root-owned executable path"
         ));
     }
-    Ok(())
+    Ok(canonical_str.to_string())
+}
+
+/// Verify that a Linux allow-only rule refers to an existing, canonical,
+/// root-owned executable file on disk.
+#[cfg(target_os = "linux")]
+pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
+    if !is_canonical_linux_path(path) {
+        return invalid(format!(
+            "“{path}”: allow-only rules on Linux must be canonical absolute executable paths (e.g. /usr/bin/firefox)"
+        ));
+    }
+    validate_linux_allow_path(path, LinuxAllowPathMode::StrictCanonical).map(|_| ())
 }
 
 /// Resolve a user-entered Linux allow-only path (following symlinks via
@@ -912,44 +939,13 @@ pub fn verify_linux_allow_path(path: &str) -> Result<(), ValidationError> {
 /// root-owned regular file, and return its canonical path string.
 #[cfg(target_os = "linux")]
 pub fn resolve_linux_allow_path(path: &str) -> Result<String, ValidationError> {
-    use std::os::unix::fs::MetadataExt;
-
     let trimmed = path.trim();
     if !trimmed.starts_with('/') || trimmed.contains('\0') || trimmed.contains('\n') {
         return invalid(format!(
             "“{trimmed}”: allow-only rules on Linux must be absolute executable paths (e.g. /usr/bin/firefox)"
         ));
     }
-    let canonical = std::fs::canonicalize(trimmed).map_err(|_| {
-        ValidationError(format!(
-            "“{trimmed}” does not exist or cannot be resolved; allow-only rules on Linux require a canonical root-owned executable path"
-        ))
-    })?;
-    let canonical_str = canonical
-        .to_str()
-        .filter(|s| is_canonical_linux_path(s))
-        .ok_or_else(|| {
-            ValidationError(format!(
-                "“{trimmed}” does not resolve to a valid UTF-8 canonical path"
-            ))
-        })?
-        .to_string();
-    let meta = std::fs::metadata(&canonical).map_err(|_| {
-        ValidationError(format!(
-            "“{trimmed}” cannot be inspected; allow-only rules on Linux require a canonical root-owned executable path"
-        ))
-    })?;
-    if !meta.is_file() {
-        return invalid(format!(
-            "“{trimmed}” is not a regular executable file; allow-only rules on Linux require a canonical root-owned executable path"
-        ));
-    }
-    if meta.uid() != 0 {
-        return invalid(format!(
-            "“{trimmed}” is not owned by root; allow-only rules on Linux require a canonical root-owned executable path"
-        ));
-    }
-    Ok(canonical_str)
+    validate_linux_allow_path(trimmed, LinuxAllowPathMode::ResolveSymlinks)
 }
 
 /// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
@@ -1224,6 +1220,20 @@ pub fn system_zone() -> TimeZone {
 
 thread_local! {
     static PINNED_ZONE: RefCell<Option<TimeZone>> = const { RefCell::new(None) };
+    static SCHEDULE_COMPILATIONS: Cell<usize> = const { Cell::new(0) };
+    static MINUTE_OF_WEEK_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Number of times [`merged_unrolled_schedule`] has run on the current thread.
+#[doc(hidden)]
+pub fn schedule_compile_count() -> usize {
+    SCHEDULE_COMPILATIONS.get()
+}
+
+/// Number of times [`minute_of_week_in`] has run on the current thread.
+#[doc(hidden)]
+pub fn minute_of_week_call_count() -> usize {
+    MINUTE_OF_WEEK_CALLS.get()
 }
 
 /// Make this thread use `zone` for schedules and dates from now on. The
@@ -1235,7 +1245,7 @@ pub fn pin_zone(zone: TimeZone) {
 
 /// The time zone schedules follow: the one pinned on this thread, otherwise
 /// the system's.
-fn current_zone() -> TimeZone {
+pub fn current_zone() -> TimeZone {
     PINNED_ZONE
         .with_borrow(Clone::clone)
         .unwrap_or_else(system_zone)
@@ -1272,6 +1282,7 @@ pub fn minute_of_week(ts: f64) -> f64 {
 }
 
 pub fn minute_of_week_in(ts: f64, zone: &TimeZone) -> f64 {
+    MINUTE_OF_WEEK_CALLS.set(MINUTE_OF_WEEK_CALLS.get().wrapping_add(1));
     let d = local_time_in(ts, zone).unwrap_or_else(jiff::ZonedDateTime::now);
     d.weekday().to_monday_zero_offset() as f64 * 1440.0
         + d.hour() as f64 * 60.0
@@ -1292,6 +1303,7 @@ pub fn today_key_in(ts: f64, zone: &TimeZone) -> String {
 }
 
 fn merged_unrolled_schedule(ranges: &[[u32; 2]]) -> Vec<[f64; 2]> {
+    SCHEDULE_COMPILATIONS.set(SCHEDULE_COMPILATIONS.get().wrapping_add(1));
     if ranges.is_empty() {
         return Vec::new();
     }
@@ -1314,6 +1326,79 @@ fn merged_unrolled_schedule(ranges: &[[u32; 2]]) -> Vec<[f64; 2]> {
     merged
 }
 
+/// Precomputed 3-week unrolled, sorted, merged schedule ranges for
+/// zero-allocation `O(log R)` window and upcoming-start lookups.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CompiledSchedule {
+    merged: Vec<[f64; 2]>,
+}
+
+impl CompiledSchedule {
+    /// Compile a weekly schedule (normalized or raw `[start, end]` minute ranges).
+    pub fn new(ranges: &[[u32; 2]]) -> Self {
+        Self {
+            merged: merged_unrolled_schedule(ranges),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.merged.is_empty()
+    }
+
+    /// `(start, end)` timestamps of the scheduled window containing `now`,
+    /// given `mow = minute_of_week_in(now, zone)`.
+    ///
+    /// Ranges that touch across the Sunday→Monday wrap count as one window. A
+    /// schedule covering the whole week reports a rolling one-week horizon.
+    pub fn window_at_mow(&self, now: f64, mow: f64) -> Option<(f64, f64)> {
+        if self.merged.is_empty() || !mow.is_finite() {
+            return None;
+        }
+        let pos = mow + WEEK_MINUTES as f64;
+        let idx = self.merged.partition_point(|r| r[0] <= pos);
+        let w = self.merged.get(idx.checked_sub(1)?)?;
+        if pos >= w[1] {
+            return None;
+        }
+        if w[1] - w[0] >= (3 * WEEK_MINUTES) as f64 {
+            return Some((now - DAY, now + 7.0 * DAY));
+        }
+        Some((now - (pos - w[0]) * 60.0, now + (w[1] - pos) * 60.0))
+    }
+
+    /// [`Self::window_at_mow`] evaluated in `zone`.
+    pub fn window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+        if self.merged.is_empty() {
+            return None;
+        }
+        self.window_at_mow(now, minute_of_week_in(now, zone))
+    }
+
+    /// Timestamp of the next scheduled window start after (or at, if
+    /// `inclusive`) `at`, given `mow = minute_of_week_in(at, zone)`.
+    pub fn next_start_at_mow(&self, at: f64, mow: f64, inclusive: bool) -> Option<f64> {
+        if self.merged.is_empty() || !mow.is_finite() {
+            return None;
+        }
+        let pos = mow + WEEK_MINUTES as f64;
+        let idx = if inclusive {
+            self.merged.partition_point(|r| r[0] < pos)
+        } else {
+            self.merged.partition_point(|r| r[0] <= pos)
+        };
+        let w = self.merged.get(idx)?;
+        Some(at + (w[0] - pos) * 60.0)
+    }
+
+    /// [`Self::next_start_at_mow`] evaluated in `zone`.
+    pub fn next_start_from_in(&self, at: f64, inclusive: bool, zone: &TimeZone) -> Option<f64> {
+        if self.merged.is_empty() {
+            return None;
+        }
+        self.next_start_at_mow(at, minute_of_week_in(at, zone), inclusive)
+    }
+}
+
 /// `(start, end)` timestamps of the scheduled window containing `now`.
 ///
 /// Ranges that touch across the Sunday→Monday wrap count as one window. A
@@ -1324,17 +1409,7 @@ pub fn schedule_window(ranges: &[[u32; 2]], now: f64) -> Option<(f64, f64)> {
 
 /// [`schedule_window`] in the given time zone.
 pub fn schedule_window_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
-    let merged = merged_unrolled_schedule(ranges);
-    if merged.is_empty() {
-        return None;
-    }
-    let mow = minute_of_week_in(now, zone);
-    let pos = mow + WEEK_MINUTES as f64;
-    let w = merged.iter().find(|r| r[0] <= pos && pos < r[1])?;
-    if w[1] - w[0] >= (3 * WEEK_MINUTES) as f64 {
-        return Some((now - DAY, now + 7.0 * DAY));
-    }
-    Some((now - (pos - w[0]) * 60.0, now + (w[1] - pos) * 60.0))
+    CompiledSchedule::new(ranges).window_in(now, zone)
 }
 
 fn next_schedule_start_from(
@@ -1343,15 +1418,7 @@ fn next_schedule_start_from(
     inclusive: bool,
     zone: &TimeZone,
 ) -> Option<f64> {
-    let merged = merged_unrolled_schedule(ranges);
-    if merged.is_empty() {
-        return None;
-    }
-    let pos = minute_of_week_in(at, zone) + WEEK_MINUTES as f64;
-    let w = merged
-        .iter()
-        .find(|r| if inclusive { r[0] >= pos } else { r[0] > pos })?;
-    Some(at + (w[0] - pos) * 60.0)
+    CompiledSchedule::new(ranges).next_start_from_in(at, inclusive, zone)
 }
 
 /// Timestamp of the next scheduled window start strictly after `now`.
@@ -1453,6 +1520,20 @@ impl Block {
         schedule_window_in(&self.config.schedule, now, zone)
     }
 
+    /// [`Block::sched_window`] using a precomputed [`CompiledSchedule`] and
+    /// `mow = minute_of_week_in(now, zone)`.
+    pub fn sched_window_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+    ) -> Option<(f64, f64)> {
+        if !self.config.schedule_enabled || self.rt.skip_until > now {
+            return None;
+        }
+        compiled.window_at_mow(now, mow)
+    }
+
     /// Timestamp of the next upcoming scheduled window start after `now`,
     /// ignoring starts covered by `skip_until`.
     pub fn next_sched_start(&self, now: f64) -> Option<f64> {
@@ -1471,8 +1552,54 @@ impl Block {
         Some(start)
     }
 
+    /// [`Block::next_sched_start`] using a precomputed [`CompiledSchedule`]
+    /// and `mow = minute_of_week_in(now, zone)`.
+    pub fn next_sched_start_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> Option<f64> {
+        if !self.config.schedule_enabled {
+            return None;
+        }
+        let start = compiled.next_start_at_mow(now, mow, false)?;
+        if self.rt.skip_until > start {
+            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        }
+        Some(start)
+    }
+
+    /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`].
+    pub fn next_sched_start_compiled_in(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        zone: &TimeZone,
+    ) -> Option<f64> {
+        if !self.config.schedule_enabled {
+            return None;
+        }
+        let start = compiled.next_start_from_in(now, false, zone)?;
+        if self.rt.skip_until > start {
+            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        }
+        Some(start)
+    }
+
     /// The enforcement window `(start, end)` covering `now`, if any.
     pub fn window(&self, now: f64) -> Option<(f64, f64)> {
+        self.combine_window(now, self.sched_window(now))
+    }
+
+    /// [`Block::window`] using a precomputed [`CompiledSchedule`] and
+    /// `mow = minute_of_week_in(now, zone)`.
+    pub fn window_at(&self, now: f64, compiled: &CompiledSchedule, mow: f64) -> Option<(f64, f64)> {
+        self.combine_window(now, self.sched_window_at(now, compiled, mow))
+    }
+
+    fn combine_window(&self, now: f64, sched: Option<(f64, f64)>) -> Option<(f64, f64)> {
         let session = self.session_active(now).then_some((
             if self.rt.session_start > 0.0 {
                 self.rt.session_start
@@ -1481,7 +1608,7 @@ impl Block {
             },
             self.rt.session_until,
         ));
-        match (session, self.sched_window(now)) {
+        match (session, sched) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             (a, b) => a.or(b),
         }
@@ -1493,6 +1620,14 @@ impl Block {
 
     /// `(on_break, seconds_until_switch)` when pomodoro breaks are configured.
     pub fn pomodoro(&self, now: f64) -> Option<(bool, f64)> {
+        if self.config.break_every == 0 || self.config.break_length == 0 {
+            return None;
+        }
+        self.pomodoro_for_window(now, self.window(now))
+    }
+
+    /// [`Block::pomodoro`] computed from an already-resolved active `window`.
+    pub fn pomodoro_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<(bool, f64)> {
         let (every, length) = (
             self.config.break_every as f64 * 60.0,
             self.config.break_length as f64 * 60.0,
@@ -1500,7 +1635,7 @@ impl Block {
         if every <= 0.0 || length <= 0.0 {
             return None;
         }
-        let (start, _) = self.window(now)?;
+        let (start, _) = window?;
         // A rhythm pinned earlier in this window wins over the window's start.
         let start = if (start..=now).contains(&self.rt.cycle_start) {
             self.rt.cycle_start
@@ -1523,8 +1658,18 @@ impl Block {
         self.paused(now) || self.pomodoro(now).is_some_and(|p| p.0)
     }
 
+    /// [`Block::on_break`] computed from an already-resolved active `window`.
+    pub fn on_break_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
+        self.paused(now) || self.pomodoro_for_window(now, window).is_some_and(|p| p.0)
+    }
+
     pub fn enforcing(&self, now: f64) -> bool {
         self.in_window(now) && !self.on_break(now)
+    }
+
+    /// [`Block::enforcing`] computed from an already-resolved active `window`.
+    pub fn enforcing_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
+        window.is_some() && !self.on_break_for_window(now, window)
     }
 
     /// The "protect settings until" date is in force. It follows the lock
@@ -1565,7 +1710,11 @@ impl Block {
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {
-        self.in_window(now)
+        self.running_locked_for_window(now, boot_id, self.in_window(now))
+    }
+
+    fn running_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        in_window
             && !self.in_undo_grace(now)
             && match self.config.lock {
                 LockKind::None => false,
@@ -1581,9 +1730,22 @@ impl Block {
         self.running_locked(now, boot_id) && self.rt.session_unlocked_until <= now
     }
 
+    /// [`Block::session_locked`] computed from an already-resolved `in_window` flag.
+    pub fn session_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        self.running_locked_for_window(now, boot_id, in_window)
+            && self.rt.session_unlocked_until <= now
+    }
+
     /// Whether the block's settings may NOT be weakened or deleted right now.
     pub fn settings_locked(&self, now: f64, boot_id: &str) -> bool {
         (self.running_locked(now, boot_id) || self.protection_active(now, boot_id))
+            && self.rt.settings_unlocked_until <= now
+    }
+
+    /// [`Block::settings_locked`] computed from an already-resolved `in_window` flag.
+    pub fn settings_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        (self.running_locked_for_window(now, boot_id, in_window)
+            || self.protection_active(now, boot_id))
             && self.rt.settings_unlocked_until <= now
     }
 
@@ -1600,6 +1762,12 @@ impl Block {
         self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
     }
 
+    /// [`Block::locked`] computed from an already-resolved `in_window` flag.
+    pub fn locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        self.session_locked_for_window(now, boot_id, in_window)
+            || self.settings_locked_for_window(now, boot_id, in_window)
+    }
+
     /// End of the current hardcore window: while it runs, nobody gets
     /// administrator rights. Breaks don't count as an end, and the initial
     /// undo grace window defers admin revocation until it expires.
@@ -1608,6 +1776,14 @@ impl Block {
             return None;
         }
         self.window(now).map(|w| w.1)
+    }
+
+    /// [`Block::hardcore_until`] computed from an already-resolved active `window`.
+    pub fn hardcore_until_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<f64> {
+        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
+            return None;
+        }
+        window.map(|w| w.1)
     }
 
     pub fn allowance_left(&self, now: f64) -> f64 {

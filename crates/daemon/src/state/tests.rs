@@ -2830,6 +2830,192 @@ fn status_omits_configs_only_when_known_version_matches() {
 }
 
 #[test]
+fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    // 1. Strict block with websites, apps, and break allowance -> active undo grace,
+    //    session/settings lock, lock_reason, effective counts, and break cooldown.
+    let strict_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Strict".into(),
+                    websites: vec!["reddit.com".into(), "x.com".into()],
+                    apps: vec!["steam".into()],
+                    lock: LockKind::Strict,
+                    allowance_minutes: 15,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: strict_id.clone(),
+                minutes: 2,
+            },
+            T + 1.0,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::EndBreak {
+                id: strict_id.clone(),
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+
+    // 2. Cooldown-locked block with an active claim window -> cooldown_unlock_at
+    //    and cooldown_claim_until populated.
+    let cooldown_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Cooldown".into(),
+                    websites: vec!["youtube.com".into()],
+                    lock: LockKind::Cooldown,
+                    cooldown_minutes: 5,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: cooldown_id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::RequestCooldownUnlock {
+                id: cooldown_id.clone(),
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+
+    // 3. Unlocked block with pending exit cooldown -> exit_cooldown_until populated.
+    let exit_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "ExitCooldown".into(),
+                    websites: vec!["news.ycombinator.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: exit_id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    // First stop triggers the exit cooldown instead of stopping immediately.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: exit_id }, T + 2.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+
+    // At T + 3.0: strict block still in undo grace & break cooldown, cooldown block
+    // has pending cooldown_unlock_at, unlocked block has active exit_cooldown_until.
+    let check_pending = T + 3.0;
+    let wire_pending = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        check_pending,
+    );
+    let resp_pending: Response<Status> = serde_json::from_slice(&wire_pending).unwrap();
+    assert!(resp_pending.ok);
+    let expected_pending = d.status(check_pending);
+    assert_eq!(resp_pending.data, expected_pending);
+
+    let strict = &resp_pending.data.blocks[0];
+    assert!(strict.undo_grace_until > check_pending);
+    assert!(strict.break_cooldown_until > check_pending);
+    assert_eq!(strict.effective_website_count, 2);
+    assert_eq!(strict.effective_app_count, 1);
+
+    let cooldown = &resp_pending.data.blocks[1];
+    assert!(cooldown.locked);
+    assert!(cooldown.session_locked);
+    assert!(cooldown.settings_locked);
+    assert_eq!(cooldown.lock_reason, Some(LockKind::Cooldown));
+    assert!(cooldown.cooldown_unlock_at > check_pending);
+    assert_eq!(cooldown.cooldown_claim_until, 0.0);
+
+    let exit = &resp_pending.data.blocks[2];
+    assert!(!exit.locked);
+    assert!(exit.exit_cooldown_until > check_pending);
+    assert_eq!(exit.exit_cooldown_action, Some(ExitCooldownAction::Stop));
+
+    // After the undo grace window and 5-minute cooldown elapse, the strict block is
+    // locked and the cooldown block exposes both cooldown_unlock_at and cooldown_claim_until.
+    let check_claim = T + 2.0 + 5.0 * 60.0 + 1.0;
+    let wire_claim = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        check_claim,
+    );
+    let resp_claim: Response<Status> = serde_json::from_slice(&wire_claim).unwrap();
+    assert!(resp_claim.ok);
+    assert_eq!(resp_claim.data, d.status(check_claim));
+    let strict_after = &resp_claim.data.blocks[0];
+    assert!(strict_after.locked);
+    assert!(strict_after.session_locked);
+    assert!(strict_after.settings_locked);
+    assert_eq!(strict_after.lock_reason, Some(LockKind::Strict));
+    assert_eq!(strict_after.undo_grace_until, 0.0);
+    assert!(resp_claim.data.blocks[1].cooldown_unlock_at > 0.0);
+    assert!(resp_claim.data.blocks[1].cooldown_claim_until > check_claim);
+}
+
+#[test]
 fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
     let mut d = Daemon::new(
         Persisted::default(),
@@ -7413,6 +7599,287 @@ fn website_allowlist_capability_is_enforced() {
     );
     assert!(!resp.ok);
     assert_eq!(resp.error_code, Some(ErrorCode::Unsupported));
+}
+
+#[test]
+fn max_blocks_tick_and_status_wire_do_not_recompile_schedules() {
+    use deepwork_core::model::{
+        DEFAULT_WARNING_MINUTES, minute_of_week_call_count, schedule_compile_count,
+    };
+
+    let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "perf-boot".into(),
+        Capabilities::all("test"),
+    );
+    let mon_1000 = week_start + 10.0 * 3600.0;
+    let mon_0855 = week_start + 8.0 * 3600.0 + 55.0 * 60.0;
+    d.follow_zone_with(system_zone(), mon_1000);
+
+    let schedule: Vec<[u32; 2]> = (0..5)
+        .map(|day| [day * 1440 + 9 * 60, day * 1440 + 17 * 60])
+        .chain([[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]])
+        .collect();
+    for i in 0..MAX_BLOCKS {
+        let cfg = BlockConfig {
+            name: format!("Block {i}"),
+            websites: vec![format!("site{i}.example.com")],
+            schedule: schedule.clone(),
+            schedule_enabled: true,
+            lock: if i % 3 == 0 {
+                LockKind::Strict
+            } else {
+                LockKind::None
+            },
+            break_every: if i % 2 == 0 { 25 } else { 0 },
+            break_length: if i % 2 == 0 { 5 } else { 0 },
+            ..Default::default()
+        };
+        let r = d.handle(
+            Request::CreateBlock {
+                config: cfg,
+                password: None,
+            },
+            mon_1000,
+        );
+        assert!(r.ok, "{:?}", r.error);
+    }
+    assert_eq!(d.p.blocks.len(), MAX_BLOCKS);
+    assert_eq!(d.compiled_schedules.len(), MAX_BLOCKS);
+    assert_eq!(d.p.settings.warning_minutes, DEFAULT_WARNING_MINUTES);
+
+    let req = Request::Status {
+        known_config_version: Some(d.config_version),
+    };
+
+    // Active pass: tick + status_wire must perform 0 schedule compilations and 1 minute_of_week_in each.
+    let c0 = schedule_compile_count();
+    let m0 = minute_of_week_call_count();
+    let plan = d.tick(mon_1000, 1.0, 1.0);
+    assert_eq!(schedule_compile_count(), c0);
+    assert_eq!(minute_of_week_call_count(), m0 + 1);
+    assert_eq!(plan.domains.len(), MAX_BLOCKS);
+
+    let c1 = schedule_compile_count();
+    let m1 = minute_of_week_call_count();
+    let wire = d
+        .handle_read_to_wire(&req, mon_1000)
+        .expect("status handled under read lock");
+    assert!(!wire.is_empty());
+    assert_eq!(schedule_compile_count(), c1);
+    assert_eq!(minute_of_week_call_count(), m1 + 1);
+
+    // Inactive pass with advance warnings active for all 500 blocks: still 0 compilations and 1 minute_of_week_in.
+    let c2 = schedule_compile_count();
+    let m2 = minute_of_week_call_count();
+    let plan_off = d.tick(mon_0855, 1.0, 1.0);
+    assert_eq!(schedule_compile_count(), c2);
+    assert_eq!(minute_of_week_call_count(), m2 + 1);
+    assert!(plan_off.domains.is_empty());
+
+    // block_status helper also uses compiled schedules without recompiling.
+    let c3 = schedule_compile_count();
+    let bs = d.block_status(&d.p.blocks[0], mon_1000);
+    assert_eq!(schedule_compile_count(), c3);
+    assert_eq!(bs.id, d.status(mon_1000).blocks[0].id);
+    assert!(bs.active && bs.enforcing && bs.locked);
+}
+
+#[test]
+fn compiled_schedule_lifecycle_and_break_resume_warnings() {
+    use deepwork_core::model::schedule_compile_count;
+
+    let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let mon_0900 = week_start + 9.0 * 3600.0;
+    d.follow_zone_with(system_zone(), mon_0900);
+
+    let cfg = BlockConfig {
+        name: "Deep".into(),
+        websites: vec!["reddit.com".into()],
+        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
+        schedule_enabled: true,
+        lock: LockKind::None,
+        allowance_minutes: 60,
+        break_every: 25,
+        break_length: 5,
+        ..Default::default()
+    };
+    let id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: cfg.clone(),
+                password: None,
+            },
+            mon_0900,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(d.compiled_schedules.contains_key(&id));
+
+    // Start enforcing at 09:00, then take a 10-minute manual break at 09:18 so
+    // pause_until = 09:28 falls inside the 09:25-09:30 pomodoro break -> resumes at 09:30.
+    let _ = d.tick(mon_0900, 1.0, 1.0);
+    let mon_0918 = mon_0900 + 18.0 * 60.0;
+    let r = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 10,
+        },
+        mon_0918 - EXIT_COOLDOWN_SECONDS,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    let r = d.handle(
+        Request::TakeBreak {
+            id: id.clone(),
+            minutes: 10,
+        },
+        mon_0918,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    // At 09:25 (5 minutes before 09:30), a BreakEnd warning should fire with 0 recompilations.
+    let mon_0925 = mon_0900 + 25.0 * 60.0;
+    let c0 = schedule_compile_count();
+    let _ = d.tick(mon_0925, 1.0, 1.0);
+    assert_eq!(schedule_compile_count(), c0);
+    assert!(
+        d.events
+            .iter()
+            .any(|e| e.kind == "block_warning" && e.title == "Deep resumes soon"),
+        "expected break-end warning at 09:25 for 09:30 resume"
+    );
+
+    // Update schedule to 13:00-14:00: weakening an active unlocked block requires
+    // the exit cooldown first, then updates the compiled schedule immediately.
+    let updated = BlockConfig {
+        schedule: vec![[13 * 60, 14 * 60]],
+        ..cfg
+    };
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: updated.clone(),
+            password: None,
+        },
+        mon_0925 + 1.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    let update_at = mon_0925 + 1.0 + EXIT_COOLDOWN_SECONDS;
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: updated,
+                password: None,
+            },
+            update_at,
+        )
+        .ok
+    );
+    let c1 = schedule_compile_count();
+    let _ = d.tick(update_at + 1.0, 1.0, 1.0);
+    assert_eq!(schedule_compile_count(), c1);
+    assert!(!d.status(update_at + 1.0).blocks[0].active);
+    let mon_1330 = week_start + 13.5 * 3600.0;
+    assert!(d.status(mon_1330).blocks[0].active);
+
+    // Delete block: compiled schedule entry must be removed.
+    assert!(
+        d.handle(Request::DeleteBlock { id: id.clone() }, update_at + 2.0)
+            .ok
+    );
+    assert!(!d.compiled_schedules.contains_key(&id));
+}
+
+#[test]
+#[ignore = "manual benchmark: run with --release -- --ignored --nocapture"]
+fn bench_max_blocks_tick_and_status_wire() {
+    use std::time::Instant;
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "bench-boot".into(),
+        Capabilities::all("test"),
+    );
+    let week_start = T - minute_of_week_in(T, &system_zone()) * 60.0;
+    let mon_1000 = week_start + 10.0 * 3600.0;
+    d.follow_zone_with(system_zone(), mon_1000);
+    let schedule: Vec<[u32; 2]> = (0..5)
+        .map(|day| [day * 1440 + 9 * 60, day * 1440 + 17 * 60])
+        .chain([[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]])
+        .collect();
+    for i in 0..MAX_BLOCKS {
+        let cfg = BlockConfig {
+            name: format!("Block {i}"),
+            websites: vec![format!("site{i}.example.com")],
+            schedule: schedule.clone(),
+            schedule_enabled: true,
+            lock: if i % 3 == 0 {
+                LockKind::Strict
+            } else {
+                LockKind::None
+            },
+            break_every: if i % 2 == 0 { 25 } else { 0 },
+            break_length: if i % 2 == 0 { 5 } else { 0 },
+            ..Default::default()
+        };
+        let r = d.handle(
+            Request::CreateBlock {
+                config: cfg,
+                password: None,
+            },
+            T,
+        );
+        assert!(r.ok, "{:?}", r.error);
+    }
+    assert_eq!(d.p.blocks.len(), MAX_BLOCKS);
+    assert_eq!(
+        d.p.settings.warning_minutes,
+        deepwork_core::model::DEFAULT_WARNING_MINUTES
+    );
+
+    d.follow_zone_with(system_zone(), mon_1000);
+    let req = Request::Status {
+        known_config_version: Some(d.config_version),
+    };
+
+    // Warmup
+    for step in 0..5 {
+        let now = mon_1000 + step as f64;
+        let _ = d.tick(now, 1.0, 1.0);
+        let _ = d.handle_read_to_wire(&req, now);
+    }
+
+    let iters = 200u32;
+    let t0 = Instant::now();
+    for step in 0..iters {
+        let now = mon_1000 + 10.0 + step as f64;
+        let _ = std::hint::black_box(d.tick(now, 1.0, 1.0));
+    }
+    let tick_elapsed = t0.elapsed();
+
+    let t1 = Instant::now();
+    for step in 0..iters {
+        let now = mon_1000 + 10.0 + step as f64;
+        let _ = std::hint::black_box(d.handle_read_to_wire(&req, now));
+    }
+    let status_elapsed = t1.elapsed();
+
+    println!(
+        "BENCH MAX_BLOCKS={MAX_BLOCKS} iters={iters}: tick={:.3} ms/op ({:.1} us/op), status_wire={:.3} ms/op ({:.1} us/op)",
+        tick_elapsed.as_secs_f64() * 1000.0 / iters as f64,
+        tick_elapsed.as_secs_f64() * 1_000_000.0 / iters as f64,
+        status_elapsed.as_secs_f64() * 1000.0 / iters as f64,
+        status_elapsed.as_secs_f64() * 1_000_000.0 / iters as f64,
+    );
 }
 
 #[test]
