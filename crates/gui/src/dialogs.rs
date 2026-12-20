@@ -1023,7 +1023,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     let shown = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::Char)
-        .selectable(false)
+        .selectable(true)
         .xalign(0.0)
         .css_classes(["challenge"])
         .build();
@@ -1055,7 +1055,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
         .css_classes(["muted-text", "numeric", "caption"])
         .build();
     content.append(&progress);
-    set_described_by(&entry, &[&instruction, &progress]);
+    set_described_by(&entry, &[&instruction, &shown, &progress]);
     let go = big_button("Unlock", "destructive-action");
     go.set_sensitive(false);
     content.append(&go);
