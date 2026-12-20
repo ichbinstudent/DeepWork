@@ -1,12 +1,16 @@
 //! What the tray shows, independent of how the OS displays it: the icon,
 //! tooltip, countdown and menu for a status.
 
-use deepwork_core::client::{ClientError, OfflineKind};
+use deepwork_core::client::ClientError;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
 use gtk::{gio, glib};
 
+use crate::block_actions::{
+    BreakAction, OfflineCategory, StopAction, UnlockActionState, break_action,
+    classify_offline_error, stop_action,
+};
 use crate::platform::Action;
 
 /// The tray icons, one per state (`resources/tray/deepwork-<name>-symbolic.svg`).
@@ -171,71 +175,63 @@ fn format_accessible_desc(headline: &str, countdown: &str) -> String {
 
 // ----------------------------------------------------------------------------- state -> look/menu
 
-/// The tray's look and menu for a status. `show_timer` is the "show timer"
-/// menu toggle, where the tray can show text next to the icon (`None`: it
-/// can't, and the countdown goes in [`Look::label`] for the tooltip).
-pub fn compute(
-    status: Option<&Status>,
-    error: Option<&ClientError>,
-    now: f64,
-    show_timer: Option<bool>,
-) -> (Look, Vec<Item>) {
-    let mut items = vec![];
-    let Some(s) = status else {
-        let (tooltip, menu_info, accessible_headline) = match error {
-            None | Some(ClientError::ServiceNotRunning) => (
-                "The DeepWork service isn't running",
-                "Service isn't running",
-                "Offline, the DeepWork service isn't running",
-            ),
-            Some(e) if e.offline_kind() == OfflineKind::PermissionDenied => (
-                "Access to the DeepWork service was denied",
-                "Access denied",
-                "Offline, access to the DeepWork service was denied",
-            ),
-            Some(e) if e.offline_kind() == OfflineKind::PipeSpoofed => (
-                "Security warning: unexpected DeepWork service",
-                "Security warning: unexpected service",
-                "Offline, another program is posing as the DeepWork service",
-            ),
-            Some(ClientError::Protocol(_)) => (
-                "Invalid response from the DeepWork service",
-                "Service protocol error",
-                "Offline, invalid response from the DeepWork service",
-            ),
-            Some(ClientError::Unavailable(_)) | Some(ClientError::Refused { .. }) => (
-                "Can't reach the DeepWork service",
-                "Service unavailable",
-                "Offline, can't reach the DeepWork service",
-            ),
-            Some(ClientError::PermissionDenied) | Some(ClientError::SpoofedService) => {
-                unreachable!()
-            }
-        };
-        let look = Look {
-            icon: "offline",
-            title: "DeepWork".into(),
-            label: String::new(),
-            tooltip: tooltip.into(),
-            accessible_desc: format_accessible_desc(accessible_headline, ""),
-        };
-        items.push(Item::info(menu_info));
-        items.push(Item::separator());
-        items.push(Item::new("Open DeepWork", Action::Open(None)));
-        items.push(Item::new("Quit", Action::Quit));
-        return (look, items);
+fn offline_tray(error: Option<&ClientError>) -> (Look, Vec<Item>) {
+    let (tooltip, menu_info, accessible_headline) = match classify_offline_error(error) {
+        OfflineCategory::ServiceNotRunning => (
+            "The DeepWork service isn't running",
+            "Service isn't running",
+            "Offline, the DeepWork service isn't running",
+        ),
+        OfflineCategory::PermissionDenied => (
+            "Access to the DeepWork service was denied",
+            "Access denied",
+            "Offline, access to the DeepWork service was denied",
+        ),
+        OfflineCategory::PipeSpoofed => (
+            "Security warning: unexpected DeepWork service",
+            "Security warning: unexpected service",
+            "Offline, another program is posing as the DeepWork service",
+        ),
+        OfflineCategory::Protocol(_) => (
+            "Invalid response from the DeepWork service",
+            "Service protocol error",
+            "Offline, invalid response from the DeepWork service",
+        ),
+        OfflineCategory::Unavailable(_) => (
+            "Can't reach the DeepWork service",
+            "Service unavailable",
+            "Offline, can't reach the DeepWork service",
+        ),
     };
+    let look = Look {
+        icon: "offline",
+        title: "DeepWork".into(),
+        label: String::new(),
+        tooltip: tooltip.into(),
+        accessible_desc: format_accessible_desc(accessible_headline, ""),
+    };
+    let items = vec![
+        Item::info(menu_info),
+        Item::separator(),
+        Item::new("Open DeepWork", Action::Open(None)),
+        Item::new("Quit", Action::Quit),
+    ];
+    (look, items)
+}
 
-    let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
-    let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
-    let frozen = s.frozen_until > now;
+fn global_status_look(
+    s: &Status,
+    active: &[&BlockStatus],
+    now: f64,
+    frozen: bool,
+) -> (&'static str, String, String) {
     let enforcing = active.iter().any(|b| b.enforcing);
     let end = active
         .iter()
         .filter_map(|b| b.window_end)
         .fold(0.0, f64::max);
 
-    let (icon, headline, label) = if frozen {
+    if frozen {
         (
             "frozen",
             format!("Frozen until {}", format_time(s.frozen_until)),
@@ -270,111 +266,138 @@ pub fn compute(
         )
     } else {
         ("idle", "Not blocking anything".to_string(), String::new())
+    }
+}
+
+fn active_block_submenu(b: &BlockStatus, now: f64) -> Item {
+    let suffix = if needs_confirmation(b) { "…" } else { "" };
+    let mut sub = vec![
+        Item::new(
+            format!("Add 15 minutes{suffix}"),
+            Action::AddTime(b.id.clone(), 15),
+        ),
+        Item::new(
+            format!("Add 1 hour{suffix}"),
+            Action::AddTime(b.id.clone(), 60),
+        ),
+    ];
+    match break_action(b, now) {
+        BreakAction::EndBreak => {
+            sub.push(Item::new("End break", Action::EndBreak(b.id.clone())));
+        }
+        BreakAction::Cooldown { remaining_secs } => {
+            sub.push(Item::info(format!(
+                "Break cooldown ({} left)",
+                format_duration(remaining_secs)
+            )));
+        }
+        BreakAction::Available {
+            allowance_left_secs,
+        } => {
+            sub.push(Item::new(
+                format!(
+                    "Take a break… ({} left today)",
+                    format_duration(allowance_left_secs)
+                ),
+                Action::Break(b.id.clone()),
+            ));
+        }
+        BreakAction::None => {}
+    }
+    sub.push(Item::separator());
+    match stop_action(b, now) {
+        StopAction::UndoGrace => {
+            sub.push(Item::new("Undo start", Action::Stop(b.id.clone())));
+        }
+        StopAction::Stop => {
+            sub.push(Item::new("Stop…", Action::Stop(b.id.clone())));
+        }
+        StopAction::Unlock(state) => {
+            let unlock_label = match state {
+                UnlockActionState::CooldownClaim => "Confirm unlock…",
+                UnlockActionState::CooldownPending => "Cooldown pending…",
+                UnlockActionState::Ready => "Unlock…",
+            };
+            sub.push(Item::new(unlock_label, Action::Unlock(b.id.clone())));
+        }
+        StopAction::LockedUntilEnd { until_restart } => {
+            sub.push(Item::info(if until_restart {
+                "Locked until restart"
+            } else {
+                "Locked until it ends"
+            }));
+        }
+    }
+    let state = if b.on_break {
+        "on a break".to_string()
+    } else {
+        block_left(b, now)
+    };
+    let label = format_locked_block_label(
+        format!("{} — {state}", b.config.name),
+        b.session_locked.then(|| "Locked".to_string()),
+    );
+    Item::submenu(label, sub).with_icon(b.session_locked.then_some(LOCK_ICON))
+}
+
+fn idle_preset_menu(idle: &[&BlockStatus]) -> Item {
+    let blocks = idle
+        .iter()
+        .map(|b| {
+            let suffix = if needs_confirmation(b) { "…" } else { "" };
+            let mut durations: Vec<Item> = [
+                (25, "25 minutes"),
+                (60, "1 hour"),
+                (120, "2 hours"),
+                (240, "4 hours"),
+            ]
+            .iter()
+            .map(|(m, l)| Item::new(format!("{l}{suffix}"), Action::Start(b.id.clone(), *m)))
+            .collect();
+            durations.push(Item::new(
+                "Other duration…",
+                Action::StartCustom(b.id.clone()),
+            ));
+            let label = format_locked_block_label(
+                b.config.name.clone(),
+                (b.config.lock != LockKind::None)
+                    .then(|| format!("Lock: {}", b.config.lock.label())),
+            );
+            Item::submenu(label, durations)
+                .with_icon((b.config.lock != LockKind::None).then_some(LOCK_ICON))
+        })
+        .collect();
+    Item::submenu("Start a block", blocks)
+}
+
+/// The tray's look and menu for a status. `show_timer` is the "show timer"
+/// menu toggle, where the tray can show text next to the icon (`None`: it
+/// can't, and the countdown goes in [`Look::label`] for the tooltip).
+pub fn compute(
+    status: Option<&Status>,
+    error: Option<&ClientError>,
+    now: f64,
+    show_timer: Option<bool>,
+) -> (Look, Vec<Item>) {
+    let Some(s) = status else {
+        return offline_tray(error);
     };
 
-    items.push(Item::info(headline.clone()));
+    let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
+    let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
+    let frozen = s.frozen_until > now;
+
+    let (icon, headline, label) = global_status_look(s, &active, now, frozen);
+    let mut items = vec![Item::info(headline.clone())];
 
     if !active.is_empty() {
         items.push(Item::separator());
-        for b in &active {
-            let suffix = if needs_confirmation(b) { "…" } else { "" };
-            let mut sub = vec![
-                Item::new(
-                    format!("Add 15 minutes{suffix}"),
-                    Action::AddTime(b.id.clone(), 15),
-                ),
-                Item::new(
-                    format!("Add 1 hour{suffix}"),
-                    Action::AddTime(b.id.clone(), 60),
-                ),
-            ];
-            if b.paused {
-                sub.push(Item::new("End break", Action::EndBreak(b.id.clone())));
-            } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
-                if b.break_cooldown_until > now {
-                    sub.push(Item::info(format!(
-                        "Break cooldown ({} left)",
-                        format_duration(b.break_cooldown_until - now)
-                    )));
-                } else {
-                    sub.push(Item::new(
-                        format!(
-                            "Take a break… ({} left today)",
-                            format_duration(b.allowance_left)
-                        ),
-                        Action::Break(b.id.clone()),
-                    ));
-                }
-            }
-            sub.push(Item::separator());
-            if b.undo_grace_until > now {
-                sub.push(Item::new("Undo start", Action::Stop(b.id.clone())));
-            } else if !b.session_locked {
-                sub.push(Item::new("Stop…", Action::Stop(b.id.clone())));
-            } else if matches!(
-                b.config.lock,
-                LockKind::Random | LockKind::Password | LockKind::Cooldown
-            ) {
-                let unlock_label = if b.config.lock == LockKind::Cooldown {
-                    if b.cooldown_claim_until > now {
-                        "Confirm unlock…"
-                    } else if b.cooldown_unlock_at > now {
-                        "Cooldown pending…"
-                    } else {
-                        "Unlock…"
-                    }
-                } else {
-                    "Unlock…"
-                };
-                sub.push(Item::new(unlock_label, Action::Unlock(b.id.clone())));
-            } else {
-                sub.push(Item::info(match b.config.lock {
-                    LockKind::Restart => "Locked until restart",
-                    _ => "Locked until it ends",
-                }));
-            }
-            let state = if b.on_break {
-                "on a break".to_string()
-            } else {
-                block_left(b, now)
-            };
-            let label = format_locked_block_label(
-                format!("{} — {state}", b.config.name),
-                b.session_locked.then(|| "Locked".to_string()),
-            );
-            items.push(Item::submenu(label, sub).with_icon(b.session_locked.then_some(LOCK_ICON)));
-        }
+        items.extend(active.iter().map(|b| active_block_submenu(b, now)));
     }
 
     let mut actions = vec![];
     if !idle.is_empty() {
-        let blocks = idle
-            .iter()
-            .map(|b| {
-                let suffix = if needs_confirmation(b) { "…" } else { "" };
-                let mut durations: Vec<Item> = [
-                    (25, "25 minutes"),
-                    (60, "1 hour"),
-                    (120, "2 hours"),
-                    (240, "4 hours"),
-                ]
-                .iter()
-                .map(|(m, l)| Item::new(format!("{l}{suffix}"), Action::Start(b.id.clone(), *m)))
-                .collect();
-                durations.push(Item::new(
-                    "Other duration…",
-                    Action::StartCustom(b.id.clone()),
-                ));
-                let label = format_locked_block_label(
-                    b.config.name.clone(),
-                    (b.config.lock != LockKind::None)
-                        .then(|| format!("Lock: {}", b.config.lock.label())),
-                );
-                Item::submenu(label, durations)
-                    .with_icon((b.config.lock != LockKind::None).then_some(LOCK_ICON))
-            })
-            .collect();
-        actions.push(Item::submenu("Start a block", blocks));
+        actions.push(idle_preset_menu(&idle));
     } else if s.blocks.is_empty() {
         actions.push(Item::new("Create a block…", Action::Open(Some("blocks"))));
     }

@@ -5,12 +5,13 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::format_time;
-use deepwork_core::model::{AppMode, BlockConfig, COLORS, LockKind, WebsiteMode};
+use deepwork_core::model::{AppMode, BlockConfig, COLORS, WebsiteMode};
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use gtk::{gio, glib};
 
 use crate::a11y;
 use crate::apps::{self, AppEntry};
+use crate::block_actions::is_unlockable_lock;
 use crate::dialogs;
 use crate::util::{FormError, FormStatus, dot, has_focus_within, icon_button};
 use crate::window::{Ctx, EditorReturnTarget};
@@ -379,13 +380,7 @@ fn open_inner(
         _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);
-    if let Some(b) = existing.filter(|b| {
-        b.settings_locked
-            && matches!(
-                b.config.lock,
-                LockKind::Random | LockKind::Password | LockKind::Cooldown
-            )
-    }) {
+    if let Some(b) = existing.filter(|b| b.settings_locked && is_unlockable_lock(b.config.lock)) {
         banner.set_button_label(Some("Unlock…"));
         let (ctx, b, ed_unlock) = (ctx.clone(), b.clone(), ed.clone());
         banner.connect_button_clicked(move |_| {

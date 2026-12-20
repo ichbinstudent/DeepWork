@@ -10,6 +10,7 @@ use deepwork_core::{format_clock, format_duration, format_time, model::today_key
 
 use super::BlockListTracker;
 use crate::a11y;
+use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
 use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
@@ -98,6 +99,7 @@ pub(crate) fn format_focus_subtitle(what_text: &str, until: &str, ui_suffix: &st
 }
 
 fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
+    let now = deepwork_core::now();
     let title = gtk::Label::builder()
         .label(&b.config.name)
         .xalign(0.0)
@@ -106,7 +108,7 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
         .css_classes(["title"])
         .build();
     let subtitle = gtk::Label::builder()
-        .label(live_line(b, deepwork_core::now()))
+        .label(live_line(b, now))
         .xalign(0.0)
         .wrap(true)
         .css_classes(["subtitle", "muted-text", "caption"])
@@ -137,45 +139,8 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     let (text, class) = badge(b);
     actions.append(&pill(text, class));
 
-    if b.paused {
-        let btn = text_button_labeled(
-            "End Break",
-            &["flat"],
-            &format!("End break for {}", b.config.name),
-        );
-        set_control_name(&btn, "break");
-        let (ctx, id) = (ctx.clone(), b.id.clone());
-        btn.connect_clicked(move |b| {
-            let focus_guard = AsyncFocusGuard::capture(b);
-            b.set_sensitive(false);
-            let (b, id) = (b.clone(), id.clone());
-            ctx.act(
-                move |c| c.end_break(&id),
-                move |_| {
-                    b.set_sensitive(true);
-                    focus_guard.restore();
-                },
-            );
-        });
-        actions.append(&btn);
-    } else if b.config.allowance_minutes > 0 && b.allowance_left >= 60.0 {
-        let now = deepwork_core::now();
-        let cooldown = (b.break_cooldown_until - now).max(0.0);
-        let (tooltip, accessible) = if cooldown > 0.0 {
-            (
-                format!("Break cooldown ({} left)", format_duration(cooldown)),
-                format!("Break cooldown for {}", b.config.name),
-            )
-        } else {
-            (
-                format!(
-                    "Take a break ({} left today)",
-                    format_duration(b.allowance_left)
-                ),
-                format!("Take a break from {}", b.config.name),
-            )
-        };
-        let btn = icon_button_labeled("dw-coffee-symbolic", &tooltip, &accessible);
+    let take_break_button = |tooltip: &str, accessible: &str| {
+        let btn = icon_button_labeled("dw-coffee-symbolic", tooltip, accessible);
         set_control_name(&btn, "break");
         let (ctx, id) = (ctx.clone(), b.id.clone());
         btn.connect_clicked(move |_| {
@@ -183,7 +148,49 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
                 dialogs::take_break(&ctx, &b);
             }
         });
-        actions.append(&btn);
+        btn
+    };
+    match break_action(b, now) {
+        BreakAction::EndBreak => {
+            let btn = text_button_labeled(
+                "End Break",
+                &["flat"],
+                &format!("End break for {}", b.config.name),
+            );
+            set_control_name(&btn, "break");
+            let (ctx, id) = (ctx.clone(), b.id.clone());
+            btn.connect_clicked(move |b| {
+                let focus_guard = AsyncFocusGuard::capture(b);
+                b.set_sensitive(false);
+                let (b, id) = (b.clone(), id.clone());
+                ctx.act(
+                    move |c| c.end_break(&id),
+                    move |_| {
+                        b.set_sensitive(true);
+                        focus_guard.restore();
+                    },
+                );
+            });
+            actions.append(&btn);
+        }
+        BreakAction::Cooldown { remaining_secs } => {
+            actions.append(&take_break_button(
+                &format!("Break cooldown ({} left)", format_duration(remaining_secs)),
+                &format!("Break cooldown for {}", b.config.name),
+            ));
+        }
+        BreakAction::Available {
+            allowance_left_secs,
+        } => {
+            actions.append(&take_break_button(
+                &format!(
+                    "Take a break ({} left today)",
+                    format_duration(allowance_left_secs)
+                ),
+                &format!("Take a break from {}", b.config.name),
+            ));
+        }
+        BreakAction::None => {}
     }
 
     let more = icon_button_labeled(
@@ -202,15 +209,30 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
     }
     actions.append(&more);
 
-    let now = deepwork_core::now();
-    let in_grace = b.undo_grace_until > now;
-    if b.session_locked && !in_grace {
-        let unlockable = matches!(
-            b.config.lock,
-            LockKind::Random | LockKind::Password | LockKind::Cooldown
-        );
-        let claimable = b.config.lock == LockKind::Cooldown && b.cooldown_claim_until > now;
-        if unlockable && claimable {
+    let unlock_icon_button = |tooltip: &str, label: &str| {
+        let btn = icon_button_labeled("changes-prevent-symbolic", tooltip, label);
+        set_control_name(&btn, "unlock");
+        let (ctx, id) = (ctx.clone(), b.id.clone());
+        btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::unlock(&ctx, &b);
+            }
+        });
+        btn
+    };
+    let stop_button = |label: &str, accessible: &str| {
+        let stop = text_button_labeled(label, &["flat", "error"], accessible);
+        set_control_name(&stop, "stop");
+        let (ctx, id) = (ctx.clone(), b.id.clone());
+        stop.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::confirm_stop(&ctx, &b);
+            }
+        });
+        stop
+    };
+    match stop_action(b, now) {
+        StopAction::Unlock(UnlockActionState::CooldownClaim) => {
             let btn = text_button_labeled(
                 "Confirm Unlock",
                 &["flat", "error"],
@@ -224,44 +246,31 @@ fn active_row(ctx: &Rc<Ctx>, b: &BlockStatus) -> (gtk::ListBoxRow, gtk::Label, B
                 }
             });
             actions.append(&btn);
-        } else {
-            let label = if unlockable {
-                format!("Unlock {}", b.config.name)
-            } else {
-                format!("{} is locked", b.config.name)
-            };
-            let tooltip = if b.config.lock == LockKind::Cooldown && b.cooldown_unlock_at > now {
-                "Cooldown pending"
-            } else if unlockable {
-                "Unlock"
-            } else {
-                "Locked"
-            };
-            let btn = icon_button_labeled("changes-prevent-symbolic", tooltip, &label);
-            set_control_name(&btn, "unlock");
-            let (ctx, id) = (ctx.clone(), b.id.clone());
-            btn.connect_clicked(move |_| {
-                if let Some(b) = ctx.store.block(&id) {
-                    dialogs::unlock(&ctx, &b);
-                }
-            });
-            actions.append(&btn);
         }
-    } else {
-        let (label, accessible) = if in_grace {
-            ("Undo", format!("Undo {}", b.config.name))
-        } else {
-            ("Stop", format!("Stop {}", b.config.name))
-        };
-        let stop = text_button_labeled(label, &["flat", "error"], &accessible);
-        set_control_name(&stop, "stop");
-        let (ctx, id) = (ctx.clone(), b.id.clone());
-        stop.connect_clicked(move |_| {
-            if let Some(b) = ctx.store.block(&id) {
-                dialogs::confirm_stop(&ctx, &b);
-            }
-        });
-        actions.append(&stop);
+        StopAction::Unlock(UnlockActionState::CooldownPending) => {
+            actions.append(&unlock_icon_button(
+                "Cooldown pending",
+                &format!("Unlock {}", b.config.name),
+            ));
+        }
+        StopAction::Unlock(UnlockActionState::Ready) => {
+            actions.append(&unlock_icon_button(
+                "Unlock",
+                &format!("Unlock {}", b.config.name),
+            ));
+        }
+        StopAction::LockedUntilEnd { .. } => {
+            actions.append(&unlock_icon_button(
+                "Locked",
+                &format!("{} is locked", b.config.name),
+            ));
+        }
+        StopAction::UndoGrace => {
+            actions.append(&stop_button("Undo", &format!("Undo {}", b.config.name)));
+        }
+        StopAction::Stop => {
+            actions.append(&stop_button("Stop", &format!("Stop {}", b.config.name)));
+        }
     }
 
     let outer = adw::WrapBox::builder()
@@ -421,23 +430,34 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         id: String,
         active: bool,
         session_locked: bool,
-        in_undo_grace: bool,
-        cooldown_phase: u8,
         on_break: bool,
-        paused: bool,
-        can_break: bool,
-        on_cooldown: bool,
         protected: bool,
+        break_action: std::mem::Discriminant<BreakAction>,
+        stop_action: StopAction,
     }
-    let cooldown_phase = |b: &BlockStatus, now: f64| -> u8 {
-        if b.cooldown_claim_until > now {
-            2
-        } else if b.cooldown_unlock_at > now {
-            1
-        } else {
-            0
+    impl DashboardBlockKey {
+        fn from_block(b: &BlockStatus, now: f64) -> Self {
+            Self {
+                id: b.id.clone(),
+                active: b.active,
+                session_locked: b.session_locked,
+                on_break: b.on_break,
+                protected: b.protected,
+                break_action: std::mem::discriminant(&break_action(b, now)),
+                stop_action: stop_action(b, now),
+            }
         }
-    };
+
+        fn matches(&self, b: &BlockStatus, now: f64) -> bool {
+            self.id == b.id
+                && self.active == b.active
+                && self.session_locked == b.session_locked
+                && self.on_break == b.on_break
+                && self.protected == b.protected
+                && self.break_action == std::mem::discriminant(&break_action(b, now))
+                && self.stop_action == stop_action(b, now)
+        }
+    }
     #[derive(Default)]
     struct EnforcingCountsCache {
         valid: bool,
@@ -467,30 +487,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             // Rebuild lists only when something structural changed.
             let changed = tracker.borrow_mut().changed(
                 &s,
-                |k, b| {
-                    k.id == b.id
-                        && k.active == b.active
-                        && k.session_locked == b.session_locked
-                        && k.in_undo_grace == (b.undo_grace_until > now)
-                        && k.cooldown_phase == cooldown_phase(b, now)
-                        && k.on_break == b.on_break
-                        && k.paused == b.paused
-                        && k.can_break == (b.allowance_left >= 60.0)
-                        && k.on_cooldown == (b.break_cooldown_until > now)
-                        && k.protected == b.protected
-                },
-                |b| DashboardBlockKey {
-                    id: b.id.clone(),
-                    active: b.active,
-                    session_locked: b.session_locked,
-                    in_undo_grace: b.undo_grace_until > now,
-                    cooldown_phase: cooldown_phase(b, now),
-                    on_break: b.on_break,
-                    paused: b.paused,
-                    can_break: b.allowance_left >= 60.0,
-                    on_cooldown: b.break_cooldown_until > now,
-                    protected: b.protected,
-                },
+                |k, b| k.matches(b, now),
+                |b| DashboardBlockKey::from_block(b, now),
             );
             if changed {
                 let running_fallbacks: [&gtk::Widget; 3] = [
