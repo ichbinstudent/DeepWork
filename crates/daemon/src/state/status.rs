@@ -103,8 +103,9 @@ impl Daemon {
         StatusWire {
             version: deepwork_core::VERSION,
             now,
-            frozen_until: if self.p.frozen_until > now {
-                self.p.frozen_until
+            frozen_until: self.effective_frozen_until_at(now, mow),
+            freeze_skip_until: if self.p.freeze_skip_until > now {
+                self.p.freeze_skip_until
             } else {
                 0.0
             },
@@ -187,11 +188,17 @@ pub(super) struct BlockStatusWire<'a> {
     exit_cooldown_action: Option<ExitCooldownAction>,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Serialize)]
 pub(super) struct StatusWire<'a> {
     version: &'static str,
     now: f64,
     frozen_until: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    freeze_skip_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
     settings: &'a Settings,
     net: &'a NetStatus,
@@ -280,6 +287,7 @@ impl From<StatusWire<'_>> for Status {
             version,
             now,
             frozen_until,
+            freeze_skip_until,
             blocks,
             settings,
             net,
@@ -294,6 +302,7 @@ impl From<StatusWire<'_>> for Status {
             version: version.into(),
             now,
             frozen_until,
+            freeze_skip_until,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             settings: settings.clone(),
             net: net.clone(),

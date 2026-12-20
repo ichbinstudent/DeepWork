@@ -115,7 +115,7 @@ impl Daemon {
                     ),
                 ));
             }
-            if self.p.frozen_until > now {
+            if self.is_frozen(now) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     "Configuration can't be replaced during a freeze.",
@@ -373,6 +373,12 @@ impl Daemon {
             .iter()
             .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
             .collect();
+        self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
+        self.sent_warnings
+            .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
+        if !self.p.settings.freeze_schedule_enabled || self.p.settings.freeze_schedule.is_empty() {
+            self.p.freeze_skip_until = 0.0;
+        }
         if mode == ImportMode::Replace {
             self.challenges.clear();
             self.p.guesses.clear();

@@ -391,6 +391,12 @@ fn active_lock_reason(persisted: &state::Persisted, now: f64, boot_id: &str) -> 
     if persisted.frozen_until > now {
         return Some("a freeze is active".into());
     }
+    if persisted.settings.freeze_schedule_enabled
+        && now >= persisted.freeze_skip_until
+        && deepwork_core::model::schedule_window(&persisted.settings.freeze_schedule, now).is_some()
+    {
+        return Some("a freeze is active".into());
+    }
     if let Some(b) = persisted.blocks.iter().find(|b| b.locked(now, boot_id)) {
         return Some(format!("block “{}” is locked", b.config.name));
     }

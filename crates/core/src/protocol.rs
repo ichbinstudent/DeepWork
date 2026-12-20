@@ -149,6 +149,7 @@ pub enum Request {
     Freeze {
         minutes: u32,
     },
+    SkipNextFreeze,
     SetSettings {
         settings: Settings,
     },
@@ -279,11 +280,17 @@ pub struct BlockStatus {
     pub exit_cooldown_action: Option<ExitCooldownAction>,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub version: String,
     pub now: f64,
     pub frozen_until: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub freeze_skip_until: f64,
     pub blocks: Vec<BlockStatus>,
     #[serde(default)]
     pub settings: Settings,

@@ -600,7 +600,17 @@ impl Daemon {
     }
 
     pub(super) fn check_settings_change(&self, settings: &Settings, now: f64) -> R<()> {
+        if !self.caps.freeze
+            && (settings.freeze_schedule_enabled
+                || settings.freeze_schedule != self.p.settings.freeze_schedule)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
+        }
         let boot = &self.boot_id;
+        let frozen = self.is_frozen(now);
         let reasons = settings_weakening(&self.p.settings, settings);
         if !reasons.is_empty() {
             if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, boot)) {
@@ -623,10 +633,20 @@ impl Daemon {
                     ),
                 ));
             }
-            if self.p.frozen_until > now {
+            if frozen {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     "Settings can't be relaxed during a freeze",
+                ));
+            }
+        }
+        if frozen {
+            let freeze_reasons =
+                deepwork_core::model::freeze_schedule_weakening(&self.p.settings, settings);
+            if !freeze_reasons.is_empty() {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("You can't {} during a freeze.", join_human(&freeze_reasons)),
                 ));
             }
         }
@@ -636,7 +656,21 @@ impl Daemon {
     pub(super) fn set_settings(&mut self, settings: Settings, now: f64) -> R<()> {
         let settings = validate_settings(settings).map_err(|e| e.0)?;
         self.check_settings_change(&settings, now)?;
+        let schedule_changed = settings.freeze_schedule != self.p.settings.freeze_schedule
+            || settings.freeze_schedule_enabled != self.p.settings.freeze_schedule_enabled;
         self.p.settings = settings;
+        if schedule_changed {
+            self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
+            self.sent_warnings
+                .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
+            if (!self.p.settings.freeze_schedule_enabled
+                || self.p.settings.freeze_schedule.is_empty())
+                && self.p.freeze_skip_until != 0.0
+            {
+                self.p.freeze_skip_until = 0.0;
+                self.runtime_dirty = true;
+            }
+        }
         self.bump_config_version();
         self.config_dirty = true;
         self.plan_dirty = true;
@@ -663,5 +697,46 @@ impl Daemon {
             "Your computer will stay locked until the timer ends.".into(),
         );
         Ok(())
+    }
+
+    pub(super) fn skip_next_freeze(&mut self, now: f64) -> R<f64> {
+        if !self.caps.freeze {
+            return Err(RequestError::new(
+                ErrorCode::Unsupported,
+                format!("Freeze isn't available on {} yet", self.caps.os),
+            ));
+        }
+        if self.is_frozen(now) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Can't skip a freeze that is already active",
+            ));
+        }
+        if !self.p.settings.freeze_schedule_enabled || self.compiled_freeze_schedule.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "No scheduled freeze is enabled",
+            ));
+        }
+        if self.p.freeze_skip_until > now {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "The next scheduled freeze is already skipped",
+            ));
+        }
+        let zone = deepwork_core::model::current_zone();
+        let mow = deepwork_core::model::minute_of_week_in(now, &zone);
+        let Some((_, end)) = self.next_scheduled_freeze_window(now, &zone, mow) else {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "No upcoming scheduled freeze found",
+            ));
+        };
+        self.p.freeze_skip_until = end;
+        self.sent_warnings
+            .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(end)
     }
 }

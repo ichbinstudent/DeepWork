@@ -44,8 +44,12 @@ impl Daemon {
         for b in &self.p.blocks {
             windows.push(self.block_window_at(b, now, mow));
         }
+        if self.p.freeze_skip_until != 0.0 && self.p.freeze_skip_until <= now {
+            self.p.freeze_skip_until = 0.0;
+            self.runtime_dirty = true;
+        }
         self.advance_blocks(now, &windows);
-        let plan = self.build_plan(now, &windows);
+        let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
         self.update_stats(now, mono_dt, plan.frozen);
