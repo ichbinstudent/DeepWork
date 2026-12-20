@@ -898,9 +898,13 @@ fn import_sites(ed: &Rc<Editor>) {
 }
 
 pub(super) fn render_apps(ed: &Rc<Editor>) {
-    let (list, mode) = {
+    let (list, mode, can_add) = {
         let draft = ed.draft.borrow();
-        (draft.config.apps.clone(), draft.config.app_mode)
+        (
+            draft.config.apps.clone(),
+            draft.config.app_mode,
+            draft.can_add_apps(),
+        )
     };
     let caps = ed.ctx.store.capabilities();
     let (title, description, add) = match mode {
@@ -942,9 +946,8 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
         ed.apps_group.set_description(Some(&description));
     }
     ed.add_app.set_title(add);
-    ed.add_app.set_sensitive(ed.draft.borrow().can_add_apps());
-    ed.choose_app
-        .set_sensitive(ed.draft.borrow().can_add_apps());
+    ed.add_app.set_sensitive(can_add);
+    ed.choose_app.set_sensitive(can_add);
     ed.apps_group.set_title(&if list.is_empty() {
         title.to_string()
     } else {
@@ -1052,7 +1055,8 @@ pub(super) fn commit_pending_app(ed: &Rc<Editor>) -> bool {
             text
         }
     };
-    match ed.draft.borrow_mut().add_apps(&[text]) {
+    let res = ed.draft.borrow_mut().add_apps(&[text]);
+    match res {
         Ok(()) => {
             ed.add_app.set_text("");
             ed.app_error.clear();
@@ -1087,7 +1091,8 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 WebsiteMode::Block
             };
             let mut pending = ed.add_site.text().to_string();
-            if ed.draft.borrow_mut().set_website_mode(mode, &mut pending) {
+            let changed = ed.draft.borrow_mut().set_website_mode(mode, &mut pending);
+            if changed {
                 ed.add_site.set_text(&pending);
                 ed.site_error.clear();
                 ed.sites_limit.set(PAGE_SIZE);
@@ -1195,7 +1200,8 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 AppMode::Block
             };
             let mut pending = ed.add_app.text().to_string();
-            if ed.draft.borrow_mut().set_app_mode(mode, &mut pending) {
+            let changed = ed.draft.borrow_mut().set_app_mode(mode, &mut pending);
+            if changed {
                 ed.add_app.set_text(&pending);
                 ed.app_error.clear();
                 render_apps(&ed);
@@ -1360,7 +1366,8 @@ pub(super) fn commit_pending_window_title(ed: &Rc<Editor>) -> bool {
     if text.is_empty() {
         return true;
     }
-    match ed.draft.borrow_mut().add_window_title(&text) {
+    let res = ed.draft.borrow_mut().add_window_title(&text);
+    match res {
         Ok(()) => {
             ed.add_window_title.set_text("");
             ed.window_title_error.clear();

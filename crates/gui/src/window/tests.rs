@@ -1583,15 +1583,20 @@ fn editor_mode_switches_stash_pending_inputs_and_clear_errors() {
         app_switch.set_active(true);
         assert_eq!(add_app.text(), "");
 
-        add_app.set_text("not-a-valid-allow-path");
+        // `cmd:abc` is invalid in Allow mode on every platform (< 6 chars after `cmd:`, and
+        // not a canonical executable path on Linux).
+        add_app.set_text("cmd:abc");
         add_app.emit_by_name::<()>("apply", &[]);
-        if cfg!(target_os = "linux") {
-            assert!(add_app.has_css_class("error"));
-        }
+        assert!(add_app.has_css_class("error"));
 
         app_switch.set_active(false);
         assert_eq!(add_app.text(), "steam");
         assert!(!add_app.has_css_class("error"));
+
+        // Applying a valid app commits it cleanly without a re-entrant RefCell borrow panic.
+        add_app.emit_by_name::<()>("apply", &[]);
+        assert_eq!(add_app.text(), "");
+        assert!(find_row_by_key(root, "steam").is_some());
 
         ctx.blocks_nav.pop();
     });
