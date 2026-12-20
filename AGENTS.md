@@ -178,6 +178,7 @@ rpmlint dist/*.rpm
 - Keep `.github/workflows/release.yml` concurrency set to `cancel-in-progress: false` so an in-flight tag release is never cancelled mid-publish.
 - Keep full release optimization settings in `.github/workflows/release.yml` (do not copy CI's `CARGO_PROFILE_RELEASE_LTO: "off"` / `CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"` overrides).
 - Keep workflow-level `permissions: { contents: read }` and scope write permissions only to the specific job that requires them.
+- Set `persist-credentials: false` on `actions/checkout` steps unless a job explicitly pushes to Git.
 
 ## Windows End-to-End Tests
 
