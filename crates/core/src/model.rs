@@ -991,13 +991,13 @@ pub fn weakening_reasons(
             reasons.push("shrink the schedule");
         }
     }
-    if new.lock != old.lock {
+    if new.lock != old.lock && old.lock != LockKind::None {
         reasons.push("change the lock type");
     }
-    if new.random_length < old.random_length {
+    if old.lock == LockKind::Random && new.random_length < old.random_length {
         reasons.push("shorten the unlock text");
     }
-    if new.cooldown_minutes < old.cooldown_minutes {
+    if old.lock == LockKind::Cooldown && new.cooldown_minutes < old.cooldown_minutes {
         reasons.push("shorten the cooldown delay");
     }
     if new.allowance_minutes > old.allowance_minutes {

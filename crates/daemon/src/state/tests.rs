@@ -4579,6 +4579,298 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
 }
 
 #[test]
+fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Focus".into(),
+            lock: LockKind::None,
+            websites: vec!["example.com".into()],
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
+    d.p.settings.warning_minutes.clear();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_started"]
+    );
+    d.events.clear();
+
+    // Start a 5-minute manual break: emits break_started with resume time, not block_ended.
+    let break_start = T + 60.0;
+    let resume_at = break_start + 5.0 * 60.0;
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            break_start,
+        )
+        .ok
+    );
+    d.tick(break_start + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_started"]
+    );
+    assert!(
+        d.events[0].body.contains(&format_time(resume_at)),
+        "expected resume time in body, got: {}",
+        d.events[0].body
+    );
+    d.events.clear();
+
+    // End the break early while still in window: emits break_ended, not block_started.
+    let end_early = break_start + 120.0;
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, end_early).ok);
+    d.tick(end_early + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_ended"]
+    );
+    d.events.clear();
+
+    // Take another break and let it expire naturally: emits break_started then break_ended.
+    let break2 = end_early + 10.0;
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            break2,
+        )
+        .ok
+    );
+    d.tick(break2 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_started"]
+    );
+    d.events.clear();
+
+    d.tick(break2 + 5.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_ended"]
+    );
+    d.events.clear();
+
+    // Stopping the block emits block_ended.
+    let stop_at = break2 + 6.0 * 60.0;
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, stop_at)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let stop_done = stop_at + EXIT_COOLDOWN_SECONDS;
+    assert!(d.handle(Request::StopBlock { id }, stop_done).ok);
+    d.tick(stop_done + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+}
+
+#[test]
+fn pomodoro_break_emits_break_events_and_window_expiry_emits_block_ended() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Pomodoro".into(),
+            websites: vec!["example.com".into()],
+            break_every: 25,
+            break_length: 5,
+            ..Default::default()
+        },
+        None,
+    );
+    // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
+    d.p.settings.warning_minutes.clear();
+    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_started"]
+    );
+    d.events.clear();
+
+    // Enter pomodoro break at T + 25m.
+    let break_tick = T + 25.0 * 60.0 + 1.0;
+    d.tick(break_tick, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_started"]
+    );
+    assert!(
+        d.events[0].body.contains(&format_time(T + 30.0 * 60.0)),
+        "expected pomodoro resume time in body, got: {}",
+        d.events[0].body
+    );
+    d.events.clear();
+
+    // Pomodoro break ends at T + 30m: emits break_ended, not block_started.
+    d.tick(T + 30.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["break_ended"]
+    );
+    d.events.clear();
+
+    // Window expires at T + 60m: emits block_ended.
+    d.tick(T + 60.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+}
+
+#[test]
+fn stopping_or_expiring_during_break_emits_block_ended() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Work".into(),
+            lock: LockKind::None,
+            websites: vec!["example.com".into()],
+            allowance_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
+    d.p.settings.warning_minutes.clear();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 60.0,
+        )
+        .ok
+    );
+    d.tick(T + 61.0, 1.0, 1.0);
+    d.events.clear();
+
+    // Stop while on a break -> emits block_ended, not break_ended.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, T + 120.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let stop_done = T + 120.0 + EXIT_COOLDOWN_SECONDS;
+    assert!(
+        d.handle(Request::StopBlock { id: id.clone() }, stop_done)
+            .ok
+    );
+    d.tick(stop_done + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+    d.events.clear();
+
+    // Start again, take a break that outlasts the window, let window expire -> block_ended.
+    let t2 = stop_done + 60.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 3,
+            },
+            t2,
+        )
+        .ok
+    );
+    d.tick(t2, 1.0, 1.0);
+    assert!(
+        d.handle(Request::TakeBreak { id, minutes: 5 }, t2 + 60.0,)
+            .ok
+    );
+    d.tick(t2 + 61.0, 1.0, 1.0);
+    d.events.clear();
+
+    d.tick(t2 + 3.0 * 60.0 + 1.0, 1.0, 1.0);
+    assert_eq!(
+        d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["block_ended"]
+    );
+}
+
+#[test]
+fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
+    let b1 = Block::new(BlockConfig {
+        name: "First".into(),
+        websites: vec!["example.com".into()],
+        ..Default::default()
+    });
+    let b2 = Block::new(BlockConfig {
+        name: "Second".into(),
+        websites: vec!["example.org".into()],
+        ..Default::default()
+    });
+    let id1 = b1.id.clone();
+    let id2 = b2.id.clone();
+    let mut d = Daemon::new(
+        Persisted {
+            blocks: vec![b1, b2],
+            ..Default::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1,
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2,
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+    assert_eq!(d.events.len(), 2);
+    assert_eq!(d.events[0].kind, "block_started");
+    assert_eq!(d.events[1].kind, "block_started");
+    assert_ne!(d.events[0].seq, d.events[1].seq);
+}
+
+#[test]
 fn strict_and_hardcore_undo_grace_window() {
     let (mut d, strict_id) = daemon_with(
         BlockConfig {
@@ -5159,11 +5451,23 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
         "expected break-end warning at 09:25 for 09:30 resume"
     );
 
-    // Update schedule to 13:00-14:00: compiled schedule must update immediately.
+    // Update schedule to 13:00-14:00: weakening an active unlocked block requires
+    // the exit cooldown first, then updates the compiled schedule immediately.
     let updated = BlockConfig {
         schedule: vec![[13 * 60, 14 * 60]],
         ..cfg
     };
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: updated.clone(),
+            password: None,
+        },
+        mon_0925 + 1.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    let update_at = mon_0925 + 1.0 + EXIT_COOLDOWN_SECONDS;
     assert!(
         d.handle(
             Request::UpdateBlock {
@@ -5171,20 +5475,20 @@ fn compiled_schedule_lifecycle_and_break_resume_warnings() {
                 config: updated,
                 password: None,
             },
-            mon_0925 + 1.0,
+            update_at,
         )
         .ok
     );
     let c1 = schedule_compile_count();
-    let _ = d.tick(mon_0925 + 2.0, 1.0, 1.0);
+    let _ = d.tick(update_at + 1.0, 1.0, 1.0);
     assert_eq!(schedule_compile_count(), c1);
-    assert!(!d.status(mon_0925 + 2.0).blocks[0].active);
+    assert!(!d.status(update_at + 1.0).blocks[0].active);
     let mon_1330 = week_start + 13.5 * 3600.0;
     assert!(d.status(mon_1330).blocks[0].active);
 
     // Delete block: compiled schedule entry must be removed.
     assert!(
-        d.handle(Request::DeleteBlock { id: id.clone() }, mon_0925 + 3.0)
+        d.handle(Request::DeleteBlock { id: id.clone() }, update_at + 2.0)
             .ok
     );
     assert!(!d.compiled_schedules.contains_key(&id));
@@ -5502,4 +5806,272 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         ]
     );
     assert_eq!(plan.allowed_priority, expected);
+}
+
+#[test]
+fn weakening_active_unlocked_block_requires_exit_cooldown() {
+    let cfg = BlockConfig {
+        name: "Focus".into(),
+        websites: vec!["example.com".into(), "news.ycombinator.com".into()],
+        apps: vec!["steam".into()],
+        lists: vec!["social".into()],
+        schedule: vec![[0, WEEK_MINUTES]],
+        schedule_enabled: true,
+        lock: LockKind::None,
+        ..Default::default()
+    };
+    let (mut d, id) = daemon_with(cfg, None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T
+        )
+        .ok
+    );
+
+    // Removing websites requires exit cooldown, does not mutate config before expiry,
+    // does not reset the deadline on early retry, and respects CancelExit.
+    let mut now = T + 5.0;
+    let mut drop_site = d.p.blocks[0].config.clone();
+    drop_site.websites.retain(|w| w != "example.com");
+    let r1 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site.clone(),
+            password: None,
+        },
+        now,
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.error_code, Some(ErrorCode::Cooldown));
+    assert!(
+        d.p.blocks[0]
+            .config
+            .websites
+            .contains(&"example.com".to_string())
+    );
+    let expected_until = now + EXIT_COOLDOWN_SECONDS;
+    assert_eq!(d.status(now).blocks[0].exit_cooldown_until, expected_until);
+
+    let r2 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site.clone(),
+            password: None,
+        },
+        now + 10.0,
+    );
+    assert!(!r2.ok);
+    assert_eq!(r2.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.status(now + 10.0).blocks[0].exit_cooldown_until,
+        expected_until
+    );
+
+    assert!(
+        d.handle(Request::CancelExit { id: id.clone() }, now + 15.0)
+            .ok
+    );
+    assert_eq!(d.status(now + 15.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Fresh attempt after cancel starts a new cooldown and succeeds after EXIT_COOLDOWN_SECONDS.
+    now = expected_until + 1.0;
+    let r3 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site.clone(),
+            password: None,
+        },
+        now,
+    );
+    assert_eq!(r3.error_code, Some(ErrorCode::Cooldown));
+    now += EXIT_COOLDOWN_SECONDS;
+    let r4 = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: drop_site,
+            password: None,
+        },
+        now,
+    );
+    assert!(r4.ok, "{:?}", r4.error);
+    assert!(
+        !d.p.blocks[0]
+            .config
+            .websites
+            .contains(&"example.com".to_string())
+    );
+
+    // Removing apps, filter lists, schedule coverage, or adding breaks/allowance
+    // each require the exit cooldown before applying.
+    let mut drop_app = d.p.blocks[0].config.clone();
+    drop_app.apps.clear();
+    let mut drop_list = drop_app.clone();
+    drop_list.lists.clear();
+    let mut drop_sched = drop_list.clone();
+    drop_sched.schedule_enabled = false;
+    let mut add_breaks = drop_sched.clone();
+    add_breaks.break_every = 25;
+    add_breaks.break_length = 5;
+    let mut add_allowance = add_breaks.clone();
+    add_allowance.allowance_minutes = 15;
+
+    for next in [drop_app, drop_list, drop_sched, add_breaks, add_allowance] {
+        now += 10.0;
+        let refused = d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: next.clone(),
+                password: None,
+            },
+            now,
+        );
+        assert!(!refused.ok);
+        assert_eq!(refused.error_code, Some(ErrorCode::Cooldown));
+
+        now += EXIT_COOLDOWN_SECONDS;
+        let allowed = d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: next,
+                password: None,
+            },
+            now,
+        );
+        assert!(allowed.ok, "{:?}", allowed.error);
+    }
+
+    assert!(d.p.blocks[0].config.apps.is_empty());
+    assert!(d.p.blocks[0].config.lists.is_empty());
+    assert!(!d.p.blocks[0].config.schedule_enabled);
+    assert_eq!(d.p.blocks[0].config.break_every, 25);
+    assert_eq!(d.p.blocks[0].config.break_length, 5);
+    assert_eq!(d.p.blocks[0].config.allowance_minutes, 15);
+}
+
+#[test]
+fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Unlocked".into(),
+            websites: vec!["example.com".into()],
+            apps: vec!["steam".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+
+    // Inactive unlocked block can be weakened immediately without cooldown.
+    let mut inactive_weak = d.p.blocks[0].config.clone();
+    inactive_weak.apps.clear();
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: inactive_weak,
+                password: None,
+            },
+            T
+        )
+        .ok
+    );
+    assert!(d.p.blocks[0].config.apps.is_empty());
+
+    // Start the block.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+            },
+            T + 1.0
+        )
+        .ok
+    );
+
+    // Cosmetic edits and adding websites/apps succeed immediately without cooldown.
+    let mut stronger = d.p.blocks[0].config.clone();
+    stronger.name = "Renamed".into();
+    stronger.websites.push("reddit.com".into());
+    stronger.apps.push("discord".into());
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: stronger,
+            password: None,
+        },
+        T + 2.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.status(T + 2.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Upgrading lock while also removing a website still requires exit cooldown.
+    let mut mixed = d.p.blocks[0].config.clone();
+    mixed.lock = LockKind::Hardcore;
+    mixed.websites.retain(|w| w != "example.com");
+    let r_mixed = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: mixed,
+            password: None,
+        },
+        T + 3.0,
+    );
+    assert!(!r_mixed.ok);
+    assert_eq!(r_mixed.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::None);
+
+    // Pure lock upgrade from LockKind::None to LockKind::Hardcore succeeds immediately
+    // and clears any pending unlocked exit cooldown.
+    let mut hardcore = d.p.blocks[0].config.clone();
+    hardcore.lock = LockKind::Hardcore;
+    let r_hc = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: hardcore,
+            password: None,
+        },
+        T + 4.0,
+    );
+    assert!(r_hc.ok, "{:?}", r_hc.error);
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::Hardcore);
+    assert_eq!(d.status(T + 4.0).blocks[0].exit_cooldown_until, 0.0);
+
+    // Upgrading LockKind::None to LockKind::Random with a shorter random_length also succeeds immediately.
+    let (mut d2, id2) = daemon_with(
+        BlockConfig {
+            name: "ToRandom".into(),
+            websites: vec!["example.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 30,
+            },
+            T
+        )
+        .ok
+    );
+    let mut to_random = d2.p.blocks[0].config.clone();
+    to_random.lock = LockKind::Random;
+    to_random.random_length = 12;
+    let r_rand = d2.handle(
+        Request::UpdateBlock {
+            id: id2,
+            config: to_random,
+            password: None,
+        },
+        T + 1.0,
+    );
+    assert!(r_rand.ok, "{:?}", r_rand.error);
+    assert_eq!(d2.p.blocks[0].config.lock, LockKind::Random);
 }
