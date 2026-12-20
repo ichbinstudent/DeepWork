@@ -14,7 +14,7 @@ use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus,
 
 use crate::browser::Policies;
 use crate::hosts;
-use crate::platform::{NetWant, Options, Platform};
+use crate::platform::{NetWant, Options, Platform, WindowClose};
 use crate::procs::Killer;
 use crate::state::{Plan, PlanAllowlist};
 use crate::webfilter::{AllowlistRule, BlockMeta, SiteBlockEvent, WebRules};
@@ -26,6 +26,8 @@ pub struct ApplyOutcome {
     pub kills: Vec<(String, String)>,
     /// Throttled blocked-site refusals drained from the web filter.
     pub site_blocks: Vec<SiteBlockEvent>,
+    /// Throttled window-title close events produced by the platform window guard.
+    pub window_closes: Vec<WindowClose>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +247,7 @@ pub struct Enforcer {
     dns_cut: DnsCutState,
     last_lock: Option<Instant>,
     last_lock_error: Option<String>,
+    last_window_report: HashMap<(String, String), Instant>,
     hardcore_until: f64,
 }
 
@@ -293,6 +296,7 @@ impl Enforcer {
             dns_cut: DnsCutState::new(resolver, hosts_defer_deadline),
             last_lock: None,
             last_lock_error: None,
+            last_window_report: HashMap::new(),
             hardcore_until: 0.0,
         }
     }
@@ -579,7 +583,39 @@ impl Enforcer {
             Some(k) => k.enforce(&plan.apps),
             None => vec![],
         };
-        ApplyOutcome { kills, site_blocks }
+        let window_closes = self.enforce_window_titles(&plan.window_titles);
+        ApplyOutcome {
+            kills,
+            site_blocks,
+            window_closes,
+        }
+    }
+
+    fn enforce_window_titles(&mut self, rules: &[(String, String)]) -> Vec<WindowClose> {
+        const WINDOW_REPORT_THROTTLE: Duration = Duration::from_secs(10);
+        if rules.is_empty() {
+            self.last_window_report.clear();
+            return Vec::new();
+        }
+        let Some(windows) = self.platform.windows.as_mut() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        self.last_window_report
+            .retain(|_, ts| now.duration_since(*ts) < WINDOW_REPORT_THROTTLE);
+        let mut reported = Vec::new();
+        for ev in windows.close_matching(rules) {
+            let key = (ev.rule.to_lowercase(), ev.title.to_lowercase());
+            let recent = self
+                .last_window_report
+                .get(&key)
+                .is_some_and(|t| now.duration_since(*t) < WINDOW_REPORT_THROTTLE);
+            if !recent {
+                self.last_window_report.insert(key, now);
+                reported.push(ev);
+            }
+        }
+        reported
     }
 
     fn record_lock_result(&mut self, res: Result<(), String>) -> Option<&str> {

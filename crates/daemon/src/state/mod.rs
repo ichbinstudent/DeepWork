@@ -23,7 +23,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
-    Response, Stats,
+    Response, StateRecoveryStatus, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +157,8 @@ pub struct Plan {
     /// denied by `domains`), ordered by lock priority for browser policies.
     pub allowed_priority: Vec<String>,
     pub apps: AppRules,
+    /// Active `(pattern, block_name)` window-title rules to enforce.
+    pub window_titles: Vec<(String, String)>,
     pub frozen: bool,
     /// Block encrypted DNS servers (only while websites are blocked).
     pub block_doh: bool,
@@ -207,6 +209,8 @@ pub struct Daemon {
     was_hardcore: bool,
     /// Already-emitted advance warnings keyed by `(block_id, kind, target_sec, lead_minutes)`.
     sent_warnings: HashSet<WarningKey>,
+    /// Block id -> rounded `cooldown_unlock_at` timestamp already announced via `cooldown_ready`.
+    announced_cooldowns: HashMap<String, i64>,
     cached_plan: Option<Arc<Plan>>,
     plan_dirty: bool,
     #[allow(dead_code)]
@@ -227,6 +231,8 @@ pub struct Daemon {
     pub net: NetStatus,
     pub browser_policies: BrowserPolicyStatus,
     pub hardcore: HardcoreStatus,
+    /// Startup state recovery notice, cleared by `Request::DismissStateRecovery`.
+    pub state_recovery: Option<StateRecoveryStatus>,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
     /// Monotonic version bumped whenever block configs or settings change.
@@ -349,6 +355,7 @@ impl Daemon {
             was_frozen: false,
             was_hardcore: false,
             sent_warnings: HashSet::new(),
+            announced_cooldowns: HashMap::new(),
             cached_plan: None,
             plan_dirty: true,
             plan_generation: 0,
@@ -361,6 +368,7 @@ impl Daemon {
             net: NetStatus::default(),
             browser_policies: BrowserPolicyStatus::default(),
             hardcore: HardcoreStatus::default(),
+            state_recovery: None,
             caps,
             config_version: 1,
             block_counts,
@@ -391,7 +399,10 @@ impl Daemon {
     }
 
     fn block_blocks_nothing(&self, b: &Block) -> bool {
-        if b.config.allowed_websites().is_some() || b.config.allowed_apps().is_some() {
+        if b.config.allowed_websites().is_some()
+            || b.config.allowed_apps().is_some()
+            || !b.config.window_titles.is_empty()
+        {
             return false;
         }
         match self.block_counts.get(&b.id) {

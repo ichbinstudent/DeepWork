@@ -10,14 +10,17 @@ use deepwork_core::model::{
     MIN_COOLDOWN_MINUTES, TimeZone, current_zone, normalize_app_rule, normalize_website_rule,
 };
 use deepwork_core::protocol::{
-    BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, UnlockScope,
+    BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME,
+    StateRecoveryOutcome, StateRecoveryStatus, Status, UnlockScope,
 };
 use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
 use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
 
-  status                 show blocks and what's running
+  status [--dismiss-recovery]
+                         show blocks and what's running
+  dismiss-recovery       clear a startup state recovery warning
   start <block> <min> [--yes]
   start <block> --until <HH:MM|YYYY-MM-DDTHH:MM> [--yes]
                          start a block for <min> minutes or until a local time
@@ -35,11 +38,11 @@ const USAGE: &str = "usage: deepworkctl <command>
                          lock the whole computer for <min> minutes or until a local time
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
-  add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:PATH>...
+  add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:RULE>...
                          create a block (defaults to --lock random), e.g. add Social list:social
-                         reddit.com app:steam; only:PATH blocks every app except the ones named
+                         reddit.com app:steam; only:RULE blocks every app except the ones named
                          so (on Linux, a canonical root-owned executable path such as
-                         /usr/bin/firefox)
+                         /usr/bin/firefox, flatpak:org.mozilla.firefox, or snap:obsidian_obsidian)
   delete <block>         delete a block (unlocked active blocks require a cooldown)
   clone <block> [new-name]
                          duplicate a block with a unique copy name (or <new-name>)
@@ -1074,6 +1077,11 @@ fn main() {
 fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     match argv {
         ["status"] | [] => cmd_status(client),
+        ["status", "--dismiss-recovery"] => {
+            cmd_dismiss_recovery(client)?;
+            cmd_status(client)
+        }
+        ["dismiss-recovery"] => cmd_dismiss_recovery(client),
         ["start", rest @ ..] => cmd_start(client, rest),
         ["stop", key] => cmd_stop(client, key),
         ["break", rest @ ..] => cmd_break(client, rest),
@@ -1099,18 +1107,64 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     }
 }
 
+fn format_state_recovery_warning(recovery: &StateRecoveryStatus) -> String {
+    let summary = if recovery.reason.trim().is_empty() {
+        match recovery.outcome {
+            StateRecoveryOutcome::RestoredFromBackup => {
+                "DeepWork restored the previous backup after a state file problem."
+            }
+            StateRecoveryOutcome::ResetToEmpty => {
+                "DeepWork could not load saved state and started without saved blocks."
+            }
+            StateRecoveryOutcome::Unknown => {
+                "DeepWork recovered from a state file problem on startup."
+            }
+        }
+    } else {
+        recovery.reason.trim()
+    };
+    let mut lines = vec![format!("Warning: {summary}")];
+    if let Some(path) = recovery
+        .corrupt_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        lines.push(format!("Unreadable state file preserved at: {path}"));
+    }
+    lines.push("Run “deepworkctl dismiss-recovery” to clear this warning.".to_string());
+    lines.join("\n")
+}
+
+fn write_status(s: &Status, t: f64, out: &mut impl Write) -> io::Result<()> {
+    if let Some(recovery) = s.state_recovery.as_ref() {
+        writeln!(out, "{}", format_state_recovery_warning(recovery))?;
+    }
+    if s.frozen_until > t {
+        writeln!(out, "❄  Frozen for {}", format_duration(s.frozen_until - t))?;
+    }
+    if s.blocks.is_empty() {
+        writeln!(
+            out,
+            "No blocks yet. Open DeepWork or use “deepworkctl add” to create one."
+        )?;
+    }
+    for b in &s.blocks {
+        writeln!(out, "{}", format_status_line(b, t))?;
+    }
+    Ok(())
+}
+
 fn cmd_status(client: &Client) -> Result<(), CliExit> {
     let s = client.status().map_err(CliExit::fail)?;
     let t = now();
-    if s.frozen_until > t {
-        println!("❄  Frozen for {}", format_duration(s.frozen_until - t));
-    }
-    if s.blocks.is_empty() {
-        println!("No blocks yet. Open DeepWork or use “deepworkctl add” to create one.");
-    }
-    for b in &s.blocks {
-        println!("{}", format_status_line(b, t));
-    }
+    let mut stdout = io::stdout().lock();
+    write_status(&s, t, &mut stdout).map_err(CliExit::fail)
+}
+
+fn cmd_dismiss_recovery(client: &Client) -> Result<(), CliExit> {
+    client.dismiss_state_recovery().map_err(CliExit::fail)?;
+    println!("Dismissed state recovery warning.");
     Ok(())
 }
 
@@ -1286,7 +1340,7 @@ fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), CliExit> {
     #[cfg(target_os = "linux")]
     if cfg.app_mode == AppMode::Allow {
         for app in &cfg.apps {
-            if let Err(e) = deepwork_core::model::verify_linux_allow_path(app) {
+            if let Err(e) = deepwork_core::model::verify_linux_allow_rule(app) {
                 return Err(CliExit::fail(format!("only:{app}: {e}")));
             }
         }

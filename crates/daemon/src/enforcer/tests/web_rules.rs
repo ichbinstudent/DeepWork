@@ -56,6 +56,7 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
         }),
         browsers: None,
         processes: None,
+        windows: None,
         net: Some(Box::new(net)),
         admin: None,
     };

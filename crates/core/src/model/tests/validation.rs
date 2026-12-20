@@ -870,3 +870,268 @@ fn website_rule_coverage_and_weakening_for_paths_and_exceptions() {
     // Widening a path rule to the whole bare domain is stricter and allowed.
     assert!(weakening_reasons(&with_path, &bare, false).is_empty());
 }
+
+#[test]
+fn window_title_normalization_and_validation() {
+    assert_eq!(normalize_window_title("  *sports*  ").unwrap(), "*sports*");
+    assert_eq!(normalize_window_title("**News**").unwrap(), "*News*");
+    assert_eq!(normalize_window_title("abc").unwrap(), "abc");
+    assert_eq!(normalize_window_title("*a b c*").unwrap(), "*a b c*");
+
+    for bad in [
+        "",
+        "   ",
+        "*",
+        "***",
+        "*a*",
+        "*ab*",
+        "ab",
+        "*   *",
+        "*a b*",
+        "*foo\nbar*",
+        "*foo\rbar*",
+        "*foo\0bar*",
+    ] {
+        assert!(
+            normalize_window_title(bad).is_err(),
+            "should reject {bad:?}"
+        );
+    }
+
+    let too_long = "a".repeat(MAX_WINDOW_TITLE_CHARS + 1);
+    assert!(normalize_window_title(&too_long).is_err());
+
+    let cfg = validate_config(BlockConfig {
+        window_titles: vec![
+            "  *Sports*  ".into(),
+            "*sports*".into(),
+            "   ".into(),
+            "**Reddit**".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.window_titles, vec!["*Sports*", "*Reddit*"]);
+
+    let too_many = BlockConfig {
+        window_titles: (0..=MAX_WINDOW_TITLES)
+            .map(|i| format!("*rule-{i}*"))
+            .collect(),
+        ..Default::default()
+    };
+    assert!(validate_config(too_many).is_err());
+}
+
+#[test]
+fn window_title_wildcard_matching_is_case_insensitive() {
+    assert!(window_title_matches(
+        "ESPN Sports News - Firefox",
+        "*sports*"
+    ));
+    assert!(window_title_matches("SPORTS", "*sports*"));
+    assert!(window_title_matches("My Sports Tab", "*sports*"));
+    assert!(!window_title_matches("GitHub - DeepWork", "*sports*"));
+
+    assert!(window_title_matches("Sports Illustrated", "sports*"));
+    assert!(!window_title_matches("My Sports", "sports*"));
+
+    assert!(window_title_matches("My Sports", "*sports"));
+    assert!(!window_title_matches("Sports Illustrated", "*sports"));
+
+    assert!(window_title_matches("Sports", "sports"));
+    assert!(!window_title_matches("My Sports", "sports"));
+
+    assert!(window_title_matches(
+        "Play Steam - Counter-Strike",
+        "*steam*strike*"
+    ));
+    assert!(!window_title_matches(
+        "Play Steam - Chess",
+        "*steam*strike*"
+    ));
+
+    assert!(!window_title_matches("", "*sports*"));
+    assert!(!window_title_matches("Sports", ""));
+}
+
+#[test]
+fn weakening_reasons_detects_removed_window_titles() {
+    let old = validate_config(BlockConfig {
+        window_titles: vec!["*Sports*".into(), "*Games*".into()],
+        lock: LockKind::Strict,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Adding a rule or changing case only is not weakening.
+    let mut stricter = old.clone();
+    stricter.window_titles = vec!["*sports*".into(), "*games*".into(), "*chats*".into()];
+    assert!(weakening_reasons(&old, &stricter, false).is_empty());
+
+    // Removing an existing window title rule is weakening.
+    let mut weaker = old.clone();
+    weaker.window_titles.pop();
+    assert_eq!(
+        weakening_reasons(&old, &weaker, false),
+        vec!["remove window titles"]
+    );
+}
+
+#[test]
+fn linux_sandbox_allow_rule_syntax() {
+    assert_eq!(
+        parse_linux_allow_rule("/usr/bin/firefox"),
+        Some(LinuxAllowRule::Path("/usr/bin/firefox"))
+    );
+    assert_eq!(
+        parse_linux_allow_rule("flatpak:org.mozilla.firefox"),
+        Some(LinuxAllowRule::Flatpak("org.mozilla.firefox"))
+    );
+    assert_eq!(
+        parse_linux_allow_rule("flatpak:com.1password.1Password"),
+        Some(LinuxAllowRule::Flatpak("com.1password.1Password"))
+    );
+    assert_eq!(
+        parse_linux_allow_rule("snap:obsidian_obsidian"),
+        Some(LinuxAllowRule::Snap {
+            pkg: "obsidian",
+            app: "obsidian",
+        })
+    );
+    assert_eq!(
+        parse_linux_allow_rule("snap:libre-office_writer"),
+        Some(LinuxAllowRule::Snap {
+            pkg: "libre-office",
+            app: "writer",
+        })
+    );
+
+    for bad in [
+        "flatpak:",
+        "flatpak:firefox",
+        "flatpak:org.mozilla",
+        "flatpak:1org.mozilla.firefox",
+        "flatpak:org..firefox",
+        "flatpak:org.mozilla.firefox/extra",
+        "flatpak:../etc/passwd",
+        "flatpak:org.mozilla.firefox\n",
+        "snap:",
+        "snap:obsidian",
+        "snap:_obsidian",
+        "snap:obsidian_",
+        "snap:Obsidian_obsidian",
+        "snap:-obsidian_obsidian",
+        "snap:obsidian-_obsidian",
+        "snap:obs--idian_obsidian",
+        "snap:123_app",
+        "snap:obsidian_../evil",
+        "snap:obsidian_app/bin",
+        "firefox",
+        "cmd:flatpak:org.mozilla.firefox",
+    ] {
+        assert_eq!(parse_linux_allow_rule(bad), None, "should reject {bad:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_allow_only_accepts_typed_flatpak_and_snap_rules() {
+    assert_eq!(
+        normalize_app_rule("  flatpak:org.mozilla.firefox  ", AppMode::Allow).unwrap(),
+        "flatpak:org.mozilla.firefox"
+    );
+    assert_eq!(
+        normalize_app_rule("snap:obsidian_obsidian", AppMode::Allow).unwrap(),
+        "snap:obsidian_obsidian"
+    );
+    for bad in [
+        "flatpak:firefox",
+        "flatpak:../etc/passwd",
+        "snap:obsidian",
+        "snap:UPPER_app",
+        "org.mozilla.firefox",
+    ] {
+        assert!(
+            normalize_app_rule(bad, AppMode::Allow).is_err(),
+            "AppMode::Allow should reject {bad:?}"
+        );
+    }
+
+    // On-disk verification for canonical root-owned path still works via verify/resolve_linux_allow_rule.
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert!(verify_linux_allow_rule(root_bin_str).is_ok());
+    assert_eq!(resolve_linux_allow_rule("/bin/sh").unwrap(), root_bin_str);
+    assert!(verify_linux_allow_rule("flatpak:bad").is_err());
+    assert!(resolve_linux_allow_rule("snap:bad").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_flatpak_and_snap_trees_on_disk() {
+    use super::super::validation::{verify_flatpak_app_under, verify_snap_app_under};
+    use std::os::unix::fs::MetadataExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-sandbox-verify-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let uid = std::fs::metadata(&base).unwrap().uid();
+    let wrong_uid = uid.wrapping_add(1);
+
+    // 1. Valid system Flatpak layout under flatpak_root.
+    let fp_root = base.join("flatpak");
+    let commit = fp_root.join("app/org.mozilla.firefox/x86_64/stable/abcdef123456");
+    std::fs::create_dir_all(commit.join("files")).unwrap();
+    std::os::unix::fs::symlink(
+        "abcdef123456",
+        fp_root.join("app/org.mozilla.firefox/x86_64/stable/active"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "x86_64/stable",
+        fp_root.join("app/org.mozilla.firefox/current"),
+    )
+    .unwrap();
+
+    assert!(verify_flatpak_app_under(&fp_root, "org.mozilla.firefox", uid).is_ok());
+    // Wrong owner UID fails.
+    assert!(verify_flatpak_app_under(&fp_root, "org.mozilla.firefox", wrong_uid).is_err());
+    // Missing app fails.
+    assert!(verify_flatpak_app_under(&fp_root, "org.example.Missing", uid).is_err());
+    // Symlink escaping outside flatpak_root fails.
+    let outside = base.join("outside-app");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(fp_root.join("app/org.evil.Escape/current")).unwrap();
+    std::os::unix::fs::symlink(&outside, fp_root.join("app/org.evil.Escape/current/active"))
+        .unwrap();
+    assert!(verify_flatpak_app_under(&fp_root, "org.evil.Escape", uid).is_err());
+
+    // 2. Valid Snap layout under snap_root.
+    let snap_root = base.join("snap");
+    let rev = snap_root.join("obsidian/42");
+    std::fs::create_dir_all(rev.join("meta")).unwrap();
+    std::fs::write(
+        rev.join("meta/snap.yaml"),
+        "name: obsidian\nversion: 1.0\napps:\n  obsidian:\n    command: bin/obsidian\n  helper:\n    command: bin/helper\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("42", snap_root.join("obsidian/current")).unwrap();
+
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "obsidian", uid).is_ok());
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "helper", uid).is_ok());
+    // Undefined app in snap.yaml fails.
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "nonexistent", uid).is_err());
+    // Wrong owner UID fails.
+    assert!(verify_snap_app_under(&snap_root, "obsidian", "obsidian", wrong_uid).is_err());
+    // Missing package fails.
+    assert!(verify_snap_app_under(&snap_root, "missing", "missing", uid).is_err());
+    // Symlink escaping outside snap package directory fails.
+    std::fs::create_dir_all(snap_root.join("evil")).unwrap();
+    std::os::unix::fs::symlink(&outside, snap_root.join("evil/current")).unwrap();
+    assert!(verify_snap_app_under(&snap_root, "evil", "evil", uid).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

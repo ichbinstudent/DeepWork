@@ -38,6 +38,8 @@ fn event_urgency_allowlist_and_levels() {
         "block_warning",
         "break_started",
         "break_ended",
+        "cooldown_ready",
+        "cooldown_expired",
         "frozen",
         "thawed",
         "clock",
@@ -117,6 +119,26 @@ fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
         NotificationUrgency::Info,
         notification_default_action(&ev.kind),
     );
+}
+
+#[test]
+fn cooldown_events_use_distinct_ids_and_open_focus_action() {
+    for kind in ["cooldown_ready", "cooldown_expired"] {
+        let first = event(41, kind);
+        let second = event(42, kind);
+        assert_eq!(event_urgency(kind), Some(NotificationUrgency::Info));
+        assert_eq!(notification_id(&first), format!("deepwork-{kind}-41"));
+        assert_eq!(notification_id(&second), format!("deepwork-{kind}-42"));
+        assert_ne!(notification_id(&first), notification_id(&second));
+        assert_eq!(notification_default_action(kind), "app.open-focus");
+
+        let _notification = build_notification(
+            &first.title,
+            &first.body,
+            NotificationUrgency::Info,
+            notification_default_action(&first.kind),
+        );
+    }
 }
 
 #[test]
