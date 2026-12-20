@@ -204,6 +204,10 @@ jobs:
             }
           }
           if ($bad) { exit 1 }
+      - name: Test Windows E2E Defender fallback
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-e2e-defender.ps1
       # Windows on ARM: compile-checked from the x64 runner.
       - name: Clippy (Windows on ARM)
         if: runner.os == 'Windows'
@@ -233,6 +237,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
       - name: MSYS2 cache key and packages
         id: msys-week
@@ -378,11 +383,31 @@ jobs:
         run: ./.github/scripts/package-windows.ps1 -Arch ${{ matrix.arch }} -Bin target/release -App app-bundle -Out dist -Fast
       - name: End-to-end test
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          $fast = $false
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            git rev-parse --verify --quiet 'HEAD^2' *> $null
+            if ($LASTEXITCODE -eq 0) {
+              $changed = @(git diff --name-only 'HEAD^1' HEAD)
+            } else {
+              git fetch --no-tags --depth=1 origin $env:PR_BASE_SHA
+              if ($LASTEXITCODE -ne 0) { throw "git fetch failed for $env:PR_BASE_SHA" }
+              $changed = @(git diff --name-only $env:PR_BASE_SHA HEAD)
+            }
+            if ($LASTEXITCODE -ne 0) { throw 'git diff --name-only failed' }
+            $touchesE2e = @($changed | Where-Object { $_ -in '.github/scripts/windows-e2e.ps1', '.github/workflows/ci.yml' })
+            $fast = $touchesE2e.Count -eq 0
+            if (-not $fast) {
+              Write-Host "note: running full Windows E2E mode because PR modifies: $($touchesE2e -join ', ')"
+            }
+          }
           $e2e = @{
             Setup       = (Get-Item dist/*-setup.exe).FullName
             WindowedExe = Join-Path $env:RUNNER_TEMP 'windowed.exe'
-            Fast        = '${{ github.event_name }}' -eq 'pull_request'
+            Fast        = $fast
           }
           ./.github/scripts/windows-e2e.ps1 @e2e
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
