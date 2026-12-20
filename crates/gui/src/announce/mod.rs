@@ -44,6 +44,12 @@ impl Announcer {
     pub fn clear(&mut self, key: &'static str) {
         self.seen.remove(key);
     }
+
+    /// Return whether `key` currently has a recorded announcement state.
+    #[cfg(test)]
+    pub fn has_key(&self, key: &str) -> bool {
+        self.seen.contains_key(key)
+    }
 }
 
 /// Count how many pre-lowercased haystacks match `query` (case-insensitive).

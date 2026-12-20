@@ -117,6 +117,12 @@ impl Ctx {
         self.announcer.borrow_mut().clear(key);
     }
 
+    /// Return whether `key` has recorded announcement state.
+    #[cfg(test)]
+    pub fn has_announcement_state(&self, key: &str) -> bool {
+        self.announcer.borrow().has_key(key)
+    }
+
     /// Run a daemon request on the background worker, refresh state, show any
     /// error as a toast, and run `on_done` on the GTK main thread.
     pub fn act<T: Send + 'static>(
@@ -278,10 +284,9 @@ fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&b).name(item.name).build()
 }
 
-fn page_visible(name: &str, caps: &Capabilities, status: Option<&Status>) -> bool {
+fn page_visible(name: &str, caps: &Capabilities, _status: Option<&Status>) -> bool {
     match name {
         "freeze" => caps.freeze,
-        "settings" => pages::settings::has_interactive_content(caps, status),
         _ => NAV.iter().any(|i| i.name == name),
     }
 }

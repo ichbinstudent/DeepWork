@@ -562,16 +562,13 @@ pub const LIMITS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Whether the Settings page has any interactive or active sections to show.
+/// Whether the "Website blocking" firewall section should be shown.
 ///
-/// Settings remains visible on all operating systems (for browser protection,
-/// notifications, backup/transfer, blocking limits, and diagnostics/help),
-/// while Linux-specific firewall toggles are hidden individually where unsupported.
-pub fn has_interactive_content(
-    _caps: &deepwork_core::protocol::Capabilities,
-    _status: Option<&deepwork_core::protocol::Status>,
-) -> bool {
-    true
+/// On Linux it stays visible even without firewall capabilities so the page
+/// can explain what's missing (e.g. system firewall support). On other OSes it
+/// is shown only when firewall-backed capabilities are actually available.
+fn website_blocking_visible(caps: &Capabilities) -> bool {
+    caps.os == "Linux" || caps.encrypted_dns || caps.https_filter
 }
 
 /// Build the "What can still get through" preferences group for the current OS.
@@ -988,14 +985,19 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
             // Nothing to switch on this OS: leave the section out. (On Linux
             // it stays, to explain what's missing, e.g. system firewall support.)
-            group.set_visible(caps.os == "Linux" || caps.encrypted_dns || caps.https_filter);
-            let fw = firewall_status_display(net, &s.settings, &caps.os);
-            status_icon.set_icon_name(Some(fw.icon));
-            status.set_subtitle(&fw.text);
-            if fw.alert {
-                ctx.announce_alert("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
+            let show_website_blocking = website_blocking_visible(&caps);
+            group.set_visible(show_website_blocking);
+            if show_website_blocking {
+                let fw = firewall_status_display(net, &s.settings, &caps.os);
+                status_icon.set_icon_name(Some(fw.icon));
+                status.set_subtitle(&fw.text);
+                if fw.alert {
+                    ctx.announce_alert("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
+                } else {
+                    ctx.announce_change("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
+                }
             } else {
-                ctx.announce_change("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
+                ctx.clear_announcement_state("firewall");
             }
 
             let bp = &s.browser_policies;
@@ -1271,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_stays_visible_on_non_linux_without_firewall_capabilities() {
+    fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() {
         for os in ["Windows", "macOS"] {
             let caps = Capabilities {
                 os: os.into(),
@@ -1282,13 +1284,24 @@ mod tests {
                 hardcore: false,
                 ..Default::default()
             };
-            let idle = Status {
-                now: 1000.0,
-                ..Default::default()
-            };
-            assert!(has_interactive_content(&caps, Some(&idle)));
-            assert!(has_interactive_content(&caps, None));
+            assert!(!website_blocking_visible(&caps));
+
+            let mut with_doh = caps.clone();
+            with_doh.encrypted_dns = true;
+            assert!(website_blocking_visible(&with_doh));
+
+            let mut with_https = caps;
+            with_https.https_filter = true;
+            assert!(website_blocking_visible(&with_https));
         }
+
+        let linux_without_fw = Capabilities {
+            os: "Linux".into(),
+            encrypted_dns: false,
+            https_filter: false,
+            ..Default::default()
+        };
+        assert!(website_blocking_visible(&linux_without_fw));
     }
 
     #[test]
