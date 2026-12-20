@@ -41,6 +41,7 @@ pub struct Proc {
     /// Kernel-verified sandbox allow rule on Linux (`flatpak:<app_id>` or
     /// `snap:<pkg>_<app>`), populated only after confirming cgroup scope,
     /// sandbox metadata, and root-owned backing mounts.
+    #[cfg(target_os = "linux")]
     pub verified_sandbox_id: Option<String>,
     /// Tells a reused pid apart from the original process.
     pub start_time: u64,
