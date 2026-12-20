@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, MAX_WEBSITES, WebsiteMode, normalize_app_rule, normalize_domain,
     normalize_schedule,
@@ -54,6 +55,8 @@ pub(super) struct BlockDraft {
     pub(super) locked: bool,
     other_sites: Vec<String>,
     other_apps: Vec<String>,
+    other_pending_site: String,
+    other_pending_app: String,
     site_set: HashSet<String>,
     original_site_set: HashSet<String>,
     exception_set: HashSet<String>,
@@ -79,6 +82,8 @@ impl BlockDraft {
             locked,
             other_sites: Vec::new(),
             other_apps: Vec::new(),
+            other_pending_site: String::new(),
+            other_pending_app: String::new(),
             site_set,
             original_site_set,
             exception_set,
@@ -284,14 +289,30 @@ impl BlockDraft {
         (added, dropped)
     }
 
-    pub(super) fn set_website_mode(&mut self, mode: WebsiteMode) -> bool {
+    pub(super) fn set_website_mode(
+        &mut self,
+        mode: WebsiteMode,
+        pending_site: &mut String,
+    ) -> bool {
         if self.locked || self.config.website_mode == mode {
             return false;
         }
         self.config.website_mode = mode;
         std::mem::swap(&mut self.config.websites, &mut self.other_sites);
+        std::mem::swap(pending_site, &mut self.other_pending_site);
         self.site_set = self.config.websites.iter().cloned().collect();
         true
+    }
+
+    pub(super) fn should_show_exceptions(&self) -> bool {
+        self.config.website_mode == WebsiteMode::Block
+            && (!self.config.website_exceptions.is_empty()
+                || self
+                    .config
+                    .lists
+                    .iter()
+                    .filter_map(|id| lists::get(id))
+                    .any(|list| !list.websites.is_empty()))
     }
 
     pub(super) fn can_add_exceptions(&self) -> bool {
@@ -375,12 +396,13 @@ impl BlockDraft {
         Ok(())
     }
 
-    pub(super) fn set_app_mode(&mut self, mode: AppMode) -> bool {
+    pub(super) fn set_app_mode(&mut self, mode: AppMode, pending_app: &mut String) -> bool {
         if self.locked || self.config.app_mode == mode {
             return false;
         }
         self.config.app_mode = mode;
         std::mem::swap(&mut self.config.apps, &mut self.other_apps);
+        std::mem::swap(pending_app, &mut self.other_pending_app);
         true
     }
 }

@@ -107,6 +107,17 @@ fn allow_only_subtitle(caps: &Capabilities) -> String {
     }
 }
 
+pub(super) fn update_exceptions_visibility(ed: &Editor) {
+    let visible = ed.draft.borrow().should_show_exceptions();
+    ed.exceptions_group.set_visible(visible);
+    if !visible {
+        if !ed.add_exception.text().is_empty() {
+            ed.add_exception.set_text("");
+        }
+        ed.exception_error.clear();
+    }
+}
+
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
     let (total, mode, can_add, can_clear, visible) = {
@@ -146,7 +157,7 @@ fn render_sites(ed: &Rc<Editor>) {
     } else {
         format!("{title} ({total})")
     });
-    ed.exceptions_group.set_visible(mode == WebsiteMode::Block);
+    update_exceptions_visibility(ed);
     rebuild_listbox(&ed.sites, &[ed.add_site.upcast_ref()], |sites_box| {
         sites_box.set_visible(total > 0);
         for (site, removable) in visible {
@@ -234,6 +245,7 @@ fn render_exceptions(ed: &Rc<Editor>) {
     } else {
         format!("Website exceptions ({total})")
     });
+    update_exceptions_visibility(ed);
     rebuild_listbox(
         &ed.exceptions,
         &[ed.add_exception.upcast_ref()],
@@ -591,7 +603,7 @@ pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
 }
 
 pub(super) fn commit_pending_exception(ed: &Rc<Editor>) -> bool {
-    if ed.draft.borrow().config.website_mode != WebsiteMode::Block {
+    if !ed.draft.borrow().should_show_exceptions() {
         return true;
     }
     let text = ed.add_exception.text().to_string();
@@ -666,7 +678,10 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
             } else {
                 WebsiteMode::Block
             };
-            if ed.draft.borrow_mut().set_website_mode(mode) {
+            let mut pending = ed.add_site.text().to_string();
+            if ed.draft.borrow_mut().set_website_mode(mode, &mut pending) {
+                ed.add_site.set_text(&pending);
+                ed.site_error.clear();
                 render_sites(&ed);
             }
         });
@@ -747,7 +762,10 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             } else {
                 AppMode::Block
             };
-            if ed.draft.borrow_mut().set_app_mode(mode) {
+            let mut pending = ed.add_app.text().to_string();
+            if ed.draft.borrow_mut().set_app_mode(mode, &mut pending) {
+                ed.add_app.set_text(&pending);
+                ed.app_error.clear();
                 render_apps(&ed);
             }
         });

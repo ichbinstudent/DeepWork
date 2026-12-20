@@ -1013,3 +1013,204 @@ fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
         ctx.blocks_nav.pop();
     });
 }
+
+fn find_switch_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::SwitchRow> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(row) = w.downcast_ref::<adw::SwitchRow>()
+            && row.title() == title
+        {
+            found = Some(row.clone());
+        }
+    });
+    found
+}
+
+fn find_entry_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::EntryRow> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(row) = w.downcast_ref::<adw::EntryRow>()
+            && row.title() == title
+        {
+            found = Some(row.clone());
+        }
+    });
+    found
+}
+
+fn find_preferences_group_by_title_prefix(
+    root: &gtk::Widget,
+    prefix: &str,
+) -> Option<adw::PreferencesGroup> {
+    let mut found = None;
+    walk_widgets(root, &mut |w| {
+        if found.is_none()
+            && let Some(group) = w.downcast_ref::<adw::PreferencesGroup>()
+            && group.title().starts_with(prefix)
+        {
+            found = Some(group.clone());
+        }
+    });
+    found
+}
+
+fn find_remove_button_in_row(row: &gtk::ListBoxRow) -> Option<gtk::Button> {
+    let mut found = None;
+    walk_widgets(row.upcast_ref(), &mut |w| {
+        if found.is_none()
+            && let Some(btn) = w.downcast_ref::<gtk::Button>()
+            && btn.icon_name().as_deref() == Some("user-trash-symbolic")
+        {
+            found = Some(btn.clone());
+        }
+    });
+    found
+}
+
+#[test]
+fn editor_mode_switches_stash_pending_inputs_and_clear_errors() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("blocks");
+        crate::editor::open(&ctx, None);
+
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+
+        let site_switch = find_switch_row_by_title(root, "Block all websites except these")
+            .expect("website allow-only switch exists");
+        let add_site = find_entry_row_by_title(root, "Add website, e.g. reddit.com")
+            .expect("add_site entry exists");
+        let app_switch = find_switch_row_by_title(root, "Block all apps except these")
+            .expect("app allow-only switch exists");
+        let add_app = find_entry_row_by_title(root, "Add by process name, e.g. steam")
+            .expect("add_app entry exists");
+
+        // Trigger a website validation error, then switch to Allow mode:
+        // error clears immediately and pending text is stashed for Block mode.
+        add_site.set_text("!!!!");
+        add_site.emit_by_name::<()>("apply", &[]);
+        assert!(add_site.has_css_class("error"));
+
+        site_switch.set_active(true);
+        assert_eq!(add_site.text(), "");
+        assert!(!add_site.has_css_class("error"));
+
+        // Switching back to Block restores the stashed Block-mode text.
+        site_switch.set_active(false);
+        assert_eq!(add_site.text(), "!!!!");
+
+        // Valid pending text in Block and Allow modes swaps cleanly back and forth.
+        add_site.set_text("reddit.com");
+        site_switch.set_active(true);
+        assert_eq!(add_site.text(), "");
+        add_site.set_text("docs.rs");
+        site_switch.set_active(false);
+        assert_eq!(add_site.text(), "reddit.com");
+        site_switch.set_active(true);
+        assert_eq!(add_site.text(), "docs.rs");
+
+        // App mode switch stashes Block-mode text, clears app_error, and restores on toggle back.
+        add_app.set_text("steam");
+        app_switch.set_active(true);
+        assert_eq!(add_app.text(), "");
+
+        add_app.set_text("not-a-valid-allow-path");
+        add_app.emit_by_name::<()>("apply", &[]);
+        if cfg!(target_os = "linux") {
+            assert!(add_app.has_css_class("error"));
+        }
+
+        app_switch.set_active(false);
+        assert_eq!(add_app.text(), "steam");
+        assert!(!add_app.has_css_class("error"));
+
+        ctx.blocks_nav.pop();
+    });
+}
+
+#[test]
+fn editor_exceptions_group_gates_on_website_lists_mode_and_saved_exceptions() {
+    run_on_gtk_thread(|| {
+        let is_group_visible = |g: &adw::PreferencesGroup| g.property::<bool>("visible");
+
+        // 1. New manual-only block hides Website exceptions.
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("blocks");
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let exceptions_group =
+            find_preferences_group_by_title_prefix(page.upcast_ref(), "Website exceptions")
+                .expect("exceptions_group exists");
+        assert!(!is_group_visible(&exceptions_group));
+        ctx.blocks_nav.pop();
+
+        // 2. App-only filter list ("browsers") keeps Website exceptions hidden.
+        let mut app_list_block = make_block("blk-browsers", "Offline", false, false);
+        app_list_block.config.lists = vec!["browsers".into()];
+        crate::editor::open(&ctx, Some(&app_list_block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let exceptions_group =
+            find_preferences_group_by_title_prefix(page.upcast_ref(), "Website exceptions")
+                .expect("exceptions_group exists");
+        assert!(!is_group_visible(&exceptions_group));
+        ctx.blocks_nav.pop();
+
+        // 3. Website filter list ("social") shows Website exceptions in Block mode,
+        // hides it in Allow mode, and clears pending add_exception when the list is removed.
+        let mut social_block = make_block("blk-social", "Social", false, false);
+        social_block.config.lists = vec!["social".into()];
+        crate::editor::open(&ctx, Some(&social_block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let exceptions_group = find_preferences_group_by_title_prefix(root, "Website exceptions")
+            .expect("exceptions_group exists");
+        let add_exception = find_entry_row_by_title(root, "Add exception, e.g. linkedin.com")
+            .expect("add_exception entry exists");
+        let site_switch = find_switch_row_by_title(root, "Block all websites except these")
+            .expect("website allow-only switch exists");
+        assert!(is_group_visible(&exceptions_group));
+
+        site_switch.set_active(true);
+        assert!(!is_group_visible(&exceptions_group));
+
+        site_switch.set_active(false);
+        assert!(is_group_visible(&exceptions_group));
+
+        add_exception.set_text("linkedin.com");
+        let list_row = find_row_by_key(root, "social").expect("social list row exists");
+        find_remove_button_in_row(&list_row)
+            .expect("remove button on social list row")
+            .emit_clicked();
+        assert!(!is_group_visible(&exceptions_group));
+        assert_eq!(add_exception.text(), "");
+        ctx.blocks_nav.pop();
+
+        // 4. Removing the last filter list keeps Website exceptions visible while saved
+        // exceptions remain, then hides it once the last saved exception is removed.
+        let mut exc_block = make_block("blk-exc", "With Exceptions", false, false);
+        exc_block.config.lists = vec!["social".into()];
+        exc_block.config.website_exceptions = vec!["linkedin.com".into()];
+        crate::editor::open(&ctx, Some(&exc_block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let exceptions_group = find_preferences_group_by_title_prefix(root, "Website exceptions")
+            .expect("exceptions_group exists");
+        assert!(is_group_visible(&exceptions_group));
+
+        let list_row = find_row_by_key(root, "social").expect("social list row exists");
+        find_remove_button_in_row(&list_row)
+            .expect("remove button on social list row")
+            .emit_clicked();
+        assert!(is_group_visible(&exceptions_group));
+
+        let exc_row = find_row_by_key(root, "linkedin.com").expect("exception row exists");
+        find_remove_button_in_row(&exc_row)
+            .expect("remove button on exception row")
+            .emit_clicked();
+        assert!(!is_group_visible(&exceptions_group));
+        ctx.blocks_nav.pop();
+    });
+}

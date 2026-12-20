@@ -177,9 +177,15 @@ impl Editor {
     }
 
     fn is_dirty(&self) -> bool {
-        self.draft.borrow().is_dirty(
+        let draft = self.draft.borrow();
+        let pending_exception = if draft.should_show_exceptions() {
+            self.add_exception.text()
+        } else {
+            glib::GString::from("")
+        };
+        draft.is_dirty(
             self.add_site.text().as_str(),
-            self.add_exception.text().as_str(),
+            pending_exception.as_str(),
             self.add_app.text().as_str(),
             self.password.text().as_str(),
         )
