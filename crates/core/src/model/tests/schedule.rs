@@ -321,3 +321,97 @@ fn compiled_schedule_handles_skip_until_and_dst_transitions() {
         }
     }
 }
+
+#[test]
+fn schedule_paused_until_suppresses_windows_and_next_start() {
+    let utc = TimeZone::UTC;
+    let mut b = block(BlockConfig {
+        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
+        schedule_enabled: true,
+        ..Default::default()
+    });
+    let compiled = CompiledSchedule::new(&b.config.schedule);
+    let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
+    let mon_0930 = ts_in(2026, 11, MON, 9, 30, &utc);
+    let mon_1000 = ts_in(2026, 11, MON, 10, 0, &utc);
+    let mon_1100 = ts_in(2026, 11, MON, 11, 0, &utc);
+
+    // Pause until 10:00 suppresses the 09:00-10:00 window and advances next start to 11:00.
+    b.rt.schedule_paused_until = mon_1000;
+    assert!(b.sched_window_in(mon_0930, &utc).is_none());
+    assert!(
+        b.sched_window_at(mon_0930, &compiled, minute_of_week_in(mon_0930, &utc))
+            .is_none()
+    );
+    assert_eq!(b.next_sched_start_in(mon_0855, &utc), Some(mon_1100));
+    assert_eq!(
+        b.next_sched_start_at(mon_0855, &compiled, minute_of_week_in(mon_0855, &utc), &utc),
+        Some(mon_1100)
+    );
+    assert_eq!(
+        b.next_sched_start_compiled_in(mon_0855, &compiled, &utc),
+        Some(mon_1100)
+    );
+
+    // Effective suppression is max(skip_until, schedule_paused_until).
+    b.rt.skip_until = mon_1100 + 60.0;
+    assert_eq!(b.schedule_suppressed_until(), mon_1100 + 60.0);
+    assert!(b.sched_window_in(mon_1100 + 30.0, &utc).is_none());
+
+    // Allowance pause_until does not affect schedule suppression.
+    b.rt.skip_until = 0.0;
+    b.rt.schedule_paused_until = 0.0;
+    b.rt.pause_until = mon_1000;
+    assert!(b.sched_window_in(mon_0930, &utc).is_some());
+}
+
+#[test]
+fn parse_schedule_pause_until_supports_durations_and_datetimes() {
+    let utc = TimeZone::UTC;
+    let now = ts_in(2026, 11, MON, 10, 0, &utc);
+
+    assert_eq!(
+        parse_schedule_pause_until_in("30m", now, &utc).unwrap(),
+        now + 1800.0
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("2h", now, &utc).unwrap(),
+        now + 7200.0
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("3d", now, &utc).unwrap(),
+        now + 3.0 * DAY
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("1w", now, &utc).unwrap(),
+        now + 7.0 * DAY
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("1d12h", now, &utc).unwrap(),
+        now + DAY + 12.0 * 3600.0
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("2026-11-10 09:00", now, &utc).unwrap(),
+        ts_in(2026, 11, 10, 9, 0, &utc)
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("2026-11-10T09:00", now, &utc).unwrap(),
+        ts_in(2026, 11, 10, 9, 0, &utc)
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("2026-11-10", now, &utc).unwrap(),
+        ts_in(2026, 11, 10, 0, 0, &utc)
+    );
+    // HH:MM later today stays today; earlier HH:MM rolls to tomorrow.
+    assert_eq!(
+        parse_schedule_pause_until_in("17:30", now, &utc).unwrap(),
+        ts_in(2026, 11, MON, 17, 30, &utc)
+    );
+    assert_eq!(
+        parse_schedule_pause_until_in("08:00", now, &utc).unwrap(),
+        ts_in(2026, 11, MON + 1, 8, 0, &utc)
+    );
+    assert!(parse_schedule_pause_until_in("", now, &utc).is_err());
+    assert!(parse_schedule_pause_until_in("0m", now, &utc).is_err());
+    assert!(parse_schedule_pause_until_in("not-a-date", now, &utc).is_err());
+}

@@ -13,8 +13,9 @@ use crate::dialogs;
 use crate::editor;
 use crate::starters::StarterSection;
 use crate::util::{
-    badge, block_summary, decorative_icon, decorative_lock_icon, dot, focus_listbox, icon_button,
-    icon_button_labeled, pill, rebuild_listbox, set_control_name, set_row_key, text_button,
+    badge, decorative_icon, decorative_lock_icon, dot, focus_listbox, icon_button,
+    icon_button_labeled, idle_block_summary, pill, rebuild_listbox, schedule_paused_pill_text,
+    set_control_name, set_row_key, text_button, text_button_labeled,
 };
 use crate::window::Ctx;
 
@@ -99,7 +100,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     struct BlocksRowKey {
         id: String,
         active: bool,
+        settings_locked: bool,
         badge: (&'static str, &'static str),
+        schedule_paused_until_sec: i64,
+        next_sched_start_sec: Option<i64>,
     }
     let tracker = Rc::new(RefCell::new(BlockListTracker::<BlocksRowKey>::default()));
     let update = {
@@ -109,13 +113,31 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let new_btn = new_btn.clone();
         move || {
             let Some(s) = ctx.store.status() else { return };
+            let now = deepwork_core::now();
+            let paused_sec = |b: &deepwork_core::protocol::BlockStatus| {
+                if b.schedule_paused_until > now {
+                    b.schedule_paused_until.round() as i64
+                } else {
+                    0
+                }
+            };
             let changed = tracker.borrow_mut().changed(
                 &s,
-                |k, b| k.id == b.id && k.active == b.active && k.badge == badge(b),
+                |k, b| {
+                    k.id == b.id
+                        && k.active == b.active
+                        && k.settings_locked == b.settings_locked
+                        && k.badge == badge(b)
+                        && k.schedule_paused_until_sec == paused_sec(b)
+                        && k.next_sched_start_sec == b.next_sched_start.map(|t| t.round() as i64)
+                },
                 |b| BlocksRowKey {
                     id: b.id.clone(),
                     active: b.active,
+                    settings_locked: b.settings_locked,
                     badge: badge(b),
+                    schedule_paused_until_sec: paused_sec(b),
+                    next_sched_start_sec: b.next_sched_start.map(|t| t.round() as i64),
                 },
             );
             if !changed {
@@ -126,7 +148,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 &[empty_btn.upcast_ref(), new_btn.upcast_ref()],
                 |list| {
                     for b in &s.blocks {
-                        let summary = block_summary(&b.config);
+                        let summary = idle_block_summary(b, now);
                         let row = adw::ActionRow::builder()
                             .title(gtk::glib::markup_escape_text(&b.config.name).as_str())
                             .subtitle(gtk::glib::markup_escape_text(&summary).as_str())
@@ -137,8 +159,69 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         if b.config.lock != LockKind::None {
                             row.add_suffix(&decorative_lock_icon(b.config.lock));
                         }
-                        let (text, class) = badge(b);
-                        row.add_suffix(&pill(text, class));
+                        let paused_pill = schedule_paused_pill_text(b, now);
+                        if !b.active
+                            && let Some(ref paused_text) = paused_pill
+                        {
+                            row.add_suffix(&pill(paused_text, "break"));
+                        } else {
+                            let (text, class) = badge(b);
+                            row.add_suffix(&pill(text, class));
+                            if let Some(ref paused_text) = paused_pill {
+                                row.add_suffix(&pill(paused_text, "break"));
+                            }
+                        }
+                        if b.config.schedule_enabled && !b.config.schedule.is_empty() {
+                            if paused_pill.is_some() {
+                                let resume = text_button_labeled(
+                                    "Resume schedule",
+                                    &["flat"],
+                                    &format!("Resume schedule for {}", b.config.name),
+                                );
+                                set_control_name(&resume, "resume-schedule");
+                                {
+                                    let (ctx, id) = (ctx.clone(), b.id.clone());
+                                    resume.connect_clicked(move |_| {
+                                        if let Some(b) = ctx.store.block(&id) {
+                                            dialogs::resume_schedule(&ctx, &b);
+                                        }
+                                    });
+                                }
+                                row.add_suffix(&resume);
+                            } else {
+                                let skip = text_button_labeled(
+                                    "Skip next",
+                                    &["flat"],
+                                    &format!("Skip next scheduled window for {}", b.config.name),
+                                );
+                                set_control_name(&skip, "skip-next");
+                                {
+                                    let (ctx, id) = (ctx.clone(), b.id.clone());
+                                    skip.connect_clicked(move |_| {
+                                        if let Some(b) = ctx.store.block(&id) {
+                                            dialogs::skip_next_schedule(&ctx, &b);
+                                        }
+                                    });
+                                }
+                                row.add_suffix(&skip);
+
+                                let pause = icon_button_labeled(
+                                    "media-playback-pause-symbolic",
+                                    "Pause schedule",
+                                    &format!("Pause schedule for {}", b.config.name),
+                                );
+                                set_control_name(&pause, "pause-schedule");
+                                {
+                                    let (ctx, id) = (ctx.clone(), b.id.clone());
+                                    pause.connect_clicked(move |_| {
+                                        if let Some(b) = ctx.store.block(&id) {
+                                            dialogs::pause_schedule(&ctx, &b);
+                                        }
+                                    });
+                                }
+                                row.add_suffix(&pause);
+                            }
+                        }
                         let action = if b.active {
                             let btn = text_button("Add time", &[]);
                             set_control_name(&btn, "add-time");

@@ -1794,3 +1794,295 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
     assert!(r_rand.ok, "{:?}", r_rand.error);
     assert_eq!(d2.p.blocks[0].config.lock, LockKind::Random);
 }
+
+#[test]
+fn schedule_pause_persists_suppresses_warnings_and_resumes_automatically() {
+    // 2026-11-11 12:00:00 UTC (mid-week, outside DST transitions in all zones).
+    let start1 = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start1) as u32;
+    let before = start1 - 300.0;
+    let mid1 = start1 + 1800.0;
+    let end1 = start1 + 3600.0;
+    let start2 = start1 + 7200.0;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Work".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60], [mow + 120, mow + 180]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.settings.warning_minutes = vec![5];
+
+    // Rejects invalid pause timestamps.
+    for bad in [0.0, f64::NAN, before, before - 10.0, before + 91.0 * DAY] {
+        let r = d.handle(
+            Request::PauseSchedule {
+                id: id.clone(),
+                until: bad,
+            },
+            before,
+        );
+        assert!(!r.ok);
+        assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+    }
+
+    // Pause until end of first window (suppresses the first window).
+    let r = d.handle(
+        Request::PauseSchedule {
+            id: id.clone(),
+            until: end1,
+        },
+        before,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let st = d.status(before);
+    assert_eq!(st.blocks[0].schedule_paused_until, end1);
+    assert_eq!(st.blocks[0].next_sched_start, Some(start2));
+
+    // Persist and reload across a daemon restart.
+    let saved = serde_json::to_string(&d.p).unwrap();
+    let loaded: Persisted = serde_json::from_str(&saved).unwrap();
+    let mut d = Daemon::new_at(loaded, "boot-1".into(), Capabilities::all("test"), before);
+
+    // No warning fires 5 minutes before the suppressed first window.
+    d.tick(before, 1.0, 1.0);
+    assert!(
+        d.events.iter().all(|e| e.kind != "block_warning"),
+        "suppressed window must not emit advance warning"
+    );
+
+    // During the first window, schedule stays suppressed.
+    assert!(d.tick(mid1, 1.0, 1.0).domains.is_empty());
+
+    // After the pause expires, schedule_paused_until clears and second window enforces.
+    d.tick(end1 + 1.0, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.schedule_paused_until, 0.0);
+    assert_eq!(d.status(end1 + 1.0).blocks[0].schedule_paused_until, 0.0);
+    assert!(
+        d.tick(start2 + 60.0, 1.0, 1.0)
+            .domains
+            .contains("reddit.com")
+    );
+}
+
+#[test]
+fn skip_next_schedule_suppresses_single_window_and_resume_restores_warnings() {
+    let start1 = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start1) as u32;
+    let before = start1 - 300.0;
+    let end1 = start1 + 3600.0;
+    let start2 = start1 + 7200.0;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Work".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60], [mow + 120, mow + 180]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.settings.warning_minutes = vec![5];
+
+    // Emit the 5-minute warning before skipping, then skip the first window.
+    d.tick(before, 1.0, 1.0);
+    assert_eq!(
+        d.events
+            .iter()
+            .filter(|e| e.kind == "block_warning")
+            .count(),
+        1
+    );
+
+    let r = d.handle(Request::SkipNextSchedule { id: id.clone() }, before + 1.0);
+    assert!(r.ok, "{:?}", r.error);
+    let st = d.status(before + 1.0);
+    assert!(st.blocks[0].config.schedule_enabled);
+    assert_eq!(st.blocks[0].schedule_paused_until, end1);
+    assert_eq!(st.blocks[0].next_sched_start, Some(start2));
+
+    // Resume clears both schedule_paused_until and skip_until and re-enables warnings.
+    d.p.blocks[0].rt.skip_until = end1;
+    let r = d.handle(Request::ResumeSchedule { id: id.clone() }, before + 2.0);
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].rt.schedule_paused_until, 0.0);
+    assert_eq!(d.p.blocks[0].rt.skip_until, 0.0);
+    let st = d.status(before + 2.0);
+    assert_eq!(st.blocks[0].schedule_paused_until, 0.0);
+    assert_eq!(st.blocks[0].next_sched_start, Some(start1));
+
+    // Advance warning can fire again after resuming.
+    d.tick(before + 3.0, 1.0, 1.0);
+    assert_eq!(
+        d.events
+            .iter()
+            .filter(|e| e.kind == "block_warning")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
+    let start1 = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start1) as u32;
+    let before = start1 - 300.0;
+    let mid1 = start1 + 1800.0;
+    let end1 = start1 + 3600.0;
+
+    // 1. Protected block refuses PauseSchedule and SkipNextSchedule with Locked, but allows ResumeSchedule.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Protected".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Strict,
+            protect_until: before + DAY,
+            ..Default::default()
+        },
+        None,
+    );
+    let r = d.handle(
+        Request::PauseSchedule {
+            id: id.clone(),
+            until: end1,
+        },
+        before,
+    );
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    let r = d.handle(Request::SkipNextSchedule { id: id.clone() }, before);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    assert!(
+        d.handle(Request::ResumeSchedule { id: id.clone() }, before)
+            .ok
+    );
+
+    // 2. Active locked block refuses PauseSchedule and SkipNextSchedule with Locked.
+    let (mut d_lock, id_lock) = daemon_with(
+        BlockConfig {
+            name: "LockedActive".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Random,
+            ..Default::default()
+        },
+        None,
+    );
+    let r = d_lock.handle(
+        Request::SkipNextSchedule {
+            id: id_lock.clone(),
+        },
+        mid1,
+    );
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // 3. Frozen daemon refuses PauseSchedule/SkipNextSchedule with Locked, but allows ResumeSchedule.
+    let (mut d_frz, id_frz) = daemon_with(
+        BlockConfig {
+            name: "Frozen".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d_frz.p.frozen_until = before + 600.0;
+    assert_eq!(
+        d_frz
+            .handle(Request::SkipNextSchedule { id: id_frz.clone() }, before)
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+    assert!(
+        d_frz
+            .handle(Request::ResumeSchedule { id: id_frz.clone() }, before)
+            .ok
+    );
+
+    // 4. Active unlocked (LockKind::None) block requires exit cooldown for SkipNextSchedule.
+    let (mut d_open, id_open) = daemon_with(
+        BlockConfig {
+            name: "OpenActive".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    let r1 = d_open.handle(
+        Request::SkipNextSchedule {
+            id: id_open.clone(),
+        },
+        mid1,
+    );
+    assert!(!r1.ok);
+    assert_eq!(r1.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d_open.status(mid1).blocks[0].exit_cooldown_action,
+        Some(ExitCooldownAction::SchedulePause)
+    );
+    let ready = mid1 + EXIT_COOLDOWN_SECONDS + 1.0;
+    let r2 = d_open.handle(
+        Request::SkipNextSchedule {
+            id: id_open.clone(),
+        },
+        ready,
+    );
+    assert!(r2.ok, "{:?}", r2.error);
+    assert_eq!(d_open.p.blocks[0].rt.schedule_paused_until, end1);
+
+    // 5. Daemon::start clears skip_until without wiping future schedule_paused_until.
+    d_open.p.blocks[0].rt.skip_until = end1;
+    let r_start = d_open.handle(
+        Request::StartBlock {
+            id: id_open.clone(),
+            minutes: 15,
+        },
+        ready + 1.0,
+    );
+    assert!(r_start.ok, "{:?}", r_start.error);
+    assert_eq!(d_open.p.blocks[0].rt.skip_until, 0.0);
+    assert_eq!(d_open.p.blocks[0].rt.schedule_paused_until, end1);
+}
+
+#[test]
+fn clock_jump_shifts_schedule_paused_until_and_skip_until() {
+    let start1 = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start1) as u32;
+    let before = start1 - 300.0;
+    let pause_until = before + 7200.0;
+    let skip_until = before + 3600.0;
+    let (mut d, _id) = daemon_with(
+        BlockConfig {
+            name: "Jump".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d.tick(before, 1.0, 1.0);
+    d.p.blocks[0].rt.schedule_paused_until = pause_until;
+    d.p.blocks[0].rt.skip_until = skip_until;
+
+    // Simulate a +3600s forward wall-clock jump while only 1s of monotonic time passed.
+    let jumped_now = before + 3601.0;
+    d.tick(jumped_now, 3601.0, 1.0);
+    assert!((d.p.blocks[0].rt.schedule_paused_until - (pause_until + 3600.0)).abs() < 1.0);
+    assert!((d.p.blocks[0].rt.skip_until - (skip_until + 3600.0)).abs() < 1.0);
+}

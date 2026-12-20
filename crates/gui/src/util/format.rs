@@ -148,6 +148,32 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
     parts.join(" · ")
 }
 
+/// Pill text when a block's schedule is temporarily paused or skipped, e.g.
+/// `"Paused until Mon 09:00"`.
+pub fn schedule_paused_pill_text(b: &BlockStatus, now: f64) -> Option<String> {
+    if b.config.schedule_enabled && b.schedule_paused_until > now {
+        Some(format!(
+            "Paused until {}",
+            format_time(b.schedule_paused_until)
+        ))
+    } else {
+        None
+    }
+}
+
+/// Subtitle for an idle block row, appending the next scheduled start time
+/// when the schedule is paused or skipped.
+pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
+    let mut s = block_summary(&b.config);
+    if b.config.schedule_enabled
+        && b.schedule_paused_until > now
+        && let Some(next) = b.next_sched_start
+    {
+        s.push_str(&format!(" · Next: {}", format_time(next)));
+    }
+    s
+}
+
 /// One-line live state for an active block.
 pub fn live_line(b: &BlockStatus, now: f64) -> String {
     if b.paused {

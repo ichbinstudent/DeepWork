@@ -93,6 +93,10 @@ pub const STRICT_UNDO_GRACE: f64 = 60.0;
 pub const MAX_PROTECT_DAYS: u32 = 90;
 /// Maximum horizon (seconds) for `protect_until` dates.
 pub const MAX_PROTECT_SECONDS: f64 = MAX_PROTECT_DAYS as f64 * DAY;
+/// Maximum horizon (days) for `schedule_paused_until` deadlines.
+pub const MAX_SCHEDULE_PAUSE_DAYS: u32 = MAX_PROTECT_DAYS;
+/// Maximum horizon (seconds) for `schedule_paused_until` deadlines.
+pub const MAX_SCHEDULE_PAUSE_SECONDS: f64 = MAX_SCHEDULE_PAUSE_DAYS as f64 * DAY;
 /// Daemon-enforced cooldown before stopping, deleting, weakening, or taking a
 /// break from an active unlocked (`LockKind::None`) block.
 pub const EXIT_COOLDOWN_SECONDS: f64 = 30.0;
@@ -123,6 +127,7 @@ pub enum ExitCooldownAction {
     Delete,
     Update,
     Break,
+    SchedulePause,
 }
 
 // --------------------------------------------------------------------------- secrets

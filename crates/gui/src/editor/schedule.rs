@@ -3,14 +3,16 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::describe_schedule;
 use deepwork_core::model::LockKind;
+use deepwork_core::{describe_schedule, format_time};
 
 use super::draft::{RangeLockState, per_day_schedule_ranges};
 use super::{Editor, boxed_list, group};
 use crate::a11y;
+use crate::dialogs;
 use crate::util::{
-    FormError, decorative_icon, icon_button, pill, rebuild_listbox, set_control_name, set_row_key,
+    FormError, decorative_icon, icon_button, pill, rebuild_listbox, schedule_paused_pill_text,
+    set_control_name, set_row_key, text_button_labeled,
 };
 use crate::widgets::schedule::ScheduleGrid;
 
@@ -121,6 +123,10 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         .active(cfg.schedule_enabled)
         .build();
     sched_group.add(&sched_switch);
+    if let Some(ref block_id) = ed.id {
+        let pause_row = build_schedule_pause_row(ed, block_id);
+        sched_group.add(&pause_row);
+    }
     // Point out that an unlocked schedule can be switched off mid-block.
     let sched_hint = adw::ActionRow::builder()
         .title("Can be switched off at any time")
@@ -426,4 +432,134 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     }
 
     (sched_group, sched_hint)
+}
+
+fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title("Temporary pause or skip")
+        .build();
+    let suffix_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let paused_pill = pill("", "break");
+    let skip_btn = text_button_labeled("Skip next", &["flat"], "Skip next scheduled window");
+    set_control_name(&skip_btn, "skip-next");
+    let pause_btn = text_button_labeled("Pause schedule", &["flat"], "Pause schedule");
+    set_control_name(&pause_btn, "pause-schedule");
+    let resume_btn = text_button_labeled("Resume", &["flat"], "Resume schedule");
+    set_control_name(&resume_btn, "resume-schedule");
+
+    suffix_box.append(&paused_pill);
+    suffix_box.append(&skip_btn);
+    suffix_box.append(&pause_btn);
+    suffix_box.append(&resume_btn);
+    row.add_suffix(&suffix_box);
+
+    {
+        let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
+        skip_btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::skip_next_schedule(&ctx, &b);
+            }
+        });
+    }
+    {
+        let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
+        pause_btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::pause_schedule(&ctx, &b);
+            }
+        });
+    }
+    {
+        let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
+        resume_btn.connect_clicked(move |_| {
+            if let Some(b) = ctx.store.block(&id) {
+                dialogs::resume_schedule(&ctx, &b);
+            }
+        });
+    }
+
+    let sync = {
+        let ctx_weak = Rc::downgrade(&ed.ctx);
+        let id = block_id.to_string();
+        let row_weak = row.downgrade();
+        let pill_weak = paused_pill.downgrade();
+        let skip_weak = skip_btn.downgrade();
+        let pause_weak = pause_btn.downgrade();
+        let resume_weak = resume_btn.downgrade();
+        move || {
+            let (
+                Some(ctx),
+                Some(row),
+                Some(paused_pill),
+                Some(skip_btn),
+                Some(pause_btn),
+                Some(resume_btn),
+            ) = (
+                ctx_weak.upgrade(),
+                row_weak.upgrade(),
+                pill_weak.upgrade(),
+                skip_weak.upgrade(),
+                pause_weak.upgrade(),
+                resume_weak.upgrade(),
+            )
+            else {
+                return;
+            };
+            let Some(b) = ctx.store.block(&id) else {
+                row.set_visible(false);
+                return;
+            };
+            let has_schedule = b.config.schedule_enabled && !b.config.schedule.is_empty();
+            row.set_visible(has_schedule);
+            if !has_schedule {
+                return;
+            }
+            let now = deepwork_core::now();
+            a11y::set_label(
+                &skip_btn,
+                &format!("Skip next scheduled window for {}", b.config.name),
+            );
+            a11y::set_label(&pause_btn, &format!("Pause schedule for {}", b.config.name));
+            a11y::set_label(
+                &resume_btn,
+                &format!("Resume schedule for {}", b.config.name),
+            );
+            if let Some(paused_text) = schedule_paused_pill_text(&b, now) {
+                row.set_title("Schedule paused");
+                let subtitle = match b.next_sched_start {
+                    Some(next) => format!("Next window: {}", format_time(next)),
+                    None => "Resumes automatically".to_string(),
+                };
+                row.set_subtitle(&subtitle);
+                paused_pill.set_label(&paused_text);
+                paused_pill.set_visible(true);
+                skip_btn.set_visible(false);
+                pause_btn.set_label("Change…");
+                pause_btn.set_visible(true);
+                resume_btn.set_visible(true);
+            } else {
+                row.set_title("Temporary pause or skip");
+                let subtitle = match b.next_sched_start {
+                    Some(next) => format!("Next scheduled window: {}", format_time(next)),
+                    None => {
+                        "Pause until a date or skip the next occurrence without turning the schedule off."
+                            .to_string()
+                    }
+                };
+                row.set_subtitle(&subtitle);
+                paused_pill.set_visible(false);
+                skip_btn.set_visible(true);
+                pause_btn.set_label("Pause schedule");
+                pause_btn.set_visible(true);
+                resume_btn.set_visible(false);
+            }
+        }
+    };
+    sync();
+    ed.ctx.store.subscribe_ui(sync);
+    row
 }

@@ -101,6 +101,7 @@ pub(crate) struct DashboardBlockKey {
     pub id: String,
     pub active: bool,
     pub session_locked: bool,
+    pub settings_locked: bool,
     pub in_undo_grace: bool,
     pub cooldown_phase: u8,
     pub on_break: bool,
@@ -108,6 +109,16 @@ pub(crate) struct DashboardBlockKey {
     pub can_break: bool,
     pub on_cooldown: bool,
     pub protected: bool,
+    pub schedule_paused_until_sec: i64,
+    pub next_sched_start_sec: Option<i64>,
+}
+
+fn active_deadline_sec(deadline: f64, now: f64) -> i64 {
+    if deadline > now {
+        deadline.round() as i64
+    } else {
+        0
+    }
 }
 
 impl DashboardBlockKey {
@@ -116,6 +127,7 @@ impl DashboardBlockKey {
             id: b.id.clone(),
             active: b.active,
             session_locked: b.session_locked,
+            settings_locked: b.settings_locked,
             in_undo_grace: b.undo_grace_until > now,
             cooldown_phase: cooldown_phase(b, now),
             on_break: b.on_break,
@@ -123,6 +135,8 @@ impl DashboardBlockKey {
             can_break: b.allowance_left >= 60.0,
             on_cooldown: b.break_cooldown_until > now,
             protected: b.protected,
+            schedule_paused_until_sec: active_deadline_sec(b.schedule_paused_until, now),
+            next_sched_start_sec: b.next_sched_start.map(|t| t.round() as i64),
         }
     }
 
@@ -130,6 +144,7 @@ impl DashboardBlockKey {
         self.id == b.id
             && self.active == b.active
             && self.session_locked == b.session_locked
+            && self.settings_locked == b.settings_locked
             && self.in_undo_grace == (b.undo_grace_until > now)
             && self.cooldown_phase == cooldown_phase(b, now)
             && self.on_break == b.on_break
@@ -137,6 +152,8 @@ impl DashboardBlockKey {
             && self.can_break == (b.allowance_left >= 60.0)
             && self.on_cooldown == (b.break_cooldown_until > now)
             && self.protected == b.protected
+            && self.schedule_paused_until_sec == active_deadline_sec(b.schedule_paused_until, now)
+            && self.next_sched_start_sec == b.next_sched_start.map(|t| t.round() as i64)
     }
 }
 

@@ -280,6 +280,8 @@ fn shift_block_for_clock_jump(
     });
     shift(&mut b.rt.session_until);
     shift(&mut b.rt.session_start);
+    shift(&mut b.rt.skip_until);
+    shift(&mut b.rt.schedule_paused_until);
     shift(&mut b.rt.cycle_start);
     shift(&mut b.rt.pause_until);
     shift(&mut b.rt.break_cooldown_until);

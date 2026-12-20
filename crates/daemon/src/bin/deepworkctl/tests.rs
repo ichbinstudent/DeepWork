@@ -1251,3 +1251,40 @@ fn run_break_and_end_break_in_process() {
         },
     );
 }
+
+#[test]
+fn pause_schedule_cli_parsing_and_status_display() {
+    let t = 1_794_214_500.0;
+    let (key, until, spec) = parse_pause_schedule(&["Work", "2h"], t).unwrap();
+    assert_eq!(key, "Work");
+    assert_eq!(until, t + 7200.0);
+    assert_eq!(spec, "2h");
+
+    let (key2, _until2, spec2) = parse_pause_schedule(&["Work", "2026-11-10", "09:00"], t).unwrap();
+    assert_eq!(key2, "Work");
+    assert_eq!(spec2, "2026-11-10 09:00");
+
+    assert!(parse_pause_schedule(&["Work"], t).is_err());
+
+    let mut b = sample_block("id-sched", "Work");
+    b.config.schedule_enabled = true;
+    b.config.schedule = vec![[540, 1020]];
+    b.schedule_paused_until = t + 3600.0;
+    let idle_line = format_status_line(&b, t);
+    assert!(
+        idle_line.contains("schedule paused until"),
+        "expected paused schedule state in: {idle_line}"
+    );
+
+    b.active = true;
+    b.window_end = Some(t + 1800.0);
+    let active_line = format_status_line(&b, t);
+    assert!(
+        active_line.contains("schedule paused until"),
+        "expected paused schedule note on active line: {active_line}"
+    );
+
+    assert!(USAGE.contains("pause-schedule"));
+    assert!(USAGE.contains("skip-next"));
+    assert!(USAGE.contains("resume-schedule"));
+}

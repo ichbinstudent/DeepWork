@@ -289,6 +289,9 @@ pub struct BlockRuntime {
     pub session_until: f64,
     /// A scheduled window was stopped early; ignore the schedule until then.
     pub skip_until: f64,
+    /// Schedule is temporarily paused or next occurrence skipped until this timestamp.
+    #[serde(default)]
+    pub schedule_paused_until: f64,
     /// Temporary unlock window for stopping an active session.
     pub session_unlocked_until: f64,
     /// Temporary unlock window for weakening or deleting protected settings.
@@ -375,9 +378,24 @@ impl Block {
         self.sched_window_in(now, &current_zone())
     }
 
+    /// Effective schedule suppression deadline (`max(skip_until, schedule_paused_until)`).
+    pub fn schedule_suppressed_until(&self) -> f64 {
+        let skip = if self.rt.skip_until.is_finite() {
+            self.rt.skip_until
+        } else {
+            0.0
+        };
+        let paused = if self.rt.schedule_paused_until.is_finite() {
+            self.rt.schedule_paused_until
+        } else {
+            0.0
+        };
+        skip.max(paused).max(0.0)
+    }
+
     /// [`Block::sched_window`] as if the system were in another time zone.
     pub fn sched_window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
-        if !self.config.schedule_enabled || self.rt.skip_until > now {
+        if !self.config.schedule_enabled || self.schedule_suppressed_until() > now {
             return None;
         }
         schedule_window_in(&self.config.schedule, now, zone)
@@ -391,14 +409,14 @@ impl Block {
         compiled: &CompiledSchedule,
         mow: f64,
     ) -> Option<(f64, f64)> {
-        if !self.config.schedule_enabled || self.rt.skip_until > now {
+        if !self.config.schedule_enabled || self.schedule_suppressed_until() > now {
             return None;
         }
         compiled.window_at_mow(now, mow)
     }
 
     /// Timestamp of the next upcoming scheduled window start after `now`,
-    /// ignoring starts covered by `skip_until`.
+    /// ignoring starts covered by `skip_until` or `schedule_paused_until`.
     pub fn next_sched_start(&self, now: f64) -> Option<f64> {
         self.next_sched_start_in(now, &current_zone())
     }
@@ -409,8 +427,9 @@ impl Block {
             return None;
         }
         let start = next_schedule_start_in(&self.config.schedule, now, zone)?;
-        if self.rt.skip_until > start {
-            return next_schedule_start_from(&self.config.schedule, self.rt.skip_until, true, zone);
+        let suppressed_until = self.schedule_suppressed_until();
+        if suppressed_until > start {
+            return next_schedule_start_from(&self.config.schedule, suppressed_until, true, zone);
         }
         Some(start)
     }
@@ -428,8 +447,9 @@ impl Block {
             return None;
         }
         let start = compiled.next_start_at_mow(now, mow, false)?;
-        if self.rt.skip_until > start {
-            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        let suppressed_until = self.schedule_suppressed_until();
+        if suppressed_until > start {
+            return compiled.next_start_from_in(suppressed_until, true, zone);
         }
         Some(start)
     }
@@ -445,8 +465,9 @@ impl Block {
             return None;
         }
         let start = compiled.next_start_from_in(now, false, zone)?;
-        if self.rt.skip_until > start {
-            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        let suppressed_until = self.schedule_suppressed_until();
+        if suppressed_until > start {
+            return compiled.next_start_from_in(suppressed_until, true, zone);
         }
         Some(start)
     }

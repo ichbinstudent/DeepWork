@@ -146,6 +146,16 @@ pub enum Request {
     EndBreak {
         id: String,
     },
+    PauseSchedule {
+        id: String,
+        until: f64,
+    },
+    SkipNextSchedule {
+        id: String,
+    },
+    ResumeSchedule {
+        id: String,
+    },
     Freeze {
         minutes: u32,
     },
@@ -224,6 +234,10 @@ impl Response {
     }
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// What a client gets to see about a block (never the password hash).
 /// Fields missing from an older service's answer take their defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -244,6 +258,13 @@ pub struct BlockStatus {
     pub session_until: f64,
     pub window_start: Option<f64>,
     pub window_end: Option<f64>,
+    /// Effective schedule pause or skip deadline (`0.0` when inactive).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub schedule_paused_until: f64,
+    /// Timestamp of the next upcoming scheduled window start after `now`,
+    /// respecting any active schedule pause or skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_sched_start: Option<f64>,
     pub pause_until: f64,
     /// Cooldown deadline before another break may start (0 = none).
     #[serde(default)]
