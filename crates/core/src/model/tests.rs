@@ -1135,6 +1135,141 @@ fn warning_minutes_validation_parsing_and_serde() {
 }
 
 #[test]
+fn compiled_schedule_matches_uncompiled_across_edge_cases() {
+    let utc = TimeZone::UTC;
+    let schedules: &[Vec<[u32; 2]>] = &[
+        vec![],
+        vec![[9 * 60, 17 * 60]],
+        // Multi-range with touching ranges that merge.
+        vec![
+            [9 * 60, 10 * 60],
+            [10 * 60, 12 * 60],
+            [14 * 60, 16 * 60],
+            [2 * 1440 + 8 * 60, 2 * 1440 + 9 * 60],
+        ],
+        // Sunday 22:00 -> Monday 02:00 wrap.
+        vec![[6 * 1440 + 22 * 60, WEEK_MINUTES], [0, 120]],
+        // Full-week rolling horizon.
+        vec![[0, WEEK_MINUTES]],
+    ];
+
+    let sample_times = [
+        ts_in(2026, 11, MON - 1, 21, 59, &utc),
+        ts_in(2026, 11, MON - 1, 22, 0, &utc),
+        ts_in(2026, 11, MON - 1, 23, 59, &utc),
+        ts_in(2026, 11, MON, 0, 0, &utc),
+        ts_in(2026, 11, MON, 1, 0, &utc),
+        ts_in(2026, 11, MON, 2, 0, &utc),
+        ts_in(2026, 11, MON, 8, 59, &utc),
+        ts_in(2026, 11, MON, 9, 0, &utc),
+        ts_in(2026, 11, MON, 10, 0, &utc),
+        ts_in(2026, 11, MON, 12, 0, &utc),
+        ts_in(2026, 11, MON, 14, 0, &utc),
+        ts_in(2026, 11, MON, 16, 0, &utc),
+        ts_in(2026, 11, MON, 17, 0, &utc),
+        ts_in(2026, 11, MON + 2, 8, 30, &utc),
+    ];
+
+    for sched in schedules {
+        let before_compile = schedule_compile_count();
+        let compiled = CompiledSchedule::new(sched);
+        assert_eq!(schedule_compile_count(), before_compile + 1);
+        assert_eq!(compiled.is_empty(), sched.is_empty());
+
+        for &t in &sample_times {
+            let mow = minute_of_week_in(t, &utc);
+
+            // Queries on CompiledSchedule must never trigger recompilation.
+            let c0 = schedule_compile_count();
+            let got_w_mow = compiled.window_at_mow(t, mow);
+            let got_w_in = compiled.window_in(t, &utc);
+            let got_next_excl = compiled.next_start_at_mow(t, mow, false);
+            let got_next_incl = compiled.next_start_at_mow(t, mow, true);
+            let got_next_excl_in = compiled.next_start_from_in(t, false, &utc);
+            let got_next_incl_in = compiled.next_start_from_in(t, true, &utc);
+            assert_eq!(schedule_compile_count(), c0);
+
+            assert_eq!(got_w_mow, got_w_in);
+            assert_eq!(got_w_mow, schedule_window_in(sched, t, &utc));
+            assert_eq!(got_next_excl, got_next_excl_in);
+            assert_eq!(got_next_incl, got_next_incl_in);
+            assert_eq!(
+                got_next_excl,
+                next_schedule_start_from(sched, t, false, &utc)
+            );
+            assert_eq!(
+                got_next_incl,
+                next_schedule_start_from(sched, t, true, &utc)
+            );
+        }
+    }
+}
+
+#[test]
+fn compiled_schedule_handles_skip_until_and_dst_transitions() {
+    let utc = TimeZone::UTC;
+    let mut b = block(BlockConfig {
+        schedule: vec![[9 * 60, 10 * 60], [11 * 60, 12 * 60]],
+        schedule_enabled: true,
+        ..Default::default()
+    });
+    let compiled = CompiledSchedule::new(&b.config.schedule);
+    let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
+    let mon_0900 = ts_in(2026, 11, MON, 9, 0, &utc);
+    let mon_1000 = ts_in(2026, 11, MON, 10, 0, &utc);
+    let mon_1100 = ts_in(2026, 11, MON, 11, 0, &utc);
+    let mow_0855 = minute_of_week_in(mon_0855, &utc);
+
+    for skip in [0.0, mon_0855, mon_0900, mon_1000, mon_1100] {
+        b.rt.skip_until = skip;
+        let expected = b.next_sched_start_in(mon_0855, &utc);
+        let c0 = schedule_compile_count();
+        assert_eq!(
+            b.next_sched_start_at(mon_0855, &compiled, mow_0855, &utc),
+            expected
+        );
+        assert_eq!(
+            b.next_sched_start_compiled_in(mon_0855, &compiled, &utc),
+            expected
+        );
+        assert_eq!(schedule_compile_count(), c0);
+    }
+
+    // DST spring-forward (2026-03-08) and fall-back (2026-11-01) in America/New_York.
+    let ny = TimeZone::get("America/New_York").unwrap();
+    // Sunday 01:00-04:00 local time.
+    let dst_sched = [[6 * 1440 + 60, 6 * 1440 + 4 * 60]];
+    let compiled_dst = CompiledSchedule::new(&dst_sched);
+    let spring_base = jiff::civil::date(2026, 3, 8)
+        .at(0, 30, 0, 0)
+        .to_zoned_datetime(ny.clone())
+        .unwrap()
+        .timestamp()
+        .as_second() as f64;
+    let fall_base = jiff::civil::date(2026, 11, 1)
+        .at(0, 30, 0, 0)
+        .to_zoned_datetime(ny.clone())
+        .unwrap()
+        .timestamp()
+        .as_second() as f64;
+
+    for base in [spring_base, fall_base] {
+        for half_hour in 0..=8 {
+            let t = base + half_hour as f64 * 1800.0;
+            let mow = minute_of_week_in(t, &ny);
+            assert_eq!(
+                compiled_dst.window_at_mow(t, mow),
+                schedule_window_in(&dst_sched, t, &ny)
+            );
+            assert_eq!(
+                compiled_dst.next_start_at_mow(t, mow, false),
+                next_schedule_start_in(&dst_sched, t, &ny)
+            );
+        }
+    }
+}
+
+#[test]
 fn domain_matches_set_matches_domain_matches_semantics_exactly() {
     let domains = [
         "",
