@@ -203,5 +203,5 @@ If you have a pre-built Win32 window helper (`windowed.exe` compiled from `.gith
 
 ## Repository Conventions
 
-- Put unit tests in a sibling `tests.rs` file (`#[cfg(test)] mod tests;`), not inline. CodeQL (`.github/workflows/codeql.yml`) skips `tests.rs` files.
+- Put unit tests in a sibling `tests.rs` file or `tests/` directory (`#[cfg(test)] mod tests;`), not inline. CodeQL (`.github/workflows/codeql.yml`) skips `tests.rs` files and `tests/` directories.
 - Never weaken or disable Clippy lints, `deny.toml` policies, or CI checks to make local checks pass.

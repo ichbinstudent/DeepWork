@@ -1,0 +1,214 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use deepwork_core::model::{
+    COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, current_zone, minute_of_week_in, system_zone,
+    today_key,
+};
+use deepwork_core::{format_duration, format_time};
+
+use crate::webfilter::{BlockMeta, SiteBlockEvent};
+
+use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
+use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan};
+
+impl Daemon {
+    /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines.
+    pub fn tick_clock(&mut self, wall: f64, mono: f64) -> Arc<Plan> {
+        let stats_mono_dt = self
+            .last_tick_mono
+            .map(|prev| (mono - prev).max(0.0))
+            .unwrap_or(0.0);
+        self.last_tick_mono = Some(mono);
+        self.sync_clock_and_zone(wall, mono, system_zone());
+        let clock_jumped = std::mem::take(&mut self.clock_jumped_since_tick);
+        self.finish_tick(wall, stats_mono_dt, clock_jumped)
+    }
+
+    /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
+    /// the last tick according to the wall clock and the monotonic clock.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
+        let clock_jumped = self.adjust_for_clock_jump(now, wall_dt, mono_dt);
+        self.follow_zone(now);
+        self.finish_tick(now, mono_dt, clock_jumped)
+    }
+
+    fn finish_tick(&mut self, now: f64, mono_dt: f64, clock_jumped: bool) -> Arc<Plan> {
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        let mut windows = std::mem::take(&mut self.tick_windows);
+        windows.clear();
+        windows.reserve(self.p.blocks.len());
+        for b in &self.p.blocks {
+            windows.push(self.block_window_at(b, now, mow));
+        }
+        self.advance_blocks(now, &windows);
+        let plan = self.build_plan(now, &windows);
+        self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
+        self.tick_windows = windows;
+        self.update_stats(now, mono_dt, plan.frozen);
+        plan
+    }
+
+    fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
+        let boot = &self.boot_id;
+        let cutoff = today_key(now - 8.0 * DAY);
+        for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
+            let in_window = window.is_some();
+            if let Some((start, _)) = window {
+                if b.rt.lock_boot_id.is_empty() {
+                    b.rt.lock_boot_id = boot.clone();
+                    self.runtime_dirty = true;
+                }
+                if !(start..=now).contains(&b.rt.cycle_start) {
+                    b.rt.cycle_start = start;
+                    self.runtime_dirty = true;
+                }
+            } else {
+                if !b.rt.lock_boot_id.is_empty()
+                    || b.rt.session_until != 0.0
+                    || b.rt.cycle_start != 0.0
+                    || b.rt.undo_grace_until != 0.0
+                    || !b.rt.exit_cooldowns.is_empty()
+                {
+                    b.rt.lock_boot_id.clear();
+                    b.rt.session_until = 0.0;
+                    b.rt.session_start = 0.0;
+                    b.rt.cycle_start = 0.0;
+                    b.rt.undo_grace_until = 0.0;
+                    b.rt.exit_cooldowns.clear();
+                    self.runtime_dirty = true;
+                }
+            }
+            if b.rt.undo_grace_until != 0.0 && b.rt.undo_grace_until <= now {
+                b.rt.undo_grace_until = 0.0;
+                self.runtime_dirty = true;
+            }
+            if b.rt.cooldown_unlock_at != 0.0
+                && (now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+                    || !b.locked_for_window(now, boot, in_window))
+            {
+                b.rt.cooldown_unlock_at = 0.0;
+                self.runtime_dirty = true;
+            }
+            if b.rt.session_unlocked_until != 0.0
+                && (b.rt.session_unlocked_until <= now || !in_window)
+            {
+                b.rt.session_unlocked_until = 0.0;
+                self.runtime_dirty = true;
+            }
+            if b.rt.settings_unlocked_until != 0.0 && b.rt.settings_unlocked_until <= now {
+                b.rt.settings_unlocked_until = 0.0;
+                self.runtime_dirty = true;
+            }
+            if !b.rt.exit_cooldowns.is_empty() {
+                let before = b.rt.exit_cooldowns.len();
+                b.rt.exit_cooldowns
+                    .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+                if b.rt.exit_cooldowns.len() != before {
+                    self.runtime_dirty = true;
+                }
+            }
+            if b.rt.pause_until != 0.0 && b.rt.pause_until <= now {
+                if has_break_cooldown(b.config.lock) {
+                    let until = b.rt.pause_until + LOCKED_BREAK_COOLDOWN;
+                    if until > now {
+                        b.rt.break_cooldown_until = b.rt.break_cooldown_until.max(until);
+                    }
+                }
+                b.rt.pause_until = 0.0;
+                b.rt.pause_grant = 0.0;
+                b.rt.pause_key.clear();
+                self.runtime_dirty = true;
+            }
+            if b.rt.break_cooldown_until != 0.0 && b.rt.break_cooldown_until <= now {
+                b.rt.break_cooldown_until = 0.0;
+                self.runtime_dirty = true;
+                self.plan_dirty = true;
+            }
+            b.rt.allowance_used.retain(|k, _| *k > cutoff);
+        }
+    }
+
+    fn update_stats(&mut self, now: f64, mono_dt: f64, frozen: bool) {
+        if !self.was_enforcing.is_empty() || frozen {
+            let dt = mono_dt.clamp(0.0, 5.0);
+            if dt > 0.0 {
+                self.day(now).focus_seconds += dt;
+                self.stats_dirty = true;
+            }
+        }
+        if self.p.stats.len() > 400 {
+            let cutoff = today_key(now - 400.0 * DAY);
+            let before = self.p.stats.len();
+            self.p.stats.retain(|k, _| *k > cutoff);
+            if self.p.stats.len() != before {
+                self.stats_dirty = true;
+            }
+        }
+    }
+
+    pub fn record_kills(&mut self, now: f64, kills: Vec<(String, String)>) {
+        for (app, block) in kills {
+            let day = self.day(now);
+            day.blocked_apps += 1;
+            *day.apps.entry(app.clone()).or_default() += 1;
+            self.push_event(
+                now,
+                "app_blocked",
+                format!("{app} is blocked"),
+                format!("Blocked by “{block}”"),
+            );
+            self.runtime_dirty = true;
+        }
+    }
+
+    pub fn record_site_blocks(&mut self, now: f64, blocks: Vec<SiteBlockEvent>) {
+        for ev in blocks {
+            let title = format!("{} is blocked", ev.host);
+            let body = format_site_block_body(ev.meta.as_ref(), now);
+            self.push_event(now, "site_blocked", title, body);
+        }
+    }
+
+    pub fn record_website_blocks(&mut self, now: f64, blocks: BTreeMap<String, u32>) {
+        let mut recorded = false;
+        for (domain, count) in blocks {
+            if count == 0 {
+                continue;
+            }
+            let day = self.day(now);
+            day.blocked_websites = day.blocked_websites.saturating_add(count);
+            if let Some(existing) = day.websites.get_mut(&domain) {
+                *existing = existing.saturating_add(count);
+            } else if day.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
+                day.websites.insert(domain, count);
+            }
+            recorded = true;
+        }
+        if recorded {
+            self.stats_dirty = true;
+        }
+    }
+}
+
+fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {
+    let Some(m) = meta else {
+        return "Blocked by DeepWork.".into();
+    };
+    let mut parts = vec![format!("Blocked by “{}”", m.block_name)];
+    if let Some(until) = m.unblock_at.filter(|&u| u > now) {
+        let rem = format_duration(until - now);
+        let at = format_time(until);
+        if at.is_empty() {
+            parts.push(format!("unblocks in {rem}"));
+        } else {
+            parts.push(format!("unblocks in {rem} ({at})"));
+        }
+    }
+    if m.break_available {
+        parts.push("break available".into());
+    }
+    parts.join(" · ")
+}

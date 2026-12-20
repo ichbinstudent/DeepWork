@@ -1,0 +1,600 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use super::lock::{
+    COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, ExitCooldownAction, HARDCORE_LIST, LockKind,
+    UnlockScope, random_text,
+};
+use super::schedule::{
+    CompiledSchedule, TimeZone, current_zone, next_schedule_start_from, next_schedule_start_in,
+    schedule_window_in, today_key,
+};
+use super::validation::{domain_matches, domain_matches_set};
+
+/// What a block's own website rules mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebsiteMode {
+    /// Block the websites on the list (plus included filter lists, minus
+    /// non-hardcore exceptions).
+    #[default]
+    Block,
+    /// Block every website except those on the list. Websites of included
+    /// filter lists stay blocked even if the list allows them.
+    Allow,
+}
+
+/// What a block's own app rules mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    /// Close the apps on the list.
+    #[default]
+    Block,
+    /// Close every app except those on the list. Apps of included filter
+    /// lists stay blocked even if the list allows them.
+    Allow,
+}
+
+/// Upper limit for a block's own websites (imports can be large).
+pub const MAX_WEBSITES: usize = 20_000;
+pub const MAX_APPS: usize = 2_000;
+
+pub const COLORS: &[&str] = &[
+    "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
+];
+
+/// User-editable settings of a block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockConfig {
+    pub name: String,
+    pub color: String,
+    /// Websites to block, or with [`WebsiteMode::Allow`] the only ones allowed.
+    pub websites: Vec<String>,
+    pub website_mode: WebsiteMode,
+    /// Domains excluded from this block's effective deny set in [`WebsiteMode::Block`].
+    /// Never excludes domains from [`HARDCORE_LIST`] on hardcore blocks.
+    pub website_exceptions: Vec<String>,
+    /// Apps to block, or with [`AppMode::Allow`] the only ones allowed.
+    pub apps: Vec<String>,
+    pub app_mode: AppMode,
+    /// Ids of built-in filter lists (see [`crate::lists`]).
+    pub lists: Vec<String>,
+    /// `[start, end)` ranges in minutes of the week, Monday 00:00 = 0.
+    pub schedule: Vec<[u32; 2]>,
+    pub schedule_enabled: bool,
+    #[serde(default)]
+    pub lock: LockKind,
+    pub random_length: u32,
+    /// Minutes to wait before a [`LockKind::Cooldown`] unlock can be confirmed.
+    pub cooldown_minutes: u32,
+    /// Minutes per day the block may be paused.
+    pub allowance_minutes: u32,
+    /// Pomodoro: focus minutes before a break (0 = off).
+    pub break_every: u32,
+    /// Pomodoro: break minutes.
+    pub break_length: u32,
+    /// Settings cannot be weakened before this timestamp.
+    pub protect_until: f64,
+}
+
+impl Default for BlockConfig {
+    fn default() -> Self {
+        Self {
+            name: "New block".into(),
+            color: "blue".into(),
+            websites: vec![],
+            website_mode: WebsiteMode::Block,
+            website_exceptions: vec![],
+            apps: vec![],
+            app_mode: AppMode::Block,
+            lists: vec![],
+            schedule: vec![],
+            schedule_enabled: false,
+            lock: LockKind::Random,
+            random_length: 32,
+            cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
+            allowance_minutes: 0,
+            break_every: 0,
+            break_length: 0,
+            protect_until: 0.0,
+        }
+    }
+}
+
+impl BlockConfig {
+    /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
+    /// those of every included filter list, minus non-hardcore
+    /// [`BlockConfig::website_exceptions`] in [`WebsiteMode::Block`].
+    pub fn effective_websites(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = match self.website_mode {
+            WebsiteMode::Block => self.websites.iter().cloned().collect(),
+            WebsiteMode::Allow => BTreeSet::new(),
+        };
+        for l in self.effective_lists() {
+            out.extend(l.websites.iter().map(|w| w.to_string()));
+        }
+        if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
+            let exceptions: HashSet<&str> =
+                self.website_exceptions.iter().map(String::as_str).collect();
+            out.retain(|d| !domain_matches_set(d, &exceptions));
+            if self.lock == LockKind::Hardcore
+                && let Some(hc) = crate::lists::get(HARDCORE_LIST)
+            {
+                out.extend(hc.websites.iter().map(|w| w.to_string()));
+            }
+        }
+        out
+    }
+
+    /// With [`WebsiteMode::Allow`], the domains of the only websites that may
+    /// be reached (websites of [`BlockConfig::effective_websites`] stay blocked
+    /// all the same).
+    pub fn allowed_websites(&self) -> Option<&[String]> {
+        (self.website_mode == WebsiteMode::Allow).then_some(&self.websites[..])
+    }
+
+    /// Rules of the apps this block closes by name: its own (unless they are
+    /// the allowed ones) plus those of every included filter list
+    /// (deduplicated, ignoring case).
+    pub fn effective_apps(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let own = match self.app_mode {
+            AppMode::Block => &self.apps[..],
+            AppMode::Allow => &[],
+        };
+        let lists = self.effective_lists().into_iter();
+        own.iter()
+            .cloned()
+            .chain(lists.flat_map(|l| l.apps.iter().map(|a| a.rule.to_string())))
+            .filter(|a| seen.insert(a.to_lowercase()))
+            .collect()
+    }
+
+    /// With [`AppMode::Allow`], the rules of the only apps that may run
+    /// (apps of [`BlockConfig::effective_apps`] are closed all the same).
+    pub fn allowed_apps(&self) -> Option<&[String]> {
+        (self.app_mode == AppMode::Allow).then_some(&self.apps[..])
+    }
+
+    /// Included filter lists, plus the VPN list for hardcore blocks.
+    pub fn effective_lists(&self) -> Vec<&'static crate::lists::FilterList> {
+        let mut ids: Vec<&str> = self.lists.iter().map(String::as_str).collect();
+        if self.lock == LockKind::Hardcore && !ids.contains(&HARDCORE_LIST) {
+            ids.push(HARDCORE_LIST);
+        }
+        ids.into_iter().filter_map(crate::lists::get).collect()
+    }
+
+    pub fn blocks_nothing(&self) -> bool {
+        if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
+            return false;
+        }
+        if !self.apps.is_empty() {
+            return false;
+        }
+        if self.lock == LockKind::Hardcore
+            && crate::lists::get(HARDCORE_LIST)
+                .is_some_and(|hc| !hc.apps.is_empty() || !hc.websites.is_empty())
+        {
+            return false;
+        }
+        if self
+            .lists
+            .iter()
+            .filter_map(|id| crate::lists::get(id))
+            .any(|l| !l.apps.is_empty())
+        {
+            return false;
+        }
+        if self.website_exceptions.is_empty() {
+            if !self.websites.is_empty() {
+                return false;
+            }
+            return !self
+                .lists
+                .iter()
+                .filter_map(|id| crate::lists::get(id))
+                .any(|l| !l.websites.is_empty());
+        }
+        let excluded = |d: &str| {
+            self.website_exceptions
+                .iter()
+                .any(|ex| domain_matches(d, ex))
+        };
+        if self.websites.iter().any(|d| !excluded(d)) {
+            return false;
+        }
+        for l in self.lists.iter().filter_map(|id| crate::lists::get(id)) {
+            if l.websites.iter().any(|d| !excluded(d)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// State that only the daemon writes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockRuntime {
+    pub session_start: f64,
+    pub session_until: f64,
+    /// A scheduled window was stopped early; ignore the schedule until then.
+    pub skip_until: f64,
+    /// Temporary unlock window for stopping an active session.
+    pub session_unlocked_until: f64,
+    /// Temporary unlock window for weakening or deleting protected settings.
+    pub settings_unlocked_until: f64,
+    /// Allowance break.
+    pub pause_until: f64,
+    /// Seconds granted for the active allowance break (caps early-end refunds).
+    pub pause_grant: f64,
+    /// Local date key (`YYYY-MM-DD`) where the active allowance break was debited.
+    pub pause_key: String,
+    /// Cooldown deadline before another break may start on locked blocks.
+    #[serde(default)]
+    pub break_cooldown_until: f64,
+    /// Where the pomodoro rhythm of the current window started: its start,
+    /// or when the rhythm last changed. Moving the window's start (more
+    /// schedule time, a time zone change) doesn't move the rhythm, so it
+    /// can't jump into a break. Ignored when it's before the window.
+    pub cycle_start: f64,
+    /// Boot in which the current window was locked (restart lock).
+    pub lock_boot_id: String,
+    /// Boot in which the "protect until" date was set (restart lock).
+    pub protect_boot_id: String,
+    /// Timestamp when a pending [`LockKind::Cooldown`] unlock finishes counting
+    /// down and enters its claim window (`0.0` = no pending request).
+    pub cooldown_unlock_at: f64,
+    /// End of the short undo grace window after starting a `Strict` or
+    /// `Hardcore` session (`0.0` = not in grace window).
+    pub undo_grace_until: f64,
+    /// Per-action exit cooldown deadlines for an active `LockKind::None` block.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exit_cooldowns: BTreeMap<ExitCooldownAction, f64>,
+    /// date (YYYY-MM-DD) -> seconds of allowance used.
+    pub allowance_used: BTreeMap<String, f64>,
+}
+
+/// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.
+pub mod arc_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, T>(value: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        value.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        T::deserialize(deserializer).map(Arc::new)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Block {
+    pub id: String,
+    #[serde(with = "arc_serde")]
+    pub config: Arc<BlockConfig>,
+    pub password_hash: String,
+    pub rt: BlockRuntime,
+}
+
+impl Block {
+    pub fn new(config: BlockConfig) -> Self {
+        let id: String = random_text(12).to_lowercase();
+        Self {
+            id,
+            config: Arc::new(config),
+            ..Default::default()
+        }
+    }
+
+    pub fn session_active(&self, now: f64) -> bool {
+        self.rt.session_until > now
+    }
+
+    pub fn sched_window(&self, now: f64) -> Option<(f64, f64)> {
+        self.sched_window_in(now, &current_zone())
+    }
+
+    /// [`Block::sched_window`] as if the system were in another time zone.
+    pub fn sched_window_in(&self, now: f64, zone: &TimeZone) -> Option<(f64, f64)> {
+        if !self.config.schedule_enabled || self.rt.skip_until > now {
+            return None;
+        }
+        schedule_window_in(&self.config.schedule, now, zone)
+    }
+
+    /// [`Block::sched_window`] using a precomputed [`CompiledSchedule`] and
+    /// `mow = minute_of_week_in(now, zone)`.
+    pub fn sched_window_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+    ) -> Option<(f64, f64)> {
+        if !self.config.schedule_enabled || self.rt.skip_until > now {
+            return None;
+        }
+        compiled.window_at_mow(now, mow)
+    }
+
+    /// Timestamp of the next upcoming scheduled window start after `now`,
+    /// ignoring starts covered by `skip_until`.
+    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
+        self.next_sched_start_in(now, &current_zone())
+    }
+
+    /// [`Block::next_sched_start`] in the given time zone.
+    pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
+        if !self.config.schedule_enabled {
+            return None;
+        }
+        let start = next_schedule_start_in(&self.config.schedule, now, zone)?;
+        if self.rt.skip_until > start {
+            return next_schedule_start_from(&self.config.schedule, self.rt.skip_until, true, zone);
+        }
+        Some(start)
+    }
+
+    /// [`Block::next_sched_start`] using a precomputed [`CompiledSchedule`]
+    /// and `mow = minute_of_week_in(now, zone)`.
+    pub fn next_sched_start_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> Option<f64> {
+        if !self.config.schedule_enabled {
+            return None;
+        }
+        let start = compiled.next_start_at_mow(now, mow, false)?;
+        if self.rt.skip_until > start {
+            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        }
+        Some(start)
+    }
+
+    /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`].
+    pub fn next_sched_start_compiled_in(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        zone: &TimeZone,
+    ) -> Option<f64> {
+        if !self.config.schedule_enabled {
+            return None;
+        }
+        let start = compiled.next_start_from_in(now, false, zone)?;
+        if self.rt.skip_until > start {
+            return compiled.next_start_from_in(self.rt.skip_until, true, zone);
+        }
+        Some(start)
+    }
+
+    /// The enforcement window `(start, end)` covering `now`, if any.
+    pub fn window(&self, now: f64) -> Option<(f64, f64)> {
+        self.combine_window(now, self.sched_window(now))
+    }
+
+    /// [`Block::window`] using a precomputed [`CompiledSchedule`] and
+    /// `mow = minute_of_week_in(now, zone)`.
+    pub fn window_at(&self, now: f64, compiled: &CompiledSchedule, mow: f64) -> Option<(f64, f64)> {
+        self.combine_window(now, self.sched_window_at(now, compiled, mow))
+    }
+
+    fn combine_window(&self, now: f64, sched: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        let session = self.session_active(now).then_some((
+            if self.rt.session_start > 0.0 {
+                self.rt.session_start
+            } else {
+                now
+            },
+            self.rt.session_until,
+        ));
+        match (session, sched) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn in_window(&self, now: f64) -> bool {
+        self.window(now).is_some()
+    }
+
+    /// `(on_break, seconds_until_switch)` when pomodoro breaks are configured.
+    pub fn pomodoro(&self, now: f64) -> Option<(bool, f64)> {
+        if self.config.break_every == 0 || self.config.break_length == 0 {
+            return None;
+        }
+        self.pomodoro_for_window(now, self.window(now))
+    }
+
+    /// [`Block::pomodoro`] computed from an already-resolved active `window`.
+    pub fn pomodoro_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<(bool, f64)> {
+        let (every, length) = (
+            self.config.break_every as f64 * 60.0,
+            self.config.break_length as f64 * 60.0,
+        );
+        if every <= 0.0 || length <= 0.0 {
+            return None;
+        }
+        let (start, _) = window?;
+        // A rhythm pinned earlier in this window wins over the window's start.
+        let start = if (start..=now).contains(&self.rt.cycle_start) {
+            self.rt.cycle_start
+        } else {
+            start
+        };
+        let pos = (now - start).rem_euclid(every + length);
+        Some(if pos < every {
+            (false, every - pos)
+        } else {
+            (true, every + length - pos)
+        })
+    }
+
+    pub fn paused(&self, now: f64) -> bool {
+        self.rt.pause_until > now
+    }
+
+    pub fn on_break(&self, now: f64) -> bool {
+        self.paused(now) || self.pomodoro(now).is_some_and(|p| p.0)
+    }
+
+    /// [`Block::on_break`] computed from an already-resolved active `window`.
+    pub fn on_break_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
+        self.paused(now) || self.pomodoro_for_window(now, window).is_some_and(|p| p.0)
+    }
+
+    pub fn enforcing(&self, now: f64) -> bool {
+        self.in_window(now) && !self.on_break(now)
+    }
+
+    /// [`Block::enforcing`] computed from an already-resolved active `window`.
+    pub fn enforcing_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
+        window.is_some() && !self.on_break_for_window(now, window)
+    }
+
+    /// The "protect settings until" date is in force. It follows the lock
+    /// type: a restart lock lifts it after a reboot; random text and password
+    /// locks can lift it temporarily through [`Block::settings_locked`]'s
+    /// unlock window.
+    pub fn protection_active(&self, now: f64, boot_id: &str) -> bool {
+        if self.config.protect_until <= now {
+            return false;
+        }
+        match self.config.lock {
+            LockKind::Restart => {
+                self.rt.protect_boot_id.is_empty() || self.rt.protect_boot_id == boot_id
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether a newly started `Strict` or `Hardcore` session is still within
+    /// its short undo grace window.
+    pub fn in_undo_grace(&self, now: f64) -> bool {
+        self.config.lock.is_strict() && self.rt.undo_grace_until > now && self.session_active(now)
+    }
+
+    /// Whether a cooldown unlock request is currently counting down.
+    pub fn cooldown_pending(&self, now: f64) -> bool {
+        self.config.lock == LockKind::Cooldown && self.rt.cooldown_unlock_at > now
+    }
+
+    /// End of the active claim window if a cooldown countdown has finished and
+    /// can currently be confirmed.
+    pub fn cooldown_claim_until(&self, now: f64) -> Option<f64> {
+        if self.config.lock != LockKind::Cooldown || self.rt.cooldown_unlock_at <= 0.0 {
+            return None;
+        }
+        let claim_end = self.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
+        (now >= self.rt.cooldown_unlock_at && now < claim_end).then_some(claim_end)
+    }
+
+    fn running_locked(&self, now: f64, boot_id: &str) -> bool {
+        self.running_locked_for_window(now, boot_id, self.in_window(now))
+    }
+
+    fn running_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        in_window
+            && !self.in_undo_grace(now)
+            && match self.config.lock {
+                LockKind::None => false,
+                LockKind::Restart => {
+                    self.rt.lock_boot_id.is_empty() || self.rt.lock_boot_id == boot_id
+                }
+                _ => true,
+            }
+    }
+
+    /// Whether the running session may NOT be stopped right now.
+    pub fn session_locked(&self, now: f64, boot_id: &str) -> bool {
+        self.running_locked(now, boot_id) && self.rt.session_unlocked_until <= now
+    }
+
+    /// [`Block::session_locked`] computed from an already-resolved `in_window` flag.
+    pub fn session_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        self.running_locked_for_window(now, boot_id, in_window)
+            && self.rt.session_unlocked_until <= now
+    }
+
+    /// Whether the block's settings may NOT be weakened or deleted right now.
+    pub fn settings_locked(&self, now: f64, boot_id: &str) -> bool {
+        (self.running_locked(now, boot_id) || self.protection_active(now, boot_id))
+            && self.rt.settings_unlocked_until <= now
+    }
+
+    /// [`Block::settings_locked`] computed from an already-resolved `in_window` flag.
+    pub fn settings_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        (self.running_locked_for_window(now, boot_id, in_window)
+            || self.protection_active(now, boot_id))
+            && self.rt.settings_unlocked_until <= now
+    }
+
+    /// Whether the given unlock scope is currently locked.
+    pub fn locked_for(&self, scope: UnlockScope, now: f64, boot_id: &str) -> bool {
+        match scope {
+            UnlockScope::Session => self.session_locked(now, boot_id),
+            UnlockScope::Settings => self.settings_locked(now, boot_id),
+        }
+    }
+
+    /// Whether either the active session or settings protection is currently locked.
+    pub fn locked(&self, now: f64, boot_id: &str) -> bool {
+        self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
+    }
+
+    /// [`Block::locked`] computed from an already-resolved `in_window` flag.
+    pub fn locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+        self.session_locked_for_window(now, boot_id, in_window)
+            || self.settings_locked_for_window(now, boot_id, in_window)
+    }
+
+    /// End of the current hardcore window: while it runs, nobody gets
+    /// administrator rights. Breaks don't count as an end, and the initial
+    /// undo grace window defers admin revocation until it expires.
+    pub fn hardcore_until(&self, now: f64) -> Option<f64> {
+        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
+            return None;
+        }
+        self.window(now).map(|w| w.1)
+    }
+
+    /// [`Block::hardcore_until`] computed from an already-resolved active `window`.
+    pub fn hardcore_until_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<f64> {
+        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
+            return None;
+        }
+        window.map(|w| w.1)
+    }
+
+    pub fn allowance_left(&self, now: f64) -> f64 {
+        if self.config.allowance_minutes == 0 {
+            return 0.0;
+        }
+        let used = self
+            .rt
+            .allowance_used
+            .get(&today_key(now))
+            .copied()
+            .unwrap_or(0.0);
+        (self.config.allowance_minutes as f64 * 60.0 - used).max(0.0)
+    }
+}

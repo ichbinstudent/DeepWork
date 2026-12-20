@@ -1,0 +1,438 @@
+//! Daemon state machine: request handling and per-tick bookkeeping.
+//!
+//! No I/O happens here; `tick` returns a [`Plan`] that the enforcer applies.
+
+mod blocks;
+mod breaks;
+mod clock;
+mod config_io;
+mod hardcore;
+mod locks;
+mod plan;
+mod requests;
+mod status;
+mod tick;
+mod warnings;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use deepwork_core::model::{
+    Block, CompiledSchedule, Settings, TimeZone, fixed_zone, today_key, utc_offset,
+};
+use deepwork_core::protocol::{
+    Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus, Response, Stats,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::procs::AppRules;
+use crate::webfilter::BlockMeta;
+
+pub(crate) use requests::{encode_ok_wire, take_non_empty_password};
+
+use self::locks::{
+    MAX_GUESS_WAIT, RANDOM_MIN_TYPING_FLOOR, RANDOM_SECONDS_PER_CHAR, RandomChallenge,
+};
+use self::warnings::WarningKey;
+
+pub(crate) fn min_typing_seconds(char_count: usize) -> f64 {
+    (char_count as f64 * RANDOM_SECONDS_PER_CHAR).max(RANDOM_MIN_TYPING_FLOOR)
+}
+
+const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
+const MAX_FREEZE_MINUTES: u32 = 60 * 12;
+const MAX_EVENTS: usize = 200;
+/// More blocks than anyone needs; keeps the state file bounded.
+const MAX_BLOCKS: usize = 500;
+/// Upper limit on websites across all blocks combined; keeps the state file
+/// and generated `/etc/hosts` bounded.
+pub(crate) const MAX_TOTAL_WEBSITES: usize = 50_000;
+/// Maximum distinct blocked domains recorded per day in `DayStats.websites`.
+pub(crate) const MAX_STATS_WEBSITES_PER_DAY: usize = 100;
+/// Version of the state file's format. Bump it only for changes older
+/// releases can't read; every release must keep loading all earlier
+/// formats (tested with the files in `tests/data`).
+pub const STATE_FORMAT: u32 = 1;
+
+/// Serializable representation of the system time zone for persistence across
+/// daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedZone {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iana: Option<String>,
+    #[serde(default)]
+    pub offset_secs: i32,
+}
+
+impl PersistedZone {
+    pub fn from_zone(zone: &TimeZone, now: f64) -> Self {
+        Self {
+            iana: zone.iana_name().map(str::to_string),
+            offset_secs: utc_offset(zone, now),
+        }
+    }
+
+    pub fn to_zone(&self) -> TimeZone {
+        self.iana
+            .as_deref()
+            .and_then(|name| TimeZone::get(name).ok())
+            .unwrap_or_else(|| fixed_zone(self.offset_secs))
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Persisted {
+    /// [`STATE_FORMAT`] of the release that wrote it (0: written before
+    /// formats were numbered, same as 1).
+    pub format: u32,
+    pub blocks: Vec<Block>,
+    pub frozen_until: f64,
+    pub stats: Stats,
+    pub settings: Settings,
+    /// Start of the current stretch of hardcore mode: administrator rights
+    /// kept away without a break of [`HARDCORE_BREAK`] or more (0: none).
+    pub hardcore_since: f64,
+    /// When administrator rights were last kept away.
+    pub hardcore_last: f64,
+    /// Websites of locked blocks, numbered in the order they were first
+    /// locked (see [`Plan::priority`]).
+    #[serde(with = "deepwork_core::model::arc_serde")]
+    pub lock_order: Arc<BTreeMap<String, u64>>,
+    pub next_lock_order: u64,
+    /// Last synced wall-clock timestamp (Unix seconds) for cross-restart skew detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wall: Option<f64>,
+    /// Last synced boot-time monotonic seconds for same-boot cross-restart skew detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mono: Option<f64>,
+    /// Boot id when `last_wall` / `last_mono` were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_boot_id: Option<String>,
+    /// Last observed system time zone for cross-restart zone-change detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_zone: Option<PersistedZone>,
+    /// Block id -> wrong passwords in a row, and when the next guess may come.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guesses: BTreeMap<String, (u32, f64)>,
+}
+
+/// What the enforcer should do right now.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Plan {
+    pub domains: BTreeSet<String>,
+    /// Active block metadata per blocked domain (matched block name, unblock
+    /// timestamp, and whether a break is currently available).
+    pub domain_meta: BTreeMap<String, BlockMeta>,
+    /// `domains`, most important first: websites of locked blocks in the
+    /// order they were locked, then the rest. Where only some fit (subdomains
+    /// in the hosts file, browser 1000-entry blocklists) the first ones
+    /// win, so adding websites to a locked block, which is allowed, can't
+    /// push out ones it already blocked.
+    pub priority: Vec<String>,
+    /// Active website allowlist sets (one per enforcing block with
+    /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
+    /// active: a site is allowed only when *every* set permits it and
+    /// `domains` does not deny it.
+    pub allow_domains: Vec<BTreeSet<String>>,
+    /// Effective allowed domains across `allow_domains` (excluding any domain
+    /// denied by `domains`), ordered by lock priority for browser policies.
+    pub allowed_priority: Vec<String>,
+    pub apps: AppRules,
+    pub frozen: bool,
+    /// Block encrypted DNS servers (only while websites are blocked).
+    pub block_doh: bool,
+    /// Send web traffic through the HTTPS filter (only while websites are blocked).
+    pub https_filter: bool,
+    /// Refuse traffic through VPN tunnels (a hardcore block is active).
+    pub block_tunnels: bool,
+    /// Keep administrator rights away until this time (0 = not now).
+    pub hardcore_until: f64,
+}
+
+pub struct Daemon {
+    pub p: Persisted,
+    pub boot_id: String,
+    pub config_dirty: bool,
+    pub runtime_dirty: bool,
+    pub stats_dirty: bool,
+    /// Monotonic counter incremented each time a config snapshot is taken.
+    pub(crate) config_save_seq: u64,
+    /// Monotonic counter incremented each time a runtime snapshot is taken.
+    pub(crate) runtime_save_seq: u64,
+    challenges: HashMap<String, RandomChallenge>,
+    /// Block id -> failed random-text unlock attempts in a row, and when the next attempt may come.
+    random_backoff: HashMap<String, (u32, f64)>,
+    /// Block id -> recent `UnlockChallenge` timestamps for rate-limiting.
+    challenge_requests: HashMap<String, VecDeque<f64>>,
+    /// Block ids with a password verification currently running outside the lock.
+    verifying: HashSet<String>,
+    events: VecDeque<Event>,
+    next_seq: u64,
+    was_enforcing: HashSet<String>,
+    was_active: HashSet<String>,
+    was_on_break: HashSet<String>,
+    was_locked: HashSet<String>,
+    was_frozen: bool,
+    was_hardcore: bool,
+    /// Already-emitted advance warnings keyed by `(block_id, kind, target_sec, lead_minutes)`.
+    sent_warnings: HashSet<WarningKey>,
+    cached_plan: Option<Arc<Plan>>,
+    plan_dirty: bool,
+    #[allow(dead_code)]
+    plan_generation: u64,
+    /// The time zone of the last tick; schedules follow the system's.
+    zone: Option<TimeZone>,
+    /// Last synced wall-clock timestamp (shared by ticks and IPC requests).
+    last_wall: Option<f64>,
+    /// Last synced monotonic clock timestamp (shared by ticks and IPC requests).
+    last_mono: Option<f64>,
+    /// Monotonic timestamp of the last `tick_clock` call (used for focus stats).
+    last_tick_mono: Option<f64>,
+    /// Accumulated `(wall_dt - mono_dt)` skew not yet compensated.
+    skew_acc: f64,
+    /// Whether a clock jump was compensated since the last `tick_clock` call.
+    clock_jumped_since_tick: bool,
+    /// Reported by the enforcer after each tick.
+    pub net: NetStatus,
+    pub hardcore: HardcoreStatus,
+    /// What this OS supports; requests for anything else are refused.
+    pub caps: Capabilities,
+    /// Monotonic version bumped whenever block configs or settings change.
+    pub config_version: u64,
+    /// Precomputed `(effective_website_count, effective_app_count)` per block id.
+    block_counts: HashMap<String, (usize, usize)>,
+    /// Precomputed 3-week merged schedules per block id.
+    compiled_schedules: HashMap<String, CompiledSchedule>,
+    /// Reusable scratch buffer holding each block's active window during a tick.
+    tick_windows: Vec<Option<(f64, f64)>>,
+}
+
+#[derive(Debug)]
+struct RequestError {
+    code: ErrorCode,
+    message: String,
+}
+
+impl RequestError {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
+    }
+}
+
+impl From<&str> for RequestError {
+    fn from(message: &str) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
+    }
+}
+
+type R<T> = Result<T, RequestError>;
+
+/// Outcome of the first phase of [`Request::Unlock`].
+pub enum UnlockStep {
+    /// Request finished (unlocked, refused, or non-password lock).
+    Done(Response),
+    /// Password verification must run outside the lock, then complete via
+    /// [`Daemon::finish_password_unlock`].
+    VerifyPassword { hash: String },
+}
+
+fn wrap<T: Serialize>(r: R<T>) -> Response {
+    match r {
+        Ok(v) => Response::ok(v),
+        Err(e) => Response::refusal(e.code, e.message),
+    }
+}
+
+impl Daemon {
+    pub fn new(p: Persisted, boot_id: String, caps: Capabilities) -> Self {
+        Self::new_at(p, boot_id, caps, deepwork_core::now())
+    }
+
+    pub(crate) fn new_at(mut p: Persisted, boot_id: String, caps: Capabilities, now: f64) -> Self {
+        p.format = STATE_FORMAT;
+        let block_ids: HashSet<&str> = p.blocks.iter().map(|b| b.id.as_str()).collect();
+        p.guesses.retain(|id, _| block_ids.contains(id.as_str()));
+        let max_deadline = now + MAX_GUESS_WAIT;
+        for (_, next) in p.guesses.values_mut() {
+            if !next.is_finite() || *next < 0.0 {
+                *next = 0.0;
+            } else if *next > max_deadline {
+                *next = max_deadline;
+            }
+        }
+        let block_counts = p
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.id.clone(),
+                    (
+                        b.config.effective_websites().len(),
+                        b.config.effective_apps().len(),
+                    ),
+                )
+            })
+            .collect();
+        let compiled_schedules = p
+            .blocks
+            .iter()
+            .map(|b| (b.id.clone(), CompiledSchedule::new(&b.config.schedule)))
+            .collect();
+        let tick_windows = Vec::with_capacity(p.blocks.len());
+        let same_boot = !boot_id.is_empty() && p.last_boot_id.as_deref() == Some(boot_id.as_str());
+        let last_wall = p.last_wall.filter(|t| t.is_finite() && *t > 0.0);
+        let last_mono = if same_boot && crate::STEADY_IS_BOOT_TIME {
+            p.last_mono.filter(|t| t.is_finite() && *t >= 0.0)
+        } else {
+            None
+        };
+        let zone = p.last_zone.as_ref().map(PersistedZone::to_zone);
+        Self {
+            p,
+            boot_id,
+            config_dirty: false,
+            runtime_dirty: false,
+            stats_dirty: false,
+            config_save_seq: 0,
+            runtime_save_seq: 0,
+            challenges: HashMap::new(),
+            random_backoff: HashMap::new(),
+            challenge_requests: HashMap::new(),
+            verifying: HashSet::new(),
+            events: VecDeque::new(),
+            next_seq: 1,
+            was_enforcing: HashSet::new(),
+            was_active: HashSet::new(),
+            was_on_break: HashSet::new(),
+            was_locked: HashSet::new(),
+            was_frozen: false,
+            was_hardcore: false,
+            sent_warnings: HashSet::new(),
+            cached_plan: None,
+            plan_dirty: true,
+            plan_generation: 0,
+            zone,
+            last_wall,
+            last_mono,
+            last_tick_mono: None,
+            skew_acc: 0.0,
+            clock_jumped_since_tick: false,
+            net: NetStatus::default(),
+            hardcore: HardcoreStatus::default(),
+            caps,
+            config_version: 1,
+            block_counts,
+            compiled_schedules,
+            tick_windows,
+        }
+    }
+
+    fn bump_config_version(&mut self) {
+        self.config_version = self.config_version.wrapping_add(1).max(1);
+    }
+
+    fn block_counts_for(&self, b: &Block) -> (usize, usize) {
+        self.block_counts.get(&b.id).copied().unwrap_or_else(|| {
+            (
+                b.config.effective_websites().len(),
+                b.config.effective_apps().len(),
+            )
+        })
+    }
+
+    fn block_window_at(&self, b: &Block, now: f64, mow: f64) -> Option<(f64, f64)> {
+        if let Some(compiled) = self.compiled_schedules.get(&b.id) {
+            b.window_at(now, compiled, mow)
+        } else {
+            b.window(now)
+        }
+    }
+
+    fn block_blocks_nothing(&self, b: &Block) -> bool {
+        if b.config.allowed_websites().is_some() || b.config.allowed_apps().is_some() {
+            return false;
+        }
+        match self.block_counts.get(&b.id) {
+            Some(&(websites, apps)) => websites == 0 && apps == 0,
+            None => b.config.blocks_nothing(),
+        }
+    }
+
+    pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
+        self.events.push_back(Event {
+            seq: self.next_seq,
+            ts: now,
+            kind: kind.into(),
+            title,
+            body,
+        });
+        self.next_seq += 1;
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    fn day(&mut self, now: f64) -> &mut DayStats {
+        self.p.stats.entry(today_key(now)).or_default()
+    }
+
+    fn block_mut(&mut self, id: &str) -> R<&mut Block> {
+        self.p
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))
+    }
+
+    fn check_not_frozen(&self, now: f64) -> R<()> {
+        if self.p.frozen_until > now {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Blocks can't be changed during a freeze",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn minutes_text(minutes: u32) -> String {
+    if minutes == 1 {
+        "1 minute".into()
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
+/// "5 seconds", "1 minute", "5 minutes".
+fn seconds_text(secs: f64) -> String {
+    let secs = secs.ceil().max(1.0) as u64;
+    match secs {
+        1 => "1 second".into(),
+        2..60 => format!("{secs} seconds"),
+        _ => match secs.div_ceil(60) {
+            1 => "1 minute".into(),
+            m => format!("{m} minutes"),
+        },
+    }
+}
+
+fn join_human(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [rest @ .., last] => format!("{} or {}", rest.join(", "), last),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,753 @@
+use std::collections::{BTreeSet, HashSet};
+
+use super::super::*;
+
+/// Whatever is accepted as a website or app can't break out of the
+/// hosts file, a policy file or the registry.
+#[test]
+fn accepted_rules_are_safe() {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let pieces = [
+        "a",
+        "Z",
+        "0",
+        "-",
+        ".",
+        "*.",
+        "www.",
+        "https://",
+        "/",
+        "?",
+        "#",
+        "@",
+        ":",
+        " ",
+        "\n",
+        "\r",
+        "\t",
+        "\0",
+        "\"",
+        "'",
+        "\\",
+        "<",
+        "&",
+        "%",
+        "ü",
+        "é",
+        "例",
+        "😀",
+        "com",
+        "x--",
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ];
+    for _ in 0..20_000 {
+        let n = next() % 12;
+        let raw: String = (0..n)
+            .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+            .collect();
+        if let Ok(d) = normalize_domain(&raw) {
+            assert!(
+                d.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'),
+                "{raw:?} -> {d:?}"
+            );
+        }
+        if let Ok(a) = normalize_app(&raw) {
+            assert!(!a.contains('\n') && !a.contains('\0'), "{raw:?} -> {a:?}");
+        }
+    }
+}
+
+#[test]
+fn domains_are_normalized() {
+    assert_eq!(
+        normalize_domain("https://www.Reddit.com/r/rust?x=1").unwrap(),
+        "reddit.com"
+    );
+    assert_eq!(normalize_domain("*.youtube.com").unwrap(), "youtube.com");
+    assert_eq!(
+        normalize_domain("news.ycombinator.com:443").unwrap(),
+        "news.ycombinator.com"
+    );
+    assert_eq!(normalize_domain("www.co").unwrap(), "www.co");
+    assert_eq!(
+        normalize_domain("  HTTPS://user:pass@WWW.Sub.Example.COM:8443/a?b=1#c  ").unwrap(),
+        "sub.example.com"
+    );
+    assert_eq!(
+        normalize_domain("..*.*.WWW.Example.ORG..").unwrap(),
+        "example.org"
+    );
+    assert!(normalize_domain("localhost").is_err());
+    assert!(normalize_domain("bad_domain.com").is_err());
+    assert!(normalize_domain("1.2.3.4").is_err());
+    assert!(normalize_domain("example.123").is_err());
+    assert!(normalize_domain("-leading.example.com").is_err());
+    assert!(normalize_domain("trailing-.example.com").is_err());
+    assert!(normalize_domain("empty..label.com").is_err());
+    assert!(normalize_domain("").is_err());
+    assert!(normalize_domain(&format!("{}.com", "a".repeat(64))).is_err());
+}
+
+#[test]
+fn cmd_rules() {
+    assert_eq!(
+        normalize_app(" cmd: net.minecraft ").unwrap(),
+        "cmd:net.minecraft"
+    );
+    assert!(normalize_app("cmd:java").is_err());
+    assert_eq!(
+        normalize_app("cmd:/opt/game/run.sh").unwrap(),
+        "cmd:/opt/game/run.sh"
+    );
+}
+
+#[test]
+fn protected_apps_are_rejected() {
+    assert!(normalize_app("deepwork").is_err());
+    if cfg!(windows) {
+        assert!(normalize_app("Explorer.exe").is_err());
+        assert!(normalize_app(r"C:\Windows\System32\cmd.exe").is_err());
+    } else {
+        assert!(normalize_app("bash").is_err());
+    }
+    if cfg!(target_os = "linux") {
+        assert!(normalize_app("/usr/bin/gnome-shell").is_err());
+    }
+    assert_eq!(normalize_app("C:/Games/x.exe").unwrap(), r"C:\Games\x.exe");
+    assert!(normalize_app("dir/thing").is_err());
+    assert_eq!(normalize_app(" Discord ").unwrap(), "Discord");
+}
+
+#[test]
+fn weakening_detection() {
+    let old = validate_config(BlockConfig {
+        websites: vec!["a.com".into(), "b.com".into()],
+        apps: vec!["Discord".into()],
+        schedule: vec![[0, 600]],
+        schedule_enabled: true,
+        lock: LockKind::Random,
+        random_length: 40,
+        allowance_minutes: 5,
+        ..Default::default()
+    })
+    .unwrap();
+    // Strengthening is fine.
+    let mut stronger = old.clone();
+    stronger.websites.push("c.com".into());
+    stronger.apps = vec!["discord".into(), "steam".into()];
+    stronger.schedule = vec![[0, 900]];
+    stronger.random_length = 60;
+    stronger.allowance_minutes = 2;
+    stronger.name = "renamed".into();
+    assert!(weakening_reasons(&old, &validate_config(stronger).unwrap(), false).is_empty());
+
+    let mut w = old.clone();
+    w.websites.pop();
+    assert_eq!(weakening_reasons(&old, &w, false), vec!["remove websites"]);
+    let mut w = old.clone();
+    w.schedule = vec![[60, 600]];
+    assert_eq!(
+        weakening_reasons(&old, &w, false),
+        vec!["shrink the schedule"]
+    );
+    let mut w = old.clone();
+    w.schedule_enabled = false;
+    assert_eq!(
+        weakening_reasons(&old, &w, false),
+        vec!["turn off the schedule"]
+    );
+    let mut w = old.clone();
+    w.lock = LockKind::None;
+    assert_eq!(
+        weakening_reasons(&old, &w, false),
+        vec!["change the lock type"]
+    );
+    let mut w = old.clone();
+    w.allowance_minutes = 30;
+    w.break_every = 25;
+    w.break_length = 5;
+    assert_eq!(
+        weakening_reasons(&old, &w, false),
+        vec!["increase the allowance", "add or lengthen breaks"]
+    );
+}
+
+#[test]
+fn allow_only_apps() {
+    const ALLOWED_1: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/project-meta"
+    } else {
+        "project-meta"
+    };
+    const ALLOWED_2: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/bash"
+    } else {
+        "bash"
+    };
+    const ALLOWED_3: &str = if cfg!(target_os = "linux") {
+        "/usr/bin/firefox"
+    } else {
+        "firefox"
+    };
+    let old = validate_config(BlockConfig {
+        apps: vec![ALLOWED_1.into(), ALLOWED_2.into()],
+        app_mode: AppMode::Allow,
+        lists: vec!["games".into()],
+        lock: LockKind::Random,
+        ..Default::default()
+    })
+    .unwrap();
+    // System processes may be allowed (they are never closed anyway).
+    assert_eq!(old.allowed_apps().unwrap().len(), 2);
+    // The block's own apps are the allowed ones; the lists' stay blocked.
+    let blocked = old.effective_apps();
+    assert!(!blocked.iter().any(|a| a == ALLOWED_1));
+    assert!(blocked.iter().any(|a| a == "steam"));
+    assert!(
+        !BlockConfig {
+            app_mode: AppMode::Allow,
+            ..Default::default()
+        }
+        .blocks_nothing()
+    );
+
+    // Allowing fewer apps is stricter, allowing more is not.
+    let mut fewer = old.clone();
+    fewer.apps.pop();
+    assert!(weakening_reasons(&old, &fewer, false).is_empty());
+    let mut more = old.clone();
+    more.apps.push(ALLOWED_3.into());
+    assert_eq!(
+        weakening_reasons(&old, &more, false),
+        vec!["allow more applications"]
+    );
+    let mut block = old.clone();
+    block.app_mode = AppMode::Block;
+    assert!(
+        weakening_reasons(&old, &block, false)
+            .contains(&"switch between blocking and allowing applications")
+    );
+}
+
+#[test]
+fn canonical_linux_path_check() {
+    assert!(is_canonical_linux_path("/usr/bin/firefox"));
+    assert!(is_canonical_linux_path("/opt/app/.hidden"));
+    for bad in [
+        "",
+        "/",
+        "firefox",
+        "cmd:firefox",
+        "./firefox",
+        "usr/bin/firefox",
+        "/usr/bin/",
+        "/usr//bin/firefox",
+        "/usr/./bin/firefox",
+        "/usr/bin/.",
+        "/usr/bin/../bin/firefox",
+        r"C:\Program Files\App\app.exe",
+        "/usr/bin/a\nb",
+        "/usr/bin/a\0b",
+    ] {
+        assert!(!is_canonical_linux_path(bad), "should reject {bad:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_allow_only_rules_require_canonical_root_owned_paths() {
+    // Syntax validation in normalize_app_rule rejects bare names, cmd:, and non-canonical paths.
+    for bad in [
+        "firefox",
+        "com.mozilla.firefox",
+        "cmd:firefox-browser",
+        "./firefox",
+        "/usr/bin/../bin/firefox",
+        "/usr/bin/",
+    ] {
+        assert!(
+            normalize_app_rule(bad, AppMode::Allow).is_err(),
+            "AppMode::Allow should reject {bad:?}"
+        );
+    }
+    assert_eq!(
+        normalize_app_rule("/usr/bin/firefox", AppMode::Allow).unwrap(),
+        "/usr/bin/firefox"
+    );
+    // Block-list rules keep broad matching (bare names and cmd:).
+    assert_eq!(
+        normalize_app_rule("firefox", AppMode::Block).unwrap(),
+        "firefox"
+    );
+    assert_eq!(
+        normalize_app_rule("cmd:net.minecraft.client.main.Main", AppMode::Block).unwrap(),
+        "cmd:net.minecraft.client.main.Main"
+    );
+
+    // On-disk verification accepts a real canonical root-owned executable.
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert!(verify_linux_allow_path(root_bin_str).is_ok());
+
+    // Rejects untrimmed paths as non-canonical syntax.
+    let untrimmed = format!("  {root_bin_str}  ");
+    let err = verify_linux_allow_path(&untrimmed).unwrap_err();
+    assert!(
+        err.0
+            .contains("must be canonical absolute executable paths"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // Rejects nonexistent paths with expected message and path interpolation.
+    let missing = "/usr/bin/deepwork-definitely-missing-bin";
+    let err = verify_linux_allow_path(missing).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{missing}”"))
+            && err.0.contains("does not exist or cannot be resolved"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // Rejects directories with expected message and path interpolation.
+    let err = verify_linux_allow_path("/usr/bin").unwrap_err();
+    assert!(
+        err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // Rejects symlinks to root-owned binaries (not canonical).
+    let dir = std::env::temp_dir().join(format!("deepwork-allow-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+    let link = canonical_dir.join("sh-link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&root_bin, &link).unwrap();
+    let err = verify_linux_allow_path(link.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.0.contains("not a canonical path"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // Rejects symlinks to directories as non-canonical before checking file type.
+    let dir_link = canonical_dir.join("usr-bin-link");
+    let _ = std::fs::remove_file(&dir_link);
+    std::os::unix::fs::symlink("/usr/bin", &dir_link).unwrap();
+    let err = verify_linux_allow_path(dir_link.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.0.contains("not a canonical path"),
+        "expected non-canonical error before file-type check, got: {}",
+        err.0
+    );
+
+    // Rejects non-root-owned user files (when test runs unprivileged),
+    // and rejects symlinks to non-root files as non-canonical before checking ownership.
+    let user_file = canonical_dir.join("fake-firefox");
+    std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
+    let user_canonical = std::fs::canonicalize(&user_file).unwrap();
+    let user_link = canonical_dir.join("fake-firefox-link");
+    let _ = std::fs::remove_file(&user_link);
+    std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
+    let err = verify_linux_allow_path(user_link.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.0.contains("not a canonical path"),
+        "expected non-canonical error before ownership check, got: {}",
+        err.0
+    );
+
+    let meta = std::fs::metadata(&user_canonical).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != 0 {
+        let err = verify_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
+    use std::os::unix::fs::MetadataExt;
+
+    // Canonical root-owned file resolves to itself (including with surrounding whitespace).
+    let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
+    let root_bin_str = root_bin.to_str().unwrap();
+    assert_eq!(
+        resolve_linux_allow_path(root_bin_str).unwrap(),
+        root_bin_str
+    );
+    assert_eq!(
+        resolve_linux_allow_path(&format!("  {root_bin_str}\t\n")).unwrap(),
+        root_bin_str
+    );
+
+    // Symlink to a root-owned file resolves to the canonical target (including when trimmed).
+    let dir = std::env::temp_dir().join(format!("deepwork-resolve-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let link = dir.join("sh-link");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&root_bin, &link).unwrap();
+    let link_str = link.to_str().unwrap();
+    assert_eq!(resolve_linux_allow_path(link_str).unwrap(), root_bin_str);
+    assert_eq!(
+        resolve_linux_allow_path(&format!("  {link_str}  ")).unwrap(),
+        root_bin_str
+    );
+
+    // Rejects missing paths (with trimmed path interpolation), relative names, and directories.
+    let missing = "/usr/bin/deepwork-definitely-missing-bin";
+    let err = resolve_linux_allow_path(missing).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{missing}”"))
+            && err.0.contains("does not exist or cannot be resolved"),
+        "unexpected error: {}",
+        err.0
+    );
+    let err = resolve_linux_allow_path(&format!("  {missing}  ")).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{missing}”"))
+            && err.0.contains("does not exist or cannot be resolved"),
+        "expected trimmed path in error, got: {}",
+        err.0
+    );
+    assert!(resolve_linux_allow_path("firefox").is_err());
+    assert!(resolve_linux_allow_path("./sh").is_err());
+    let err = resolve_linux_allow_path("/usr/bin").unwrap_err();
+    assert!(
+        err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
+        "unexpected error: {}",
+        err.0
+    );
+    let err = resolve_linux_allow_path("  /usr/bin  ").unwrap_err();
+    assert!(
+        err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
+        "expected trimmed path in directory error, got: {}",
+        err.0
+    );
+
+    // Rejects symlinks whose resolved target is not a canonical UTF-8 path (e.g. contains `\n`)
+    // before inspecting metadata or ownership.
+    let newline_target = dir.join("bad\nname");
+    let _ = std::fs::create_dir_all(&newline_target);
+    let newline_link = dir.join("newline-link");
+    let _ = std::fs::remove_file(&newline_link);
+    std::os::unix::fs::symlink(&newline_target, &newline_link).unwrap();
+    let newline_link_str = newline_link.to_str().unwrap();
+    let err = resolve_linux_allow_path(&format!("  {newline_link_str}  ")).unwrap_err();
+    assert!(
+        err.0.contains(&format!("“{newline_link_str}”"))
+            && err
+                .0
+                .contains("does not resolve to a valid UTF-8 canonical path"),
+        "expected UTF-8/canonical target error before metadata check, got: {}",
+        err.0
+    );
+
+    // Rejects non-root files and symlinks to non-root files (when test runs unprivileged).
+    let user_file = dir.join("user-bin");
+    std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
+    let user_canonical = std::fs::canonicalize(&user_file).unwrap();
+    if std::fs::metadata(&user_canonical).unwrap().uid() != 0 {
+        let err = resolve_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+        let user_link = dir.join("user-link");
+        let _ = std::fs::remove_file(&user_link);
+        std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
+        let user_link_str = user_link.to_str().unwrap();
+        let err = resolve_linux_allow_path(&format!("  {user_link_str}  ")).unwrap_err();
+        assert!(
+            err.0.contains(&format!("“{user_link_str}”")) && err.0.contains("not owned by root"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn random_length_floor_enforced_and_legacy_deserializes() {
+    // New/updated configs below 24 characters are clamped up to MIN_RANDOM_LENGTH (24).
+    for short in [0, 1, 8, 10, 23] {
+        let cfg = validate_config(BlockConfig {
+            random_length: short,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.random_length, MIN_RANDOM_LENGTH,
+            "random_length {short} should clamp to {MIN_RANDOM_LENGTH}"
+        );
+    }
+
+    // Valid values in 24..=500 are preserved; values > 500 clamp to 500.
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 24,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        24
+    );
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 64,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        64
+    );
+    assert_eq!(
+        validate_config(BlockConfig {
+            random_length: 999,
+            ..Default::default()
+        })
+        .unwrap()
+        .random_length,
+        MAX_RANDOM_LENGTH
+    );
+
+    // Legacy persisted BlockConfig JSON with random_length < 24 still deserializes cleanly.
+    let legacy_json = r#"{"name":"Legacy","lock":"random","random_length":8}"#;
+    let legacy: BlockConfig = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.random_length, 8);
+    assert_eq!(legacy.lock, LockKind::Random);
+}
+
+#[test]
+fn protect_until_capped_at_90_days() {
+    let now = 1_700_000_000.0;
+    let ok = validate_config_at(
+        BlockConfig {
+            lock: LockKind::Strict,
+            protect_until: now + MAX_PROTECT_SECONDS,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(ok.is_ok());
+
+    let too_far = validate_config_at(
+        BlockConfig {
+            lock: LockKind::Strict,
+            protect_until: now + MAX_PROTECT_SECONDS + 1.0,
+            ..Default::default()
+        },
+        now,
+    );
+    assert!(too_far.is_err());
+    assert!(
+        too_far.unwrap_err().0.contains("90 days"),
+        "error should mention 90 days"
+    );
+}
+
+#[test]
+fn website_exceptions_validation_and_weakening_reasons() {
+    // validate_config normalizes and deduplicates website_exceptions.
+    let cfg = validate_config(BlockConfig {
+        website_exceptions: vec![
+            " https://WWW.LinkedIn.com/feed ".into(),
+            "linkedin.com".into(),
+            "   ".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.website_exceptions, vec!["linkedin.com"]);
+
+    // Rejects invalid domain in website_exceptions.
+    assert!(
+        validate_config(BlockConfig {
+            website_exceptions: vec!["not a domain".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Rejects exceeding MAX_WEBSITES in website_exceptions.
+    let too_many: Vec<String> = (0..=MAX_WEBSITES)
+        .map(|i| format!("s{i}.example"))
+        .collect();
+    assert!(
+        validate_config(BlockConfig {
+            website_exceptions: too_many,
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // Weakening rules: mode switch, adding allowed websites, and adding exceptions are refused.
+    let block_cfg = BlockConfig {
+        website_mode: WebsiteMode::Block,
+        websites: vec!["reddit.com".into()],
+        lists: vec!["social".into()],
+        website_exceptions: vec!["linkedin.com".into()],
+        ..Default::default()
+    };
+    let mut switched = block_cfg.clone();
+    switched.website_mode = WebsiteMode::Allow;
+    assert!(
+        weakening_reasons(&block_cfg, &switched, false)
+            .contains(&"switch between blocking and allowing websites")
+    );
+
+    let mut added_exception = block_cfg.clone();
+    added_exception
+        .website_exceptions
+        .push("youtube.com".into());
+    assert!(
+        weakening_reasons(&block_cfg, &added_exception, false).contains(&"add website exceptions")
+    );
+
+    // Removing an exception makes the block stricter and is allowed.
+    let mut removed_exception = block_cfg.clone();
+    removed_exception.website_exceptions.clear();
+    assert!(weakening_reasons(&block_cfg, &removed_exception, false).is_empty());
+
+    // In Allow mode: adding an allowed domain is refused; removing one is allowed.
+    let allow_cfg = BlockConfig {
+        website_mode: WebsiteMode::Allow,
+        websites: vec!["docs.rs".into(), "rust-lang.org".into()],
+        ..Default::default()
+    };
+    let mut added_allow = allow_cfg.clone();
+    added_allow.websites.push("example.org".into());
+    assert!(weakening_reasons(&allow_cfg, &added_allow, false).contains(&"allow more websites"));
+
+    let mut removed_allow = allow_cfg.clone();
+    removed_allow.websites.retain(|w| w != "rust-lang.org");
+    assert!(weakening_reasons(&allow_cfg, &removed_allow, false).is_empty());
+}
+
+#[test]
+fn domain_matches_set_matches_domain_matches_semantics_exactly() {
+    let domains = [
+        "",
+        ".",
+        "..",
+        "com",
+        "example.com",
+        "sub.example.com",
+        "a.b.c.example.com",
+        "notexample.com",
+        "sub.notexample.com",
+        "Example.COM",
+        "Sub.Example.COM",
+        "sub.Example.com",
+        ".example.com",
+        "..example.com",
+        "example.com.",
+        "sub.example.com.",
+        ".example.com.",
+        "a..b.com",
+    ];
+    let rule_sets: &[&[&str]] = &[
+        &[],
+        &[""],
+        &["."],
+        &["com"],
+        &["example.com"],
+        &["sub.example.com"],
+        &["Example.COM"],
+        &[".example.com"],
+        &["example.com."],
+        &["notexample.com"],
+        &["example.com", "other.org", "a.b.c.example.com"],
+        &["", "example.com", "Example.COM"],
+    ];
+
+    for &rules in rule_sets {
+        let hash_set: HashSet<&str> = rules.iter().copied().collect();
+        let btree_set: BTreeSet<String> = rules.iter().map(|s| (*s).to_string()).collect();
+
+        for &domain in &domains {
+            let expected = rules.iter().any(|rule| domain_matches(domain, rule));
+            assert_eq!(
+                domain_matches_set(domain, &hash_set),
+                expected,
+                "HashSet<&str> mismatch for domain={domain:?}, rules={rules:?}"
+            );
+            assert_eq!(
+                domain_matches_set(domain, &btree_set),
+                expected,
+                "BTreeSet<String> mismatch for domain={domain:?}, rules={rules:?}"
+            );
+        }
+    }
+
+    // Spot-check key boundary cases directly.
+    let rules: HashSet<&str> = ["example.com"].into_iter().collect();
+    assert!(domain_matches_set("example.com", &rules));
+    assert!(domain_matches_set("a.b.example.com", &rules));
+    assert!(!domain_matches_set("notexample.com", &rules));
+    assert!(!domain_matches_set("Example.com", &rules));
+    assert!(domain_matches_set(".example.com", &rules));
+    assert!(!domain_matches_set("example.com.", &rules));
+    assert!(!domain_matches_set("", &rules));
+}
+
+#[test]
+fn upgrading_from_no_lock_is_not_weakening() {
+    let old = validate_config(BlockConfig {
+        websites: vec!["example.com".into()],
+        lock: LockKind::None,
+        random_length: 40,
+        cooldown_minutes: 30,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for lock in [
+        LockKind::Random,
+        LockKind::Password,
+        LockKind::Cooldown,
+        LockKind::Restart,
+        LockKind::Strict,
+        LockKind::Hardcore,
+    ] {
+        let mut upgraded = old.clone();
+        upgraded.lock = lock;
+        if lock == LockKind::Random {
+            upgraded.random_length = 12;
+        }
+        if lock == LockKind::Cooldown {
+            upgraded.cooldown_minutes = MIN_COOLDOWN_MINUTES;
+        }
+        let upgraded = validate_config(upgraded).unwrap();
+        assert!(
+            weakening_reasons(&old, &upgraded, lock == LockKind::Password).is_empty(),
+            "upgrading from None to {lock:?} should not be weakening"
+        );
+    }
+
+    // Upgrading the lock while also removing a website is still weakening.
+    let mut mixed = old.clone();
+    mixed.lock = LockKind::Hardcore;
+    mixed.websites.clear();
+    assert_eq!(
+        weakening_reasons(&old, &mixed, false),
+        vec!["remove websites"]
+    );
+}
