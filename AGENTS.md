@@ -28,7 +28,7 @@ On every commit, `.githooks/pre-commit` runs:
 1. `cargo fmt --all --check`
 2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`) with a warning when GTK4/libadwaita dev libraries are absent.
 3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing when `pwsh` is installed).
-4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`), printing a clear warning if a tool is absent.
+4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, and `python3 -m py_compile` for `.github/scripts/*.py`), printing a clear warning if a tool is absent.
 
 ## Local CI Checks (Raw Commands)
 
@@ -111,7 +111,7 @@ appstreamcli validate --no-net data/*.metainfo.xml
 Run the script and workflow checks enforced by the `check` job in `.github/workflows/ci.yml` (installing `shellcheck` alongside `actionlint` also lints inline `run:` blocks inside `.github/workflows/*.yml`):
 
 ```sh
-shellcheck install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
+shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
 actionlint .github/workflows/*.yml
 python3 -m py_compile .github/scripts/third_party_notices.py
 ```
@@ -126,37 +126,22 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just deny` — `cargo-deny` check
 - `just check-ps1` — `.github/scripts/*.ps1` ASCII and AST check
 - `just check-linux-meta` — `desktop-file-validate` and `appstreamcli`
+- `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
+- `just actionlint` — `actionlint` across `.github/workflows/*.yml`
+- `just check-py` — `python3 -m py_compile` across `.github/scripts/*.py` (using a temporary `PYTHONPYCACHEPREFIX`)
+- `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`
 - `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`
-- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `check-linux-meta`)
+- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `check-linux-meta`, `lint-scripts`)
 
-## Local Validation Commands
+## Linux Packaging and Package Lints
 
-### Rust checks
-
-Run these from the repository root:
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
-
-### Linux packaging and lint checks
-
-Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` validate Linux desktop metadata and generated packages before publishing.
+Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` validate generated Linux packages before publishing.
 
 Build the Linux packages locally (produces `.tar.gz`, `.deb`, `.rpm`, and debug symbols in `dist/`):
 
 ```bash
 cargo build --release --locked
 .github/scripts/package-linux.sh target/release dist
-```
-
-Validate desktop entries and AppStream metadata (requires `desktop-file-utils` and `appstream`):
-
-```bash
-desktop-file-validate data/*.desktop
-appstreamcli validate --no-net data/*.metainfo.xml
 ```
 
 Validate the Debian package (requires `lintian`):

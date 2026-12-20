@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint shell scripts
-        run: shellcheck install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
+        run: shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
       - name: Lint workflows
         run: actionlint .github/workflows/*.yml
       - name: Check Python scripts
