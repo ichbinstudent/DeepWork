@@ -801,3 +801,133 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
         assert_eq!(run(client, &["delete", "Social"]), Err(CliExit::silent(1)));
     });
 }
+
+#[test]
+fn clone_arguments_and_config_building() {
+    assert_eq!(parse_clone(&["Social"]), Ok(("Social", None)));
+    assert_eq!(
+        parse_clone(&["Social", "Social Weekend"]),
+        Ok(("Social", Some("Social Weekend")))
+    );
+    assert!(parse_clone(&[]).is_err());
+    assert!(parse_clone(&["Social", "Copy", "Extra"]).is_err());
+    assert!(parse_clone(&["Social", "   "]).is_err());
+    assert!(USAGE.contains("clone <block> [new-name]"));
+
+    let mut source = sample_block("blk-1", "Social");
+    source.config.websites = vec!["reddit.com".into()];
+    source.config.apps = vec!["steam".into()];
+    source.config.lists = vec!["social".into()];
+    source.config.lock = LockKind::Strict;
+    source.config.protect_until = 2_000_000_000.0;
+
+    let copy = build_clone_config(&source.config, &[source.clone()], None);
+    assert_eq!(copy.name, "Social (Copy)");
+    assert_eq!(copy.protect_until, 0.0);
+    assert_eq!(copy.websites, ["reddit.com"]);
+    assert_eq!(copy.apps, ["steam"]);
+    assert_eq!(copy.lists, ["social"]);
+    assert_eq!(copy.lock, LockKind::Strict);
+
+    let copy2 = build_clone_config(
+        &source.config,
+        &[source.clone(), sample_block("blk-2", "Social (Copy)")],
+        None,
+    );
+    assert_eq!(copy2.name, "Social (Copy 2)");
+
+    let renamed = build_clone_config(&source.config, &[source.clone()], Some("Weekend Social"));
+    assert_eq!(renamed.name, "Weekend Social");
+    assert_eq!(renamed.protect_until, 0.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn clone_command_creates_duplicated_block_against_mock_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-clone-test-{}-{:?}.sock",
+        std::process::id(),
+        thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let created: Arc<Mutex<Vec<BlockConfig>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_srv = Arc::clone(&created);
+
+    let handle = thread::spawn(move || {
+        let mut source = sample_block("blk-1", "Social");
+        source.config.websites = vec!["reddit.com".into()];
+        source.config.lock = LockKind::Random;
+        source.config.protect_until = 2_000_000_000.0;
+        let mut blocks = vec![source];
+
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => Response::ok(Status {
+                                version: "test".into(),
+                                blocks: blocks.clone(),
+                                ..Default::default()
+                            }),
+                            Request::CreateBlock { config, .. } => {
+                                let new_id = format!("blk-{}", blocks.len() + 1);
+                                let mut created_blk = sample_block(&new_id, &config.name);
+                                created_blk.config = config.clone();
+                                blocks.push(created_blk);
+                                created_srv.lock().unwrap().push(config);
+                                Response::ok(new_id)
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    assert_eq!(run(&client, &["clone", "Social"]), Ok(()));
+    assert_eq!(run(&client, &["clone", "Social", "Weekend"]), Ok(()));
+    assert!(run(&client, &["clone", "Missing"]).is_err());
+    drop(client);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+
+    let created = created.lock().unwrap();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].name, "Social (Copy)");
+    assert_eq!(created[0].protect_until, 0.0);
+    assert_eq!(created[0].websites, ["reddit.com"]);
+    assert_eq!(created[1].name, "Weekend");
+    assert_eq!(created[1].protect_until, 0.0);
+}
