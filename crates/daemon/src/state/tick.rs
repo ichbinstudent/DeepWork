@@ -7,6 +7,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::{format_duration, format_time};
 
+use crate::platform::WindowClose;
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
@@ -107,6 +108,17 @@ impl Daemon {
             let title = format!("{} is blocked", ev.host);
             let body = format_site_block_body(ev.meta.as_ref(), now);
             self.push_event(now, "site_blocked", title, body);
+        }
+    }
+
+    pub fn record_window_closes(&mut self, now: f64, closes: Vec<WindowClose>) {
+        for ev in closes {
+            self.push_event(
+                now,
+                "window_blocked",
+                format!("Closed “{}”", ev.title),
+                format!("Matched “{}” in “{}”", ev.rule, ev.block),
+            );
         }
     }
 

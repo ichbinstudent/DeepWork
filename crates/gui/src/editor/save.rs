@@ -10,7 +10,9 @@ use deepwork_core::model::{LockKind, weakening_reasons};
 use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
-use super::blocking_rules::{commit_pending_app, commit_pending_exception, commit_pending_site};
+use super::blocking_rules::{
+    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_window_title,
+};
 use super::lock::confirm_hardcore;
 use super::{Editor, group, needs_hardcore_confirm, open_duplicate_with_return};
 use crate::dialogs;
@@ -312,6 +314,10 @@ fn wire_save_button(
         }
         if !commit_pending_app(&ed) {
             ed.add_app.grab_focus();
+            return;
+        }
+        if !commit_pending_window_title(&ed) {
+            ed.add_window_title.grab_focus();
             return;
         }
         let (cfg, original) = {

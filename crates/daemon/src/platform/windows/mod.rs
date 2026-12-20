@@ -77,6 +77,7 @@ pub fn platform(opts: &Options) -> Platform {
             )),
         }),
         processes: Some(Box::new(procs::Processes::default())),
+        windows: Some(Box::new(procs::WindowsWindowGuard::new())),
         net: None,
         admin: None,
     }

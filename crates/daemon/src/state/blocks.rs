@@ -45,14 +45,15 @@ pub(super) fn locked_weakening_error(cfg: &BlockConfig, reasons: &[&str]) -> Req
 }
 
 impl Daemon {
-    /// Refuse what this OS can't enforce. A block keeps a lock it already
-    /// had (e.g. state copied from another machine).
+    /// Refuse what this OS can't enforce. A block keeps a lock or rules it already
+    /// had (e.g. state copied from another machine or switched to Wayland).
     pub(super) fn check_supported(
         &self,
         cfg: &BlockConfig,
         old_lock: Option<LockKind>,
         old_website_mode: Option<WebsiteMode>,
         old_app_mode: Option<AppMode>,
+        old_window_titles: Option<&[String]>,
     ) -> R<()> {
         if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
             return Err(RequestError::new(
@@ -96,6 +97,24 @@ impl Daemon {
                     self.caps.os
                 ),
             ));
+        }
+        if !cfg.window_titles.is_empty() && !self.caps.window_titles {
+            let adds_new = match old_window_titles {
+                Some(old) => cfg
+                    .window_titles
+                    .iter()
+                    .any(|t| !old.iter().any(|o| o.eq_ignore_ascii_case(t))),
+                None => true,
+            };
+            if adds_new {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Blocking by window title isn't available on {} in this session",
+                        self.caps.os
+                    ),
+                ));
+            }
         }
         if (!cfg.websites.is_empty() || !cfg.website_exceptions.is_empty())
             && !self.caps.websites
@@ -155,7 +174,7 @@ impl Daemon {
             config.websites.len() + config.website_exceptions.len(),
         )?;
         check_protection(&config, now)?;
-        self.check_supported(&config, None, None, None)?;
+        self.check_supported(&config, None, None, None, None)?;
         self.check_hardcore(None, &config)?;
         let mut b = Block::new(config);
         if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
@@ -209,7 +228,14 @@ impl Daemon {
         let old_lock = old.map(|b| b.config.lock);
         let old_website_mode = old.map(|b| b.config.website_mode);
         let old_app_mode = old.map(|b| b.config.app_mode);
-        self.check_supported(&new, old_lock, old_website_mode, old_app_mode)?;
+        let old_window_titles = old.map(|b| b.config.window_titles.as_slice());
+        self.check_supported(
+            &new,
+            old_lock,
+            old_website_mode,
+            old_app_mode,
+            old_window_titles,
+        )?;
         self.check_hardcore(Some(id), &new)?;
         self.check_hardcore_update_length(id, &new, now)?;
         let b = self.block_mut(id)?;

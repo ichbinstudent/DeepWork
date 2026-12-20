@@ -753,6 +753,112 @@ fn upgrading_from_no_lock_is_not_weakening() {
 }
 
 #[test]
+fn window_title_normalization_and_validation() {
+    assert_eq!(normalize_window_title("  *sports*  ").unwrap(), "*sports*");
+    assert_eq!(normalize_window_title("**News**").unwrap(), "*News*");
+    assert_eq!(normalize_window_title("abc").unwrap(), "abc");
+    assert_eq!(normalize_window_title("*a b c*").unwrap(), "*a b c*");
+
+    for bad in [
+        "",
+        "   ",
+        "*",
+        "***",
+        "*a*",
+        "*ab*",
+        "ab",
+        "*   *",
+        "*a b*",
+        "*foo\nbar*",
+        "*foo\rbar*",
+        "*foo\0bar*",
+    ] {
+        assert!(
+            normalize_window_title(bad).is_err(),
+            "should reject {bad:?}"
+        );
+    }
+
+    let too_long = "a".repeat(MAX_WINDOW_TITLE_CHARS + 1);
+    assert!(normalize_window_title(&too_long).is_err());
+
+    let cfg = validate_config(BlockConfig {
+        window_titles: vec![
+            "  *Sports*  ".into(),
+            "*sports*".into(),
+            "   ".into(),
+            "**Reddit**".into(),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.window_titles, vec!["*Sports*", "*Reddit*"]);
+
+    let too_many = BlockConfig {
+        window_titles: (0..=MAX_WINDOW_TITLES)
+            .map(|i| format!("*rule-{i}*"))
+            .collect(),
+        ..Default::default()
+    };
+    assert!(validate_config(too_many).is_err());
+}
+
+#[test]
+fn window_title_wildcard_matching_is_case_insensitive() {
+    assert!(window_title_matches(
+        "ESPN Sports News - Firefox",
+        "*sports*"
+    ));
+    assert!(window_title_matches("SPORTS", "*sports*"));
+    assert!(window_title_matches("My Sports Tab", "*sports*"));
+    assert!(!window_title_matches("GitHub - DeepWork", "*sports*"));
+
+    assert!(window_title_matches("Sports Illustrated", "sports*"));
+    assert!(!window_title_matches("My Sports", "sports*"));
+
+    assert!(window_title_matches("My Sports", "*sports"));
+    assert!(!window_title_matches("Sports Illustrated", "*sports"));
+
+    assert!(window_title_matches("Sports", "sports"));
+    assert!(!window_title_matches("My Sports", "sports"));
+
+    assert!(window_title_matches(
+        "Play Steam - Counter-Strike",
+        "*steam*strike*"
+    ));
+    assert!(!window_title_matches(
+        "Play Steam - Chess",
+        "*steam*strike*"
+    ));
+
+    assert!(!window_title_matches("", "*sports*"));
+    assert!(!window_title_matches("Sports", ""));
+}
+
+#[test]
+fn weakening_reasons_detects_removed_window_titles() {
+    let old = validate_config(BlockConfig {
+        window_titles: vec!["*Sports*".into(), "*Games*".into()],
+        lock: LockKind::Strict,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Adding a rule or changing case only is not weakening.
+    let mut stricter = old.clone();
+    stricter.window_titles = vec!["*sports*".into(), "*games*".into(), "*chats*".into()];
+    assert!(weakening_reasons(&old, &stricter, false).is_empty());
+
+    // Removing an existing window title rule is weakening.
+    let mut weaker = old.clone();
+    weaker.window_titles.pop();
+    assert_eq!(
+        weakening_reasons(&old, &weaker, false),
+        vec!["remove window titles"]
+    );
+}
+
+#[test]
 fn linux_sandbox_allow_rule_syntax() {
     assert_eq!(
         parse_linux_allow_rule("/usr/bin/firefox"),
