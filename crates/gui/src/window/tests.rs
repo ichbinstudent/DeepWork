@@ -569,6 +569,26 @@ fn windows_caps() -> Capabilities {
     }
 }
 
+fn macos_caps() -> Capabilities {
+    Capabilities {
+        os: "macOS".into(),
+        websites: true,
+        website_allowlist: false,
+        website_allowlist_network: false,
+        browser_policies: true,
+        chromium_policies: false,
+        firefox_policies: true,
+        apps: false,
+        app_allowlist: false,
+        encrypted_dns: false,
+        https_filter: false,
+        tunnels: false,
+        freeze: false,
+        restart_lock: true,
+        hardcore: false,
+    }
+}
+
 fn status_with_hardcore(now: f64, until: f64) -> Status {
     Status {
         now,
@@ -582,19 +602,80 @@ fn status_with_hardcore(now: f64, until: f64) -> Status {
 
 #[test]
 fn windows_hides_freeze_keeps_settings_visible_and_falls_back_to_focus() {
-    let caps = windows_caps();
     let s = status_with_hardcore(1000.0, 0.0);
 
-    assert!(page_visible("focus", &caps, Some(&s)));
-    assert!(!page_visible("blocks", &caps, Some(&s)));
-    assert!(page_visible("stats", &caps, Some(&s)));
-    assert!(!page_visible("freeze", &caps, Some(&s)));
-    assert!(page_visible("settings", &caps, Some(&s)));
+    for caps in [windows_caps(), macos_caps()] {
+        assert!(page_visible("focus", &caps, Some(&s)));
+        assert!(!page_visible("blocks", &caps, Some(&s)));
+        assert!(page_visible("stats", &caps, Some(&s)));
+        assert!(!page_visible("freeze", &caps, Some(&s)));
+        assert!(page_visible("settings", &caps, Some(&s)));
 
-    assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
-    assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
-    assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "focus");
-    assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
+        assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
+        assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
+        assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "focus");
+        assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
+    }
+}
+
+#[test]
+fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_macos() {
+    run_on_gtk_thread(|| {
+        fn find_group(root: &gtk::Widget, title: &str) -> adw::PreferencesGroup {
+            let mut found = None;
+            walk_widgets(root, &mut |w| {
+                if found.is_none()
+                    && let Some(g) = w.downcast_ref::<adw::PreferencesGroup>()
+                    && g.title() == title
+                {
+                    found = Some(g.clone());
+                }
+            });
+            found.unwrap_or_else(|| panic!("PreferencesGroup '{title}' not found"))
+        }
+
+        for caps in [windows_caps(), macos_caps()] {
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                "/nonexistent/deepwork-gui-test.sock",
+            )));
+            store.set_ui_visible(true);
+            let mut status = make_status(1, vec![]);
+            status.capabilities = caps.clone();
+            status.net = NetStatus {
+                firewall_available: false,
+                error: Some("unexpected firewall error".into()),
+                ..Default::default()
+            };
+            store.set_status(Ok(status), false);
+
+            let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+            ctx.go("settings");
+            assert_eq!(ctx.current_page(), "settings");
+
+            let settings_page = find_stack_page(ctx.window.upcast_ref(), "settings")
+                .expect("settings stack page exists");
+            assert!(find_group(&settings_page, "Notifications").get_visible());
+            assert!(find_group(&settings_page, "What can still get through").get_visible());
+            assert!(find_group(&settings_page, "Help").get_visible());
+            assert!(!find_group(&settings_page, "Website blocking").get_visible());
+            assert!(!find_group(&settings_page, "Hardcore mode").get_visible());
+            assert!(
+                !ctx.has_announcement_state("firewall"),
+                "firewall announcements must not fire when Website blocking is hidden on {}",
+                caps.os
+            );
+
+            // Switching to Linux reveals Website blocking and enables firewall announcements.
+            let mut linux_status = make_status(2, vec![]);
+            linux_status.capabilities = Capabilities::all("Linux");
+            store.set_status(Ok(linux_status), false);
+            assert!(find_group(&settings_page, "Website blocking").get_visible());
+            assert!(ctx.has_announcement_state("firewall"));
+
+            ctx.window.destroy();
+        }
+    });
 }
 
 #[test]
