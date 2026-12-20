@@ -432,3 +432,60 @@ fn chromium_and_firefox_allowlist_policy_output() {
     assert!(exceptions.contains(&json!("*://rust-lang.org/*")));
     assert!(exceptions.contains(&json!("*://*.rust-lang.org/*")));
 }
+
+#[test]
+fn firefox_allowlist_writes_denied_domains_and_omits_conflicting_wildcards() {
+    let orig = json!({"policies": {}});
+    let denied = vec![
+        "bad.example.com".to_string(),
+        "blocked.org".to_string(),
+        "deep.sub.work.org".to_string(),
+    ];
+    let allowed = vec![
+        "example.com".to_string(),
+        "docs.rs".to_string(),
+        "blocked.org".to_string(),
+        "child.blocked.org".to_string(),
+        "work.org".to_string(),
+        "notexample.com".to_string(),
+    ];
+
+    let ff = firefox_policy(&orig, &orig, &denied, Some(&allowed));
+    let block = ff
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let exceptions = ff
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+
+    // Block contains <all_urls> plus every denied domain (apex and subdomain wildcard).
+    assert!(block.contains(&json!("<all_urls>")));
+    for d in &denied {
+        assert!(block.contains(&json!(format!("*://{d}/*"))));
+        assert!(block.contains(&json!(format!("*://*.{d}/*"))));
+    }
+
+    // example.com has denied subdomain bad.example.com: keep apex, omit wildcard.
+    assert!(exceptions.contains(&json!("*://example.com/*")));
+    assert!(!exceptions.contains(&json!("*://*.example.com/*")));
+
+    // work.org has denied nested subdomain deep.sub.work.org: keep apex, omit wildcard.
+    assert!(exceptions.contains(&json!("*://work.org/*")));
+    assert!(!exceptions.contains(&json!("*://*.work.org/*")));
+
+    // blocked.org and child.blocked.org are denied directly / via parent: omitted completely.
+    assert!(!exceptions.contains(&json!("*://blocked.org/*")));
+    assert!(!exceptions.contains(&json!("*://*.blocked.org/*")));
+    assert!(!exceptions.contains(&json!("*://child.blocked.org/*")));
+    assert!(!exceptions.contains(&json!("*://*.child.blocked.org/*")));
+
+    // Unaffected allowed domains (and suffix-only lookalike notexample.com) keep both rules.
+    assert!(exceptions.contains(&json!("*://docs.rs/*")));
+    assert!(exceptions.contains(&json!("*://*.docs.rs/*")));
+    assert!(exceptions.contains(&json!("*://notexample.com/*")));
+    assert!(exceptions.contains(&json!("*://*.notexample.com/*")));
+}

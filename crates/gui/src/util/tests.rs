@@ -35,6 +35,62 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Assert that `widget`'s `Checked` state equals `expected`.
+pub(crate) fn assert_checked_state(
+    widget: &impl IsA<gtk::Widget>,
+    expected: gtk::AccessibleTristate,
+) {
+    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
+
+    let accessible = widget
+        .upcast_ref::<gtk::Widget>()
+        .upcast_ref::<gtk::Accessible>();
+    assert!(
+        gtk::test_accessible_has_state(accessible, gtk::AccessibleState::Checked),
+        "expected AccessibleState::Checked to be set"
+    );
+    let err: Option<gtk::glib::GString> = unsafe {
+        let ptr = gtk::ffi::gtk_test_accessible_check_state(
+            accessible.to_glib_none().0,
+            gtk::AccessibleState::Checked.into_glib(),
+            expected.into_glib(),
+        );
+        Option::from_glib_full(ptr)
+    };
+    assert!(
+        err.is_none(),
+        "unexpected Checked state: {}",
+        err.unwrap_or_default()
+    );
+}
+
+/// Assert that `widget`'s `Label` property equals `expected`.
+pub(crate) fn assert_accessible_label(widget: &impl IsA<gtk::Widget>, expected: &str) {
+    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
+
+    let accessible = widget
+        .upcast_ref::<gtk::Widget>()
+        .upcast_ref::<gtk::Accessible>();
+    assert!(
+        gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::Label),
+        "expected AccessibleProperty::Label to be set"
+    );
+    let expected_c = std::ffi::CString::new(expected).expect("label without interior NUL");
+    let err: Option<gtk::glib::GString> = unsafe {
+        let ptr = gtk::ffi::gtk_test_accessible_check_property(
+            accessible.to_glib_none().0,
+            gtk::AccessibleProperty::Label.into_glib(),
+            expected_c.as_ptr(),
+        );
+        Option::from_glib_full(ptr)
+    };
+    assert!(
+        err.is_none(),
+        "unexpected accessible label: {}",
+        err.unwrap_or_default()
+    );
+}
+
 #[test]
 fn form_error_lifecycle_and_delegates() {
     run_on_gtk_thread(|| {
@@ -141,6 +197,50 @@ fn form_error_lifecycle_and_delegates() {
         cal_err.clear();
         assert!(!cal.has_css_class("error"));
         assert!(!cal_err.widget().is_visible());
+    });
+}
+
+#[test]
+fn form_status_lifecycle_and_dismiss() {
+    run_on_gtk_thread(|| {
+        let status = FormStatus::new();
+        assert!(!status.widget().is_visible());
+        assert!(status.widget().has_css_class("form-status"));
+
+        status.set("Imported 3 websites, skipped 1 line. Save to apply.");
+        assert!(status.widget().is_visible());
+        assert!(status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
+
+        let icon = status
+            .widget()
+            .first_child()
+            .and_then(|w| w.downcast::<gtk::Image>().ok())
+            .expect("status container starts with dialog-information-symbolic image");
+        assert_eq!(
+            icon.icon_name().as_deref(),
+            Some("dialog-information-symbolic")
+        );
+        assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
+
+        let label = icon
+            .next_sibling()
+            .and_then(|w| w.downcast::<gtk::Label>().ok())
+            .expect("status label follows icon");
+        assert_eq!(
+            label.label(),
+            "Imported 3 websites, skipped 1 line. Save to apply."
+        );
+
+        let dismiss = label
+            .next_sibling()
+            .and_then(|w| w.downcast::<gtk::Button>().ok())
+            .expect("dismiss button follows status label");
+        assert_eq!(dismiss.tooltip_text().as_deref(), Some("Dismiss"));
+
+        dismiss.emit_clicked();
+        assert!(!status.widget().is_visible());
+        assert_eq!(label.label(), "");
+        assert!(!status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
     });
 }
 
@@ -467,4 +567,77 @@ fn list_summary_for_counts_only_os_relevant_apps() {
         list_summary_for(ai, TargetOs::Windows),
         "12 websites · 2 apps"
     );
+}
+
+#[test]
+fn accessibility_helpers_expose_roles_icons_and_labels() {
+    run_on_gtk_thread(|| {
+        // WrapToggleGroup exposes AccessibleRole::Group
+        let toggles = WrapToggleGroup::new(&[(15, "15 min"), (30, "30 min")]);
+        assert_eq!(
+            toggles
+                .widget
+                .upcast_ref::<gtk::Widget>()
+                .upcast_ref::<gtk::Accessible>()
+                .accessible_role(),
+            gtk::AccessibleRole::Group
+        );
+        set_accessible_name(&toggles.widget, "Duration presets");
+        assert_accessible_label(&toggles.widget, "Duration presets");
+
+        // decorative_image sets Presentation role and keeps it when icon name updates
+        let dynamic_icon = decorative_image();
+        assert_eq!(
+            dynamic_icon.accessible_role(),
+            gtk::AccessibleRole::Presentation
+        );
+        dynamic_icon.set_icon_name(Some("security-high-symbolic"));
+        assert_eq!(
+            dynamic_icon.icon_name().as_deref(),
+            Some("security-high-symbolic")
+        );
+        assert_eq!(
+            dynamic_icon.accessible_role(),
+            gtk::AccessibleRole::Presentation
+        );
+
+        // decorative_gicon falls back to icon name when None
+        let fallback = decorative_gicon(None, "application-x-executable-symbolic", 32);
+        assert_eq!(
+            fallback.icon_name().as_deref(),
+            Some("application-x-executable-symbolic")
+        );
+        assert_eq!(fallback.pixel_size(), 32);
+        assert_eq!(
+            fallback.accessible_role(),
+            gtk::AccessibleRole::Presentation
+        );
+
+        // decorative_gicon uses provided gio::Icon when Some
+        let themed: gtk::gio::Icon =
+            gtk::gio::ThemedIcon::new("utilities-terminal-symbolic").upcast();
+        let with_icon = decorative_gicon(Some(&themed), "application-x-executable-symbolic", 24);
+        assert!(with_icon.gicon().is_some());
+        assert_eq!(with_icon.pixel_size(), 24);
+        assert_eq!(
+            with_icon.accessible_role(),
+            gtk::AccessibleRole::Presentation
+        );
+
+        // text_button_labeled keeps visible label and CSS classes while setting accessible name
+        let end_break = text_button_labeled("End Break", &["flat"], "End break for Work");
+        assert_eq!(end_break.label().as_deref(), Some("End Break"));
+        assert!(end_break.has_css_class("flat"));
+        assert_accessible_label(&end_break, "End break for Work");
+
+        let stop = text_button_labeled("Stop", &["flat", "error"], "Stop Work");
+        assert_eq!(stop.label().as_deref(), Some("Stop"));
+        assert!(stop.has_css_class("flat"));
+        assert!(stop.has_css_class("error"));
+        assert_accessible_label(&stop, "Stop Work");
+
+        let start = text_button_labeled("Start", &[], "Start Work");
+        assert_eq!(start.label().as_deref(), Some("Start"));
+        assert_accessible_label(&start, "Start Work");
+    });
 }

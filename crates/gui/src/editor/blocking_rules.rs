@@ -5,15 +5,107 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::lists;
 use deepwork_core::model::{AppMode, MAX_WEBSITES, WebsiteMode};
-use deepwork_core::protocol::Capabilities;
+use deepwork_core::protocol::{Capabilities, WebsiteAllowlistCoverage};
 use gtk::{gio, glib};
 
 use super::Editor;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    decorative_icon, icon_button_labeled, plural, rebuild_listbox, set_control_name, set_row_key,
+    decorative_gicon, decorative_icon, icon_button_labeled, plural, rebuild_listbox,
+    set_control_name, set_row_key,
 };
+
+fn platform_label(caps: &Capabilities) -> &str {
+    if caps.os.is_empty() {
+        "this system"
+    } else {
+        caps.os.as_str()
+    }
+}
+
+fn website_group_description(mode: WebsiteMode, caps: &Capabilities) -> String {
+    let os = platform_label(caps);
+    match mode {
+        WebsiteMode::Block => "Blocked in every browser. Subdomains are included.".to_string(),
+        WebsiteMode::Allow => match caps.website_allowlist_coverage() {
+            WebsiteAllowlistCoverage::Full => {
+                "Every other website is blocked while the block is on. Subdomains are included; \
+                 websites of filter lists stay blocked."
+                    .to_string()
+            }
+            WebsiteAllowlistCoverage::BrowserOnly => {
+                match (caps.chromium_policies, caps.firefox_policies) {
+                    (true, true) => format!(
+                        "Every other website is blocked in Chrome, Edge, Brave, Chromium, and \
+                         Firefox while the block is on. Subdomains are included; websites of \
+                         filter lists stay blocked. System-wide HTTPS filtering isn't available \
+                         on {os}, so unmanaged browsers and other apps can bypass this allowlist. \
+                         Restart already-open Firefox windows for policy changes to take effect."
+                    ),
+                    (false, true) => format!(
+                        "Every other website is blocked in Firefox only while the block is on. \
+                         Subdomains are included; websites of filter lists stay blocked. \
+                         System-wide HTTPS filtering and Chromium policies aren't available on \
+                         {os}, so Chrome, Edge, Brave, Safari, other unmanaged browsers, and \
+                         other apps can bypass this allowlist. Restart already-open Firefox \
+                         windows for policy changes to take effect."
+                    ),
+                    (true, false) => format!(
+                        "Every other website is blocked in Chrome, Edge, Brave, and Chromium \
+                         while the block is on. Subdomains are included; websites of filter lists \
+                         stay blocked. System-wide HTTPS filtering isn't available on {os}, so \
+                         Firefox, other unmanaged browsers, and other apps can bypass this \
+                         allowlist."
+                    ),
+                    (false, false) => format!(
+                        "Every other website is blocked in supported browsers while the block is \
+                         on. Subdomains are included; websites of filter lists stay blocked. \
+                         System-wide HTTPS filtering isn't available on {os}, so unmanaged \
+                         browsers and other apps can bypass this allowlist. Restart already-open \
+                         Firefox windows for policy changes to take effect."
+                    ),
+                }
+            }
+            WebsiteAllowlistCoverage::None => format!(
+                "Blocking all websites except these isn't available on {os} yet. \
+                 Websites of filter lists are still blocked."
+            ),
+        },
+    }
+}
+
+fn allow_only_subtitle(caps: &Capabilities) -> String {
+    let os = platform_label(caps);
+    match caps.website_allowlist_coverage() {
+        WebsiteAllowlistCoverage::Full => {
+            "Only the websites on the list may be reached".to_string()
+        }
+        WebsiteAllowlistCoverage::BrowserOnly => {
+            match (caps.chromium_policies, caps.firefox_policies) {
+                (true, true) => format!(
+                    "Applies to Chrome, Edge, Brave, Chromium, and Firefox on {os} — unmanaged \
+                     browsers aren't filtered and already-open Firefox windows must restart"
+                ),
+                (false, true) => format!(
+                    "Applies to Firefox only on {os} — Chrome, Safari, and other unmanaged \
+                     browsers aren't filtered, and already-open Firefox windows must restart"
+                ),
+                (true, false) => format!(
+                    "Applies to Chromium-based browsers only on {os} — Firefox and other \
+                     unmanaged browsers aren't filtered"
+                ),
+                (false, false) => format!(
+                    "Applies to supported browsers only on {os} — unmanaged browsers aren't \
+                     filtered and already-open Firefox windows must restart"
+                ),
+            }
+        }
+        WebsiteAllowlistCoverage::None => {
+            format!("Isn't available on {os} yet — turn off to block specific websites instead")
+        }
+    }
+}
 
 fn render_sites(ed: &Rc<Editor>) {
     const MAX_ROWS: usize = 100;
@@ -37,38 +129,10 @@ fn render_sites(ed: &Rc<Editor>) {
         )
     };
     let caps = ed.ctx.store.capabilities();
-    let (title, description, add_title) = match mode {
-        WebsiteMode::Block => (
-            "Websites",
-            "Blocked in every browser. Subdomains are included.".to_string(),
-            "Add website, e.g. reddit.com",
-        ),
-        WebsiteMode::Allow if caps.website_allowlist && caps.https_filter => (
-            "Allowed websites",
-            "Every other website is blocked while the block is on. Subdomains are included; \
-             websites of filter lists stay blocked."
-                .to_string(),
-            "Allow website, e.g. docs.rs",
-        ),
-        WebsiteMode::Allow if caps.website_allowlist => (
-            "Allowed websites",
-            format!(
-                "Every other website is blocked in supported browsers while the block is on. \
-                 Subdomains are included; websites of filter lists stay blocked. System-wide \
-                 HTTPS filtering isn't available on {}, so other apps aren't filtered.",
-                caps.os
-            ),
-            "Allow website, e.g. docs.rs",
-        ),
-        WebsiteMode::Allow => (
-            "Allowed websites",
-            format!(
-                "Blocking all websites except these isn't available on {} yet. \
-                 Websites of filter lists are still blocked.",
-                caps.os
-            ),
-            "Allow website, e.g. docs.rs",
-        ),
+    let description = website_group_description(mode, &caps);
+    let (title, add_title) = match mode {
+        WebsiteMode::Block => ("Websites", "Add website, e.g. reddit.com"),
+        WebsiteMode::Allow => ("Allowed websites", "Allow website, e.g. docs.rs"),
     };
     if ed.sites_group.is_sensitive() {
         ed.sites_group.set_description(Some(&description));
@@ -205,6 +269,18 @@ fn render_exceptions(ed: &Rc<Editor>) {
     );
 }
 
+pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
+    let mut msg = format!("Imported {}", plural(added, "website", "websites"));
+    if over_limit > 0 {
+        msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
+    }
+    if skipped > 0 {
+        msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
+    }
+    msg.push_str(". Save to apply.");
+    msg
+}
+
 fn import_sites(ed: &Rc<Editor>) {
     let lists_filter = gtk::FileFilter::new();
     lists_filter.set_name(Some("Domain lists"));
@@ -231,25 +307,24 @@ fn import_sites(ed: &Rc<Editor>) {
             let Ok(file) = res else { return };
             let bytes = match file.load_contents(gio::Cancellable::NONE) {
                 Ok((bytes, _)) => bytes,
-                Err(e) => return ed.ctx.toast(&format!("Couldn't read the file: {e}")),
+                Err(e) => {
+                    ed.site_status.clear();
+                    ed.site_error
+                        .set_for(&ed.import_sites, &format!("Couldn't read the file: {e}"));
+                    return;
+                }
             };
             let (domains, skipped) = lists::parse_domain_list(&String::from_utf8_lossy(&bytes));
             let added = ed.draft.borrow_mut().import_sites(domains);
             render_sites(&ed);
-            let mut msg = format!("Imported {}", plural(added.0, "website", "websites"));
-            if added.1 > 0 {
-                msg.push_str(&format!(", {} over the limit of {MAX_WEBSITES}", added.1));
-            }
-            if skipped > 0 {
-                msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
-            }
-            msg.push_str(". Save to apply.");
-            ed.ctx.toast(&msg);
+            ed.site_error.clear();
+            let msg = format_import_summary(added.0, added.1, skipped);
+            ed.site_status.set(&msg);
         },
     );
 }
 
-fn render_apps(ed: &Rc<Editor>) {
+pub(super) fn render_apps(ed: &Rc<Editor>) {
     let (list, mode) = {
         let draft = ed.draft.borrow();
         (draft.config.apps.clone(), draft.config.app_mode)
@@ -307,7 +382,7 @@ fn render_apps(ed: &Rc<Editor>) {
         |apps_box| {
             apps_box.set_visible(!list.is_empty());
             for rule in list.iter().rev() {
-                let (name, icon) = apps::describe_rule(rule, &ed.installed);
+                let (name, icon) = apps::describe_rule(rule, &ed.installed.borrow());
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&name).as_str())
                     .build();
@@ -315,12 +390,11 @@ fn render_apps(ed: &Rc<Editor>) {
                 if name != *rule {
                     row.set_subtitle(&glib::markup_escape_text(rule));
                 }
-                let img = match icon {
-                    Some(i) => gtk::Image::from_gicon(&i),
-                    None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-                };
-                img.set_pixel_size(24);
-                row.add_prefix(&img);
+                row.add_prefix(&decorative_gicon(
+                    icon.as_ref(),
+                    "application-x-executable-symbolic",
+                    24,
+                ));
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
                     "Remove",
@@ -353,7 +427,7 @@ pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
             true
         }
         Err(e) => {
-            ed.site_error.set(&e);
+            ed.site_error.set_for(&ed.add_site, &e);
             false
         }
     }
@@ -422,20 +496,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     };
     let allow_only = adw::SwitchRow::builder()
         .title("Block all websites except these")
-        .subtitle(if caps.website_allowlist && caps.https_filter {
-            "Only the websites on the list may be reached".to_string()
-        } else if caps.website_allowlist {
-            format!(
-                "Only the websites on the list may be reached in supported browsers \
-                 (system-wide HTTPS filtering isn't available on {})",
-                caps.os
-            )
-        } else {
-            format!(
-                "Isn't available on {} yet — turn off to block specific websites instead",
-                caps.os
-            )
-        })
+        .subtitle(allow_only_subtitle(caps))
         .active(mode == WebsiteMode::Allow)
         .sensitive(!locked && (caps.website_allowlist || mode == WebsiteMode::Allow))
         .visible(caps.website_allowlist || mode == WebsiteMode::Allow)
@@ -477,6 +538,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
     }
     ed.sites_group.add(&add_site);
     ed.sites_group.add(ed.site_error.widget());
+    ed.sites_group.add(ed.site_status.widget());
     ed.sites_group.add(&ed.sites);
 
     let add_exception = ed.add_exception.clone();
@@ -542,8 +604,14 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
         let ed = ed.clone();
         choose.connect_clicked(move |_| {
             let mode = ed.draft.borrow().config.app_mode;
+            if ed.installed.borrow().is_empty()
+                && let Some(cached) = apps::cached_installed()
+            {
+                *ed.installed.borrow_mut() = apps::resolve_installed(cached);
+            }
             let ed2 = ed.clone();
-            dialogs::choose_app(&ed.ctx, &ed.installed, mode, move |entry| {
+            let installed = ed.installed.borrow();
+            dialogs::choose_app(&ed.ctx, &installed, mode, move |entry| {
                 let result = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                     match &entry.allow_path {
                         Some(path) => ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path)),
@@ -583,3 +651,6 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     ed.apps_group.add(&ed.apps);
     render_apps(ed);
 }
+
+#[cfg(test)]
+mod tests;

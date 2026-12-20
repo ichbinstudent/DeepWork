@@ -1,7 +1,14 @@
 //! Discovering installed and running applications. How an app maps to
 //! block rules and which apps are running is up to the platform.
 
+use std::cell::OnceCell;
+use std::rc::Rc;
+
+#[cfg(any(windows, test))]
+use adw::prelude::Cast;
 use gtk::gio;
+#[cfg(any(windows, test))]
+use gtk::{gdk, glib};
 
 use crate::platform;
 
@@ -11,10 +18,109 @@ mod tests;
 pub type InstalledSnapshot = platform::apps::InstalledSnapshot;
 pub type RunningSnapshot = platform::apps::RunningSnapshot;
 
+enum IconSource {
+    None,
+    #[cfg(test)]
+    Ready(gio::Icon),
+    #[cfg(not(windows))]
+    GioString(String),
+    #[cfg(any(windows, test))]
+    Bgra {
+        width: i32,
+        height: i32,
+        pixels: Vec<u8>,
+    },
+}
+
+struct LazyIconInner {
+    source: IconSource,
+    resolved: OnceCell<Option<gio::Icon>>,
+}
+
+/// Defers `gio::Icon` and `gdk::MemoryTexture` construction until an icon is
+/// actually requested for rendering on the GTK main thread.
+#[derive(Clone)]
+pub struct LazyIcon(Rc<LazyIconInner>);
+
+impl LazyIcon {
+    pub fn none() -> Self {
+        Self(Rc::new(LazyIconInner {
+            source: IconSource::None,
+            resolved: OnceCell::new(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_gio_icon(icon: Option<gio::Icon>) -> Self {
+        let source = match icon {
+            Some(icon) => IconSource::Ready(icon),
+            None => IconSource::None,
+        };
+        Self(Rc::new(LazyIconInner {
+            source,
+            resolved: OnceCell::new(),
+        }))
+    }
+
+    #[cfg(not(windows))]
+    pub fn from_gio_string(spec: String) -> Self {
+        Self(Rc::new(LazyIconInner {
+            source: IconSource::GioString(spec),
+            resolved: OnceCell::new(),
+        }))
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn from_bgra(width: i32, height: i32, pixels: Vec<u8>) -> Self {
+        Self(Rc::new(LazyIconInner {
+            source: IconSource::Bgra {
+                width,
+                height,
+                pixels,
+            },
+            resolved: OnceCell::new(),
+        }))
+    }
+
+    /// Resolve and cache the `gio::Icon` on demand (GTK main thread only).
+    pub fn get(&self) -> Option<gio::Icon> {
+        self.0
+            .resolved
+            .get_or_init(|| match &self.0.source {
+                IconSource::None => None,
+                #[cfg(test)]
+                IconSource::Ready(icon) => Some(icon.clone()),
+                #[cfg(not(windows))]
+                IconSource::GioString(spec) => gio::Icon::for_string(spec).ok(),
+                #[cfg(any(windows, test))]
+                IconSource::Bgra {
+                    width,
+                    height,
+                    pixels,
+                } => Some(
+                    gdk::MemoryTexture::new(
+                        *width,
+                        *height,
+                        gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                        &glib::Bytes::from(pixels.as_slice()),
+                        (*width as usize) * 4,
+                    )
+                    .upcast(),
+                ),
+            })
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_resolved(&self) -> bool {
+        self.0.resolved.get().is_some()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppEntry {
     pub name: String,
-    pub icon: Option<gio::Icon>,
+    pub icon: LazyIcon,
     /// Rules to add to a block for this app.
     pub rules: Vec<String>,
     /// Canonical root-owned executable path for Linux allow-only mode, if available.
@@ -22,9 +128,22 @@ pub struct AppEntry {
     pub detail: String,
 }
 
+impl AppEntry {
+    /// Return the resolved `gio::Icon`, constructing it lazily on first request.
+    pub fn icon(&self) -> Option<gio::Icon> {
+        self.icon.get()
+    }
+}
+
 /// Whether the platform's installed-apps cache is already populated.
 pub fn is_installed_cached() -> bool {
     platform::apps::is_cached()
+}
+
+/// Return cached installed applications without blocking if already populated,
+/// triggering a guarded background refresh if the cache is stale.
+pub fn cached_installed() -> Option<InstalledSnapshot> {
+    platform::apps::cached_installed()
 }
 
 /// Scan installed applications off the UI thread.
@@ -72,7 +191,7 @@ pub fn describe_rule(rule: &str, installed: &[AppEntry]) -> (String, Option<gio:
             a.rules.iter().any(|r| r.eq_ignore_ascii_case(rule))
                 || a.allow_path.as_deref() == Some(rule)
         })
-        .map(|a| (a.name.clone(), a.icon.clone()))
+        .map(|a| (a.name.clone(), a.icon()))
         .unwrap_or_else(|| (rule.to_string(), None))
 }
 

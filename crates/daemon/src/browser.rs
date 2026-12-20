@@ -42,6 +42,18 @@ pub struct Layout {
     pub firefox: Option<(&'static str, &'static [&'static str])>,
 }
 
+impl Layout {
+    /// Whether this platform configures Chromium-based browser policies.
+    pub fn has_chromium(&self) -> bool {
+        !self.chromium.is_empty() || self.chromium_store.is_some()
+    }
+
+    /// Whether this platform configures Firefox `policies.json`.
+    pub fn has_firefox(&self) -> bool {
+        self.firefox.is_some()
+    }
+}
+
 /// Chromium reads at most this many entries of `URLBlocklist`.
 pub const CHROMIUM_MAX_ENTRIES: usize = 1000;
 
@@ -142,6 +154,20 @@ pub fn firefox_policy(
                 if !block.contains(&all_urls) {
                     block.push(all_urls);
                 }
+                for d in domains
+                    .iter()
+                    .take(FIREFOX_MAX_ENTRIES)
+                    .collect::<BTreeSet<_>>()
+                {
+                    let apex = json!(format!("*://{d}/*"));
+                    if !block.contains(&apex) {
+                        block.push(apex);
+                    }
+                    let sub = json!(format!("*://*.{d}/*"));
+                    if !block.contains(&sub) {
+                        block.push(sub);
+                    }
+                }
                 let mut exceptions: Vec<Value> = original
                     .pointer("/policies/WebsiteFilter/Exceptions")
                     .and_then(Value::as_array)
@@ -152,8 +178,18 @@ pub fn firefox_policy(
                     .take(FIREFOX_MAX_ENTRIES)
                     .collect::<BTreeSet<_>>()
                 {
+                    // Firefox evaluates Exceptions before Block without
+                    // host-specificity precedence: skip any allowed domain
+                    // that is itself denied (or under a denied parent), and
+                    // omit the wildcard subdomain exception when any subdomain
+                    // of `d` is denied so denied subdomains stay blocked.
+                    if is_denied_by_any(d, domains) {
+                        continue;
+                    }
                     exceptions.push(json!(format!("*://{d}/*")));
-                    exceptions.push(json!(format!("*://*.{d}/*")));
+                    if !has_denied_subdomain(d, domains) {
+                        exceptions.push(json!(format!("*://*.{d}/*")));
+                    }
                 }
                 filter.insert("Exceptions".into(), Value::Array(exceptions));
             }
@@ -163,6 +199,28 @@ pub fn firefox_policy(
     }
     root.insert("policies".into(), Value::Object(policies));
     Value::Object(root)
+}
+
+/// Whether `candidate` equals `parent` or is a subdomain of `parent`.
+fn is_same_or_subdomain(candidate: &str, parent: &str) -> bool {
+    candidate == parent
+        || candidate
+            .strip_suffix(parent)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Whether `domain` itself or any parent domain is present in `denied`.
+fn is_denied_by_any(domain: &str, denied: &[String]) -> bool {
+    denied
+        .iter()
+        .any(|blocked| is_same_or_subdomain(domain, blocked))
+}
+
+/// Whether any strict subdomain of `domain` is present in `denied`.
+fn has_denied_subdomain(domain: &str, denied: &[String]) -> bool {
+    denied
+        .iter()
+        .any(|blocked| blocked.as_str() != domain && is_same_or_subdomain(blocked, domain))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,7 +489,11 @@ impl Policies {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let ff = &mut guard.firefox;
 
-        let top = &domains[..domains.len().min(FIREFOX_MAX_ENTRIES)];
+        let top = if allowed.is_some() {
+            domains
+        } else {
+            &domains[..domains.len().min(FIREFOX_MAX_ENTRIES)]
+        };
         let top_allowed = allowed.map(|a| &a[..a.len().min(FIREFOX_MAX_ENTRIES)]);
         if ff.last_domains.as_deref() == Some(top)
             && ff.last_allowed.as_ref().map(|o| o.as_deref()) == Some(top_allowed)

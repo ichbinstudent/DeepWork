@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gtk::gdk;
 use gtk::prelude::*;
 
-use crate::theme::RING_TRACK_ALPHA;
+use crate::theme::{FOCUS_RING_WIDTH, RING_TRACK_ALPHA};
 use crate::util::color_rgba;
 
 use super::{
@@ -16,7 +16,10 @@ use super::{
 
 const STROKE_WIDTH: f64 = 12.0;
 const INNER_PADDING: f64 = 14.0;
+const FOCUS_GAP: f64 = 3.0;
+const FOCUS_MARGIN: f64 = FOCUS_RING_WIDTH + FOCUS_GAP;
 const LINEAR_BAR_HEIGHT: i32 = 12;
+const LINEAR_AREA_HEIGHT: i32 = LINEAR_BAR_HEIGHT + (2.0 * FOCUS_MARGIN) as i32;
 const LINEAR_SPACING: i32 = 10;
 
 /// Maximum circular ring diameter allowed in compact mode before switching to
@@ -112,10 +115,11 @@ fn update_a11y_cache(cache: &mut Option<RingA11y>, next: &RingA11y) -> bool {
 }
 
 /// Compute the circular ring diameter required to enclose a label box of natural
-/// pixel extents `(nat_w, nat_h)` with stroke and inner padding, clamped to `min_size`.
+/// pixel extents `(nat_w, nat_h)` with stroke, inner padding, and focus ring
+/// margin, clamped to `min_size`.
 pub fn ring_diameter_from_extents(nat_w: i32, nat_h: i32, min_size: i32) -> i32 {
     let diagonal = (nat_w.max(0) as f64).hypot(nat_h.max(0) as f64);
-    let needed = (diagonal + 2.0 * (STROKE_WIDTH + INNER_PADDING)).ceil() as i32;
+    let needed = (diagonal + 2.0 * (STROKE_WIDTH + INNER_PADDING + FOCUS_MARGIN)).ceil() as i32;
     needed.max(min_size)
 }
 
@@ -188,7 +192,8 @@ impl Ring {
             match draw_layout.get() {
                 RingLayout::Circular => {
                     let line = STROKE_WIDTH;
-                    let r = (w.min(h) as f64 - line) / 2.0;
+                    let size = w.min(h) as f64;
+                    let r = ((size - line) / 2.0 - FOCUS_MARGIN).max(1.0);
                     let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
                     cr.set_line_width(line);
                     cr.set_line_cap(gtk::cairo::LineCap::Round);
@@ -201,23 +206,36 @@ impl Ring {
                         cr.arc(cx, cy, r, start, start + 2.0 * PI * frac.clamp(0.002, 1.0));
                         let _ = cr.stroke();
                     }
+                    if area.has_visible_focus() {
+                        let focus_r = size / 2.0 - FOCUS_RING_WIDTH / 2.0;
+                        a11y::draw_focus_circle(cr, &fg, cx, cy, focus_r);
+                    }
                 }
                 RingLayout::Linear => {
-                    let width = (w as f64).max(0.0);
-                    if width <= 0.0 {
+                    let bar_w = (w as f64 - 2.0 * FOCUS_MARGIN).max(0.0);
+                    if bar_w <= 0.0 {
                         return;
                     }
-                    let bar_h = (h as f64).clamp(2.0, STROKE_WIDTH);
-                    let y = (h as f64 - bar_h) / 2.0;
+                    let bar_h = ((h as f64) - 2.0 * FOCUS_MARGIN).clamp(2.0, STROKE_WIDTH);
+                    let bar_x = FOCUS_MARGIN;
+                    let bar_y = (h as f64 - bar_h) / 2.0;
                     let radius = bar_h / 2.0;
                     set_source_alpha(cr, &fg, RING_TRACK_ALPHA);
-                    rounded_rect(cr, 0.0, y, width, bar_h, radius);
+                    rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, radius);
                     let _ = cr.fill();
                     if frac > 0.0 {
                         set_source_opaque(cr, &color);
-                        let fill_w = (width * frac.clamp(0.0, 1.0)).max(bar_h.min(width));
-                        rounded_rect(cr, 0.0, y, fill_w, bar_h, radius);
+                        let fill_w = (bar_w * frac.clamp(0.0, 1.0)).max(bar_h.min(bar_w));
+                        rounded_rect(cr, bar_x, bar_y, fill_w, bar_h, radius);
                         let _ = cr.fill();
+                    }
+                    if area.has_visible_focus() {
+                        let inset = FOCUS_RING_WIDTH / 2.0;
+                        let focus_w = (w as f64 - FOCUS_RING_WIDTH).max(0.0);
+                        let focus_h = (h as f64 - FOCUS_RING_WIDTH).max(0.0);
+                        let focus_r =
+                            (radius + FOCUS_GAP + FOCUS_RING_WIDTH / 2.0).min(focus_h / 2.0);
+                        a11y::draw_focus_rect(cr, &fg, inset, inset, focus_w, focus_h, focus_r);
                     }
                 }
             }
@@ -310,7 +328,7 @@ impl Ring {
                 self.area.set_hexpand(true);
                 self.area.set_halign(gtk::Align::Fill);
                 self.area.set_content_width(0);
-                self.area.set_content_height(LINEAR_BAR_HEIGHT);
+                self.area.set_content_height(LINEAR_AREA_HEIGHT);
                 self.widget.append(&self.center);
                 self.widget.append(&self.area);
                 self.area.queue_draw();
@@ -348,10 +366,11 @@ impl Ring {
                 }
             }
             RingLayout::Linear => {
-                if self.area.content_width() != 0 || self.area.content_height() != LINEAR_BAR_HEIGHT
+                if self.area.content_width() != 0
+                    || self.area.content_height() != LINEAR_AREA_HEIGHT
                 {
                     self.area.set_content_width(0);
-                    self.area.set_content_height(LINEAR_BAR_HEIGHT);
+                    self.area.set_content_height(LINEAR_AREA_HEIGHT);
                 }
             }
         }
@@ -442,8 +461,8 @@ mod tests {
         // Tiny extents clamp to min_size.
         assert_eq!(ring_diameter_from_extents(40, 20, 176), 176);
         assert_eq!(ring_diameter_from_extents(-10, -5, 176), 176);
-        // 3-4-5 triangle: diagonal = 250, plus 2 * (12 + 14) = 52 -> 302.
-        assert_eq!(ring_diameter_from_extents(200, 150, 176), 302);
+        // 3-4-5 triangle: diagonal = 250, plus 2 * (12 + 14 + 5) = 62 -> 312.
+        assert_eq!(ring_diameter_from_extents(200, 150, 176), 312);
     }
 
     #[test]
@@ -530,7 +549,7 @@ mod tests {
             assert!(ring.time.wraps());
             assert!(ring.caption.wraps());
             assert_eq!(ring.area.content_width(), 0);
-            assert_eq!(ring.area.content_height(), LINEAR_BAR_HEIGHT);
+            assert_eq!(ring.area.content_height(), LINEAR_AREA_HEIGHT);
             assert_eq!(
                 ring.area.accessible_role(),
                 gtk::AccessibleRole::ProgressBar

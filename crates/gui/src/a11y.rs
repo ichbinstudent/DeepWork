@@ -136,7 +136,8 @@ pub fn radio_group(spacing: i32, labelled_by: &impl IsA<gtk::Widget>) -> adw::Wr
 }
 
 /// Build a toggle button exposed as a `Radio` button with an accessible `label`
-/// and matching tooltip text.
+/// and matching tooltip text, keeping `AccessibleState::Checked` in sync with
+/// its active state.
 pub fn radio_toggle(child: &impl IsA<gtk::Widget>, label: &str) -> gtk::ToggleButton {
     let button = gtk::ToggleButton::builder()
         .child(child)
@@ -144,6 +145,17 @@ pub fn radio_toggle(child: &impl IsA<gtk::Widget>, label: &str) -> gtk::ToggleBu
         .accessible_role(gtk::AccessibleRole::Radio)
         .build();
     button.update_property(&[gtk::accessible::Property::Label(label)]);
+    button.update_state(&[gtk::accessible::State::Checked(
+        gtk::AccessibleTristate::False,
+    )]);
+    button.connect_toggled(|b| {
+        let state = if b.is_active() {
+            gtk::AccessibleTristate::True
+        } else {
+            gtk::AccessibleTristate::False
+        };
+        b.update_state(&[gtk::accessible::State::Checked(state)]);
+    });
     button
 }
 
