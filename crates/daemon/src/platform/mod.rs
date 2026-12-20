@@ -167,12 +167,17 @@ pub struct Platform {
 impl Platform {
     pub fn capabilities(&self) -> Capabilities {
         let net = self.net.as_ref().map(|n| n.supported()).unwrap_or_default();
-        let browser_policies = self.browsers.is_some();
+        let chromium_policies = self.browsers.as_ref().is_some_and(Layout::has_chromium);
+        let firefox_policies = self.browsers.as_ref().is_some_and(Layout::has_firefox);
+        let browser_policies = chromium_policies || firefox_policies;
         Capabilities {
             os: self.os.into(),
             websites: self.system.hosts_file().is_some(),
             website_allowlist: browser_policies || net.filter,
+            website_allowlist_network: net.filter,
             browser_policies,
+            chromium_policies,
+            firefox_policies,
             apps: self.processes.is_some(),
             app_allowlist: self.processes.as_ref().is_some_and(|p| p.knows_apps()),
             encrypted_dns: net.doh,
