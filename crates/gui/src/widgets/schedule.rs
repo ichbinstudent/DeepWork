@@ -19,7 +19,8 @@ use crate::theme::{
 };
 
 use super::{
-    accent, clamp_callout_rect, connect_theme_redraw, draw_callout, is_dark, measure_text,
+    CalloutRect, CalloutState, accent, clamp_callout_rect, connect_escape_dismiss,
+    connect_theme_redraw, draw_callout, is_dark, is_unmodified_escape, measure_text,
     on_font_change, rounded_rect, set_source_alpha, set_source_opaque, text,
 };
 
@@ -325,6 +326,57 @@ struct Drag {
     paint: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleCalloutTarget {
+    Drag(GridCell, GridCell, bool),
+    Hover(GridCell),
+    Focus(GridCell),
+}
+
+pub(crate) fn resolve_schedule_callout(
+    drag: Option<(GridCell, GridCell, bool)>,
+    hover: Option<GridCell>,
+    has_focus: bool,
+    cursor: GridCell,
+) -> Option<(ScheduleCalloutTarget, String, GridCell)> {
+    if let Some((start, current, paint)) = drag {
+        Some((
+            ScheduleCalloutTarget::Drag(start, current, paint),
+            format_drag_readout(start, current, paint),
+            current,
+        ))
+    } else if let Some(cell) = hover {
+        Some((
+            ScheduleCalloutTarget::Hover(cell),
+            format_hover_readout(cell),
+            cell,
+        ))
+    } else if has_focus {
+        Some((
+            ScheduleCalloutTarget::Focus(cursor),
+            format_hover_readout(cursor),
+            cursor,
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn resolve_schedule_hover(
+    current: Option<GridCell>,
+    is_dragging: bool,
+    callout: &CalloutState<ScheduleCalloutTarget>,
+    hit: Option<GridCell>,
+    x: f64,
+    y: f64,
+) -> Option<GridCell> {
+    if !is_dragging && current.is_some() && callout.contains_pointer(x, y) {
+        current
+    } else {
+        hit
+    }
+}
+
 type ChangeFn = Box<dyn Fn(Vec<[u32; 2]>)>;
 
 #[derive(Clone)]
@@ -337,6 +389,7 @@ pub struct ScheduleGrid {
     fixed: Rc<RefCell<Slots>>,
     drag: Rc<Cell<Option<Drag>>>,
     hover: Rc<Cell<Option<GridCell>>>,
+    callout: Rc<RefCell<CalloutState<ScheduleCalloutTarget>>>,
     cursor: Rc<Cell<GridCell>>,
     shift_anchor: Rc<Cell<Option<ShiftAnchor>>>,
     on_change: Rc<RefCell<Option<ChangeFn>>>,
@@ -416,6 +469,7 @@ impl ScheduleGrid {
             fixed: Rc::new(RefCell::new([false; SLOTS])),
             drag: Rc::new(Cell::new(None)),
             hover: Rc::new(Cell::new(None)),
+            callout: Rc::default(),
             cursor: Rc::new(Cell::new((0, 0))),
             shift_anchor: Rc::new(Cell::new(None)),
             on_change: Rc::default(),
@@ -428,6 +482,7 @@ impl ScheduleGrid {
         grid.setup_motion();
         grid.setup_keyboard();
         grid.setup_focus();
+        connect_escape_dismiss(&grid.area, grid.callout.clone());
         {
             let g = grid.clone();
             on_font_change(&grid.area, move || g.update_metrics());
@@ -469,6 +524,7 @@ impl ScheduleGrid {
         let fixed = self.fixed.clone();
         let drag = self.drag.clone();
         let hover = self.hover.clone();
+        let callout = self.callout.clone();
         let metrics = self.metrics.clone();
         let cursor = self.cursor.clone();
         self.area.set_draw_func(move |area, cr, w, h| {
@@ -635,17 +691,22 @@ impl ScheduleGrid {
                 let _ = cr.stroke();
             }
 
-            // Live hover or drag time readout pill, clamped strictly inside widget bounds.
-            let readout = if let Some(d) = drag {
-                Some((format_drag_readout(d.start, d.current, d.paint), d.current))
-            } else {
-                hover_cell.map(|c| (format_hover_readout(c), c))
-            };
-            if let Some((label, (ar, ac))) = readout {
+            // Live hover, drag, or keyboard-focus time readout pill, clamped strictly inside widget bounds.
+            let readout = resolve_schedule_callout(
+                drag.map(|d| (d.start, d.current, d.paint)),
+                hover_cell,
+                area.has_focus(),
+                cursor.get(),
+            );
+            if let Some((target, label, (ar, ac))) = readout
+                && callout.borrow().should_show(target)
+            {
                 let (tw, th) = measure_text(area, &label, CALLOUT_SCALE, true);
                 let box_w = tw + 2.0 * CALLOUT_PAD_X;
                 let box_h = th + 2.0 * CALLOUT_PAD_Y;
                 let anchor_x = m.left + (ac as f64 + 0.5) * cw;
+                let cell_x = m.left + ac as f64 * cw + if ac % 2 == 0 { 1.0 } else { 0.0 };
+                let cell_w = (cw - 1.5).max(1.0);
                 let cell_y = m.top + ar as f64 * (m.row_h + m.gap);
                 let preferred_y = cell_y - box_h - 6.0;
                 let fallback_y = cell_y + m.row_h + 6.0;
@@ -661,6 +722,12 @@ impl ScheduleGrid {
                     2.0,
                     (max_y - 2.0).max(2.0),
                 );
+                let trigger = CalloutRect::new(cell_x, cell_y, cell_w, m.row_h);
+                callout.borrow_mut().set_visible(
+                    target,
+                    CalloutRect::new(cx, cy, box_w, box_h),
+                    trigger,
+                );
                 draw_callout(
                     area,
                     cr,
@@ -674,6 +741,8 @@ impl ScheduleGrid {
                     CALLOUT_PAD_Y,
                     CALLOUT_SCALE,
                 );
+            } else {
+                callout.borrow_mut().clear_visible();
             }
         });
     }
@@ -682,9 +751,10 @@ impl ScheduleGrid {
         let gesture = gtk::GestureDrag::new();
         let origin = Rc::new(Cell::new((0.0, 0.0)));
         {
-            let (slots, drag, origin, cursor, shift_anchor, area, metrics) = (
+            let (slots, drag, callout, origin, cursor, shift_anchor, area, metrics) = (
                 self.slots.clone(),
                 self.drag.clone(),
+                self.callout.clone(),
                 origin.clone(),
                 self.cursor.clone(),
                 self.shift_anchor.clone(),
@@ -703,12 +773,14 @@ impl ScheduleGrid {
                     current: cell,
                     paint,
                 }));
+                callout.borrow_mut().reset_dismissed();
                 area.queue_draw();
             });
         }
         {
-            let (drag, origin, cursor, area, metrics) = (
+            let (drag, callout, origin, cursor, area, metrics) = (
                 self.drag.clone(),
+                self.callout.clone(),
                 origin.clone(),
                 self.cursor.clone(),
                 self.area.clone(),
@@ -716,26 +788,37 @@ impl ScheduleGrid {
             );
             gesture.connect_drag_update(move |_, dx, dy| {
                 if let Some(mut d) = drag.get() {
+                    let prev = d.current;
                     let (x, y) = origin.get();
                     d.current = metrics.get().cell_at(area.width() as f64, x + dx, y + dy);
                     cursor.set(d.current);
                     drag.set(Some(d));
+                    if d.current != prev {
+                        callout
+                            .borrow_mut()
+                            .on_target_changed(Some(ScheduleCalloutTarget::Drag(
+                                d.start, d.current, d.paint,
+                            )));
+                    }
                     area.queue_draw();
                 }
             });
         }
         {
-            let (drag, area) = (self.drag.clone(), self.area.clone());
+            let (drag, callout, area) =
+                (self.drag.clone(), self.callout.clone(), self.area.clone());
             gesture.connect_cancel(move |_, _| {
                 drag.set(None);
+                callout.borrow_mut().clear_visible();
                 area.queue_draw();
             });
         }
         {
-            let (slots, fixed, drag, area, cb) = (
+            let (slots, fixed, drag, callout, area, cb) = (
                 self.slots.clone(),
                 self.fixed.clone(),
                 self.drag.clone(),
+                self.callout.clone(),
                 self.area.clone(),
                 self.on_change.clone(),
             );
@@ -748,6 +831,7 @@ impl ScheduleGrid {
                     d.current,
                     d.paint,
                 );
+                callout.borrow_mut().clear_visible();
                 let ranges = ranges_from_slots(&slots.borrow());
                 update_accessible_label(&area, &ranges);
                 area.queue_draw();
@@ -762,22 +846,39 @@ impl ScheduleGrid {
     fn setup_motion(&self) {
         let motion = gtk::EventControllerMotion::new();
         {
+            let drag = self.drag.clone();
             let hover = self.hover.clone();
+            let callout = self.callout.clone();
             let area = self.area.clone();
             let metrics = self.metrics.clone();
             motion.connect_motion(move |_, x, y| {
-                let next = metrics.get().cell_at_in_grid(area.width() as f64, x, y);
-                if hover.get() != next {
+                let current = hover.get();
+                let is_dragging = drag.get().is_some();
+                let next = {
+                    let callout_state = callout.borrow();
+                    if !is_dragging && current.is_some() && callout_state.contains_pointer(x, y) {
+                        current
+                    } else {
+                        let hit = metrics.get().cell_at_in_grid(area.width() as f64, x, y);
+                        resolve_schedule_hover(current, is_dragging, &callout_state, hit, x, y)
+                    }
+                };
+                if current != next {
                     hover.set(next);
+                    callout
+                        .borrow_mut()
+                        .on_target_changed(next.map(ScheduleCalloutTarget::Hover));
                     area.queue_draw();
                 }
             });
         }
         {
             let hover = self.hover.clone();
+            let callout = self.callout.clone();
             let area = self.area.clone();
             motion.connect_leave(move |_| {
                 if hover.take().is_some() {
+                    callout.borrow_mut().clear();
                     area.queue_draw();
                 }
             });
@@ -787,17 +888,25 @@ impl ScheduleGrid {
 
     fn setup_keyboard(&self) {
         let controller = gtk::EventControllerKey::new();
-        let (slots, fixed, cursor, shift_anchor, widget, area, metrics, cb) = (
+        let (slots, fixed, cursor, shift_anchor, callout, widget, area, metrics, cb) = (
             self.slots.clone(),
             self.fixed.clone(),
             self.cursor.clone(),
             self.shift_anchor.clone(),
+            self.callout.clone(),
             self.widget.clone(),
             self.area.clone(),
             self.metrics.clone(),
             self.on_change.clone(),
         );
         controller.connect_key_pressed(move |_, keyval, _, state| {
+            if is_unmodified_escape(keyval, state) {
+                if callout.borrow_mut().dismiss() {
+                    area.queue_draw();
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let arrow = match keyval {
                 gdk::Key::Up => Some((-1isize, 0isize)),
@@ -807,17 +916,23 @@ impl ScheduleGrid {
                 _ => None,
             };
             if let Some((dr, dc)) = arrow {
+                let prev = cursor.get();
                 if shift {
                     let (next, anchor, changed) = apply_shift_move(
                         &mut slots.borrow_mut(),
                         &fixed.borrow(),
-                        cursor.get(),
+                        prev,
                         shift_anchor.get(),
                         dr,
                         dc,
                     );
                     cursor.set(next);
                     shift_anchor.set(Some(anchor));
+                    if next != prev {
+                        callout
+                            .borrow_mut()
+                            .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
+                    }
                     ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     if changed {
@@ -829,9 +944,14 @@ impl ScheduleGrid {
                     }
                     announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
                 } else {
-                    let next = move_cursor(cursor.get(), dr, dc);
+                    let next = move_cursor(prev, dr, dc);
                     cursor.set(next);
                     shift_anchor.set(None);
+                    if next != prev {
+                        callout
+                            .borrow_mut()
+                            .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
+                    }
                     ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
@@ -840,15 +960,20 @@ impl ScheduleGrid {
             }
             match keyval {
                 gdk::Key::Home | gdk::Key::End => {
-                    let (row, _) = cursor.get();
+                    let prev = cursor.get();
                     let col = if keyval == gdk::Key::Home {
                         0
                     } else {
                         SLOTS_PER_DAY - 1
                     };
-                    let next = (row, col);
+                    let next = (prev.0, col);
                     cursor.set(next);
                     shift_anchor.set(None);
+                    if next != prev {
+                        callout
+                            .borrow_mut()
+                            .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
+                    }
                     ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
                     area.queue_draw();
                     announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
@@ -887,24 +1012,34 @@ impl ScheduleGrid {
     fn setup_focus(&self) {
         let controller = gtk::EventControllerFocus::new();
         {
-            let (slots, fixed, cursor, widget, area, metrics) = (
+            let (slots, fixed, cursor, callout, widget, area, metrics) = (
                 self.slots.clone(),
                 self.fixed.clone(),
                 self.cursor.clone(),
+                self.callout.clone(),
                 self.widget.clone(),
                 self.area.clone(),
                 self.metrics.clone(),
             );
             controller.connect_enter(move |_| {
                 let pos = cursor.get();
+                callout.borrow_mut().reset_dismissed();
                 ensure_cursor_visible(&widget, &area, metrics.get(), pos.1);
                 area.queue_draw();
                 announce_slot(&area, &slots.borrow(), &fixed.borrow(), pos, None);
             });
         }
         {
-            let area = self.area.clone();
+            let (hover, drag, callout, area) = (
+                self.hover.clone(),
+                self.drag.clone(),
+                self.callout.clone(),
+                self.area.clone(),
+            );
             controller.connect_leave(move |_| {
+                if hover.get().is_none() && drag.get().is_none() {
+                    callout.borrow_mut().clear();
+                }
                 area.queue_draw();
             });
         }
