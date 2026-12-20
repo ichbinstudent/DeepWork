@@ -17,6 +17,7 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     # Debian 13 has the oldest glibc, GTK and libadwaita that DeepWork
     # supports, so the binaries also run on every newer distribution.
     container: debian:trixie
@@ -72,6 +73,7 @@ jobs:
   # Per architecture, natively on a runner of that kind: the GTK app (MSYS2),
   # the service and deepworkctl, and the installer.
   windows:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -185,6 +187,7 @@ jobs:
   # The exact files to be published, tested end to end on clean systems.
   test-linux:
     needs: linux
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -211,6 +214,7 @@ jobs:
 
   test-windows:
     needs: windows
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -241,6 +245,7 @@ jobs:
     needs: [linux, windows, test-linux, test-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
