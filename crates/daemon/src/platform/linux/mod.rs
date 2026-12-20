@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -303,13 +304,31 @@ impl System for LinuxSystem {
     }
 
     fn can_lock_screen(&self) -> bool {
-        true
+        !self.run || loginctl_available()
     }
 
-    fn lock_screen(&self) {
-        if self.run {
-            spawn_quiet("loginctl", &["lock-sessions"]);
+    fn lock_screen(&self) -> Result<(), String> {
+        if !self.run {
+            return Ok(());
         }
+        run_loginctl(&["lock-sessions"])?;
+        let listing = run_loginctl(&["list-sessions", "--no-legend", "--no-pager"])?;
+        let mut sessions = Vec::new();
+        for id in parse_session_ids(&listing) {
+            let out = run_loginctl(&[
+                "show-session",
+                id,
+                "-p",
+                "Type",
+                "-p",
+                "State",
+                "-p",
+                "LockedHint",
+                "--no-pager",
+            ])?;
+            sessions.push((id.to_string(), SessionInfo::parse(&out)));
+        }
+        verify_sessions_locked(&sessions)
     }
 
     fn boot_id(&self) -> Option<String> {
@@ -317,6 +336,86 @@ impl System for LinuxSystem {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+    }
+}
+
+fn loginctl_available() -> bool {
+    Command::new("loginctl")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn run_loginctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("loginctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run loginctl: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let subcmd = args.first().copied().unwrap_or("");
+        Err(if detail.is_empty() {
+            format!("loginctl {subcmd} failed with {}", out.status)
+        } else {
+            format!("loginctl {subcmd} failed: {detail}")
+        })
+    }
+}
+
+fn parse_session_ids(listing: &str) -> Vec<&str> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SessionInfo {
+    session_type: String,
+    state: String,
+    locked_hint: bool,
+}
+
+impl SessionInfo {
+    fn parse(output: &str) -> Self {
+        let mut info = Self::default();
+        for line in output.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                match key.trim() {
+                    "Type" => info.session_type = value.trim().to_string(),
+                    "State" => info.state = value.trim().to_string(),
+                    "LockedHint" => info.locked_hint = value.trim() == "yes",
+                    _ => {}
+                }
+            }
+        }
+        info
+    }
+
+    fn is_active_graphical(&self) -> bool {
+        self.state == "active" && matches!(self.session_type.as_str(), "x11" | "wayland" | "mir")
+    }
+}
+
+fn verify_sessions_locked(sessions: &[(String, SessionInfo)]) -> Result<(), String> {
+    let unlocked: Vec<&str> = sessions
+        .iter()
+        .filter(|(_, info)| info.is_active_graphical() && !info.locked_hint)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if unlocked.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "active graphical session(s) did not report LockedHint=yes: {}",
+            unlocked.join(", ")
+        ))
     }
 }
 

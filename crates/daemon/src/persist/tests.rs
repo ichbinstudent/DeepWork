@@ -394,36 +394,36 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     );
     saver.save_sync(&daemon).unwrap();
 
+    // StopBlock (two calls because LockKind::None has a 30s exit cooldown).
+    let _ = daemon
+        .write()
+        .unwrap()
+        .handle(Request::StopBlock { id: id.clone() }, now + 2.0);
+    saver.save_sync(&daemon).unwrap();
     assert!(
         daemon
             .write()
             .unwrap()
-            .handle(Request::Freeze { minutes: 5 }, now + 2.0)
+            .handle(Request::StopBlock { id: id.clone() }, now + 33.0)
+            .ok
+    );
+    saver.save_sync(&daemon).unwrap();
+
+    assert!(
+        daemon
+            .write()
+            .unwrap()
+            .handle(Request::Freeze { minutes: 5 }, now + 34.0)
             .ok
     );
     saver.save_sync(&daemon).unwrap();
 
     // Advance stats via tick (enforcing or frozen) and flush after 30s.
-    daemon.write().unwrap().tick(now + 3.0, 1.0, 1.0);
+    daemon.write().unwrap().tick(now + 35.0, 1.0, 1.0);
     assert!(daemon.read().unwrap().stats_dirty);
     assert!(!daemon.read().unwrap().config_dirty);
     let mut old_last = Instant::now() - Duration::from_secs(31);
     save_if_needed(&path, &daemon, &mut old_last).unwrap();
-
-    // StopBlock (two calls because LockKind::None has a 30s exit cooldown).
-    let _ = daemon
-        .write()
-        .unwrap()
-        .handle(Request::StopBlock { id: id.clone() }, now + 4.0);
-    saver.save_sync(&daemon).unwrap();
-    assert!(
-        daemon
-            .write()
-            .unwrap()
-            .handle(Request::StopBlock { id: id.clone() }, now + 35.0)
-            .ok
-    );
-    saver.save_sync(&daemon).unwrap();
 
     // Regression check: none of the runtime/stats mutations touched config.json.
     assert_eq!(
