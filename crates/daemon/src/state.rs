@@ -1187,11 +1187,6 @@ impl Daemon {
     /// intermediate `serde_json::Value`. Caller must ensure the current time
     /// zone has been pinned and checked with [`Self::needs_zone_update`].
     pub fn handle_read_to_wire(&self, req: &Request, now: f64) -> Option<Vec<u8>> {
-        fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
-            let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
-            out.push(b'\n');
-            out
-        }
         match req {
             Request::Ping => Some(encode_ok_wire(deepwork_core::VERSION)),
             Request::Status {
@@ -1227,37 +1222,6 @@ impl Daemon {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         match req {
-            Request::CreateBlock { config, password } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::CreateBlock {
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
-            Request::UpdateBlock {
-                id,
-                config,
-                password,
-            } => {
-                let hash = password
-                    .filter(|p| !p.is_empty())
-                    .map(|p| hash_password(&p));
-                self.handle_prehashed_to_wire(
-                    Request::UpdateBlock {
-                        id,
-                        config,
-                        password: None,
-                    },
-                    hash,
-                    now,
-                )
-            }
             Request::Unlock {
                 id,
                 response,
@@ -1278,7 +1242,10 @@ impl Daemon {
                 wire.push(b'\n');
                 wire
             }
-            other => self.handle_prehashed_to_wire(other, None, now),
+            mut other => {
+                let hash = take_non_empty_password(&mut other).map(|p| hash_password(&p));
+                self.handle_prehashed_to_wire(other, hash, now)
+            }
         }
     }
 
@@ -2318,6 +2285,24 @@ fn active_exit_cooldown(b: &Block, now: f64) -> f64 {
         b.rt.exit_cooldown_until
     } else {
         0.0
+    }
+}
+
+/// Serialize an `ok` response payload directly to newline-delimited JSON wire bytes.
+pub(crate) fn encode_ok_wire<T: Serialize>(v: T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(&Response::typed_ok(v)).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+/// Remove and return a non-empty password from requests that carry one,
+/// clearing the field to `None` even when it was `Some("")`.
+pub(crate) fn take_non_empty_password(req: &mut Request) -> Option<String> {
+    match req {
+        Request::CreateBlock { password, .. } | Request::UpdateBlock { password, .. } => {
+            password.take().filter(|p| !p.is_empty())
+        }
+        _ => None,
     }
 }
 
