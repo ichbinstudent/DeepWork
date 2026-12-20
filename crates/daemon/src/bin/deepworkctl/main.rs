@@ -36,6 +36,8 @@ const USAGE: &str = "usage: deepworkctl <command>
                          so (on Linux, a canonical root-owned executable path such as
                          /usr/bin/firefox)
   delete <block>         delete a block (unlocked active blocks require a cooldown)
+  clone <block> [new-name]
+                         duplicate a block with a unique copy name (or <new-name>)
   export [--include-stats] [FILE|-]
                          export blocks, settings (and optionally stats) as JSON
   import [--mode merge|replace] [--include-stats] <FILE|->
@@ -44,6 +46,32 @@ const USAGE: &str = "usage: deepworkctl <command>
   --version              show the version
 
 <block> is a block's name or id.";
+
+/// Parse arguments for `clone <block> [new-name]`.
+fn parse_clone<'a>(rest: &[&'a str]) -> Result<(&'a str, Option<&'a str>), String> {
+    match rest {
+        [key] => Ok((*key, None)),
+        [key, new_name] => {
+            if new_name.trim().is_empty() {
+                return Err("new block name cannot be empty".into());
+            }
+            Ok((*key, Some(*new_name)))
+        }
+        _ => Err("usage: deepworkctl clone <block> [new-name]".into()),
+    }
+}
+
+/// Build the duplicated [`BlockConfig`] for `clone`.
+fn build_clone_config(
+    source: &BlockConfig,
+    existing: &[BlockStatus],
+    new_name: Option<&str>,
+) -> BlockConfig {
+    match new_name {
+        Some(name) => source.duplicate_with_name(name),
+        None => source.duplicate(existing.iter().map(|b| b.config.name.as_str())),
+    }
+}
 
 /// Build a block from `add` arguments.
 fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String> {
@@ -901,6 +929,7 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
         ["cancel-unlock", key] => cmd_cancel_unlock(client, key),
         ["lists"] => cmd_lists(),
         ["add", name, rest @ ..] => cmd_add(client, name, rest),
+        ["clone", rest @ ..] => cmd_clone(client, rest),
         ["delete", key] => cmd_delete(client, key),
         ["freeze", rest @ ..] => cmd_freeze(client, rest),
         ["export", rest @ ..] => cmd_export(client, rest),
@@ -1135,6 +1164,53 @@ fn cmd_add(client: &Client, name: &str, rest: &[&str]) -> Result<(), CliExit> {
         id.clone()
     };
     println!("Created “{name}” [{id}]. Start it with: deepworkctl start {key} <minutes>");
+    Ok(())
+}
+
+fn cmd_clone(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let (key, new_name) = parse_clone(rest).map_err(CliExit::fail)?;
+    let s = client.status().map_err(CliExit::fail)?;
+    let source = find(&s.blocks, key).map_err(CliExit::fail)?;
+    let source_name = source.config.name.clone();
+    let cfg = build_clone_config(&source.config, &s.blocks, new_name);
+    let password = if cfg.lock == LockKind::Password {
+        if !io::stdin().is_terminal() {
+            return Err(CliExit::fail(
+                "cloning a password-locked block requires an interactive terminal on stdin",
+            ));
+        }
+        eprint!("Password for “{}”: ", cfg.name);
+        let _ = io::stderr().flush();
+        let pw = read_password_tty().map_err(CliExit::fail)?;
+        if pw.is_empty() {
+            return Err(CliExit::fail("password cannot be empty"));
+        }
+        Some(pw)
+    } else {
+        None
+    };
+    let fallback_name = cfg.name.clone();
+    let id = client.create_block(cfg, password).map_err(CliExit::fail)?;
+    let after = client.status().map_err(CliExit::fail)?;
+    let created_name = after
+        .blocks
+        .iter()
+        .find(|b| b.id == id)
+        .map(|b| b.config.name.as_str())
+        .unwrap_or(&fallback_name);
+    let same = after
+        .blocks
+        .iter()
+        .filter(|b| b.config.name.eq_ignore_ascii_case(created_name))
+        .count();
+    let start_key = if same == 1 && !created_name.contains(char::is_whitespace) {
+        created_name.to_string()
+    } else {
+        id.clone()
+    };
+    println!(
+        "Cloned “{source_name}” as “{created_name}” [{id}]. Start it with: deepworkctl start {start_key} <minutes>"
+    );
     Ok(())
 }
 

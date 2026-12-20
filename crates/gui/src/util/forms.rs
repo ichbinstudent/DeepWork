@@ -105,7 +105,11 @@ impl FormError {
             }
             // Announce once on the primary focusable control (delegate if present).
             let announcer = a11y_targets.last().unwrap_or(target);
-            announcer.announce(message, gtk::AccessibleAnnouncementPriority::High);
+            crate::announce::announce_widget(
+                announcer,
+                message,
+                gtk::AccessibleAnnouncementPriority::High,
+            );
         }
     }
 
@@ -224,8 +228,11 @@ impl FormStatus {
     pub fn set(&self, message: &str) {
         self.label.set_label(message);
         self.container.set_visible(true);
-        self.container
-            .announce(message, gtk::AccessibleAnnouncementPriority::Medium);
+        crate::announce::announce_widget(
+            &self.container,
+            message,
+            gtk::AccessibleAnnouncementPriority::Medium,
+        );
     }
 
     /// Hide the inline status banner and clear its text.

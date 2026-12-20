@@ -42,6 +42,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),
+        browser_policies: Default::default(),
         hardcore: HardcoreStatus::default(),
         capabilities: Capabilities::all("Linux"),
         config_version,
@@ -515,7 +516,7 @@ fn status_with_hardcore(now: f64, until: f64) -> Status {
 }
 
 #[test]
-fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
+fn windows_hides_freeze_keeps_settings_visible_and_falls_back_to_focus() {
     let caps = windows_caps();
     let s = status_with_hardcore(1000.0, 0.0);
 
@@ -523,10 +524,10 @@ fn windows_hides_freeze_and_empty_settings_and_falls_back_to_focus() {
     assert!(page_visible("blocks", &caps, Some(&s)));
     assert!(page_visible("stats", &caps, Some(&s)));
     assert!(!page_visible("freeze", &caps, Some(&s)));
-    assert!(!page_visible("settings", &caps, Some(&s)));
+    assert!(page_visible("settings", &caps, Some(&s)));
 
     assert_eq!(resolve_page("freeze", &caps, Some(&s)).name, "focus");
-    assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "focus");
+    assert_eq!(resolve_page("settings", &caps, Some(&s)).name, "settings");
     assert_eq!(resolve_page("blocks", &caps, Some(&s)).name, "blocks");
     assert_eq!(resolve_page("unknown", &caps, Some(&s)).name, "focus");
 }
@@ -1218,5 +1219,92 @@ fn locked_allow_mode_search_removes_older_allowed_website() {
         assert!(find_row_by_key(sites_group.upcast_ref(), "__empty__").is_some());
 
         assert!(ctx.blocks_nav.pop());
+    });
+}
+
+#[test]
+fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
+    run_on_gtk_thread(|| {
+        let mut locked = make_block("blk-locked", "Work", true, true);
+        locked.settings_locked = true;
+        locked.protected = true;
+        locked.config.protect_until = deepwork_core::now() + 86_400.0;
+
+        let (_app, _store, ctx) = build_test_ctx(vec![locked.clone()]);
+        ctx.go("blocks");
+
+        // 1. Blocks page row has a sensitive Duplicate icon button even when locked.
+        let blocks_page =
+            find_stack_page(ctx.window.upcast_ref(), "blocks").expect("blocks stack page exists");
+        let row = find_row_by_key(&blocks_page, "blk-locked").expect("locked block row exists");
+        let mut dup_btn: Option<gtk::Button> = None;
+        walk_widgets(row.upcast_ref(), &mut |w| {
+            if dup_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                && btn.icon_name().as_deref() == Some("edit-copy-symbolic")
+            {
+                dup_btn = Some(btn.clone());
+            }
+        });
+        let dup_btn = dup_btn.expect("duplicate icon button exists on block row");
+        assert!(dup_btn.is_sensitive());
+
+        // Clicking Duplicate opens a new unlocked draft with "Work (Copy)" and a Create button.
+        dup_btn.emit_clicked();
+        let dup_page = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("duplicate editor page pushed");
+        assert_eq!(dup_page.title(), "New block");
+        assert!(find_button_with_label(dup_page.upcast_ref(), "Create").is_some());
+        let mut name_text = None;
+        walk_widgets(dup_page.upcast_ref(), &mut |w| {
+            if name_text.is_none()
+                && let Some(entry) = w.downcast_ref::<adw::EntryRow>()
+                && entry.title() == "Name"
+            {
+                name_text = Some(entry.text().to_string());
+            }
+        });
+        assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
+        ctx.blocks_nav.pop();
+
+        // 2. Inside the locked block's editor, Duplicate Block is sensitive while Delete Block is not.
+        crate::editor::open(&ctx, Some(&locked));
+        let edit_page = ctx.blocks_nav.visible_page().expect("edit page pushed");
+        let mut dup_row: Option<adw::ButtonRow> = None;
+        let mut del_row: Option<adw::ButtonRow> = None;
+        walk_widgets(edit_page.upcast_ref(), &mut |w| {
+            if let Some(btn_row) = w.downcast_ref::<adw::ButtonRow>() {
+                if btn_row.title() == "Duplicate Block" {
+                    dup_row = Some(btn_row.clone());
+                } else if btn_row.title() == "Delete Block" {
+                    del_row = Some(btn_row.clone());
+                }
+            }
+        });
+        let dup_row = dup_row.expect("Duplicate Block button row exists");
+        let del_row = del_row.expect("Delete Block button row exists");
+        assert!(dup_row.is_sensitive());
+        assert!(!del_row.is_sensitive());
+
+        // Activating Duplicate Block replaces the locked editor with an unlocked new-block draft.
+        dup_row.activate();
+        let dup_page2 = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("duplicate editor page replaced edit page");
+        assert_eq!(dup_page2.title(), "New block");
+        assert!(find_button_with_label(dup_page2.upcast_ref(), "Create").is_some());
+        let mut banner_revealed = None;
+        walk_widgets(dup_page2.upcast_ref(), &mut |w| {
+            if banner_revealed.is_none()
+                && let Some(banner) = w.downcast_ref::<adw::Banner>()
+            {
+                banner_revealed = Some(banner.is_revealed());
+            }
+        });
+        assert_eq!(banner_revealed, Some(false));
+        ctx.blocks_nav.pop();
     });
 }

@@ -5,12 +5,14 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::{Settings, format_warning_minutes, parse_warning_minutes};
-use deepwork_core::protocol::{NetStatus, Status};
+use deepwork_core::protocol::{
+    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+};
 
 use crate::backup;
 use crate::util::{
     AsyncFocusGuard, FormError, decorative_icon, decorative_image, has_focus_within,
-    log_and_format_client_error, rebuild_listbox, set_row_key,
+    log_and_format_client_error, plural, rebuild_listbox, set_row_key,
 };
 use crate::window::Ctx;
 
@@ -111,6 +113,397 @@ fn firewall_status_display(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserRowDisplay {
+    name: String,
+    icon: &'static str,
+    subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowserProtectionDisplay {
+    icon: &'static str,
+    summary: String,
+    rows: Vec<BrowserRowDisplay>,
+    warnings: Vec<(String, String)>,
+    state_key: String,
+    spoken: String,
+    priority: gtk::AccessibleAnnouncementPriority,
+    alert: bool,
+}
+
+fn format_truncation_detail(browser_family: &str, blocked: usize, allowed: usize) -> String {
+    let mut parts = Vec::new();
+    if blocked > 0 {
+        parts.push(format!(
+            "{} blocked {}",
+            blocked,
+            if blocked == 1 { "domain" } else { "domains" }
+        ));
+    }
+    if allowed > 0 {
+        parts.push(format!(
+            "{} allowed {}",
+            allowed,
+            if allowed == 1 { "domain" } else { "domains" }
+        ));
+    }
+    let joined = parts.join(" and ");
+    let suffix = if blocked > 0 && allowed == 0 {
+        " Remaining blocked sites are still covered by the hosts file."
+    } else {
+        ""
+    };
+    format!("{joined} exceed {browser_family}'s 1,000-entry policy limit.{suffix}")
+}
+
+fn browser_state_label(state: BrowserEnforcementState) -> &'static str {
+    match state {
+        BrowserEnforcementState::Idle => "idle",
+        BrowserEnforcementState::Enforcing => "enforcing",
+        BrowserEnforcementState::RestartRequired => "restart_required",
+        BrowserEnforcementState::SkippedNonAdmin => "skipped_non_admin",
+        BrowserEnforcementState::Error => "error",
+        BrowserEnforcementState::Unknown => "unknown",
+    }
+}
+
+fn browser_protection_display(
+    bp: &BrowserPolicyStatus,
+    caps: &Capabilities,
+) -> BrowserProtectionDisplay {
+    let rows: Vec<BrowserRowDisplay> = bp
+        .browsers
+        .iter()
+        .map(|entry| {
+            let (icon, subtitle) = match entry.state {
+                BrowserEnforcementState::Idle => ("security-low-symbolic", "Ready"),
+                BrowserEnforcementState::Enforcing => ("security-high-symbolic", "Active"),
+                BrowserEnforcementState::RestartRequired => (
+                    "dialog-warning-symbolic",
+                    "Restart required to apply updated rules",
+                ),
+                BrowserEnforcementState::SkippedNonAdmin => (
+                    "dialog-warning-symbolic",
+                    "Skipped: policy folder can be changed by non-administrators",
+                ),
+                BrowserEnforcementState::Error => {
+                    ("dialog-warning-symbolic", "Couldn't update policy")
+                }
+                BrowserEnforcementState::Unknown => ("dialog-question-symbolic", "Unknown status"),
+            };
+            BrowserRowDisplay {
+                name: entry.name.clone(),
+                icon,
+                subtitle: subtitle.to_string(),
+            }
+        })
+        .collect();
+
+    let mut warnings = Vec::new();
+    if bp.error.is_some() {
+        warnings.push((
+            "Policy update failed".to_string(),
+            "DeepWork couldn't update one or more browser policies. Copy diagnostics or restart \
+             the DeepWork service."
+                .to_string(),
+        ));
+    }
+    if bp.firefox_skipped_non_admin {
+        warnings.push((
+            "Firefox skipped".to_string(),
+            "Firefox's policy folder can be changed by non-administrators, so DeepWork won't \
+             write to it. Install Firefox in an administrator-owned folder to enable policies."
+                .to_string(),
+        ));
+    }
+    if bp.firefox_restart_required {
+        warnings.push((
+            "Restart Firefox".to_string(),
+            "Firefox reads policies only at startup. Restart Firefox to enforce the updated \
+             website block."
+                .to_string(),
+        ));
+    }
+    if bp.chromium_blocked_truncated > 0 || bp.chromium_allowed_truncated > 0 {
+        warnings.push((
+            "Chromium domain limit reached".to_string(),
+            format_truncation_detail(
+                "Chromium",
+                bp.chromium_blocked_truncated,
+                bp.chromium_allowed_truncated,
+            ),
+        ));
+    }
+    if bp.firefox_blocked_truncated > 0 || bp.firefox_allowed_truncated > 0 {
+        warnings.push((
+            "Firefox domain limit reached".to_string(),
+            format_truncation_detail(
+                "Firefox",
+                bp.firefox_blocked_truncated,
+                bp.firefox_allowed_truncated,
+            ),
+        ));
+    }
+
+    let browser_sig: Vec<String> = bp
+        .browsers
+        .iter()
+        .map(|b| format!("{}:{}", b.name, browser_state_label(b.state)))
+        .collect();
+    let state_key = format!(
+        "cap={}|err={}|skip={}|restart={}|trunc={},{},{},{}|b={}",
+        caps.browser_policies,
+        bp.error.is_some(),
+        bp.firefox_skipped_non_admin,
+        bp.firefox_restart_required,
+        bp.chromium_blocked_truncated,
+        bp.chromium_allowed_truncated,
+        bp.firefox_blocked_truncated,
+        bp.firefox_allowed_truncated,
+        browser_sig.join(",")
+    );
+
+    if !caps.browser_policies {
+        let summary = if caps.os.is_empty() {
+            "Not available on this system".to_string()
+        } else {
+            format!("Not available on {} yet", caps.os)
+        };
+        return BrowserProtectionDisplay {
+            icon: "dialog-warning-symbolic",
+            spoken: format!("Browser protection: {summary}."),
+            summary,
+            rows,
+            warnings,
+            state_key,
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        };
+    }
+
+    let has_truncation = bp.chromium_blocked_truncated > 0
+        || bp.chromium_allowed_truncated > 0
+        || bp.firefox_blocked_truncated > 0
+        || bp.firefox_allowed_truncated > 0;
+
+    if bp.error.is_some() {
+        let summary =
+            "Couldn't update browser policies. Copy diagnostics or restart the DeepWork service."
+                .to_string();
+        BrowserProtectionDisplay {
+            icon: "dialog-warning-symbolic",
+            spoken: format!("Browser protection error: {summary}"),
+            summary,
+            rows,
+            warnings,
+            state_key,
+            priority: gtk::AccessibleAnnouncementPriority::High,
+            alert: true,
+        }
+    } else if bp.firefox_skipped_non_admin {
+        let summary =
+            "Firefox was skipped because its policy folder can be changed by non-administrators"
+                .to_string();
+        BrowserProtectionDisplay {
+            icon: "dialog-warning-symbolic",
+            spoken: format!("Browser protection warning: {summary}."),
+            summary,
+            rows,
+            warnings,
+            state_key,
+            priority: gtk::AccessibleAnnouncementPriority::High,
+            alert: true,
+        }
+    } else if bp.firefox_restart_required {
+        let summary = "Restart Firefox to apply the updated website block".to_string();
+        BrowserProtectionDisplay {
+            icon: "dialog-warning-symbolic",
+            spoken: format!("Browser protection notice: {summary}."),
+            summary,
+            rows,
+            warnings,
+            state_key,
+            priority: gtk::AccessibleAnnouncementPriority::High,
+            alert: true,
+        }
+    } else if has_truncation {
+        let summary = "Some domains exceed the 1,000-entry browser policy limit".to_string();
+        BrowserProtectionDisplay {
+            icon: "dialog-warning-symbolic",
+            spoken: format!("Browser protection warning: {summary}."),
+            summary,
+            rows,
+            warnings,
+            state_key,
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    } else if bp.browsers.is_empty() {
+        BrowserProtectionDisplay {
+            icon: "security-low-symbolic",
+            summary: "No supported browsers detected".to_string(),
+            spoken: "Browser protection: no supported browsers detected.".to_string(),
+            rows,
+            warnings,
+            state_key,
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+            alert: false,
+        }
+    } else {
+        let enforcing_count = bp
+            .browsers
+            .iter()
+            .filter(|b| b.state == BrowserEnforcementState::Enforcing)
+            .count();
+        if enforcing_count > 0 {
+            let summary = format!(
+                "Protecting {}",
+                plural(enforcing_count, "browser", "browsers")
+            );
+            BrowserProtectionDisplay {
+                icon: "security-high-symbolic",
+                spoken: format!("Browser protection active: {summary}."),
+                summary,
+                rows,
+                warnings,
+                state_key,
+                priority: gtk::AccessibleAnnouncementPriority::Medium,
+                alert: false,
+            }
+        } else {
+            let summary = format!(
+                "Ready · {} detected",
+                plural(bp.browsers.len(), "browser", "browsers")
+            );
+            BrowserProtectionDisplay {
+                icon: "security-low-symbolic",
+                spoken: format!("Browser protection ready: {summary}."),
+                summary,
+                rows,
+                warnings,
+                state_key,
+                priority: gtk::AccessibleAnnouncementPriority::Medium,
+                alert: false,
+            }
+        }
+    }
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() > 240 {
+        let prefix: String = trimmed.chars().take(240).collect();
+        format!("{prefix}…")
+    } else {
+        trimmed
+    }
+}
+
+/// Build a privacy-sanitized diagnostic summary for clipboard export.
+///
+/// Intentionally omits `status.blocks` so passwords, block names, and
+/// user-configured domain lists are never included.
+fn format_diagnostics(status: Option<&Status>, caps: &Capabilities, app_version: &str) -> String {
+    let os = if caps.os.is_empty() {
+        "unknown"
+    } else {
+        caps.os.as_str()
+    };
+    let service_version = status
+        .map(|s| s.version.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("unavailable");
+    let net = status.map(|s| &s.net);
+    let bp = status.map(|s| &s.browser_policies);
+
+    let mut lines = vec![
+        "DeepWork diagnostics".to_string(),
+        format!("OS: {os}"),
+        format!("App version: {app_version}"),
+        format!("Service version: {service_version}"),
+        format!(
+            "Capabilities: websites={}, website_allowlist={}, browser_policies={}, \
+             chromium_policies={}, firefox_policies={}, apps={}, app_allowlist={}, \
+             encrypted_dns={}, https_filter={}, tunnels={}, freeze={}, restart_lock={}, \
+             hardcore={}",
+            caps.websites,
+            caps.website_allowlist,
+            caps.browser_policies,
+            caps.chromium_policies,
+            caps.firefox_policies,
+            caps.apps,
+            caps.app_allowlist,
+            caps.encrypted_dns,
+            caps.https_filter,
+            caps.tunnels,
+            caps.freeze,
+            caps.restart_lock,
+            caps.hardcore,
+        ),
+    ];
+
+    if let Some(net) = net {
+        let fw_err = net
+            .error
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "none".to_string());
+        lines.push(format!(
+            "Firewall: available={}, doh_blocked={}, filtering={}, tunnels_blocked={}, \
+             filtered_connections={}, error={fw_err}",
+            net.firewall_available,
+            net.doh_blocked,
+            net.filtering,
+            net.tunnels_blocked,
+            net.filtered_connections,
+        ));
+    } else {
+        lines.push("Firewall: unavailable".to_string());
+    }
+
+    if let Some(bp) = bp {
+        let browsers = if bp.browsers.is_empty() {
+            "none".to_string()
+        } else {
+            bp.browsers
+                .iter()
+                .map(|b| format!("{} ({})", b.name, browser_state_label(b.state)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let bp_err = bp
+            .error
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "none".to_string());
+        lines.push(format!("Browser policies: detected=[{browsers}]"));
+        lines.push(format!(
+            "Browser warnings: firefox_skipped_non_admin={}, firefox_restart_required={}",
+            bp.firefox_skipped_non_admin, bp.firefox_restart_required
+        ));
+        lines.push(format!(
+            "Browser truncations: chromium_blocked={}, chromium_allowed={}, \
+             firefox_blocked={}, firefox_allowed={}",
+            bp.chromium_blocked_truncated,
+            bp.chromium_allowed_truncated,
+            bp.firefox_blocked_truncated,
+            bp.firefox_allowed_truncated
+        ));
+        lines.push(format!("Browser policy error: {bp_err}"));
+    } else {
+        lines.push("Browser policies: unavailable".to_string());
+    }
+
+    lines.join("\n")
+}
+
 /// Whether a visible Settings refusal error should be cleared on a fresh
 /// daemon status update.
 fn should_clear_settings_error(
@@ -170,13 +563,15 @@ pub const LIMITS: &[(&str, &str)] = &[
 ];
 
 /// Whether the Settings page has any interactive or active sections to show.
+///
+/// Settings remains visible on all operating systems (for browser protection,
+/// notifications, backup/transfer, blocking limits, and diagnostics/help),
+/// while Linux-specific firewall toggles are hidden individually where unsupported.
 pub fn has_interactive_content(
-    caps: &deepwork_core::protocol::Capabilities,
-    status: Option<&deepwork_core::protocol::Status>,
+    _caps: &deepwork_core::protocol::Capabilities,
+    _status: Option<&deepwork_core::protocol::Status>,
 ) -> bool {
-    let website_blocking = caps.os == "Linux" || caps.encrypted_dns || caps.https_filter;
-    let hardcore_active = status.is_some_and(|s| s.hardcore.until > s.now);
-    website_blocking || hardcore_active
+    true
 }
 
 /// Build the "What can still get through" preferences group for the current OS.
@@ -232,6 +627,32 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     group.add(&status);
     group.add(settings_error.widget());
     content.append(&group);
+
+    let browser_group = adw::PreferencesGroup::builder()
+        .title("Browser protection")
+        .description(
+            "Enterprise policies enforce website blocks inside supported browsers and disable \
+             DNS-over-HTTPS while a block runs.",
+        )
+        .build();
+    let browser_status_row = adw::ActionRow::builder().title("Status").build();
+    browser_status_row.add_css_class("property");
+    let browser_status_icon = decorative_image();
+    browser_status_row.add_prefix(&browser_status_icon);
+    browser_group.add(&browser_status_row);
+    let browser_list = gtk::ListBox::new();
+    browser_list.add_css_class("boxed-list");
+    browser_list.set_selection_mode(gtk::SelectionMode::None);
+    browser_list.set_margin_top(12);
+    browser_list.set_visible(false);
+    browser_group.add(&browser_list);
+    let browser_warnings = gtk::ListBox::new();
+    browser_warnings.add_css_class("boxed-list");
+    browser_warnings.set_selection_mode(gtk::SelectionMode::None);
+    browser_warnings.set_margin_top(12);
+    browser_warnings.set_visible(false);
+    browser_group.add(&browser_warnings);
+    content.append(&browser_group);
 
     let notifications = adw::PreferencesGroup::builder()
         .title("Notifications")
@@ -327,6 +748,36 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&limits);
 
     let help = adw::PreferencesGroup::builder().title("Help").build();
+    let copy_diag_row = adw::ActionRow::builder()
+        .title("Copy diagnostics")
+        .subtitle("Copy sanitized system, firewall, and browser protection status for bug reports")
+        .activatable(true)
+        .build();
+    let copy_diag_btn = gtk::Button::builder()
+        .label("Copy")
+        .valign(gtk::Align::Center)
+        .build();
+    copy_diag_row.add_suffix(&copy_diag_btn);
+    {
+        let ctx = ctx.clone();
+        let copy_action = Rc::new(move || {
+            let status = ctx.store.status();
+            let caps = ctx.store.capabilities();
+            let report = format_diagnostics(status.as_deref(), &caps, deepwork_core::VERSION);
+            gtk::prelude::WidgetExt::display(&ctx.window)
+                .clipboard()
+                .set_text(&report);
+            ctx.toast("Diagnostics copied to clipboard");
+            ctx.announce(
+                "Diagnostics copied to clipboard.",
+                gtk::AccessibleAnnouncementPriority::Medium,
+            );
+        });
+        let on_btn = copy_action.clone();
+        copy_diag_btn.connect_clicked(move |_| on_btn());
+        copy_diag_row.connect_activated(move |_| copy_action());
+    }
+    help.add(&copy_diag_row);
     let troubleshooting = adw::ActionRow::builder()
         .title("Troubleshooting guide")
         .subtitle("Service status, access errors, and blocking checks")
@@ -479,12 +930,19 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     }
 
     let prev_warnings: RefCell<Option<Vec<String>>> = RefCell::new(None);
+    let prev_browser_rows: RefCell<Option<Vec<BrowserRowDisplay>>> = RefCell::new(None);
+    let prev_browser_warnings: RefCell<Option<Vec<(String, String)>>> = RefCell::new(None);
+    let prev_browser_error: RefCell<Option<String>> = RefCell::new(None);
     let prev_settings: Cell<Option<Settings>> = Cell::new(None);
     let prev_locked: Cell<bool> = Cell::new(false);
     let prev_net_error: RefCell<Option<String>> = RefCell::new(None);
     let update = {
         let ctx = ctx.clone();
         let group = group.clone();
+        let browser_status_row = browser_status_row.clone();
+        let browser_status_icon = browser_status_icon.clone();
+        let browser_list = browser_list.clone();
+        let browser_warnings = browser_warnings.clone();
         let settings_error = settings_error.clone();
         let warning_row = warning_row.clone();
         let warning_in_flight = warning_in_flight.clone();
@@ -538,6 +996,66 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 ctx.announce_alert("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
             } else {
                 ctx.announce_change("firewall", &fw.state_key, Some(&fw.spoken), fw.priority);
+            }
+
+            let bp = &s.browser_policies;
+            if *prev_browser_error.borrow() != bp.error {
+                if let Some(err) = &bp.error {
+                    eprintln!("deepwork: browser policy error: {err}");
+                }
+                *prev_browser_error.borrow_mut() = bp.error.clone();
+            }
+            let bp_disp = browser_protection_display(bp, &caps);
+            browser_status_icon.set_icon_name(Some(bp_disp.icon));
+            browser_status_row.set_subtitle(&gtk::glib::markup_escape_text(&bp_disp.summary));
+            if prev_browser_rows.borrow().as_deref() != Some(bp_disp.rows.as_slice()) {
+                *prev_browser_rows.borrow_mut() = Some(bp_disp.rows.clone());
+                rebuild_listbox(&browser_list, &[browser_status_row.upcast_ref()], |list| {
+                    list.set_visible(!bp_disp.rows.is_empty());
+                    for item in &bp_disp.rows {
+                        let row = adw::ActionRow::builder()
+                            .title(gtk::glib::markup_escape_text(&item.name).as_str())
+                            .subtitle(gtk::glib::markup_escape_text(&item.subtitle).as_str())
+                            .build();
+                        set_row_key(&row, &item.name);
+                        row.add_prefix(&decorative_icon(item.icon));
+                        list.append(&row);
+                    }
+                });
+            }
+            if prev_browser_warnings.borrow().as_deref() != Some(bp_disp.warnings.as_slice()) {
+                *prev_browser_warnings.borrow_mut() = Some(bp_disp.warnings.clone());
+                rebuild_listbox(
+                    &browser_warnings,
+                    &[browser_status_row.upcast_ref()],
+                    |list| {
+                        list.set_visible(!bp_disp.warnings.is_empty());
+                        for (title, detail) in &bp_disp.warnings {
+                            let row = adw::ActionRow::builder()
+                                .title(gtk::glib::markup_escape_text(title).as_str())
+                                .subtitle(gtk::glib::markup_escape_text(detail).as_str())
+                                .build();
+                            set_row_key(&row, title);
+                            row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
+                            list.append(&row);
+                        }
+                    },
+                );
+            }
+            if bp_disp.alert {
+                ctx.announce_alert(
+                    "browser_protection",
+                    &bp_disp.state_key,
+                    Some(&bp_disp.spoken),
+                    bp_disp.priority,
+                );
+            } else {
+                ctx.announce_change(
+                    "browser_protection",
+                    &bp_disp.state_key,
+                    Some(&bp_disp.spoken),
+                    bp_disp.priority,
+                );
             }
 
             let hc = &s.hardcore;
@@ -750,5 +1268,206 @@ mod tests {
             Some(s_on),
             true,
         ));
+    }
+
+    #[test]
+    fn settings_stays_visible_on_non_linux_without_firewall_capabilities() {
+        for os in ["Windows", "macOS"] {
+            let caps = Capabilities {
+                os: os.into(),
+                websites: true,
+                browser_policies: true,
+                encrypted_dns: false,
+                https_filter: false,
+                hardcore: false,
+                ..Default::default()
+            };
+            let idle = Status {
+                now: 1000.0,
+                ..Default::default()
+            };
+            assert!(has_interactive_content(&caps, Some(&idle)));
+            assert!(has_interactive_content(&caps, None));
+        }
+    }
+
+    #[test]
+    fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
+        use deepwork_core::protocol::BrowserEntry;
+
+        let caps = Capabilities::all("Linux");
+
+        // Enforcing browsers without warnings.
+        let enforcing = BrowserPolicyStatus {
+            browsers: vec![
+                BrowserEntry {
+                    name: "Chrome".into(),
+                    state: BrowserEnforcementState::Enforcing,
+                },
+                BrowserEntry {
+                    name: "Brave".into(),
+                    state: BrowserEnforcementState::Enforcing,
+                },
+            ],
+            ..Default::default()
+        };
+        let d = browser_protection_display(&enforcing, &caps);
+        assert_eq!(d.summary, "Protecting 2 browsers");
+        assert_eq!(d.rows.len(), 2);
+        assert!(d.warnings.is_empty());
+        assert!(!d.alert);
+
+        // Firefox restart reminder + truncation counts.
+        let warn = BrowserPolicyStatus {
+            browsers: vec![
+                BrowserEntry {
+                    name: "Chrome".into(),
+                    state: BrowserEnforcementState::Enforcing,
+                },
+                BrowserEntry {
+                    name: "Firefox".into(),
+                    state: BrowserEnforcementState::RestartRequired,
+                },
+            ],
+            firefox_restart_required: true,
+            chromium_blocked_truncated: 15,
+            firefox_blocked_truncated: 15,
+            ..Default::default()
+        };
+        let d = browser_protection_display(&warn, &caps);
+        assert!(d.summary.contains("Restart Firefox"));
+        assert!(d.alert);
+        assert_eq!(d.warnings.len(), 3);
+        assert!(d.warnings.iter().any(|(t, _)| t == "Restart Firefox"));
+        assert!(
+            d.warnings
+                .iter()
+                .any(|(t, s)| t == "Chromium domain limit reached" && s.contains("15 blocked"))
+        );
+        assert!(
+            d.warnings
+                .iter()
+                .any(|(t, s)| t == "Firefox domain limit reached" && s.contains("15 blocked"))
+        );
+
+        // Truncation-only (e.g. large filter list): shown as warning without
+        // firing an urgent startup alert on unrelated pages.
+        let truncated_only = BrowserPolicyStatus {
+            browsers: vec![BrowserEntry {
+                name: "Chrome".into(),
+                state: BrowserEnforcementState::Enforcing,
+            }],
+            chromium_blocked_truncated: 250,
+            ..Default::default()
+        };
+        let d = browser_protection_display(&truncated_only, &caps);
+        assert!(d.summary.contains("1,000-entry"));
+        assert!(!d.alert);
+        assert_eq!(d.warnings.len(), 1);
+
+        // Skipped non-admin Firefox directory.
+        let skipped = BrowserPolicyStatus {
+            browsers: vec![BrowserEntry {
+                name: "Firefox".into(),
+                state: BrowserEnforcementState::SkippedNonAdmin,
+            }],
+            firefox_skipped_non_admin: true,
+            ..Default::default()
+        };
+        let d = browser_protection_display(&skipped, &caps);
+        assert!(d.summary.contains("Firefox was skipped"));
+        assert!(d.alert);
+        assert!(d.warnings.iter().any(|(t, _)| t == "Firefox skipped"));
+
+        // Write error hides raw OS paths and errno jargon in primary status.
+        let errored = BrowserPolicyStatus {
+            browsers: vec![BrowserEntry {
+                name: "Chrome".into(),
+                state: BrowserEnforcementState::Error,
+            }],
+            error: Some(
+                "/etc/opt/chrome/policies/managed/deepwork.json: EACCES Permission denied".into(),
+            ),
+            ..Default::default()
+        };
+        let d = browser_protection_display(&errored, &caps);
+        assert!(!d.summary.contains("EACCES"));
+        assert!(!d.summary.contains("/etc/opt/chrome"));
+        assert!(!d.spoken.contains("EACCES"));
+        assert!(d.alert);
+        assert!(d.warnings.iter().any(|(t, _)| t == "Policy update failed"));
+    }
+
+    #[test]
+    fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_data() {
+        use deepwork_core::model::BlockConfig;
+        use deepwork_core::protocol::BrowserEntry;
+
+        let caps = Capabilities {
+            os: "Windows".into(),
+            websites: true,
+            browser_policies: true,
+            chromium_policies: true,
+            firefox_policies: true,
+            ..Default::default()
+        };
+        let status = Status {
+            version: "0.3.1".into(),
+            blocks: vec![BlockStatus {
+                id: "blk-secret".into(),
+                config: BlockConfig {
+                    name: "My Private Therapy Block".into(),
+                    websites: vec!["secret-diary.example".into()],
+                    ..Default::default()
+                },
+                has_password: true,
+                active: true,
+                enforcing: true,
+                ..Default::default()
+            }],
+            net: NetStatus {
+                firewall_available: false,
+                ..Default::default()
+            },
+            browser_policies: BrowserPolicyStatus {
+                browsers: vec![
+                    BrowserEntry {
+                        name: "Chrome".into(),
+                        state: BrowserEnforcementState::Enforcing,
+                    },
+                    BrowserEntry {
+                        name: "Firefox".into(),
+                        state: BrowserEnforcementState::RestartRequired,
+                    },
+                ],
+                firefox_skipped_non_admin: false,
+                firefox_restart_required: true,
+                chromium_blocked_truncated: 42,
+                chromium_allowed_truncated: 0,
+                firefox_blocked_truncated: 42,
+                firefox_allowed_truncated: 0,
+                error: Some("registry write failed".into()),
+            },
+            capabilities: caps.clone(),
+            ..Default::default()
+        };
+
+        let report = format_diagnostics(Some(&status), &caps, "0.3.1");
+        assert!(report.contains("OS: Windows"));
+        assert!(report.contains("App version: 0.3.1"));
+        assert!(report.contains("Service version: 0.3.1"));
+        assert!(report.contains("browser_policies=true"));
+        assert!(report.contains("Firewall: available=false"));
+        assert!(report.contains("Chrome (enforcing)"));
+        assert!(report.contains("Firefox (restart_required)"));
+        assert!(report.contains("firefox_restart_required=true"));
+        assert!(report.contains("chromium_blocked=42"));
+        assert!(report.contains("Browser policy error: registry write failed"));
+
+        // Must never leak block names, block IDs, domain lists, or passwords.
+        assert!(!report.contains("My Private Therapy Block"));
+        assert!(!report.contains("secret-diary.example"));
+        assert!(!report.contains("blk-secret"));
+        assert!(!report.to_ascii_lowercase().contains("password"));
     }
 }

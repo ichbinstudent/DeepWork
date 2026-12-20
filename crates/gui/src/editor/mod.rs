@@ -32,7 +32,7 @@ use filter_lists::{build_lists_group, render_lists};
 use general::build_general_group;
 use lock::build_lock_group;
 pub(crate) use lock::needs_hardcore_confirm;
-use save::{build_delete_group, build_editor_page};
+use save::{build_actions_group, build_editor_page};
 use schedule::build_schedule_group;
 
 struct Editor {
@@ -318,6 +318,27 @@ pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
     );
 }
 
+/// Open the block editor for a new unlocked block pre-populated as a duplicate
+/// of `source`, with `protect_until` reset and a unique copy name.
+pub fn open_duplicate(ctx: &Rc<Ctx>, source: &BlockConfig) {
+    let return_target = capture_return_target(ctx, None);
+    open_duplicate_with_return(ctx, source, Some(ctx.current_page()), Some(return_target));
+}
+
+pub(super) fn open_duplicate_with_return(
+    ctx: &Rc<Ctx>,
+    source: &BlockConfig,
+    return_page: Option<String>,
+    return_target: Option<EditorReturnTarget>,
+) {
+    let status = ctx.store.status();
+    let existing_names = status
+        .iter()
+        .flat_map(|s| s.blocks.iter().map(|b| b.config.name.as_str()));
+    let cfg = source.duplicate(existing_names);
+    open_inner(ctx, None, cfg, None, return_page, return_target, None);
+}
+
 #[cfg(test)]
 pub(crate) fn open_with_return(
     ctx: &Rc<Ctx>,
@@ -432,7 +453,7 @@ fn open_inner(
     prefs.add(&build_breaks_group(&ed));
 
     if existing.is_some() {
-        prefs.add(&build_delete_group(&ed));
+        prefs.add(&build_actions_group(&ed));
     }
 
     render_lists(&ed);
