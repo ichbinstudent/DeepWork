@@ -20,11 +20,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::cmd;
 use crate::platform::AdminLockout;
 use crate::write_atomic;
+
+/// Upper bound on any single `systemctl`, `visudo`, or `usermod` invocation.
+const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The sudoers drop-in of earlier releases (removed when found).
 const SUDOERS_NAME: &str = "zz-deepwork-hardcore";
@@ -79,14 +84,47 @@ impl Paths {
     }
 }
 
-pub struct Hardcore {
+pub(super) trait CmdRunner: Send + 'static {
+    fn run(&self, cmd: &str, args: &[&str]) -> Result<(), String>;
+}
+
+struct SystemRunner;
+
+impl CmdRunner for SystemRunner {
+    fn run(&self, cmd: &str, args: &[&str]) -> Result<(), String> {
+        run(cmd, args)
+    }
+}
+
+struct HardcoreCore {
     paths: Paths,
     /// Run system commands (usermod, systemctl, visudo). Off in the sandbox.
     system: bool,
-    /// Deadline currently in force; `None` until the first apply.
+    runner: Box<dyn CmdRunner>,
+    prev_warnings: Vec<String>,
+}
+
+struct HardcoreWorkerState {
+    pending: Option<f64>,
+    in_flight: Option<f64>,
+    /// Deadline currently in force; `None` until the first apply finishes.
     applied: Option<f64>,
-    last_check: Instant,
     warnings: Vec<String>,
+    sync_release: bool,
+    shutdown: bool,
+}
+
+enum HardcoreTask {
+    SyncRelease,
+    Apply(f64),
+}
+
+pub struct Hardcore {
+    last_check: Instant,
+    shared: Arc<(Mutex<HardcoreWorkerState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    live_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AdminLockout for Hardcore {
@@ -99,39 +137,190 @@ impl AdminLockout for Hardcore {
     }
 
     fn warnings(&self) -> Vec<String> {
-        self.warnings.clone()
+        Hardcore::warnings(self)
     }
 }
 
 impl Hardcore {
     pub fn new(paths: Paths, system: bool) -> Self {
-        Hardcore {
+        Self::with_runner(paths, system, Box::new(SystemRunner))
+    }
+
+    pub(super) fn with_runner(paths: Paths, system: bool, runner: Box<dyn CmdRunner>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(HardcoreWorkerState {
+                pending: None,
+                in_flight: None,
+                applied: None,
+                warnings: vec![],
+                sync_release: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let core = HardcoreCore {
             paths,
             system,
-            applied: None,
+            runner,
+            prev_warnings: vec![],
+        };
+        #[cfg(test)]
+        let live_workers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        #[cfg(test)]
+        let worker_live = Arc::clone(&live_workers);
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for LiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _guard = LiveGuard(worker_live);
+            hardcore_worker_loop(worker_shared, core);
+        });
+        Hardcore {
             last_check: Instant::now(),
-            warnings: vec![],
+            shared,
+            worker: Some(worker),
+            #[cfg(test)]
+            live_workers,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_idle(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (state.pending.is_some() || state.in_flight.is_some() || state.sync_release)
+            && !state.shutdown
+        {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .warnings
+            .clone()
     }
 
     /// Keep administrator rights away until `until`, or give them back when
     /// it is 0.
     pub fn apply(&mut self, until: f64) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if until > 0.0 {
             let recheck = self.last_check.elapsed() > Duration::from_secs(30);
-            if self.applied != Some(until) || recheck {
+            let same_applied = state.applied == Some(until);
+            let same_queued = state.pending == Some(until)
+                || (state.pending.is_none() && state.in_flight == Some(until));
+            if (!same_applied && !same_queued) || recheck {
                 self.last_check = Instant::now();
-                self.engage(until);
-                self.applied = Some(until);
+                state.pending = Some(until);
+                drop(state);
+                self.shared.1.notify_all();
             }
-        } else if self.applied != Some(0.0) {
-            // Also runs once at start-up, to clean up after a crash.
-            self.release();
-            self.applied = Some(0.0);
+        } else {
+            let same_applied = state.applied == Some(0.0);
+            let same_queued = state.pending == Some(0.0)
+                || (state.pending.is_none() && state.in_flight == Some(0.0));
+            if !same_applied && !same_queued {
+                // Also runs once at start-up, to clean up after a crash.
+                state.pending = Some(0.0);
+                drop(state);
+                self.shared.1.notify_all();
+            }
         }
     }
 
-    fn engage(&mut self, until: f64) {
+    /// Give administrator rights back synchronously (uninstall / explicit release).
+    pub fn release(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return;
+        }
+        state.pending = None;
+        state.sync_release = true;
+        cvar.notify_all();
+        while state.sync_release && !state.shutdown {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Hardcore {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.pending = None;
+        state.sync_release = false;
+        drop(state);
+        self.shared.1.notify_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn hardcore_worker_loop(
+    shared: Arc<(Mutex<HardcoreWorkerState>, Condvar)>,
+    mut core: HardcoreCore,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        let task = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if state.sync_release {
+                    state.pending = None;
+                    break HardcoreTask::SyncRelease;
+                }
+                if let Some(until) = state.pending.take() {
+                    state.in_flight = Some(until);
+                    break HardcoreTask::Apply(until);
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match task {
+            HardcoreTask::SyncRelease => {
+                core.release();
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.applied = Some(0.0);
+                state.warnings.clear();
+                state.sync_release = false;
+                cvar.notify_all();
+            }
+            HardcoreTask::Apply(until) => {
+                let warnings = if until > 0.0 {
+                    core.engage(until)
+                } else {
+                    core.release();
+                    vec![]
+                };
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.in_flight = None;
+                state.applied = Some(until);
+                state.warnings = warnings;
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+impl HardcoreCore {
+    fn engage(&mut self, until: f64) -> Vec<String> {
         let mut warnings = vec![];
         if let Err(e) = self.lock_sudo() {
             warnings.push(format!("sudo: {e}"));
@@ -149,15 +338,16 @@ impl Hardcore {
             warnings.push(format!("safety net: {e}"));
         }
         for w in &warnings {
-            if !self.warnings.contains(w) {
+            if !self.prev_warnings.contains(w) {
                 eprintln!("deepwork: hardcore mode: {w}");
             }
         }
-        self.warnings = warnings;
+        self.prev_warnings = warnings.clone();
+        warnings
     }
 
     /// Give administrator rights back.
-    pub fn release(&mut self) {
+    fn release(&mut self) {
         let p = &self.paths;
         for f in [p.sudoers_file(), p.polkit_file()] {
             if f.exists()
@@ -178,7 +368,7 @@ impl Hardcore {
         }
         if p.root_marker.exists() {
             match if self.system {
-                run("usermod", &["-U", "root"])
+                self.runner.run("usermod", &["-U", "root"])
             } else {
                 Ok(())
             } {
@@ -191,16 +381,18 @@ impl Hardcore {
         }
         if p.unit("timer").exists() {
             if self.system {
-                let _ = run("systemctl", &["disable", "--now", &format!("{UNIT}.timer")]);
+                let _ = self
+                    .runner
+                    .run("systemctl", &["disable", "--now", &format!("{UNIT}.timer")]);
             }
             let _ = fs::remove_file(p.unit("timer"));
             let _ = fs::remove_file(p.unit("service"));
             if self.system {
-                let _ = run("systemctl", &["daemon-reload"]);
+                let _ = self.runner.run("systemctl", &["daemon-reload"]);
             }
         }
         let _ = fs::remove_file(&p.script);
-        self.warnings.clear();
+        self.prev_warnings.clear();
     }
 
     /// Puts the rule at the very end of `/etc/sudoers`: what it includes
@@ -220,7 +412,9 @@ impl Hardcore {
             // next to the real one, so relative includes find the same files.
             let check = p.sudoers.with_file_name("sudoers.deepwork-check");
             write_atomic(&check, wanted.as_bytes(), 0o440).map_err(|e| e.to_string())?;
-            let ok = run("visudo", &["-cqf", &check.to_string_lossy()]);
+            let ok = self
+                .runner
+                .run("visudo", &["-cqf", &check.to_string_lossy()]);
             let _ = fs::remove_file(&check);
             if let Err(e) = ok {
                 return Err(format!("the rule was rejected by visudo: {e}"));
@@ -278,9 +472,11 @@ impl Hardcore {
         // Write the marker first: if we crash in between, the release
         // runs `usermod -U`, which is harmless on an unlocked account.
         fs::write(&p.root_marker, b"").map_err(|e| e.to_string())?;
-        run("usermod", &["-L", "root"]).inspect_err(|_| {
-            let _ = fs::remove_file(&p.root_marker);
-        })
+        self.runner
+            .run("usermod", &["-L", "root"])
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&p.root_marker);
+            })
     }
 
     fn arm_safety_net(&self, until: f64) -> Result<(), String> {
@@ -303,11 +499,16 @@ impl Hardcore {
         }
         if self.system {
             if new_units {
-                run("systemctl", &["daemon-reload"])?;
+                self.runner.run("systemctl", &["daemon-reload"])?;
             }
             let timer = format!("{UNIT}.timer");
-            if new_units || run("systemctl", &["is-active", "--quiet", &timer]).is_err() {
-                run("systemctl", &["enable", "--now", &timer])?;
+            if new_units
+                || self
+                    .runner
+                    .run("systemctl", &["is-active", "--quiet", &timer])
+                    .is_err()
+            {
+                self.runner.run("systemctl", &["enable", "--now", &timer])?;
             }
         }
         Ok(())
@@ -592,13 +793,7 @@ fn root_password(shadow: &str) -> RootPassword {
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+    let out = cmd::run_with_timeout(cmd, args, None, false, true, CMD_TIMEOUT)?;
     if out.status.success() {
         Ok(())
     } else {
