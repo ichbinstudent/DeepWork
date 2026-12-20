@@ -283,6 +283,8 @@ pub struct Status {
     #[serde(default)]
     pub net: NetStatus,
     #[serde(default)]
+    pub browser_policies: BrowserPolicyStatus,
+    #[serde(default)]
     pub hardcore: HardcoreStatus,
     #[serde(default)]
     pub capabilities: Capabilities,
@@ -412,6 +414,65 @@ pub struct NetStatus {
     pub error: Option<String>,
 }
 
+/// Enforcement state for a single detected browser's enterprise policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserEnforcementState {
+    /// No website block is active; no browser policy needs to be applied.
+    #[default]
+    Idle,
+    /// Enterprise policy is applied and enforced.
+    Enforcing,
+    /// Enterprise policy was updated while active; browser restart is needed.
+    RestartRequired,
+    /// Policy directory is writable by non-administrators and was skipped.
+    SkippedNonAdmin,
+    /// Applying the browser policy failed.
+    Error,
+    /// Unknown state from a newer daemon.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Per-browser enterprise policy status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserEntry {
+    /// Human-readable browser name (e.g. "Chrome", "Edge", "Firefox").
+    pub name: String,
+    /// Current enforcement state for this browser.
+    pub state: BrowserEnforcementState,
+}
+
+/// Live status of browser enterprise policies reported by the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserPolicyStatus {
+    /// Detected browsers and their current policy enforcement state.
+    pub browsers: Vec<BrowserEntry>,
+    /// Whether Firefox was skipped because its policy directory is writable by
+    /// non-administrators.
+    pub firefox_skipped_non_admin: bool,
+    /// Whether updated Firefox policies were written while a website block is
+    /// active, requiring a Firefox restart to take effect.
+    pub firefox_restart_required: bool,
+    /// Number of blocked domains omitted because the list exceeded Chromium's
+    /// 1,000-entry policy limit.
+    pub chromium_blocked_truncated: usize,
+    /// Number of allowed domains omitted because the list exceeded Chromium's
+    /// 1,000-entry policy limit.
+    pub chromium_allowed_truncated: usize,
+    /// Number of blocked domains omitted because the list exceeded Firefox's
+    /// 1,000-entry policy limit.
+    pub firefox_blocked_truncated: usize,
+    /// Number of allowed domains omitted because the list exceeded Firefox's
+    /// 1,000-entry policy limit.
+    pub firefox_allowed_truncated: usize,
+    /// Last browser policy write error from the enforcer, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub seq: u64,
@@ -464,6 +525,63 @@ mod tests {
         };
         let json = serde_json::to_string(&original).unwrap();
         let parsed: DayStats = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn status_deserializes_legacy_json_without_browser_policies() {
+        let legacy = r#"{
+            "version": "0.3.0",
+            "now": 1700000000.0,
+            "frozen_until": 0.0,
+            "blocks": [],
+            "settings": {},
+            "net": {},
+            "hardcore": {},
+            "capabilities": {"os": "Linux", "browser_policies": true}
+        }"#;
+        let parsed: Status = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.version, "0.3.0");
+        assert!(parsed.capabilities.browser_policies);
+        assert_eq!(parsed.browser_policies, BrowserPolicyStatus::default());
+        assert!(parsed.browser_policies.browsers.is_empty());
+        assert!(!parsed.browser_policies.firefox_skipped_non_admin);
+        assert!(!parsed.browser_policies.firefox_restart_required);
+        assert_eq!(parsed.browser_policies.chromium_blocked_truncated, 0);
+        assert_eq!(parsed.browser_policies.chromium_allowed_truncated, 0);
+        assert_eq!(parsed.browser_policies.firefox_blocked_truncated, 0);
+        assert_eq!(parsed.browser_policies.firefox_allowed_truncated, 0);
+        assert!(parsed.browser_policies.error.is_none());
+    }
+
+    #[test]
+    fn status_round_trips_browser_policies() {
+        let original = Status {
+            version: "0.3.1".into(),
+            now: 1700000000.0,
+            browser_policies: BrowserPolicyStatus {
+                browsers: vec![
+                    BrowserEntry {
+                        name: "Chrome".into(),
+                        state: BrowserEnforcementState::Enforcing,
+                    },
+                    BrowserEntry {
+                        name: "Firefox".into(),
+                        state: BrowserEnforcementState::RestartRequired,
+                    },
+                ],
+                firefox_skipped_non_admin: false,
+                firefox_restart_required: true,
+                chromium_blocked_truncated: 25,
+                chromium_allowed_truncated: 3,
+                firefox_blocked_truncated: 24,
+                firefox_allowed_truncated: 3,
+                error: Some("permission denied".into()),
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        let parsed: Status = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, original);
     }
 }
