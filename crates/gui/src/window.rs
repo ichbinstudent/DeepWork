@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::client::{self, ClientError};
-use deepwork_core::protocol::{Capabilities, Status};
+use deepwork_core::protocol::{Capabilities, StateRecoveryOutcome, StateRecoveryStatus, Status};
 use gtk::gio;
 
 use crate::a11y;
@@ -474,6 +474,47 @@ fn version_mismatch_banner(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateRecoveryBanner {
+    title: String,
+    alert_state: String,
+}
+
+fn state_recovery_banner(recovery: Option<&StateRecoveryStatus>) -> Option<StateRecoveryBanner> {
+    let recovery = recovery?;
+    let mut title = if recovery.reason.trim().is_empty() {
+        match recovery.outcome {
+            StateRecoveryOutcome::RestoredFromBackup => {
+                "DeepWork restored your previous backup after a state file problem.".to_string()
+            }
+            StateRecoveryOutcome::ResetToEmpty => {
+                "DeepWork could not load your saved state and started without saved blocks."
+                    .to_string()
+            }
+            StateRecoveryOutcome::Unknown => {
+                "DeepWork recovered from a state file problem on startup.".to_string()
+            }
+        }
+    } else {
+        recovery.reason.trim().to_string()
+    };
+    if let Some(path) = recovery
+        .corrupt_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        title.push_str(&format!(" Unreadable file saved at {path}."));
+    }
+    let alert_state = format!(
+        "recovery:{:?}:{}:{}",
+        recovery.outcome,
+        recovery.reason.trim(),
+        recovery.corrupt_path.as_deref().unwrap_or("")
+    );
+    Some(StateRecoveryBanner { title, alert_state })
+}
+
 #[derive(Clone)]
 struct OfflinePage {
     root: gtk::Widget,
@@ -838,8 +879,20 @@ pub fn build(
             }
         });
     }
+    let recovery_banner = adw::Banner::builder()
+        .name("state-recovery-banner")
+        .button_label("Dismiss")
+        .use_markup(false)
+        .build();
+    {
+        let ctx = ctx.clone();
+        recovery_banner.connect_button_clicked(move |_| {
+            ctx.act(|client| client.dismiss_state_recovery(), |_| {});
+        });
+    }
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&mismatch);
+    column.append(&recovery_banner);
     column.append(&top);
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
@@ -856,6 +909,7 @@ pub fn build(
         let content = content.clone();
         let split = split.clone();
         let mismatch = mismatch.clone();
+        let recovery_banner = recovery_banner.clone();
         let offline = offline.clone();
         move || {
             if !store.loaded() {
@@ -919,6 +973,19 @@ pub fn build(
                     ctx.record_announcement_state("mismatch", "ok");
                 }
                 mismatch.set_revealed(banner.is_some());
+                let recovery = state_recovery_banner(s.state_recovery.as_ref());
+                if let Some(banner) = &recovery {
+                    recovery_banner.set_title(&banner.title);
+                    ctx.announce_alert(
+                        "state_recovery",
+                        &banner.alert_state,
+                        Some(&banner.title),
+                        gtk::AccessibleAnnouncementPriority::High,
+                    );
+                } else {
+                    ctx.record_announcement_state("state_recovery", "ok");
+                }
+                recovery_banner.set_revealed(recovery.is_some());
                 let now = deepwork_core::now();
                 let n = s.blocks.iter().filter(|b| b.enforcing).count();
                 service_dot.remove_css_class("offline");
@@ -933,6 +1000,7 @@ pub fn build(
                     "Service running".to_string()
                 });
             } else {
+                recovery_banner.set_revealed(false);
                 let err = store.error();
                 if let Some(ref e) = err
                     && !matches!(e, ClientError::Refused { .. })

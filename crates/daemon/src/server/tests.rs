@@ -1245,7 +1245,14 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     let id = created.data.as_str().unwrap().to_string();
     assert!(config_path.exists());
     assert!(config_backup.exists());
-    assert_eq!(crate::persist::load(&state_path).unwrap().blocks.len(), 1);
+    assert_eq!(
+        crate::persist::load(&state_path)
+            .unwrap()
+            .persisted
+            .blocks
+            .len(),
+        1
+    );
 
     // StartBlock commits immediately before reply.
     assert!(
@@ -1257,7 +1264,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     );
     assert!(runtime_path.exists());
     assert!(runtime_backup.exists());
-    let after_start = crate::persist::load(&state_path).unwrap();
+    let after_start = crate::persist::load(&state_path).unwrap().persisted;
     assert!(after_start.blocks[0].rt.session_until > 0.0);
 
     // TakeBreak and EndBreak commit immediately before reply.
@@ -1269,14 +1276,14 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         .ok
     );
     assert!(
-        crate::persist::load(&state_path).unwrap().blocks[0]
+        crate::persist::load(&state_path).unwrap().persisted.blocks[0]
             .rt
             .pause_until
             > 0.0
     );
     assert!(send_sync(&Request::EndBreak { id: id.clone() }).ok);
     assert_eq!(
-        crate::persist::load(&state_path).unwrap().blocks[0]
+        crate::persist::load(&state_path).unwrap().persisted.blocks[0]
             .rt
             .pause_until,
         0.0
@@ -1291,6 +1298,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     assert!(
         crate::persist::load(&state_path)
             .unwrap()
+            .persisted
             .settings
             .block_doh
     );
@@ -1304,7 +1312,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         });
         assert!(!resp.ok);
     }
-    let persisted_after_guesses = crate::persist::load(&state_path).unwrap();
+    let persisted_after_guesses = crate::persist::load(&state_path).unwrap().persisted;
     assert_eq!(persisted_after_guesses.guesses[&id].0, 5);
 
     // Simulate immediate daemon restart from state.json: backoff is enforced on next attempt.
@@ -1334,7 +1342,13 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
 
     // Freeze commits immediately before reply.
     assert!(send_sync(&Request::Freeze { minutes: 5 }).ok);
-    assert!(crate::persist::load(&state_path).unwrap().frozen_until > 0.0);
+    assert!(
+        crate::persist::load(&state_path)
+            .unwrap()
+            .persisted
+            .frozen_until
+            > 0.0
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

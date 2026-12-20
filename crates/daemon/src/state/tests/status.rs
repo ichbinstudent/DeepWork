@@ -410,3 +410,69 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
     assert!(resp_claim.data.blocks[1].cooldown_unlock_at > 0.0);
     assert!(resp_claim.data.blocks[1].cooldown_claim_until > check_claim);
 }
+
+#[test]
+fn state_recovery_is_exposed_in_status_and_cleared_by_dismiss_request() {
+    use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
+
+    let mut d = Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        T,
+    );
+    // Clean daemon omits state_recovery from wire Status JSON.
+    let clean_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        T,
+    );
+    let clean_text = String::from_utf8(clean_wire).unwrap();
+    assert!(!clean_text.contains("state_recovery"));
+    assert!(d.status(T).state_recovery.is_none());
+
+    // Setting startup recovery exposes it on both full and slim status responses.
+    let notice = StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::RestoredFromBackup,
+        reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
+        corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+    };
+    d.state_recovery = Some(notice.clone());
+
+    let full_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        T,
+    );
+    let full_resp: Response<Status> = serde_json::from_slice(&full_wire).unwrap();
+    assert!(full_resp.ok);
+    assert_eq!(full_resp.data.state_recovery.as_ref(), Some(&notice));
+
+    let slim_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: Some(d.config_version),
+        },
+        T,
+    );
+    let slim_resp: Response<Status> = serde_json::from_slice(&slim_wire).unwrap();
+    assert!(slim_resp.ok);
+    assert_eq!(slim_resp.data.state_recovery.as_ref(), Some(&notice));
+
+    // Dismissing clears the active notice without dirtying persisted files.
+    let dismiss = d.handle(Request::DismissStateRecovery, T);
+    assert!(dismiss.ok);
+    assert!(!d.config_dirty);
+    assert!(!d.runtime_dirty);
+    assert!(d.status(T).state_recovery.is_none());
+
+    let after_wire = d.handle_to_wire(
+        Request::Status {
+            known_config_version: None,
+        },
+        T,
+    );
+    let after_text = String::from_utf8(after_wire).unwrap();
+    assert!(!after_text.contains("state_recovery"));
+}

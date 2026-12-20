@@ -23,7 +23,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
-    Response, Stats,
+    Response, StateRecoveryStatus, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +206,8 @@ pub struct Daemon {
     pub net: NetStatus,
     pub browser_policies: BrowserPolicyStatus,
     pub hardcore: HardcoreStatus,
+    /// Startup state recovery notice, cleared by `Request::DismissStateRecovery`.
+    pub state_recovery: Option<StateRecoveryStatus>,
     /// What this OS supports; requests for anything else are refused.
     pub caps: Capabilities,
     /// Monotonic version bumped whenever block configs or settings change.
@@ -340,6 +342,7 @@ impl Daemon {
             net: NetStatus::default(),
             browser_policies: BrowserPolicyStatus::default(),
             hardcore: HardcoreStatus::default(),
+            state_recovery: None,
             caps,
             config_version: 1,
             block_counts,
