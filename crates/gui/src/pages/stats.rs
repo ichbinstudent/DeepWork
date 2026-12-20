@@ -440,7 +440,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                         let value = gtk::Label::builder()
                             .label(format_table_row_value(&row_data, https_filter))
                             .valign(gtk::Align::Center)
-                            .css_classes(["numeric", "dimmed"])
+                            .css_classes(["numeric", "muted-text"])
                             .build();
                         row.add_suffix(&value);
                         list.append(&row);

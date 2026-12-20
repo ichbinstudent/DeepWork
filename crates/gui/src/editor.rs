@@ -1116,7 +1116,7 @@ fn open_inner(
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["caption", "dimmed"])
+        .css_classes(["caption", "muted-text"])
         .build();
     let clear = text_button("Turn Off", &["flat"]);
     clear.set_sensitive(!locked);

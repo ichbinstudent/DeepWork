@@ -593,7 +593,7 @@ fn loading_page() -> gtk::Widget {
         .build();
     let label = gtk::Label::builder()
         .label("Connecting to DeepWork service…")
-        .css_classes(["dimmed"])
+        .css_classes(["muted-text"])
         .build();
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)

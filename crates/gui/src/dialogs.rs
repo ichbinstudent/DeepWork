@@ -1745,7 +1745,7 @@ fn loading_view(label: &str) -> gtk::Widget {
     content.append(
         &gtk::Label::builder()
             .label(label)
-            .css_classes(["dimmed"])
+            .css_classes(["muted-text"])
             .build(),
     );
     content.upcast()
