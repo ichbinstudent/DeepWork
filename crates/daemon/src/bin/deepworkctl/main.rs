@@ -10,13 +10,16 @@ use deepwork_core::model::{
     normalize_domain,
 };
 use deepwork_core::protocol::{
-    BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, UnlockScope,
+    BlockStatus, ErrorCode, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME,
+    StateRecoveryOutcome, StateRecoveryStatus, Status, UnlockScope,
 };
 use deepwork_core::{format_duration, format_time, now};
 
 const USAGE: &str = "usage: deepworkctl <command>
 
-  status                 show blocks and what's running
+  status [--dismiss-recovery]
+                         show blocks and what's running
+  dismiss-recovery       clear a startup state recovery warning
   start <block> <min> [--yes]
                          start a block for <min> minutes (--yes skips Strict/Hardcore prompt)
   stop <block>           stop a block (unlocked active blocks require a cooldown;
@@ -918,6 +921,11 @@ fn main() {
 fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     match argv {
         ["status"] | [] => cmd_status(client),
+        ["status", "--dismiss-recovery"] => {
+            cmd_dismiss_recovery(client)?;
+            cmd_status(client)
+        }
+        ["dismiss-recovery"] => cmd_dismiss_recovery(client),
         ["start", rest @ ..] => cmd_start(client, rest),
         ["stop", key] => cmd_stop(client, key),
         ["break", rest @ ..] => cmd_break(client, rest),
@@ -943,18 +951,64 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     }
 }
 
+fn format_state_recovery_warning(recovery: &StateRecoveryStatus) -> String {
+    let summary = if recovery.reason.trim().is_empty() {
+        match recovery.outcome {
+            StateRecoveryOutcome::RestoredFromBackup => {
+                "DeepWork restored the previous backup after a state file problem."
+            }
+            StateRecoveryOutcome::ResetToEmpty => {
+                "DeepWork could not load saved state and started without saved blocks."
+            }
+            StateRecoveryOutcome::Unknown => {
+                "DeepWork recovered from a state file problem on startup."
+            }
+        }
+    } else {
+        recovery.reason.trim()
+    };
+    let mut lines = vec![format!("Warning: {summary}")];
+    if let Some(path) = recovery
+        .corrupt_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        lines.push(format!("Unreadable state file preserved at: {path}"));
+    }
+    lines.push("Run “deepworkctl dismiss-recovery” to clear this warning.".to_string());
+    lines.join("\n")
+}
+
+fn write_status(s: &Status, t: f64, out: &mut impl Write) -> io::Result<()> {
+    if let Some(recovery) = s.state_recovery.as_ref() {
+        writeln!(out, "{}", format_state_recovery_warning(recovery))?;
+    }
+    if s.frozen_until > t {
+        writeln!(out, "❄  Frozen for {}", format_duration(s.frozen_until - t))?;
+    }
+    if s.blocks.is_empty() {
+        writeln!(
+            out,
+            "No blocks yet. Open DeepWork or use “deepworkctl add” to create one."
+        )?;
+    }
+    for b in &s.blocks {
+        writeln!(out, "{}", format_status_line(b, t))?;
+    }
+    Ok(())
+}
+
 fn cmd_status(client: &Client) -> Result<(), CliExit> {
     let s = client.status().map_err(CliExit::fail)?;
     let t = now();
-    if s.frozen_until > t {
-        println!("❄  Frozen for {}", format_duration(s.frozen_until - t));
-    }
-    if s.blocks.is_empty() {
-        println!("No blocks yet. Open DeepWork or use “deepworkctl add” to create one.");
-    }
-    for b in &s.blocks {
-        println!("{}", format_status_line(b, t));
-    }
+    let mut stdout = io::stdout().lock();
+    write_status(&s, t, &mut stdout).map_err(CliExit::fail)
+}
+
+fn cmd_dismiss_recovery(client: &Client) -> Result<(), CliExit> {
+    client.dismiss_state_recovery().map_err(CliExit::fail)?;
+    println!("Dismissed state recovery warning.");
     Ok(())
 }
 

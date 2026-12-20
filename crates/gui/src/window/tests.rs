@@ -47,6 +47,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         capabilities: Capabilities::all("Linux"),
         config_version,
         configs_omitted: false,
+        state_recovery: None,
     }
 }
 
@@ -1011,5 +1012,179 @@ fn blocks_page_and_editor_duplicate_locked_block_into_unlocked_draft() {
         });
         assert_eq!(banner_revealed, Some(false));
         ctx.blocks_nav.pop();
+    });
+}
+
+#[test]
+fn state_recovery_banner_formats_copy_and_optional_corrupt_path() {
+    assert_eq!(state_recovery_banner(None), None);
+
+    let with_path = StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::RestoredFromBackup,
+        reason: "Saved state could not be read, so DeepWork restored the previous backup.".into(),
+        corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+    };
+    let banner = state_recovery_banner(Some(&with_path)).expect("banner");
+    assert!(banner.title.contains("restored the previous backup"));
+    assert!(
+        banner
+            .title
+            .contains("/var/lib/deepwork/state.json.corrupt")
+    );
+
+    let without_path = StateRecoveryStatus {
+        outcome: StateRecoveryOutcome::ResetToEmpty,
+        reason: String::new(),
+        corrupt_path: None,
+    };
+    let fallback = state_recovery_banner(Some(&without_path)).expect("fallback banner");
+    assert!(fallback.title.contains("started without saved blocks"));
+    assert!(!fallback.title.contains("Unreadable file saved at"));
+}
+
+#[cfg(unix)]
+#[test]
+fn state_recovery_banner_shows_announces_and_dismisses() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use deepwork_core::protocol::{Request, Response};
+
+    run_on_gtk_thread(|| {
+        let sock_path = std::env::temp_dir().join(format!(
+            "dw-gui-recovery-test-{}-{:?}.sock",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+        listener.set_nonblocking(true).expect("set_nonblocking");
+
+        let notice = StateRecoveryStatus {
+            outcome: StateRecoveryOutcome::RestoredFromBackup,
+            reason: "Saved state could not be read, so DeepWork restored the previous backup."
+                .into(),
+            corrupt_path: Some("/var/lib/deepwork/state.json.corrupt".into()),
+        };
+        let recovery = Arc::new(Mutex::new(Some(notice.clone())));
+        let recovery_bg = recovery.clone();
+        let dismissed = Arc::new(AtomicBool::new(false));
+        let dismissed_bg = dismissed.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let req: Request = serde_json::from_str(&line).unwrap();
+                            let resp = match req {
+                                Request::Status { .. } => {
+                                    let mut status = make_status(1, vec![]);
+                                    status.state_recovery = recovery_bg.lock().unwrap().clone();
+                                    Response::ok(status)
+                                }
+                                Request::DismissStateRecovery => {
+                                    dismissed_bg.store(true, Ordering::SeqCst);
+                                    *recovery_bg.lock().unwrap() = None;
+                                    Response::ok(())
+                                }
+                                _ => Response::err("unexpected request"),
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                            line.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            sock_path.to_string_lossy().into_owned(),
+        )));
+        store.set_ui_visible(true);
+        let mut initial = make_status(1, vec![]);
+        initial.state_recovery = Some(notice.clone());
+        store.set_status(Ok(initial), false);
+        let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+
+        let mut banner_widget: Option<adw::Banner> = None;
+        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
+            if banner_widget.is_none()
+                && let Some(b) = w.downcast_ref::<adw::Banner>()
+                && b.widget_name() == "state-recovery-banner"
+            {
+                banner_widget = Some(b.clone());
+            }
+        });
+        let banner = banner_widget.expect("state-recovery-banner exists");
+        assert!(banner.is_revealed());
+        assert!(banner.title().contains("restored the previous backup"));
+        assert!(
+            banner
+                .title()
+                .contains("/var/lib/deepwork/state.json.corrupt")
+        );
+        assert_eq!(banner.button_label().as_deref(), Some("Dismiss"));
+
+        // Verify the high-priority alert was already emitted for this state (deduplicated on repeat).
+        let expected_banner = state_recovery_banner(Some(&notice)).unwrap();
+        assert!(
+            !ctx.announce_alert(
+                "state_recovery",
+                &expected_banner.alert_state,
+                Some(&expected_banner.title),
+                gtk::AccessibleAnnouncementPriority::High,
+            ),
+            "state_recovery alert should already have been recorded on initial status update"
+        );
+
+        // Clicking Dismiss sends DismissStateRecovery and hides the banner after refresh.
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        let main_ctx = gtk::glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while banner.is_revealed() && Instant::now() < deadline {
+            main_ctx.iteration(false);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(dismissed.load(Ordering::SeqCst));
+        assert!(!banner.is_revealed());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock_path);
     });
 }
