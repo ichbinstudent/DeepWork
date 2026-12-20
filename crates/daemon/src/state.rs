@@ -1365,6 +1365,7 @@ impl Daemon {
             Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
             Request::CancelExit { id } => wrap(self.cancel_exit(&id)),
+            Request::ExtendExit { id } => wrap(self.extend_exit(&id, now)),
             Request::UnlockChallenge { id, scope } => wrap(self.challenge(&id, scope, now)),
             Request::Unlock {
                 id,
@@ -1715,6 +1716,39 @@ impl Daemon {
         let b = self.block_mut(id)?;
         b.rt.exit_cooldown_until = 0.0;
         Ok(())
+    }
+
+    fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
+        let b = self.block_mut(id)?;
+        let until = b.rt.exit_cooldown_until;
+        if b.config.lock == LockKind::None
+            && b.in_window(now)
+            && until > 0.0
+            && now >= until
+            && now <= until + EXIT_COOLDOWN_GRACE
+        {
+            b.rt.exit_cooldown_until = now;
+            return Ok(());
+        }
+        let name = b.config.name.clone();
+        if until > now {
+            let remaining = until - now;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "Cooldown active for “{name}”. Try again in {}.",
+                    seconds_text(remaining)
+                ),
+            ));
+        }
+        if until > 0.0 && now > until + EXIT_COOLDOWN_GRACE {
+            b.rt.exit_cooldown_until = 0.0;
+            self.dirty = true;
+        }
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!("No ready exit window to extend for “{name}”."),
+        ))
     }
 
     fn delete(&mut self, id: &str, now: f64) -> R<()> {

@@ -17,8 +17,9 @@ use crate::a11y;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
-    FormError, decorative_icon, dot, icon_button, icon_button_labeled, list_summary, pill,
-    rebuild_listbox, set_accessible_name, set_control_name, set_row_key, text_button,
+    FormError, FormStatus, decorative_icon, dot, icon_button, icon_button_labeled, list_summary,
+    pill, rebuild_listbox, set_accessible_name, set_control_name, set_labelled_by, set_row_key,
+    text_button,
 };
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
@@ -26,9 +27,11 @@ use crate::window::{ConfirmDiscardFn, Ctx, DiscardAction};
 mod blocking_rules;
 mod draft;
 
+#[cfg(test)]
+pub(crate) use blocking_rules::format_import_summary;
 use blocking_rules::{
     build_app_group, build_website_group, commit_pending_app, commit_pending_exception,
-    commit_pending_site,
+    commit_pending_site, render_apps,
 };
 use draft::{BlockDraft, RangeLockState, per_day_schedule_ranges};
 
@@ -136,13 +139,14 @@ struct Editor {
     add_app: adw::EntryRow,
     password: adw::PasswordEntryRow,
     site_error: FormError,
+    site_status: FormStatus,
     exception_error: FormError,
     app_error: FormError,
     choose_app: gtk::Button,
     lists: gtk::ListBox,
     lists_group: adw::PreferencesGroup,
     add_lists: gtk::Button,
-    installed: Vec<AppEntry>,
+    installed: RefCell<Vec<AppEntry>>,
     discard_dialog_open: Cell<bool>,
 }
 
@@ -165,9 +169,13 @@ struct PreservedDraft {
     password: String,
 }
 
-/// Hardcore takes administrator rights away, so make sure that's wanted.
-/// Cancelling switches the lock row back to the `previous` position.
-fn confirm_hardcore(ed: &Rc<Editor>, row: &adw::ComboRow, previous: u32) {
+/// Returns true when saving should prompt for Hardcore confirmation.
+pub(crate) fn needs_hardcore_confirm(lock: LockKind, original_lock: LockKind) -> bool {
+    lock == LockKind::Hardcore && original_lock != LockKind::Hardcore
+}
+
+/// Hardcore takes administrator rights away, so make sure that's wanted before saving.
+fn confirm_hardcore(ed: &Rc<Editor>, on_confirm: impl FnOnce() + 'static) {
     let name = ed.draft.borrow().config.name.clone();
     let mut body = format!(
         "While “{name}” runs, nobody on this computer gets administrator rights:\n\n\
@@ -192,10 +200,12 @@ fn confirm_hardcore(ed: &Rc<Editor>, row: &adw::ComboRow, previous: u32) {
     d.set_response_appearance("hardcore", adw::ResponseAppearance::Destructive);
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
-    let row = row.clone();
+    let on_confirm = Cell::new(Some(on_confirm));
     d.connect_response(None, move |_, r| {
-        if r != "hardcore" {
-            row.set_selected(previous);
+        if r == "hardcore"
+            && let Some(confirm) = on_confirm.take()
+        {
+            confirm();
         }
     });
     d.present(Some(&ed.ctx.window));
@@ -252,7 +262,7 @@ fn render_lists(ed: &Rc<Editor>) {
                     .build();
                 row.add_row(&r);
             }
-            let names = list_app_names_for(l, lists::TargetOs::current(), &ed.installed);
+            let names = list_app_names_for(l, lists::TargetOs::current(), &ed.installed.borrow());
             if !names.is_empty() {
                 let r = adw::ActionRow::builder()
                     .title("Applications")
@@ -312,14 +322,34 @@ fn initial_protect_date(protect_until: f64, now: f64) -> Option<glib::DateTime> 
     }
 }
 
+fn attach_async_app_refresh(
+    page: &adw::NavigationPage,
+    ed: &Rc<Editor>,
+    rx: async_channel::Receiver<apps::InstalledSnapshot>,
+) {
+    let page_weak = page.downgrade();
+    let ed_weak = Rc::downgrade(ed);
+    glib::spawn_future_local(async move {
+        let Ok(scanned) = rx.recv().await else {
+            return;
+        };
+        let (Some(_page), Some(ed)) = (page_weak.upgrade(), ed_weak.upgrade()) else {
+            return;
+        };
+        *ed.installed.borrow_mut() = apps::resolve_installed(scanned);
+        render_apps(&ed);
+        render_lists(&ed);
+    });
+}
+
 pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
-    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()));
+    open_with_draft_and_return(ctx, existing, None, Some(ctx.current_page()), None);
 }
 
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    open_inner(ctx, None, cfg, None, Some(ctx.current_page()));
+    open_inner(ctx, None, cfg, None, Some(ctx.current_page()), None);
 }
 
 #[cfg(test)]
@@ -328,7 +358,22 @@ pub(crate) fn open_with_return(
     existing: Option<&BlockStatus>,
     return_page: Option<String>,
 ) {
-    open_with_draft_and_return(ctx, existing, None, return_page);
+    open_with_draft_and_return(ctx, existing, None, return_page, None);
+}
+
+#[cfg(test)]
+pub(crate) fn open_with_pending_apps(
+    ctx: &Rc<Ctx>,
+    existing: Option<&BlockStatus>,
+    pending_apps: async_channel::Receiver<apps::InstalledSnapshot>,
+) {
+    open_with_draft_and_return(
+        ctx,
+        existing,
+        None,
+        Some(ctx.current_page()),
+        Some(pending_apps),
+    );
 }
 
 fn open_with_draft_and_return(
@@ -336,9 +381,17 @@ fn open_with_draft_and_return(
     existing: Option<&BlockStatus>,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
-    open_inner(ctx, existing, original, preserved, return_page);
+    open_inner(
+        ctx,
+        existing,
+        original,
+        preserved,
+        return_page,
+        pending_apps,
+    );
 }
 
 fn open_inner(
@@ -347,6 +400,7 @@ fn open_inner(
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let cfg = preserved
         .as_ref()
@@ -376,9 +430,30 @@ fn open_inner(
         add_app.set_text(&p.add_app);
         password.set_text(&p.password);
     }
+    let import_sites = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .label("Import…")
+                .icon_name("document-open-symbolic")
+                .build(),
+        )
+        .tooltip_text("Import websites from a text, hosts or adblock list")
+        .build();
     let site_error = FormError::new(&add_site);
+    let site_status = FormStatus::new();
+    site_status.set_dismiss_focus_fallback(&import_sites);
     let exception_error = FormError::new(&add_exception);
     let app_error = FormError::new(&add_app);
+    let (initial_installed, needs_app_scan) = if pending_apps.is_some() {
+        (Vec::new(), false)
+    } else {
+        let cached_apps = apps::cached_installed();
+        let needs_scan = cached_apps.is_none();
+        (
+            cached_apps.map(apps::resolve_installed).unwrap_or_default(),
+            needs_scan,
+        )
+    };
     let ed = Rc::new(Editor {
         ctx: ctx.clone(),
         id: existing.map(|b| b.id.clone()),
@@ -406,19 +481,12 @@ fn open_inner(
         ),
         apps_group: group("Applications", ""),
         add_site,
-        import_sites: gtk::Button::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .label("Import…")
-                    .icon_name("document-open-symbolic")
-                    .build(),
-            )
-            .tooltip_text("Import websites from a text, hosts or adblock list")
-            .build(),
+        import_sites,
         add_exception,
         add_app,
         password,
         site_error,
+        site_status,
         exception_error,
         app_error,
         choose_app: gtk::Button::builder()
@@ -437,7 +505,7 @@ fn open_inner(
                     .build(),
             )
             .build(),
-        installed: apps::installed(),
+        installed: RefCell::new(initial_installed),
         discard_dialog_open: Cell::new(false),
     });
     // Features the service can't provide on this OS.
@@ -506,7 +574,13 @@ fn open_inner(
                 let return_page = ctx2.take_editor_return_page();
                 ctx2.blocks_nav.pop();
                 if let Some(fresh) = ctx2.store.block(&id) {
-                    open_with_draft_and_return(&ctx2, Some(&fresh), Some(preserved), return_page);
+                    open_with_draft_and_return(
+                        &ctx2,
+                        Some(&fresh),
+                        Some(preserved),
+                        return_page,
+                        None,
+                    );
                 } else if let Some(target) = return_page
                     && target != ctx2.current_page()
                 {
@@ -539,8 +613,7 @@ fn open_inner(
     set_accessible_name(&colors, "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
-        let b = a11y::radio_toggle(&dot(c), c);
-        set_accessible_name(&b, &format!("Color: {c}"));
+        let b = a11y::radio_toggle(&dot(c), &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));
@@ -788,10 +861,14 @@ fn open_inner(
         .build();
     range_builder.add_css_class("schedule-range-builder");
 
+    let schedule_error = FormError::unbound();
+
     let day_box = adw::WrapBox::builder()
         .child_spacing(6)
         .line_spacing(6)
+        .accessible_role(gtk::AccessibleRole::Group)
         .build();
+    set_accessible_name(&day_box, "Days of week");
     let mut day_buttons = Vec::with_capacity(7);
     for (idx, short_name) in deepwork_core::DAY_NAMES.iter().enumerate() {
         let btn = gtk::ToggleButton::builder()
@@ -801,6 +878,8 @@ fn open_inner(
             .build();
         btn.add_css_class("schedule-day-btn");
         btn.update_property(&[gtk::accessible::Property::Label(FULL_DAY_NAMES[idx])]);
+        let err = schedule_error.clone();
+        btn.connect_toggled(move |_| err.clear());
         day_box.append(&btn);
         day_buttons.push(btn);
     }
@@ -810,21 +889,29 @@ fn open_inner(
     let start_strs: Vec<&str> = start_labels.iter().map(String::as_str).collect();
     let start_dd = gtk::DropDown::from_strings(&start_strs);
     start_dd.set_selected(18); // 09:00
-    start_dd.update_property(&[gtk::accessible::Property::Label("Start time")]);
+    {
+        let err = schedule_error.clone();
+        start_dd.connect_selected_notify(move |_| err.clear());
+    }
 
     let end_labels: Vec<String> = (1..=48).map(|i| format_hm(i * 30)).collect();
     let end_strs: Vec<&str> = end_labels.iter().map(String::as_str).collect();
     let end_dd = gtk::DropDown::from_strings(&end_strs);
     end_dd.set_selected(33); // 17:00
-    end_dd.update_property(&[gtk::accessible::Property::Label("End time")]);
+    {
+        let err = schedule_error.clone();
+        end_dd.connect_selected_notify(move |_| err.clear());
+    }
 
     {
         let ed = ed.clone();
         let grid = grid.clone();
         let sub = sched_switch.clone();
         let render = render_ranges.clone();
+        let day_box = day_box.clone();
         let start_dd = start_dd.clone();
         let end_dd = end_dd.clone();
+        let schedule_error = schedule_error.clone();
         add_range_btn.connect_clicked(move |_| {
             let selected_days: Vec<usize> = day_buttons
                 .iter()
@@ -841,11 +928,18 @@ fn open_inner(
             };
             match res {
                 Ok((merged, sched_locked)) => {
+                    schedule_error.clear();
                     grid.set_ranges(&merged);
                     sub.set_subtitle(&schedule_subtitle(&merged, sched_locked));
                     render();
                 }
-                Err(msg) => ed.ctx.toast(&msg),
+                Err(msg) => {
+                    if selected_days.is_empty() {
+                        schedule_error.set_for(&day_box, &msg);
+                    } else {
+                        schedule_error.set_for(&end_dd, &msg);
+                    }
+                }
             }
         });
     }
@@ -855,19 +949,26 @@ fn open_inner(
         .line_spacing(8)
         .build();
     let from_lbl = gtk::Label::builder()
-        .label("From")
+        .label("Start time")
         .valign(gtk::Align::Center)
         .build();
     let to_lbl = gtk::Label::builder()
-        .label("to")
+        .label("End time")
         .valign(gtk::Align::Center)
         .build();
-    time_row.append(&from_lbl);
-    time_row.append(&start_dd);
-    time_row.append(&to_lbl);
-    time_row.append(&end_dd);
+    set_labelled_by(&start_dd, &[&from_lbl]);
+    set_labelled_by(&end_dd, &[&to_lbl]);
+    let start_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    start_pair.append(&from_lbl);
+    start_pair.append(&start_dd);
+    let end_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    end_pair.append(&to_lbl);
+    end_pair.append(&end_dd);
+    time_row.append(&start_pair);
+    time_row.append(&end_pair);
     time_row.append(&add_range_btn);
     range_builder.append(&time_row);
+    range_builder.append(schedule_error.widget());
 
     sched_group.add(&range_builder);
     sched_group.add(&ranges_list);
@@ -878,6 +979,7 @@ fn open_inner(
         let card = grid_card.clone();
         let builder = range_builder.clone();
         let list = ranges_list.clone();
+        let schedule_error = schedule_error.clone();
         card.set_sensitive(cfg.schedule_enabled);
         builder.set_sensitive(cfg.schedule_enabled);
         list.set_sensitive(cfg.schedule_enabled);
@@ -888,6 +990,9 @@ fn open_inner(
             card.set_sensitive(active);
             builder.set_sensitive(active);
             list.set_sensitive(active);
+            if !active {
+                schedule_error.clear();
+            }
             hint.set_visible(active && ed.draft.borrow().config.lock == LockKind::None);
         });
     }
@@ -1000,7 +1105,7 @@ fn open_inner(
     let cal_status = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
-        .css_classes(["caption", "dim-label"])
+        .css_classes(["caption", "dimmed"])
         .build();
     let clear = text_button("Turn Off", &["flat"]);
     clear.set_sensitive(!locked);
@@ -1157,18 +1262,22 @@ fn open_inner(
     {
         let ed = ed.clone();
         let hint = sched_hint.clone();
+        let hardcore_row = hardcore_row.clone();
         let (date_btn, protect_sub) = (date_btn.clone(), set_protect_subtitle.clone());
-        let prev = Rc::new(Cell::new(lock_row.selected()));
         let kinds = kinds.clone();
         lock_row.connect_selected_notify(move |row| {
             let k = kinds[row.selected() as usize];
-            let old = prev.replace(row.selected());
-            if k == LockKind::Hardcore && kinds[old as usize] != LockKind::Hardcore {
-                confirm_hardcore(&ed, row, old);
-            }
+            let was_hardcore = hardcore_row.is_visible();
             row.set_subtitle(k.description());
             ed.draft.borrow_mut().config.lock = k;
             sync_lock_rows(k);
+            if !was_hardcore && k == LockKind::Hardcore {
+                let subtitle = hardcore_row.subtitle().unwrap_or_default();
+                ed.ctx.announce(
+                    &format!("{}. {subtitle}", hardcore_row.title()),
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            }
             hint.set_visible(ed.draft.borrow().config.schedule_enabled && k == LockKind::None);
             // A protection date follows the lock type, so it needs one.
             if k == LockKind::None {
@@ -1207,9 +1316,8 @@ fn open_inner(
     lock_group.add(&random_len);
     lock_group.add(&cooldown_mins);
     lock_group.add(&password);
-
+    lock_group.add(&password_error.list_row());
     lock_group.add(&protect_row);
-    lock_group.add(password_error.widget());
     prefs.add(&lock_group);
 
     // ------------------------------------------------------------- breaks
@@ -1469,9 +1577,9 @@ fn open_inner(
                 ed.add_app.grab_focus();
                 return;
             }
-            let (cfg, original_protect) = {
+            let (cfg, original_lock, original_protect) = {
                 let d = ed.draft.borrow();
-                (d.config.clone(), d.original.protect_until)
+                (d.config.clone(), d.original.lock, d.original.protect_until)
             };
             if cfg.lock == LockKind::Password && ed.password.text().is_empty() && !has_password {
                 password_error.set("Enter a password for the password lock");
@@ -1518,36 +1626,56 @@ fn open_inner(
             let needs_protect_confirm = cfg.lock.is_strict()
                 && cfg.protect_until > deepwork_core::now()
                 && (!is_edit || (cfg.protect_until - original_protect).abs() > 1.0);
-            if needs_protect_confirm {
-                let until = format_time(cfg.protect_until);
-                let d = adw::AlertDialog::new(
-                    Some("Protect settings with strict lock?"),
-                    Some(&format!(
-                        "“{}” uses {} lock and its settings will stay protected until {until}.\n\n\
-                         You will not be able to stop, delete, or weaken this block until then.",
-                        cfg.name,
-                        cfg.lock.label(),
-                    )),
-                );
-                d.add_response("cancel", "Cancel");
-                d.add_response("confirm", "Protect Settings");
-                d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
-                d.set_default_response(Some("cancel"));
-                d.set_close_response("cancel");
-                d.connect_response(None, move |_, resp| {
-                    if resp == "confirm" {
+            let proceed_with_protect_check = {
+                let (ed, cfg) = (ed.clone(), cfg.clone());
+                move || {
+                    if needs_protect_confirm {
+                        let until = format_time(cfg.protect_until);
+                        let d = adw::AlertDialog::new(
+                            Some("Protect settings with strict lock?"),
+                            Some(&format!(
+                                "“{}” uses {} lock and its settings will stay protected until {until}.\n\n\
+                                 You will not be able to stop, delete, or weaken this block until then.",
+                                cfg.name,
+                                cfg.lock.label(),
+                            )),
+                        );
+                        d.add_response("cancel", "Cancel");
+                        d.add_response("confirm", "Protect Settings");
+                        d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+                        d.set_default_response(Some("cancel"));
+                        d.set_close_response("cancel");
+                        d.connect_response(None, move |_, resp| {
+                            if resp == "confirm" {
+                                do_save();
+                            }
+                        });
+                        d.present(Some(&ed.ctx.window));
+                    } else {
                         do_save();
                     }
-                });
-                d.present(Some(&ed.ctx.window));
+                }
+            };
+            if needs_hardcore_confirm(cfg.lock, original_lock) {
+                confirm_hardcore(&ed, proceed_with_protect_check);
             } else {
-                do_save();
+                proceed_with_protect_check();
             }
         });
     }
     ctx.set_editor_return_page(return_page);
     ctx.go("blocks");
     ctx.blocks_nav.push(&page);
+
+    if let Some(rx) = pending_apps {
+        attach_async_app_refresh(&page, &ed, rx);
+    } else if needs_app_scan {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(apps::scan_installed());
+        });
+        attach_async_app_refresh(&page, &ed, rx);
+    }
 }
 
 #[cfg(test)]
@@ -1631,7 +1759,7 @@ mod tests {
 
         let installed = vec![AppEntry {
             name: "Tokodon (Custom)".into(),
-            icon: None,
+            icon: apps::LazyIcon::none(),
             rules: vec!["org.kde.tokodon".into(), "tokodon".into()],
             allow_path: None,
             detail: "org.kde.tokodon".into(),
