@@ -64,38 +64,188 @@ const HOSTS_DEFER_DEADLINE: Duration = Duration::from_secs(2);
 /// Maximum time workers continue pulling hostnames from a single resolve batch.
 const RESOLVE_BATCH_DEADLINE: Duration = Duration::from_secs(2);
 
-pub struct Enforcer {
-    platform: Platform,
-    hosts_path: Option<PathBuf>,
-    policies: Option<Policies>,
-    killer: Option<Killer>,
+#[derive(Debug, Clone, Copy)]
+struct PlanDiff {
+    browser_priority_changed: bool,
+    browser_exceptions_changed: bool,
+    allow_changed: bool,
+    allowed_priority_changed: bool,
+    doh_changed: bool,
+    meta_changed: bool,
+    changed: bool,
+    unblocked: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DnsReconcileOutcome {
+    added_deferred: bool,
+    hosts_deferral_ended: bool,
+}
+
+#[derive(Default)]
+struct PlanSnapshot {
     last_domains: Option<BTreeSet<String>>,
     last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
-    last_browser_priority: Option<Vec<String>>,
-    last_browser_exceptions: Option<Vec<String>>,
     last_allow_domains: Option<Vec<BTreeSet<String>>>,
-    last_allowed_priority: Option<Vec<String>>,
     last_doh: bool,
+}
+
+struct HostsSyncState {
+    hosts_path: Option<PathBuf>,
     cached_section: Option<Vec<u8>>,
     last_hosts_stat: Option<HostsStat>,
     last_hosts_check: Instant,
+}
+
+impl HostsSyncState {
+    fn new(hosts_path: Option<PathBuf>) -> Self {
+        Self {
+            hosts_path,
+            cached_section: None,
+            last_hosts_stat: None,
+            last_hosts_check: Instant::now(),
+        }
+    }
+
+    /// Returns whether the file was rewritten. A file that can't be read is
+    /// left alone, and one that isn't UTF-8 keeps its bytes.
+    fn sync_hosts(&mut self, force: bool) -> std::io::Result<bool> {
+        let Some(path) = &self.hosts_path else {
+            return Ok(false);
+        };
+        if !force
+            && let Some(prev) = self.last_hosts_stat
+            && HostsStat::of(path) == Some(prev)
+        {
+            return Ok(false);
+        }
+        self.last_hosts_stat = None;
+        let current = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let section = self.cached_section.as_deref().unwrap_or(&[]);
+        // Nothing of ours to add or take out: don't touch the file at all.
+        if section.is_empty() && !hosts::has_section_bytes(&current) {
+            self.last_hosts_stat = HostsStat::of(path);
+            return Ok(false);
+        }
+        let wanted = hosts::apply_section_bytes(&current, section);
+        if wanted == current {
+            self.last_hosts_stat = HostsStat::of(path);
+            return Ok(false);
+        }
+        crate::write_atomic(path, &wanted, 0o644)?;
+        self.last_hosts_stat = HostsStat::of(path);
+        Ok(true)
+    }
+
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        self.cached_section = None;
+        self.last_hosts_stat = None;
+        self.sync_hosts(true)?;
+        self.last_hosts_stat = None;
+        Ok(())
+    }
+}
+
+struct PolicySyncState {
+    policies: Option<Policies>,
+    last_browser_priority: Option<Vec<String>>,
+    last_browser_exceptions: Option<Vec<String>>,
+    last_allowed_priority: Option<Vec<String>>,
     last_policies_check: Instant,
     policies_dirty: bool,
-    last_lock: Option<Instant>,
-    last_lock_error: Option<String>,
-    hardcore_until: f64,
-    /// Addresses of newly blocked sites whose connections are being cut,
-    /// since when, and how many of [`CUT_AT`] are done.
-    cutting: Option<(BTreeSet<IpAddr>, Instant, usize)>,
+}
+
+impl PolicySyncState {
+    fn new(policies: Option<Policies>) -> Self {
+        Self {
+            policies,
+            last_browser_priority: None,
+            last_browser_exceptions: None,
+            last_allowed_priority: None,
+            last_policies_check: Instant::now(),
+            policies_dirty: false,
+        }
+    }
+
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        match &self.policies {
+            Some(p) => {
+                p.cleanup()?;
+                self.policies_dirty = false;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+struct DnsCutState {
     resolver: Resolver,
     /// Generation of the active background lookup batch whose results are still
     /// accepted into `cutting`.
     active_resolve_gen: Option<u64>,
+    /// Addresses of newly blocked sites whose connections are being cut,
+    /// since when, and how many of [`CUT_AT`] are done.
+    cutting: Option<(BTreeSet<IpAddr>, Instant, usize)>,
     /// Deadline until which `/etc/hosts` updates are deferred while the active
     /// background DNS lookup batch resolves newly added domains.
     deferred_hosts: Option<Instant>,
     hosts_defer_deadline: Duration,
+}
+
+impl DnsCutState {
+    fn new(resolver: Resolver, hosts_defer_deadline: Duration) -> Self {
+        Self {
+            resolver,
+            active_resolve_gen: None,
+            cutting: None,
+            deferred_hosts: None,
+            hosts_defer_deadline,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.resolver.cancel();
+        self.active_resolve_gen = None;
+        self.deferred_hosts = None;
+        self.cutting = None;
+    }
+
+    fn drain_resolver(&mut self, out: &mut Vec<IpAddr>) -> bool {
+        let mut finished = false;
+        while let Ok(msg) = self.resolver.try_recv() {
+            match msg {
+                ResolveMsg::Ips { generation, ips }
+                    if Some(generation) == self.active_resolve_gen =>
+                {
+                    out.extend(ips);
+                }
+                ResolveMsg::Done { generation } if Some(generation) == self.active_resolve_gen => {
+                    self.active_resolve_gen = None;
+                    finished = true;
+                }
+                ResolveMsg::Ips { .. } | ResolveMsg::Done { .. } => {}
+            }
+        }
+        finished
+    }
+}
+
+pub struct Enforcer {
+    platform: Platform,
+    killer: Option<Killer>,
+    plan_snapshot: PlanSnapshot,
+    hosts: HostsSyncState,
+    policies: PolicySyncState,
+    dns_cut: DnsCutState,
+    last_lock: Option<Instant>,
+    last_lock_error: Option<String>,
+    hardcore_until: f64,
 }
 
 /// When open connections to newly blocked sites are cut (seconds after the
@@ -133,32 +283,17 @@ impl Enforcer {
             )
         });
         let killer = platform.processes.take().map(Killer::new);
+        let hosts_path = platform.system.hosts_file();
         Self {
-            hosts_path: platform.system.hosts_file(),
             platform,
-            policies,
             killer,
-            last_domains: None,
-            last_domain_meta: None,
-            last_priority: None,
-            last_browser_priority: None,
-            last_browser_exceptions: None,
-            last_allow_domains: None,
-            last_allowed_priority: None,
-            last_doh: false,
-            cached_section: None,
-            last_hosts_stat: None,
-            last_hosts_check: Instant::now(),
-            last_policies_check: Instant::now(),
-            policies_dirty: false,
+            plan_snapshot: PlanSnapshot::default(),
+            hosts: HostsSyncState::new(hosts_path),
+            policies: PolicySyncState::new(policies),
+            dns_cut: DnsCutState::new(resolver, hosts_defer_deadline),
             last_lock: None,
             last_lock_error: None,
             hardcore_until: 0.0,
-            cutting: None,
-            resolver,
-            active_resolve_gen: None,
-            deferred_hosts: None,
-            hosts_defer_deadline,
         }
     }
 
@@ -167,9 +302,11 @@ impl Enforcer {
         let mut caps = self.platform.capabilities();
         caps.chromium_policies = self
             .policies
+            .policies
             .as_ref()
             .is_some_and(|p| p.layout.has_chromium());
         caps.firefox_policies = self
+            .policies
             .policies
             .as_ref()
             .is_some_and(|p| p.layout.has_firefox());
@@ -187,48 +324,70 @@ impl Enforcer {
 
     /// Apply `plan` and return any newly closed apps and blocked-site refusals.
     pub fn apply(&mut self, plan: &Plan) -> ApplyOutcome {
+        let diff = self.diff_plan(plan);
+        let dns = self.reconcile_dns_resolution(plan, diff);
+        self.reconcile_hosts(plan, diff, dns);
+        self.reconcile_web_rules(plan, diff);
+        self.reconcile_browser_policies(plan, diff);
+        self.cut_due_connections();
+        self.apply_platform_guards(plan)
+    }
+
+    fn diff_plan(&self, plan: &Plan) -> PlanDiff {
         // The order matters too: it decides which domains get subdomains in
         // the hosts file and a place in Chromium's blocklist.
         let browser_priority = plan.effective_browser_priority();
-        let priority_changed = self.last_priority.as_ref() != Some(&plan.priority);
+        let priority_changed = self.plan_snapshot.last_priority.as_ref() != Some(&plan.priority);
         let browser_priority_changed =
-            self.last_browser_priority.as_deref() != Some(browser_priority);
+            self.policies.last_browser_priority.as_deref() != Some(browser_priority);
         let browser_exceptions_changed =
-            self.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
-        let allow_changed = self.last_allow_domains.as_ref() != Some(&plan.allow_domains);
+            self.policies.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
+        let allow_changed =
+            self.plan_snapshot.last_allow_domains.as_ref() != Some(&plan.allow_domains);
         let allowed_priority_changed =
-            self.last_allowed_priority.as_ref() != Some(&plan.allowed_priority);
-        let doh_changed = self.last_doh != plan.block_doh;
-        let meta_changed = self.last_domain_meta.as_ref() != Some(&plan.domain_meta);
+            self.policies.last_allowed_priority.as_ref() != Some(&plan.allowed_priority);
+        let doh_changed = self.plan_snapshot.last_doh != plan.block_doh;
+        let meta_changed = self.plan_snapshot.last_domain_meta.as_ref() != Some(&plan.domain_meta);
         let changed = priority_changed || doh_changed;
         let unblocked = changed
             && self
+                .plan_snapshot
                 .last_domains
                 .as_ref()
                 .is_some_and(|old| !old.is_subset(&plan.domains));
+        PlanDiff {
+            browser_priority_changed,
+            browser_exceptions_changed,
+            allow_changed,
+            allowed_priority_changed,
+            doh_changed,
+            meta_changed,
+            changed,
+            unblocked,
+        }
+    }
 
+    fn reconcile_dns_resolution(&mut self, plan: &Plan, diff: PlanDiff) -> DnsReconcileOutcome {
         let mut resolved_ips = Vec::new();
         let mut resolve_done = false;
 
-        if unblocked {
+        if diff.unblocked {
             // Stop cutting and cancel in-flight lookups once any site is unblocked.
-            self.cutting = None;
-            self.resolver.cancel();
-            self.active_resolve_gen = None;
-            self.deferred_hosts = None;
+            self.dns_cut.cancel();
         } else {
             // Drain any results that arrived since the previous tick before
             // starting a new lookup batch that would supersede the current one.
-            resolve_done = self.drain_resolver(&mut resolved_ips);
+            resolve_done = self.dns_cut.drain_resolver(&mut resolved_ips);
         }
 
         let mut added_deferred = false;
-        if changed {
+        if diff.changed {
             let added: Vec<String> = plan
                 .priority
                 .iter()
                 .filter(|d| {
-                    self.last_domains
+                    self.plan_snapshot
+                        .last_domains
                         .as_ref()
                         .is_none_or(|old| !old.contains(*d))
                 })
@@ -238,16 +397,17 @@ impl Enforcer {
             if !added.is_empty() {
                 // Start resolving before `/etc/hosts` hides the real addresses,
                 // without blocking the enforcement loop.
-                let generation = self.resolver.submit(&added);
-                self.active_resolve_gen = Some(generation);
-                self.deferred_hosts = Some(Instant::now() + self.hosts_defer_deadline);
+                let generation = self.dns_cut.resolver.submit(&added);
+                self.dns_cut.active_resolve_gen = Some(generation);
+                self.dns_cut.deferred_hosts =
+                    Some(Instant::now() + self.dns_cut.hosts_defer_deadline);
                 added_deferred = true;
-                resolve_done = self.drain_resolver(&mut resolved_ips);
+                resolve_done = self.dns_cut.drain_resolver(&mut resolved_ips);
             }
         }
 
         if !resolved_ips.is_empty() {
-            match &mut self.cutting {
+            match &mut self.dns_cut.cutting {
                 Some((set, since, done)) => {
                     let prev_len = set.len();
                     set.extend(resolved_ips);
@@ -258,45 +418,58 @@ impl Enforcer {
                 }
                 None => {
                     let set: BTreeSet<IpAddr> = resolved_ips.into_iter().collect();
-                    self.cutting = Some((set, Instant::now(), 0));
+                    self.dns_cut.cutting = Some((set, Instant::now(), 0));
                 }
             }
         }
 
         let mut hosts_deferral_ended = false;
-        if let Some(deadline) = self.deferred_hosts
+        if let Some(deadline) = self.dns_cut.deferred_hosts
             && (resolve_done || Instant::now() >= deadline)
         {
-            self.deferred_hosts = None;
+            self.dns_cut.deferred_hosts = None;
             hosts_deferral_ended = true;
         }
 
-        let defer_hosts_write =
-            self.deferred_hosts.is_some() && !unblocked && !(doh_changed && !added_deferred);
-        let force_hosts = changed || hosts_deferral_ended || self.cached_section.is_none();
+        DnsReconcileOutcome {
+            added_deferred,
+            hosts_deferral_ended,
+        }
+    }
+
+    fn reconcile_hosts(&mut self, plan: &Plan, diff: PlanDiff, dns: DnsReconcileOutcome) {
+        let defer_hosts_write = self.dns_cut.deferred_hosts.is_some()
+            && !diff.unblocked
+            && !(diff.doh_changed && !dns.added_deferred);
+        let force_hosts =
+            diff.changed || dns.hosts_deferral_ended || self.hosts.cached_section.is_none();
         if !defer_hosts_write
-            && (force_hosts || self.last_hosts_check.elapsed() > Duration::from_secs(5))
+            && (force_hosts || self.hosts.last_hosts_check.elapsed() > Duration::from_secs(5))
         {
-            self.last_hosts_check = Instant::now();
+            self.hosts.last_hosts_check = Instant::now();
             if force_hosts {
-                self.deferred_hosts = None;
+                self.dns_cut.deferred_hosts = None;
                 let exact: &[&str] = if plan.block_doh { DOH_HOSTS } else { &[] };
-                self.cached_section = Some(hosts::render_section_bytes(&plan.priority, exact));
+                self.hosts.cached_section =
+                    Some(hosts::render_section_bytes(&plan.priority, exact));
             }
-            match self.sync_hosts(force_hosts) {
+            match self.hosts.sync_hosts(force_hosts) {
                 Ok(true) => self.platform.system.flush_dns(),
                 Ok(false) => {}
                 Err(e) => eprintln!("deepwork: cannot update the hosts file: {e}"),
             }
         }
-        if changed {
-            self.last_domains = Some(plan.domains.clone());
-            self.last_priority = Some(plan.priority.clone());
-            self.last_doh = plan.block_doh;
+        if diff.changed {
+            self.plan_snapshot.last_domains = Some(plan.domains.clone());
+            self.plan_snapshot.last_priority = Some(plan.priority.clone());
+            self.plan_snapshot.last_doh = plan.block_doh;
         }
-        if changed || allow_changed || meta_changed {
-            self.last_allow_domains = Some(plan.allow_domains.clone());
-            self.last_domain_meta = Some(plan.domain_meta.clone());
+    }
+
+    fn reconcile_web_rules(&mut self, plan: &Plan, diff: PlanDiff) {
+        if diff.changed || diff.allow_changed || diff.meta_changed {
+            self.plan_snapshot.last_allow_domains = Some(plan.allow_domains.clone());
+            self.plan_snapshot.last_domain_meta = Some(plan.domain_meta.clone());
             if let Some(net) = self.platform.net.as_mut() {
                 let mut blocked: HashSet<String> = plan.domains.iter().cloned().collect();
                 if plan.block_doh {
@@ -321,42 +494,52 @@ impl Enforcer {
                 );
             }
         }
+    }
+
+    fn reconcile_browser_policies(&mut self, plan: &Plan, diff: PlanDiff) {
+        let browser_priority = plan.effective_browser_priority();
         let allow_active = !plan.allow_domains.is_empty();
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
         let periodic_policies = (!browser_priority.is_empty() || allow_active)
-            && self.last_policies_check.elapsed() > Duration::from_secs(5);
-        if let Some(p) = &self.policies
-            && (browser_priority_changed
-                || browser_exceptions_changed
-                || allow_changed
-                || allowed_priority_changed
-                || self.policies_dirty
+            && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
+        if let Some(p) = &self.policies.policies
+            && (diff.browser_priority_changed
+                || diff.browser_exceptions_changed
+                || diff.allow_changed
+                || diff.allowed_priority_changed
+                || self.policies.policies_dirty
                 || periodic_policies)
         {
-            self.last_policies_check = Instant::now();
+            self.policies.last_policies_check = Instant::now();
             match p.apply(browser_priority, allowed_arg, &plan.browser_exceptions) {
                 Ok(()) => {
-                    self.policies_dirty = false;
-                    self.last_browser_priority = Some(browser_priority.to_vec());
-                    self.last_browser_exceptions = Some(plan.browser_exceptions.clone());
-                    self.last_allowed_priority = Some(plan.allowed_priority.clone());
+                    self.policies.policies_dirty = false;
+                    self.policies.last_browser_priority = Some(browser_priority.to_vec());
+                    self.policies.last_browser_exceptions = Some(plan.browser_exceptions.clone());
+                    self.policies.last_allowed_priority = Some(plan.allowed_priority.clone());
                 }
                 Err(e) => {
-                    self.policies_dirty = true;
+                    self.policies.policies_dirty = true;
                     eprintln!("deepwork: cannot update browser policies: {e}");
                 }
             }
         }
-        if let Some((ips, since, done)) = &mut self.cutting
+    }
+
+    fn cut_due_connections(&mut self) {
+        if let Some((ips, since, done)) = &mut self.dns_cut.cutting
             && since.elapsed() >= Duration::from_secs(CUT_AT[*done])
         {
             let ips: Vec<IpAddr> = ips.iter().copied().collect();
             self.platform.system.cut_connections(&ips);
             *done += 1;
             if *done == CUT_AT.len() {
-                self.cutting = None;
+                self.dns_cut.cutting = None;
             }
         }
+    }
+
+    fn apply_platform_guards(&mut self, plan: &Plan) -> ApplyOutcome {
         let site_blocks = if let Some(net) = self.platform.net.as_mut() {
             net.apply(NetWant {
                 doh: plan.block_doh,
@@ -412,25 +595,6 @@ impl Enforcer {
         }
     }
 
-    fn drain_resolver(&mut self, out: &mut Vec<IpAddr>) -> bool {
-        let mut finished = false;
-        while let Ok(msg) = self.resolver.try_recv() {
-            match msg {
-                ResolveMsg::Ips { generation, ips }
-                    if Some(generation) == self.active_resolve_gen =>
-                {
-                    out.extend(ips);
-                }
-                ResolveMsg::Done { generation } if Some(generation) == self.active_resolve_gen => {
-                    self.active_resolve_gen = None;
-                    finished = true;
-                }
-                ResolveMsg::Ips { .. } | ResolveMsg::Done { .. } => {}
-            }
-        }
-        finished
-    }
-
     pub fn net_status(&self) -> NetStatus {
         self.platform
             .net
@@ -459,66 +623,19 @@ impl Enforcer {
         }
     }
 
-    /// Returns whether the file was rewritten. A file that can't be read is
-    /// left alone, and one that isn't UTF-8 keeps its bytes.
-    fn sync_hosts(&mut self, force: bool) -> std::io::Result<bool> {
-        let Some(path) = &self.hosts_path else {
-            return Ok(false);
-        };
-        if !force
-            && let Some(prev) = self.last_hosts_stat
-            && HostsStat::of(path) == Some(prev)
-        {
-            return Ok(false);
-        }
-        self.last_hosts_stat = None;
-        let current = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        let section = self.cached_section.as_deref().unwrap_or(&[]);
-        // Nothing of ours to add or take out: don't touch the file at all.
-        if section.is_empty() && !hosts::has_section_bytes(&current) {
-            self.last_hosts_stat = HostsStat::of(path);
-            return Ok(false);
-        }
-        let wanted = hosts::apply_section_bytes(&current, section);
-        if wanted == current {
-            self.last_hosts_stat = HostsStat::of(path);
-            return Ok(false);
-        }
-        crate::write_atomic(path, &wanted, 0o644)?;
-        self.last_hosts_stat = HostsStat::of(path);
-        Ok(true)
-    }
-
     /// Undo everything (service uninstall).
     pub fn cleanup(&mut self) -> std::io::Result<()> {
-        self.resolver.cancel();
-        self.active_resolve_gen = None;
-        self.deferred_hosts = None;
-        self.cutting = None;
+        self.dns_cut.cancel();
         self.last_lock = None;
         self.last_lock_error = None;
         if let Some(admin) = self.platform.admin.as_mut() {
             admin.release();
         }
-        self.cached_section = None;
-        self.last_hosts_stat = None;
-        self.sync_hosts(true)?;
-        self.last_hosts_stat = None;
+        self.hosts.cleanup()?;
         if let Some(net) = self.platform.net.as_mut() {
             net.cleanup();
         }
-        match &self.policies {
-            Some(p) => {
-                p.cleanup()?;
-                self.policies_dirty = false;
-                Ok(())
-            }
-            None => Ok(()),
-        }
+        self.policies.cleanup()
     }
 }
 

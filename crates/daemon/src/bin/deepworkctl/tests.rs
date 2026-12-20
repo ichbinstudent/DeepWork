@@ -801,3 +801,323 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
         assert_eq!(run(client, &["delete", "Social"]), Err(CliExit::silent(1)));
     });
 }
+
+#[test]
+fn break_arguments_and_usage_text() {
+    assert_eq!(parse_break(&["Social", "5"]), Ok(("Social", 5)));
+    assert_eq!(parse_break(&["b1", "30"]), Ok(("b1", 30)));
+    assert!(parse_break(&[]).is_err());
+    assert!(parse_break(&["Social"]).is_err());
+    assert!(parse_break(&["Social", "5", "extra"]).is_err());
+    assert!(parse_break(&["Social", "0"]).is_err());
+    assert!(parse_break(&["Social", "-5"]).is_err());
+    assert!(parse_break(&["Social", "abc"]).is_err());
+
+    assert!(USAGE.contains("break <block> <min>"));
+    assert!(USAGE.contains("end-break <block>"));
+}
+
+#[test]
+fn break_and_end_break_feedback_messages() {
+    let now = 1_000.0;
+    let mut before = sample_block("b1", "Social");
+    before.active = true;
+    before.config.allowance_minutes = 15;
+    before.allowance_left = 900.0;
+
+    // Normal break reports granted duration and remaining daily allowance.
+    let mut after = before.clone();
+    after.on_break = true;
+    after.paused = true;
+    after.pause_until = now + 600.0;
+    after.allowance_left = 300.0;
+    assert_eq!(
+        format_break_message(&before, Some(&after), 10, now),
+        "Taking a 10 min break from “Social” (5 min left today)"
+    );
+
+    // Clamped break reports actual granted duration from pause_until, not raw input.
+    let mut clamped = before.clone();
+    clamped.on_break = true;
+    clamped.paused = true;
+    clamped.pause_until = now + 300.0;
+    clamped.allowance_left = 0.0;
+    assert_eq!(
+        format_break_message(&before, Some(&clamped), 15, now),
+        "Taking a 5 min break from “Social” (0 s left today)"
+    );
+
+    // Fallback when refreshed block status is unavailable.
+    assert_eq!(
+        format_break_message(&before, None, 5, now),
+        "Taking a 5 min break from “Social”"
+    );
+
+    // End-break feedback includes refunded remaining allowance.
+    let mut resumed = before.clone();
+    resumed.allowance_left = 720.0;
+    assert_eq!(
+        format_end_break_message(&after, Some(&resumed)),
+        "Ended break for “Social” (12 min left today)"
+    );
+    assert_eq!(
+        format_end_break_message(&after, None),
+        "Ended break for “Social”"
+    );
+}
+
+#[test]
+fn status_formatting_break_allowance_and_cooldown() {
+    let now = 1_000.0;
+
+    // Block without break allowance stays unchanged.
+    let mut no_allowance = sample_block("b0", "Plain");
+    no_allowance.active = true;
+    no_allowance.window_end = Some(now + 1800.0);
+    let line = format_status_line(&no_allowance, now);
+    assert!(!line.contains("break"), "got: {line}");
+
+    // Active allowance shows remaining daily break allowance.
+    let mut with_allowance = sample_block("b1", "Social");
+    with_allowance.active = true;
+    with_allowance.window_end = Some(now + 1800.0);
+    with_allowance.config.allowance_minutes = 30;
+    with_allowance.allowance_left = 900.0;
+    let line = format_status_line(&with_allowance, now);
+    assert!(line.contains("(break: 15 min left)"), "got: {line}");
+
+    // Exhausted allowance (0s or below 60s minimum charge) reports none left.
+    with_allowance.allowance_left = 0.0;
+    let line = format_status_line(&with_allowance, now);
+    assert!(line.contains("(break: none left)"), "got: {line}");
+
+    with_allowance.allowance_left = 30.0;
+    let line = format_status_line(&with_allowance, now);
+    assert!(line.contains("(break: none left)"), "got: {line}");
+
+    // Active break cooldown takes precedence over remaining allowance.
+    with_allowance.allowance_left = 600.0;
+    with_allowance.break_cooldown_until = now + 240.0;
+    let line = format_status_line(&with_allowance, now);
+    assert!(line.contains("(break cooldown: 4 min left)"), "got: {line}");
+    assert!(!line.contains("(break: 10 min left)"), "got: {line}");
+
+    // Currently paused block does not append allowance or break cooldown.
+    with_allowance.on_break = true;
+    with_allowance.paused = true;
+    with_allowance.pause_until = now + 300.0;
+    let line = format_status_line(&with_allowance, now);
+    assert!(line.contains("on break, 5 min left"), "got: {line}");
+    assert!(!line.contains("break cooldown"), "got: {line}");
+    assert!(!line.contains("(break:"), "got: {line}");
+}
+
+#[test]
+fn run_dispatches_break_and_end_break_argument_errors() {
+    let client = Client::new("/nonexistent/deepworkctl-unit-test.sock");
+
+    assert_eq!(run(&client, &["end-break"]), Err(CliExit::silent(2)));
+    assert_eq!(
+        run(&client, &["end-break", "Social", "extra"]),
+        Err(CliExit::silent(2))
+    );
+
+    for (argv, expected_substr) in [
+        (&["break"][..], "usage: deepworkctl break"),
+        (&["break", "Social"][..], "usage: deepworkctl break"),
+        (&["break", "Social", "0"][..], "positive number"),
+        (&["break", "Social", "abc"][..], "positive number"),
+    ] {
+        let err = run(&client, argv).unwrap_err();
+        assert_eq!(err.code, 1, "expected exit 1 for {argv:?}");
+        let msg = err.message.expect("expected error message");
+        assert!(
+            msg.contains(expected_substr),
+            "expected {expected_substr:?} in {msg:?} for {argv:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_break_and_end_break_in_process() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    struct MockState {
+        block: BlockStatus,
+        take_break_err: Option<(Option<ErrorCode>, String)>,
+        end_break_called: bool,
+    }
+
+    fn with_mock_break_daemon(initial: MockState, f: impl FnOnce(&Client, &Arc<Mutex<MockState>>)) {
+        let sock_path = std::env::temp_dir().join(format!(
+            "deepworkctl-break-unit-{}-{:?}-{}.sock",
+            std::process::id(),
+            thread::current().id(),
+            now().to_bits(),
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking on listener");
+
+        let state = Arc::new(Mutex::new(initial));
+        let state_bg = state.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            let req: Request = serde_json::from_str(&line).unwrap();
+                            let resp = {
+                                let mut st = state_bg.lock().unwrap();
+                                match req {
+                                    Request::Status { .. } => Response::ok(Status {
+                                        version: "test".into(),
+                                        now: 1_000.0,
+                                        blocks: vec![st.block.clone()],
+                                        ..Default::default()
+                                    }),
+                                    Request::TakeBreak { minutes, .. } => {
+                                        if let Some((code, ref msg)) = st.take_break_err {
+                                            Response::refusal(code, msg.clone())
+                                        } else {
+                                            let grant = (minutes as f64 * 60.0)
+                                                .min(st.block.allowance_left);
+                                            st.block.on_break = true;
+                                            st.block.paused = true;
+                                            st.block.pause_until = 1_000.0 + grant;
+                                            st.block.allowance_left -= grant;
+                                            Response::ok(())
+                                        }
+                                    }
+                                    Request::EndBreak { .. } => {
+                                        st.end_break_called = true;
+                                        st.block.on_break = false;
+                                        st.block.paused = false;
+                                        st.block.pause_until = 0.0;
+                                        Response::ok(())
+                                    }
+                                    _ => Response::err("unexpected request"),
+                                }
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                            line.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = Client::new(sock_path.to_string_lossy().into_owned());
+        f(&client, &state);
+        drop(client);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    // 1. Successful break followed by end-break.
+    let mut blk = sample_block("blk-1", "Social");
+    blk.active = true;
+    blk.config.allowance_minutes = 15;
+    blk.allowance_left = 600.0;
+    with_mock_break_daemon(
+        MockState {
+            block: blk.clone(),
+            take_break_err: None,
+            end_break_called: false,
+        },
+        |client, state| {
+            // Requesting 15 min when only 10 min left succeeds (clamped on daemon).
+            assert_eq!(run(client, &["break", "Social", "15"]), Ok(()));
+            assert!(state.lock().unwrap().block.paused);
+
+            // Ending the active manual break succeeds.
+            assert_eq!(run(client, &["end-break", "Social"]), Ok(()));
+            assert!(state.lock().unwrap().end_break_called);
+            assert!(!state.lock().unwrap().block.paused);
+        },
+    );
+
+    // 2. end-break when not paused fails cleanly without calling EndBreak.
+    with_mock_break_daemon(
+        MockState {
+            block: blk.clone(),
+            take_break_err: None,
+            end_break_called: false,
+        },
+        |client, state| {
+            let err = run(client, &["end-break", "Social"]).unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(
+                err.message.unwrap().contains("not on a manual break"),
+                "expected clear non-paused message"
+            );
+            assert!(!state.lock().unwrap().end_break_called);
+        },
+    );
+
+    // 3. Daemon refusal (e.g. break cooldown or inactive block) exits with code 1.
+    with_mock_break_daemon(
+        MockState {
+            block: blk.clone(),
+            take_break_err: Some((
+                Some(ErrorCode::Locked),
+                "Wait 4 minutes before taking another break.".into(),
+            )),
+            end_break_called: false,
+        },
+        |client, _| {
+            let err = run(client, &["break", "Social", "5"]).unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(
+                err.message
+                    .unwrap()
+                    .contains("Wait 4 minutes before taking another break.")
+            );
+        },
+    );
+
+    // 4. Exit cooldown refusal exits with silent code 1 (message printed by report_cooldown).
+    let mut exit_cd_blk = blk;
+    exit_cd_blk.exit_cooldown_until = now() + 300.0;
+    with_mock_break_daemon(
+        MockState {
+            block: exit_cd_blk,
+            take_break_err: Some((
+                Some(ErrorCode::Cooldown),
+                "Taking a break from “Social” requires a 60-second cooldown.".into(),
+            )),
+            end_break_called: false,
+        },
+        |client, _| {
+            assert_eq!(
+                run(client, &["break", "Social", "5"]),
+                Err(CliExit::silent(1))
+            );
+        },
+    );
+}

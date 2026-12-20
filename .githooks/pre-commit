@@ -48,28 +48,31 @@ $staged_ps1
 EOF
 
     if command -v pwsh >/dev/null 2>&1; then
-        tmp_ps1=$(mktemp)
-        trap 'rm -f "$tmp_ps1"' EXIT HUP INT TERM
+        tmp_ps1_dir=$(mktemp -d)
+        trap 'rm -rf "$tmp_ps1_dir"' EXIT HUP INT TERM
+        tmp_ps1="$tmp_ps1_dir/staged.ps1"
+        tmp_ps1_check="$tmp_ps1_dir/check.ps1"
+        cat <<'PS1EOF' > "$tmp_ps1_check"
+param($Path, $DisplayName)
+$errors = $null
+[System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors) | Out-Null
+if ($errors -and $errors.Count -gt 0) {
+    foreach ($e in $errors) {
+        [Console]::Error.WriteLine("${DisplayName}:$($e.Extent.StartLineNumber): $($e.Message)")
+    }
+    exit 1
+}
+PS1EOF
         while IFS= read -r file; do
             [ -n "$file" ] || continue
             git show ":$file" > "$tmp_ps1"
-            if ! pwsh -NoProfile -Command '
-                param($Path, $DisplayName)
-                $errors = $null
-                [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors) | Out-Null
-                if ($errors -and $errors.Count -gt 0) {
-                    foreach ($e in $errors) {
-                        [Console]::Error.WriteLine("${DisplayName}:$($e.Extent.StartLineNumber): $($e.Message)")
-                    }
-                    exit 1
-                }
-            ' -- "$tmp_ps1" "$file"; then
+            if ! pwsh -NoProfile -File "$tmp_ps1_check" "$tmp_ps1" "$file"; then
                 ps1_bad=1
             fi
         done <<EOF
 $staged_ps1
 EOF
-        rm -f "$tmp_ps1"
+        rm -rf "$tmp_ps1_dir"
         trap - EXIT HUP INT TERM
     else
         echo "pre-commit: warning: 'pwsh' not installed; skipping PowerShell AST syntax check for staged .github/scripts/*.ps1 files (ASCII check still ran)." >&2
@@ -116,5 +119,92 @@ if [ -n "$staged_deps" ]; then
         fi
     else
         echo "pre-commit: warning: 'cargo-deny' not installed; skipping 'cargo deny check advisories licenses sources bans'." >&2
+    fi
+fi
+
+# 6. Shell script linting when repository shell scripts or this hook are staged
+staged_sh=$(git diff --cached --name-only --diff-filter=ACMR -- .githooks/pre-commit install.sh uninstall.sh '.github/scripts/*.sh' 'packaging/arch/*.sh' 'packaging/linux/*.sh')
+if [ -n "$staged_sh" ]; then
+    if command -v shellcheck >/dev/null 2>&1; then
+        tmp_sh=$(mktemp -d)
+        trap 'rm -rf "$tmp_sh"' EXIT HUP INT TERM
+        sh_bad=0
+        while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            parent_dir=$(dirname "$file")
+            mkdir -p "$tmp_sh/$parent_dir"
+            git show ":$file" > "$tmp_sh/$file"
+            if ! (cd "$tmp_sh" && shellcheck "$file"); then
+                sh_bad=1
+            fi
+        done <<EOF
+$staged_sh
+EOF
+        rm -rf "$tmp_sh"
+        trap - EXIT HUP INT TERM
+        if [ "$sh_bad" -ne 0 ]; then
+            echo "pre-commit: shellcheck failed. Fix the warnings and rerun 'shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh'." >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: 'shellcheck' not installed; skipping shell script linting for staged shell scripts." >&2
+    fi
+fi
+
+# 7. GitHub Actions workflow linting when .github/workflows/*.yml files are staged
+staged_workflows=$(git diff --cached --name-only --diff-filter=ACMR -- '.github/workflows/*.yml')
+if [ -n "$staged_workflows" ]; then
+    if command -v actionlint >/dev/null 2>&1; then
+        tmp_wf=$(mktemp -d)
+        trap 'rm -rf "$tmp_wf"' EXIT HUP INT TERM
+        wf_bad=0
+        while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            parent_dir=$(dirname "$file")
+            mkdir -p "$tmp_wf/$parent_dir"
+            git show ":$file" > "$tmp_wf/$file"
+            if ! (cd "$tmp_wf" && actionlint "$file"); then
+                wf_bad=1
+            fi
+        done <<EOF
+$staged_workflows
+EOF
+        rm -rf "$tmp_wf"
+        trap - EXIT HUP INT TERM
+        if [ "$wf_bad" -ne 0 ]; then
+            echo "pre-commit: actionlint failed. Fix the workflow errors and rerun 'actionlint .github/workflows/*.yml'." >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: 'actionlint' not installed; skipping workflow linting for staged .github/workflows/*.yml files." >&2
+    fi
+fi
+
+# 8. Python syntax check when .github/scripts/*.py files are staged
+staged_py=$(git diff --cached --name-only --diff-filter=ACMR -- '.github/scripts/*.py')
+if [ -n "$staged_py" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        tmp_py=$(mktemp -d)
+        trap 'rm -rf "$tmp_py"' EXIT HUP INT TERM
+        py_bad=0
+        while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            parent_dir=$(dirname "$file")
+            mkdir -p "$tmp_py/$parent_dir"
+            git show ":$file" > "$tmp_py/$file"
+            if ! (cd "$tmp_py" && PYTHONPYCACHEPREFIX="$tmp_py/__pycache__" python3 -m py_compile "$file"); then
+                py_bad=1
+            fi
+        done <<EOF
+$staged_py
+EOF
+        rm -rf "$tmp_py"
+        trap - EXIT HUP INT TERM
+        if [ "$py_bad" -ne 0 ]; then
+            echo "pre-commit: Python syntax check failed. Fix the errors and rerun 'python3 -m py_compile .github/scripts/third_party_notices.py'." >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: 'python3' not installed; skipping Python syntax check for staged .github/scripts/*.py files." >&2
     fi
 fi
