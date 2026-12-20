@@ -5,34 +5,37 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gtk::glib;
 use gtk::prelude::*;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
-use windows_sys::Win32::UI::Shell::{
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIIF_INFO,
     NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFY_ICON_INFOTIP_FLAGS, NOTIFY_ICON_MESSAGE,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
     SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_SETTINGCHANGE, WNDCLASSEXW,
-    WS_OVERLAPPED,
+    TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_SETTINGCHANGE,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
+use windows::core::PCWSTR;
 
 use super::wide;
 use crate::platform::tray_menu::{ICONS, Item, Look, compute, render};
@@ -60,7 +63,7 @@ pub fn notify(title: &str, body: &str, urgency: NotificationUrgency) -> bool {
         .is_some_and(|t| t.show_notification(title, body, urgency))
 }
 
-fn info_flags(urgency: NotificationUrgency) -> u32 {
+fn info_flags(urgency: NotificationUrgency) -> NOTIFY_ICON_INFOTIP_FLAGS {
     match urgency {
         NotificationUrgency::Info => NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
         NotificationUrgency::Warning => NIIF_WARNING,
@@ -96,41 +99,41 @@ impl Tray {
         let class = wide(CLASS);
         // SAFETY: plain Win32 calls with valid, NUL-terminated strings.
         let hwnd = unsafe {
-            let instance = GetModuleHandleW(null());
+            let instance: HINSTANCE = GetModuleHandleW(PCWSTR::null())
+                .map(Into::into)
+                .unwrap_or_default();
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
-                lpszClassName: class.as_ptr(),
-                ..std::mem::zeroed()
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
             };
             if RegisterClassExW(&wc) == 0 {
                 return Err(fail("cannot register the tray window class"));
             }
             TASKBAR_CREATED.store(
-                RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())),
                 Ordering::Relaxed,
             );
             // A top-level window (never shown): message-only windows don't
             // get TaskbarCreated.
             CreateWindowExW(
-                0,
-                class.as_ptr(),
-                wide("DeepWork").as_ptr(),
+                WINDOW_EX_STYLE::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(wide("DeepWork").as_ptr()),
                 WS_OVERLAPPED,
                 0,
                 0,
                 0,
                 0,
-                null_mut(),
-                null_mut(),
-                instance,
-                null(),
+                None,
+                None,
+                Some(instance),
+                None,
             )
+            .map_err(|_| fail("cannot create the tray window"))?
         };
-        if hwnd.is_null() {
-            return Err(fail("cannot create the tray window"));
-        }
         let tray = Rc::new(Tray {
             hwnd,
             look: RefCell::new(Look {
@@ -189,7 +192,7 @@ impl Tray {
                 .borrow()
                 .get(look.icon)
                 .copied()
-                .unwrap_or(null_mut()),
+                .unwrap_or_default(),
             ..Default::default()
         };
         let tip: Vec<u16> = tip.encode_utf16().take(data.szTip.len() - 1).collect();
@@ -211,13 +214,13 @@ impl Tray {
         copy(&mut data.szInfoTitle, title);
         copy(&mut data.szInfo, if body.is_empty() { " " } else { body });
         // SAFETY: a fully initialised NOTIFYICONDATAW.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
     }
 
-    fn notify(&self, message: u32) -> bool {
+    fn notify(&self, message: NOTIFY_ICON_MESSAGE) -> bool {
         let data = self.data();
         // SAFETY: a fully initialised NOTIFYICONDATAW.
-        unsafe { Shell_NotifyIconW(message, &data) != 0 }
+        unsafe { Shell_NotifyIconW(message, &data).as_bool() }
     }
 
     fn add(&self) {
@@ -233,7 +236,7 @@ impl Tray {
         let mut data = self.data();
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         // SAFETY: as above.
-        unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
+        let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
         self.added.set(true);
         if !self.registered.replace(true) {
             eprintln!("deepwork: tray icon added");
@@ -247,9 +250,9 @@ impl Tray {
         }
         // SAFETY: our own window and icons.
         unsafe {
-            DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(self.hwnd);
             for (_, icon) in self.icons.borrow_mut().drain() {
-                DestroyIcon(icon);
+                let _ = DestroyIcon(icon);
             }
         }
     }
@@ -265,7 +268,7 @@ impl Tray {
                 && let Some(old) = icons.insert(name, icon)
             {
                 // SAFETY: an icon we made and no longer use.
-                unsafe { DestroyIcon(old) };
+                let _ = unsafe { DestroyIcon(old) };
             }
         }
     }
@@ -281,23 +284,25 @@ impl Tray {
         let mut actions = vec![];
         // SAFETY: menus we create and destroy here; our own window.
         let chosen = unsafe {
-            let menu = CreatePopupMenu();
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
             append(menu, &items, &mut actions);
             let mut at = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut at);
+            let _ = GetCursorPos(&mut at);
             // Without this the menu doesn't close when clicking elsewhere.
-            SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(self.hwnd);
             let chosen = TrackPopupMenuEx(
                 menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
                 at.x,
                 at.y,
                 self.hwnd,
-                null(),
+                None,
             );
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            chosen
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            chosen.0
         };
         if let Some(action) = usize::try_from(chosen)
             .ok()
@@ -311,7 +316,7 @@ impl Tray {
     fn handle(self: &Rc<Self>, msg: u32, lparam: LPARAM) -> bool {
         match msg {
             CALLBACK => {
-                match (lparam as u32) & 0xffff {
+                match (lparam.0 as u32) & 0xffff {
                     e if e == NIN_SELECT
                         || e == NIN_SELECT | NINF_KEY
                         || e == NIN_BALLOONUSERCLICK =>
@@ -355,7 +360,7 @@ unsafe extern "system" fn window_proc(
         && tray.hwnd == hwnd
         && tray.handle(msg, lparam)
     {
-        return 0;
+        return LRESULT(0);
     }
     // SAFETY: the arguments as the system passed them.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -372,11 +377,12 @@ unsafe fn append(menu: HMENU, items: &[Item], actions: &mut Vec<Action>) {
         // SAFETY: valid menu handles and labels.
         unsafe {
             if item.separator {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             } else if !item.children.is_empty() {
-                let sub = CreatePopupMenu();
-                append(sub, &item.children, actions);
-                AppendMenuW(menu, MF_POPUP, sub as usize, label.as_ptr());
+                if let Ok(sub) = CreatePopupMenu() {
+                    append(sub, &item.children, actions);
+                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
+                }
             } else {
                 let mut flags = MF_STRING;
                 if !item.enabled || item.action.is_none() {
@@ -392,7 +398,7 @@ unsafe fn append(menu: HMENU, items: &[Item], actions: &mut Vec<Action>) {
                     }
                     None => 0,
                 };
-                AppendMenuW(menu, flags, id, label.as_ptr());
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr()));
             }
         }
     }
@@ -408,14 +414,14 @@ fn light_taskbar() -> bool {
     let ok = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            key.as_ptr(),
-            value.as_ptr(),
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
             RRF_RT_REG_DWORD,
-            null_mut(),
-            (&raw mut data).cast(),
-            &mut size,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&mut size),
         )
-    } == 0;
+    } == ERROR_SUCCESS;
     ok && data == 1
 }
 
@@ -434,7 +440,7 @@ fn hicon(pb: &gtk::gdk_pixbuf::Pixbuf) -> Option<HICON> {
             biHeight: -h, // top-down
             biPlanes: 1,
             biBitCount: 32,
-            biCompression: BI_RGB,
+            biCompression: BI_RGB.0,
             ..Default::default()
         },
         ..Default::default()
@@ -446,8 +452,11 @@ fn hicon(pb: &gtk::gdk_pixbuf::Pixbuf) -> Option<HICON> {
     // once the icon has copied them.
     unsafe {
         let mut bits = null_mut();
-        let color = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if color.is_null() || bits.is_null() {
+        let Ok(color) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(color.into());
             return None;
         }
         let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
@@ -463,17 +472,17 @@ fn hicon(pb: &gtk::gdk_pixbuf::Pixbuf) -> Option<HICON> {
                 ]);
             }
         }
-        let mask = CreateBitmap(w, h, 1, 1, mask_bits.as_ptr().cast());
+        let mask = CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr().cast()));
         let icon = CreateIconIndirect(&ICONINFO {
-            fIcon: 1,
+            fIcon: true.into(),
             xHotspot: 0,
             yHotspot: 0,
             hbmMask: mask,
             hbmColor: color,
         });
-        DeleteObject(color);
-        DeleteObject(mask);
-        (!icon.is_null()).then_some(icon)
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon.ok()
     }
 }
 
@@ -490,12 +499,12 @@ mod tests {
         assert_eq!(info_flags(NotificationUrgency::Warning), NIIF_WARNING);
         assert_eq!(
             info_flags(NotificationUrgency::Warning) & NIIF_RESPECT_QUIET_TIME,
-            0
+            NOTIFY_ICON_INFOTIP_FLAGS(0)
         );
         assert_eq!(info_flags(NotificationUrgency::Error), NIIF_ERROR);
         assert_eq!(
             info_flags(NotificationUrgency::Error) & NIIF_RESPECT_QUIET_TIME,
-            0
+            NOTIFY_ICON_INFOTIP_FLAGS(0)
         );
     }
 }
