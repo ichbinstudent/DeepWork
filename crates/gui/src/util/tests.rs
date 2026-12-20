@@ -144,6 +144,50 @@ fn form_error_lifecycle_and_delegates() {
     });
 }
 
+#[test]
+fn form_status_lifecycle_and_dismiss() {
+    run_on_gtk_thread(|| {
+        let status = FormStatus::new();
+        assert!(!status.widget().is_visible());
+        assert!(status.widget().has_css_class("form-status"));
+
+        status.set("Imported 3 websites, skipped 1 line. Save to apply.");
+        assert!(status.widget().is_visible());
+        assert!(status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
+
+        let icon = status
+            .widget()
+            .first_child()
+            .and_then(|w| w.downcast::<gtk::Image>().ok())
+            .expect("status container starts with dialog-information-symbolic image");
+        assert_eq!(
+            icon.icon_name().as_deref(),
+            Some("dialog-information-symbolic")
+        );
+        assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
+
+        let label = icon
+            .next_sibling()
+            .and_then(|w| w.downcast::<gtk::Label>().ok())
+            .expect("status label follows icon");
+        assert_eq!(
+            label.label(),
+            "Imported 3 websites, skipped 1 line. Save to apply."
+        );
+
+        let dismiss = label
+            .next_sibling()
+            .and_then(|w| w.downcast::<gtk::Button>().ok())
+            .expect("dismiss button follows status label");
+        assert_eq!(dismiss.tooltip_text().as_deref(), Some("Dismiss"));
+
+        dismiss.emit_clicked();
+        assert!(!status.widget().is_visible());
+        assert_eq!(label.label(), "");
+        assert!(!status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
+    });
+}
+
 fn pump_events() {
     let ctx = gtk::glib::MainContext::default();
     while ctx.iteration(false) {}
