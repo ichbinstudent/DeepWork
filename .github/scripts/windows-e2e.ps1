@@ -177,7 +177,7 @@ Check ((Blocklist) -contains 'example.com') 'Chrome blocklist has example.com'
 Check ((Get-ItemProperty $chrome).DnsOverHttpsMode -eq 'off') "Chrome's secure DNS is off"
 Check ((Get-Acl $data).Owner -match 'Administrators|S-1-5-32-544') 'data folder belongs to administrators'
 Check ((Get-Content "$data\deepwork.log" -Raw) -match 'service started') 'the service writes a readable log'
-Check ((Get-Content "$data\state\state.json" -Raw) -match 'example.com') 'administrators can read the state'
+Check ((Get-Content "$data\state\config.json" -Raw) -match 'example.com') 'administrators can read the state'
 
 # Apps: closed while a block is on, asked to close first if they were open
 # for a while, and other programs left alone.
@@ -380,7 +380,11 @@ function Stop-DeepWork {
     $false
 }
 Check (Stop-DeepWork) 'the service stops'
-Remove-Item "$data\state\state.json"
+Remove-Item "$data\state\config.json"
+Remove-Item "$data\state\runtime.json"
+Remove-Item "$data\state\config.json.bak" -ErrorAction SilentlyContinue
+Remove-Item "$data\state\runtime.json.bak" -ErrorAction SilentlyContinue
+Remove-Item "$data\state\state.json" -ErrorAction SilentlyContinue
 Remove-Item "$data\state\state.json.bak" -ErrorAction SilentlyContinue
 Start-Service DeepWork
 Check (ServiceUp) 'the service runs without the lock'

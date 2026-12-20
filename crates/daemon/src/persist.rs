@@ -1,6 +1,11 @@
-//! Loading and saving the state file (`state.json`): blocks, locks, schedules,
-//! statistics and settings.
+//! Loading and saving persisted daemon state:
+//! - Cold block catalog (`config.json` + `config.json.bak`): block definitions,
+//!   settings, `lock_order`, and `next_lock_order`.
+//! - Hot runtime and statistics (`runtime.json` + `runtime.json.bak`): per-block
+//!   runtime timers, freeze/hardcore timers, password guess backoff, and stats.
+//! - Legacy single-file (`state.json` + `state.json.bak`) fallback on load.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,14 +14,73 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::state::{Daemon, Persisted, STATE_FORMAT};
+use deepwork_core::model::{Block, BlockConfig, BlockRuntime, Settings, arc_serde};
+use deepwork_core::protocol::Stats;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::state::{Daemon, Persisted, PersistedZone, STATE_FORMAT};
 
 /// Minimum interval between periodic saves when only `stats_dirty` is set.
 const STATS_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Bounded capacity for snapshots queued to the background persistence thread.
 const SAVE_CHANNEL_BOUND: usize = 64;
 
-/// The rolling backup copy of the last committed state.
+/// Cold block catalog entry stored in `config.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct BlockDef {
+    pub id: String,
+    #[serde(with = "arc_serde")]
+    pub config: Arc<BlockConfig>,
+    pub password_hash: String,
+}
+
+/// Cold catalog persisted in `config.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PersistedConfig {
+    pub format: u32,
+    pub blocks: Vec<BlockDef>,
+    pub settings: Settings,
+    #[serde(with = "arc_serde")]
+    pub lock_order: Arc<BTreeMap<String, u64>>,
+    pub next_lock_order: u64,
+}
+
+/// Hot runtime state and statistics persisted in `runtime.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PersistedRuntime {
+    pub format: u32,
+    pub blocks: BTreeMap<String, BlockRuntime>,
+    pub frozen_until: f64,
+    pub stats: Stats,
+    pub hardcore_since: f64,
+    pub hardcore_last: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wall: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mono: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_zone: Option<PersistedZone>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guesses: BTreeMap<String, (u32, f64)>,
+}
+
+/// Path to the cold catalog file (`config.json`) alongside `state_file`.
+pub(crate) fn config_path(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("config.json")
+}
+
+/// Path to the hot runtime/stats file (`runtime.json`) alongside `state_file`.
+pub(crate) fn runtime_path(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("runtime.json")
+}
+
+/// The rolling backup copy of the last committed file.
 fn backup(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
@@ -29,32 +93,25 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// Load the state. A missing primary file falls back to `state.json.bak`;
-/// only when both files are absent is the installation treated as fresh.
-/// A corrupt primary file is kept as `state.json.corrupt` and the backup is
-/// used instead, so blocks and locks aren't lost. State from a newer release
-/// is refused rather than overwritten.
-pub fn load(path: &Path) -> Result<Persisted, String> {
-    load_inner(path, false)
+enum LoadOutcome<T> {
+    Loaded(T),
+    Absent,
+    CorruptNoBackup,
 }
 
-/// Load the state for `--cleanup` lock enforcement. Unlike [`load`], a corrupt
-/// `state.json` (or corrupt backup when `state.json` is missing) without a
-/// usable backup returns an error rather than falling back to an empty state,
-/// and no files are written.
-pub fn load_for_cleanup(path: &Path) -> Result<Persisted, String> {
-    load_inner(path, true)
-}
-
-fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
+fn load_one_file<T: DeserializeOwned>(
+    path: &Path,
+    strict: bool,
+    format_of: impl Fn(&T) -> u32,
+) -> Result<LoadOutcome<T>, String> {
     let Some(bytes) = read(path)? else {
         let backup_path = backup(path);
         let Some(bak_bytes) = read(&backup_path)? else {
-            return Ok(Persisted::default());
+            return Ok(LoadOutcome::Absent);
         };
-        match serde_json::from_slice::<Persisted>(&bak_bytes) {
+        match serde_json::from_slice::<T>(&bak_bytes) {
             Ok(state) => {
-                let state = check_format(&backup_path, state)?;
+                check_format_version(&backup_path, format_of(&state))?;
                 if !strict {
                     eprintln!(
                         "deepwork: {} is missing; restoring state from {}",
@@ -63,7 +120,7 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                     );
                     keep_copy(path, &bak_bytes);
                 }
-                return Ok(state);
+                return Ok(LoadOutcome::Loaded(state));
             }
             Err(e) => {
                 if strict {
@@ -78,17 +135,17 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                     path.display(),
                     backup_path.display()
                 );
-                return Ok(Persisted::default());
+                return Ok(LoadOutcome::CorruptNoBackup);
             }
         }
     };
-    match serde_json::from_slice::<Persisted>(&bytes) {
+    match serde_json::from_slice::<T>(&bytes) {
         Ok(state) => {
-            let state = check_format(path, state)?;
+            check_format_version(path, format_of(&state))?;
             if !strict {
                 keep_copy(&backup(path), &bytes);
             }
-            Ok(state)
+            Ok(LoadOutcome::Loaded(state))
         }
         Err(e) => {
             eprintln!("deepwork: {} is corrupt ({e})", path.display());
@@ -96,12 +153,12 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                 keep_copy(&path.with_extension("json.corrupt"), &bytes);
             }
             let backup_path = backup(path);
-            if let Some(bytes) = read(&backup_path)?
-                && let Ok(state) = serde_json::from_slice(&bytes)
+            if let Some(bak_bytes) = read(&backup_path)?
+                && let Ok(state) = serde_json::from_slice::<T>(&bak_bytes)
             {
-                let state = check_format(&backup_path, state)?;
+                check_format_version(&backup_path, format_of(&state))?;
                 eprintln!("deepwork: using the backup state instead");
-                return Ok(state);
+                return Ok(LoadOutcome::Loaded(state));
             }
             if strict {
                 return Err(format!(
@@ -110,7 +167,137 @@ fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
                 ));
             }
             eprintln!("deepwork: no usable backup either; starting without blocks");
-            Ok(Persisted::default())
+            Ok(LoadOutcome::CorruptNoBackup)
+        }
+    }
+}
+
+fn split_config_from_legacy(legacy: Persisted) -> PersistedConfig {
+    PersistedConfig {
+        format: legacy.format,
+        blocks: legacy
+            .blocks
+            .into_iter()
+            .map(|b| BlockDef {
+                id: b.id,
+                config: b.config,
+                password_hash: b.password_hash,
+            })
+            .collect(),
+        settings: legacy.settings,
+        lock_order: legacy.lock_order,
+        next_lock_order: legacy.next_lock_order,
+    }
+}
+
+fn split_runtime_from_legacy(legacy: Persisted) -> PersistedRuntime {
+    PersistedRuntime {
+        format: legacy.format,
+        blocks: legacy.blocks.into_iter().map(|b| (b.id, b.rt)).collect(),
+        frozen_until: legacy.frozen_until,
+        stats: legacy.stats,
+        hardcore_since: legacy.hardcore_since,
+        hardcore_last: legacy.hardcore_last,
+        last_wall: legacy.last_wall,
+        last_mono: legacy.last_mono,
+        last_boot_id: legacy.last_boot_id,
+        last_zone: legacy.last_zone,
+        guesses: legacy.guesses,
+    }
+}
+
+fn assemble(cfg: PersistedConfig, mut rt: PersistedRuntime) -> Persisted {
+    let blocks = cfg
+        .blocks
+        .into_iter()
+        .map(|def| {
+            let block_rt = rt.blocks.remove(&def.id).unwrap_or_default();
+            Block {
+                id: def.id,
+                config: def.config,
+                password_hash: def.password_hash,
+                rt: block_rt,
+            }
+        })
+        .collect();
+    Persisted {
+        format: cfg.format.max(rt.format),
+        blocks,
+        frozen_until: rt.frozen_until,
+        stats: rt.stats,
+        settings: cfg.settings,
+        hardcore_since: rt.hardcore_since,
+        hardcore_last: rt.hardcore_last,
+        lock_order: cfg.lock_order,
+        next_lock_order: cfg.next_lock_order,
+        last_wall: rt.last_wall,
+        last_mono: rt.last_mono,
+        last_boot_id: rt.last_boot_id,
+        last_zone: rt.last_zone,
+        guesses: rt.guesses,
+    }
+}
+
+/// Load the state from `config.json` and `runtime.json` (falling back to legacy
+/// `state.json` when split files are absent). A missing primary file falls back
+/// to its `.bak` copy; a corrupt primary file is kept as `.corrupt` and the
+/// backup is used instead. State from a newer release is refused rather than
+/// overwritten.
+pub fn load(path: &Path) -> Result<Persisted, String> {
+    load_inner(path, false)
+}
+
+/// Load the state for `--cleanup` lock enforcement. Unlike [`load`], any corrupt
+/// `config.json`, `runtime.json`, or legacy `state.json` (or corrupt backup when
+/// the primary is missing) without a usable backup returns an error rather than
+/// falling back to an empty state, and no files are written.
+pub fn load_for_cleanup(path: &Path) -> Result<Persisted, String> {
+    load_inner(path, true)
+}
+
+fn load_inner(path: &Path, strict: bool) -> Result<Persisted, String> {
+    let cfg_out = load_one_file::<PersistedConfig>(&config_path(path), strict, |c| c.format)?;
+    let rt_out = load_one_file::<PersistedRuntime>(&runtime_path(path), strict, |r| r.format)?;
+
+    match (cfg_out, rt_out) {
+        (LoadOutcome::Absent, LoadOutcome::Absent) => {
+            match load_one_file::<Persisted>(path, strict, |s| s.format)? {
+                LoadOutcome::Loaded(state) => Ok(state),
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => Ok(Persisted::default()),
+            }
+        }
+        (LoadOutcome::Absent, rt_res) => {
+            let cfg = match load_one_file::<Persisted>(path, strict, |s| s.format)? {
+                LoadOutcome::Loaded(legacy) => split_config_from_legacy(legacy),
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedConfig::default(),
+            };
+            let rt = match rt_res {
+                LoadOutcome::Loaded(rt) => rt,
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedRuntime::default(),
+            };
+            Ok(assemble(cfg, rt))
+        }
+        (cfg_res, LoadOutcome::Absent) => {
+            let rt = match load_one_file::<Persisted>(path, strict, |s| s.format)? {
+                LoadOutcome::Loaded(legacy) => split_runtime_from_legacy(legacy),
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedRuntime::default(),
+            };
+            let cfg = match cfg_res {
+                LoadOutcome::Loaded(cfg) => cfg,
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedConfig::default(),
+            };
+            Ok(assemble(cfg, rt))
+        }
+        (cfg_res, rt_res) => {
+            let cfg = match cfg_res {
+                LoadOutcome::Loaded(cfg) => cfg,
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedConfig::default(),
+            };
+            let rt = match rt_res {
+                LoadOutcome::Loaded(rt) => rt,
+                LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => PersistedRuntime::default(),
+            };
+            Ok(assemble(cfg, rt))
         }
     }
 }
@@ -121,55 +308,132 @@ fn keep_copy(path: &Path, bytes: &[u8]) {
     }
 }
 
-fn check_format(path: &Path, state: Persisted) -> Result<Persisted, String> {
-    if state.format > STATE_FORMAT {
+fn check_format_version(path: &Path, format: u32) -> Result<(), String> {
+    if format > STATE_FORMAT {
         return Err(format!(
             "{} was written by a newer version of DeepWork (state format {}, this version \
              reads up to {STATE_FORMAT}). Install that version again, or move the file away \
              to start over.",
             path.display(),
-            state.format
+            format
         ));
     }
-    Ok(state)
+    Ok(())
 }
 
-fn take_snapshot(
-    daemon: &RwLock<Daemon>,
-    last_save: Instant,
-    force: bool,
-) -> Option<(u64, Persisted)> {
+fn snapshot_config(d: &Daemon) -> PersistedConfig {
+    PersistedConfig {
+        format: d.p.format,
+        blocks: d
+            .p
+            .blocks
+            .iter()
+            .map(|b| BlockDef {
+                id: b.id.clone(),
+                config: Arc::clone(&b.config),
+                password_hash: b.password_hash.clone(),
+            })
+            .collect(),
+        settings: d.p.settings.clone(),
+        lock_order: Arc::clone(&d.p.lock_order),
+        next_lock_order: d.p.next_lock_order,
+    }
+}
+
+fn snapshot_runtime(d: &Daemon) -> PersistedRuntime {
+    PersistedRuntime {
+        format: d.p.format,
+        blocks: d
+            .p
+            .blocks
+            .iter()
+            .map(|b| (b.id.clone(), b.rt.clone()))
+            .collect(),
+        frozen_until: d.p.frozen_until,
+        stats: d.p.stats.clone(),
+        hardcore_since: d.p.hardcore_since,
+        hardcore_last: d.p.hardcore_last,
+        last_wall: d.p.last_wall,
+        last_mono: d.p.last_mono,
+        last_boot_id: d.p.last_boot_id.clone(),
+        last_zone: d.p.last_zone.clone(),
+        guesses: d.p.guesses.clone(),
+    }
+}
+
+struct Snapshot {
+    config: Option<(u64, PersistedConfig)>,
+    runtime: Option<(u64, PersistedRuntime)>,
+    runtime_was_dirty: bool,
+    stats_was_dirty: bool,
+}
+
+impl Snapshot {
+    fn remark_dirty(&self, daemon: &RwLock<Daemon>) {
+        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+        if self.config.is_some() {
+            d.config_dirty = true;
+        }
+        if self.runtime_was_dirty {
+            d.runtime_dirty = true;
+        }
+        if self.stats_was_dirty {
+            d.stats_dirty = true;
+        }
+    }
+}
+
+fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Option<Snapshot> {
     {
         let d = daemon.read().unwrap_or_else(|e| e.into_inner());
-        let due = if force {
-            d.dirty || d.stats_dirty
-        } else {
-            d.dirty || (d.stats_dirty && last_save.elapsed() > STATS_SAVE_INTERVAL)
-        };
-        if !due {
+        let want_config = d.config_dirty;
+        let want_runtime = d.runtime_dirty
+            || (d.stats_dirty && (force || last_save.elapsed() > STATS_SAVE_INTERVAL));
+        if !want_config && !want_runtime {
             return None;
         }
     }
     let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-    let due = if force {
-        d.dirty || d.stats_dirty
-    } else {
-        d.dirty || (d.stats_dirty && last_save.elapsed() > STATS_SAVE_INTERVAL)
-    };
-    if !due {
+    let want_config = d.config_dirty;
+    let want_runtime =
+        d.runtime_dirty || (d.stats_dirty && (force || last_save.elapsed() > STATS_SAVE_INTERVAL));
+    if !want_config && !want_runtime {
         return None;
     }
-    let snapshot = d.p.clone();
-    d.save_seq = d.save_seq.wrapping_add(1);
-    let seq = d.save_seq;
-    // Requests can change state during the write. Leave their dirty flags alone.
-    d.dirty = false;
-    d.stats_dirty = false;
-    Some((seq, snapshot))
+
+    let config = if want_config {
+        let snap = snapshot_config(&d);
+        d.config_save_seq = d.config_save_seq.wrapping_add(1);
+        d.config_dirty = false;
+        Some((d.config_save_seq, snap))
+    } else {
+        None
+    };
+
+    let mut runtime_was_dirty = false;
+    let mut stats_was_dirty = false;
+    let runtime = if want_runtime {
+        let snap = snapshot_runtime(&d);
+        d.runtime_save_seq = d.runtime_save_seq.wrapping_add(1);
+        runtime_was_dirty = d.runtime_dirty;
+        stats_was_dirty = d.stats_dirty;
+        d.runtime_dirty = false;
+        d.stats_dirty = false;
+        Some((d.runtime_save_seq, snap))
+    } else {
+        None
+    };
+
+    Some(Snapshot {
+        config,
+        runtime,
+        runtime_was_dirty,
+        stats_was_dirty,
+    })
 }
 
-fn write_snapshot(path: &Path, snapshot: &Persisted) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(snapshot)?;
+fn write_json_with_backup<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
     crate::write_atomic(path, &bytes, 0o600)?;
     keep_copy(&backup(path), &bytes);
     Ok(())
@@ -181,31 +445,46 @@ pub fn save_if_needed(
     daemon: &RwLock<Daemon>,
     last_save: &mut Instant,
 ) -> io::Result<()> {
-    let Some((_, snapshot)) = take_snapshot(daemon, *last_save, false) else {
+    let Some(snapshot) = take_snapshot(daemon, *last_save, false) else {
         return Ok(());
     };
-    if let Err(e) = write_snapshot(path, &snapshot) {
-        daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
+    let config_file = config_path(path);
+    let runtime_file = runtime_path(path);
+    if let Some((_, ref cfg)) = snapshot.config
+        && let Err(e) = write_json_with_backup(&config_file, cfg)
+    {
+        snapshot.remark_dirty(daemon);
         return Err(e);
     }
-    *last_save = Instant::now();
+    if let Some((_, ref rt)) = snapshot.runtime {
+        if let Err(e) = write_json_with_backup(&runtime_file, rt) {
+            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            if snapshot.runtime_was_dirty {
+                d.runtime_dirty = true;
+            }
+            if snapshot.stats_was_dirty {
+                d.stats_dirty = true;
+            }
+            return Err(e);
+        }
+        *last_save = Instant::now();
+    }
     Ok(())
 }
 
 enum SaveMsg {
-    Async {
-        seq: u64,
-        snapshot: Persisted,
-    },
+    Async(Snapshot),
     Sync {
-        seq: u64,
-        snapshot: Option<Persisted>,
+        target_config_seq: u64,
+        target_runtime_seq: u64,
+        snapshot: Snapshot,
         reply: mpsc::SyncSender<io::Result<()>>,
     },
 }
 
-/// Persistence worker that serializes and atomically writes `Persisted`
-/// snapshots (and refreshes `state.json.bak`) outside the daemon lock.
+/// Persistence worker that serializes and atomically writes `config.json` and
+/// `runtime.json` snapshots (and refreshes their `.bak` copies) outside the
+/// daemon lock.
 ///
 /// Supports both non-blocking periodic saves from the enforcement loop
 /// ([`Saver::save_if_needed`]) and synchronous commits for critical IPC
@@ -214,42 +493,59 @@ pub struct Saver {
     tx: Mutex<Option<mpsc::SyncSender<SaveMsg>>>,
     handle: Mutex<Option<thread::JoinHandle<()>>>,
     last_save: Mutex<Instant>,
-    written_seq: Arc<AtomicU64>,
+    written_config_seq: Arc<AtomicU64>,
+    written_runtime_seq: Arc<AtomicU64>,
 }
 
 impl Saver {
     pub fn new(path: PathBuf, daemon: Arc<RwLock<Daemon>>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<SaveMsg>(SAVE_CHANNEL_BOUND);
-        let written_seq = Arc::new(AtomicU64::new(0));
-        let worker_written = written_seq.clone();
+        let written_config_seq = Arc::new(AtomicU64::new(0));
+        let written_runtime_seq = Arc::new(AtomicU64::new(0));
+        let worker_written_config = written_config_seq.clone();
+        let worker_written_runtime = written_runtime_seq.clone();
+        let config_file = config_path(&path);
+        let runtime_file = runtime_path(&path);
         let handle = thread::Builder::new()
             .name("deepwork-persist".into())
             .spawn(move || {
-                let mut last_written_seq: u64 = 0;
-                let mut last_error: Option<String> = None;
+                let mut last_written_config_seq: u64 = 0;
+                let mut last_written_runtime_seq: u64 = 0;
+                let mut last_config_error: Option<String> = None;
+                let mut last_runtime_error: Option<String> = None;
 
                 while let Ok(first) = rx.recv() {
-                    let mut best: Option<(u64, Persisted)> = None;
-                    let mut waiters: Vec<(u64, mpsc::SyncSender<io::Result<()>>)> = Vec::new();
+                    let mut best_config: Option<(u64, PersistedConfig)> = None;
+                    let mut best_runtime: Option<(u64, PersistedRuntime)> = None;
+                    let mut any_runtime_dirty = false;
+                    let mut any_stats_dirty = false;
+                    let mut waiters: Vec<(u64, u64, mpsc::SyncSender<io::Result<()>>)> = Vec::new();
 
-                    let mut absorb = |msg: SaveMsg| match msg {
-                        SaveMsg::Async { seq, snapshot } => {
-                            if best.as_ref().is_none_or(|(s, _)| seq > *s) {
-                                best = Some((seq, snapshot));
+                    let mut absorb = |msg: SaveMsg| {
+                        let snap = match msg {
+                            SaveMsg::Async(snap) => snap,
+                            SaveMsg::Sync {
+                                target_config_seq,
+                                target_runtime_seq,
+                                snapshot,
+                                reply,
+                            } => {
+                                waiters.push((target_config_seq, target_runtime_seq, reply));
+                                snapshot
                             }
+                        };
+                        if let Some((seq, cfg)) = snap.config
+                            && best_config.as_ref().is_none_or(|(s, _)| seq > *s)
+                        {
+                            best_config = Some((seq, cfg));
                         }
-                        SaveMsg::Sync {
-                            seq,
-                            snapshot,
-                            reply,
-                        } => {
-                            if let Some(snap) = snapshot
-                                && best.as_ref().is_none_or(|(s, _)| seq > *s)
-                            {
-                                best = Some((seq, snap));
-                            }
-                            waiters.push((seq, reply));
+                        if let Some((seq, rt)) = snap.runtime
+                            && best_runtime.as_ref().is_none_or(|(s, _)| seq > *s)
+                        {
+                            best_runtime = Some((seq, rt));
                         }
+                        any_runtime_dirty |= snap.runtime_was_dirty;
+                        any_stats_dirty |= snap.stats_was_dirty;
                     };
 
                     absorb(first);
@@ -257,30 +553,77 @@ impl Saver {
                         absorb(next);
                     }
 
-                    if let Some((seq, snapshot)) = best
-                        && seq > last_written_seq
+                    // Always commit config.json before runtime.json so a mid-save
+                    // crash never leaves active runtime locks pointing to a missing
+                    // block definition.
+                    let mut config_ok = true;
+                    if let Some((seq, cfg)) = best_config
+                        && seq > last_written_config_seq
                     {
-                        match write_snapshot(&path, &snapshot) {
+                        match write_json_with_backup(&config_file, &cfg) {
                             Ok(()) => {
-                                last_written_seq = seq;
-                                last_error = None;
-                                worker_written.store(seq, Ordering::Release);
+                                last_written_config_seq = seq;
+                                last_config_error = None;
+                                worker_written_config.store(seq, Ordering::Release);
                             }
                             Err(e) => {
-                                eprintln!("deepwork: cannot save state: {e}");
-                                daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
-                                last_error = Some(e.to_string());
+                                eprintln!("deepwork: cannot save config state: {e}");
+                                daemon
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .config_dirty = true;
+                                last_config_error = Some(e.to_string());
+                                config_ok = false;
                             }
                         }
                     }
 
-                    for (target_seq, reply) in waiters {
-                        let res = if last_written_seq >= target_seq {
+                    if let Some((seq, rt)) = best_runtime
+                        && seq > last_written_runtime_seq
+                    {
+                        if !config_ok {
+                            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+                            if any_runtime_dirty {
+                                d.runtime_dirty = true;
+                            }
+                            if any_stats_dirty {
+                                d.stats_dirty = true;
+                            }
+                            last_runtime_error = last_config_error.clone();
+                        } else {
+                            match write_json_with_backup(&runtime_file, &rt) {
+                                Ok(()) => {
+                                    last_written_runtime_seq = seq;
+                                    last_runtime_error = None;
+                                    worker_written_runtime.store(seq, Ordering::Release);
+                                }
+                                Err(e) => {
+                                    eprintln!("deepwork: cannot save runtime state: {e}");
+                                    let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+                                    if any_runtime_dirty {
+                                        d.runtime_dirty = true;
+                                    }
+                                    if any_stats_dirty {
+                                        d.stats_dirty = true;
+                                    }
+                                    last_runtime_error = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    for (target_cfg, target_rt, reply) in waiters {
+                        let res = if last_written_config_seq >= target_cfg
+                            && last_written_runtime_seq >= target_rt
+                        {
                             Ok(())
                         } else {
-                            let msg = last_error
-                                .clone()
-                                .unwrap_or_else(|| "state write did not complete".into());
+                            let msg = if last_written_config_seq < target_cfg {
+                                last_config_error.clone()
+                            } else {
+                                last_runtime_error.clone()
+                            }
+                            .unwrap_or_else(|| "state write did not complete".into());
                             Err(io::Error::other(msg))
                         };
                         let _ = reply.send(res);
@@ -292,76 +635,119 @@ impl Saver {
             tx: Mutex::new(Some(tx)),
             handle: Mutex::new(Some(handle)),
             last_save: Mutex::new(Instant::now()),
-            written_seq,
+            written_config_seq,
+            written_runtime_seq,
         }
     }
 
     pub fn save_if_needed(&self, daemon: &RwLock<Daemon>) {
         let last_save = *self.last_save.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((seq, snapshot)) = take_snapshot(daemon, last_save, false) else {
+        let Some(snapshot) = take_snapshot(daemon, last_save, false) else {
             return;
         };
+        let has_runtime = snapshot.runtime.is_some();
         let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let sent = tx.is_some_and(|tx| tx.try_send(SaveMsg::Async { seq, snapshot }).is_ok());
-        if sent {
-            *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        } else {
-            // Channel full (write in progress) or worker stopped: retry on next tick.
-            daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        match tx {
+            Some(tx) => match tx.try_send(SaveMsg::Async(snapshot)) {
+                Ok(()) => {
+                    if has_runtime {
+                        *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                    }
+                }
+                Err(mpsc::TrySendError::Full(SaveMsg::Async(snap)))
+                | Err(mpsc::TrySendError::Disconnected(SaveMsg::Async(snap))) => {
+                    // Channel full (write in progress) or worker stopped: retry on next tick.
+                    snap.remark_dirty(daemon);
+                }
+                Err(_) => {}
+            },
+            None => {
+                snapshot.remark_dirty(daemon);
+            }
         }
     }
 
-    /// Synchronously persist any critical (`dirty`) state changes to disk
-    /// (and wait for any in-flight snapshot that already captured them).
-    /// Serialization and disk I/O happen on the persistence worker outside
-    /// the daemon lock.
+    /// Synchronously persist any critical (`config_dirty` / `runtime_dirty`)
+    /// state changes to disk (and wait for any in-flight snapshot that already
+    /// captured them). Serialization and disk I/O happen on the persistence
+    /// worker outside the daemon lock.
     pub fn save_sync(&self, daemon: &RwLock<Daemon>) -> io::Result<()> {
         {
             let d = daemon.read().unwrap_or_else(|e| e.into_inner());
-            if !d.dirty && self.written_seq.load(Ordering::Acquire) >= d.save_seq {
+            let cfg_done = !d.config_dirty
+                && self.written_config_seq.load(Ordering::Acquire) >= d.config_save_seq;
+            let rt_done = !d.runtime_dirty
+                && self.written_runtime_seq.load(Ordering::Acquire) >= d.runtime_save_seq;
+            if cfg_done && rt_done {
                 return Ok(());
             }
         }
-        let (seq, snapshot) = {
+        let (target_config_seq, target_runtime_seq, snapshot) = {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
-            if d.dirty {
-                let snap = d.p.clone();
-                d.save_seq = d.save_seq.wrapping_add(1);
-                d.dirty = false;
-                d.stats_dirty = false;
-                (d.save_seq, Some(snap))
-            } else if self.written_seq.load(Ordering::Acquire) >= d.save_seq {
-                return Ok(());
+            let config = if d.config_dirty {
+                let snap = snapshot_config(&d);
+                d.config_save_seq = d.config_save_seq.wrapping_add(1);
+                d.config_dirty = false;
+                Some((d.config_save_seq, snap))
             } else {
-                (d.save_seq, None)
+                None
+            };
+            let mut runtime_was_dirty = false;
+            let mut stats_was_dirty = false;
+            let runtime = if d.runtime_dirty {
+                let snap = snapshot_runtime(&d);
+                d.runtime_save_seq = d.runtime_save_seq.wrapping_add(1);
+                runtime_was_dirty = true;
+                stats_was_dirty = d.stats_dirty;
+                d.runtime_dirty = false;
+                d.stats_dirty = false;
+                Some((d.runtime_save_seq, snap))
+            } else {
+                None
+            };
+            let target_cfg = d.config_save_seq;
+            let target_rt = d.runtime_save_seq;
+            if config.is_none()
+                && runtime.is_none()
+                && self.written_config_seq.load(Ordering::Acquire) >= target_cfg
+                && self.written_runtime_seq.load(Ordering::Acquire) >= target_rt
+            {
+                return Ok(());
             }
+            (
+                target_cfg,
+                target_rt,
+                Snapshot {
+                    config,
+                    runtime,
+                    runtime_was_dirty,
+                    stats_was_dirty,
+                },
+            )
         };
 
+        let has_runtime = snapshot.runtime.is_some();
         let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(tx) = tx else {
-            if snapshot.is_some() {
-                daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
-            }
+            snapshot.remark_dirty(daemon);
             return Err(io::Error::other("persistence worker stopped"));
         };
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if tx
-            .send(SaveMsg::Sync {
-                seq,
-                snapshot,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            daemon.write().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        if let Err(mpsc::SendError(SaveMsg::Sync { snapshot, .. })) = tx.send(SaveMsg::Sync {
+            target_config_seq,
+            target_runtime_seq,
+            snapshot,
+            reply: reply_tx,
+        }) {
+            snapshot.remark_dirty(daemon);
             return Err(io::Error::other("persistence worker stopped"));
         }
 
         let res = reply_rx
             .recv()
             .unwrap_or_else(|_| Err(io::Error::other("persistence worker stopped")));
-        if res.is_ok() {
+        if res.is_ok() && has_runtime {
             *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         }
         res
@@ -373,10 +759,12 @@ impl Saver {
         let last_save = *self.last_save.lock().unwrap_or_else(|e| e.into_inner());
         let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = tx
-            && let Some((seq, snapshot)) = take_snapshot(daemon, last_save, true)
-            && tx.send(SaveMsg::Async { seq, snapshot }).is_ok()
+            && let Some(snapshot) = take_snapshot(daemon, last_save, true)
         {
-            *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            let has_runtime = snapshot.runtime.is_some();
+            if tx.send(SaveMsg::Async(snapshot)).is_ok() && has_runtime {
+                *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            }
         }
         if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();

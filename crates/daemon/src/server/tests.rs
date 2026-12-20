@@ -1199,7 +1199,10 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state_path = dir.join("state.json");
-    let backup_path = state_path.with_extension("json.bak");
+    let config_path = crate::persist::config_path(&state_path);
+    let config_backup = config_path.with_extension("json.bak");
+    let runtime_path = crate::persist::runtime_path(&state_path);
+    let runtime_backup = runtime_path.with_extension("json.bak");
 
     let daemon = Arc::new(RwLock::new(Daemon::new(
         crate::state::Persisted::default(),
@@ -1240,8 +1243,8 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
     });
     assert!(created.ok, "{:?}", created.error);
     let id = created.data.as_str().unwrap().to_string();
-    assert!(state_path.exists());
-    assert!(backup_path.exists());
+    assert!(config_path.exists());
+    assert!(config_backup.exists());
     assert_eq!(crate::persist::load(&state_path).unwrap().blocks.len(), 1);
 
     // StartBlock commits immediately before reply.
@@ -1252,6 +1255,8 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         })
         .ok
     );
+    assert!(runtime_path.exists());
+    assert!(runtime_backup.exists());
     let after_start = crate::persist::load(&state_path).unwrap();
     assert!(after_start.blocks[0].rt.session_until > 0.0);
 
@@ -1373,5 +1378,5 @@ fn ipc_reports_error_when_synchronous_save_fails() {
         "unexpected error: {:?}",
         resp.error
     );
-    assert!(daemon.read().unwrap().dirty);
+    assert!(daemon.read().unwrap().runtime_dirty);
 }

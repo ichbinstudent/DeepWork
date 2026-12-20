@@ -1140,7 +1140,7 @@ fn next_sched_start_respects_skip_until_and_enabled() {
     let mon_0855 = ts_in(2026, 11, MON, 8, 55, &utc);
     assert!(b.next_sched_start_in(mon_0855, &utc).is_none());
 
-    b.config.schedule_enabled = true;
+    std::sync::Arc::make_mut(&mut b.config).schedule_enabled = true;
     let mon_0900 = ts_in(2026, 11, MON, 9, 0, &utc);
     let mon_1000 = ts_in(2026, 11, MON, 10, 0, &utc);
     let mon_1100 = ts_in(2026, 11, MON, 11, 0, &utc);
