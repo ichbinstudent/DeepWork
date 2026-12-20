@@ -11,7 +11,7 @@
 //! and add it to [`native`]. Start with [`System`] and [`ProcessTable`];
 //! the rest can stay `None` until it's ready.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -133,6 +133,14 @@ pub trait NetGuard: Send {
     /// Website rules (deny set and active allowlists) enforced by the web filter,
     /// along with active block metadata for denied domains.
     fn set_blocked(&mut self, rules: WebRules, meta: HashMap<String, BlockMeta>);
+    /// Website rules for usage-limited blocks currently being metered
+    /// (maps block id -> website rules to observe without blocking).
+    fn set_metered(&mut self, _rules: HashMap<String, WebRules>) {}
+    /// Return block ids that have active website traffic within the
+    /// inactivity timeout.
+    fn active_metered_blocks(&self) -> HashSet<String> {
+        HashSet::new()
+    }
     /// Drain throttled blocked-site refusal events recorded by the web filter.
     fn drain_site_blocks(&mut self) -> Vec<SiteBlockEvent> {
         Vec::new()
@@ -188,6 +196,8 @@ impl Platform {
             freeze: self.system.can_lock_screen(),
             restart_lock: self.system.boot_id().is_some(),
             hardcore: self.admin.is_some(),
+            usage_limit_apps: self.processes.is_some(),
+            usage_limit_websites: net.filter,
         }
     }
 }

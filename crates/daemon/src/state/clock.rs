@@ -234,6 +234,16 @@ impl Daemon {
                     carried = true;
                 }
             }
+            if old_key != new_key
+                && let Some(&old_used) = b.rt.usage_used.get(&old_key)
+                && old_used > 0.0
+            {
+                let entry = b.rt.usage_used.entry(new_key.clone()).or_default();
+                if old_used > *entry {
+                    *entry = old_used;
+                    carried = true;
+                }
+            }
         }
         if kept || carried {
             self.runtime_dirty = true;
@@ -315,6 +325,15 @@ fn shift_block_for_clock_jump(
         && old_used > 0.0
     {
         let entry = b.rt.allowance_used.entry(jump.new_key.clone()).or_default();
+        if old_used > *entry {
+            *entry = old_used;
+        }
+    }
+    if jump.old_key != jump.new_key
+        && let Some(&old_used) = b.rt.usage_used.get(&jump.old_key)
+        && old_used > 0.0
+    {
+        let entry = b.rt.usage_used.entry(jump.new_key.clone()).or_default();
         if old_used > *entry {
             *entry = old_used;
         }

@@ -685,9 +685,12 @@ fn run_enforcement_loop(
     should_stop: impl Fn() -> bool,
     sleep_step: Duration,
 ) {
+    let mut prev_mono: Option<f64> = None;
     while !should_stop() {
         let wall = deepwork_core::now();
         let mono = steady_seconds();
+        let mono_dt = prev_mono.map(|p| (mono - p).max(0.0)).unwrap_or(0.0);
+        prev_mono = Some(mono);
         let plan = daemon
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -707,6 +710,7 @@ fn run_enforcement_loop(
             if !website_blocks.is_empty() {
                 d.record_website_blocks(wall, website_blocks);
             }
+            d.record_metered_usage(wall, mono_dt, outcome.active_metered_blocks);
             d.net = enforcer.net_status();
             d.browser_policies = enforcer.browser_policy_status();
             d.hardcore = enforcer.hardcore_status();

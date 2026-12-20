@@ -388,6 +388,57 @@ impl AppRules {
     }
 }
 
+/// App rules for usage-limited blocks observed without terminating processes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeterAppRules {
+    /// `(block_id, app_rules)` for blocks in `AppMode::Block` (plus filter-list apps).
+    pub block: Vec<(String, Vec<String>)>,
+    /// `(block_id, allowed_rules)` for blocks in `AppMode::Allow`.
+    pub allow_only: Vec<(String, Vec<String>)>,
+}
+
+impl MeterAppRules {
+    pub fn is_empty(&self) -> bool {
+        self.block.is_empty() && self.allow_only.is_empty()
+    }
+}
+
+struct CompiledMeterAppRules {
+    block: Vec<(String, CompiledBlockRules)>,
+    allow_only: Vec<(String, CompiledAllowRules)>,
+    needs_ci_paths: bool,
+    needs_cmdline: bool,
+}
+
+impl CompiledMeterAppRules {
+    fn compile(rules: &MeterAppRules) -> Self {
+        let block: Vec<(String, CompiledBlockRules)> = rules
+            .block
+            .iter()
+            .map(|(id, app_rules)| {
+                let pairs: Vec<(String, String)> =
+                    app_rules.iter().map(|r| (r.clone(), id.clone())).collect();
+                (id.clone(), CompiledBlockRules::compile(&pairs))
+            })
+            .collect();
+        let allow_only: Vec<(String, CompiledAllowRules)> = rules
+            .allow_only
+            .iter()
+            .map(|(id, app_rules)| (id.clone(), CompiledAllowRules::compile(app_rules)))
+            .collect();
+        let needs_ci_paths = block.iter().any(|(_, c)| !c.paths_ci.is_empty())
+            || allow_only.iter().any(|(_, c)| c.needs_ci_paths());
+        let needs_cmdline = block.iter().any(|(_, c)| !c.cmd_needles.is_empty())
+            || allow_only.iter().any(|(_, c)| c.needs_cmdline());
+        Self {
+            block,
+            allow_only,
+            needs_ci_paths,
+            needs_cmdline,
+        }
+    }
+}
+
 /// Which apps an allow-only block lets run: those a rule matches, with every
 /// process of their app unit and everything they started. Only processes
 /// that are part of an app pass allowance on to their children, so the
@@ -476,6 +527,7 @@ pub struct Killer {
     pending: HashMap<u32, (Instant, u64)>,
     last_report: HashMap<String, Instant>,
     cached_rules: Option<(AppRules, CompiledAppRules)>,
+    cached_meter: Option<(MeterAppRules, CompiledMeterAppRules)>,
 }
 
 impl Killer {
@@ -486,6 +538,7 @@ impl Killer {
             pending: HashMap::new(),
             last_report: HashMap::new(),
             cached_rules: None,
+            cached_meter: None,
         }
     }
 
@@ -494,48 +547,98 @@ impl Killer {
     }
 
     /// Returns newly blocked `(app, block)` pairs worth reporting.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enforce(&mut self, rules: &AppRules) -> Vec<(String, String)> {
+        self.enforce_and_meter(rules, &MeterAppRules::default()).0
+    }
+
+    /// Polls the process table once to terminate apps matching `rules` and
+    /// report which usage-limited blocks in `meter` have running target apps
+    /// (without terminating metered processes).
+    pub fn enforce_and_meter(
+        &mut self,
+        rules: &AppRules,
+        meter: &MeterAppRules,
+    ) -> (Vec<(String, String)>, HashSet<String>) {
         if rules.is_empty() {
             self.pending.clear();
             self.cached_rules = None;
-            return vec![];
         }
-        if !matches!(&self.cached_rules, Some((cached, _)) if cached == rules) {
+        if meter.is_empty() {
+            self.cached_meter = None;
+        }
+        if rules.is_empty() && meter.is_empty() {
+            return (vec![], HashSet::new());
+        }
+        if !rules.is_empty() && !matches!(&self.cached_rules, Some((cached, _)) if cached == rules)
+        {
             self.cached_rules = Some((rules.clone(), CompiledAppRules::compile(rules)));
         }
-        let compiled = &self.cached_rules.as_ref().unwrap().1;
+        if !meter.is_empty() && !matches!(&self.cached_meter, Some((cached, _)) if cached == meter)
+        {
+            self.cached_meter = Some((meter.clone(), CompiledMeterAppRules::compile(meter)));
+        }
+        let compiled = self.cached_rules.as_ref().map(|(_, c)| c);
+        let compiled_meter = self.cached_meter.as_ref().map(|(_, c)| c);
 
-        let mut seen = HashSet::new();
-        let mut report = Vec::new();
-        let (mut quit, mut kill) = (vec![], vec![]);
         let all = self.table.list();
-        let by_pid: HashMap<u32, &Proc> = if compiled.allow_only.is_empty() {
+        let any_allow_only = compiled.is_some_and(|c| !c.allow_only.is_empty())
+            || compiled_meter.is_some_and(|c| !c.allow_only.is_empty());
+        let needs_ci_paths = compiled.is_some_and(|c| c.needs_ci_paths)
+            || compiled_meter.is_some_and(|c| c.needs_ci_paths);
+        let needs_cmdline = compiled.is_some_and(|c| c.needs_cmdline)
+            || compiled_meter.is_some_and(|c| c.needs_cmdline);
+
+        let by_pid: HashMap<u32, &Proc> = if !any_allow_only {
             HashMap::new()
         } else {
             all.iter().map(|p| (p.pid, p)).collect()
         };
-        let normalized: Vec<Option<NormalizedProc>> = if compiled.allow_only.is_empty() {
+        let normalized: Vec<Option<NormalizedProc>> = if !any_allow_only {
             Vec::new()
         } else {
             all.iter()
                 .map(|p| {
-                    p.app_unit.is_some().then(|| {
-                        NormalizedProc::new(p, compiled.needs_ci_paths, compiled.needs_cmdline)
-                    })
+                    p.app_unit
+                        .is_some()
+                        .then(|| NormalizedProc::new(p, needs_ci_paths, needs_cmdline))
                 })
                 .collect()
         };
+
         let mut allowed: Vec<(Allowed, &str)> = compiled
-            .allow_only
-            .iter()
-            .zip(&rules.allow_only)
-            .map(|(compiled_allow, (_, block))| {
-                (
-                    Allowed::new(compiled_allow, &all, &normalized, &by_pid),
-                    block.as_str(),
-                )
+            .map(|c| {
+                c.allow_only
+                    .iter()
+                    .zip(&rules.allow_only)
+                    .map(|(compiled_allow, (_, block))| {
+                        (
+                            Allowed::new(compiled_allow, &all, &normalized, &by_pid),
+                            block.as_str(),
+                        )
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
+        let mut meter_allowed: Vec<(Allowed, &str)> = compiled_meter
+            .map(|c| {
+                c.allow_only
+                    .iter()
+                    .map(|(id, compiled_allow)| {
+                        (
+                            Allowed::new(compiled_allow, &all, &normalized, &by_pid),
+                            id.as_str(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut seen = HashSet::new();
+        let mut report = Vec::new();
+        let mut metered_active = HashSet::new();
+        let (mut quit, mut kill) = (vec![], vec![]);
+
         for (idx, p) in all.iter().enumerate() {
             if p.pid <= 1 || p.pid == self.own_pid || p.privileged {
                 continue;
@@ -552,21 +655,47 @@ impl Killer {
             {
                 continue;
             }
+
+            let mut owned_norm: Option<NormalizedProc> = None;
+            let norm_ref = normalized.get(idx).and_then(|n| n.as_ref());
+
+            if let Some(cm) = compiled_meter {
+                for (id, block_rules) in &cm.block {
+                    if metered_active.contains(id) || block_rules.is_empty() {
+                        continue;
+                    }
+                    let norm = norm_ref.unwrap_or_else(|| {
+                        owned_norm.get_or_insert_with(|| {
+                            NormalizedProc::new(p, needs_ci_paths, needs_cmdline)
+                        })
+                    });
+                    if block_rules.find_match(p, norm).is_some() {
+                        metered_active.insert(id.clone());
+                    }
+                }
+                if p.app_unit.is_some() {
+                    for (a, id) in &mut meter_allowed {
+                        if metered_active.contains(*id) {
+                            continue;
+                        }
+                        if !a.allows(p) {
+                            metered_active.insert((*id).to_string());
+                        }
+                    }
+                }
+            }
+
+            let Some(compiled) = compiled else {
+                continue;
+            };
             let blocked = if compiled.block.is_empty() {
                 None
             } else {
-                let owned_norm;
-                let norm = match normalized.get(idx).and_then(|n| n.as_ref()) {
-                    Some(n) => n,
-                    None => {
-                        owned_norm = NormalizedProc::new(
-                            p,
-                            !compiled.block.paths_ci.is_empty(),
-                            !compiled.block.cmd_needles.is_empty(),
-                        );
-                        &owned_norm
-                    }
-                };
+                let norm = norm_ref.unwrap_or_else(|| {
+                    owned_norm.get_or_insert_with(|| {
+                        NormalizedProc::new(p, needs_ci_paths, needs_cmdline)
+                    })
+                });
                 compiled.block.find_match(p, norm).map(|rule_idx| {
                     let (rule, block) = &rules.block[rule_idx];
                     (rule.to_lowercase(), display_name(rule, p), block.as_str())
@@ -610,7 +739,7 @@ impl Killer {
             }
         }
         self.pending.retain(|pid, _| seen.contains(pid));
-        report
+        (report, metered_active)
     }
 }
 

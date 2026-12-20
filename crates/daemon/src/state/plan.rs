@@ -7,13 +7,14 @@ use deepwork_core::model::{
     minute_of_week_in,
 };
 
-use crate::webfilter::BlockMeta;
+use crate::webfilter::{BlockMeta, WebRules};
 
 use super::breaks::{MIN_BREAK_CHARGE, break_resume_time, effective_break_cooldown_until};
 use super::{Daemon, Persisted, Plan};
 
 enum Transition {
     BlockStarted(String),
+    UsageLimitReached(String, Option<f64>),
     BlockEnded(String),
     BreakStarted(String, Option<f64>),
     BreakEnded(String),
@@ -70,6 +71,7 @@ impl Daemon {
             ..Plan::default()
         };
         self.populate_enforcing_targets(&mut plan, now, windows);
+        self.populate_metered_targets(&mut plan, now);
 
         let was_locked = &self.was_locked;
         order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
@@ -121,8 +123,18 @@ impl Daemon {
                 } else {
                     snap.enforcing_now.insert(b.id.clone());
                     if !was_active {
-                        snap.transitions
-                            .push(Transition::BlockStarted(b.config.name.clone()));
+                        if b.usage_exhausted(now)
+                            && !b.session_active(now)
+                            && b.sched_window(now).is_none()
+                        {
+                            snap.transitions.push(Transition::UsageLimitReached(
+                                b.config.name.clone(),
+                                window.map(|(_, end)| end),
+                            ));
+                        } else {
+                            snap.transitions
+                                .push(Transition::BlockStarted(b.config.name.clone()));
+                        }
                     } else if was_on_break {
                         snap.transitions
                             .push(Transition::BreakEnded(b.config.name.clone()));
@@ -145,6 +157,25 @@ impl Daemon {
                         "block_started",
                         format!("{name} is on"),
                         "Time to focus.".into(),
+                    );
+                }
+                Transition::UsageLimitReached(name, until) => {
+                    let body = match until {
+                        Some(end) => {
+                            let at = format_time(end);
+                            if at.is_empty() {
+                                "Daily usage limit reached. Blocked until midnight.".into()
+                            } else {
+                                format!("Daily usage limit reached. Blocked until {at}.")
+                            }
+                        }
+                        None => "Daily usage limit reached. Blocked until tomorrow.".into(),
+                    };
+                    self.push_event(
+                        now,
+                        "usage_limit_reached",
+                        format!("{name} daily limit reached"),
+                        body,
                     );
                 }
                 Transition::BlockEnded(name) => {
@@ -230,6 +261,47 @@ impl Daemon {
         }
     }
 
+    fn populate_metered_targets(&self, plan: &mut Plan, now: f64) {
+        for b in &self.p.blocks {
+            if !b.usage_limit_active()
+                || b.usage_exhausted(now)
+                || self.was_enforcing.contains(&b.id)
+                || self.was_on_break.contains(&b.id)
+            {
+                continue;
+            }
+            if self.caps.apps {
+                let effective_apps = b.config.effective_apps();
+                if !effective_apps.is_empty() {
+                    plan.meter_apps.block.push((b.id.clone(), effective_apps));
+                }
+                if let Some(allowed) = b.config.allowed_apps() {
+                    plan.meter_apps
+                        .allow_only
+                        .push((b.id.clone(), allowed.to_vec()));
+                }
+            }
+            if self.caps.https_filter {
+                let mut blocked = HashSet::new();
+                visit_effective_websites(&b.config, |site| {
+                    blocked.insert(site.to_string());
+                });
+                let allowlists = b
+                    .config
+                    .allowed_websites()
+                    .map(|allowed| vec![allowed.iter().cloned().collect()])
+                    .unwrap_or_default();
+                let rules = WebRules {
+                    blocked,
+                    allowlists,
+                };
+                if rules.is_active() {
+                    plan.meter_websites.insert(b.id.clone(), rules);
+                }
+            }
+        }
+    }
+
     fn finalize_plan_priorities(&self, plan: &mut Plan) {
         plan.priority = plan.domains.iter().cloned().collect();
         if !self.p.lock_order.is_empty() {
@@ -266,10 +338,12 @@ impl Daemon {
         // Hardcore blocks and website allowlists always get the network protections.
         let allowlist_active = !plan.allow_domains.is_empty();
         let websites = !plan.domains.is_empty() || allowlist_active;
+        let metering_websites = !plan.meter_websites.is_empty() && self.caps.https_filter;
         plan.block_doh =
             (self.p.settings.block_doh || plan.block_tunnels || allowlist_active) && websites;
         plan.https_filter =
-            (self.p.settings.https_filter || plan.block_tunnels || allowlist_active) && websites;
+            ((self.p.settings.https_filter || plan.block_tunnels || allowlist_active) && websites)
+                || metering_websites;
     }
 
     /// Numbers the websites of locked blocks in the order they were first

@@ -53,6 +53,7 @@ impl Daemon {
         old_lock: Option<LockKind>,
         old_website_mode: Option<WebsiteMode>,
         old_app_mode: Option<AppMode>,
+        old_usage_limit_enabled: Option<bool>,
     ) -> R<()> {
         if !self.caps.supports_lock(cfg.lock) && old_lock != Some(cfg.lock) {
             return Err(RequestError::new(
@@ -106,6 +107,41 @@ impl Daemon {
                 format!("Blocking websites isn't available on {} yet", self.caps.os),
             ));
         }
+        if cfg.usage_limit_enabled
+            && cfg.usage_limit_minutes > 0
+            && old_usage_limit_enabled != Some(true)
+        {
+            let has_websites =
+                !cfg.effective_websites().is_empty() || cfg.allowed_websites().is_some();
+            let has_apps = !cfg.effective_apps().is_empty() || cfg.allowed_apps().is_some();
+            if !self.caps.apps && !self.caps.https_filter {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Automatic daily usage limits aren't available on {} yet",
+                        self.caps.os
+                    ),
+                ));
+            }
+            if has_websites && !has_apps && !self.caps.https_filter {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Automatic website usage limits require the HTTPS filter, which isn't available on {} yet",
+                        self.caps.os
+                    ),
+                ));
+            }
+            if has_apps && !has_websites && !self.caps.apps {
+                return Err(RequestError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "Automatic app usage limits aren't available on {} yet",
+                        self.caps.os
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -155,7 +191,7 @@ impl Daemon {
             config.websites.len() + config.website_exceptions.len(),
         )?;
         check_protection(&config, now)?;
-        self.check_supported(&config, None, None, None)?;
+        self.check_supported(&config, None, None, None, None)?;
         self.check_hardcore(None, &config)?;
         let mut b = Block::new(config);
         if let Some((start, end)) = b.hardcore_until(now).and_then(|_| b.window(now)) {
@@ -209,7 +245,14 @@ impl Daemon {
         let old_lock = old.map(|b| b.config.lock);
         let old_website_mode = old.map(|b| b.config.website_mode);
         let old_app_mode = old.map(|b| b.config.app_mode);
-        self.check_supported(&new, old_lock, old_website_mode, old_app_mode)?;
+        let old_usage_limit_enabled = old.map(|b| b.config.usage_limit_enabled);
+        self.check_supported(
+            &new,
+            old_lock,
+            old_website_mode,
+            old_app_mode,
+            old_usage_limit_enabled,
+        )?;
         self.check_hardcore(Some(id), &new)?;
         self.check_hardcore_update_length(id, &new, now)?;
         let b = self.block_mut(id)?;
@@ -436,6 +479,8 @@ impl Daemon {
         self.challenge_requests.remove(id);
         self.verifying.remove(id);
         self.sent_warnings.retain(|k| k.block_id != id);
+        self.sent_usage_warnings.retain(|(bid, _, _)| bid != id);
+        self.active_metered_blocks.remove(id);
         self.bump_config_version();
         self.config_dirty = true;
         self.runtime_dirty = true;
@@ -501,7 +546,10 @@ impl Daemon {
         self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
         let b = self.block_mut(id)?;
         if let Some((_, end)) = b.sched_window(now) {
-            b.rt.skip_until = end.min(now + DAY);
+            b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+        }
+        if let Some((_, end)) = b.usage_window(now) {
+            b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
         }
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;

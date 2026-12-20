@@ -501,6 +501,8 @@ fn windows_caps() -> Capabilities {
         freeze: false,
         restart_lock: true,
         hardcore: false,
+        usage_limit_apps: true,
+        usage_limit_websites: false,
     }
 }
 

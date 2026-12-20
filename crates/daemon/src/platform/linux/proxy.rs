@@ -17,7 +17,7 @@
 mod owner;
 mod sites;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{
@@ -47,6 +47,10 @@ pub const MARK: u32 = 0x4457;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// A connection with no traffic either way for this long is closed.
 const IDLE: Duration = Duration::from_secs(10 * 60);
+/// Website traffic inactivity timeout before daily usage metering pauses.
+pub const USAGE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// Minimum interval between metered-activity touches from a single relayed connection.
+const METER_TOUCH_INTERVAL_MS: u64 = 1_000;
 /// How often a waiting relay checks whether its connection went idle.
 const POLL: Duration = Duration::from_secs(30);
 /// Per-domain cooldown between emitted blocked-site refusal events.
@@ -137,6 +141,10 @@ impl RefusalTracker {
 
 struct Shared {
     blocked: RwLock<Arc<BlockedState>>,
+    /// Block id -> website rules being metered (observed without blocking).
+    metered: RwLock<Arc<HashMap<String, WebRules>>>,
+    /// Block id -> last time active traffic was observed for that block's websites.
+    metered_activity: Mutex<HashMap<String, Instant>>,
     refused: AtomicU64,
     refusals: Mutex<RefusalTracker>,
     /// Per-domain counts of matched blocklist refusals since the last drain.
@@ -174,6 +182,8 @@ impl Shared {
     fn with_cooldown(ports: Vec<u16>, max: usize, cooldown: Duration) -> Shared {
         Shared {
             blocked: RwLock::new(Arc::new(BlockedState::default())),
+            metered: RwLock::new(Arc::new(HashMap::new())),
+            metered_activity: Mutex::new(HashMap::new()),
             refused: AtomicU64::new(0),
             refusals: Mutex::new(RefusalTracker::new(cooldown)),
             blocked_counts: Mutex::new(BTreeMap::new()),
@@ -192,6 +202,90 @@ impl Shared {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn metered(&self) -> Arc<HashMap<String, WebRules>> {
+        self.metered
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_metered(&self, rules: HashMap<String, WebRules>) {
+        let mut activity = self
+            .metered_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        activity.retain(|id, _| rules.contains_key(id));
+        drop(activity);
+        *self.metered.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+    }
+
+    fn record_metered_host(&self, host: &str) {
+        self.record_metered_host_at(host, Instant::now());
+    }
+
+    fn record_metered_hosts(&self, hosts: &[String]) {
+        if hosts.is_empty() {
+            return;
+        }
+        let metered = self.metered();
+        if metered.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut matched = Vec::new();
+        for (id, rules) in metered.iter() {
+            if hosts.iter().any(|h| rules.is_blocked(h)) {
+                matched.push(id.clone());
+            }
+        }
+        if !matched.is_empty() {
+            let mut activity = self
+                .metered_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in matched {
+                activity.insert(id, now);
+            }
+        }
+    }
+
+    fn record_metered_host_at(&self, host: &str, now: Instant) {
+        let metered = self.metered();
+        if metered.is_empty() {
+            return;
+        }
+        let mut matched = Vec::new();
+        for (id, rules) in metered.iter() {
+            if rules.is_blocked(host) {
+                matched.push(id.clone());
+            }
+        }
+        if !matched.is_empty() {
+            let mut activity = self
+                .metered_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in matched {
+                activity.insert(id, now);
+            }
+        }
+    }
+
+    fn active_metered_blocks_at(&self, now: Instant, timeout: Duration) -> HashSet<String> {
+        let metered = self.metered();
+        if metered.is_empty() {
+            return HashSet::new();
+        }
+        let mut activity = self
+            .metered_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        activity.retain(|id, last| {
+            metered.contains_key(id) && now.saturating_duration_since(*last) <= timeout
+        });
+        activity.keys().cloned().collect()
     }
 
     fn record_refusal(&self, host: &str, rule: &str, meta: Option<BlockMeta>) {
@@ -296,6 +390,10 @@ impl Sites for Route<'_> {
 
     fn reaches(&self, host: &str) -> bool {
         self.shared.leads_to(host, self.dst, true)
+    }
+
+    fn observed(&self, host: &str) {
+        self.shared.record_metered_host(host);
     }
 }
 
@@ -409,6 +507,15 @@ impl Proxy {
 
     pub fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
         self.shared.drain_blocked_counts()
+    }
+
+    pub fn set_metered(&self, rules: HashMap<String, WebRules>) {
+        self.shared.set_metered(rules);
+    }
+
+    pub fn active_metered_blocks(&self) -> HashSet<String> {
+        self.shared
+            .active_metered_blocks_at(Instant::now(), USAGE_INACTIVITY_TIMEOUT)
     }
 }
 
@@ -540,7 +647,7 @@ fn refuse(client: &TcpStream, shared: &Shared, page: Option<(&str, Option<&Block
     let _ = client.shutdown(Shutdown::Both);
 }
 
-fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io::Result<()> {
+fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) -> io::Result<()> {
     client.set_nodelay(true).ok();
     if dst.ip().is_loopback() && shared.ports.contains(&dst.port()) {
         return Ok(()); // someone connected to the proxy directly
@@ -577,6 +684,7 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
                 refuse(&client, shared, None);
                 return Ok(());
             }
+            shared.record_metered_host(&host);
             let upstream = connect_marked(dst)?;
             (&upstream).write_all(&head)?;
             relay(client, upstream, None, dst.ip(), vec![host], shared);
@@ -623,12 +731,24 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Shared) -> io
 struct Activity {
     start: Instant,
     last_ms: AtomicU64,
+    last_meter_ms: AtomicU64,
+    shared: Arc<Shared>,
+    hosts: Vec<String>,
 }
 
 impl Activity {
     fn touch(&self) {
         let ms = self.start.elapsed().as_millis() as u64;
         self.last_ms.store(ms, Ordering::Relaxed);
+        let prev = self.last_meter_ms.load(Ordering::Relaxed);
+        if ms.saturating_sub(prev) >= METER_TOUCH_INTERVAL_MS
+            && self
+                .last_meter_ms
+                .compare_exchange(prev, ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.shared.record_metered_hosts(&self.hosts);
+        }
     }
 
     fn idle(&self) -> bool {
@@ -746,7 +866,7 @@ fn relay(
     gate: Option<HttpGate>,
     dst: IpAddr,
     hosts: Vec<String>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) {
     let client = Arc::new(client);
     let upstream = Arc::new(upstream);
@@ -772,6 +892,9 @@ fn relay(
     let activity = Arc::new(Activity {
         start: Instant::now(),
         last_ms: AtomicU64::new(0),
+        last_meter_ms: AtomicU64::new(0),
+        shared: Arc::clone(shared),
+        hosts,
     });
     let (tx, rx) = mpsc::channel();
     let watch = gate.as_ref().is_some_and(HttpGate::awaiting_upgrade);

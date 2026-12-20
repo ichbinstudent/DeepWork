@@ -15,6 +15,7 @@ use crate::starters::StarterSection;
 use crate::util::{
     badge, block_summary, decorative_icon, decorative_lock_icon, dot, focus_listbox, icon_button,
     icon_button_labeled, pill, rebuild_listbox, set_control_name, set_row_key, text_button,
+    usage_quota_label,
 };
 use crate::window::Ctx;
 
@@ -100,6 +101,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         id: String,
         active: bool,
         badge: (&'static str, &'static str),
+        usage_label: Option<String>,
     }
     let tracker = Rc::new(RefCell::new(BlockListTracker::<BlocksRowKey>::default()));
     let update = {
@@ -111,11 +113,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let Some(s) = ctx.store.status() else { return };
             let changed = tracker.borrow_mut().changed(
                 &s,
-                |k, b| k.id == b.id && k.active == b.active && k.badge == badge(b),
+                |k, b| {
+                    k.id == b.id
+                        && k.active == b.active
+                        && k.badge == badge(b)
+                        && k.usage_label == usage_quota_label(b)
+                },
                 |b| BlocksRowKey {
                     id: b.id.clone(),
                     active: b.active,
                     badge: badge(b),
+                    usage_label: usage_quota_label(b),
                 },
             );
             if !changed {
@@ -126,7 +134,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 &[empty_btn.upcast_ref(), new_btn.upcast_ref()],
                 |list| {
                     for b in &s.blocks {
-                        let summary = block_summary(&b.config);
+                        let mut summary = block_summary(&b.config);
+                        if let Some(quota) = usage_quota_label(b) {
+                            summary.push_str(&format!(" · {quota}"));
+                        }
                         let row = adw::ActionRow::builder()
                             .title(gtk::glib::markup_escape_text(&b.config.name).as_str())
                             .subtitle(gtk::glib::markup_escape_text(&summary).as_str())

@@ -751,3 +751,60 @@ fn upgrading_from_no_lock_is_not_weakening() {
         vec!["remove websites"]
     );
 }
+
+#[test]
+fn usage_limit_validation_and_anti_weakening() {
+    let clamped = validate_config(BlockConfig {
+        usage_limit_enabled: true,
+        usage_limit_minutes: 5_000,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(clamped.usage_limit_enabled);
+    assert_eq!(clamped.usage_limit_minutes, 24 * 60);
+
+    let zero_disables = validate_config(BlockConfig {
+        usage_limit_enabled: true,
+        usage_limit_minutes: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!zero_disables.usage_limit_enabled);
+    assert_eq!(zero_disables.usage_limit_minutes, 0);
+
+    let old = validate_config(BlockConfig {
+        websites: vec!["reddit.com".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
+        lock: LockKind::Random,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Lowering the daily minute cap is strengthening and allowed.
+    let mut stricter = old.clone();
+    stricter.usage_limit_minutes = 15;
+    assert!(weakening_reasons(&old, &stricter, false).is_empty());
+
+    // Raising the daily minute cap is weakening.
+    let mut higher = old.clone();
+    higher.usage_limit_minutes = 45;
+    assert_eq!(
+        weakening_reasons(&old, &higher, false),
+        vec!["increase the daily usage limit"]
+    );
+
+    // Disabling an active daily usage limit is weakening.
+    let mut disabled = old.clone();
+    disabled.usage_limit_enabled = false;
+    assert_eq!(
+        weakening_reasons(&old, &disabled, false),
+        vec!["turn off the daily usage limit"]
+    );
+
+    // Enabling a daily usage limit when none was configured is strengthening.
+    let mut no_limit = old.clone();
+    no_limit.usage_limit_enabled = false;
+    no_limit.usage_limit_minutes = 0;
+    assert!(weakening_reasons(&no_limit, &old, false).is_empty());
+}
