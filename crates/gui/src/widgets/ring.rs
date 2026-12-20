@@ -8,13 +8,15 @@ use gtk::gdk;
 use gtk::prelude::*;
 
 use crate::a11y;
-use crate::theme::RING_TRACK_ALPHA;
+use crate::theme::{FOCUS_RING_WIDTH, RING_TRACK_ALPHA};
 use crate::util::color_rgba;
 
 use super::{connect_theme_redraw, on_font_change, set_source_alpha, set_source_opaque};
 
 const STROKE_WIDTH: f64 = 12.0;
 const INNER_PADDING: f64 = 14.0;
+const FOCUS_GAP: f64 = 3.0;
+const FOCUS_MARGIN: f64 = FOCUS_RING_WIDTH + FOCUS_GAP;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum RingColor {
@@ -108,7 +110,7 @@ fn ring_diameter(center: &gtk::Box, min_size: i32) -> i32 {
     let (_, nat_w, _, _) = center.measure(gtk::Orientation::Horizontal, -1);
     let (_, nat_h, _, _) = center.measure(gtk::Orientation::Vertical, -1);
     let diagonal = (nat_w as f64).hypot(nat_h as f64);
-    let needed = (diagonal + 2.0 * (STROKE_WIDTH + INNER_PADDING)).ceil() as i32;
+    let needed = (diagonal + 2.0 * (STROKE_WIDTH + INNER_PADDING + FOCUS_MARGIN)).ceil() as i32;
     needed.max(min_size)
 }
 
@@ -128,7 +130,8 @@ impl Ring {
             };
             let fg = area.color();
             let line = STROKE_WIDTH;
-            let r = (w.min(h) as f64 - line) / 2.0;
+            let size = w.min(h) as f64;
+            let r = ((size - line) / 2.0 - FOCUS_MARGIN).max(1.0);
             let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
             cr.set_line_width(line);
             cr.set_line_cap(gtk::cairo::LineCap::Round);
@@ -140,6 +143,10 @@ impl Ring {
                 let start = -PI / 2.0;
                 cr.arc(cx, cy, r, start, start + 2.0 * PI * frac.clamp(0.002, 1.0));
                 let _ = cr.stroke();
+            }
+            if area.has_visible_focus() {
+                let focus_r = size / 2.0 - FOCUS_RING_WIDTH / 2.0;
+                a11y::draw_focus_circle(cr, &fg, cx, cy, focus_r);
             }
         });
         let time = gtk::Label::builder()

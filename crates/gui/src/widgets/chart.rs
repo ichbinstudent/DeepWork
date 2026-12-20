@@ -8,7 +8,7 @@ use gtk::prelude::*;
 use crate::a11y;
 use crate::theme::{
     BAR_HIGHLIGHT_BORDER_ALPHA, BASELINE_ALPHA, CAIRO_LABEL_ALPHA, CAIRO_LABEL_HIGHLIGHT_ALPHA,
-    GRIDLINE_ALPHA,
+    FOCUS_RING_WIDTH, GRIDLINE_ALPHA,
 };
 use crate::util::{plural, short_duration};
 
@@ -270,149 +270,162 @@ impl BarChart {
             let hov = hovered.clone();
             let met = metrics.clone();
             area.set_draw_func(move |area, cr, w, h| {
-                let bars = d.borrow();
-                if bars.is_empty() {
-                    return;
-                }
                 let fg = area.color();
-                let acc = accent();
                 let (w, h) = (w as f64, h as f64);
-                let m = ChartMetrics::measure(area, &bars);
-                met.set(m);
-                let (left, bottom, top) = (m.left, m.bottom, m.top);
-                let plot_h = (h - bottom - top).max(1.0);
-                let scale = YAxisScale::from_peak_hours(peak_hours(&bars));
-                let max = scale.max_hours();
+                let bars = d.borrow();
+                if !bars.is_empty() {
+                    let acc = accent();
+                    let m = ChartMetrics::measure(area, &bars);
+                    met.set(m);
+                    let (left, bottom, top) = (m.left, m.bottom, m.top);
+                    let plot_h = (h - bottom - top).max(1.0);
+                    let scale = YAxisScale::from_peak_hours(peak_hours(&bars));
+                    let max = scale.max_hours();
 
-                // grid lines + y labels
-                for i in 0..=4 {
-                    let y = top + plot_h - plot_h * i as f64 / 4.0;
-                    if i == 0 {
-                        set_source_alpha(cr, &fg, BASELINE_ALPHA);
-                        cr.set_dash(&[], 0.0);
-                        cr.set_line_width(1.5);
-                    } else {
-                        set_source_alpha(cr, &fg, GRIDLINE_ALPHA);
-                        cr.set_dash(&[3.0, 4.0], 0.0);
-                        cr.set_line_width(1.0);
-                    }
-                    cr.move_to(left, y.round() + 0.5);
-                    cr.line_to(w, y.round() + 0.5);
-                    let _ = cr.stroke();
-                    cr.set_dash(&[], 0.0);
-                    set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
-                    let label = scale.format_tick(i);
-                    text(
-                        area,
-                        cr,
-                        &label,
-                        left - 8.0,
-                        y - m.y_label_h / 2.0,
-                        1.0,
-                        LABEL_SCALE,
-                        false,
-                    );
-                }
-
-                let slot = ((w - left) / bars.len() as f64).max(1.0);
-                let bar_w = (slot * 0.56).min(36.0);
-                let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
-                let last_idx = bars.len() - 1;
-                let hovered_idx = hov.get().filter(|&idx| idx < bars.len());
-
-                // Subtle column highlight behind the hovered bar so even 0m days give clear feedback.
-                if let Some(hi) = hovered_idx {
-                    let col_x = left + slot * hi as f64;
-                    set_source_alpha(cr, &fg, 0.08);
-                    rounded_rect(cr, col_x + 1.0, top, (slot - 2.0).max(1.0), plot_h, 6.0);
-                    let _ = cr.fill();
-                }
-
-                let mut hovered_anchor: Option<(f64, f64)> = None;
-                for (i, b) in bars.iter().enumerate() {
-                    let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
-                    let bh = (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
-                    let is_hovered = hovered_idx == Some(i);
-                    if is_hovered {
-                        hovered_anchor = Some((x + bar_w / 2.0, top + plot_h - bh));
-                    }
-                    if bh > 0.0 {
-                        let y = top + plot_h - bh;
-                        let radius = 6.0_f64.min(bar_w / 2.0);
-                        set_source_opaque(cr, &acc);
-                        rounded_rect(cr, x, y, bar_w, bh, radius);
-                        let _ = cr.fill();
-                        if (b.highlight || is_hovered) && bar_w > 2.0 && bh > 2.0 {
-                            set_source_alpha(cr, &fg, BAR_HIGHLIGHT_BORDER_ALPHA);
-                            cr.set_line_width(2.0);
-                            rounded_rect(
-                                cr,
-                                x + 1.0,
-                                y + 1.0,
-                                bar_w - 2.0,
-                                bh - 2.0,
-                                (radius - 1.0).max(0.0),
-                            );
-                            let _ = cr.stroke();
+                    // grid lines + y labels
+                    for i in 0..=4 {
+                        let y = top + plot_h - plot_h * i as f64 / 4.0;
+                        if i == 0 {
+                            set_source_alpha(cr, &fg, BASELINE_ALPHA);
+                            cr.set_dash(&[], 0.0);
+                            cr.set_line_width(1.5);
+                        } else {
+                            set_source_alpha(cr, &fg, GRIDLINE_ALPHA);
+                            cr.set_dash(&[3.0, 4.0], 0.0);
+                            cr.set_line_width(1.0);
                         }
-                    }
-                    if (last_idx - i).is_multiple_of(step) {
-                        let emphasized = b.highlight || is_hovered;
-                        set_source_alpha(
-                            cr,
-                            &fg,
-                            if emphasized {
-                                CAIRO_LABEL_HIGHLIGHT_ALPHA
-                            } else {
-                                CAIRO_LABEL_ALPHA
-                            },
-                        );
-                        let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, emphasized);
-                        let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
+                        cr.move_to(left, y.round() + 0.5);
+                        cr.line_to(w, y.round() + 0.5);
+                        let _ = cr.stroke();
+                        cr.set_dash(&[], 0.0);
+                        set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
+                        let label = scale.format_tick(i);
                         text(
                             area,
                             cr,
-                            &b.label,
-                            cx,
-                            top + plot_h + 6.0,
-                            0.5,
+                            &label,
+                            left - 8.0,
+                            y - m.y_label_h / 2.0,
+                            1.0,
                             LABEL_SCALE,
-                            emphasized,
+                            false,
+                        );
+                    }
+
+                    let slot = ((w - left) / bars.len() as f64).max(1.0);
+                    let bar_w = (slot * 0.56).min(36.0);
+                    let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
+                    let last_idx = bars.len() - 1;
+                    let hovered_idx = hov.get().filter(|&idx| idx < bars.len());
+
+                    // Subtle column highlight behind the hovered bar so even 0m days give clear feedback.
+                    if let Some(hi) = hovered_idx {
+                        let col_x = left + slot * hi as f64;
+                        set_source_alpha(cr, &fg, 0.08);
+                        rounded_rect(cr, col_x + 1.0, top, (slot - 2.0).max(1.0), plot_h, 6.0);
+                        let _ = cr.fill();
+                    }
+
+                    let mut hovered_anchor: Option<(f64, f64)> = None;
+                    for (i, b) in bars.iter().enumerate() {
+                        let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
+                        let bh =
+                            (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
+                        let is_hovered = hovered_idx == Some(i);
+                        if is_hovered {
+                            hovered_anchor = Some((x + bar_w / 2.0, top + plot_h - bh));
+                        }
+                        if bh > 0.0 {
+                            let y = top + plot_h - bh;
+                            let radius = 6.0_f64.min(bar_w / 2.0);
+                            set_source_opaque(cr, &acc);
+                            rounded_rect(cr, x, y, bar_w, bh, radius);
+                            let _ = cr.fill();
+                            if (b.highlight || is_hovered) && bar_w > 2.0 && bh > 2.0 {
+                                set_source_alpha(cr, &fg, BAR_HIGHLIGHT_BORDER_ALPHA);
+                                cr.set_line_width(2.0);
+                                rounded_rect(
+                                    cr,
+                                    x + 1.0,
+                                    y + 1.0,
+                                    bar_w - 2.0,
+                                    bh - 2.0,
+                                    (radius - 1.0).max(0.0),
+                                );
+                                let _ = cr.stroke();
+                            }
+                        }
+                        if (last_idx - i).is_multiple_of(step) {
+                            let emphasized = b.highlight || is_hovered;
+                            set_source_alpha(
+                                cr,
+                                &fg,
+                                if emphasized {
+                                    CAIRO_LABEL_HIGHLIGHT_ALPHA
+                                } else {
+                                    CAIRO_LABEL_ALPHA
+                                },
+                            );
+                            let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, emphasized);
+                            let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
+                            text(
+                                area,
+                                cr,
+                                &b.label,
+                                cx,
+                                top + plot_h + 6.0,
+                                0.5,
+                                LABEL_SCALE,
+                                emphasized,
+                            );
+                        }
+                    }
+
+                    // Draw hovered bar callout clamped inside the widget bounds.
+                    if let (Some(hi), Some((anchor_x, bar_top_y))) = (hovered_idx, hovered_anchor) {
+                        let callout = format_bar_callout(&bars[hi]);
+                        let (tw, th) = measure_text(area, &callout, CALLOUT_SCALE, true);
+                        let box_w = tw + 2.0 * CALLOUT_PAD_X;
+                        let box_h = th + 2.0 * CALLOUT_PAD_Y;
+                        let preferred_y = bar_top_y - box_h - 6.0;
+                        let fallback_y = top + 4.0;
+                        let (cx, cy) = clamp_callout_rect(
+                            anchor_x,
+                            preferred_y,
+                            fallback_y,
+                            box_w,
+                            box_h,
+                            left,
+                            (w - 2.0).max(left),
+                            2.0,
+                            (top + plot_h - 2.0).max(2.0),
+                        );
+                        draw_callout(
+                            area,
+                            cr,
+                            &fg,
+                            &callout,
+                            cx,
+                            cy,
+                            box_w,
+                            box_h,
+                            CALLOUT_PAD_X,
+                            CALLOUT_PAD_Y,
+                            CALLOUT_SCALE,
                         );
                     }
                 }
 
-                // Draw hovered bar callout clamped inside the widget bounds.
-                if let (Some(hi), Some((anchor_x, bar_top_y))) = (hovered_idx, hovered_anchor) {
-                    let callout = format_bar_callout(&bars[hi]);
-                    let (tw, th) = measure_text(area, &callout, CALLOUT_SCALE, true);
-                    let box_w = tw + 2.0 * CALLOUT_PAD_X;
-                    let box_h = th + 2.0 * CALLOUT_PAD_Y;
-                    let preferred_y = bar_top_y - box_h - 6.0;
-                    let fallback_y = top + 4.0;
-                    let (cx, cy) = clamp_callout_rect(
-                        anchor_x,
-                        preferred_y,
-                        fallback_y,
-                        box_w,
-                        box_h,
-                        left,
-                        (w - 2.0).max(left),
-                        2.0,
-                        (top + plot_h - 2.0).max(2.0),
-                    );
-                    draw_callout(
-                        area,
+                if area.has_visible_focus() && w > FOCUS_RING_WIDTH && h > FOCUS_RING_WIDTH {
+                    let inset = FOCUS_RING_WIDTH / 2.0;
+                    a11y::draw_focus_rect(
                         cr,
                         &fg,
-                        &callout,
-                        cx,
-                        cy,
-                        box_w,
-                        box_h,
-                        CALLOUT_PAD_X,
-                        CALLOUT_PAD_Y,
-                        CALLOUT_SCALE,
+                        inset,
+                        inset,
+                        w - FOCUS_RING_WIDTH,
+                        h - FOCUS_RING_WIDTH,
+                        8.0,
                     );
                 }
             });

@@ -1,20 +1,71 @@
 //! Shared GTK4 accessibility widget helpers (WCAG 2.2 SC 1.3.1).
 
+use std::f64::consts::PI;
+
 use adw::prelude::*;
 use gtk::accessible::{Property, Relation, State};
+use gtk::{cairo, gdk};
 
+use crate::theme::{FOCUS_RING_ALPHA, FOCUS_RING_WIDTH};
 use crate::util::pill;
+use crate::widgets::{rounded_rect, set_source_alpha};
 
 /// Create a keyboard-focusable `gtk::DrawingArea` with the given accessible
-/// role.
+/// role and an `EventControllerFocus` that queues a redraw on focus enter and
+/// leave so Cairo focus indicators appear and clear immediately.
 ///
 /// In GTK4, `accessible-role` is construct-only, so custom Cairo widgets must
 /// assign their role at construction time.
 pub fn drawing_area(role: gtk::AccessibleRole) -> gtk::DrawingArea {
-    gtk::DrawingArea::builder()
+    let area = gtk::DrawingArea::builder()
         .accessible_role(role)
         .focusable(true)
-        .build()
+        .build();
+    let focus = gtk::EventControllerFocus::new();
+    {
+        let area = area.clone();
+        focus.connect_enter(move |_| area.queue_draw());
+    }
+    {
+        let area = area.clone();
+        focus.connect_leave(move |_| area.queue_draw());
+    }
+    area.add_controller(focus);
+    area
+}
+
+/// Draw a high-contrast 2px rounded-rectangle keyboard focus indicator.
+pub fn draw_focus_rect(
+    cr: &cairo::Context,
+    fg: &gdk::RGBA,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+) {
+    let _ = cr.save();
+    cr.set_dash(&[], 0.0);
+    cr.set_line_width(FOCUS_RING_WIDTH);
+    set_source_alpha(cr, fg, FOCUS_RING_ALPHA);
+    rounded_rect(cr, x, y, w, h, radius);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+/// Draw a high-contrast 2px circular keyboard focus indicator.
+pub fn draw_focus_circle(cr: &cairo::Context, fg: &gdk::RGBA, cx: f64, cy: f64, radius: f64) {
+    if radius <= 0.0 {
+        return;
+    }
+    let _ = cr.save();
+    cr.set_dash(&[], 0.0);
+    cr.set_line_width(FOCUS_RING_WIDTH);
+    set_source_alpha(cr, fg, FOCUS_RING_ALPHA);
+    cr.new_sub_path();
+    cr.arc(cx, cy, radius, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    let _ = cr.restore();
 }
 
 /// Set `AccessibleProperty::Label` on an accessible widget.

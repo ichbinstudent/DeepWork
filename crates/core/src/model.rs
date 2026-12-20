@@ -4,8 +4,10 @@
 //! explicitly so it can be unit-tested. The daemon owns the only mutable copy
 //! of the state; the GUI only ever sees [`crate::protocol::BlockStatus`].
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{BuildHasher, Hash};
 
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -352,12 +354,9 @@ impl BlockConfig {
             out.extend(l.websites.iter().map(|w| w.to_string()));
         }
         if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
-            out.retain(|d| {
-                !self
-                    .website_exceptions
-                    .iter()
-                    .any(|ex| domain_matches(d, ex))
-            });
+            let exceptions: HashSet<&str> =
+                self.website_exceptions.iter().map(String::as_str).collect();
+            out.retain(|d| !domain_matches_set(d, &exceptions));
             if self.lock == LockKind::Hardcore
                 && let Some(hc) = crate::lists::get(HARDCORE_LIST)
             {
@@ -599,6 +598,41 @@ pub fn domain_matches(domain: &str, rule: &str) -> bool {
         || domain
             .strip_suffix(rule)
             .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Lookup set of domain rules used by [`domain_matches_set`].
+pub trait DomainSet {
+    fn contains_domain(&self, domain: &str) -> bool;
+}
+
+impl<T: Borrow<str> + Eq + Hash, S: BuildHasher> DomainSet for HashSet<T, S> {
+    #[inline]
+    fn contains_domain(&self, domain: &str) -> bool {
+        self.contains(domain)
+    }
+}
+
+impl<T: Borrow<str> + Ord> DomainSet for BTreeSet<T> {
+    #[inline]
+    fn contains_domain(&self, domain: &str) -> bool {
+        self.contains(domain)
+    }
+}
+
+/// Whether `set` contains `domain` or any dot-delimited parent suffix of
+/// `domain`, matching the exact semantics of [`domain_matches`].
+#[inline]
+pub fn domain_matches_set<S: DomainSet + ?Sized>(domain: &str, set: &S) -> bool {
+    let mut s = domain;
+    loop {
+        if set.contains_domain(s) {
+            return true;
+        }
+        match s.find('.') {
+            Some(i) => s = &s[i + 1..],
+            None => return false,
+        }
+    }
 }
 
 pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {

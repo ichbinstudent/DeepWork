@@ -1,7 +1,7 @@
 use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::BlockStatus;
 
-use super::{BreakRingTracker, format_focus_subtitle};
+use super::{BreakRingTracker, count_allowed_sites, format_focus_subtitle};
 
 fn pomodoro_break_block(break_length_min: u32, remaining_secs: f64) -> BlockStatus {
     BlockStatus {
@@ -96,4 +96,36 @@ fn focus_subtitle_omits_empty_what_text_without_double_spaces() {
         format_focus_subtitle("3 websites and 1 app", "14:30", " · hardcore"),
         "Blocking 3 websites and 1 app until 14:30 · hardcore"
     );
+}
+
+#[test]
+fn count_allowed_sites_intersects_allowlists_and_excludes_denied_domains() {
+    use std::collections::BTreeSet;
+
+    let set = |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).into()).collect() };
+
+    assert_eq!(count_allowed_sites(&set(&["example.com"]), &[]), None);
+
+    let denied = set(&["github.com", "blocked.org"]);
+    let allow1 = set(&[
+        "github.com",
+        "api.github.com",
+        "notgithub.com",
+        "docs.rs",
+        "rust-lang.org",
+    ]);
+    let allow2 = set(&[
+        "sub.docs.rs",
+        "rust-lang.org",
+        "notgithub.com",
+        "sub.blocked.org",
+    ]);
+
+    // Candidates across allow1 and allow2:
+    // - github.com, api.github.com, sub.blocked.org: denied by `denied`
+    // - docs.rs: allowed by allow1, not by allow2
+    // - sub.docs.rs: allowed by allow1 (via docs.rs) and allow2 -> counted
+    // - rust-lang.org: allowed by both -> counted
+    // - notgithub.com: not denied by github.com, allowed by both -> counted
+    assert_eq!(count_allowed_sites(&denied, &[allow1, allow2]), Some(3));
 }
