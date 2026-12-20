@@ -349,7 +349,7 @@ pub fn open(ctx: &Rc<Ctx>, existing: Option<&BlockStatus>) {
 /// Open the block editor for a brand-new block pre-filled with `cfg` without
 /// saving it to the daemon until the user clicks Create.
 pub fn open_draft(ctx: &Rc<Ctx>, cfg: BlockConfig) {
-    open_inner(ctx, None, cfg, None, Some(ctx.current_page()));
+    open_inner(ctx, None, cfg, None, Some(ctx.current_page()), None);
 }
 
 #[cfg(test)]
@@ -384,7 +384,14 @@ fn open_with_draft_and_return(
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let original = existing.map(|b| b.config.clone()).unwrap_or_default();
-    open_inner(ctx, existing, original, preserved, return_page);
+    open_inner(
+        ctx,
+        existing,
+        original,
+        preserved,
+        return_page,
+        pending_apps,
+    );
 }
 
 fn open_inner(
@@ -393,6 +400,7 @@ fn open_inner(
     original: BlockConfig,
     preserved: Option<PreservedDraft>,
     return_page: Option<String>,
+    pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
     let cfg = preserved
         .as_ref()
@@ -605,8 +613,7 @@ fn open_inner(
     set_accessible_name(&colors, "Color");
     let mut first: Option<gtk::ToggleButton> = None;
     for c in COLORS {
-        let b = a11y::radio_toggle(&dot(c), c);
-        set_accessible_name(&b, &format!("Color: {c}"));
+        let b = a11y::radio_toggle(&dot(c), &format!("Color: {c}"));
         b.add_css_class("color-choice");
         if let Some(f) = &first {
             b.set_group(Some(f));
@@ -859,7 +866,9 @@ fn open_inner(
     let day_box = adw::WrapBox::builder()
         .child_spacing(6)
         .line_spacing(6)
+        .accessible_role(gtk::AccessibleRole::Group)
         .build();
+    set_accessible_name(&day_box, "Days of week");
     let mut day_buttons = Vec::with_capacity(7);
     for (idx, short_name) in deepwork_core::DAY_NAMES.iter().enumerate() {
         let btn = gtk::ToggleButton::builder()

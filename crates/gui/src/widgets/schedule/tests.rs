@@ -196,3 +196,58 @@ fn hover_and_drag_readouts_format_days_times_and_mode() {
         "Paint: Tue 10:00–10:30"
     );
 }
+
+#[test]
+fn horizontal_scroll_keeps_focused_cell_and_outline_in_viewport() {
+    let m = GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0);
+    let total_w = 520.0; // left = 40.0, cw = 10.0
+    let page_size = 280.0; // narrow 320px window viewport
+    let max_scroll = total_w - page_size; // 240.0
+    let cw = m.cell_width(total_w);
+    let outline_pad = 1.0 + FOCUS_RING_WIDTH / 2.0;
+
+    // No-op when cursor and its 2px focus outline are already inside the viewport.
+    assert_eq!(
+        horizontal_scroll_for_col(m, total_w, 10, 0.0, page_size),
+        0.0
+    );
+    assert_eq!(
+        horizontal_scroll_for_col(m, total_w, 20, 100.0, page_size),
+        100.0
+    );
+
+    // Moving right past the viewport right edge scrolls just enough to include the 2px outline.
+    let col_right = 25;
+    let fx_right = m.left + col_right as f64 * cw;
+    let fw = (cw - 1.5).max(1.0);
+    let scroll_right = horizontal_scroll_for_col(m, total_w, col_right, 0.0, page_size);
+    assert!(scroll_right > 0.0);
+    assert!(fx_right + fw + outline_pad <= scroll_right + page_size + 1e-6);
+    assert!(fx_right - outline_pad >= scroll_right - 1e-6);
+
+    // Moving left past the viewport left edge scrolls back to show the cell and its 2px outline.
+    let col_left = 15;
+    let fx_left = m.left + col_left as f64 * cw;
+    let scroll_left = horizontal_scroll_for_col(m, total_w, col_left, 200.0, page_size);
+    assert!(scroll_left < 200.0);
+    assert!(fx_left - outline_pad >= scroll_left - 1e-6);
+    assert!(fx_left + fw + outline_pad <= scroll_left + page_size + 1e-6);
+
+    // End (last column) scrolls to the right edge.
+    assert_eq!(
+        horizontal_scroll_for_col(m, total_w, SLOTS_PER_DAY - 1, 0.0, page_size),
+        max_scroll
+    );
+
+    // Home (first column) scrolls to the left edge (showing day labels and col 0).
+    assert_eq!(
+        horizontal_scroll_for_col(m, total_w, 0, max_scroll, page_size),
+        0.0
+    );
+
+    // No scrolling when the entire canvas fits inside the viewport.
+    assert_eq!(
+        horizontal_scroll_for_col(m, total_w, SLOTS_PER_DAY - 1, 0.0, 600.0),
+        0.0
+    );
+}
