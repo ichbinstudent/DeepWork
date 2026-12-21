@@ -27,7 +27,7 @@ On every commit, `.githooks/pre-commit` runs:
 
 1. `cargo fmt --all --check`
 2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`) with a warning when GTK4/libadwaita dev libraries are absent.
-3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing when `pwsh` is installed).
+3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing, and `.github/scripts/test-windows-e2e-defender.ps1` when `.github/scripts/windows-e2e.ps1` or `.github/scripts/test-windows-e2e-defender.ps1` is staged, when `pwsh` is installed).
 4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, and `python3 -m py_compile` for `.github/scripts/*.py`), printing a clear warning if a tool is absent.
 
 ## Local CI Checks (Raw Commands)
@@ -99,6 +99,12 @@ for f in .github/scripts/*.ps1; do
 done
 ```
 
+Run the Windows E2E Defender fallback unit test (cross-platform with `pwsh` on Windows, Linux, and macOS; matches `.github/workflows/ci.yml` `portable` job):
+
+```sh
+pwsh -NoProfile -File .github/scripts/test-windows-e2e-defender.ps1
+```
+
 ### Linux Desktop Metadata (`data/`)
 
 ```sh
@@ -125,13 +131,14 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just test` / `just test-portable` — tests (full workspace / portable crates)
 - `just deny` — `cargo-deny` check
 - `just check-ps1` — `.github/scripts/*.ps1` ASCII and AST check
+- `just test-ps1` — Windows E2E Defender fallback unit test (`.github/scripts/test-windows-e2e-defender.ps1`, cross-platform with `pwsh`)
 - `just check-linux-meta` — `desktop-file-validate` and `appstreamcli`
 - `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
 - `just actionlint` — `actionlint` across `.github/workflows/*.yml`
 - `just check-py` — `python3 -m py_compile` across `.github/scripts/*.py` (using a temporary `PYTHONPYCACHEPREFIX`)
 - `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`
-- `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`
-- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `check-linux-meta`, `lint-scripts`)
+- `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`, `test-ps1`
+- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `test-ps1`, `check-linux-meta`, `lint-scripts`)
 
 ## Linux Packaging and Package Lints
 
