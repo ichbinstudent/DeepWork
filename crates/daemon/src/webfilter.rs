@@ -340,10 +340,26 @@ fn is_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-/// Parse and check a request head (ending in an empty line). Strict: every
-/// line ends in CRLF, no folded or nameless headers, one Host, and a body
-/// length nobody can read two ways.
-fn parse_head(head: &[u8]) -> Result<Head, Stop> {
+struct RequestLine<'a> {
+    target: &'a str,
+    version: &'a str,
+}
+
+struct FilteredHeaders<'a> {
+    bytes: Vec<u8>,
+    lengths: Vec<&'a str>,
+    encodings: Vec<&'a str>,
+    websocket: bool,
+}
+
+enum Step {
+    Consumed(usize),
+    NeedMore,
+}
+
+/// Validate UTF-8, CRLF framing, and absence of NUL or bare CR/LF bytes,
+/// returning the request line and header lines.
+fn split_head_lines(head: &[u8]) -> Result<(&str, Vec<&str>), Stop> {
     let text = std::str::from_utf8(head).map_err(|_| Stop::Invalid)?;
     let body = text.strip_suffix("\r\n\r\n").ok_or(Stop::Invalid)?;
     if body.bytes().any(|b| b == 0) {
@@ -351,11 +367,17 @@ fn parse_head(head: &[u8]) -> Result<Head, Stop> {
     }
     let mut lines = body.split("\r\n");
     let request_line = lines.next().ok_or(Stop::Invalid)?;
-    let lines: Vec<&str> = lines.collect();
+    let header_lines: Vec<&str> = lines.collect();
     // Bare CR or LF would split lines differently for some servers.
-    if request_line.contains(['\r', '\n']) || lines.iter().any(|l| l.contains(['\r', '\n'])) {
+    if request_line.contains(['\r', '\n']) || header_lines.iter().any(|l| l.contains(['\r', '\n']))
+    {
         return Err(Stop::Invalid);
     }
+    Ok((request_line, header_lines))
+}
+
+/// Parse an HTTP/1.x request line, rejecting `CONNECT` tunnels and unsupported versions.
+fn parse_request_line(request_line: &str) -> Result<RequestLine<'_>, Stop> {
     let mut parts = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -369,21 +391,31 @@ fn parse_head(head: &[u8]) -> Result<Head, Stop> {
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(Stop::Invalid);
     }
-    let mut hosts = vec![];
-    // Absolute form ("GET http://site/ HTTP/1.1"): servers go by this, not Host.
-    let lower = target.to_ascii_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-    {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        hosts.push(host_of(authority));
-    }
+    Ok(RequestLine { target, version })
+}
 
+/// Extract the authority host from an absolute-form target (`http://site/` or
+/// `https://site/`), which servers go by instead of `Host`.
+fn absolute_uri_host(target: &str) -> Option<String> {
+    let lower = target.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    Some(host_of(authority))
+}
+
+/// Validate and filter request headers, stripping non-WebSocket upgrades and
+/// recording `Host`, `Content-Length`, and `Transfer-Encoding` values.
+fn filter_headers<'a>(
+    request_line: &str,
+    lines: &[&'a str],
+    hosts: &mut Vec<String>,
+) -> Result<FilteredHeaders<'a>, Stop> {
     let (mut host_headers, mut lengths, mut encodings) = (0, vec![], vec![]);
     let mut websocket = false;
     let mut out = format!("{request_line}\r\n");
-    for line in lines {
+    for &line in lines {
         let (name, value) = line.split_once(':').ok_or(Stop::Invalid)?;
         if !is_token(name) {
             return Err(Stop::Invalid); // also folded lines and "Name :"
@@ -416,23 +448,79 @@ fn parse_head(head: &[u8]) -> Result<Head, Stop> {
     if host_headers > 1 || hosts.is_empty() || hosts.iter().any(|h| h.is_empty()) {
         return Err(Stop::Invalid);
     }
-    let body = match (encodings.as_slice(), lengths.as_slice()) {
-        ([], []) => Body::Length(0),
+    Ok(FilteredHeaders {
+        bytes: out.into_bytes(),
+        lengths,
+        encodings,
+        websocket,
+    })
+}
+
+/// Resolve unambiguous body framing from `Transfer-Encoding` and `Content-Length`.
+fn resolve_body_framing(encodings: &[&str], lengths: &[&str], version: &str) -> Result<Body, Stop> {
+    match (encodings, lengths) {
+        ([], []) => Ok(Body::Length(0)),
         ([], [first, rest @ ..]) => {
             if !first.bytes().all(|b| b.is_ascii_digit()) || rest.iter().any(|l| l != first) {
                 return Err(Stop::Invalid);
             }
-            Body::Length(first.parse().map_err(|_| Stop::Invalid)?)
+            Ok(Body::Length(first.parse().map_err(|_| Stop::Invalid)?))
         }
-        ([te], []) if te.eq_ignore_ascii_case("chunked") && version == "HTTP/1.1" => Body::Chunked,
-        _ => return Err(Stop::Invalid),
-    };
+        ([te], []) if te.eq_ignore_ascii_case("chunked") && version == "HTTP/1.1" => {
+            Ok(Body::Chunked)
+        }
+        _ => Err(Stop::Invalid),
+    }
+}
+
+/// Parse and check a request head (ending in an empty line). Strict: every
+/// line ends in CRLF, no folded or nameless headers, one Host, and a body
+/// length nobody can read two ways.
+fn parse_head(head: &[u8]) -> Result<Head, Stop> {
+    let (request_line, header_lines) = split_head_lines(head)?;
+    let req = parse_request_line(request_line)?;
+    let mut hosts: Vec<String> = absolute_uri_host(req.target).into_iter().collect();
+    let headers = filter_headers(request_line, &header_lines, &mut hosts)?;
+    let body = resolve_body_framing(&headers.encodings, &headers.lengths, req.version)?;
     Ok(Head {
-        bytes: out.into_bytes(),
+        bytes: headers.bytes,
         hosts,
         body,
-        websocket,
+        websocket: headers.websocket,
     })
+}
+
+/// Read one CRLF-terminated line bounded by `MAX_HTTP_LINE`, rejecting bare
+/// CR, LF, or NUL bytes. Returns `Ok(None)` when more input is needed.
+fn read_crlf_line(rest: &[u8]) -> Result<Option<(&[u8], usize)>, Stop> {
+    let Some(end) = find(rest, b"\r\n") else {
+        if rest.len() > MAX_HTTP_LINE {
+            return Err(Stop::Invalid);
+        }
+        return Ok(None);
+    };
+    let line = &rest[..end];
+    if line.len() > MAX_HTTP_LINE || line.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(Stop::Invalid);
+    }
+    Ok(Some((line, end + 2)))
+}
+
+fn parse_chunk_size(line: &[u8]) -> Option<u64> {
+    let size = line.split(|b| *b == b';').next().unwrap_or_default();
+    std::str::from_utf8(size)
+        .ok()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+}
+
+fn is_valid_trailer_line(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    std::str::from_utf8(&line[..colon])
+        .ok()
+        .is_some_and(is_token)
 }
 
 impl HttpGate {
@@ -482,6 +570,102 @@ impl HttpGate {
         };
     }
 
+    fn step_head(
+        &mut self,
+        rest: &[u8],
+        sites: &dyn Sites,
+        out: &mut Vec<u8>,
+    ) -> Result<Step, Stop> {
+        let Some(end) = find(rest, b"\r\n\r\n") else {
+            if rest.len() > MAX_HTTP_HEAD {
+                return Err(Stop::Invalid);
+            }
+            return Ok(Step::NeedMore);
+        };
+        let head = parse_head(&rest[..end + 4])?;
+        if let Some(host) = head.hosts.iter().find(|h| sites.blocked(h)) {
+            return Err(Stop::Blocked(host.clone()));
+        }
+        if !head.hosts.iter().all(|h| sites.reaches(h)) {
+            return Err(Stop::Invalid);
+        }
+        // A switch of protocols is only followed on a fresh connection.
+        if head.websocket && self.started {
+            return Err(Stop::Invalid);
+        }
+        for h in &head.hosts {
+            sites.observed(h);
+        }
+        out.extend_from_slice(&head.bytes);
+        if !self.started {
+            self.first_hosts = head.hosts;
+        }
+        self.started = true;
+        self.upgrade = head.websocket;
+        match head.body {
+            Body::Length(0) => self.request_done(),
+            Body::Length(n) => self.state = Gate::Body(n),
+            Body::Chunked => self.state = Gate::ChunkSize,
+        }
+        Ok(Step::Consumed(end + 4))
+    }
+
+    fn step_body_bytes(&mut self, rest: &[u8], n: u64, out: &mut Vec<u8>) -> Step {
+        let take = rest.len().min(usize::try_from(n).unwrap_or(usize::MAX));
+        out.extend_from_slice(&rest[..take]);
+        let left = n - take as u64;
+        match (self.state, left) {
+            (Gate::Body(_), 0) => self.request_done(),
+            (Gate::Body(_), _) => self.state = Gate::Body(left),
+            (_, 0) => self.state = Gate::ChunkEnd,
+            _ => self.state = Gate::ChunkData(left),
+        }
+        Step::Consumed(take)
+    }
+
+    fn step_chunk_end(&mut self, rest: &[u8], out: &mut Vec<u8>) -> Result<Step, Stop> {
+        if rest.len() < 2 {
+            return Ok(Step::NeedMore);
+        }
+        if &rest[..2] != b"\r\n" {
+            return Err(Stop::Invalid);
+        }
+        out.extend_from_slice(b"\r\n");
+        self.state = Gate::ChunkSize;
+        Ok(Step::Consumed(2))
+    }
+
+    fn step_chunk_size(&mut self, rest: &[u8], out: &mut Vec<u8>) -> Result<Step, Stop> {
+        let Some((line, consumed)) = read_crlf_line(rest)? else {
+            return Ok(Step::NeedMore);
+        };
+        let size = parse_chunk_size(line).ok_or(Stop::Invalid)?;
+        self.state = if size == 0 {
+            self.trailers = 0;
+            Gate::Trailers
+        } else {
+            Gate::ChunkData(size)
+        };
+        out.extend_from_slice(&rest[..consumed]);
+        Ok(Step::Consumed(consumed))
+    }
+
+    fn step_trailers(&mut self, rest: &[u8], out: &mut Vec<u8>) -> Result<Step, Stop> {
+        let Some((line, consumed)) = read_crlf_line(rest)? else {
+            return Ok(Step::NeedMore);
+        };
+        if line.is_empty() {
+            self.request_done();
+        } else {
+            self.trailers += line.len();
+            if self.trailers > MAX_HTTP_HEAD || !is_valid_trailer_line(line) {
+                return Err(Stop::Invalid);
+            }
+        }
+        out.extend_from_slice(&rest[..consumed]);
+        Ok(Step::Consumed(consumed))
+    }
+
     fn run(&mut self, sites: &dyn Sites, out: &mut Vec<u8>) -> Result<(), Stop> {
         let data = std::mem::take(&mut self.pending);
         let mut pos = 0;
@@ -490,118 +674,22 @@ impl HttpGate {
             if rest.is_empty() {
                 break Ok(());
             }
-            match self.state {
+            let step = match self.state {
                 Gate::Open => {
                     out.extend_from_slice(rest);
-                    pos = data.len();
+                    Ok(Step::Consumed(rest.len()))
                 }
-                Gate::AwaitUpgrade => break Ok(()),
-                Gate::Head => {
-                    let Some(end) = find(rest, b"\r\n\r\n") else {
-                        if rest.len() > MAX_HTTP_HEAD {
-                            break Err(Stop::Invalid);
-                        }
-                        break Ok(());
-                    };
-                    let head = match parse_head(&rest[..end + 4]) {
-                        Ok(h) => h,
-                        Err(e) => break Err(e),
-                    };
-                    if let Some(host) = head.hosts.iter().find(|h| sites.blocked(h)) {
-                        break Err(Stop::Blocked(host.clone()));
-                    }
-                    if !head.hosts.iter().all(|h| sites.reaches(h)) {
-                        break Err(Stop::Invalid);
-                    }
-                    // A switch of protocols is only followed on a fresh connection.
-                    if head.websocket && self.started {
-                        break Err(Stop::Invalid);
-                    }
-                    for h in &head.hosts {
-                        sites.observed(h);
-                    }
-                    out.extend_from_slice(&head.bytes);
-                    pos += end + 4;
-                    if !self.started {
-                        self.first_hosts = head.hosts;
-                    }
-                    self.started = true;
-                    self.upgrade = head.websocket;
-                    match head.body {
-                        Body::Length(0) => self.request_done(),
-                        Body::Length(n) => self.state = Gate::Body(n),
-                        Body::Chunked => self.state = Gate::ChunkSize,
-                    }
-                }
-                Gate::Body(n) | Gate::ChunkData(n) => {
-                    let take = rest.len().min(usize::try_from(n).unwrap_or(usize::MAX));
-                    out.extend_from_slice(&rest[..take]);
-                    pos += take;
-                    let left = n - take as u64;
-                    match (self.state, left) {
-                        (Gate::Body(_), 0) => self.request_done(),
-                        (Gate::Body(_), _) => self.state = Gate::Body(left),
-                        (_, 0) => self.state = Gate::ChunkEnd,
-                        _ => self.state = Gate::ChunkData(left),
-                    }
-                }
-                Gate::ChunkEnd => {
-                    if rest.len() < 2 {
-                        break Ok(());
-                    }
-                    if &rest[..2] != b"\r\n" {
-                        break Err(Stop::Invalid);
-                    }
-                    out.extend_from_slice(b"\r\n");
-                    pos += 2;
-                    self.state = Gate::ChunkSize;
-                }
-                Gate::ChunkSize | Gate::Trailers => {
-                    let Some(end) = find(rest, b"\r\n") else {
-                        if rest.len() > MAX_HTTP_LINE {
-                            break Err(Stop::Invalid);
-                        }
-                        break Ok(());
-                    };
-                    let line = &rest[..end];
-                    if line.len() > MAX_HTTP_LINE
-                        || line.iter().any(|b| matches!(b, b'\r' | b'\n' | 0))
-                    {
-                        break Err(Stop::Invalid);
-                    }
-                    if self.state == Gate::ChunkSize {
-                        let size = line.split(|b| *b == b';').next().unwrap_or_default();
-                        let size = std::str::from_utf8(size)
-                            .ok()
-                            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .and_then(|s| u64::from_str_radix(s, 16).ok());
-                        let Some(size) = size else {
-                            break Err(Stop::Invalid);
-                        };
-                        self.state = if size == 0 {
-                            self.trailers = 0;
-                            Gate::Trailers
-                        } else {
-                            Gate::ChunkData(size)
-                        };
-                    } else if line.is_empty() {
-                        self.request_done();
-                    } else {
-                        self.trailers += line.len();
-                        if self.trailers > MAX_HTTP_HEAD
-                            || !line
-                                .split(|b| *b == b':')
-                                .next()
-                                .and_then(|n| std::str::from_utf8(n).ok())
-                                .is_some_and(is_token)
-                            || !line.contains(&b':')
-                        {
-                            break Err(Stop::Invalid);
-                        }
-                    }
-                    out.extend_from_slice(&rest[..end + 2]);
-                    pos += end + 2;
-                }
+                Gate::AwaitUpgrade => Ok(Step::NeedMore),
+                Gate::Head => self.step_head(rest, sites, out),
+                Gate::Body(n) | Gate::ChunkData(n) => Ok(self.step_body_bytes(rest, n, out)),
+                Gate::ChunkEnd => self.step_chunk_end(rest, out),
+                Gate::ChunkSize => self.step_chunk_size(rest, out),
+                Gate::Trailers => self.step_trailers(rest, out),
+            };
+            match step {
+                Ok(Step::Consumed(n)) => pos += n,
+                Ok(Step::NeedMore) => break Ok(()),
+                Err(e) => break Err(e),
             }
         };
         self.pending = data[pos..].to_vec();
