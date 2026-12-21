@@ -8,17 +8,20 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
 
+use deepwork_core::model::{redirect_url_host, validate_redirect_url};
 use deepwork_core::{format_duration, format_time};
 
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_HTTP_HEAD: usize = 16 * 1024;
 
 /// Active block metadata associated with a blocked domain or allowlist rule.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct BlockMeta {
     pub block_name: String,
     pub unblock_at: Option<f64>,
     pub break_available: bool,
+    pub message: Option<String>,
+    pub redirect_url: Option<String>,
 }
 
 impl BlockMeta {
@@ -33,6 +36,8 @@ impl BlockMeta {
         if replace_owner {
             self.block_name = other.block_name.clone();
             self.unblock_at = other.unblock_at;
+            self.message = other.message.clone();
+            self.redirect_url = other.redirect_url.clone();
         }
         self.break_available &= other.break_available;
     }
@@ -754,6 +759,15 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
         None => String::new(),
     };
 
+    let quote_html = match meta
+        .and_then(|m| m.message.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(msg) => escape_html(msg),
+        None => "Stay focused &mdash; it&rsquo;ll still be there when your block ends.".to_string(),
+    };
+
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
          <title>Blocked &mdash; DeepWork</title><style>\
@@ -783,7 +797,7 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
          .hint{{background:rgba(98,160,234,.16);color:#99c1f1}}}}\
          </style></head><body><main><div class=icon aria-hidden=\"true\">&#x1F6E1;</div><h1>Blocked by DeepWork</h1>\
          <div class=host>{host_display}</div>{details_html}\
-         <p class=quote>Stay focused &mdash; it&rsquo;ll still be there when your block ends.</p>\
+         <p class=quote>{quote_html}</p>\
          </main></body></html>"
     );
     format!(
@@ -791,6 +805,31 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
          Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// Build the plain-HTTP response for a blocked request: an `HTTP/1.1 302 Found`
+/// redirect when a safe `http://` or `https://` redirect URL is configured and
+/// its target host is not currently blocked by `rules`, otherwise the 403 HTML
+/// [`block_page`].
+pub fn block_response(host: &str, meta: Option<&BlockMeta>, rules: &WebRules, now: f64) -> String {
+    if let Some(raw_url) = meta.and_then(|m| m.redirect_url.as_deref()) {
+        // Strip CR/LF defensively before validation to prevent header injection.
+        let cleaned: String = raw_url
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        if let Ok(safe_url) = validate_redirect_url(&cleaned)
+            && !safe_url.is_empty()
+            && let Some(target_host) = redirect_url_host(&safe_url)
+            && !rules.is_blocked(&target_host)
+        {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: {safe_url}\r\nCache-Control: no-store\r\n\
+                 Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    }
+    block_page(host, meta, now)
 }
 
 #[cfg(test)]

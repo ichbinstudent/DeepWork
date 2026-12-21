@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::schedule::{WEEK_MINUTES, normalize_schedule, schedule_minutes};
-use super::validation::{ValidationError, invalid};
+use super::validation::{
+    ValidationError, invalid, validate_block_message, validate_block_quotes, validate_redirect_url,
+};
 
 /// Default advance warning lead times (in minutes) before a scheduled block
 /// starts, a break ends, or a scheduled freeze begins.
@@ -19,6 +21,8 @@ pub const MAX_WARNING_MINUTES: u32 = 60;
 pub const MAX_FREEZE_SCHEDULE_WINDOW_MINUTES: u32 = 12 * 60;
 /// Minimum unlocked gap between consecutive scheduled freeze windows (30 minutes).
 pub const MIN_FREEZE_SCHEDULE_GAP_MINUTES: u32 = 30;
+/// Maximum number of global motivational quotes.
+pub const MAX_BLOCK_QUOTES: usize = 50;
 /// Default OS inactivity timeout (in minutes) before focus stats and usage
 /// metering pause.
 pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u32 = 3;
@@ -26,7 +30,7 @@ pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u32 = 3;
 pub const MAX_IDLE_TIMEOUT_MINUTES: u32 = 240;
 
 /// Global switches that make website blocking harder to get around, plus
-/// notification, activity gating, and recurring freeze preferences.
+/// notification, block-page, activity gating, and recurring freeze preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -46,6 +50,15 @@ pub struct Settings {
     /// Whether the recurring weekly freeze schedule is active.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub freeze_schedule_enabled: bool,
+    /// Global default custom message shown on HTTP block pages and HTTPS notifications.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub block_message: String,
+    /// Global list of motivational quotes rotated across blocks when no custom message is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_quotes: Vec<String>,
+    /// Global default HTTP/HTTPS redirect URL for blocked plain HTTP requests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirect_url: String,
     /// Minutes of OS inactivity before focus stats and usage metering pause
     /// (`0` disables idle pause; screen-lock still pauses accounting).
     pub idle_timeout_minutes: u32,
@@ -82,6 +95,9 @@ impl Default for Settings {
             warning_minutes: DEFAULT_WARNING_MINUTES.to_vec(),
             freeze_schedule: Vec::new(),
             freeze_schedule_enabled: false,
+            block_message: String::new(),
+            block_quotes: Vec::new(),
+            redirect_url: String::new(),
             idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
             foreground_app_metering: true,
         }
@@ -243,6 +259,9 @@ pub fn validate_idle_timeout_minutes(minutes: u32) -> Result<u32, ValidationErro
 pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationError> {
     settings.warning_minutes = validate_warning_minutes(&settings.warning_minutes)?;
     settings.freeze_schedule = validate_freeze_schedule(&settings.freeze_schedule)?;
+    settings.block_message = validate_block_message(&settings.block_message)?;
+    settings.block_quotes = validate_block_quotes(&settings.block_quotes)?;
+    settings.redirect_url = validate_redirect_url(&settings.redirect_url)?;
     settings.idle_timeout_minutes = validate_idle_timeout_minutes(settings.idle_timeout_minutes)?;
     Ok(settings)
 }

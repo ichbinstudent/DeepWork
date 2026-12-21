@@ -35,7 +35,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use self::sites::{Names, ip_literal, is_name, local_network};
 use super::netfilter::FilterPorts;
 use crate::webfilter::{
-    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, WebRules, block_page, matched_domain,
+    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, WebRules, block_response, matched_domain,
     read_client_hello,
 };
 
@@ -668,11 +668,15 @@ impl Read for Deadline<'_> {
     }
 }
 
-fn refuse(client: &TcpStream, shared: &Shared, page: Option<(&str, Option<&BlockMeta>)>) {
+fn refuse(
+    client: &TcpStream,
+    shared: &Shared,
+    page: Option<(&str, Option<&BlockMeta>, &WebRules)>,
+) {
     shared.refused.fetch_add(1, Ordering::Relaxed);
-    if let Some((host, meta)) = page {
-        let html = block_page(host, meta, deepwork_core::now());
-        let _ = (&*client).write_all(html.as_bytes());
+    if let Some((host, meta, rules)) = page {
+        let resp = block_response(host, meta, rules, deepwork_core::now());
+        let _ = (&*client).write_all(resp.as_bytes());
     }
     let _ = client.shutdown(Shutdown::Both);
 }
@@ -741,7 +745,11 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) 
                             None => (host.clone(), None),
                         };
                         shared.record_refusal(&host, &rule, meta.clone());
-                        refuse(&client, shared, Some((&host, meta.as_ref())));
+                        refuse(
+                            &client,
+                            shared,
+                            Some((&host, meta.as_ref(), &route.blocked.rules)),
+                        );
                         return Ok(());
                     }
                     Err(Stop::Invalid) => {
