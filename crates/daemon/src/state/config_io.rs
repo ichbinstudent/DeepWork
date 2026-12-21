@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, LockKind, Settings, WEEK_MINUTES, schedule_minutes,
-    validate_config_at, validate_settings, weakening_reasons,
+    Block, CompiledSchedule, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS, ExitCooldownAction,
+    LockKind, Settings, WEEK_MINUTES, schedule_minutes, validate_config_at, validate_settings,
+    weakening_reasons,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
@@ -11,7 +12,18 @@ use deepwork_core::protocol::{
 };
 
 use super::blocks::{check_protection, locked_weakening_error};
-use super::{Daemon, MAX_BLOCKS, MAX_TOTAL_WEBSITES, R, RequestError};
+use super::{Daemon, MAX_BLOCKS, MAX_TOTAL_WEBSITES, R, RequestError, seconds_text};
+
+#[derive(Default)]
+struct ImportStaging {
+    blocks: Vec<Block>,
+    existing_count: usize,
+    weakened_unlocked: Vec<String>,
+    invalidated_challenges: Vec<String>,
+    left_random_locks: Vec<String>,
+    left_cooldown_locks: Vec<String>,
+    report: ImportReport,
+}
 
 impl Daemon {
     fn export_bundle(&self, include_stats: bool, now: f64) -> ExportBundle {
@@ -61,23 +73,29 @@ impl Daemon {
         let settings = validate_settings(bundle.settings).map_err(|e| e.0)?;
         self.check_settings_change(&settings, now)?;
 
-        let mut staged_blocks: Vec<Block> = match mode {
+        let blocks = match mode {
             ImportMode::Merge => self.p.blocks.clone(),
             ImportMode::Replace => Vec::new(),
         };
-        let mut report = ImportReport::default();
+        let mut staging = ImportStaging {
+            existing_count: blocks.len(),
+            blocks,
+            ..Default::default()
+        };
 
         for entry in bundle.blocks {
-            self.stage_import_block(&mut staged_blocks, entry, mode, now, &mut report)?;
+            self.stage_import_block(&mut staging, entry, mode, now)?;
         }
-        self.validate_staged_blocks(&staged_blocks, now)?;
+        self.validate_staged_blocks(&staging.blocks, now)?;
         let staged_stats = if import_stats {
-            self.stage_import_stats(bundle.stats, mode, &mut report)?
+            self.stage_import_stats(bundle.stats, mode, &mut staging.report)?
         } else {
             None
         };
+        self.enforce_import_exit_cooldowns(&staging.weakened_unlocked, &mut staging.blocks, now)?;
 
-        self.commit_import(staged_blocks, settings, staged_stats, mode, now);
+        let mut report = std::mem::take(&mut staging.report);
+        self.commit_import(staging, settings, staged_stats, mode, now);
         report.settings_applied = true;
         Ok(report)
     }
@@ -115,6 +133,21 @@ impl Daemon {
                     ),
                 ));
             }
+            if let Some(b) = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.config.lock == LockKind::None && b.in_window(now))
+            {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is currently active, so you can't replace all blocks right now. \
+                         Stop or delete active blocks first.",
+                        b.config.name
+                    ),
+                ));
+            }
             if self.is_frozen(now) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
@@ -127,12 +160,12 @@ impl Daemon {
 
     fn stage_import_block(
         &self,
-        staged_blocks: &mut Vec<Block>,
+        staging: &mut ImportStaging,
         entry: ExportBlock,
         mode: ImportMode,
         now: f64,
-        report: &mut ImportReport,
     ) -> R<()> {
+        let staged_blocks = &mut staging.blocks;
         let match_idx = if mode == ImportMode::Merge {
             entry
                 .id
@@ -163,7 +196,7 @@ impl Daemon {
             } else {
                 cfg.name.trim()
             };
-            report.warnings.push(format!(
+            staging.report.warnings.push(format!(
                 "“{display_name}” used a password lock, which is not included in backups. \
                  It was imported without a lock — set a new password in the block editor."
             ));
@@ -190,20 +223,40 @@ impl Daemon {
             )?;
 
             if *staged_blocks[idx].config == new_cfg {
-                report.blocks_skipped += 1;
+                staging.report.blocks_skipped += 1;
                 return Ok(());
             }
 
-            if staged_blocks[idx].settings_locked(now, &self.boot_id) {
-                let reasons = weakening_reasons(&staged_blocks[idx].config, &new_cfg, false);
-                if !reasons.is_empty() {
-                    return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
+            self.check_not_frozen(now)?;
+
+            let settings_locked = staged_blocks[idx].settings_locked(now, &self.boot_id);
+            let unlocked_active = idx < staging.existing_count
+                && staged_blocks[idx].config.lock == LockKind::None
+                && staged_blocks[idx].in_window(now);
+            let reasons = if settings_locked || unlocked_active {
+                weakening_reasons(&staged_blocks[idx].config, &new_cfg, false)
+            } else {
+                Vec::new()
+            };
+            if settings_locked && !reasons.is_empty() {
+                return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
+            }
+            if unlocked_active && !reasons.is_empty() {
+                let id = staged_blocks[idx].id.clone();
+                if !staging.weakened_unlocked.contains(&id) {
+                    staging.weakened_unlocked.push(id);
                 }
             }
 
             let b = &mut staged_blocks[idx];
             if new_cfg.lock != LockKind::Password {
                 b.password_hash.clear();
+            }
+            if new_cfg.lock != LockKind::None {
+                b.rt.exit_cooldowns.clear();
+            }
+            if new_cfg.lock != LockKind::Cooldown {
+                b.rt.cooldown_unlock_at = 0.0;
             }
             if new_cfg.protect_until > now && new_cfg.protect_until != b.config.protect_until {
                 b.rt.protect_boot_id = self.boot_id.clone();
@@ -219,8 +272,22 @@ impl Daemon {
                     start
                 };
             }
+            let challenge_invalidated =
+                new_cfg.lock != LockKind::Random || new_cfg.random_length != b.config.random_length;
+            let left_random_lock = new_cfg.lock != LockKind::Random;
+            let left_cooldown_lock = new_cfg.lock != LockKind::Cooldown;
+            let id = b.id.clone();
             b.config = Arc::new(new_cfg);
-            report.blocks_updated += 1;
+            if challenge_invalidated {
+                staging.invalidated_challenges.push(id.clone());
+            }
+            if left_random_lock {
+                staging.left_random_locks.push(id.clone());
+            }
+            if left_cooldown_lock {
+                staging.left_cooldown_locks.push(id);
+            }
+            staging.report.blocks_updated += 1;
         } else {
             self.check_supported(&new_cfg, None, None, None, None, None)?;
             let mut b = Block::new(new_cfg);
@@ -228,7 +295,70 @@ impl Daemon {
                 b.rt.protect_boot_id = self.boot_id.clone();
             }
             staged_blocks.push(b);
-            report.blocks_added += 1;
+            staging.report.blocks_added += 1;
+        }
+        Ok(())
+    }
+
+    fn enforce_import_exit_cooldowns(
+        &mut self,
+        ids: &[String],
+        staged_blocks: &mut [Block],
+        now: f64,
+    ) -> R<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut first_err: Option<RequestError> = None;
+        for id in ids {
+            let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *id) else {
+                continue;
+            };
+            if b.config.lock != LockKind::None || !b.in_window(now) {
+                continue;
+            }
+            let until =
+                b.rt.exit_cooldowns
+                    .get(&ExitCooldownAction::Update)
+                    .copied()
+                    .unwrap_or(0.0);
+            if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+                continue;
+            }
+            let name = b.config.name.clone();
+            let err = if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
+                b.rt.exit_cooldowns
+                    .insert(ExitCooldownAction::Update, now + EXIT_COOLDOWN_SECONDS);
+                self.runtime_dirty = true;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Weakening “{name}” requires a {}-second cooldown. Try again in {}.",
+                        EXIT_COOLDOWN_SECONDS as u64,
+                        seconds_text(EXIT_COOLDOWN_SECONDS)
+                    ),
+                )
+            } else {
+                let remaining = until - now;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Cooldown active for “{name}”. Try again in {}.",
+                        seconds_text(remaining)
+                    ),
+                )
+            };
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        for id in ids {
+            if let Some(b) = staged_blocks.iter_mut().find(|b| b.id == *id) {
+                b.rt.exit_cooldowns.remove(&ExitCooldownAction::Update);
+            }
         }
         Ok(())
     }
@@ -340,7 +470,7 @@ impl Daemon {
 
     fn commit_import(
         &mut self,
-        staged_blocks: Vec<Block>,
+        staging: ImportStaging,
         settings: Settings,
         staged_stats: Option<Stats>,
         mode: ImportMode,
@@ -348,7 +478,7 @@ impl Daemon {
     ) {
         // All validations succeeded — commit atomically.
         self.order_locked_sites(now);
-        self.p.blocks = staged_blocks;
+        self.p.blocks = staging.blocks;
         self.p.settings = settings;
         if let Some(stats) = staged_stats {
             self.p.stats = stats;
@@ -381,9 +511,22 @@ impl Daemon {
         }
         if mode == ImportMode::Replace {
             self.challenges.clear();
+            self.random_backoff.clear();
+            self.challenge_requests.clear();
+            self.announced_cooldowns.clear();
             self.p.guesses.clear();
             self.verifying.clear();
         } else {
+            for id in &staging.invalidated_challenges {
+                self.challenges.remove(id);
+            }
+            for id in &staging.left_random_locks {
+                self.random_backoff.remove(id);
+                self.challenge_requests.remove(id);
+            }
+            for id in &staging.left_cooldown_locks {
+                self.announced_cooldowns.remove(id);
+            }
             self.p.guesses.retain(|id, _| {
                 self.p
                     .blocks
