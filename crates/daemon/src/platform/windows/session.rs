@@ -8,9 +8,9 @@
 //! `CreateProcessAsUserW` on `winsta0\default`.
 
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::{MaybeUninit, size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::ptr::{null, null_mut};
+use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -239,27 +239,32 @@ fn active_user_sessions() -> Result<Vec<u32>, String> {
 }
 
 fn is_session_locked(session_id: u32) -> bool {
-    let mut buf: *mut u16 = null_mut();
+    let mut buf = MaybeUninit::<*mut u16>::uninit();
     let mut bytes: u32 = 0;
-    // SAFETY: valid out pointers; buffer is freed by `WtsBuf`.
+    // SAFETY: valid out pointers; on success WTS writes `buf` and `WtsBuf` frees it.
     let ok = unsafe {
         WTSQuerySessionInformationW(
             WTS_CURRENT_SERVER_HANDLE,
             session_id,
             WTSSessionInfoEx,
-            &mut buf,
+            buf.as_mut_ptr(),
             &mut bytes,
         )
     };
     if ok == 0 {
         return false;
     }
+    // SAFETY: `WTSQuerySessionInformationW` succeeded and initialized `buf`.
+    let buf = unsafe { buf.assume_init() };
     let _guard = WtsBuf(buf.cast());
-    if buf.is_null() || (bytes as usize) < size_of::<WTSINFOEXW>() {
+    let Some(ptr) = NonNull::new(buf) else {
+        return false;
+    };
+    if (bytes as usize) < size_of::<WTSINFOEXW>() {
         return false;
     }
-    // SAFETY: `bytes >= size_of::<WTSINFOEXW>()` and `buf` is valid for reads.
-    let info = unsafe { std::ptr::read_unaligned(buf.cast::<WTSINFOEXW>()) };
+    // SAFETY: `ptr` is non-null, `bytes >= size_of::<WTSINFOEXW>()`, and `buf` is valid for reads.
+    let info = unsafe { ptr.cast::<WTSINFOEXW>().read_unaligned() };
     if info.Level != 1 {
         return false;
     }
