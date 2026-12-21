@@ -36,6 +36,15 @@ pub(super) fn build_locked_banner(
             "Protected until {}. {locked_hint}",
             format_time(b.config.protect_until)
         ),
+        Some(b) if b.settings_locked && !b.active && b.commitment_locked => {
+            match b.next_sched_start {
+                Some(start) => format!(
+                    "Starts soon ({}) — committed. {locked_hint}",
+                    format_time(start)
+                ),
+                None => format!("Starts soon — committed. {locked_hint}"),
+            }
+        }
         _ => format!("This block is locked. {locked_hint}"),
     });
     banner.set_revealed(locked);

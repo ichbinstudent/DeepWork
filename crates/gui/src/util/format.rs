@@ -216,6 +216,11 @@ pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
         && let Some(next) = b.next_sched_start
     {
         s.push_str(&format!(" · Next: {}", format_time(next)));
+    } else if b.commitment_locked {
+        match b.next_sched_start {
+            Some(next) => s.push_str(&format!(" · Starts at {} (committed)", format_time(next))),
+            None => s.push_str(" · Committed"),
+        }
     }
     s
 }

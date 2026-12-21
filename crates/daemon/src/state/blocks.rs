@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_SECONDS, ExitCooldown,
     ExitCooldownAction, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS,
@@ -41,6 +42,68 @@ pub(super) fn locked_weakening_error(cfg: &BlockConfig, reasons: &[&str]) -> Req
         ErrorCode::Locked,
         format!(
             "“{}” is locked, so you can't {}. {allowed_edits}",
+            cfg.name,
+            join_human(reasons)
+        ),
+    )
+}
+
+pub(super) fn commitment_locked_error(
+    cfg: &BlockConfig,
+    action: &str,
+    start: f64,
+    now: f64,
+) -> RequestError {
+    let at = format_time(start);
+    let in_text = seconds_text((start - now).max(1.0));
+    let when = if at.is_empty() {
+        format!("in {in_text}")
+    } else {
+        format!("at {at} (in {in_text})")
+    };
+    let msg = if cfg.lock.is_strict() {
+        format!(
+            "“{}” starts {when} and is committed, so it can't be {action}.",
+            cfg.name
+        )
+    } else if cfg.lock == LockKind::Restart {
+        format!(
+            "“{}” starts {when} and is committed until you restart your computer.",
+            cfg.name
+        )
+    } else {
+        format!(
+            "“{}” starts {when} and is committed. Unlock its settings first.",
+            cfg.name
+        )
+    };
+    RequestError::new(ErrorCode::Locked, msg)
+}
+
+pub(super) fn commitment_weakening_error(
+    cfg: &BlockConfig,
+    reasons: &[&str],
+    start: f64,
+    now: f64,
+) -> RequestError {
+    let at = format_time(start);
+    let in_text = seconds_text((start - now).max(1.0));
+    let when = if at.is_empty() {
+        format!("in {in_text}")
+    } else {
+        format!("at {at} (in {in_text})")
+    };
+    let suffix = if cfg.lock.is_strict() {
+        "Wait until the scheduled window ends."
+    } else if cfg.lock == LockKind::Restart {
+        "It unlocks after you restart your computer."
+    } else {
+        "Unlock its settings first."
+    };
+    RequestError::new(
+        ErrorCode::Locked,
+        format!(
+            "“{}” starts {when} and is committed, so you can't {}. {suffix}",
             cfg.name,
             join_human(reasons)
         ),
@@ -279,27 +342,58 @@ impl Daemon {
         )?;
         self.check_hardcore(Some(id), &new)?;
         self.check_hardcore_update_length(id, &new, now)?;
-        let b = self.block_mut(id)?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
-        let settings_locked = b.settings_locked(now, &boot);
-        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
-        let mut reasons = if settings_locked || unlocked_active {
-            weakening_reasons(&b.config, &new, password_hash.is_some())
-        } else {
-            Vec::new()
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let (base_settings_locked, commitment_start, unlocked_active, reasons, needs_pw, old_cfg) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            let base_settings_locked =
+                b.settings_locked_for_window(now, &boot, in_window, in_undo_grace);
+            let commitment_start =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
+            let settings_locked = base_settings_locked || commitment_start.is_some();
+            let unlocked_active = b.config.lock == LockKind::None && in_window;
+            let mut reasons = if settings_locked || unlocked_active {
+                weakening_reasons(&b.config, &new, password_hash.is_some())
+            } else {
+                Vec::new()
+            };
+            if settings_locked {
+                if new.block_message != b.config.block_message {
+                    reasons.push("change the block message");
+                }
+                if new.redirect_url != b.config.redirect_url {
+                    reasons.push("change the redirect URL");
+                }
+            }
+            let needs_pw = new.lock == LockKind::Password
+                && password_hash.is_none()
+                && b.password_hash.is_empty();
+            (
+                base_settings_locked,
+                commitment_start,
+                unlocked_active,
+                reasons,
+                needs_pw,
+                Arc::clone(&b.config),
+            )
         };
-        if settings_locked {
-            if new.block_message != b.config.block_message {
-                reasons.push("change the block message");
+        if !reasons.is_empty() {
+            if base_settings_locked {
+                return Err(locked_weakening_error(&old_cfg, &reasons));
             }
-            if new.redirect_url != b.config.redirect_url {
-                reasons.push("change the redirect URL");
+            if let Some(start) = commitment_start {
+                return Err(commitment_weakening_error(&old_cfg, &reasons, start, now));
             }
         }
-        if settings_locked && !reasons.is_empty() {
-            return Err(locked_weakening_error(&b.config, &reasons));
-        }
-        if new.lock == LockKind::Password && password_hash.is_none() && b.password_hash.is_empty() {
+        if needs_pw {
             return Err("A password lock needs a password".into());
         }
         if unlocked_active && !reasons.is_empty() {
@@ -509,15 +603,31 @@ impl Daemon {
     pub(super) fn delete(&mut self, id: &str, now: f64) -> R<()> {
         self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if b.settings_locked(now, &boot) {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!(
-                    "“{}” is locked and can't be deleted right now",
-                    b.config.name
-                ),
-            ));
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            if b.settings_locked_for_window(now, &boot, in_window, in_undo_grace) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked and can't be deleted right now",
+                        b.config.name
+                    ),
+                ));
+            }
+            if let Some(start) =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+            {
+                return Err(commitment_locked_error(&b.config, "deleted", start, now));
+            }
         }
         self.require_exit_cooldown(id, ExitCooldownAction::Delete, "Deleting", now)?;
         self.p.blocks.retain(|b| b.id != id);
@@ -833,18 +943,36 @@ impl Daemon {
         }
         self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if !b.config.schedule_enabled || b.config.schedule.is_empty() {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                format!("“{}” does not have an active schedule", b.config.name),
-            ));
-        }
-        if b.settings_locked(now, &boot) || b.session_locked(now, &boot) {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!("“{}” is locked. Unlock it first.", b.config.name),
-            ));
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            if !b.config.schedule_enabled || b.config.schedule.is_empty() {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    format!("“{}” does not have an active schedule", b.config.name),
+                ));
+            }
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            if b.settings_locked_for_window(now, &boot, in_window, in_undo_grace)
+                || b.session_locked_for_window(now, &boot, in_window, in_undo_grace)
+            {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("“{}” is locked. Unlock it first.", b.config.name),
+                ));
+            }
+            if let Some(start) =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+            {
+                return Err(commitment_locked_error(&b.config, "paused", start, now));
+            }
         }
         self.require_exit_cooldown(
             id,
@@ -864,7 +992,7 @@ impl Daemon {
     pub(super) fn skip_next_schedule(&mut self, id: &str, now: f64) -> R<()> {
         self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
-        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
         let target_end = {
             let b = self
@@ -879,11 +1007,20 @@ impl Daemon {
                     format!("“{}” does not have an active schedule", b.config.name),
                 ));
             }
-            if b.settings_locked(now, &boot) || b.session_locked(now, &boot) {
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            if b.settings_locked_for_window(now, &boot, in_window, in_undo_grace)
+                || b.session_locked_for_window(now, &boot, in_window, in_undo_grace)
+            {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!("“{}” is locked. Unlock it first.", b.config.name),
                 ));
+            }
+            if let Some(start) =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+            {
+                return Err(commitment_locked_error(&b.config, "skipped", start, now));
             }
             let compiled = self.compiled_schedules.get(id);
             let current_sched = match compiled {
@@ -968,11 +1105,16 @@ impl Daemon {
                 format!("Freeze isn't available on {} yet", self.caps.os),
             ));
         }
-        let boot = &self.boot_id;
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
         let frozen = self.is_frozen(now);
         let reasons = settings_weakening(&self.p.settings, settings);
         if !reasons.is_empty() {
-            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, boot)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| {
+                let in_window = self.block_window_at(b, now, mow).is_some();
+                let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+                self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+            }) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(

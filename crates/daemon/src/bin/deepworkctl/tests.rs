@@ -1740,6 +1740,113 @@ fn run_dismiss_recovery_and_status_dismiss_flag() {
 }
 
 #[test]
+fn commitment_locked_status_formatting_and_locked_exit() {
+    let now = 1_700_000_000.0;
+    let mut b = sample_block("b1", "Deep");
+    b.config.lock = LockKind::Strict;
+    b.locked = true;
+    b.settings_locked = true;
+    b.commitment_locked = true;
+    b.lock_reason = Some(LockKind::Strict);
+    b.next_sched_start = Some(now + 240.0);
+
+    let line = format_status_line(&b, now);
+    assert!(line.contains("🔒"), "{line}");
+    assert!(line.contains("starts in 4 min (committed)"), "{line}");
+    assert!(line.contains("(lock: strict)"), "{line}");
+
+    let status = Status {
+        version: "test".into(),
+        blocks: vec![b],
+        ..Default::default()
+    };
+    assert_eq!(locked_exit_code(Ok(status), now), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn pause_schedule_and_skip_next_handle_commitment_locked_refusal() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-commit-lock-test-{}-{:?}.sock",
+        std::process::id(),
+        thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let mut blk = sample_block("b1", "Deep");
+        blk.config.lock = LockKind::Strict;
+        blk.locked = true;
+        blk.settings_locked = true;
+        blk.commitment_locked = true;
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => Response::ok(Status {
+                                version: "test".into(),
+                                blocks: vec![blk.clone()],
+                                ..Default::default()
+                            }),
+                            Request::PauseSchedule { .. } | Request::SkipNextSchedule { .. } => {
+                                Response::refusal(
+                                    ErrorCode::Locked,
+                                    "“Deep” starts in 3 minutes and is committed.",
+                                )
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    assert_eq!(
+        run(&client, &["skip-next", "Deep"]),
+        Err(CliExit::silent(1))
+    );
+    assert_eq!(
+        run(&client, &["pause-schedule", "Deep", "2h"]),
+        Err(CliExit::silent(1))
+    );
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
 fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
     use deepwork_core::model::fixed_zone;
 
