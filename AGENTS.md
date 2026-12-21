@@ -164,6 +164,8 @@ rpmlint dist/*.rpm
 - Keep full release optimization settings in `.github/workflows/release.yml` (do not copy CI's `CARGO_PROFILE_RELEASE_LTO: "off"` / `CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"` overrides).
 - Keep workflow-level `permissions: { contents: read }` and scope write permissions only to the specific job that requires them.
 - Set `persist-credentials: false` on `actions/checkout` steps unless a job explicitly pushes to Git.
+- Enforce an up-to-date branch merge policy on `main` via the GitHub branch ruleset in `.github/rulesets/main.json` (`strict_required_status_checks_policy: true`) and repository setting `allow_update_branch: true` (applied with `.github/scripts/configure-branch-ruleset.sh`). Pull requests must include the latest `main` commit and pass all required CI checks before merging; stale branches can be updated from the GitHub pull request page.
+- Required status checks on `main` must match the exact GitHub Actions check run names reported by `.github/workflows/ci.yml`: `check`, `dependencies`, `portable (windows-latest)`, `windows-app (x64, windows-latest, UCRT64)`, `windows-app (arm64, windows-11-arm, CLANGARM64)`, `linux-packages`, `linux-package-test (debian:trixie, *.deb)`, `linux-package-test (fedora:42, *.rpm)`, `linux-package-test (archlinux:latest, *.pkg.tar.zst)`, and `linux-newest`. If a job or matrix entry in `.github/workflows/ci.yml` is renamed, update `.github/rulesets/main.json` and re-run `.github/scripts/configure-branch-ruleset.sh` in tandem so pull requests never hang waiting for missing statuses.
 
 ## Windows End-to-End Tests
 
