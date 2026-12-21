@@ -460,7 +460,8 @@ pub fn choose_lists(
         .build();
     custom_box.add_css_class("boxed-list");
 
-    let rebuild_custom: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    type RebuildFn = Rc<dyn Fn()>;
+    let rebuild_custom: Rc<RefCell<Option<RebuildFn>>> = Rc::new(RefCell::new(None));
     {
         let ctx = ctx.clone();
         let chosen = chosen.clone();

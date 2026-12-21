@@ -44,6 +44,7 @@ fn make_status(
         config_version,
         configs_omitted,
         state_recovery: None,
+        custom_lists: vec![],
     }
 }
 
@@ -307,6 +308,7 @@ mod unix_tests {
             config_version: 1,
             configs_omitted: false,
             state_recovery: None,
+            custom_lists: vec![],
         }
     }
 
