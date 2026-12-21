@@ -1,0 +1,65 @@
+{
+  "name": "Protect main",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "~DEFAULT_BRANCH"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          {
+            "context": "check",
+            "integration_id": 15368
+          },
+          {
+            "context": "dependencies",
+            "integration_id": 15368
+          },
+          {
+            "context": "portable (windows-latest)",
+            "integration_id": 15368
+          },
+          {
+            "context": "windows-app (x64, windows-latest, UCRT64)",
+            "integration_id": 15368
+          },
+          {
+            "context": "windows-app (arm64, windows-11-arm, CLANGARM64)",
+            "integration_id": 15368
+          },
+          {
+            "context": "linux-packages",
+            "integration_id": 15368
+          },
+          {
+            "context": "linux-package-test (debian:trixie, *.deb)",
+            "integration_id": 15368
+          },
+          {
+            "context": "linux-package-test (fedora:42, *.rpm)",
+            "integration_id": 15368
+          },
+          {
+            "context": "linux-package-test (archlinux:latest, *.pkg.tar.zst)",
+            "integration_id": 15368
+          },
+          {
+            "context": "linux-newest",
+            "integration_id": 15368
+          }
+        ]
+      }
+    }
+  ]
+}
