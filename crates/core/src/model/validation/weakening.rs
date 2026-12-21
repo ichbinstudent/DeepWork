@@ -1,0 +1,189 @@
+use std::collections::{BTreeSet, HashSet};
+
+use super::super::block::BlockConfig;
+use super::super::lock::LockKind;
+use super::super::schedule::schedule_minutes;
+use super::website::{
+    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
+    website_rule_host,
+};
+
+fn effective_websites_weakened(old: &BlockConfig, new: &BlockConfig) -> bool {
+    // Compare what actually gets blocked, so moving a site from the block's
+    // own list into a filter list (or widening a path rule to a bare domain)
+    // is fine, while removing path rules or narrowing a bare domain to a path
+    // rule is rejected.
+    let old_effective = old.effective_websites();
+    let new_effective = new.effective_websites();
+    if old_effective.is_subset(&new_effective) {
+        return false;
+    }
+    let new_bare: HashSet<&str> = new_effective
+        .iter()
+        .filter(|w| is_bare_domain_rule(w))
+        .map(String::as_str)
+        .collect();
+    let new_paths: Vec<&str> = new_effective
+        .iter()
+        .filter(|w| is_path_or_wildcard_rule(w))
+        .map(String::as_str)
+        .collect();
+    old_effective.iter().any(|old_rule| {
+        if new_effective.contains(old_rule) {
+            return false;
+        }
+        if domain_matches_set(website_rule_host(old_rule), &new_bare) {
+            return false;
+        }
+        if is_path_or_wildcard_rule(old_rule)
+            && new_paths
+                .iter()
+                .any(|new_rule| website_rule_covered_by(old_rule, new_rule))
+        {
+            return false;
+        }
+        true
+    })
+}
+
+fn check_website_weakening(old: &BlockConfig, new: &BlockConfig, reasons: &mut Vec<&'static str>) {
+    if effective_websites_weakened(old, new) {
+        reasons.push("remove websites");
+    }
+    match (old.allowed_websites(), new.allowed_websites()) {
+        (None, None) => {}
+        (Some(old_allowed), Some(new_allowed)) => {
+            let old_allowed: BTreeSet<&str> = old_allowed.iter().map(String::as_str).collect();
+            if new_allowed
+                .iter()
+                .any(|w| !old_allowed.contains(w.as_str()))
+            {
+                reasons.push("allow more websites");
+            }
+        }
+        _ => reasons.push("switch between blocking and allowing websites"),
+    }
+    let old_exceptions: BTreeSet<&str> =
+        old.website_exceptions.iter().map(String::as_str).collect();
+    if new
+        .website_exceptions
+        .iter()
+        .any(|e| !old_exceptions.contains(e.as_str()))
+    {
+        reasons.push("add website exceptions");
+    }
+}
+
+fn check_app_and_title_weakening(
+    old: &BlockConfig,
+    new: &BlockConfig,
+    reasons: &mut Vec<&'static str>,
+) {
+    let new_apps: BTreeSet<_> = new
+        .effective_apps()
+        .iter()
+        .map(|a| a.to_lowercase())
+        .collect();
+    if old
+        .effective_apps()
+        .iter()
+        .any(|a| !new_apps.contains(&a.to_lowercase()))
+    {
+        reasons.push("remove applications");
+    }
+    match (old.allowed_apps(), new.allowed_apps()) {
+        (None, None) => {}
+        (Some(old_allowed), Some(new_allowed)) => {
+            let old_allowed: BTreeSet<_> = old_allowed.iter().map(|a| a.to_lowercase()).collect();
+            if new_allowed
+                .iter()
+                .any(|a| !old_allowed.contains(&a.to_lowercase()))
+            {
+                reasons.push("allow more applications");
+            }
+        }
+        _ => reasons.push("switch between blocking and allowing applications"),
+    }
+    let new_titles: BTreeSet<_> = new.window_titles.iter().map(|t| t.to_lowercase()).collect();
+    if old
+        .window_titles
+        .iter()
+        .any(|t| !new_titles.contains(&t.to_lowercase()))
+    {
+        reasons.push("remove window titles");
+    }
+}
+
+fn check_schedule_and_lock_weakening(
+    old: &BlockConfig,
+    new: &BlockConfig,
+    reasons: &mut Vec<&'static str>,
+) {
+    if old.schedule_enabled {
+        if !new.schedule_enabled {
+            reasons.push("turn off the schedule");
+        } else if !schedule_minutes(&old.schedule).is_subset(&schedule_minutes(&new.schedule)) {
+            reasons.push("shrink the schedule");
+        }
+    }
+    if new.lock != old.lock && old.lock != LockKind::None {
+        reasons.push("change the lock type");
+    }
+    if old.lock == LockKind::Random && new.random_length < old.random_length {
+        reasons.push("shorten the unlock text");
+    }
+    if old.lock == LockKind::Cooldown && new.cooldown_minutes < old.cooldown_minutes {
+        reasons.push("shorten the cooldown delay");
+    }
+}
+
+fn check_limits_and_protection_weakening(
+    old: &BlockConfig,
+    new: &BlockConfig,
+    password_change: bool,
+    reasons: &mut Vec<&'static str>,
+) {
+    if new.allowance_minutes > old.allowance_minutes {
+        reasons.push("increase the allowance");
+    }
+    let old_usage_limit = old.usage_limit_enabled && old.usage_limit_minutes > 0;
+    let new_usage_limit = new.usage_limit_enabled && new.usage_limit_minutes > 0;
+    if old_usage_limit {
+        if !new_usage_limit {
+            reasons.push("turn off the daily usage limit");
+        } else if new.usage_limit_minutes > old.usage_limit_minutes {
+            reasons.push("increase the daily usage limit");
+        }
+    }
+    let old_breaks = old.break_every > 0 && old.break_length > 0;
+    let new_breaks = new.break_every > 0 && new.break_length > 0;
+    if new_breaks
+        && (!old_breaks || new.break_every < old.break_every || new.break_length > old.break_length)
+    {
+        reasons.push("add or lengthen breaks");
+    }
+    if new.protect_until < old.protect_until {
+        reasons.push("shorten the protection period");
+    }
+    if password_change && old.lock == LockKind::Password {
+        reasons.push("change the password");
+    }
+}
+
+/// Explain why replacing `old` with `new` would make a block less strict.
+///
+/// Adding websites/apps/schedule time, lengthening the random text or
+/// extending the protection date are all allowed while a block is locked;
+/// nothing else is. `new` must already be validated.
+pub fn weakening_reasons(
+    old: &BlockConfig,
+    new: &BlockConfig,
+    password_change: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    check_website_weakening(old, new, &mut reasons);
+    check_app_and_title_weakening(old, new, &mut reasons);
+    check_schedule_and_lock_weakening(old, new, &mut reasons);
+    check_limits_and_protection_weakening(old, new, password_change, &mut reasons);
+    reasons
+}
