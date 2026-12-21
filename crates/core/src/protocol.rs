@@ -115,6 +115,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pomodoro: Option<PomodoroOverride>,
     },
+    StartBlocks {
+        ids: Vec<String>,
+        minutes: u32,
+    },
     ScheduleSession {
         id: String,
         start_ts: f64,

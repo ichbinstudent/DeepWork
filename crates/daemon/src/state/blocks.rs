@@ -5,7 +5,7 @@ use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
     ExitCooldown, ExitCooldownAction, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS,
     MAX_ONE_OFF_SESSIONS, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS, MAX_WARNING_MINUTES,
-    PomodoroOverride, STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone,
+    PomodoroOverride, STRICT_UNDO_GRACE, Settings, TimeZone, WebsiteMode, current_zone,
     freeze_schedule_weakening, minute_of_week_in, normalize_one_off_sessions, pomodoro_weakened,
     schedule_window_in, settings_weakening, validate_config_at, validate_settings,
     weakening_reasons,
@@ -662,20 +662,17 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn start(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn validate_start_block(
+        &self,
         id: &str,
         minutes: u32,
         pomodoro: Option<PomodoroOverride>,
         now: f64,
+        boot: &str,
+        zone: &TimeZone,
+        mow: f64,
     ) -> R<()> {
-        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
-            return Err("Pick a duration between 1 minute and 30 days".into());
-        }
-        let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
-        let boot = self.boot_id.clone();
-        let zone = self.zone.clone().unwrap_or_else(current_zone);
-        let mow = minute_of_week_in(now, &zone);
         let b = self
             .p
             .blocks
@@ -695,10 +692,10 @@ impl Daemon {
             .into());
         }
         let was_in_window = self.block_window_at(b, now, mow).is_some();
-        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
         let prev_effective_pomo = b.effective_pomodoro(now);
         if was_in_window
-            && b.locked_for_window(now, &boot, was_in_window, in_undo_grace)
+            && b.locked_for_window(now, boot, was_in_window, in_undo_grace)
             && let Some(ov) = pomodoro
             && pomodoro_weakened(prev_effective_pomo, ov)
         {
@@ -710,7 +707,33 @@ impl Daemon {
                 ),
             ));
         }
-        let was_session_active = b.session_active(now);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_start_block(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+        boot: &str,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> R<()> {
+        let (was_in_window, was_session_active, prev_effective_pomo) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            (
+                self.block_window_at(b, now, mow).is_some(),
+                b.session_active(now),
+                b.effective_pomodoro(now),
+            )
+        };
         let compiled = self.compiled_schedules.get(id);
         let b = self
             .p
@@ -738,15 +761,15 @@ impl Daemon {
         b.rt.skip_until = 0.0;
         let non_manual_active = match compiled {
             Some(c) => b.sched_window_at(now, c, mow).is_some(),
-            None => b.sched_window_in(now, &zone).is_some(),
-        } || b.usage_window_in(now, &zone).is_some();
+            None => b.sched_window_in(now, zone).is_some(),
+        } || b.usage_window_in(now, zone).is_some();
         if non_manual_active {
             b.rt.undo_grace_until = 0.0;
         } else if !was_in_window && b.config.lock.is_strict() {
             let mut grace_until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
             let next_sched = match compiled {
-                Some(c) => b.next_sched_start_at(now, c, mow, &zone),
-                None => b.next_sched_start_in(now, &zone),
+                Some(c) => b.next_sched_start_at(now, c, mow, zone),
+                None => b.next_sched_start_in(now, zone),
             };
             if let Some(next_start) = next_sched {
                 grace_until = grace_until.min(next_start);
@@ -756,8 +779,60 @@ impl Daemon {
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
-        b.rt.lock_boot_id = boot;
+        b.rt.lock_boot_id = boot.to_string();
         self.announced_cooldowns.remove(id);
+        Ok(())
+    }
+
+    pub(super) fn start(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+    ) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
+        let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        self.apply_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn start_blocks(&mut self, ids: &[String], minutes: u32, now: f64) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.as_str());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Pick at least one block to start",
+            ));
+        }
+        let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        // Phase 1: validate every block before mutating any runtime state.
+        for &id in &unique_ids {
+            self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
+        }
+        // Phase 2: apply the shared start transition to all validated blocks.
+        for &id in &unique_ids {
+            self.apply_start_block(id, minutes, None, now, &boot, &zone, mow)?;
+        }
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())

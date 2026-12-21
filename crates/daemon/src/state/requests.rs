@@ -147,6 +147,7 @@ impl Daemon {
                 minutes,
                 pomodoro,
             } => wrap(self.start(&id, minutes, pomodoro, now)),
+            Request::StartBlocks { ids, minutes } => wrap(self.start_blocks(&ids, minutes, now)),
             Request::ScheduleSession {
                 id,
                 start_ts,

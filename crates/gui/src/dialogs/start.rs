@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -13,8 +14,11 @@ use super::timers::DebounceTimer;
 use super::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell, vbox};
 use crate::a11y;
 use crate::announce::format_duration_announcement;
+use crate::pages::dashboard::block_matches_search;
 use crate::util::{
-    AsyncFocusGuard, FormError, WrapToggleGroup, decorative_icon, present_dialog_with_focus,
+    AsyncFocusGuard, FormError, WrapToggleGroup, decorative_icon, decorative_lock_icon, dot,
+    glib_escape, idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
+    text_button,
 };
 use crate::window::Ctx;
 
@@ -26,6 +30,7 @@ const MODE_CHOICES: &[(u32, &str)] = &[
     (MODE_UNTIL, "Until"),
     (MODE_LATER, "Start Later"),
 ];
+const SESSION_MODE_CHOICES: &[(u32, &str)] = &[(MODE_DURATION, "Duration"), (MODE_UNTIL, "Until")];
 
 const LATER_END_DURATION: u32 = 0;
 const LATER_END_UNTIL: u32 = 1;
@@ -43,6 +48,13 @@ const PRESETS: &[(u32, &str)] = &[
     (240, "4h"),
     (480, "8h"),
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StrictStartConfirmation {
+    pub heading: String,
+    pub body: String,
+    pub confirm_label: String,
+}
 
 pub(super) const DEFAULT_SESSION_POMODORO: PomodoroOverride = PomodoroOverride {
     break_every: 25,
@@ -132,48 +144,122 @@ pub fn effective_minutes(block: &BlockStatus, m: u32) -> u32 {
     }
 }
 
+/// Build the consolidated confirmation alert copy when starting or extending one
+/// or more blocks where at least one uses a Strict or Hardcore lock.
+pub(crate) fn build_strict_start_confirmation(
+    blocks: &[&BlockStatus],
+    minutes: u32,
+    extending: bool,
+    now: f64,
+) -> Option<StrictStartConfirmation> {
+    let locked: Vec<&BlockStatus> = blocks
+        .iter()
+        .copied()
+        .filter(|b| b.config.lock.is_strict())
+        .collect();
+    if locked.is_empty() {
+        return None;
+    }
+    let duration = format_duration(minutes as f64 * 60.0);
+    if blocks.len() == 1 {
+        let block = locked[0];
+        let end = (now + minutes as f64 * 60.0).max(block.window_end.unwrap_or(0.0));
+        let until = format_time(end);
+        let is_hardcore = block.config.lock == LockKind::Hardcore;
+        let heading = match (extending, is_hardcore) {
+            (true, true) => "Extend hardcore block?",
+            (true, false) => "Extend strict block?",
+            (false, true) => "Start hardcore block?",
+            (false, false) => "Start strict block?",
+        }
+        .to_string();
+        let body = if extending {
+            format!(
+                "“{}” uses {} lock and will stay locked for {duration}, until {until}.\n\n\
+                 Time added to a running strict block cannot be taken away.",
+                block.config.name,
+                block.config.lock.label(),
+            )
+        } else {
+            format!(
+                "“{}” uses {} lock and will stay locked for {duration}, until {until}.\n\n{}\n\n\
+                 You will have 60 seconds after starting to undo it before the lock activates.",
+                block.config.name,
+                block.config.lock.label(),
+                block.config.lock.description(),
+            )
+        };
+        let confirm_label = if extending { "Add Time" } else { "Start Block" }.to_string();
+        return Some(StrictStartConfirmation {
+            heading,
+            body,
+            confirm_label,
+        });
+    }
+
+    let has_hardcore = locked.iter().any(|b| b.config.lock == LockKind::Hardcore);
+    let end = locked.iter().fold(now + minutes as f64 * 60.0, |acc, b| {
+        acc.max(b.window_end.unwrap_or(0.0))
+    });
+    let until = format_time(end);
+    let heading = match (locked.len() > 1, has_hardcore) {
+        (true, true) => "Start session with hardcore blocks?",
+        (true, false) => "Start session with strict blocks?",
+        (false, true) => "Start session with hardcore block?",
+        (false, false) => "Start session with strict block?",
+    }
+    .to_string();
+    let list_lines: Vec<String> = locked
+        .iter()
+        .map(|b| format!("• “{}” ({})", b.config.name, b.config.lock.label()))
+        .collect();
+    let detail = if has_hardcore {
+        LockKind::Hardcore.description()
+    } else {
+        LockKind::Strict.description()
+    };
+    let intro = if locked.len() == 1 {
+        format!(
+            "This session includes a locked block that will stay locked for {duration}, until {until}:"
+        )
+    } else {
+        format!(
+            "This session includes {} locked blocks that will stay locked for {duration}, until {until}:",
+            locked.len()
+        )
+    };
+    let body = format!(
+        "{intro}\n\n{}\n\n{detail}\n\n\
+         You will have 60 seconds after starting to undo before the lock activates.",
+        list_lines.join("\n"),
+    );
+    Some(StrictStartConfirmation {
+        heading,
+        body,
+        confirm_label: "Start Session".to_string(),
+    })
+}
+
 /// Ask for explicit confirmation showing the exact unlock timestamp and
-/// equivalent duration before starting or extending a Strict or Hardcore block.
-pub fn confirm_strict_start(
+/// equivalent duration before starting or extending one or more blocks that
+/// include Strict or Hardcore locks.
+pub fn confirm_strict_start_blocks(
     ctx: &Rc<Ctx>,
-    block: &BlockStatus,
+    blocks: &[&BlockStatus],
     minutes: u32,
     extending: bool,
     on_confirm: impl Fn() + 'static,
     on_cancel: impl Fn() + 'static,
 ) {
-    let end = (deepwork_core::now() + minutes as f64 * 60.0).max(block.window_end.unwrap_or(0.0));
-    let until = format_time(end);
-    let duration = format_duration(minutes as f64 * 60.0);
-    let is_hardcore = block.config.lock == LockKind::Hardcore;
-    let heading = match (extending, is_hardcore) {
-        (true, true) => "Extend hardcore block?",
-        (true, false) => "Extend strict block?",
-        (false, true) => "Start hardcore block?",
-        (false, false) => "Start strict block?",
+    let Some(spec) =
+        build_strict_start_confirmation(blocks, minutes, extending, deepwork_core::now())
+    else {
+        on_confirm();
+        return;
     };
-    let body = if extending {
-        format!(
-            "“{}” uses {} lock and will stay locked for {duration}, until {until}.\n\n\
-             Time added to a running strict block cannot be taken away.",
-            block.config.name,
-            block.config.lock.label(),
-        )
-    } else {
-        format!(
-            "“{}” uses {} lock and will stay locked for {duration}, until {until}.\n\n{}\n\n\
-             You will have 60 seconds after starting to undo it before the lock activates.",
-            block.config.name,
-            block.config.lock.label(),
-            block.config.lock.description(),
-        )
-    };
-    let d = adw::AlertDialog::new(Some(heading), Some(&body));
+    let d = adw::AlertDialog::new(Some(&spec.heading), Some(&spec.body));
     d.add_response("cancel", "Cancel");
-    d.add_response(
-        "confirm",
-        if extending { "Add Time" } else { "Start Block" },
-    );
+    d.add_response("confirm", &spec.confirm_label);
     d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
@@ -185,6 +271,19 @@ pub fn confirm_strict_start(
         }
     });
     d.present(Some(&ctx.window));
+}
+
+/// Ask for explicit confirmation showing the exact unlock timestamp and
+/// equivalent duration before starting or extending a Strict or Hardcore block.
+pub fn confirm_strict_start(
+    ctx: &Rc<Ctx>,
+    block: &BlockStatus,
+    minutes: u32,
+    extending: bool,
+    on_confirm: impl Fn() + 'static,
+    on_cancel: impl Fn() + 'static,
+) {
+    confirm_strict_start_blocks(ctx, &[block], minutes, extending, on_confirm, on_cancel);
 }
 
 /// Ask for explicit confirmation showing the exact scheduled window and
@@ -227,6 +326,355 @@ pub fn confirm_strict_schedule(
         }
     });
     d.present(Some(&ctx.window));
+}
+
+#[derive(Clone)]
+struct TimerControls {
+    mode_toggles: WrapToggleGroup,
+    big: gtk::Label,
+    ends: gtk::Label,
+    big_box: gtk::Box,
+    toggles: WrapToggleGroup,
+    hours: adw::SpinRow,
+    minutes: adw::SpinRow,
+    group: adw::PreferencesGroup,
+    until_hour: adw::SpinRow,
+    until_minute: adw::SpinRow,
+    date_row: adw::ActionRow,
+    cal: gtk::Calendar,
+    pop: gtk::Popover,
+    until_error: FormError,
+    until_box: gtk::Box,
+    mode: Rc<Cell<u32>>,
+    total: Rc<Cell<u32>>,
+    until_date: Rc<Cell<(i16, i8, i8)>>,
+    date_pinned: Rc<Cell<bool>>,
+    updating: Rc<Cell<bool>>,
+    cal_syncing: Rc<Cell<bool>>,
+}
+
+impl TimerControls {
+    fn new(initial: u32, init_now: f64, min_end: Option<f64>) -> Self {
+        let mode_toggles = WrapToggleGroup::new(SESSION_MODE_CHOICES);
+        a11y::set_label(
+            mode_toggles.widget.upcast_ref::<gtk::Widget>(),
+            "Timer mode",
+        );
+        mode_toggles.set_active(Some(MODE_DURATION));
+
+        let big = gtk::Label::builder().css_classes(["duration-big"]).build();
+        let ends = gtk::Label::builder().css_classes(["muted-text"]).build();
+        let big_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build();
+        big_box.append(&big);
+        big_box.append(&ends);
+
+        let toggles = WrapToggleGroup::new(PRESETS);
+        a11y::set_label(
+            toggles.widget.upcast_ref::<gtk::Widget>(),
+            "Duration presets",
+        );
+
+        let hours = adw::SpinRow::with_range(0.0, 24.0 * 30.0, 1.0);
+        hours.set_title("Hours");
+        let minutes = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+        minutes.set_title("Minutes");
+        let group = adw::PreferencesGroup::new();
+        group.add(&hours);
+        group.add(&minutes);
+
+        let until_hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
+        until_hour.set_title("Hour");
+        let until_minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+        until_minute.set_title("Minute");
+        let date_row = adw::ActionRow::builder().title("Date").build();
+        let cal = gtk::Calendar::new();
+        a11y::set_label(&cal, "Target date");
+        let pop = gtk::Popover::builder().child(&cal).build();
+        let date_btn = gtk::MenuButton::builder()
+            .icon_name("x-office-calendar-symbolic")
+            .tooltip_text("Choose date")
+            .popover(&pop)
+            .valign(gtk::Align::Center)
+            .build();
+        a11y::set_label(&date_btn, "Choose date");
+        date_btn.add_css_class("flat");
+        date_row.add_suffix(&date_btn);
+
+        let until_group = adw::PreferencesGroup::new();
+        until_group.add(&until_hour);
+        until_group.add(&until_minute);
+        until_group.add(&date_row);
+        let until_error = FormError::new(&until_group);
+
+        let until_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .visible(false)
+            .build();
+        until_box.append(&until_group);
+        until_box.append(until_error.widget());
+
+        let init_target = default_until_target(init_now, initial, min_end);
+        let updating = Rc::new(Cell::new(true));
+        until_hour.set_value(f64::from(init_target.hour));
+        until_minute.set_value(f64::from(init_target.minute));
+        date_row.set_subtitle(&init_target.format_date_label(init_now));
+        updating.set(false);
+
+        Self {
+            mode_toggles,
+            big,
+            ends,
+            big_box,
+            toggles,
+            hours,
+            minutes,
+            group,
+            until_hour,
+            until_minute,
+            date_row,
+            cal,
+            pop,
+            until_error,
+            until_box,
+            mode: Rc::new(Cell::new(MODE_DURATION)),
+            total: Rc::new(Cell::new(initial)),
+            until_date: Rc::new(Cell::new((
+                init_target.year,
+                init_target.month,
+                init_target.day,
+            ))),
+            date_pinned: Rc::new(Cell::new(false)),
+            updating,
+            cal_syncing: Rc::new(Cell::new(false)),
+        }
+    }
+
+    fn append_to(&self, content: &gtk::Box) {
+        content.append(&self.mode_toggles.widget);
+        content.append(&self.big_box);
+        content.append(&self.toggles.widget);
+        content.append(&self.group);
+        content.append(&self.until_box);
+    }
+
+    fn bind_activate(&self, go: &gtk::Button) {
+        bind_spin_activate(&self.hours, go);
+        bind_spin_activate(&self.minutes, go);
+        bind_spin_activate(&self.until_hour, go);
+        bind_spin_activate(&self.until_minute, go);
+    }
+
+    fn current_until_target(&self) -> LocalDateTimeTarget {
+        let (year, month, day) = self.until_date.get();
+        LocalDateTimeTarget {
+            year,
+            month,
+            day,
+            hour: self.until_hour.value() as u8,
+            minute: self.until_minute.value() as u8,
+        }
+    }
+
+    fn set_total(&self, m: u32, from_toggle: bool) {
+        self.total.set(m);
+        self.updating.set(true);
+        self.hours.set_value((m / 60) as f64);
+        self.minutes.set_value((m % 60) as f64);
+        if !from_toggle {
+            let matched = PRESETS.iter().find(|(p, _)| *p == m).map(|(p, _)| *p);
+            self.toggles.set_active(matched);
+        }
+        self.updating.set(false);
+    }
+
+    fn connect_signals(
+        &self,
+        min_end_fn: Rc<dyn Fn(f64) -> Option<f64>>,
+        on_refresh: Rc<dyn Fn(bool)>,
+    ) {
+        {
+            let timer = self.clone();
+            let on_refresh = on_refresh.clone();
+            self.mode_toggles.connect_changed(move |next_mode| {
+                timer.mode.set(next_mode);
+                let is_until = next_mode == MODE_UNTIL;
+                timer.toggles.widget.set_visible(!is_until);
+                timer.group.set_visible(!is_until);
+                timer.until_box.set_visible(is_until);
+                if is_until && !timer.date_pinned.get() {
+                    let now = deepwork_core::now();
+                    let def = default_until_target(now, timer.total.get(), min_end_fn(now));
+                    timer.updating.set(true);
+                    timer.until_hour.set_value(f64::from(def.hour));
+                    timer.until_minute.set_value(f64::from(def.minute));
+                    timer.until_date.set((def.year, def.month, def.day));
+                    timer.updating.set(false);
+                }
+                on_refresh(true);
+            });
+        }
+        {
+            let timer = self.clone();
+            let on_refresh = on_refresh.clone();
+            self.toggles.connect_changed(move |m| {
+                if !timer.updating.get() {
+                    timer.set_total(m, true);
+                    on_refresh(true);
+                }
+            });
+        }
+        for row in [&self.hours, &self.minutes] {
+            let timer = self.clone();
+            let on_refresh = on_refresh.clone();
+            row.connect_value_notify(move |_| {
+                if !timer.updating.get() {
+                    let m = timer.hours.value() as u32 * 60 + timer.minutes.value() as u32;
+                    timer.set_total(m, false);
+                    on_refresh(true);
+                }
+            });
+        }
+        for row in [&self.until_hour, &self.until_minute] {
+            let timer = self.clone();
+            let on_refresh = on_refresh.clone();
+            row.connect_value_notify(move |_| {
+                if !timer.updating.get() {
+                    if !timer.date_pinned.get()
+                        && let Ok((next, _)) = next_local_occurrence(
+                            deepwork_core::now(),
+                            timer.until_hour.value() as u8,
+                            timer.until_minute.value() as u8,
+                        )
+                    {
+                        timer.until_date.set((next.year, next.month, next.day));
+                    }
+                    on_refresh(true);
+                }
+            });
+        }
+        {
+            let timer = self.clone();
+            self.pop.connect_show(move |_| {
+                timer.cal_syncing.set(true);
+                select_calendar_date(&timer.cal, timer.until_date.get());
+                timer.cal_syncing.set(false);
+                timer.cal.grab_focus();
+            });
+        }
+        {
+            let timer = self.clone();
+            let on_refresh = on_refresh.clone();
+            self.cal.connect_day_selected(move |cal| {
+                if timer.cal_syncing.get() {
+                    return;
+                }
+                let d = cal.date();
+                timer
+                    .until_date
+                    .set((d.year() as i16, d.month() as i8, d.day_of_month() as i8));
+                timer.date_pinned.set(true);
+                timer.pop.popdown();
+                on_refresh(true);
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_preview(
+        &self,
+        ctx: &Rc<Ctx>,
+        debounce: &DebounceTimer,
+        now: f64,
+        duration_end: impl FnOnce(u32) -> f64,
+        min_after: Option<f64>,
+        window_end: Option<f64>,
+        announce: bool,
+    ) -> bool {
+        if self.mode.get() == MODE_DURATION {
+            self.until_error.clear();
+            let m = self.total.get();
+            let duration = format_duration(m as f64 * 60.0);
+            self.big.set_label(&duration);
+            let end = duration_end(m);
+            let ends_text = format!("until {}", format_time(end));
+            self.ends.set_label(&ends_text);
+            if announce {
+                let msg = format_duration_announcement(&duration, &ends_text);
+                let ctx = ctx.clone();
+                debounce.schedule(move || {
+                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                });
+            }
+            m > 0
+        } else {
+            let target = self.current_until_target();
+            self.date_row.set_subtitle(&target.format_date_label(now));
+            let resolved = target.resolve().and_then(|ts| {
+                target_to_minutes(ts, now, MAX_SESSION_MINUTES, min_after, "30 days")
+            });
+            match resolved {
+                Ok(m) => {
+                    self.until_error.clear();
+                    let end = (now + m as f64 * 60.0).max(window_end.unwrap_or(0.0));
+                    let until_text = format_time(end);
+                    let dur_text = format!("for {}", format_duration(m as f64 * 60.0));
+                    self.big.set_label(&until_text);
+                    self.ends.set_label(&dur_text);
+                    if announce {
+                        let msg =
+                            format_duration_announcement(&dur_text, &format!("until {until_text}"));
+                        let ctx = ctx.clone();
+                        debounce.schedule(move || {
+                            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                        });
+                    }
+                    true
+                }
+                Err(msg) => {
+                    if !self.until_error.is_showing(&msg) {
+                        self.until_error.set(&msg);
+                    }
+                    let preview = target
+                        .resolve()
+                        .ok()
+                        .map(format_time)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "—".into());
+                    self.big.set_label(&preview);
+                    self.ends.set_label("");
+                    false
+                }
+            }
+        }
+    }
+
+    fn resolve_minutes(
+        &self,
+        now: f64,
+        effective_duration: impl FnOnce(u32) -> u32,
+        min_after: Option<f64>,
+        save_pref: bool,
+    ) -> Result<(u32, Option<u32>), Option<String>> {
+        if self.mode.get() == MODE_DURATION {
+            let chosen = self.total.get();
+            if chosen == 0 {
+                return Err(None);
+            }
+            Ok((effective_duration(chosen), save_pref.then_some(chosen)))
+        } else {
+            let target = self.current_until_target();
+            target
+                .resolve()
+                .and_then(|ts| {
+                    target_to_minutes(ts, now, MAX_SESSION_MINUTES, min_after, "30 days")
+                })
+                .map(|m| (m, None))
+                .map_err(Some)
+        }
+    }
 }
 
 pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
@@ -685,6 +1133,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             }
         }
     };
+
     let set_total = {
         let (hours, minutes, toggles, total, updating, refresh) = (
             hours.clone(),
@@ -1243,4 +1692,449 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     bind_spin_activate(&later_minute, &go);
     dialog.set_default_widget(Some(&go));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&hours));
+}
+
+fn update_session_lock_row(
+    lock_row: &adw::ActionRow,
+    lock_icon: &gtk::Image,
+    selected: &[&BlockStatus],
+) {
+    if selected.is_empty() {
+        lock_row.set_title("No blocks selected");
+        lock_row.set_subtitle("Check one or more blocks above to start them together.");
+        lock_icon.set_icon_name(Some("changes-allow-symbolic"));
+        return;
+    }
+    let hardcore_names: Vec<&str> = selected
+        .iter()
+        .filter(|b| b.config.lock == LockKind::Hardcore)
+        .map(|b| b.config.name.as_str())
+        .collect();
+    let strict_names: Vec<&str> = selected
+        .iter()
+        .filter(|b| b.config.lock == LockKind::Strict)
+        .map(|b| b.config.name.as_str())
+        .collect();
+    let other_locked = selected
+        .iter()
+        .filter(|b| b.config.lock != LockKind::None && !b.config.lock.is_strict())
+        .count();
+
+    if !hardcore_names.is_empty() {
+        lock_row.set_title("Includes Hardcore lock");
+        let names = hardcore_names.join(", ");
+        lock_row.set_subtitle(&glib_escape(&format!(
+            "Hardcore ({names}) cannot be unlocked early and disables administrator rights until the session ends."
+        )));
+        lock_icon.set_icon_name(Some("changes-prevent-symbolic"));
+    } else if !strict_names.is_empty() {
+        lock_row.set_title("Includes Strict lock");
+        let names = strict_names.join(", ");
+        lock_row.set_subtitle(&glib_escape(&format!(
+            "Strict ({names}) cannot be stopped early once the 60-second undo window ends."
+        )));
+        lock_icon.set_icon_name(Some("changes-prevent-symbolic"));
+    } else if other_locked > 0 {
+        lock_row.set_title("Includes locked blocks");
+        lock_row.set_subtitle(&format!(
+            "{} selected {} will require unlocking before stopping early.",
+            other_locked,
+            if other_locked == 1 { "block" } else { "blocks" }
+        ));
+        lock_icon.set_icon_name(Some("changes-prevent-symbolic"));
+    } else {
+        lock_row.set_title("No lock");
+        lock_row.set_subtitle("You can stop any of these blocks whenever you want.");
+        lock_icon.set_icon_name(Some("changes-allow-symbolic"));
+    }
+}
+
+/// Start a focus session with one or more idle blocks sharing the same timer.
+pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
+    if blocks.is_empty() {
+        return;
+    }
+    let init_now = deepwork_core::now();
+    let blocks_rc: Rc<Vec<BlockStatus>> = Rc::new(blocks.to_vec());
+    let selected_ids: Rc<RefCell<BTreeSet<String>>> = Rc::default();
+    let filter_query: Rc<RefCell<String>> = Rc::default();
+    let checks: Rc<RefCell<Vec<(String, gtk::CheckButton)>>> = Rc::default();
+
+    let content = vbox(16);
+
+    let heading = a11y::heading_label("Choose blocks to start", 2, "title-4");
+    heading.set_wrap(true);
+    content.append(&heading);
+
+    let filter_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Filter blocks…")
+        .hexpand(true)
+        .search_delay(0)
+        .build();
+    a11y::set_label(&filter_entry, "Filter blocks");
+    content.append(&filter_entry);
+
+    let selection_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let selection_label = gtk::Label::builder()
+        .label(format!("0 of {} selected", blocks.len()))
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["muted-text", "caption"])
+        .build();
+    let select_all_btn = text_button("Select all", &["flat"]);
+    let clear_sel_btn = text_button("Clear", &["flat"]);
+    selection_bar.append(&selection_label);
+    selection_bar.append(&select_all_btn);
+    selection_bar.append(&clear_sel_btn);
+    content.append(&selection_bar);
+
+    let checklist = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .valign(gtk::Align::Start)
+        .build();
+    checklist.add_css_class("boxed-list");
+    let empty_placeholder = gtk::Label::builder()
+        .label("No matching blocks")
+        .margin_top(16)
+        .margin_bottom(16)
+        .css_classes(["muted-text"])
+        .build();
+    checklist.set_placeholder(Some(&empty_placeholder));
+
+    for b in blocks {
+        let row = adw::ActionRow::builder()
+            .title(glib_escape(&b.config.name))
+            .subtitle(glib_escape(&idle_block_summary(b, init_now)))
+            .activatable(true)
+            .build();
+        set_row_key(&row, &b.id);
+        row.add_prefix(&dot(&b.config.color));
+        if b.config.lock != LockKind::None {
+            row.add_suffix(&decorative_lock_icon(b.config.lock));
+        }
+        let check = gtk::CheckButton::builder()
+            .valign(gtk::Align::Center)
+            .build();
+        a11y::set_label(&check, &format!("Select {}", b.config.name));
+        row.add_suffix(&check);
+        row.set_activatable_widget(Some(&check));
+        checks.borrow_mut().push((b.id.clone(), check));
+        checklist.append(&row);
+    }
+
+    {
+        let blocks_filter = blocks_rc.clone();
+        let query_filter = filter_query.clone();
+        checklist.set_filter_func(move |row| {
+            let Some(id) = row_key(row) else {
+                return true;
+            };
+            let q = query_filter.borrow();
+            blocks_filter
+                .iter()
+                .find(|b| b.id == id)
+                .is_none_or(|b| block_matches_search(&b.config, &q))
+        });
+    }
+
+    let visible_rows = blocks.len().clamp(2, 4) as i32;
+    let checklist_scroller = gtk::ScrolledWindow::builder()
+        .child(&checklist)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .min_content_height(visible_rows * 56)
+        .max_content_height(240)
+        .build();
+    content.append(&checklist_scroller);
+
+    let initial = crate::prefs::last_duration_minutes();
+    let timer = TimerControls::new(initial, init_now, None);
+    timer.append_to(&content);
+
+    let lock_icon = decorative_icon("changes-allow-symbolic");
+    let lock_row = adw::ActionRow::builder()
+        .title("No blocks selected")
+        .subtitle("Check one or more blocks above to start them together.")
+        .build();
+    lock_row.add_prefix(&lock_icon);
+    let lock_group = adw::PreferencesGroup::new();
+    lock_group.add(&lock_row);
+    content.append(&lock_group);
+
+    let go = big_button("Start session", "suggested-action");
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(6)
+        .margin_bottom(14)
+        .margin_start(24)
+        .margin_end(24)
+        .build();
+    footer.append(&go);
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&content)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&adw::HeaderBar::new());
+    tv.set_content(Some(&scroller));
+    tv.add_bottom_bar(&footer);
+    let dialog = adw::Dialog::builder()
+        .title("Start session")
+        .content_width(480)
+        .content_height(700)
+        .child(&tv)
+        .build();
+
+    let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
+    let in_flight = Rc::new(Cell::new(false));
+    let bulk_updating = Rc::new(Cell::new(false));
+
+    let refresh: Rc<dyn Fn(bool)> = {
+        let (
+            ctx,
+            timer,
+            go,
+            blocks_rc,
+            selected_ids,
+            selection_label,
+            select_all_btn,
+            clear_sel_btn,
+            lock_row,
+            lock_icon,
+            debounce,
+            in_flight,
+        ) = (
+            ctx.clone(),
+            timer.clone(),
+            go.clone(),
+            blocks_rc.clone(),
+            selected_ids.clone(),
+            selection_label.clone(),
+            select_all_btn.clone(),
+            clear_sel_btn.clone(),
+            lock_row.clone(),
+            lock_icon.clone(),
+            debounce,
+            in_flight.clone(),
+        );
+        Rc::new(move |announce: bool| {
+            let now = deepwork_core::now();
+            let chosen = selected_ids.borrow();
+            let selected_blocks: Vec<&BlockStatus> = blocks_rc
+                .iter()
+                .filter(|b| chosen.contains(&b.id))
+                .collect();
+            let count = selected_blocks.len();
+            let total_blocks = blocks_rc.len();
+            selection_label.set_label(&format!("{count} of {total_blocks} selected"));
+            select_all_btn.set_sensitive(count < total_blocks);
+            clear_sel_btn.set_sensitive(count > 0);
+            update_session_lock_row(&lock_row, &lock_icon, &selected_blocks);
+            let btn_label = if count == 0 {
+                "Start session".to_string()
+            } else {
+                format!("Start {}", plural(count, "block", "blocks"))
+            };
+            go.set_label(&btn_label);
+
+            let valid = timer.update_preview(
+                &ctx,
+                &debounce,
+                now,
+                |m| now + m as f64 * 60.0,
+                None,
+                None,
+                announce,
+            );
+            go.set_sensitive(!in_flight.get() && count > 0 && valid);
+        })
+    };
+
+    for (id, check) in checks.borrow().iter() {
+        let (id, selected_ids, bulk_updating, refresh) = (
+            id.clone(),
+            selected_ids.clone(),
+            bulk_updating.clone(),
+            refresh.clone(),
+        );
+        check.connect_toggled(move |c| {
+            if c.is_active() {
+                selected_ids.borrow_mut().insert(id.clone());
+            } else {
+                selected_ids.borrow_mut().remove(&id);
+            }
+            if !bulk_updating.get() {
+                refresh(false);
+            }
+        });
+    }
+
+    {
+        let (checks, bulk_updating, refresh) =
+            (checks.clone(), bulk_updating.clone(), refresh.clone());
+        select_all_btn.connect_clicked(move |_| {
+            bulk_updating.set(true);
+            for (_, check) in checks.borrow().iter() {
+                if !check.is_active() {
+                    check.set_active(true);
+                }
+            }
+            bulk_updating.set(false);
+            refresh(false);
+        });
+    }
+    {
+        let (checks, bulk_updating, refresh) =
+            (checks.clone(), bulk_updating.clone(), refresh.clone());
+        clear_sel_btn.connect_clicked(move |_| {
+            bulk_updating.set(true);
+            for (_, check) in checks.borrow().iter() {
+                if check.is_active() {
+                    check.set_active(false);
+                }
+            }
+            bulk_updating.set(false);
+            refresh(false);
+        });
+    }
+    {
+        let (filter_query, checklist) = (filter_query.clone(), checklist.clone());
+        filter_entry.connect_changed(move |entry| {
+            *filter_query.borrow_mut() = entry.text().to_string();
+            checklist.invalidate_filter();
+        });
+    }
+
+    timer.connect_signals(Rc::new(|_| None), refresh.clone());
+    timer.set_total(initial, false);
+    refresh(false);
+
+    {
+        let (ctx, dialog, blocks_rc, selected_ids, timer, in_flight, refresh) = (
+            ctx.clone(),
+            dialog.clone(),
+            blocks_rc.clone(),
+            selected_ids.clone(),
+            timer.clone(),
+            in_flight.clone(),
+            refresh.clone(),
+        );
+        go.connect_clicked(move |btn| {
+            if in_flight.get() {
+                return;
+            }
+            let focus_guard = AsyncFocusGuard::capture(btn);
+            let chosen_set = selected_ids.borrow();
+            let current_blocks: Vec<BlockStatus> = blocks_rc
+                .iter()
+                .filter(|b| chosen_set.contains(&b.id))
+                .map(|b| ctx.store.block(&b.id).unwrap_or_else(|| b.clone()))
+                .collect();
+            drop(chosen_set);
+            if current_blocks.is_empty() {
+                return;
+            }
+            let now = deepwork_core::now();
+            let (minutes, pref_minutes) =
+                match timer.resolve_minutes(now, |chosen| chosen, None, true) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        if let Some(msg) = msg {
+                            if !timer.until_error.is_showing(&msg) {
+                                timer.until_error.set(&msg);
+                            }
+                            refresh(false);
+                            focus_guard.restore();
+                        }
+                        return;
+                    }
+                };
+            in_flight.set(true);
+            btn.set_sensitive(false);
+
+            let ids: Vec<String> = current_blocks.iter().map(|b| b.id.clone()).collect();
+            let names: Vec<String> = current_blocks
+                .iter()
+                .map(|b| b.config.name.clone())
+                .collect();
+            let run_start = {
+                let (ctx2, dialog, ids_rpc, ids_done, names, in_flight, refresh, focus_guard) = (
+                    ctx.clone(),
+                    dialog.clone(),
+                    ids.clone(),
+                    ids,
+                    names,
+                    in_flight.clone(),
+                    refresh.clone(),
+                    focus_guard.clone(),
+                );
+                move || {
+                    let (ctx3, dialog, ids_rpc, ids_done, names, in_flight, refresh, focus_guard) = (
+                        ctx2.clone(),
+                        dialog.clone(),
+                        ids_rpc.clone(),
+                        ids_done.clone(),
+                        names.clone(),
+                        in_flight.clone(),
+                        refresh.clone(),
+                        focus_guard.clone(),
+                    );
+                    ctx2.act(
+                        move |c| c.start_blocks(&ids_rpc, minutes),
+                        move |res| {
+                            in_flight.set(false);
+                            if res.is_some() {
+                                if let Some(chosen) = pref_minutes
+                                    && let Some(first_id) = ids_done.first()
+                                {
+                                    crate::prefs::save_last_start(first_id, chosen);
+                                }
+                                dialog.close();
+                                let fallback_end = deepwork_core::now() + minutes as f64 * 60.0;
+                                let end = ids_done
+                                    .iter()
+                                    .filter_map(|id| ctx3.store.block(id)?.window_end)
+                                    .fold(0.0_f64, f64::max);
+                                let until = format_time(if end > 0.0 { end } else { fallback_end });
+                                if names.len() == 1 {
+                                    ctx3.toast(&format!("“{}” is on until {until}", names[0]));
+                                } else {
+                                    ctx3.toast(&format!(
+                                        "Started {} until {until}",
+                                        plural(names.len(), "block", "blocks")
+                                    ));
+                                }
+                            } else {
+                                refresh(false);
+                                focus_guard.restore();
+                            }
+                        },
+                    );
+                }
+            };
+
+            let refs: Vec<&BlockStatus> = current_blocks.iter().collect();
+            if refs.iter().any(|b| b.config.lock.is_strict()) {
+                let (in_flight_cancel, refresh_cancel, focus_guard_cancel) =
+                    (in_flight.clone(), refresh.clone(), focus_guard.clone());
+                confirm_strict_start_blocks(&ctx, &refs, minutes, false, run_start, move || {
+                    in_flight_cancel.set(false);
+                    refresh_cancel(false);
+                    focus_guard_cancel.restore();
+                });
+            } else {
+                run_start();
+            }
+        });
+    }
+
+    timer.bind_activate(&go);
+    dialog.set_default_widget(Some(&go));
+    let first_row = checklist.row_at_index(0);
+    present_dialog_with_focus(&dialog, &ctx.window, first_row.as_ref());
 }

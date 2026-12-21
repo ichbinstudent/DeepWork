@@ -370,6 +370,12 @@ impl Client {
             pomodoro,
         })
     }
+    pub fn start_blocks(&self, ids: &[String], minutes: u32) -> Result<()> {
+        self.call_unit(&Request::StartBlocks {
+            ids: ids.to_vec(),
+            minutes,
+        })
+    }
     pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {
         self.call_unit(&Request::ScheduleSession {
             id: id.into(),

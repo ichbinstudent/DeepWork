@@ -54,6 +54,14 @@ fn open_debug_target(ctx: &Rc<Ctx>) {
         (Ok("new"), _) => crate::editor::open(ctx, None),
         (Ok("edit"), Some(b)) => crate::editor::open(ctx, Some(&b)),
         (Ok("start"), Some(b)) => crate::dialogs::start(ctx, &b, None),
+        (Ok("start-session"), _) => {
+            if let Some(s) = ctx.store.status() {
+                let idle: Vec<_> = s.blocks.iter().filter(|b| !b.active).cloned().collect();
+                if !idle.is_empty() {
+                    crate::dialogs::start_session(ctx, &idle);
+                }
+            }
+        }
         (Ok("stop"), Some(b)) => crate::dialogs::confirm_stop(ctx, &b),
         (Ok("unlock"), Some(b)) => crate::dialogs::unlock(ctx, &b),
         (Ok("apps"), _) => open_debug_apps(ctx),

@@ -18,16 +18,16 @@ use crate::prefs;
 use crate::starters::StarterSection;
 use crate::util::{
     AsyncFocusGuard, badge, decorative_icon, decorative_lock_icon, dot, focus_listbox, glib_escape,
-    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
-    row_key, schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
-    text_button, text_button_labeled, usage_quota_label,
+    has_focus_within, icon_button, icon_button_labeled, idle_block_summary, live_line, pill,
+    rebuild_listbox, row_key, schedule_paused_pill_text, set_control_name, set_row_key,
+    set_visible_with_fallback, text_button, text_button_labeled, usage_quota_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
 use crate::window::Ctx;
 
-pub(crate) use state::BreakRingTracker;
 #[cfg(test)]
 pub(crate) use state::format_focus_subtitle;
+pub(crate) use state::{BreakRingTracker, block_matches_search};
 use state::{
     DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, QuickStartTarget,
     derive_hero_state, select_quick_start_target,
@@ -432,12 +432,54 @@ struct ListWidgets {
     running_list: gtk::ListBox,
     others: adw::PreferencesGroup,
     others_list: gtk::ListBox,
+    search_btn: gtk::ToggleButton,
+    search_bar: gtk::SearchBar,
+    search_entry: gtk::SearchEntry,
+    search_empty: gtk::Box,
+    search_empty_desc: gtk::Label,
+    start_session_btn: gtk::Button,
     create_btn: gtk::Button,
     new_btn: gtk::Button,
     starters: StarterSection,
 }
 
 impl ListWidgets {
+    fn rebuild_idle(&self, ctx: &Rc<Ctx>, idle: &[&BlockStatus], now: f64) {
+        let idle_fallbacks: [&gtk::Widget; 4] = [
+            self.search_entry.upcast_ref(),
+            self.running_list.upcast_ref(),
+            self.create_btn.upcast_ref(),
+            self.new_btn.upcast_ref(),
+        ];
+        let query = self.search_entry.text();
+        let trimmed = query.trim();
+        let filtered_idle: Vec<&BlockStatus> = if trimmed.is_empty() {
+            idle.to_vec()
+        } else {
+            idle.iter()
+                .copied()
+                .filter(|b| block_matches_search(&b.config, trimmed))
+                .collect()
+        };
+
+        let has_idle = !idle.is_empty();
+        let show_empty = has_idle && !trimmed.is_empty() && filtered_idle.is_empty();
+        if show_empty {
+            self.search_empty_desc.set_label(&format!(
+                "No idle blocks match “{trimmed}”. Try another name, website, app, or filter list."
+            ));
+        }
+
+        rebuild_listbox(&self.others_list, &idle_fallbacks, |list| {
+            for b in &filtered_idle {
+                list.append(&idle_row(ctx, b, now));
+            }
+            self.others_list.set_visible(!filtered_idle.is_empty());
+        });
+        set_visible_with_fallback(&self.search_empty, show_empty, &idle_fallbacks);
+        self.others.set_visible(has_idle);
+    }
+
     fn rebuild(
         &self,
         ctx: &Rc<Ctx>,
@@ -449,11 +491,6 @@ impl ListWidgets {
     ) {
         let running_fallbacks: [&gtk::Widget; 3] = [
             self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
-        ];
-        let idle_fallbacks: [&gtk::Widget; 3] = [
-            self.running_list.upcast_ref(),
             self.create_btn.upcast_ref(),
             self.new_btn.upcast_ref(),
         ];
@@ -470,12 +507,22 @@ impl ListWidgets {
             }
             self.running.set_visible(!active.is_empty());
         });
-        rebuild_listbox(&self.others_list, &idle_fallbacks, |list| {
-            for b in idle {
-                list.append(&idle_row(ctx, b, now));
-            }
-            self.others.set_visible(!idle.is_empty());
-        });
+
+        let has_idle = !idle.is_empty();
+        let header_fallbacks: [&gtk::Widget; 4] = [
+            self.others_list.upcast_ref(),
+            self.running_list.upcast_ref(),
+            self.create_btn.upcast_ref(),
+            self.new_btn.upcast_ref(),
+        ];
+        set_visible_with_fallback(&self.search_btn, has_idle, &header_fallbacks);
+        if !has_idle && self.search_bar.is_search_mode() {
+            self.search_bar.set_search_mode(false);
+        }
+        set_visible_with_fallback(&self.start_session_btn, idle.len() >= 2, &header_fallbacks);
+
+        self.rebuild_idle(ctx, idle, now);
+
         if !status.blocks.is_empty() {
             let empty_hide_fallbacks: [&gtk::Widget; 3] = [
                 self.running_list.upcast_ref(),
@@ -497,6 +544,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         new_btn.connect_clicked(move |_| editor::open(&ctx, None));
     }
     header.pack_start(&new_btn);
+
+    let search_btn = gtk::ToggleButton::builder()
+        .icon_name("system-search-symbolic")
+        .tooltip_text("Search blocks (Ctrl+F)")
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    search_btn.add_css_class("flat");
+    a11y::set_label(&search_btn, "Search blocks");
+    set_control_name(&search_btn, "search-blocks");
+    header.pack_end(&search_btn);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 28);
 
@@ -599,11 +657,92 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let others = adw::PreferencesGroup::builder()
         .title("Your blocks")
         .build();
+    let start_session_btn = text_button_labeled(
+        "Start session",
+        &["flat"],
+        "Start a focus session with multiple blocks",
+    );
+    start_session_btn.set_visible(false);
+    set_control_name(&start_session_btn, "start-session");
+    {
+        let ctx = ctx.clone();
+        start_session_btn.connect_clicked(move |_| {
+            let Some(status) = ctx.store.status() else {
+                return;
+            };
+            let idle: Vec<BlockStatus> = status
+                .blocks
+                .iter()
+                .filter(|b| !b.active)
+                .cloned()
+                .collect();
+            if idle.len() >= 2 {
+                dialogs::start_session(&ctx, &idle);
+            }
+        });
+    }
+    others.set_header_suffix(Some(&start_session_btn));
+
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Search blocks by name, website, app, or list…")
+        .hexpand(true)
+        .search_delay(0)
+        .build();
+    a11y::set_label(&search_entry, "Search blocks");
+    set_control_name(&search_entry, "focus-search-entry");
+    let search_bar = gtk::SearchBar::builder()
+        .child(&search_entry)
+        .show_close_button(false)
+        .build();
+    search_bar.connect_entry(&search_entry);
+    search_btn
+        .bind_property("active", &search_bar, "search-mode-enabled")
+        .bidirectional()
+        .sync_create()
+        .build();
+
     let others_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .build();
     others_list.add_css_class("boxed-list");
-    others.add(&others_list);
+
+    let search_empty = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(16)
+        .margin_end(16)
+        .visible(false)
+        .build();
+    let empty_icon = decorative_icon("edit-find-symbolic");
+    empty_icon.set_pixel_size(32);
+    empty_icon.add_css_class("dimmed");
+    let empty_title = gtk::Label::builder()
+        .label("No matching blocks")
+        .css_classes(["title-4"])
+        .build();
+    let search_empty_desc = gtk::Label::builder()
+        .label("Try another name, website, app, or filter list.")
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .css_classes(["muted-text"])
+        .build();
+    let clear_search_btn = text_button("Clear search", &["pill"]);
+    clear_search_btn.set_halign(gtk::Align::Center);
+    clear_search_btn.set_margin_top(6);
+    set_control_name(&clear_search_btn, "clear-search");
+    search_empty.append(&empty_icon);
+    search_empty.append(&empty_title);
+    search_empty.append(&search_empty_desc);
+    search_empty.append(&clear_search_btn);
+
+    let others_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    others_body.append(&search_bar);
+    others_body.append(&others_list);
+    others_body.append(&search_empty);
+    others.add(&others_body);
     content.append(&others);
 
     // ---------------------------------------------------------------- updates
@@ -668,15 +807,97 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let quick_start_pop = quick_start_btn.clone();
     let create_btn_pop = create_btn.clone();
     let new_btn_pop = new_btn.clone();
-    let list_widgets = ListWidgets {
+    let list_widgets = Rc::new(ListWidgets {
         running,
         running_list,
         others,
         others_list,
+        search_btn,
+        search_bar,
+        search_entry,
+        search_empty,
+        search_empty_desc,
+        start_session_btn,
         create_btn,
         new_btn,
         starters,
-    };
+    });
+
+    {
+        let ctx_search = ctx.clone();
+        let lw_search = list_widgets.clone();
+        list_widgets.search_entry.connect_changed(move |_| {
+            let Some(s) = ctx_search.store.status() else {
+                return;
+            };
+            let now = deepwork_core::now();
+            let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
+            lw_search.rebuild_idle(&ctx_search, &idle, now);
+        });
+    }
+    {
+        let lw_mode = list_widgets.clone();
+        list_widgets
+            .search_bar
+            .connect_search_mode_enabled_notify(move |bar| {
+                if bar.is_search_mode() {
+                    lw_mode.search_entry.grab_focus();
+                } else {
+                    let focus_in_search = has_focus_within(&lw_mode.search_bar)
+                        || has_focus_within(&lw_mode.search_empty);
+                    if !lw_mode.search_entry.text().is_empty() {
+                        lw_mode.search_entry.set_text("");
+                    }
+                    if focus_in_search {
+                        let fallbacks: [&gtk::Widget; 4] = [
+                            lw_mode.search_btn.upcast_ref(),
+                            lw_mode.running_list.upcast_ref(),
+                            lw_mode.create_btn.upcast_ref(),
+                            lw_mode.new_btn.upcast_ref(),
+                        ];
+                        focus_listbox(&lw_mode.others_list, None, 0, &fallbacks);
+                    }
+                }
+            });
+    }
+    {
+        let lw_clear = list_widgets.clone();
+        clear_search_btn.connect_clicked(move |_| {
+            lw_clear.search_entry.set_text("");
+            lw_clear.search_bar.set_search_mode(false);
+            let fallbacks: [&gtk::Widget; 4] = [
+                lw_clear.search_btn.upcast_ref(),
+                lw_clear.running_list.upcast_ref(),
+                lw_clear.create_btn.upcast_ref(),
+                lw_clear.new_btn.upcast_ref(),
+            ];
+            focus_listbox(&lw_clear.others_list, None, 0, &fallbacks);
+        });
+    }
+    {
+        let ctx_action = ctx.clone();
+        let lw_action = list_widgets.clone();
+        let focus_search = gtk::gio::ActionEntry::builder("focus-search")
+            .activate(move |_, _, _| {
+                if !ctx_action.store.online()
+                    || ctx_action.current_page() != "focus"
+                    || ctx_action
+                        .blocks_nav
+                        .visible_page()
+                        .and_then(|p| p.tag())
+                        .as_deref()
+                        != Some("list")
+                    || !lw_action.search_btn.get_visible()
+                {
+                    return;
+                }
+                lw_action.search_bar.set_search_mode(true);
+                lw_action.search_entry.grab_focus();
+                lw_action.search_entry.select_region(0, -1);
+            })
+            .build();
+        ctx.window.add_action_entries([focus_search]);
+    }
     let sig = Rc::new(RefCell::new(DashboardSig::default()));
     let last_start_cache = Rc::new(RefCell::new(prefs::last_start()));
     let counts_cache = Rc::new(RefCell::new(EnforcingCountsCache::default()));

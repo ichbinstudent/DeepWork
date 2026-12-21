@@ -2225,3 +2225,110 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
         let _ = std::fs::remove_file(&sock_path);
     });
 }
+
+#[test]
+fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_poll() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+
+        let mut video = make_block("b1", "Video Sites", false, false);
+        video.config.websites = vec!["youtube.com".into()];
+        let mut social = make_block("b2", "Social Media", false, false);
+        social.config.lists = vec!["social".into()];
+        let mut games = make_block("b3", "Games", false, true);
+        games.config.apps = vec!["steam".into()];
+
+        store.set_status(
+            Ok(make_status(
+                1,
+                vec![video.clone(), social.clone(), games.clone()],
+            )),
+            false,
+        );
+        let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+
+        let focus_page = find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page");
+
+        // Start session button is visible with 3 idle blocks.
+        let start_session_btn =
+            find_button_with_label(&focus_page, "Start session").expect("Start session button");
+        assert!(start_session_btn.get_visible());
+
+        // Find SearchBar and SearchEntry.
+        let mut search_bar: Option<gtk::SearchBar> = None;
+        let mut search_entry: Option<gtk::SearchEntry> = None;
+        walk_widgets(&focus_page, &mut |w| {
+            if search_bar.is_none()
+                && let Some(bar) = w.downcast_ref::<gtk::SearchBar>()
+            {
+                search_bar = Some(bar.clone());
+            }
+            if search_entry.is_none()
+                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search_entry = Some(entry.clone());
+            }
+        });
+        let search_bar = search_bar.expect("search bar");
+        let search_entry = search_entry.expect("search entry");
+
+        // Activating win.focus-search opens the search bar.
+        assert!(!search_bar.is_search_mode());
+        WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
+        assert!(search_bar.is_search_mode());
+
+        // Typing "video" filters others_list to only Video Sites.
+        search_entry.set_text("video");
+        assert!(find_row_by_key(&focus_page, "b1").is_some());
+        assert!(find_row_by_key(&focus_page, "b2").is_none());
+        assert!(find_row_by_key(&focus_page, "b3").is_none());
+
+        // Background status poll with unchanged config preserves active search text and filter.
+        store.set_status(
+            Ok(make_status(
+                1,
+                vec![video.clone(), social.clone(), games.clone()],
+            )),
+            false,
+        );
+        assert_eq!(search_entry.text().as_str(), "video");
+        assert!(find_row_by_key(&focus_page, "b1").is_some());
+        assert!(find_row_by_key(&focus_page, "b2").is_none());
+
+        // Typing a non-matching query shows Clear search button and does not show onboarding create_btn.
+        search_entry.set_text("zzzz-no-match");
+        assert!(find_row_by_key(&focus_page, "b1").is_none());
+        let clear_btn =
+            find_button_with_label(&focus_page, "Clear search").expect("Clear search button");
+        assert!(clear_btn.get_visible());
+        let create_btn =
+            find_button_with_label(&focus_page, "Create Your First Block").expect("create_btn");
+        assert!(!create_btn.get_visible());
+
+        // Clicking Clear search clears text, closes search bar, and restores all 3 idle blocks.
+        clear_btn.emit_clicked();
+        assert_eq!(search_entry.text().as_str(), "");
+        assert!(!search_bar.is_search_mode());
+        assert!(find_row_by_key(&focus_page, "b1").is_some());
+        assert!(find_row_by_key(&focus_page, "b2").is_some());
+        assert!(find_row_by_key(&focus_page, "b3").is_some());
+
+        // Escape (stop-search) while searching clears query and closes search bar.
+        WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
+        search_entry.set_text("steam");
+        assert!(find_row_by_key(&focus_page, "b3").is_some());
+        assert!(find_row_by_key(&focus_page, "b1").is_none());
+        search_entry.emit_by_name::<()>("stop-search", &[]);
+        assert_eq!(search_entry.text().as_str(), "");
+        assert!(!search_bar.is_search_mode());
+        assert!(find_row_by_key(&focus_page, "b1").is_some());
+
+        // With only 1 idle block, Start session button is hidden.
+        store.set_status(Ok(make_status(2, vec![video])), false);
+        assert!(!start_session_btn.get_visible());
+    });
+}
