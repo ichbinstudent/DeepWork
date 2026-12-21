@@ -10,7 +10,7 @@ use deepwork_core::protocol::{
     MAX_IPC_FRAME, Response, Stats,
 };
 
-use super::blocks::{check_protection, locked_weakening_error};
+use super::blocks::{check_protection, commitment_weakening_error, locked_weakening_error};
 use super::{Daemon, MAX_BLOCKS, MAX_TOTAL_WEBSITES, R, RequestError};
 
 impl Daemon {
@@ -106,7 +106,7 @@ impl Daemon {
             ));
         }
         if mode == ImportMode::Replace {
-            if let Some(b) = self.p.blocks.iter().find(|b| b.locked(now, &self.boot_id)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| self.block_locked(b, now)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -194,10 +194,22 @@ impl Daemon {
                 return Ok(());
             }
 
-            if staged_blocks[idx].settings_locked(now, &self.boot_id) {
+            let base_locked = staged_blocks[idx].settings_locked(now, &self.boot_id);
+            let commitment_start = self.commitment_locked(&staged_blocks[idx], now);
+            if base_locked || commitment_start.is_some() {
                 let reasons = weakening_reasons(&staged_blocks[idx].config, &new_cfg, false);
                 if !reasons.is_empty() {
-                    return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
+                    if base_locked {
+                        return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
+                    }
+                    if let Some(start) = commitment_start {
+                        return Err(commitment_weakening_error(
+                            &staged_blocks[idx].config,
+                            &reasons,
+                            start,
+                            now,
+                        ));
+                    }
                 }
             }
 

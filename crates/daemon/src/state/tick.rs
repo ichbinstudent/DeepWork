@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
-    current_zone, minute_of_week_in, system_zone, today_key,
+    TimeZone, current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -48,7 +48,7 @@ impl Daemon {
             self.p.freeze_skip_until = 0.0;
             self.runtime_dirty = true;
         }
-        self.advance_blocks(now, &windows);
+        self.advance_blocks(now, mow, &zone, &windows);
         let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
@@ -56,17 +56,36 @@ impl Daemon {
         plan
     }
 
-    fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
+    fn advance_blocks(
+        &mut self,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+        windows: &[Option<(f64, f64)>],
+    ) {
+        let committed: Vec<bool> = self
+            .p
+            .blocks
+            .iter()
+            .zip(windows)
+            .map(|(b, &window)| {
+                self.commitment_locked_at(b, now, mow, zone, window.is_some())
+                    .is_some()
+            })
+            .collect();
         let boot = &self.boot_id;
         let cutoff = today_key(now - 8.0 * DAY);
         let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
-        for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
+        for ((b, &window), commitment_locked) in
+            self.p.blocks.iter_mut().zip(windows).zip(committed)
+        {
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
             let (rt_dirty, plan_dirty) = expire_block_timers(
                 b,
                 window.is_some(),
+                commitment_locked,
                 now,
                 boot,
                 &cutoff,
@@ -268,9 +287,11 @@ fn sync_block_window_state(
     dirty
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expire_block_timers(
     b: &mut Block,
     in_window: bool,
+    commitment_locked: bool,
     now: f64,
     boot: &str,
     cutoff: &str,
@@ -284,7 +305,7 @@ fn expire_block_timers(
         runtime_dirty = true;
     }
     if b.rt.cooldown_unlock_at != 0.0 {
-        let still_locked = b.locked_for_window(now, boot, in_window);
+        let still_locked = b.locked_for_window(now, boot, in_window) || commitment_locked;
         if !still_locked || b.config.lock != LockKind::Cooldown {
             b.rt.cooldown_unlock_at = 0.0;
             announced_cooldowns.remove(&b.id);

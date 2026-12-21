@@ -8,6 +8,9 @@ use super::validation::{ValidationError, invalid};
 /// Default advance warning lead times (in minutes) before a scheduled block
 /// starts, a break ends, or a scheduled freeze begins.
 pub const DEFAULT_WARNING_MINUTES: &[u32] = &[5, 1];
+/// Minimum pre-window commitment horizon (in minutes) for locked scheduled blocks,
+/// even if advance warnings are disabled or configured shorter.
+pub const MIN_COMMITMENT_HORIZON_MINUTES: u32 = 5;
 /// Maximum number of distinct advance warning lead times.
 pub const MAX_WARNING_MINUTES_COUNT: usize = 5;
 /// Maximum advance warning lead time in minutes.
@@ -38,6 +41,26 @@ pub struct Settings {
     /// Whether the recurring weekly freeze schedule is active.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub freeze_schedule_enabled: bool,
+}
+
+impl Settings {
+    /// Pre-window commitment horizon in minutes for locked scheduled blocks:
+    /// the largest valid configured warning lead time, floored at
+    /// [`MIN_COMMITMENT_HORIZON_MINUTES`].
+    pub fn commitment_horizon_minutes(&self) -> u32 {
+        self.warning_minutes
+            .iter()
+            .copied()
+            .filter(|&m| m > 0 && m <= MAX_WARNING_MINUTES)
+            .max()
+            .unwrap_or(0)
+            .max(MIN_COMMITMENT_HORIZON_MINUTES)
+    }
+
+    /// Pre-window commitment horizon in seconds for locked scheduled blocks.
+    pub fn commitment_horizon_seconds(&self) -> f64 {
+        self.commitment_horizon_minutes() as f64 * 60.0
+    }
 }
 
 impl Default for Settings {

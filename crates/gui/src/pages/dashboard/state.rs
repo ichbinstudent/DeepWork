@@ -102,6 +102,7 @@ pub(crate) struct DashboardBlockKey {
     pub active: bool,
     pub session_locked: bool,
     pub settings_locked: bool,
+    pub commitment_locked: bool,
     pub in_undo_grace: bool,
     pub cooldown_phase: u8,
     pub on_break: bool,
@@ -131,6 +132,7 @@ impl DashboardBlockKey {
             active: b.active,
             session_locked: b.session_locked,
             settings_locked: b.settings_locked,
+            commitment_locked: b.commitment_locked,
             in_undo_grace: b.undo_grace_until > now,
             cooldown_phase: cooldown_phase(b, now),
             on_break: b.on_break,
@@ -151,6 +153,7 @@ impl DashboardBlockKey {
             && self.active == b.active
             && self.session_locked == b.session_locked
             && self.settings_locked == b.settings_locked
+            && self.commitment_locked == b.commitment_locked
             && self.in_undo_grace == (b.undo_grace_until > now)
             && self.cooldown_phase == cooldown_phase(b, now)
             && self.on_break == b.on_break
