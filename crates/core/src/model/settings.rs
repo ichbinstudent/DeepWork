@@ -259,7 +259,9 @@ pub fn settings_weakening(old: &Settings, new: &Settings) -> Vec<&'static str> {
     r
 }
 
-/// Changes that disable or shrink an enabled freeze schedule (refused while frozen).
+/// Changes that disable or shrink an enabled freeze schedule (refused while
+/// locked, while a block is active, or while frozen, and gated by a pre-freeze
+/// cooldown when the next scheduled freeze is imminent).
 pub fn freeze_schedule_weakening(old: &Settings, new: &Settings) -> Vec<&'static str> {
     let mut r = vec![];
     if old.freeze_schedule_enabled {

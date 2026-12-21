@@ -6,7 +6,9 @@ use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
 #[cfg(target_os = "linux")]
 use deepwork_core::model::AppMode;
-use deepwork_core::model::{CompiledSchedule, LockKind, Settings, current_zone};
+use deepwork_core::model::{
+    CompiledSchedule, LockKind, Settings, current_zone, freeze_schedule_weakening,
+};
 use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
 use deepwork_core::until::parse_until_spec_in;
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
@@ -19,10 +21,10 @@ use crate::format::{
 };
 use crate::parse::{
     DurationArg, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze,
-    confirm_strict_schedule, confirm_strict_start, find, parse_add, parse_break,
-    parse_cancel_scheduled, parse_clone, parse_export_args, parse_freeze_cmd, parse_import_args,
-    parse_pause_schedule, parse_start, read_bounded_bundle, resolve_freeze_minutes,
-    resolve_scheduled_window, resolve_start_minutes, usage_exit,
+    confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start, find, parse_add,
+    parse_break, parse_cancel_scheduled, parse_clone, parse_export_args, parse_freeze_cmd,
+    parse_import_args, parse_pause_schedule, parse_start, read_bounded_bundle,
+    resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes, usage_exit,
 };
 use crate::tty::{read_password_tty, read_random_tty};
 use crate::{CliExit, USAGE, locked_exit_code};
@@ -539,21 +541,54 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             }
             Ok(())
         }
-        FreezeCmd::Disable => {
+        FreezeCmd::Disable { yes } => {
+            let confirmed = confirm_freeze_schedule_action(
+                "Disable the recurring freeze schedule?",
+                "disable the freeze schedule",
+                yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            )
+            .map_err(CliExit::fail)?;
+            if !confirmed {
+                println!("Cancelled.");
+                return Ok(());
+            }
             update_settings(client, |settings| {
                 settings.freeze_schedule_enabled = false;
             })?;
             println!("Freeze schedule disabled.");
             Ok(())
         }
-        FreezeCmd::Set { ranges, enable } => {
-            let enabled = update_settings(client, |settings| {
-                settings.freeze_schedule = ranges.clone();
-                if enable {
-                    settings.freeze_schedule_enabled = true;
+        FreezeCmd::Set {
+            ranges,
+            enable,
+            yes,
+        } => {
+            let current = client.status().map_err(CliExit::fail)?.settings;
+            let mut next = current.clone();
+            next.freeze_schedule = ranges.clone();
+            if enable {
+                next.freeze_schedule_enabled = true;
+            }
+            if !freeze_schedule_weakening(&current, &next).is_empty() {
+                let confirmed = confirm_freeze_schedule_action(
+                    "Remove scheduled freeze time from the active freeze schedule?",
+                    "shorten the freeze schedule",
+                    yes,
+                    std::io::stdin().is_terminal(),
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stderr(),
+                )
+                .map_err(CliExit::fail)?;
+                if !confirmed {
+                    println!("Cancelled.");
+                    return Ok(());
                 }
-                settings.freeze_schedule_enabled
-            })?;
+            }
+            let enabled = next.freeze_schedule_enabled;
+            client.set_settings(next).map_err(CliExit::fail)?;
             println!(
                 "Freeze schedule updated ({}; {}).",
                 describe_schedule(&ranges),
@@ -561,7 +596,20 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             );
             Ok(())
         }
-        FreezeCmd::Clear => {
+        FreezeCmd::Clear { yes } => {
+            let confirmed = confirm_freeze_schedule_action(
+                "Clear and disable the recurring freeze schedule?",
+                "clear the freeze schedule",
+                yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            )
+            .map_err(CliExit::fail)?;
+            if !confirmed {
+                println!("Cancelled.");
+                return Ok(());
+            }
             update_settings(client, |settings| {
                 settings.freeze_schedule.clear();
                 settings.freeze_schedule_enabled = false;
@@ -569,7 +617,20 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             println!("Freeze schedule cleared and disabled.");
             Ok(())
         }
-        FreezeCmd::Skip => {
+        FreezeCmd::Skip { yes } => {
+            let confirmed = confirm_freeze_schedule_action(
+                "Skip the next upcoming scheduled freeze?",
+                "skip the next freeze",
+                yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            )
+            .map_err(CliExit::fail)?;
+            if !confirmed {
+                println!("Cancelled.");
+                return Ok(());
+            }
             let until = client.skip_next_freeze().map_err(CliExit::fail)?;
             println!(
                 "Skipped the next scheduled freeze (until {}).",

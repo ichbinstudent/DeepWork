@@ -1,9 +1,10 @@
 use super::state::{
-    RemoteSync, SaveStart, ScheduleDraftState, bedtime_daily_ranges, lunch_weekdays_ranges,
-    next_freeze_display, weeknights_ranges,
+    RemoteSync, SaveStart, ScheduleDraftState, bedtime_daily_ranges, freeze_cooldown_display,
+    lunch_weekdays_ranges, next_freeze_display, weakening_confirmation_copy, weeknights_ranges,
 };
 use deepwork_core::model::{
-    Settings, WEEK_MINUTES, minute_of_week_in, system_zone, validate_freeze_schedule,
+    EXIT_COOLDOWN_GRACE, Settings, WEEK_MINUTES, minute_of_week_in, system_zone,
+    validate_freeze_schedule,
 };
 
 #[test]
@@ -204,4 +205,72 @@ fn schedule_draft_reconciles_remote_updates_when_clean_and_when_dirty() {
     assert_eq!(state.saved_ranges(), weeknights.as_slice());
     assert!(state.saved_enabled());
     assert!(!state.is_dirty());
+}
+
+#[test]
+fn weakening_confirmation_prompts_only_for_disabling_or_shrinking_enabled_schedule() {
+    let base = Settings {
+        freeze_schedule: vec![[60, 180]],
+        freeze_schedule_enabled: true,
+        ..Settings::default()
+    };
+
+    // Disabling an enabled schedule prompts with Disable copy.
+    let disabled = Settings {
+        freeze_schedule_enabled: false,
+        ..base.clone()
+    };
+    let disable_prompt = weakening_confirmation_copy(&base, &disabled).unwrap();
+    assert!(disable_prompt.heading.contains("Disable"));
+
+    // Shrinking an enabled schedule prompts with Shorten copy.
+    let shrunk = Settings {
+        freeze_schedule: vec![[60, 120]],
+        ..base.clone()
+    };
+    let shrink_prompt = weakening_confirmation_copy(&base, &shrunk).unwrap();
+    assert!(shrink_prompt.heading.contains("Shorten"));
+
+    // Expanding/strengthening an enabled schedule does NOT prompt.
+    let expanded = Settings {
+        freeze_schedule: vec![[60, 180], [300, 360]],
+        ..base.clone()
+    };
+    assert!(weakening_confirmation_copy(&base, &expanded).is_none());
+
+    // Editing or enabling a disabled schedule does NOT prompt.
+    let off = Settings {
+        freeze_schedule_enabled: false,
+        ..base
+    };
+    let enabled = Settings {
+        freeze_schedule_enabled: true,
+        ..off.clone()
+    };
+    assert!(weakening_confirmation_copy(&off, &enabled).is_none());
+    let cleared_while_off = Settings {
+        freeze_schedule: vec![],
+        ..off.clone()
+    };
+    assert!(weakening_confirmation_copy(&off, &cleared_while_off).is_none());
+}
+
+#[test]
+fn freeze_cooldown_display_tracks_countdown_ready_grace_and_expiry() {
+    let now = 1_800_000_000.0;
+    assert!(freeze_cooldown_display(0.0, now).is_none());
+
+    // Active countdown.
+    let counting = freeze_cooldown_display(now + 12.2, now).unwrap();
+    assert!(!counting.ready);
+    assert!(counting.message.contains("13 seconds"));
+
+    // Ready within grace window.
+    let ready = freeze_cooldown_display(now - 5.0, now).unwrap();
+    assert!(ready.ready);
+    assert!(ready.message.contains("complete"));
+    assert!(ready.message.contains("55 seconds"));
+
+    // Expired after grace window.
+    assert!(freeze_cooldown_display(now - EXIT_COOLDOWN_GRACE - 1.0, now).is_none());
 }

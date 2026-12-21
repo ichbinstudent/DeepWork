@@ -326,6 +326,339 @@ fn platform_capability_checks_for_usage_limits() {
 }
 
 #[test]
+fn metering_usage_limit_locks_edits_delete_and_import_without_protect_until() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Social".into(),
+            websites: vec!["reddit.com".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            lock: LockKind::Random,
+            protect_until: 0.0,
+            ..Default::default()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(!d.block_status(&d.p.blocks[0], T).settings_locked);
+
+    // Record 5 seconds of metered usage today (far below 30m limit).
+    let t = T + 5.0;
+    d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
+    let st = d.block_status(&d.p.blocks[0], t);
+    assert!(!st.active);
+    assert!(!st.enforcing);
+    assert!(!st.session_locked);
+    assert!(st.settings_locked);
+    assert!(st.locked);
+    assert!(!st.protected);
+
+    // Disabling returns ErrorCode::Locked.
+    let mut disabled = (*d.p.blocks[0].config).clone();
+    disabled.usage_limit_enabled = false;
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: disabled.clone(),
+            password: None,
+        },
+        t,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // Raising daily minutes returns ErrorCode::Locked.
+    let mut raised = (*d.p.blocks[0].config).clone();
+    raised.usage_limit_minutes = 60;
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: raised,
+            password: None,
+        },
+        t,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // Deleting returns ErrorCode::Locked.
+    let r = d.handle(Request::DeleteBlock { id: id.clone() }, t);
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // Importing a weakened config returns ErrorCode::Locked.
+    let exported = d.handle(
+        Request::ExportConfig {
+            include_stats: false,
+        },
+        t,
+    );
+    assert!(exported.ok);
+    let mut bundle: ExportBundle = serde_json::from_value(exported.data).unwrap();
+    bundle.blocks[0].config.usage_limit_minutes = 60;
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // Lowering daily minutes is still allowed while metering is locked.
+    let mut lowered = (*d.p.blocks[0].config).clone();
+    lowered.usage_limit_minutes = 20;
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: lowered,
+            password: None,
+        },
+        t,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].config.usage_limit_minutes, 20);
+
+    // Unlocking settings via Random challenge temporarily allows weakening edits.
+    let ch = d.handle(
+        Request::UnlockChallenge {
+            id: id.clone(),
+            scope: UnlockScope::Settings,
+        },
+        t,
+    );
+    assert!(ch.ok, "{:?}", ch.error);
+    let text = ch.data.as_str().unwrap().to_string();
+    let unlock_t = t + 30.0;
+    let u = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: text,
+            scope: UnlockScope::Settings,
+        },
+        unlock_t,
+    );
+    assert!(u.ok, "{:?}", u.error);
+    assert!(!d.block_status(&d.p.blocks[0], unlock_t).settings_locked);
+
+    let r = d.handle(
+        Request::UpdateBlock {
+            id,
+            config: disabled,
+            password: None,
+        },
+        unlock_t,
+    );
+    assert!(r.ok, "{:?}", r.error);
+}
+
+#[test]
+fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
+    for lock in [LockKind::Strict, LockKind::Hardcore] {
+        let mut d = Daemon::new_at(
+            Persisted::default(),
+            "boot-1".into(),
+            Capabilities::all("Linux"),
+            T,
+        );
+        let r = d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Focus".into(),
+                    websites: vec!["reddit.com".into()],
+                    usage_limit_enabled: true,
+                    usage_limit_minutes: 30,
+                    lock,
+                    protect_until: 0.0,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        );
+        assert!(r.ok, "{:?}", r.error);
+        let id = r.data.as_str().unwrap().to_string();
+
+        // 23:55:00 local time on the current day.
+        let (_, midnight) = deepwork_core::model::local_day_bounds_in(T, &current_zone()).unwrap();
+        let late = midnight - 300.0;
+        d.tick(late, 1.0, 1.0);
+        d.record_metered_usage(late + 5.0, 5.0, HashSet::from([id.clone()]));
+        let t = late + 5.0;
+
+        // Settings are locked, but enforcement and Hardcore admin revocation are inactive.
+        let st = d.block_status(&d.p.blocks[0], t);
+        assert!(st.settings_locked, "{lock:?}");
+        assert!(!st.active, "{lock:?}");
+        assert!(!st.enforcing, "{lock:?}");
+        assert!(!st.session_locked, "{lock:?}");
+        assert!(d.p.blocks[0].hardcore_until(t).is_none(), "{lock:?}");
+        let plan = d.tick(t + 1.0, 1.0, 1.0);
+        assert!(plan.domains.is_empty(), "{lock:?}");
+        assert_eq!(plan.hardcore_until, 0.0, "{lock:?}");
+
+        // Delete is rejected with ErrorCode::Locked.
+        let del = d.handle(Request::DeleteBlock { id: id.clone() }, t + 1.0);
+        assert!(!del.ok, "{lock:?}");
+        assert_eq!(del.error_code, Some(ErrorCode::Locked), "{lock:?}");
+
+        // UnlockChallenge returns a clear daily-limit message instead of formatting protect_until = 0.
+        let ch = d.handle(
+            Request::UnlockChallenge {
+                id: id.clone(),
+                scope: UnlockScope::Settings,
+            },
+            t + 1.0,
+        );
+        assert!(!ch.ok, "{lock:?}");
+        assert_eq!(ch.error_code, Some(ErrorCode::Locked), "{lock:?}");
+        let err = ch.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("daily usage limit"),
+            "expected daily usage limit message for {lock:?}, got: {err}"
+        );
+        assert!(
+            !err.contains("1970") && !err.contains("1969"),
+            "unexpected epoch timestamp in message for {lock:?}: {err}"
+        );
+
+        // After local midnight, usage_used_today resets to 0 and settings unlock cleanly.
+        let after_midnight = midnight + 5.0;
+        d.tick(after_midnight, 305.0, 305.0);
+        assert_eq!(d.p.blocks[0].usage_used_today(after_midnight), 0.0);
+        let st_after = d.block_status(&d.p.blocks[0], after_midnight);
+        assert!(!st_after.settings_locked, "{lock:?}");
+        let del_after = d.handle(Request::DeleteBlock { id }, after_midnight);
+        assert!(del_after.ok, "{lock:?}: {:?}", del_after.error);
+    }
+}
+
+#[test]
+fn restart_lock_initializes_boot_id_on_first_metered_usage_and_lifts_after_reboot() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Social".into(),
+            websites: vec!["reddit.com".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            lock: LockKind::Restart,
+            protect_until: 0.0,
+            ..Default::default()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    assert!(d.p.blocks[0].rt.lock_boot_id.is_empty());
+
+    // First metered usage binds lock_boot_id to boot-1 and survives ticks.
+    let t = T + 5.0;
+    d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
+    assert_eq!(d.p.blocks[0].rt.lock_boot_id, "boot-1");
+    assert!(d.runtime_dirty);
+    d.tick(t + 1.0, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.lock_boot_id, "boot-1");
+    assert!(d.block_status(&d.p.blocks[0], t + 1.0).settings_locked);
+
+    // Deleting fails on the same boot.
+    let r = d.handle(Request::DeleteBlock { id: id.clone() }, t + 1.0);
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+
+    // After rebooting into boot-2, metering protection is lifted and stays lifted across ticks.
+    let saved = serde_json::to_string(&d.p).unwrap();
+    let restored: Persisted = serde_json::from_str(&saved).unwrap();
+    let mut d2 = Daemon::new(restored, "boot-2".into(), Capabilities::all("Linux"));
+    d2.tick(t + 10.0, 9.0, 9.0);
+    assert_eq!(d2.p.blocks[0].rt.lock_boot_id, "boot-1");
+    assert!(!d2.block_status(&d2.p.blocks[0], t + 10.0).settings_locked);
+    let r = d2.handle(Request::DeleteBlock { id }, t + 10.0);
+    assert!(r.ok, "{:?}", r.error);
+}
+
+#[test]
+fn unlocked_metering_block_enforces_exit_cooldown_for_weakening_and_delete() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Social".into(),
+            websites: vec!["reddit.com".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            lock: LockKind::None,
+            protect_until: 0.0,
+            ..Default::default()
+        },
+        None,
+    );
+    d.tick(T, 1.0, 1.0);
+    let t = T + 5.0;
+    d.record_metered_usage(t, 5.0, HashSet::from([id.clone()]));
+    assert!(!d.block_status(&d.p.blocks[0], t).settings_locked);
+
+    // Strengthening (lowering limit) succeeds immediately with no cooldown.
+    let mut lowered = (*d.p.blocks[0].config).clone();
+    lowered.usage_limit_minutes = 20;
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: lowered,
+            password: None,
+        },
+        t,
+    );
+    assert!(r.ok, "{:?}", r.error);
+
+    // Weakening (raising limit) requires exit cooldown.
+    let mut raised = (*d.p.blocks[0].config).clone();
+    raised.usage_limit_minutes = 45;
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: raised.clone(),
+            password: None,
+        },
+        t,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+
+    // Cooldown survives ticks and is surfaced in BlockStatus while metering.
+    d.tick(t + 1.0, 1.0, 1.0);
+    let st = d.block_status(&d.p.blocks[0], t + 1.0);
+    assert!(st.exit_cooldown_until > t + 1.0);
+    assert_eq!(st.exit_cooldown_action, Some(ExitCooldownAction::Update));
+
+    // Once cooldown elapses, extend_exit works and the weakening update succeeds.
+    let ready = t + EXIT_COOLDOWN_SECONDS;
+    let ext = d.handle(Request::ExtendExit { id: id.clone() }, ready);
+    assert!(ext.ok, "{:?}", ext.error);
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: raised,
+            password: None,
+        },
+        ready + 1.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+
+    // Deleting a metering LockKind::None block also enforces exit cooldown.
+    let del_t = ready + 2.0;
+    let del1 = d.handle(Request::DeleteBlock { id: id.clone() }, del_t);
+    assert!(!del1.ok);
+    assert_eq!(del1.error_code, Some(ErrorCode::Cooldown));
+    d.tick(del_t + 1.0, 1.0, 1.0);
+    let st_del = d.block_status(&d.p.blocks[0], del_t + 1.0);
+    assert_eq!(
+        st_del.exit_cooldown_action,
+        Some(ExitCooldownAction::Delete)
+    );
+    let del2 = d.handle(Request::DeleteBlock { id }, del_t + EXIT_COOLDOWN_SECONDS);
+    assert!(del2.ok, "{:?}", del2.error);
+}
+
+#[test]
 fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     use std::time::Duration;
 

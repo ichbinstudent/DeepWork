@@ -1,6 +1,6 @@
 use deepwork_core::model::{
-    Block, BlockConfig, CustomList, ExitCooldownAction, LockKind, PomodoroDetail, Settings,
-    TimeZone, current_zone, minute_of_week_in,
+    Block, BlockConfig, CustomList, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind,
+    PomodoroDetail, Settings, TimeZone, current_zone, minute_of_week_in,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -136,6 +136,13 @@ impl Daemon {
             } else {
                 0.0
             },
+            freeze_exit_cooldown_until: if self.p.freeze_exit_cooldown_until > 0.0
+                && now <= self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE
+            {
+                self.p.freeze_exit_cooldown_until
+            } else {
+                0.0
+            },
             blocks: self
                 .p
                 .blocks
@@ -160,7 +167,7 @@ fn active_exit_cooldown_for_window(
     now: f64,
     in_window: bool,
 ) -> Option<(ExitCooldownAction, f64)> {
-    if !in_window {
+    if !in_window && !b.usage_metering_protected(now) {
         return None;
     }
     b.rt.exit_cooldowns
@@ -233,6 +240,8 @@ pub(super) struct StatusWire<'a> {
     frozen_until: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     freeze_skip_until: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    freeze_exit_cooldown_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_lists: Option<&'a [CustomList]>,
@@ -334,6 +343,7 @@ impl From<StatusWire<'_>> for Status {
             now,
             frozen_until,
             freeze_skip_until,
+            freeze_exit_cooldown_until,
             blocks,
             custom_lists,
             settings,
@@ -350,6 +360,7 @@ impl From<StatusWire<'_>> for Status {
             now,
             frozen_until,
             freeze_skip_until,
+            freeze_exit_cooldown_until,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             custom_lists: custom_lists.map(<[CustomList]>::to_vec).unwrap_or_default(),
             settings: settings.clone(),

@@ -630,9 +630,6 @@ impl Daemon {
         self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
         self.sent_warnings
             .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
-        if !self.p.settings.freeze_schedule_enabled || self.p.settings.freeze_schedule.is_empty() {
-            self.p.freeze_skip_until = 0.0;
-        }
         if mode == ImportMode::Replace {
             self.challenges.clear();
             self.random_backoff.clear();

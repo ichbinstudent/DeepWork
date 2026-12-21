@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, LockKind, MAX_WARNING_MINUTES, TimeZone, current_zone,
-    minute_of_week_in, system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
+    TimeZone, current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -72,6 +72,12 @@ impl Daemon {
         }
         if self.p.freeze_skip_until != 0.0 && self.p.freeze_skip_until <= now {
             self.p.freeze_skip_until = 0.0;
+            self.runtime_dirty = true;
+        }
+        if self.p.freeze_exit_cooldown_until != 0.0
+            && now > self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE
+        {
+            self.p.freeze_exit_cooldown_until = 0.0;
             self.runtime_dirty = true;
         }
         let frozen = self.effective_frozen_until_at(now, mow) > now;
@@ -278,6 +284,12 @@ impl Daemon {
             let next = (prev + dt).min(limit_secs);
             *entry = next;
             self.stats_dirty = true;
+            if prev == 0.0 && next > 0.0 {
+                if b.config.lock == LockKind::Restart && b.rt.lock_boot_id.is_empty() {
+                    b.rt.lock_boot_id = self.boot_id.clone();
+                }
+                self.runtime_dirty = true;
+            }
 
             // Persist immediately on exhaustion or every 10-second boundary so
             // usage survives sudden daemon restarts.
@@ -329,6 +341,7 @@ fn sync_block_window_state(
     boot: &str,
 ) -> bool {
     let mut dirty = false;
+    let metering_protected = b.usage_metering_protected(now);
     if let Some((start, _)) = window {
         if b.rt.lock_boot_id.is_empty() {
             b.rt.lock_boot_id = boot.to_string();
@@ -346,21 +359,33 @@ fn sync_block_window_state(
             b.rt.cycle_start = start;
             dirty = true;
         }
-    } else if !b.rt.lock_boot_id.is_empty()
-        || b.rt.session_until != 0.0
-        || b.rt.cycle_start != 0.0
-        || b.rt.pomodoro_override.is_some()
-        || b.rt.undo_grace_until != 0.0
-        || !b.rt.exit_cooldowns.is_empty()
-    {
-        b.rt.lock_boot_id.clear();
-        b.rt.session_until = 0.0;
-        b.rt.session_start = 0.0;
-        b.rt.cycle_start = 0.0;
-        b.rt.pomodoro_override = None;
-        b.rt.undo_grace_until = 0.0;
-        b.rt.exit_cooldowns.clear();
-        dirty = true;
+    } else {
+        if metering_protected && b.config.lock == LockKind::Restart && b.rt.lock_boot_id.is_empty()
+        {
+            b.rt.lock_boot_id = boot.to_string();
+            dirty = true;
+        }
+        if !metering_protected && !b.rt.lock_boot_id.is_empty() {
+            b.rt.lock_boot_id.clear();
+            dirty = true;
+        }
+        if !metering_protected && !b.rt.exit_cooldowns.is_empty() {
+            b.rt.exit_cooldowns.clear();
+            dirty = true;
+        }
+        if b.rt.session_until != 0.0
+            || b.rt.session_start != 0.0
+            || b.rt.cycle_start != 0.0
+            || b.rt.pomodoro_override.is_some()
+            || b.rt.undo_grace_until != 0.0
+        {
+            b.rt.session_until = 0.0;
+            b.rt.session_start = 0.0;
+            b.rt.cycle_start = 0.0;
+            b.rt.pomodoro_override = None;
+            b.rt.undo_grace_until = 0.0;
+            dirty = true;
+        }
     }
     dirty
 }
