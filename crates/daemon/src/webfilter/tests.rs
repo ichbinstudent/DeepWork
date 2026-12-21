@@ -225,6 +225,160 @@ fn ambiguous_requests_are_refused() {
     assert_eq!(gate(long.as_bytes(), 1000).1, Err(Stop::Invalid));
 }
 
+#[test]
+fn chunk_size_and_chunk_end_boundaries() {
+    let chunked_head =
+        "POST /c HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    // Chunk-size line of exact length MAX_HTTP_LINE is accepted when CRLF arrives together,
+    // and MAX_HTTP_LINE - 1 is accepted even under 1-byte fragmentation (since the pending
+    // buffer holds the line plus the leading '\r' before '\n' arrives).
+    let exact_line = format!("1;{}", "a".repeat(MAX_HTTP_LINE - 2));
+    assert_eq!(exact_line.len(), MAX_HTTP_LINE);
+    let ok_exact = format!("{chunked_head}{exact_line}\r\nx\r\n0\r\n\r\n");
+    assert_eq!(
+        gate(ok_exact.as_bytes(), ok_exact.len()),
+        (ok_exact.as_bytes().to_vec(), Ok(()))
+    );
+    let frag_line = format!("1;{}", "a".repeat(MAX_HTTP_LINE - 3));
+    assert_eq!(frag_line.len(), MAX_HTTP_LINE - 1);
+    let ok_frag = format!("{chunked_head}{frag_line}\r\nx\r\n0\r\n\r\n");
+    for step in [1, 31, ok_frag.len()] {
+        assert_eq!(
+            gate(ok_frag.as_bytes(), step),
+            (ok_frag.as_bytes().to_vec(), Ok(())),
+            "step={step}"
+        );
+    }
+
+    // Chunk-size line exceeding MAX_HTTP_LINE is rejected (both terminated and unterminated).
+    let too_long_line = format!("1;{}", "a".repeat(MAX_HTTP_LINE - 1));
+    assert_eq!(too_long_line.len(), MAX_HTTP_LINE + 1);
+    let terminated = format!("{chunked_head}{too_long_line}\r\nx\r\n0\r\n\r\n");
+    assert_eq!(gate(terminated.as_bytes(), 1000).1, Err(Stop::Invalid));
+    let unterminated = format!("{chunked_head}{too_long_line}");
+    assert_eq!(gate(unterminated.as_bytes(), 1000).1, Err(Stop::Invalid));
+
+    // Malformed chunk-size lines (bare CR, bare LF, NUL, empty, overflow) are rejected.
+    for bad_line in [
+        "\r\n",
+        ";ext=1\r\n",
+        "1\r;ext=1\r\n",
+        "1\n;ext=1\r\n",
+        "1;x=\0\r\n",
+        "fffffffffffffffff\r\n",
+    ] {
+        let req = format!("{chunked_head}{bad_line}");
+        assert_eq!(
+            gate(req.as_bytes(), 1000).1,
+            Err(Stop::Invalid),
+            "bad_line={bad_line:?}"
+        );
+    }
+
+    // Malformed chunk-end terminator rejects and preserves prior forwarded bytes.
+    let bad_end = format!("{chunked_head}5\r\nhelloXX");
+    let (out, res) = gate(bad_end.as_bytes(), 3);
+    assert_eq!(res, Err(Stop::Invalid));
+    assert_eq!(out, format!("{chunked_head}5\r\nhello").into_bytes());
+}
+
+#[test]
+fn trailer_limits_and_validation_boundaries() {
+    let chunked_prefix =
+        "POST /c HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
+
+    // Build trailers whose cumulative line lengths equal MAX_HTTP_HEAD exactly.
+    let line_len = 1024;
+    let count = MAX_HTTP_HEAD / line_len;
+    assert_eq!(count * line_len, MAX_HTTP_HEAD);
+    let trailer_line = format!("X-T: {}", "b".repeat(line_len - 5));
+    assert_eq!(trailer_line.len(), line_len);
+    let exact_trailers = format!("{trailer_line}\r\n").repeat(count);
+    let next_blocked = "GET / HTTP/1.1\r\nHost: reddit.com\r\n\r\n";
+    let req_ok = format!("{chunked_prefix}{exact_trailers}\r\n");
+    assert_eq!(
+        gate(req_ok.as_bytes(), 512),
+        (req_ok.as_bytes().to_vec(), Ok(()))
+    );
+    // The request immediately following the max-sized trailer section is still checked.
+    let (out, res) = gate(format!("{req_ok}{next_blocked}").as_bytes(), 512);
+    assert_eq!(res, Err(Stop::Blocked("reddit.com".into())));
+    assert_eq!(out, req_ok.into_bytes());
+
+    // Cumulative trailer length of MAX_HTTP_HEAD + 1 is rejected.
+    let req_over = format!("{chunked_prefix}{exact_trailers}A:1\r\n\r\n");
+    assert_eq!(gate(req_over.as_bytes(), 1024).1, Err(Stop::Invalid));
+
+    // Single trailer line exceeding MAX_HTTP_LINE is rejected.
+    let long_trailer = format!("X: {}", "c".repeat(MAX_HTTP_LINE - 2));
+    assert_eq!(long_trailer.len(), MAX_HTTP_LINE + 1);
+    let req_long_line = format!("{chunked_prefix}{long_trailer}\r\n\r\n");
+    assert_eq!(gate(req_long_line.as_bytes(), 1024).1, Err(Stop::Invalid));
+
+    // Invalid trailer syntax or control characters are rejected.
+    for bad_trailer in [
+        "NoColonHere\r\n\r\n",
+        " Folded: value\r\n\r\n",
+        "Bad Name: value\r\n\r\n",
+        "X-T: bad\0value\r\n\r\n",
+        "X-T: bare\rvalue\r\n\r\n",
+        "X-T: bare\nvalue\r\n\r\n",
+    ] {
+        let req = format!("{chunked_prefix}{bad_trailer}");
+        assert_eq!(
+            gate(req.as_bytes(), 1000).1,
+            Err(Stop::Invalid),
+            "bad_trailer={bad_trailer:?}"
+        );
+    }
+}
+
+#[test]
+fn header_and_body_framing_boundaries() {
+    // Duplicate identical Content-Length headers are accepted and forward the body.
+    let dup_cl = "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+    assert_eq!(
+        gate(dup_cl.as_bytes(), 7),
+        (dup_cl.as_bytes().to_vec(), Ok(()))
+    );
+
+    // HTTP/1.0 with valid Host and Content-Length is accepted.
+    let http10 = "POST / HTTP/1.0\r\nHost: example.org\r\nContent-Length: 2\r\n\r\nok";
+    assert_eq!(
+        gate(http10.as_bytes(), 5),
+        (http10.as_bytes().to_vec(), Ok(()))
+    );
+
+    // IPv6 literal host with port is accepted.
+    let ipv6 = "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
+    assert_eq!(
+        gate(ipv6.as_bytes(), 100),
+        (ipv6.as_bytes().to_vec(), Ok(()))
+    );
+
+    // Userinfo in absolute-URI authority still resolves to the blocked host.
+    let userinfo = "GET http://user:pass@reddit.com:80/path HTTP/1.1\r\nHost: example.org\r\n\r\n";
+    assert_eq!(
+        gate(userinfo.as_bytes(), 100).1,
+        Err(Stop::Blocked("reddit.com".into()))
+    );
+
+    // Framing edge cases that must fail closed.
+    for bad in [
+        "GET / HTTP/1.1\r\nHost: example.org\r\nX-Nul: a\0b\r\n\r\n",
+        "GET /\0 HTTP/1.1\r\nHost: example.org\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: example.org\rX-Bare: 1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        "GET http:///path HTTP/1.1\r\nHost: example.org\r\n\r\n",
+        "POST / HTTP/1.0\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: \r\n\r\n",
+        "GET / HTTP/1.1 extra\r\nHost: example.org\r\n\r\n",
+    ] {
+        assert_eq!(gate(bad.as_bytes(), 1000).1, Err(Stop::Invalid), "{bad:?}");
+    }
+}
+
 /// WebSocket is followed only when the server agrees; other upgrades
 /// (h2c) are taken out of the request.
 #[test]
