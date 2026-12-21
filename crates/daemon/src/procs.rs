@@ -129,6 +129,38 @@ impl NormalizedProc {
     }
 }
 
+/// Lazily yields a [`NormalizedProc`] for a single process, reusing a
+/// precomputed entry when available and computing at most once on demand.
+struct LazyNormalized<'a> {
+    precomputed: Option<&'a NormalizedProc>,
+    owned: Option<NormalizedProc>,
+    needs_ci_paths: bool,
+    needs_cmdline: bool,
+}
+
+impl<'a> LazyNormalized<'a> {
+    fn new(
+        precomputed: Option<&'a NormalizedProc>,
+        needs_ci_paths: bool,
+        needs_cmdline: bool,
+    ) -> Self {
+        Self {
+            precomputed,
+            owned: None,
+            needs_ci_paths,
+            needs_cmdline,
+        }
+    }
+
+    fn get(&mut self, p: &Proc) -> &NormalizedProc {
+        self.precomputed.unwrap_or_else(|| {
+            self.owned.get_or_insert_with(|| {
+                NormalizedProc::new(p, self.needs_ci_paths, self.needs_cmdline)
+            })
+        })
+    }
+}
+
 /// Pre-compiled block rules indexed for O(1) lookup while preserving
 /// first-match precedence from [`AppRules::block`].
 #[derive(Default)]
@@ -462,7 +494,6 @@ impl CompiledMeterAppRules {
 /// that are part of an app pass allowance on to their children, so the
 /// desktop that started an app doesn't make all its apps allowed.
 struct Allowed<'a> {
-    by_pid: &'a HashMap<u32, &'a Proc>,
     units: HashSet<&'a str>,
     memo: HashMap<u32, bool>,
 }
@@ -472,7 +503,6 @@ impl<'a> Allowed<'a> {
         rules: &CompiledAllowRules,
         procs: &'a [Proc],
         normalized: &[Option<NormalizedProc>],
-        by_pid: &'a HashMap<u32, &'a Proc>,
     ) -> Self {
         let units = procs
             .iter()
@@ -484,13 +514,12 @@ impl<'a> Allowed<'a> {
             })
             .collect();
         Self {
-            by_pid,
             units,
             memo: HashMap::new(),
         }
     }
 
-    fn allows(&mut self, p: &Proc) -> bool {
+    fn allows(&mut self, p: &Proc, by_pid: &HashMap<u32, &Proc>) -> bool {
         let mut chain = vec![];
         let mut pid = p.pid;
         let mut decided = None;
@@ -500,7 +529,7 @@ impl<'a> Allowed<'a> {
                 decided = Some(known);
                 break;
             }
-            let Some(q) = self.by_pid.get(&pid).copied() else {
+            let Some(q) = by_pid.get(&pid).copied() else {
                 decided = Some(false);
                 break;
             };
@@ -570,14 +599,7 @@ impl Killer {
         self.enforce_and_meter(rules, &MeterAppRules::default()).0
     }
 
-    /// Polls the process table once to terminate apps matching `rules` and
-    /// report which usage-limited blocks in `meter` have running target apps
-    /// (without terminating metered processes).
-    pub fn enforce_and_meter(
-        &mut self,
-        rules: &AppRules,
-        meter: &MeterAppRules,
-    ) -> (Vec<(String, String)>, HashSet<String>) {
+    fn sync_rule_caches(&mut self, rules: &AppRules, meter: &MeterAppRules) -> bool {
         if rules.is_empty() {
             self.pending.clear();
             self.cached_rules = None;
@@ -586,7 +608,7 @@ impl Killer {
             self.cached_meter = None;
         }
         if rules.is_empty() && meter.is_empty() {
-            return (vec![], HashSet::new());
+            return false;
         }
         if !rules.is_empty() && !matches!(&self.cached_rules, Some((cached, _)) if cached == rules)
         {
@@ -596,168 +618,260 @@ impl Killer {
         {
             self.cached_meter = Some((meter.clone(), CompiledMeterAppRules::compile(meter)));
         }
+        true
+    }
+
+    /// Polls the process table once to terminate apps matching `rules` and
+    /// report which usage-limited blocks in `meter` have running target apps
+    /// (without terminating metered processes).
+    pub fn enforce_and_meter(
+        &mut self,
+        rules: &AppRules,
+        meter: &MeterAppRules,
+    ) -> (Vec<(String, String)>, HashSet<String>) {
+        if !self.sync_rule_caches(rules, meter) {
+            return (vec![], HashSet::new());
+        }
         let compiled = self.cached_rules.as_ref().map(|(_, c)| c);
         let compiled_meter = self.cached_meter.as_ref().map(|(_, c)| c);
 
         let all = self.table.list();
-        let any_allow_only = compiled.is_some_and(|c| !c.allow_only.is_empty())
-            || compiled_meter.is_some_and(|c| !c.allow_only.is_empty());
-        let needs_ci_paths = compiled.is_some_and(|c| c.needs_ci_paths)
-            || compiled_meter.is_some_and(|c| c.needs_ci_paths);
-        let needs_cmdline = compiled.is_some_and(|c| c.needs_cmdline)
-            || compiled_meter.is_some_and(|c| c.needs_cmdline);
-
-        let by_pid: HashMap<u32, &Proc> = if !any_allow_only {
-            HashMap::new()
-        } else {
-            all.iter().map(|p| (p.pid, p)).collect()
-        };
-        let normalized: Vec<Option<NormalizedProc>> = if !any_allow_only {
-            Vec::new()
-        } else {
-            all.iter()
-                .map(|p| {
-                    p.app_unit
-                        .is_some()
-                        .then(|| NormalizedProc::new(p, needs_ci_paths, needs_cmdline))
-                })
-                .collect()
-        };
-
-        let mut allowed: Vec<(Allowed, &str)> = compiled
-            .map(|c| {
-                c.allow_only
-                    .iter()
-                    .zip(&rules.allow_only)
-                    .map(|(compiled_allow, (_, block))| {
-                        (
-                            Allowed::new(compiled_allow, &all, &normalized, &by_pid),
-                            block.as_str(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut meter_allowed: Vec<(Allowed, &str)> = compiled_meter
-            .map(|c| {
-                c.allow_only
-                    .iter()
-                    .map(|(id, compiled_allow)| {
-                        (
-                            Allowed::new(compiled_allow, &all, &normalized, &by_pid),
-                            id.as_str(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut seen = HashSet::new();
-        let mut report = Vec::new();
+        let mut ctx = build_scan_context(&all, rules, compiled, compiled_meter);
         let mut metered_active = HashSet::new();
-        let (mut quit, mut kill) = (vec![], vec![]);
+        let mut batch = TerminationBatch::default();
 
         for (idx, p) in all.iter().enumerate() {
-            if p.pid <= 1 || p.pid == self.own_pid || p.privileged {
+            if is_exempt_process(p, self.own_pid) {
                 continue;
             }
-            // Elsewhere users choose the app id themselves.
-            let package = if cfg!(windows) {
-                p.app_id.as_deref()
-            } else {
-                None
-            };
-            if p.system_exe
-                && (is_protected_process(basename(&p.exe))
-                    || package.is_some_and(is_protected_process))
-            {
-                continue;
-            }
-
-            let mut owned_norm: Option<NormalizedProc> = None;
-            let norm_ref = normalized.get(idx).and_then(|n| n.as_ref());
-
+            let mut norm = LazyNormalized::new(
+                ctx.normalized.get(idx).and_then(Option::as_ref),
+                ctx.needs_ci_paths,
+                ctx.needs_cmdline,
+            );
             if let Some(cm) = compiled_meter {
-                for (id, block_rules) in &cm.block {
-                    if metered_active.contains(id) || block_rules.is_empty() {
-                        continue;
-                    }
-                    let norm = norm_ref.unwrap_or_else(|| {
-                        owned_norm.get_or_insert_with(|| {
-                            NormalizedProc::new(p, needs_ci_paths, needs_cmdline)
-                        })
-                    });
-                    if block_rules.find_match(p, norm).is_some() {
-                        metered_active.insert(id.clone());
-                    }
-                }
-                if p.app_unit.is_some() {
-                    for (a, id) in &mut meter_allowed {
-                        if metered_active.contains(*id) {
-                            continue;
-                        }
-                        if !a.allows(p) {
-                            metered_active.insert((*id).to_string());
-                        }
-                    }
-                }
+                record_meter_matches(
+                    p,
+                    &mut norm,
+                    cm,
+                    &mut ctx.meter_allowed,
+                    &ctx.by_pid,
+                    &mut metered_active,
+                );
             }
-
             let Some(compiled) = compiled else {
                 continue;
             };
-            let blocked = if compiled.block.is_empty() {
-                None
-            } else {
-                let norm = norm_ref.unwrap_or_else(|| {
-                    owned_norm.get_or_insert_with(|| {
-                        NormalizedProc::new(p, needs_ci_paths, needs_cmdline)
-                    })
-                });
-                compiled.block.find_match(p, norm).map(|rule_idx| {
-                    let (rule, block) = &rules.block[rule_idx];
-                    (rule.to_lowercase(), display_name(rule, p), block.as_str())
-                })
-            };
-            let blocked = blocked.or_else(|| {
-                p.app_unit.as_ref()?;
-                let block = allowed
-                    .iter_mut()
-                    .find_map(|(a, block)| (!a.allows(p)).then_some(*block))?;
-                let name = app_name(p);
-                Some((format!("app:{}", name.to_lowercase()), name, block))
-            });
-            let Some((key, name, block)) = blocked else {
+            let Some(matched) =
+                match_blocked_process(p, &mut norm, rules, compiled, &mut ctx.allowed, &ctx.by_pid)
+            else {
                 continue;
             };
-            seen.insert(p.pid);
-            match self.pending.get(&p.pid) {
-                Some((at, st)) if *st == p.start_time => {
-                    if at.elapsed() > self.table.grace() {
-                        kill.push(p.clone());
-                    }
-                }
-                _ => {
-                    self.pending.insert(p.pid, (Instant::now(), p.start_time));
-                    let recent = self
-                        .last_report
-                        .get(&key)
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
-                    if !recent {
-                        self.last_report.insert(key, Instant::now());
-                        report.push((name, block.to_string()));
-                    }
-                    quit.push(p.clone());
-                }
-            }
+            schedule_termination(
+                &mut self.pending,
+                &mut self.last_report,
+                self.table.as_ref(),
+                p,
+                matched,
+                &mut batch,
+            );
         }
-        for (processes, force) in [(quit, false), (kill, true)] {
+        for (processes, force) in [(batch.quit, false), (batch.kill, true)] {
             if !processes.is_empty() {
                 self.table.terminate(&processes, force);
             }
         }
-        self.pending.retain(|pid, _| seen.contains(pid));
-        (report, metered_active)
+        self.pending.retain(|pid, _| batch.seen.contains(pid));
+        (batch.report, metered_active)
+    }
+}
+
+struct ScanContext<'a> {
+    needs_ci_paths: bool,
+    needs_cmdline: bool,
+    by_pid: HashMap<u32, &'a Proc>,
+    normalized: Vec<Option<NormalizedProc>>,
+    allowed: Vec<(Allowed<'a>, &'a str)>,
+    meter_allowed: Vec<(Allowed<'a>, &'a str)>,
+}
+
+struct BlockedMatch<'a> {
+    key: String,
+    name: String,
+    block: &'a str,
+}
+
+#[derive(Default)]
+struct TerminationBatch {
+    seen: HashSet<u32>,
+    report: Vec<(String, String)>,
+    quit: Vec<Proc>,
+    kill: Vec<Proc>,
+}
+
+fn build_scan_context<'a>(
+    all: &'a [Proc],
+    rules: &'a AppRules,
+    compiled: Option<&CompiledAppRules>,
+    compiled_meter: Option<&'a CompiledMeterAppRules>,
+) -> ScanContext<'a> {
+    let any_allow_only = compiled.is_some_and(|c| !c.allow_only.is_empty())
+        || compiled_meter.is_some_and(|c| !c.allow_only.is_empty());
+    let needs_ci_paths = compiled.is_some_and(|c| c.needs_ci_paths)
+        || compiled_meter.is_some_and(|c| c.needs_ci_paths);
+    let needs_cmdline = compiled.is_some_and(|c| c.needs_cmdline)
+        || compiled_meter.is_some_and(|c| c.needs_cmdline);
+
+    let by_pid: HashMap<u32, &Proc> = if !any_allow_only {
+        HashMap::new()
+    } else {
+        all.iter().map(|p| (p.pid, p)).collect()
+    };
+    let normalized: Vec<Option<NormalizedProc>> = if !any_allow_only {
+        Vec::new()
+    } else {
+        all.iter()
+            .map(|p| {
+                p.app_unit
+                    .is_some()
+                    .then(|| NormalizedProc::new(p, needs_ci_paths, needs_cmdline))
+            })
+            .collect()
+    };
+
+    let allowed: Vec<(Allowed<'a>, &'a str)> = compiled
+        .map(|c| {
+            c.allow_only
+                .iter()
+                .zip(&rules.allow_only)
+                .map(|(compiled_allow, (_, block))| {
+                    (
+                        Allowed::new(compiled_allow, all, &normalized),
+                        block.as_str(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let meter_allowed: Vec<(Allowed<'a>, &'a str)> = compiled_meter
+        .map(|c| {
+            c.allow_only
+                .iter()
+                .map(|(id, compiled_allow)| {
+                    (Allowed::new(compiled_allow, all, &normalized), id.as_str())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    ScanContext {
+        needs_ci_paths,
+        needs_cmdline,
+        by_pid,
+        normalized,
+        allowed,
+        meter_allowed,
+    }
+}
+
+fn is_exempt_process(p: &Proc, own_pid: u32) -> bool {
+    if p.pid <= 1 || p.pid == own_pid || p.privileged {
+        return true;
+    }
+    // Elsewhere users choose the app id themselves.
+    let package = if cfg!(windows) {
+        p.app_id.as_deref()
+    } else {
+        None
+    };
+    p.system_exe
+        && (is_protected_process(basename(&p.exe)) || package.is_some_and(is_protected_process))
+}
+
+fn record_meter_matches(
+    p: &Proc,
+    norm: &mut LazyNormalized<'_>,
+    compiled_meter: &CompiledMeterAppRules,
+    meter_allowed: &mut [(Allowed<'_>, &str)],
+    by_pid: &HashMap<u32, &Proc>,
+    metered_active: &mut HashSet<String>,
+) {
+    for (id, block_rules) in &compiled_meter.block {
+        if metered_active.contains(id) || block_rules.is_empty() {
+            continue;
+        }
+        if block_rules.find_match(p, norm.get(p)).is_some() {
+            metered_active.insert(id.clone());
+        }
+    }
+    if p.app_unit.is_some() {
+        for (a, id) in meter_allowed {
+            if metered_active.contains(*id) {
+                continue;
+            }
+            if !a.allows(p, by_pid) {
+                metered_active.insert((*id).to_string());
+            }
+        }
+    }
+}
+
+fn match_blocked_process<'a>(
+    p: &Proc,
+    norm: &mut LazyNormalized<'_>,
+    rules: &'a AppRules,
+    compiled: &CompiledAppRules,
+    allowed: &mut [(Allowed<'_>, &'a str)],
+    by_pid: &HashMap<u32, &Proc>,
+) -> Option<BlockedMatch<'a>> {
+    if !compiled.block.is_empty()
+        && let Some(rule_idx) = compiled.block.find_match(p, norm.get(p))
+    {
+        let (rule, block) = &rules.block[rule_idx];
+        return Some(BlockedMatch {
+            key: rule.to_lowercase(),
+            name: display_name(rule, p),
+            block: block.as_str(),
+        });
+    }
+    p.app_unit.as_ref()?;
+    let block = allowed
+        .iter_mut()
+        .find_map(|(a, block)| (!a.allows(p, by_pid)).then_some(*block))?;
+    let name = app_name(p);
+    Some(BlockedMatch {
+        key: format!("app:{}", name.to_lowercase()),
+        name,
+        block,
+    })
+}
+
+fn schedule_termination(
+    pending: &mut HashMap<u32, (Instant, u64)>,
+    last_report: &mut HashMap<String, Instant>,
+    table: &dyn ProcessTable,
+    p: &Proc,
+    matched: BlockedMatch<'_>,
+    batch: &mut TerminationBatch,
+) {
+    batch.seen.insert(p.pid);
+    match pending.get(&p.pid) {
+        Some((at, st)) if *st == p.start_time => {
+            if at.elapsed() > table.grace() {
+                batch.kill.push(p.clone());
+            }
+        }
+        _ => {
+            pending.insert(p.pid, (Instant::now(), p.start_time));
+            let recent = last_report
+                .get(&matched.key)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+            if !recent {
+                last_report.insert(matched.key, Instant::now());
+                batch.report.push((matched.name, matched.block.to_string()));
+            }
+            batch.quit.push(p.clone());
+        }
     }
 }
 
