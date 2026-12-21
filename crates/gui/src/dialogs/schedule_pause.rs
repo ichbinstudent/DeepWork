@@ -59,7 +59,7 @@ fn preset_local_datetime(days_ahead: i32, hour: i32, minute: i32) -> Option<glib
 }
 
 fn unlock_scope_for_schedule_pause(block: &BlockStatus) -> Option<UnlockScope> {
-    if block.settings_locked {
+    if block.settings_locked || block.commitment_locked {
         Some(UnlockScope::Settings)
     } else if block.session_locked {
         Some(UnlockScope::Session)
@@ -440,5 +440,24 @@ mod tests {
         assert!(validate_pause_until(now + 3600.0, now).is_ok());
         assert!(validate_pause_until(now + MAX_SCHEDULE_PAUSE_SECONDS, now).is_ok());
         assert!(validate_pause_until(now + MAX_SCHEDULE_PAUSE_SECONDS + 1.0, now).is_err());
+    }
+
+    #[test]
+    fn unlock_scope_requires_settings_unlock_during_commitment_horizon() {
+        let mut block = BlockStatus::default();
+        assert_eq!(unlock_scope_for_schedule_pause(&block), None);
+
+        block.commitment_locked = true;
+        assert_eq!(
+            unlock_scope_for_schedule_pause(&block),
+            Some(UnlockScope::Settings)
+        );
+
+        block.commitment_locked = false;
+        block.session_locked = true;
+        assert_eq!(
+            unlock_scope_for_schedule_pause(&block),
+            Some(UnlockScope::Session)
+        );
     }
 }

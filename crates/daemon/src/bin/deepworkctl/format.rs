@@ -106,6 +106,13 @@ fn format_primary_state(b: &BlockStatus, now: f64) -> String {
             "schedule paused until {}",
             format_time(b.schedule_paused_until)
         )
+    } else if b.commitment_locked {
+        match b.next_sched_start {
+            Some(start) if start > now => {
+                format!("starts in {} (committed)", format_duration(start - now))
+            }
+            _ => "committed".to_string(),
+        }
     } else {
         "off".to_string()
     }
