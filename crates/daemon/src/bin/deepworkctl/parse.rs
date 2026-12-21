@@ -1,6 +1,6 @@
 //! Argument parsing, schedule parsing, bundle loading, and confirmation prompts.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 
 use deepwork_core::lists;
 use deepwork_core::model::{
@@ -8,7 +8,7 @@ use deepwork_core::model::{
     MIN_COOLDOWN_MINUTES, TimeZone, is_custom_list_id, normalize_app_rule, normalize_website_rule,
     parse_schedule_pause_until, validate_freeze_schedule,
 };
-use deepwork_core::protocol::{BlockStatus, ExportBundle, ImportMode, MAX_IPC_FRAME};
+use deepwork_core::protocol::{BlockStatus, ImportMode};
 use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
 use deepwork_core::{format_duration, format_time, now};
 
@@ -164,65 +164,11 @@ pub(crate) fn parse_import_args(args: &[&str]) -> Result<ImportArgs, String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CompetitorSummary {
-    pub(crate) format: lists::CompetitorFormat,
-    pub(crate) imported_domains: usize,
-    pub(crate) imported_exceptions: usize,
-    pub(crate) skipped_rules: usize,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LoadedImport {
-    pub(crate) bundle: ExportBundle,
-    pub(crate) competitor: Option<CompetitorSummary>,
-}
-
-impl std::ops::Deref for LoadedImport {
-    type Target = ExportBundle;
-
-    fn deref(&self) -> &Self::Target {
-        &self.bundle
-    }
-}
-
-pub(crate) fn read_bounded_bundle(mut reader: impl Read) -> Result<LoadedImport, String> {
-    let mut buf = Vec::new();
-    reader
-        .by_ref()
-        .take(MAX_IPC_FRAME as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read input: {e}"))?;
-    if buf.len() > MAX_IPC_FRAME {
-        return Err(format!(
-            "backup file exceeds the {} MiB transfer limit",
-            MAX_IPC_FRAME >> 20
-        ));
-    }
-    match serde_json::from_slice::<ExportBundle>(&buf) {
-        Ok(bundle) => Ok(LoadedImport {
-            bundle,
-            competitor: None,
-        }),
-        Err(json_err) => match lists::parse_competitor_import(&buf) {
-            Ok(comp) => Ok(LoadedImport {
-                bundle: comp.bundle,
-                competitor: Some(CompetitorSummary {
-                    format: comp.format,
-                    imported_domains: comp.imported_domains,
-                    imported_exceptions: comp.imported_exceptions,
-                    skipped_rules: comp.skipped_rules,
-                }),
-            }),
-            Err(comp_err) => {
-                if std::str::from_utf8(&buf).is_ok_and(|s| s.contains("\"format_version\"")) {
-                    Err(format!("invalid backup JSON: {json_err}"))
-                } else {
-                    Err(comp_err)
-                }
-            }
-        },
-    }
+#[cfg(test)]
+pub(crate) fn read_bounded_bundle(
+    reader: impl std::io::Read,
+) -> Result<deepwork_core::import::LoadedImport, String> {
+    deepwork_core::import::read_bounded_import(reader).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
