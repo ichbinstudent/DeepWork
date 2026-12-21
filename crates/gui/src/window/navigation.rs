@@ -1,0 +1,308 @@
+//! Sidebar navigation, split view construction, service status indicator, and window actions.
+
+use std::rc::Rc;
+
+use adw::prelude::*;
+use deepwork_core::protocol::{Capabilities, Status};
+use gtk::gio;
+
+use super::ctx::Ctx;
+use crate::a11y;
+use crate::util::decorative_icon;
+
+pub(super) struct NavItem {
+    pub(super) name: &'static str,
+    pub(super) title: &'static str,
+    pub(super) icon: &'static str,
+    pub(super) action: &'static str,
+}
+
+pub(super) const NAV: &[NavItem] = &[
+    NavItem {
+        name: "focus",
+        title: "Focus",
+        icon: "dw-focus-symbolic",
+        action: "nav-focus",
+    },
+    NavItem {
+        name: "freeze",
+        title: "Freeze",
+        icon: "weather-snow-symbolic",
+        action: "nav-freeze",
+    },
+    NavItem {
+        name: "stats",
+        title: "Statistics",
+        icon: "dw-chart-symbolic",
+        action: "nav-stats",
+    },
+    NavItem {
+        name: "settings",
+        title: "Settings",
+        icon: "emblem-system-symbolic",
+        action: "nav-settings",
+    },
+];
+
+fn sidebar_row(item: &NavItem) -> gtk::ListBoxRow {
+    let b = gtk::Box::builder()
+        .spacing(12)
+        .margin_top(2)
+        .margin_bottom(2)
+        .build();
+    b.append(&decorative_icon(item.icon));
+    b.append(&gtk::Label::builder().label(item.title).xalign(0.0).build());
+    gtk::ListBoxRow::builder().child(&b).name(item.name).build()
+}
+
+pub(super) fn page_visible(name: &str, caps: &Capabilities, _status: Option<&Status>) -> bool {
+    match name {
+        "freeze" => caps.freeze,
+        _ => NAV.iter().any(|i| i.name == name),
+    }
+}
+
+pub(super) fn resolve_page(
+    name: &str,
+    caps: &Capabilities,
+    status: Option<&Status>,
+) -> &'static NavItem {
+    match NAV.iter().find(|i| i.name == name) {
+        Some(item) if page_visible(item.name, caps, status) => item,
+        _ => &NAV[0],
+    }
+}
+
+fn find_row(list: &gtk::ListBox, name: &str) -> Option<gtk::ListBoxRow> {
+    let mut i = 0;
+    while let Some(row) = list.row_at_index(i) {
+        if row.widget_name() == name {
+            return Some(row);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn navigate_to(
+    list: &gtk::ListBox,
+    stack: &gtk::Stack,
+    content: &adw::NavigationPage,
+    split: &adw::NavigationSplitView,
+    ctx: &Ctx,
+    name: &str,
+) {
+    let caps = ctx.store.capabilities();
+    let status = ctx.store.status();
+    let mut item = resolve_page(name, &caps, status.as_deref());
+    let mut target_row = find_row(list, item.name).filter(|row| row.get_visible());
+    if target_row.is_none() {
+        item = &NAV[0];
+        target_row = find_row(list, item.name);
+    }
+    ctx.set_current_page(item.name);
+    if let Some(row) = target_row {
+        list.select_row(Some(&row));
+    }
+    stack.set_visible_child_name(item.name);
+    content.set_title(item.title);
+    split.set_show_content(true);
+}
+
+#[derive(Clone)]
+pub(super) struct NavShell {
+    pub(super) split: adw::NavigationSplitView,
+    pub(super) list: gtk::ListBox,
+    stack: gtk::Stack,
+    content: adw::NavigationPage,
+    service_dot: gtk::Box,
+    service_label: gtk::Label,
+}
+
+impl NavShell {
+    pub(super) fn build(ctx: &Rc<Ctx>, stack: gtk::Stack, content: adw::NavigationPage) -> Self {
+        let list = build_sidebar_list();
+        let (service, service_dot, service_label) = build_service_status();
+        let sidebar = build_sidebar_page(&list, &service);
+
+        let split = adw::NavigationSplitView::builder()
+            .sidebar(&sidebar)
+            .content(&content)
+            .min_sidebar_width(200.0)
+            .max_sidebar_width(260.0)
+            .build();
+        ctx.narrow
+            .add_setter(&split, "collapsed", Some(&true.to_value()));
+        ctx.compact
+            .add_setter(&split, "collapsed", Some(&true.to_value()));
+
+        let nav = Self {
+            split,
+            list,
+            stack,
+            content,
+            service_dot,
+            service_label,
+        };
+        nav.wire_navigation(ctx);
+        nav.navigate(ctx, NAV[0].name);
+        nav
+    }
+
+    fn wire_navigation(&self, ctx: &Rc<Ctx>) {
+        let nav_activate = self.clone();
+        let ctx_activate = ctx.clone();
+        self.list.connect_row_activated(move |_, row| {
+            nav_activate.navigate(&ctx_activate, row.widget_name().as_str());
+        });
+
+        let nav_go = self.clone();
+        let ctx_go = ctx.clone();
+        ctx.set_go_to(Box::new(move |name: &str| {
+            nav_go.navigate(&ctx_go, name);
+        }));
+    }
+
+    pub(super) fn navigate(&self, ctx: &Ctx, name: &str) {
+        navigate_to(
+            &self.list,
+            &self.stack,
+            &self.content,
+            &self.split,
+            ctx,
+            name,
+        );
+    }
+
+    pub(super) fn sync_visibility(&self, ctx: &Ctx, caps: &Capabilities, status: &Status) {
+        // Pages for features this OS doesn't have stay out of the way.
+        let mut i = 0;
+        while let Some(row) = self.list.row_at_index(i) {
+            let visible = page_visible(row.widget_name().as_str(), caps, Some(status));
+            row.set_visible(visible);
+            i += 1;
+        }
+        if let Some(current) = self.stack.visible_child_name()
+            && !page_visible(current.as_str(), caps, Some(status))
+        {
+            self.navigate(ctx, NAV[0].name);
+        }
+    }
+
+    pub(super) fn set_service_connecting(&self) {
+        self.service_dot.remove_css_class("offline");
+        self.service_label.set_label("Connecting…");
+    }
+
+    pub(super) fn set_service_online(&self, status: &Status) {
+        let now = deepwork_core::now();
+        let n = status.blocks.iter().filter(|b| b.enforcing).count();
+        self.service_dot.remove_css_class("offline");
+        let label = if status.frozen_until > now {
+            "Frozen".to_string()
+        } else if n > 0 {
+            format!(
+                "Protecting you · {}",
+                crate::util::plural(n, "block", "blocks")
+            )
+        } else {
+            "Service running".to_string()
+        };
+        self.service_label.set_label(&label);
+    }
+
+    pub(super) fn set_service_offline(&self, label: &str) {
+        self.service_dot.add_css_class("offline");
+        self.service_label.set_label(label);
+    }
+}
+
+fn build_sidebar_list() -> gtk::ListBox {
+    let list = gtk::ListBox::new();
+    list.set_activate_on_single_click(true);
+    list.add_css_class("navigation-sidebar");
+    for item in NAV {
+        list.append(&sidebar_row(item));
+    }
+    list
+}
+
+fn build_service_status() -> (gtk::Box, gtk::Box, gtk::Label) {
+    let service_dot = gtk::Box::builder().valign(gtk::Align::Center).build();
+    service_dot.add_css_class("status-dot");
+    let service_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let service = a11y::status_region(10, "Service status");
+    service.add_css_class("service-status");
+    service.append(&service_dot);
+    service.append(&service_label);
+    (service, service_dot, service_label)
+}
+
+fn build_sidebar_page(list: &gtk::ListBox, service: &gtk::Box) -> adw::NavigationPage {
+    let menu = gio::Menu::new();
+    menu.append(Some("Blocking limits"), Some("app.blocking-limits"));
+    menu.append(Some("About DeepWork"), Some("app.about"));
+    menu.append(Some("Quit"), Some("app.quit"));
+    let menu_btn = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main menu")
+        .menu_model(&menu)
+        .primary(true)
+        .build();
+    a11y::set_label(&menu_btn, "Main menu");
+
+    let side_header = adw::HeaderBar::new();
+    side_header.pack_end(&menu_btn);
+
+    let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    side_box.append(&a11y::navigation_landmark(&scroller, "Primary navigation"));
+    side_box.append(service);
+
+    let side_tv = adw::ToolbarView::new();
+    side_tv.add_top_bar(&side_header);
+    side_tv.set_content(Some(&side_box));
+    adw::NavigationPage::builder()
+        .title("DeepWork")
+        .child(&side_tv)
+        .build()
+}
+
+pub(super) fn register_actions(ctx: &Rc<Ctx>) {
+    let mut actions = Vec::with_capacity(NAV.len() + 1);
+    let ctx_new = ctx.clone();
+    actions.push(
+        gio::ActionEntry::builder("new-block")
+            .activate(move |_, _, _| {
+                if ctx_new.store.online() {
+                    crate::editor::open(&ctx_new, None);
+                }
+            })
+            .build(),
+    );
+    for item in NAV {
+        actions.push(build_nav_action(ctx, item));
+    }
+    ctx.window.add_action_entries(actions);
+}
+
+fn build_nav_action(ctx: &Rc<Ctx>, item: &NavItem) -> gio::ActionEntry<adw::ApplicationWindow> {
+    let ctx = ctx.clone();
+    let page = item.name;
+    gio::ActionEntry::builder(item.action)
+        .activate(move |_, _, _| {
+            if !ctx.store.online() {
+                return;
+            }
+            let caps = ctx.store.capabilities();
+            let status = ctx.store.status();
+            if page_visible(page, &caps, status.as_deref()) {
+                ctx.go(page);
+            }
+        })
+        .build()
+}

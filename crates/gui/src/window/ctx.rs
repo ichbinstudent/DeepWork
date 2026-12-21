@@ -1,0 +1,350 @@
+//! Shared window context, navigation callback state, and block-editor lifecycle tracking.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use deepwork_core::client;
+
+use crate::announce::Announcer;
+use crate::store::Store;
+
+pub(super) type GoTo = Box<dyn Fn(&str)>;
+pub type DiscardAction = Rc<dyn Fn()>;
+pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
+
+/// Focus target captured before pushing the block editor so popping restores
+/// keyboard focus cleanly to the originating list row or trigger control.
+#[derive(Clone, Default)]
+pub struct EditorReturnTarget {
+    pub block_id: Option<String>,
+    pub row_index: i32,
+    pub trigger: Option<gtk::glib::WeakRef<gtk::Widget>>,
+}
+
+/// Identifies what an open block editor page is editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorTarget {
+    New,
+    Draft,
+    Block(String),
+}
+
+struct ActiveEditor {
+    page: adw::NavigationPage,
+    target: EditorTarget,
+    focus: Rc<dyn Fn()>,
+}
+
+struct EditorGuard {
+    page: adw::NavigationPage,
+    is_dirty: Rc<dyn Fn() -> bool>,
+    confirm_discard: ConfirmDiscardFn,
+}
+
+struct NavState {
+    go_to: RefCell<Option<GoTo>>,
+    current_page: RefCell<String>,
+}
+
+impl NavState {
+    fn new(initial_page: &str) -> Self {
+        Self {
+            go_to: RefCell::new(None),
+            current_page: RefCell::new(initial_page.to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct EditorState {
+    return_target: RefCell<Option<EditorReturnTarget>>,
+    guards: RefCell<Vec<EditorGuard>>,
+    active: RefCell<Option<ActiveEditor>>,
+}
+
+/// Everything pages need to talk to each other.
+pub struct Ctx {
+    pub store: Rc<Store>,
+    pub window: adw::ApplicationWindow,
+    pub toasts: adw::ToastOverlay,
+    /// Navigation stack of the "Focus" page (the block editor is pushed here).
+    pub blocks_nav: adw::NavigationView,
+    /// Fires when the window gets narrow, so pages can adapt.
+    pub narrow: adw::Breakpoint,
+    /// Fires when the window gets compact, so pages can tighten padding and stack layouts.
+    pub compact: adw::Breakpoint,
+    nav: NavState,
+    editor: EditorState,
+    announcer: RefCell<Announcer>,
+}
+
+impl Ctx {
+    pub(super) fn new(
+        store: Rc<Store>,
+        window: adw::ApplicationWindow,
+        toasts: adw::ToastOverlay,
+        narrow: adw::Breakpoint,
+        compact: adw::Breakpoint,
+        initial_page: &str,
+    ) -> Rc<Self> {
+        let ctx = Rc::new(Self {
+            store,
+            window,
+            toasts,
+            blocks_nav: adw::NavigationView::new(),
+            narrow,
+            compact,
+            nav: NavState::new(initial_page),
+            editor: EditorState::default(),
+            announcer: RefCell::new(Announcer::new()),
+        });
+        let ctx_pop = Rc::downgrade(&ctx);
+        ctx.blocks_nav.connect_popped(move |nav, popped| {
+            if let Some(ctx) = ctx_pop.upgrade() {
+                ctx.on_blocks_nav_popped(nav, popped);
+            }
+        });
+        ctx
+    }
+
+    fn on_blocks_nav_popped(&self, nav: &adw::NavigationView, popped: &adw::NavigationPage) {
+        self.editor
+            .guards
+            .borrow_mut()
+            .retain(|g| g.page != *popped);
+        let mut active = self.editor.active.borrow_mut();
+        let popped_active = active.as_ref().is_some_and(|e| e.page == *popped);
+        let back_to_list = nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("list");
+        if popped_active || back_to_list {
+            *active = None;
+        }
+    }
+
+    pub(super) fn set_go_to(&self, handler: GoTo) {
+        *self.nav.go_to.borrow_mut() = Some(handler);
+    }
+
+    pub(super) fn set_current_page(&self, page: &str) {
+        *self.nav.current_page.borrow_mut() = page.to_string();
+    }
+
+    pub fn toast(&self, msg: &str) {
+        let t = adw::Toast::new(msg);
+        t.set_timeout(4);
+        self.toasts.add_toast(t);
+    }
+
+    /// Announce a status message immediately to assistive technologies without
+    /// moving keyboard focus.
+    pub fn announce(&self, message: &str, priority: gtk::AccessibleAnnouncementPriority) {
+        crate::announce::announce_widget(&self.window, message, priority);
+    }
+
+    /// Announce a polled state transition for `key` when `state` changes.
+    ///
+    /// The first observation of `key` is recorded silently to avoid startup
+    /// bursts. Returns true if an announcement was emitted.
+    pub fn announce_change(
+        &self,
+        key: &'static str,
+        state: &str,
+        message: Option<&str>,
+        priority: gtk::AccessibleAnnouncementPriority,
+    ) -> bool {
+        if self.announcer.borrow_mut().check_change(key, state, false)
+            && let Some(msg) = message
+            && !msg.trim().is_empty()
+        {
+            self.announce(msg, priority);
+            return true;
+        }
+        false
+    }
+
+    /// Announce an urgent alert for `key` when `state` changes, including on
+    /// the first observation (e.g. service offline or version mismatch at
+    /// startup). Returns true if an announcement was emitted.
+    pub fn announce_alert(
+        &self,
+        key: &'static str,
+        state: &str,
+        message: Option<&str>,
+        priority: gtk::AccessibleAnnouncementPriority,
+    ) -> bool {
+        if self.announcer.borrow_mut().check_change(key, state, true)
+            && let Some(msg) = message
+            && !msg.trim().is_empty()
+        {
+            self.announce(msg, priority);
+            return true;
+        }
+        false
+    }
+
+    /// Update the recorded state for `key` without speaking an announcement.
+    pub fn record_announcement_state(&self, key: &'static str, state: &str) {
+        self.announcer.borrow_mut().record(key, state);
+    }
+
+    /// Clear the recorded state for `key` so a reopened dialog announces fresh transitions.
+    pub fn clear_announcement_state(&self, key: &'static str) {
+        self.announcer.borrow_mut().clear(key);
+    }
+
+    /// Return whether `key` has recorded announcement state.
+    #[cfg(test)]
+    pub fn has_announcement_state(&self, key: &str) -> bool {
+        self.announcer.borrow().has_key(key)
+    }
+
+    /// Run a daemon request on the background worker, refresh state, show any
+    /// error as a toast, and run `on_done` on the GTK main thread.
+    pub fn act<T: Send + 'static>(
+        self: &Rc<Self>,
+        op: impl FnOnce(&client::Client) -> client::Result<T> + Send + 'static,
+        on_done: impl FnOnce(Option<T>) + 'static,
+    ) {
+        let ctx = self.clone();
+        self.store.run_and_refresh(op, move |r| match r {
+            Ok(v) => on_done(Some(v)),
+            Err(e) => {
+                ctx.toast(&crate::util::log_and_format_client_error(&e));
+                on_done(None);
+            }
+        });
+    }
+
+    /// Switch to a sidebar page by name.
+    pub fn go(&self, page: &str) {
+        if let Some(f) = self.nav.go_to.borrow().as_ref() {
+            f(page);
+        }
+    }
+
+    /// Name of the currently active sidebar page.
+    pub fn current_page(&self) -> String {
+        self.nav.current_page.borrow().clone()
+    }
+
+    /// Record the focus target to restore when the block editor closes.
+    pub fn set_editor_return_target(&self, target: Option<EditorReturnTarget>) {
+        *self.editor.return_target.borrow_mut() = target;
+    }
+
+    /// Take and clear the recorded editor return focus target.
+    pub fn take_editor_return_target(&self) -> Option<EditorReturnTarget> {
+        self.editor.return_target.borrow_mut().take()
+    }
+
+    /// Update the preferred block ID on the recorded editor return focus target.
+    pub fn set_editor_return_block_id(&self, block_id: Option<String>) {
+        let mut slot = self.editor.return_target.borrow_mut();
+        match slot.as_mut() {
+            Some(target) => target.block_id = block_id,
+            None => {
+                *slot = Some(EditorReturnTarget {
+                    block_id,
+                    row_index: 0,
+                    trigger: None,
+                });
+            }
+        }
+    }
+
+    /// Record the currently active editor page, its target, and a focus callback.
+    pub fn set_active_editor(
+        &self,
+        page: &adw::NavigationPage,
+        target: EditorTarget,
+        focus: Rc<dyn Fn()>,
+    ) {
+        *self.editor.active.borrow_mut() = Some(ActiveEditor {
+            page: page.clone(),
+            target,
+            focus,
+        });
+    }
+
+    /// Return the target of the currently active editor page, if any.
+    pub fn active_editor_target(&self) -> Option<EditorTarget> {
+        self.editor
+            .active
+            .borrow()
+            .as_ref()
+            .map(|e| e.target.clone())
+    }
+
+    /// Returns true if an editor page is currently open on `blocks_nav`.
+    pub fn has_active_editor(&self) -> bool {
+        self.editor.active.borrow().is_some()
+            || self
+                .blocks_nav
+                .visible_page()
+                .and_then(|p| p.tag())
+                .as_deref()
+                != Some("list")
+    }
+
+    /// Switch to the Focus view and focus the currently active editor.
+    pub fn focus_active_editor(&self) {
+        let focus = self
+            .editor
+            .active
+            .borrow()
+            .as_ref()
+            .map(|e| e.focus.clone());
+        if self.current_page() != "focus" {
+            self.go("focus");
+        }
+        if let Some(focus) = focus {
+            focus();
+        }
+    }
+
+    /// Register a dirty-state guard for an open editor page.
+    pub fn register_editor_guard(
+        &self,
+        page: &adw::NavigationPage,
+        is_dirty: Rc<dyn Fn() -> bool>,
+        confirm_discard: ConfirmDiscardFn,
+    ) {
+        let mut guards = self.editor.guards.borrow_mut();
+        guards.retain(|g| g.page != *page);
+        guards.push(EditorGuard {
+            page: page.clone(),
+            is_dirty,
+            confirm_discard,
+        });
+    }
+
+    /// Returns true if any open editor page currently has unsaved changes.
+    pub fn has_unsaved_editor_changes(&self) -> bool {
+        let guards: Vec<_> = self
+            .editor
+            .guards
+            .borrow()
+            .iter()
+            .map(|g| g.is_dirty.clone())
+            .collect();
+        guards.into_iter().any(|is_dirty| is_dirty())
+    }
+
+    /// If an open editor has unsaved changes, prompt to confirm discarding them
+    /// before invoking `on_discard`; otherwise run `on_discard` immediately.
+    pub fn confirm_discard_editor(&self, on_discard: DiscardAction) {
+        let confirm = {
+            let guards = self.editor.guards.borrow();
+            guards
+                .iter()
+                .rev()
+                .find(|g| (g.is_dirty)())
+                .map(|g| g.confirm_discard.clone())
+        };
+        if let Some(confirm) = confirm {
+            confirm(on_discard);
+        } else {
+            on_discard();
+        }
+    }
+}
