@@ -325,6 +325,116 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
 }
 
 #[test]
+fn restart_on_different_boot_backward_clock_jump_preserves_scheduled_block_and_freeze() {
+    use deepwork_core::model::{
+        BlockConfig, DAY, STRICT_UNDO_GRACE, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in,
+        pin_zone, system_zone,
+    };
+    use deepwork_core::protocol::Request;
+
+    let path = temp("restart-backward-clock-sync");
+    let utc = fixed_zone(0);
+    // Align to an exact minute boundary at 12:00 UTC so m - 60..m + 60 fits cleanly within the week.
+    let base = 1_800_000_000.0 - (1_800_000_000.0 % DAY) + 12.0 * 3600.0;
+    let m = minute_of_week_in(base, &utc).floor() as u32;
+    assert!(m >= 60 && m + 120 <= WEEK_MINUTES);
+    let window = vec![[m - 30, m + 60]]; // 90-minute window, 60m remaining at `base`
+    let mono0 = 5_000.0;
+
+    // First daemon run on boot-42: configure an active scheduled Strict block and scheduled freeze.
+    let mut d1 = Daemon::new(
+        Persisted::default(),
+        "boot-42".into(),
+        Capabilities::all("Linux"),
+    );
+    d1.sync_clock_and_zone(base, mono0, utc.clone());
+    let id: String = serde_json::from_value(
+        d1.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Scheduled Focus".into(),
+                    websites: vec!["reddit.com".into()],
+                    schedule: window.clone(),
+                    schedule_enabled: true,
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            base,
+        )
+        .data,
+    )
+    .unwrap();
+    assert!(
+        d1.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    freeze_schedule: window,
+                    freeze_schedule_enabled: true,
+                    ..Settings::default()
+                },
+            },
+            base,
+        )
+        .ok
+    );
+
+    // Advance past undo grace so the block is armed and both schedules are active before saving.
+    let t_save = base + STRICT_UNDO_GRACE + 5.0;
+    let mono_save = mono0 + STRICT_UNDO_GRACE + 5.0;
+    d1.sync_clock_and_zone(t_save, mono_save, utc.clone());
+    let plan_before = d1.tick(t_save, 1.0, 1.0);
+    assert!(plan_before.domains.contains("reddit.com"));
+    assert!(plan_before.frozen);
+    let expected_rem = (base + 60.0 * 60.0) - t_save;
+
+    let d1_lock = Arc::new(RwLock::new(d1));
+    let saver = Saver::new(path.clone(), d1_lock.clone());
+    saver.save_sync(&d1_lock).unwrap();
+    let loaded = load(&path).unwrap().persisted;
+
+    // Restart on a DIFFERENT boot with the wall clock set 3 hours backward (before the schedule).
+    let t_restart = t_save - 3.0 * 3600.0;
+    let mut d2 = Daemon::new(loaded, "boot-99".into(), Capabilities::all("Linux"));
+    d2.sync_clock_and_zone(t_restart, 10.0, utc);
+
+    let plan_after = d2.tick(t_restart, 1.0, 1.0);
+    assert!(
+        plan_after.domains.contains("reddit.com"),
+        "scheduled block must remain enforcing after cross-restart backward jump"
+    );
+    assert!(
+        !d2.handle(Request::StopBlock { id: id.clone() }, t_restart)
+            .ok,
+        "scheduled block must remain locked after cross-restart backward jump"
+    );
+    assert!(
+        ((d2.p.blocks[0].rt.session_until - t_restart) - expected_rem).abs() < 2.0,
+        "scheduled block session_until should preserve remaining time, got {}",
+        d2.p.blocks[0].rt.session_until - t_restart
+    );
+    assert!(
+        plan_after.frozen,
+        "scheduled freeze must remain active after cross-restart backward jump"
+    );
+    assert!(
+        ((d2.p.frozen_until - t_restart) - expected_rem).abs() < 2.0,
+        "scheduled freeze should preserve remaining time, got {}",
+        d2.p.frozen_until - t_restart
+    );
+
+    // Both expire once the remaining scheduled duration elapses.
+    let t_expired = t_restart + expected_rem + 60.0;
+    let plan_expired = d2.tick(t_expired, expected_rem + 60.0, expected_rem + 60.0);
+    assert!(plan_expired.domains.is_empty());
+    assert!(!plan_expired.frozen);
+    assert!(d2.handle(Request::StopBlock { id }, t_expired).ok);
+
+    pin_zone(system_zone());
+}
+
+#[test]
 fn missing_primary_falls_back_to_backup_and_both_missing_is_fresh() {
     let path = temp("missing-primary");
     let rt_file = runtime_path(&path);

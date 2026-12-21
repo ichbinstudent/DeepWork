@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
-    current_zone, minute_of_week_in, system_zone, today_key,
+    TimeZone, current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -48,25 +48,37 @@ impl Daemon {
             self.p.freeze_skip_until = 0.0;
             self.runtime_dirty = true;
         }
-        self.advance_blocks(now, &windows);
-        let plan = self.build_plan(now, mow, &windows);
+        self.advance_blocks(now, mow, &zone, &windows);
+        let plan = self.build_plan(now, mow, &zone, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
         self.update_stats(now, mono_dt, plan.frozen);
         plan
     }
 
-    fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
+    fn advance_blocks(
+        &mut self,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+        windows: &[Option<(f64, f64)>],
+    ) {
         let boot = &self.boot_id;
+        let compiled_schedules = &self.compiled_schedules;
         let cutoff = today_key(now - 8.0 * DAY);
         let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
         for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
+            let in_undo_grace = compiled_schedules.get(&b.id).map_or_else(
+                || b.in_undo_grace_in(now, zone),
+                |c| b.in_undo_grace_at(now, c, mow, zone),
+            );
             let (rt_dirty, plan_dirty) = expire_block_timers(
                 b,
                 window.is_some(),
+                in_undo_grace,
                 now,
                 boot,
                 &cutoff,
@@ -278,9 +290,11 @@ fn sync_block_window_state(
     dirty
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expire_block_timers(
     b: &mut Block,
     in_window: bool,
+    in_undo_grace: bool,
     now: f64,
     boot: &str,
     cutoff: &str,
@@ -289,12 +303,12 @@ fn expire_block_timers(
 ) -> (bool, bool) {
     let mut runtime_dirty = false;
     let mut plan_dirty = false;
-    if b.rt.undo_grace_until != 0.0 && b.rt.undo_grace_until <= now {
+    if b.rt.undo_grace_until != 0.0 && !in_undo_grace {
         b.rt.undo_grace_until = 0.0;
         runtime_dirty = true;
     }
     if b.rt.cooldown_unlock_at != 0.0 {
-        let still_locked = b.locked_for_window(now, boot, in_window);
+        let still_locked = b.locked_for_window(now, boot, in_window, in_undo_grace);
         if !still_locked || b.config.lock != LockKind::Cooldown {
             b.rt.cooldown_unlock_at = 0.0;
             announced_cooldowns.remove(&b.id);

@@ -693,3 +693,208 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
     );
     assert!(d.handle(Request::StopBlock { id }, shifted_update_until).ok);
 }
+
+#[test]
+fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let strict_cfg = BlockConfig {
+        name: "Strict Scheduled".into(),
+        websites: vec!["reddit.com".into()],
+        schedule: window_around_t(),
+        schedule_enabled: true,
+        lock: LockKind::Strict,
+        ..Default::default()
+    };
+    let strict_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: strict_cfg.clone(),
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    let hardcore_cfg = BlockConfig {
+        name: "Hardcore Scheduled".into(),
+        websites: vec!["x.com".into()],
+        schedule: window_around_t(),
+        schedule_enabled: true,
+        lock: LockKind::Hardcore,
+        ..Default::default()
+    };
+    let hardcore_id: String = serde_json::from_value(
+        d.handle(
+            Request::CreateBlock {
+                config: hardcore_cfg.clone(),
+                password: None,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+
+    // Advance past any undo grace window so both blocks are actively enforced and armed.
+    let active_t = T + STRICT_UNDO_GRACE + 5.0;
+    let initial = d.tick(active_t, STRICT_UNDO_GRACE + 5.0, STRICT_UNDO_GRACE + 5.0);
+    assert!(initial.domains.contains("reddit.com"));
+    assert!(initial.domains.contains("x.com"));
+    assert!(initial.hardcore_until > active_t);
+    let expected_remaining = d.p.blocks[0].sched_window(active_t).unwrap().1 - active_t;
+    assert!(expected_remaining > 3000.0);
+
+    // Wall clock jumps 3 hours backward (before the scheduled window start) in 1 monotonic second.
+    let jumped = active_t - 3.0 * 3600.0 + 1.0;
+    let plan = d.tick(jumped, -3.0 * 3600.0 + 1.0, 1.0);
+    assert!(
+        plan.domains.contains("reddit.com"),
+        "strict scheduled block must keep enforcing after backward clock jump"
+    );
+    assert!(
+        plan.domains.contains("x.com"),
+        "hardcore scheduled block must keep enforcing after backward clock jump"
+    );
+    assert!(
+        plan.hardcore_until > jumped,
+        "hardcore mode must remain active after backward clock jump"
+    );
+    assert!(
+        ((plan.hardcore_until - jumped) - (expected_remaining - 1.0)).abs() < 2.0,
+        "hardcore deadline should preserve remaining time, got {}",
+        plan.hardcore_until - jumped
+    );
+
+    // Both blocks remain locked against stopping, weakening settings, and deletion.
+    assert!(
+        !d.handle(
+            Request::StopBlock {
+                id: strict_id.clone()
+            },
+            jumped
+        )
+        .ok,
+        "strict block must stay locked after backward jump"
+    );
+    assert!(
+        !d.handle(
+            Request::StopBlock {
+                id: hardcore_id.clone(),
+            },
+            jumped,
+        )
+        .ok,
+        "hardcore block must stay locked after backward jump"
+    );
+    let mut disabled = strict_cfg;
+    disabled.schedule_enabled = false;
+    assert!(
+        !d.handle(
+            Request::UpdateBlock {
+                id: strict_id.clone(),
+                config: disabled,
+                password: None,
+            },
+            jumped,
+        )
+        .ok,
+        "strict settings must remain protected after backward jump"
+    );
+    assert!(
+        !d.handle(
+            Request::DeleteBlock {
+                id: strict_id.clone()
+            },
+            jumped
+        )
+        .ok,
+        "strict block must not be deletable after backward jump"
+    );
+    assert!(
+        !d.handle(
+            Request::DeleteBlock {
+                id: hardcore_id.clone(),
+            },
+            jumped,
+        )
+        .ok,
+        "hardcore block must not be deletable after backward jump"
+    );
+
+    // Still active just before remaining time elapses, then expires after.
+    let before_end = jumped + expected_remaining - 60.0;
+    let plan_before_end = d.tick(
+        before_end,
+        expected_remaining - 60.0,
+        expected_remaining - 60.0,
+    );
+    assert!(plan_before_end.domains.contains("reddit.com"));
+    assert!(plan_before_end.domains.contains("x.com"));
+    assert!(plan_before_end.hardcore_until > before_end);
+
+    let after_end = jumped + expected_remaining + 60.0;
+    let plan_after_end = d.tick(after_end, 120.0, 120.0);
+    assert!(plan_after_end.domains.is_empty());
+    assert_eq!(plan_after_end.hardcore_until, 0.0);
+    assert!(d.handle(Request::StopBlock { id: strict_id }, after_end).ok);
+    assert!(
+        d.handle(Request::StopBlock { id: hardcore_id }, after_end)
+            .ok
+    );
+}
+
+#[test]
+fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_window_end() {
+    // 1. Skipped scheduled block stays inactive on a backward jump.
+    let base = (T / 60.0).floor() * 60.0;
+    let m = minute_of_week_in(base, &system_zone()).floor() as u32;
+    assert!(m >= 60 && m + 120 <= WEEK_MINUTES);
+    let cfg = BlockConfig {
+        schedule: vec![[m + 10, m + 70]],
+        schedule_enabled: true,
+        lock: LockKind::Strict,
+        ..sites()
+    };
+    let (mut d_skip, id_skip) = daemon_with(cfg, None);
+    assert!(
+        d_skip
+            .handle(Request::SkipNextSchedule { id: id_skip }, base)
+            .ok
+    );
+    let during_skipped = base + 20.0 * 60.0;
+    assert!(d_skip.tick(during_skipped, 1.0, 1.0).domains.is_empty());
+    let jumped_back = during_skipped - 3600.0 + 1.0;
+    let plan_skipped = d_skip.tick(jumped_back, -3600.0 + 1.0, 1.0);
+    assert!(
+        plan_skipped.domains.is_empty(),
+        "skipped scheduled block must stay inactive on backward jump"
+    );
+    assert_eq!(d_skip.p.blocks[0].rt.session_until, 0.0);
+
+    // 2. Small backward jump landing inside the same scheduled window keeps the original end.
+    let (mut d_small, _) = daemon_with(
+        BlockConfig {
+            schedule: window_around_t(),
+            schedule_enabled: true,
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    let orig_end = d_small.p.blocks[0].sched_window(T).unwrap().1;
+    assert!(!d_small.tick(T, 1.0, 1.0).domains.is_empty());
+    // Jump backward by 10 minutes (still inside [T-60m, T+60m]).
+    let small_back = T - 600.0 + 1.0;
+    let plan_small = d_small.tick(small_back, -600.0 + 1.0, 1.0);
+    assert!(plan_small.domains.contains("reddit.com"));
+    let (_, active_end) = d_small.p.blocks[0].window(small_back).unwrap();
+    assert!(
+        (active_end - orig_end).abs() < 1.0,
+        "small backward jump inside window should keep original schedule end: got {active_end}, expected {orig_end}"
+    );
+}

@@ -238,6 +238,61 @@ fn restart_lock_survives_until_new_boot() {
 }
 
 #[test]
+fn restart_lock_persists_across_same_boot_restart_and_unlocks_on_new_boot() {
+    let mut caps = Capabilities::all("Windows");
+    caps.restart_lock = true;
+    let mut d = Daemon::new(Persisted::default(), "win-boot-42".into(), caps.clone());
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                lock: LockKind::Restart,
+                ..sites()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let id = r.data.as_str().unwrap().to_string();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.lock_boot_id, "win-boot-42");
+
+    // Simulate daemon/service restart on the SAME Windows boot: lock must hold.
+    let json = serde_json::to_string(&d.p).unwrap();
+    let mut same_boot = Daemon::new(
+        serde_json::from_str(&json).unwrap(),
+        "win-boot-42".into(),
+        caps.clone(),
+    );
+    same_boot.tick(T + 30.0, 1.0, 1.0);
+    assert!(
+        !same_boot
+            .handle(Request::StopBlock { id: id.clone() }, T + 31.0)
+            .ok
+    );
+
+    // Simulate full Windows reboot (new BootId): lock must lift automatically.
+    let json2 = serde_json::to_string(&same_boot.p).unwrap();
+    let mut next_boot = Daemon::new(
+        serde_json::from_str(&json2).unwrap(),
+        "win-boot-43".into(),
+        caps,
+    );
+    next_boot.tick(T + 120.0, 1.0, 1.0);
+    assert!(next_boot.handle(Request::StopBlock { id }, T + 121.0).ok);
+}
+
+#[test]
 fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
     let (mut d, id) = daemon_with(
         BlockConfig {

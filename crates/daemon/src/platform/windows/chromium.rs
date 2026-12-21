@@ -9,7 +9,7 @@
 //! websites are blocked any more; existing blocklist entries are kept, and
 //! keys DeepWork created are only removed when nothing else was put in them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -227,39 +227,53 @@ impl RegistryPolicies {
                 };
                 desired.insert(name.clone(), target);
             }
+            let backup_values = cache.backup.as_ref().and_then(|b| b.values.get(path));
             if cache.written.get(path) == Some(&desired)
                 && Key::open(self.hive.hkey(), path, false).is_some_and(|key| {
                     desired
                         .iter()
                         .all(|(name, target)| key.matches_written(name, target))
+                        && backup_values.is_none_or(|saved_map| {
+                            saved_map
+                                .iter()
+                                .filter(|(name, _)| !desired.contains_key(*name))
+                                .all(|(name, saved)| key.matches_saved(name, saved))
+                        })
                 })
             {
                 continue;
             }
             let key = Key::create(self.hive.hkey(), path)?;
             let prev = cache.written.entry(path.clone()).or_default();
-            let removed: Vec<String> = prev
+            let mut removed: BTreeSet<String> = prev
                 .keys()
                 .filter(|name| !desired.contains_key(*name))
                 .cloned()
                 .collect();
-            for name in removed {
-                let old = cache
-                    .backup
-                    .as_ref()
-                    .and_then(|b| b.values.get(path))
-                    .and_then(|m| m.get(&name));
-                match old {
-                    Some(Saved::Sz(v)) => key.set_sz(&name, v)?,
-                    Some(Saved::Dword(v)) => key.set_dword(&name, *v)?,
-                    Some(Saved::List(l)) => key.write_list(&name, l)?,
-                    Some(Saved::Missing) | None => {
-                        key.delete_value(&name);
-                        key.delete_tree(&name);
+            if let Some(saved_map) = backup_values {
+                for name in saved_map.keys() {
+                    if !desired.contains_key(name) {
+                        removed.insert(name.clone());
                     }
                 }
+            }
+            for name in removed {
+                let old = backup_values
+                    .and_then(|m| m.get(&name))
+                    .unwrap_or(&Saved::Missing);
+                if !key.matches_saved(&name, old) {
+                    match old {
+                        Saved::Sz(v) => key.set_sz(&name, v)?,
+                        Saved::Dword(v) => key.set_dword(&name, *v)?,
+                        Saved::List(l) => key.write_list(&name, l)?,
+                        Saved::Missing => {
+                            key.delete_value(&name);
+                            key.delete_tree(&name);
+                        }
+                    }
+                    any_changed = true;
+                }
                 prev.remove(&name);
-                any_changed = true;
             }
             for (name, target) in desired {
                 if key.matches_written(&name, &target) {
@@ -542,6 +556,17 @@ impl Key {
                 matches!(self.get(name), Some(Saved::Dword(cur)) if cur == *d)
             }
             WrittenValue::List(l) => self.read_list(name).as_deref() == Some(l.as_slice()),
+        }
+    }
+
+    fn matches_saved(&self, name: &str, saved: &Saved) -> bool {
+        match saved {
+            Saved::Missing => self.get(name).is_none() && Key::open(self.0, name, false).is_none(),
+            Saved::Sz(s) => matches!(self.get(name), Some(Saved::Sz(ref cur)) if cur == s),
+            Saved::Dword(d) => {
+                matches!(self.get(name), Some(Saved::Dword(cur)) if cur == *d)
+            }
+            Saved::List(l) => self.read_list(name).as_deref() == Some(l.as_slice()),
         }
     }
 

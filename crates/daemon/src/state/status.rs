@@ -23,8 +23,11 @@ impl Daemon {
     ) -> BlockStatusWire<'a> {
         let window = self.block_window_at(b, now, mow);
         let in_window = window.is_some();
-        let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
-        let settings_locked = b.settings_locked_for_window(now, &self.boot_id, in_window);
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+        let session_locked =
+            b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
+        let settings_locked =
+            b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
@@ -87,7 +90,7 @@ impl Daemon {
                 0.0
             },
             cooldown_claim_until: b.cooldown_claim_until(now).unwrap_or(0.0),
-            undo_grace_until: if b.in_undo_grace(now) {
+            undo_grace_until: if in_undo_grace {
                 b.rt.undo_grace_until
             } else {
                 0.0

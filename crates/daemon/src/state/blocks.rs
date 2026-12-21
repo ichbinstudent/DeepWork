@@ -533,6 +533,8 @@ impl Daemon {
         }
         let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
         let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
         let b = self
             .p
             .blocks
@@ -540,7 +542,7 @@ impl Daemon {
             .find(|b| b.id == id)
             .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
         if b.config.lock == LockKind::Hardcore {
-            let start = b.window(now).map_or(now, |w| w.0);
+            let start = self.block_window_at(b, now, mow).map_or(now, |w| w.0);
             let end = now + minutes as f64 * 60.0;
             self.check_hardcore_length(&b.config.name, start, end, now)?;
         }
@@ -551,11 +553,11 @@ impl Daemon {
             )
             .into());
         }
-        let b = self.block_mut(id)?;
-        let was_in_window = b.in_window(now);
+        let was_in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
         let prev_effective_pomo = b.effective_pomodoro(now);
         if was_in_window
-            && b.locked(now, &boot)
+            && b.locked_for_window(now, &boot, was_in_window, in_undo_grace)
             && let Some(ov) = pomodoro
             && pomodoro_weakened(prev_effective_pomo, ov)
         {
@@ -568,6 +570,13 @@ impl Daemon {
             ));
         }
         let was_session_active = b.session_active(now);
+        let compiled = self.compiled_schedules.get(id);
+        let b = self
+            .p
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
         if !was_in_window {
             b.rt.cycle_start = now;
         }
@@ -583,12 +592,28 @@ impl Daemon {
             b.rt.pomodoro_override = None;
         }
         b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
-        if !was_in_window && b.config.lock.is_strict() {
-            b.rt.undo_grace_until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
+        // Clear skip_until before computing undo grace so a re-activated
+        // scheduled or usage window cannot inherit a manual grace window.
+        b.rt.skip_until = 0.0;
+        let non_manual_active = match compiled {
+            Some(c) => b.sched_window_at(now, c, mow).is_some(),
+            None => b.sched_window_in(now, &zone).is_some(),
+        } || b.usage_window_in(now, &zone).is_some();
+        if non_manual_active {
+            b.rt.undo_grace_until = 0.0;
+        } else if !was_in_window && b.config.lock.is_strict() {
+            let mut grace_until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
+            let next_sched = match compiled {
+                Some(c) => b.next_sched_start_at(now, c, mow, &zone),
+                None => b.next_sched_start_in(now, &zone),
+            };
+            if let Some(next_start) = next_sched {
+                grace_until = grace_until.min(next_start);
+            }
+            b.rt.undo_grace_until = if grace_until > now { grace_until } else { 0.0 };
         }
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;
-        b.rt.skip_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot;
         self.announced_cooldowns.remove(id);
@@ -600,20 +625,41 @@ impl Daemon {
     pub(super) fn stop(&mut self, id: &str, now: f64) -> R<()> {
         self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if b.session_locked(now, &boot) {
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        let in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        if b.session_locked_for_window(now, &boot, in_window, in_undo_grace) {
             return Err(RequestError::new(
                 ErrorCode::Locked,
                 format!("“{}” is locked. Unlock it first.", b.config.name),
             ));
         }
         self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
-        let b = self.block_mut(id)?;
-        if let Some((_, end)) = b.sched_window(now) {
-            b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
-        }
-        if let Some((_, end)) = b.usage_window(now) {
-            b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+        let compiled = self.compiled_schedules.get(id);
+        let b = self
+            .p
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if !in_undo_grace {
+            let sched = match compiled {
+                Some(c) => b.sched_window_at(now, c, mow),
+                None => b.sched_window_in(now, &zone),
+            };
+            if let Some((_, end)) = sched {
+                b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+            }
+            if let Some((_, end)) = b.usage_window_in(now, &zone) {
+                b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+            }
         }
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;
