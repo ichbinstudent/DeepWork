@@ -381,6 +381,7 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
         lists: vec!["social".into()],
         schedule: vec![[540, 1020]],
         schedule_enabled: true,
+        one_off_sessions: vec![[1_900_000_000.0, 1_900_003_600.0]],
         lock: LockKind::Password,
         random_length: 48,
         cooldown_minutes: 15,
@@ -399,6 +400,7 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
     assert_eq!(copy.protect_until, 0.0);
     assert_eq!(copy.block_message, source.block_message);
     assert_eq!(copy.redirect_url, source.redirect_url);
+    assert!(copy.one_off_sessions.is_empty());
     assert_eq!(copy.color, source.color);
     assert_eq!(copy.websites, source.websites);
     assert_eq!(copy.website_mode, source.website_mode);
@@ -490,4 +492,96 @@ fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
     let parsed: BlockConfig = serde_json::from_str(legacy).unwrap();
     assert_eq!(parsed.name, "Legacy");
     assert!(parsed.window_titles.is_empty());
+    assert!(parsed.one_off_sessions.is_empty());
+}
+
+#[test]
+fn one_off_sessions_normalize_merge_cap_and_legacy_compat() {
+    let normalized = normalize_one_off_sessions(&[
+        [2000.0, 2600.0],
+        [1000.0, 1500.0],
+        [1400.0, 1800.0], // overlaps [1000, 1500]
+        [1800.0, 1900.0], // touches merged [1000, 1800]
+        [500.0, 500.0],   // zero-length -> dropped
+        [600.0, 500.0],   // inverted -> dropped
+        [-10.0, 100.0],   // non-positive start -> dropped
+        [f64::NAN, 100.0],
+    ]);
+    assert_eq!(normalized, vec![[1000.0, 1900.0], [2000.0, 2600.0]]);
+
+    // Empty one_off_sessions is omitted on serialization.
+    let empty_cfg = BlockConfig::default();
+    let json = serde_json::to_string(&empty_cfg).unwrap();
+    assert!(!json.contains("one_off_sessions"));
+
+    // Validation enforces MAX_ONE_OFF_SESSIONS cap.
+    let mut too_many = Vec::new();
+    for i in 0..=MAX_ONE_OFF_SESSIONS {
+        let start = 1_800_000_000.0 + (i as f64) * 7200.0;
+        too_many.push([start, start + 3600.0]);
+    }
+    let cfg = BlockConfig {
+        name: "Many".into(),
+        websites: vec!["example.com".into()],
+        one_off_sessions: too_many,
+        ..Default::default()
+    };
+    assert!(validate_config_at(cfg, 1_799_000_000.0).is_err());
+}
+
+#[test]
+fn one_off_sessions_combine_window_next_start_and_weakening() {
+    let utc = fixed_zone(0);
+    let start1 = 1_800_000_000.0;
+    let end1 = start1 + 3600.0;
+    let start2 = start1 + 7200.0;
+    let end2 = start2 + 1800.0;
+
+    let b = Block::new(BlockConfig {
+        name: "OneOff".into(),
+        websites: vec!["reddit.com".into()],
+        one_off_sessions: vec![[start1, end1], [start2, end2]],
+        ..Default::default()
+    });
+
+    // Before start1: inactive, next_sched_start returns start1.
+    assert!(b.window(start1 - 60.0).is_none());
+    assert_eq!(b.next_sched_start_in(start1 - 60.0, &utc), Some(start1));
+    assert_eq!(
+        b.upcoming_one_off_sessions(start1 - 60.0),
+        vec![[start1, end1], [start2, end2]]
+    );
+
+    // During [start1, end1): active, next_sched_start returns start2.
+    assert_eq!(b.window(start1 + 60.0), Some((start1, end1)));
+    assert_eq!(b.next_sched_start_in(start1 + 60.0, &utc), Some(start2));
+    assert_eq!(
+        b.upcoming_one_off_sessions(start1 + 60.0),
+        vec![[start2, end2]]
+    );
+
+    // After end1 and before start2: inactive.
+    assert!(b.window(end1).is_none());
+    assert_eq!(b.next_sched_start_in(end1, &utc), Some(start2));
+
+    // Weakening rules: removing or shortening a one-off session is weakening;
+    // adding or extending one is allowed.
+    let old = (*b.config).clone();
+    let mut removed = old.clone();
+    removed.one_off_sessions.pop();
+    assert!(
+        weakening_reasons(&old, &removed, false).contains(&"remove scheduled sessions"),
+        "removing a scheduled session must be flagged as weakening"
+    );
+
+    let mut shortened = old.clone();
+    shortened.one_off_sessions[0][1] -= 60.0;
+    assert!(weakening_reasons(&old, &shortened, false).contains(&"remove scheduled sessions"));
+
+    let mut extended = old.clone();
+    extended.one_off_sessions[0][1] += 600.0;
+    extended
+        .one_off_sessions
+        .push([start2 + 7200.0, start2 + 9000.0]);
+    assert!(weakening_reasons(&old, &extended, false).is_empty());
 }

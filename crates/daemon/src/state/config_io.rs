@@ -23,10 +23,14 @@ impl Daemon {
                 .p
                 .blocks
                 .iter()
-                .map(|b| ExportBlock {
-                    id: Some(b.id.clone()),
-                    config: (*b.config).clone(),
-                    had_password: !b.password_hash.is_empty(),
+                .map(|b| {
+                    let mut config = (*b.config).clone();
+                    config.one_off_sessions.retain(|s| s[1] > now);
+                    ExportBlock {
+                        id: Some(b.id.clone()),
+                        config,
+                        had_password: !b.password_hash.is_empty(),
+                    }
                 })
                 .collect(),
             settings: self.p.settings.clone(),
