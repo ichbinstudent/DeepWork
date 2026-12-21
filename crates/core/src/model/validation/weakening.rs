@@ -114,6 +114,11 @@ fn check_app_and_title_weakening(
     }
 }
 
+fn one_off_sessions_covered(old: &[[f64; 2]], new: &[[f64; 2]]) -> bool {
+    old.iter()
+        .all(|&[os, oe]| new.iter().any(|&[ns, ne]| ns <= os && ne >= oe))
+}
+
 fn check_schedule_and_lock_weakening(
     old: &BlockConfig,
     new: &BlockConfig,
@@ -125,6 +130,9 @@ fn check_schedule_and_lock_weakening(
         } else if !schedule_minutes(&old.schedule).is_subset(&schedule_minutes(&new.schedule)) {
             reasons.push("shrink the schedule");
         }
+    }
+    if !one_off_sessions_covered(&old.one_off_sessions, &new.one_off_sessions) {
+        reasons.push("remove scheduled sessions");
     }
     if new.lock != old.lock && old.lock != LockKind::None {
         reasons.push("change the lock type");

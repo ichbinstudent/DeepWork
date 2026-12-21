@@ -46,6 +46,8 @@ pub enum AppMode {
 pub const MAX_WEBSITES: usize = 20_000;
 pub const MAX_APPS: usize = 2_000;
 pub const MAX_WINDOW_TITLES: usize = 500;
+/// Maximum number of pending one-off scheduled sessions stored per block.
+pub const MAX_ONE_OFF_SESSIONS: usize = 64;
 /// Maximum duration of a single manual block session (30 days).
 pub const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 /// Maximum duration of a screen freeze (12 hours).
@@ -81,6 +83,10 @@ pub struct BlockConfig {
     /// `[start, end)` ranges in minutes of the week, Monday 00:00 = 0.
     pub schedule: Vec<[u32; 2]>,
     pub schedule_enabled: bool,
+    /// Sorted, non-overlapping `[start_ts, end_ts]` Unix timestamp pairs for
+    /// one-off scheduled sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_off_sessions: Vec<[f64; 2]>,
     #[serde(default)]
     pub lock: LockKind,
     pub random_length: u32,
@@ -114,6 +120,7 @@ impl Default for BlockConfig {
             lists: vec![],
             schedule: vec![],
             schedule_enabled: false,
+            one_off_sessions: vec![],
             lock: LockKind::Random,
             random_length: 32,
             cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
@@ -266,6 +273,7 @@ impl BlockConfig {
     pub fn duplicate<'a>(&self, existing_names: impl IntoIterator<Item = &'a str>) -> Self {
         let mut copy = self.clone();
         copy.name = unique_copy_name(&self.name, existing_names);
+        copy.one_off_sessions.clear();
         copy.protect_until = 0.0;
         copy
     }
@@ -275,9 +283,33 @@ impl BlockConfig {
     pub fn duplicate_with_name(&self, name: impl Into<String>) -> Self {
         let mut copy = self.clone();
         copy.name = name.into();
+        copy.one_off_sessions.clear();
         copy.protect_until = 0.0;
         copy
     }
+}
+
+/// Normalize one-off scheduled `[start_ts, end_ts]` pairs: drop invalid or
+/// non-positive intervals, sort ascending by start time, and merge overlapping
+/// or touching ranges.
+pub fn normalize_one_off_sessions(sessions: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut valid: Vec<[f64; 2]> = sessions
+        .iter()
+        .copied()
+        .filter(|&[start, end]| start.is_finite() && end.is_finite() && start > 0.0 && end > start)
+        .collect();
+    valid.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    let mut merged: Vec<[f64; 2]> = Vec::with_capacity(valid.len());
+    for pair in valid {
+        if let Some(last) = merged.last_mut()
+            && pair[0] <= last[1]
+        {
+            last[1] = last[1].max(pair[1]);
+        } else {
+            merged.push(pair);
+        }
+    }
+    merged
 }
 
 /// Build a unique copy name derived from `base` that does not collide
@@ -541,14 +573,44 @@ impl Block {
         compiled.window_at_mow(now, mow)
     }
 
-    /// Timestamp of the next upcoming scheduled window start after `now`,
-    /// ignoring starts covered by `skip_until` or `schedule_paused_until`.
-    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
-        self.next_sched_start_in(now, &current_zone())
+    /// Active one-off scheduled window `(start_ts, end_ts)` covering `now`, if any.
+    pub fn one_off_window(&self, now: f64) -> Option<(f64, f64)> {
+        self.config
+            .one_off_sessions
+            .iter()
+            .copied()
+            .find(|&[start, end]| start.is_finite() && end.is_finite() && start <= now && end > now)
+            .map(|[start, end]| (start, end))
     }
 
-    /// [`Block::next_sched_start`] in the given time zone.
-    pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
+    /// Earliest upcoming one-off scheduled session start strictly after `now`.
+    pub fn next_one_off_start(&self, now: f64) -> Option<f64> {
+        self.config
+            .one_off_sessions
+            .iter()
+            .copied()
+            .filter(|&[start, end]| {
+                start.is_finite() && end.is_finite() && start > now && end > start
+            })
+            .map(|[start, _]| start)
+            .min_by(f64::total_cmp)
+    }
+
+    /// All upcoming one-off scheduled sessions `[start_ts, end_ts]` starting after `now`.
+    pub fn upcoming_one_off_sessions(&self, now: f64) -> Vec<[f64; 2]> {
+        self.config
+            .one_off_sessions
+            .iter()
+            .copied()
+            .filter(|&[start, end]| {
+                start.is_finite() && end.is_finite() && start > now && end > start
+            })
+            .collect()
+    }
+
+    /// Timestamp of the next upcoming weekly recurring schedule start after `now`,
+    /// ignoring starts covered by `skip_until` or `schedule_paused_until`.
+    pub fn next_weekly_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
         if !self.config.schedule_enabled {
             return None;
         }
@@ -560,9 +622,9 @@ impl Block {
         Some(start)
     }
 
-    /// [`Block::next_sched_start`] using a precomputed [`CompiledSchedule`]
+    /// [`Block::next_weekly_sched_start_in`] using a precomputed [`CompiledSchedule`]
     /// and `mow = minute_of_week_in(now, zone)`.
-    pub fn next_sched_start_at(
+    pub fn next_weekly_sched_start_at(
         &self,
         now: f64,
         compiled: &CompiledSchedule,
@@ -580,6 +642,40 @@ impl Block {
         Some(start)
     }
 
+    /// Timestamp of the next upcoming scheduled window start after `now`
+    /// (weekly schedule or one-off session), ignoring weekly starts covered by
+    /// `skip_until` or `schedule_paused_until`.
+    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
+        self.next_sched_start_in(now, &current_zone())
+    }
+
+    /// [`Block::next_sched_start`] in the given time zone.
+    pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
+        let weekly = self.next_weekly_sched_start_in(now, zone);
+        let one_off = self.next_one_off_start(now);
+        match (weekly, one_off) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// [`Block::next_sched_start`] using a precomputed [`CompiledSchedule`]
+    /// and `mow = minute_of_week_in(now, zone)`.
+    pub fn next_sched_start_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> Option<f64> {
+        let weekly = self.next_weekly_sched_start_at(now, compiled, mow, zone);
+        let one_off = self.next_one_off_start(now);
+        match (weekly, one_off) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`].
     pub fn next_sched_start_compiled_in(
         &self,
@@ -587,15 +683,25 @@ impl Block {
         compiled: &CompiledSchedule,
         zone: &TimeZone,
     ) -> Option<f64> {
-        if !self.config.schedule_enabled {
-            return None;
+        let weekly = if self.config.schedule_enabled {
+            compiled
+                .next_start_from_in(now, false, zone)
+                .and_then(|start| {
+                    let suppressed_until = self.schedule_suppressed_until();
+                    if suppressed_until > start {
+                        compiled.next_start_from_in(suppressed_until, true, zone)
+                    } else {
+                        Some(start)
+                    }
+                })
+        } else {
+            None
+        };
+        let one_off = self.next_one_off_start(now);
+        match (weekly, one_off) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        let start = compiled.next_start_from_in(now, false, zone)?;
-        let suppressed_until = self.schedule_suppressed_until();
-        if suppressed_until > start {
-            return compiled.next_start_from_in(suppressed_until, true, zone);
-        }
-        Some(start)
     }
 
     /// The enforcement window `(start, end)` covering `now`, if any.
@@ -618,12 +724,13 @@ impl Block {
             },
             self.rt.session_until,
         ));
+        let one_off = self.one_off_window(now);
         let usage = self.usage_window(now);
         let merge = |a: Option<(f64, f64)>, b: Option<(f64, f64)>| match (a, b) {
             (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
             (a, b) => a.or(b),
         };
-        merge(merge(session, sched), usage)
+        merge(merge(merge(session, sched), one_off), usage)
     }
 
     pub fn in_window(&self, now: f64) -> bool {
@@ -702,8 +809,36 @@ impl Block {
 
     /// Whether a newly started `Strict` or `Hardcore` session is still within
     /// its short undo grace window.
+    ///
+    /// Undo grace applies only to standalone manual sessions and ends as soon
+    /// as a scheduled or daily usage window is active.
     pub fn in_undo_grace(&self, now: f64) -> bool {
-        self.config.lock.is_strict() && self.rt.undo_grace_until > now && self.session_active(now)
+        self.in_undo_grace_in(now, &current_zone())
+    }
+
+    /// [`Block::in_undo_grace`] evaluated in `zone`.
+    pub fn in_undo_grace_in(&self, now: f64, zone: &TimeZone) -> bool {
+        self.config.lock.is_strict()
+            && self.rt.undo_grace_until > now
+            && self.session_active(now)
+            && self.sched_window_in(now, zone).is_none()
+            && self.usage_window_in(now, zone).is_none()
+    }
+
+    /// [`Block::in_undo_grace`] using a precomputed [`CompiledSchedule`],
+    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
+    pub fn in_undo_grace_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        self.config.lock.is_strict()
+            && self.rt.undo_grace_until > now
+            && self.session_active(now)
+            && self.sched_window_at(now, compiled, mow).is_none()
+            && self.usage_window_in(now, zone).is_none()
     }
 
     /// Whether a cooldown unlock request is currently counting down.
@@ -722,12 +857,18 @@ impl Block {
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {
-        self.running_locked_for_window(now, boot_id, self.in_window(now))
+        self.running_locked_for_window(now, boot_id, self.in_window(now), self.in_undo_grace(now))
     }
 
-    fn running_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+    fn running_locked_for_window(
+        &self,
+        _now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
         in_window
-            && !self.in_undo_grace(now)
+            && !in_undo_grace
             && match self.config.lock {
                 LockKind::None => false,
                 LockKind::Restart => {
@@ -742,9 +883,16 @@ impl Block {
         self.running_locked(now, boot_id) && self.rt.session_unlocked_until <= now
     }
 
-    /// [`Block::session_locked`] computed from an already-resolved `in_window` flag.
-    pub fn session_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
-        self.running_locked_for_window(now, boot_id, in_window)
+    /// [`Block::session_locked`] computed from already-resolved `in_window` and
+    /// `in_undo_grace` flags.
+    pub fn session_locked_for_window(
+        &self,
+        now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
+        self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
             && self.rt.session_unlocked_until <= now
     }
 
@@ -754,9 +902,16 @@ impl Block {
             && self.rt.settings_unlocked_until <= now
     }
 
-    /// [`Block::settings_locked`] computed from an already-resolved `in_window` flag.
-    pub fn settings_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
-        (self.running_locked_for_window(now, boot_id, in_window)
+    /// [`Block::settings_locked`] computed from already-resolved `in_window`
+    /// and `in_undo_grace` flags.
+    pub fn settings_locked_for_window(
+        &self,
+        now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
+        (self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
             || self.protection_active(now, boot_id))
             && self.rt.settings_unlocked_until <= now
     }
@@ -774,10 +929,17 @@ impl Block {
         self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
     }
 
-    /// [`Block::locked`] computed from an already-resolved `in_window` flag.
-    pub fn locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
-        self.session_locked_for_window(now, boot_id, in_window)
-            || self.settings_locked_for_window(now, boot_id, in_window)
+    /// [`Block::locked`] computed from already-resolved `in_window` and
+    /// `in_undo_grace` flags.
+    pub fn locked_for_window(
+        &self,
+        now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
+        self.session_locked_for_window(now, boot_id, in_window, in_undo_grace)
+            || self.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
     }
 
     /// End of the current hardcore window: while it runs, nobody gets
@@ -790,9 +952,15 @@ impl Block {
         self.window(now).map(|w| w.1)
     }
 
-    /// [`Block::hardcore_until`] computed from an already-resolved active `window`.
-    pub fn hardcore_until_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<f64> {
-        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
+    /// [`Block::hardcore_until`] computed from an already-resolved active
+    /// `window` and `in_undo_grace` flag.
+    pub fn hardcore_until_for_window(
+        &self,
+        _now: f64,
+        window: Option<(f64, f64)>,
+        in_undo_grace: bool,
+    ) -> Option<f64> {
+        if self.config.lock != LockKind::Hardcore || in_undo_grace {
             return None;
         }
         window.map(|w| w.1)

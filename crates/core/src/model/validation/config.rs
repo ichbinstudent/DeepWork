@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use super::super::block::{
-    BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES, MAX_WINDOW_TITLES,
+    BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_ONE_OFF_SESSIONS, MAX_WEBSITES,
+    MAX_WINDOW_TITLES, normalize_one_off_sessions,
 };
 use super::super::lock::{
     MAX_COOLDOWN_MINUTES, MAX_PROTECT_DAYS, MAX_PROTECT_SECONDS, MAX_RANDOM_LENGTH,
@@ -90,6 +91,13 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
     }
     c.lists.retain(|id| seen.insert(id.clone()));
     c.schedule = normalize_schedule(&c.schedule);
+    c.one_off_sessions = normalize_one_off_sessions(&c.one_off_sessions);
+    if c.one_off_sessions.len() > MAX_ONE_OFF_SESSIONS {
+        return invalid(format!(
+            "A block can hold at most {MAX_ONE_OFF_SESSIONS} scheduled sessions (this one has {})",
+            c.one_off_sessions.len()
+        ));
+    }
     c.random_length = c.random_length.clamp(MIN_RANDOM_LENGTH, MAX_RANDOM_LENGTH);
     c.cooldown_minutes = c
         .cooldown_minutes

@@ -222,6 +222,18 @@ fn browser_warnings(bp: &BrowserPolicyStatus) -> Vec<(String, String)> {
                 .to_string(),
         ));
     }
+    if bp.firefox_exceptions_suppressed > 0 {
+        let count = bp.firefox_exceptions_suppressed;
+        let verb = if count == 1 { "was" } else { "were" };
+        warnings.push((
+            "Stricter Firefox rules active".to_string(),
+            format!(
+                "{} {verb} suppressed in Firefox because native Firefox policies cannot express \
+                 allow-parent-minus-child-path rules. The stricter block is enforced.",
+                plural(count, "exception", "exceptions"),
+            ),
+        ));
+    }
     if bp.chromium_blocked_truncated > 0 || bp.chromium_allowed_truncated > 0 {
         warnings.push((
             "Chromium domain limit reached".to_string(),
@@ -252,11 +264,12 @@ fn browser_state_key(bp: &BrowserPolicyStatus, caps: &Capabilities) -> String {
         .map(|b| format!("{}:{}", b.name, browser_state_label(b.state)))
         .collect();
     format!(
-        "cap={}|err={}|skip={}|restart={}|trunc={},{},{},{}|b={}",
+        "cap={}|err={}|skip={}|restart={}|ff_sup={}|trunc={},{},{},{}|b={}",
         caps.browser_policies,
         bp.error.is_some(),
         bp.firefox_skipped_non_admin,
         bp.firefox_restart_required,
+        bp.firefox_exceptions_suppressed,
         bp.chromium_blocked_truncated,
         bp.chromium_allowed_truncated,
         bp.firefox_blocked_truncated,
@@ -327,6 +340,16 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
     } else if has_truncation {
         let summary = "Some domains exceed the 1,000-entry browser policy limit".to_string();
         let spoken = format!("Browser protection warning: {summary}.");
+        (
+            "dialog-warning-symbolic",
+            summary,
+            spoken,
+            gtk::AccessibleAnnouncementPriority::Medium,
+            false,
+        )
+    } else if bp.firefox_exceptions_suppressed > 0 {
+        let summary = "Firefox is enforcing stricter blocks for conflicting exceptions".to_string();
+        let spoken = format!("Browser protection notice: {summary}.");
         (
             "dialog-warning-symbolic",
             summary,
@@ -499,8 +522,11 @@ pub(super) fn format_diagnostics(
             .unwrap_or_else(|| "none".to_string());
         lines.push(format!("Browser policies: detected=[{browsers}]"));
         lines.push(format!(
-            "Browser warnings: firefox_skipped_non_admin={}, firefox_restart_required={}",
-            bp.firefox_skipped_non_admin, bp.firefox_restart_required
+            "Browser warnings: firefox_skipped_non_admin={}, firefox_restart_required={}, \
+             firefox_exceptions_suppressed={}",
+            bp.firefox_skipped_non_admin,
+            bp.firefox_restart_required,
+            bp.firefox_exceptions_suppressed
         ));
         lines.push(format!(
             "Browser truncations: chromium_blocked={}, chromium_allowed={}, \
