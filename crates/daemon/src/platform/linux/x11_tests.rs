@@ -254,3 +254,96 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mock_x11_server_resolves_active_window_pid() {
+    let dir = std::env::temp_dir().join(format!(
+        "deepwork-x11-active-pid-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let sock_path = dir.join("X98");
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    const ROOT: u32 = 0x100;
+    const WIN_ACTIVE: u32 = 0x301;
+    const ATOM_ACTIVE_WINDOW: u32 = 200;
+    const ATOM_NET_WM_PID: u32 = 201;
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut init = [0u8; 12];
+        s.read_exact(&mut init).unwrap();
+        assert_eq!(init[0], b'l');
+
+        // Minimal successful Setup reply with 1 screen whose root is ROOT.
+        let mut setup = vec![0u8; 8 + 32 + 4];
+        setup[0] = 1;
+        let words = ((setup.len() - 8) / 4) as u16;
+        setup[6..8].copy_from_slice(&words.to_le_bytes());
+        setup[8 + 20] = 1; // 1 screen
+        setup[8 + 32..8 + 36].copy_from_slice(&ROOT.to_le_bytes());
+        s.write_all(&setup).unwrap();
+
+        let mut atoms = HashMap::new();
+        atoms.insert("_NET_ACTIVE_WINDOW", ATOM_ACTIVE_WINDOW);
+        atoms.insert("_NET_WM_PID", ATOM_NET_WM_PID);
+
+        loop {
+            let mut head = [0u8; 4];
+            if s.read_exact(&mut head).is_err() {
+                break;
+            }
+            let opcode = head[0];
+            let req_words = u16::from_le_bytes([head[2], head[3]]) as usize;
+            let mut rest = vec![0u8; req_words * 4 - 4];
+            s.read_exact(&mut rest).unwrap();
+            match opcode {
+                OPCODE_INTERN_ATOM => {
+                    let name_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                    let name = std::str::from_utf8(&rest[4..4 + name_len]).unwrap();
+                    let atom = *atoms.get(name).unwrap_or(&0);
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    reply[8..12].copy_from_slice(&atom.to_le_bytes());
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_GET_PROPERTY => {
+                    let win = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                    let prop = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                    let (fmt, val_len, data): (u8, u32, Vec<u8>) = match (win, prop) {
+                        (ROOT, ATOM_ACTIVE_WINDOW) => (32, 1, WIN_ACTIVE.to_le_bytes().to_vec()),
+                        (WIN_ACTIVE, ATOM_NET_WM_PID) => (32, 1, 4242u32.to_le_bytes().to_vec()),
+                        _ => (0, 0, Vec::new()),
+                    };
+                    let padded = pad4(data.len());
+                    let mut reply = vec![0u8; 32 + padded];
+                    reply[0] = 1;
+                    reply[1] = fmt;
+                    reply[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+                    reply[16..20].copy_from_slice(&val_len.to_le_bytes());
+                    reply[32..32 + data.len()].copy_from_slice(&data);
+                    s.write_all(&reply).unwrap();
+                }
+                other => panic!("unexpected X11 opcode {other}"),
+            }
+        }
+    });
+
+    let mut conn = X11Connection::connect(&sock_path, None).unwrap();
+    assert_eq!(conn.active_window_pid().unwrap(), Some(4242));
+    drop(conn);
+    server.join().unwrap();
+
+    // When no X11 targets exist (e.g. Wayland / headless), X11WindowGuard
+    // reports unavailable and falls back cleanly with None.
+    let mut guard = X11WindowGuard {
+        uid_min: u32::MAX,
+        own_pid: std::process::id(),
+        cached_targets: Some((Instant::now(), Vec::new())),
+    };
+    assert_eq!(guard.foreground_pids(), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

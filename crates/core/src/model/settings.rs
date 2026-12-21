@@ -20,9 +20,14 @@ pub const MAX_FREEZE_SCHEDULE_WINDOW_MINUTES: u32 = 12 * 60;
 pub const MIN_FREEZE_SCHEDULE_GAP_MINUTES: u32 = 30;
 /// Maximum number of global motivational quotes.
 pub const MAX_BLOCK_QUOTES: usize = 50;
+/// Default OS inactivity timeout (in minutes) before focus stats and usage
+/// metering pause.
+pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u32 = 3;
+/// Maximum configurable OS inactivity timeout in minutes (4 hours).
+pub const MAX_IDLE_TIMEOUT_MINUTES: u32 = 240;
 
 /// Global switches that make website blocking harder to get around, plus
-/// notification, block-page, and recurring freeze preferences.
+/// notification, block-page, activity gating, and recurring freeze preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -51,6 +56,12 @@ pub struct Settings {
     /// Global default HTTP/HTTPS redirect URL for blocked plain HTTP requests.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub redirect_url: String,
+    /// Minutes of OS inactivity before focus stats and usage metering pause
+    /// (`0` disables idle pause; screen-lock still pauses accounting).
+    pub idle_timeout_minutes: u32,
+    /// Whether daily app usage limits only meter processes matching the active
+    /// foreground window when supported by the desktop session.
+    pub foreground_app_metering: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +75,8 @@ impl Default for Settings {
             block_message: String::new(),
             block_quotes: Vec::new(),
             redirect_url: String::new(),
+            idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
+            foreground_app_metering: true,
         }
     }
 }
@@ -209,6 +222,16 @@ pub fn validate_freeze_schedule(ranges: &[[u32; 2]]) -> Result<Vec<[u32; 2]>, Va
     Ok(normalized)
 }
 
+/// Validate OS inactivity timeout in minutes (`0` disables idle pause; max [`MAX_IDLE_TIMEOUT_MINUTES`]).
+pub fn validate_idle_timeout_minutes(minutes: u32) -> Result<u32, ValidationError> {
+    if minutes > MAX_IDLE_TIMEOUT_MINUTES {
+        return invalid(format!(
+            "Idle timeout must be between 0 and {MAX_IDLE_TIMEOUT_MINUTES} minutes"
+        ));
+    }
+    Ok(minutes)
+}
+
 /// Validate and normalize [`Settings`] coming from a client.
 pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationError> {
     settings.warning_minutes = validate_warning_minutes(&settings.warning_minutes)?;
@@ -216,6 +239,7 @@ pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationE
     settings.block_message = validate_block_message(&settings.block_message)?;
     settings.block_quotes = validate_block_quotes(&settings.block_quotes)?;
     settings.redirect_url = validate_redirect_url(&settings.redirect_url)?;
+    settings.idle_timeout_minutes = validate_idle_timeout_minutes(settings.idle_timeout_minutes)?;
     Ok(settings)
 }
 

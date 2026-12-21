@@ -133,3 +133,47 @@ fn freeze_schedule_weakening_rules() {
     };
     assert!(freeze_schedule_weakening(&old_off, &cleared).is_empty());
 }
+
+#[test]
+fn idle_timeout_and_foreground_metering_defaults_serde_and_validation() {
+    let defaults = Settings::default();
+    assert_eq!(defaults.idle_timeout_minutes, DEFAULT_IDLE_TIMEOUT_MINUTES);
+    assert_eq!(defaults.idle_timeout_minutes, 3);
+    assert!(defaults.foreground_app_metering);
+
+    // Backward compatibility: legacy JSON without new fields preserves defaults.
+    let legacy: Settings = serde_json::from_str(r#"{"block_doh":true}"#).unwrap();
+    assert_eq!(legacy.idle_timeout_minutes, 3);
+    assert!(legacy.foreground_app_metering);
+
+    // Explicit 0 disables idle pause; max is accepted; above max is rejected.
+    assert!(
+        validate_settings(Settings {
+            idle_timeout_minutes: 0,
+            ..Settings::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_settings(Settings {
+            idle_timeout_minutes: MAX_IDLE_TIMEOUT_MINUTES,
+            ..Settings::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_settings(Settings {
+            idle_timeout_minutes: MAX_IDLE_TIMEOUT_MINUTES + 1,
+            ..Settings::default()
+        })
+        .is_err()
+    );
+
+    // Changing activity gating settings is never treated as weakening.
+    let changed = Settings {
+        idle_timeout_minutes: 0,
+        foreground_app_metering: false,
+        ..defaults.clone()
+    };
+    assert!(settings_weakening(&defaults, &changed).is_empty());
+}
