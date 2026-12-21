@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
+    AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_SECONDS, ExitCooldown,
     ExitCooldownAction, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS,
     MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS, STRICT_UNDO_GRACE, Settings, WebsiteMode,
     current_zone, minute_of_week_in, normalize_one_off_sessions, schedule_window_in,
@@ -413,16 +413,16 @@ impl Daemon {
         if b.config.lock != LockKind::None || (!b.in_window(now) && !metering_protected) {
             return Ok(());
         }
-        let until = b.rt.exit_cooldowns.get(&action).copied().unwrap_or(0.0);
-        if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+        let entry = b.rt.exit_cooldowns.get(&action).copied();
+        if entry.is_some_and(|cd| cd.is_ready(now)) {
             b.rt.exit_cooldowns.remove(&action);
             self.runtime_dirty = true;
             return Ok(());
         }
         let name = b.config.name.clone();
-        if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
+        let Some(active) = entry.filter(|cd| cd.is_valid(now)) else {
             b.rt.exit_cooldowns
-                .insert(action, now + EXIT_COOLDOWN_SECONDS);
+                .insert(action, ExitCooldown::new(now + EXIT_COOLDOWN_SECONDS));
             self.runtime_dirty = true;
             return Err(RequestError::new(
                 ErrorCode::Cooldown,
@@ -432,8 +432,8 @@ impl Daemon {
                     seconds_text(EXIT_COOLDOWN_SECONDS)
                 ),
             ));
-        }
-        let remaining = until - now;
+        };
+        let remaining = active.until - now;
         Err(RequestError::new(
             ErrorCode::Cooldown,
             format!(
@@ -451,15 +451,20 @@ impl Daemon {
     }
 
     pub(super) fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
         let b = self.block_mut(id)?;
         let name = b.config.name.clone();
+        let mut cap_reached = false;
         if b.config.lock == LockKind::None && (b.in_window(now) || b.usage_metering_protected(now))
         {
             let mut extended = false;
-            for until in b.rt.exit_cooldowns.values_mut() {
-                if *until > 0.0 && now >= *until && now <= *until + EXIT_COOLDOWN_GRACE {
-                    *until = now;
+            for cd in b.rt.exit_cooldowns.values_mut() {
+                if cd.can_extend(now) {
+                    cd.until = now;
+                    cd.extensions += 1;
                     extended = true;
+                } else if cd.is_ready(now) {
+                    cap_reached = true;
                 }
             }
             if extended {
@@ -467,10 +472,16 @@ impl Daemon {
                 return Ok(());
             }
         }
+        if cap_reached {
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!("Exit window for “{name}” can't be extended any further."),
+            ));
+        }
         if let Some(until) =
             b.rt.exit_cooldowns
                 .values()
-                .copied()
+                .map(|cd| cd.until)
                 .filter(|&until| until > now)
                 .max_by(|a, b| a.total_cmp(b))
         {
@@ -484,8 +495,7 @@ impl Daemon {
             ));
         }
         let before = b.rt.exit_cooldowns.len();
-        b.rt.exit_cooldowns
-            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        b.rt.exit_cooldowns.retain(|_, cd| cd.is_valid(now));
         if b.rt.exit_cooldowns.len() != before {
             self.runtime_dirty = true;
         }
@@ -1036,6 +1046,9 @@ impl Daemon {
             return Err("Freeze for between 1 minute and 12 hours".into());
         }
         self.p.frozen_until = self.p.frozen_until.max(now + minutes as f64 * 60.0);
+        for b in &mut self.p.blocks {
+            b.rt.exit_cooldowns.clear();
+        }
         self.runtime_dirty = true;
         self.plan_dirty = true;
         self.push_event(
