@@ -359,6 +359,17 @@ fn allow_only_subtitle(caps: &Capabilities) -> String {
     }
 }
 
+pub(super) fn update_exceptions_visibility(ed: &Editor) {
+    let visible = ed.draft.borrow().should_show_exceptions();
+    ed.exceptions_group.set_visible(visible);
+    if !visible {
+        if !ed.add_exception.text().is_empty() {
+            ed.add_exception.set_text("");
+        }
+        ed.exception_error.clear();
+    }
+}
+
 fn render_sites(ed: &Rc<Editor>) {
     let query = ed.sites_search.text().to_string();
     let limit = ed.sites_limit.get().max(PAGE_SIZE);
@@ -433,7 +444,7 @@ fn render_sites(ed: &Rc<Editor>) {
     }
     ed.sites_group
         .set_title(&format_group_title(title, matched, total, filtering));
-    ed.exceptions_group.set_visible(mode == WebsiteMode::Block);
+    update_exceptions_visibility(ed);
     let trimmed_query = query.trim().to_string();
     rebuild_listbox(
         &ed.sites,
@@ -564,6 +575,7 @@ fn render_exceptions(ed: &Rc<Editor>) {
         total,
         filtering,
     ));
+    update_exceptions_visibility(ed);
     let trimmed_query = query.trim().to_string();
     rebuild_listbox(
         &ed.exceptions,
@@ -886,9 +898,13 @@ fn import_sites(ed: &Rc<Editor>) {
 }
 
 pub(super) fn render_apps(ed: &Rc<Editor>) {
-    let (list, mode) = {
+    let (list, mode, can_add) = {
         let draft = ed.draft.borrow();
-        (draft.config.apps.clone(), draft.config.app_mode)
+        (
+            draft.config.apps.clone(),
+            draft.config.app_mode,
+            draft.can_add_apps(),
+        )
     };
     let caps = ed.ctx.store.capabilities();
     let (title, description, add) = match mode {
@@ -930,9 +946,8 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
         ed.apps_group.set_description(Some(&description));
     }
     ed.add_app.set_title(add);
-    ed.add_app.set_sensitive(ed.draft.borrow().can_add_apps());
-    ed.choose_app
-        .set_sensitive(ed.draft.borrow().can_add_apps());
+    ed.add_app.set_sensitive(can_add);
+    ed.choose_app.set_sensitive(can_add);
     ed.apps_group.set_title(&if list.is_empty() {
         title.to_string()
     } else {
@@ -997,7 +1012,7 @@ pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
 }
 
 pub(super) fn commit_pending_exception(ed: &Rc<Editor>) -> bool {
-    if ed.draft.borrow().config.website_mode != WebsiteMode::Block {
+    if !ed.draft.borrow().should_show_exceptions() {
         return true;
     }
     let text = ed.add_exception.text().to_string();
@@ -1040,7 +1055,8 @@ pub(super) fn commit_pending_app(ed: &Rc<Editor>) -> bool {
             text
         }
     };
-    match ed.draft.borrow_mut().add_apps(&[text]) {
+    let res = ed.draft.borrow_mut().add_apps(&[text]);
+    match res {
         Ok(()) => {
             ed.add_app.set_text("");
             ed.app_error.clear();
@@ -1074,7 +1090,11 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
             } else {
                 WebsiteMode::Block
             };
-            if ed.draft.borrow_mut().set_website_mode(mode) {
+            let mut pending = ed.add_site.text().to_string();
+            let changed = ed.draft.borrow_mut().set_website_mode(mode, &mut pending);
+            if changed {
+                ed.add_site.set_text(&pending);
+                ed.site_error.clear();
                 ed.sites_limit.set(PAGE_SIZE);
                 render_sites(&ed);
             }
@@ -1179,7 +1199,11 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             } else {
                 AppMode::Block
             };
-            if ed.draft.borrow_mut().set_app_mode(mode) {
+            let mut pending = ed.add_app.text().to_string();
+            let changed = ed.draft.borrow_mut().set_app_mode(mode, &mut pending);
+            if changed {
+                ed.add_app.set_text(&pending);
+                ed.app_error.clear();
                 render_apps(&ed);
             }
         });
@@ -1342,7 +1366,8 @@ pub(super) fn commit_pending_window_title(ed: &Rc<Editor>) -> bool {
     if text.is_empty() {
         return true;
     }
-    match ed.draft.borrow_mut().add_window_title(&text) {
+    let res = ed.draft.borrow_mut().add_window_title(&text);
+    match res {
         Ok(()) => {
             ed.add_window_title.set_text("");
             ed.window_title_error.clear();
