@@ -96,7 +96,7 @@ impl Daemon {
             now,
             real_now,
             skew,
-            real_now_mow: (skew > 0.0).then(|| minute_of_week(real_now)),
+            real_now_mow: minute_of_week(real_now),
             old_key: today_key(real_now),
             new_key: today_key(now),
         };
@@ -107,11 +107,10 @@ impl Daemon {
                 config_changed = true;
             }
         }
-        let active_scheduled_freeze_rem = jump.real_now_mow.and_then(|mow| {
-            self.scheduled_freeze_window_at(real_now, mow)
-                .map(|(_, end)| end - real_now)
-                .filter(|&rem| rem > 0.0)
-        });
+        let active_scheduled_freeze_rem = self
+            .scheduled_freeze_window_at(real_now, jump.real_now_mow)
+            .map(|(_, end)| end - real_now)
+            .filter(|&rem| rem > 0.0);
         self.shift_daemon_timers_for_clock_jump(real_now, skew);
         if let Some(remaining) = active_scheduled_freeze_rem {
             self.p.frozen_until = self.p.frozen_until.max(now + remaining);
@@ -289,7 +288,7 @@ struct ClockJump {
     now: f64,
     real_now: f64,
     skew: f64,
-    real_now_mow: Option<f64>,
+    real_now_mow: f64,
     old_key: String,
     new_key: String,
 }
@@ -304,13 +303,13 @@ fn shift_block_for_clock_jump(
             *t += jump.skew;
         }
     };
-    // Schedules follow the wall clock, so a jump forward could
-    // skip the rest of a scheduled window. Keep it running for
+    // Schedules follow the wall clock, so a jump in either direction could
+    // move wall time out of an active scheduled window. Keep it running for
     // the time it had left by turning it into a session.
-    let window = jump.real_now_mow.and_then(|mow| match compiled {
-        Some(compiled) => b.sched_window_at(jump.real_now, compiled, mow),
+    let window = match compiled {
+        Some(compiled) => b.sched_window_at(jump.real_now, compiled, jump.real_now_mow),
         None => b.sched_window(jump.real_now),
-    });
+    };
     shift(&mut b.rt.session_until);
     shift(&mut b.rt.session_start);
     shift(&mut b.rt.skip_until);

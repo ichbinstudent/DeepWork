@@ -66,6 +66,11 @@ pub enum Action {
     Unlock(String),
     Break(String),
     EndBreak(String),
+    Freeze(u32),
+    SkipNextFreeze,
+    PauseSchedule(String),
+    SkipNextSchedule(String),
+    ResumeSchedule(String),
     ToggleTimer,
     Quit,
 }
