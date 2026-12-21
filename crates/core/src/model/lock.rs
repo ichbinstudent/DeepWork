@@ -103,6 +103,13 @@ pub const EXIT_COOLDOWN_SECONDS: f64 = 30.0;
 /// How long a completed exit cooldown stays ready before a fresh cooldown is
 /// required.
 pub const EXIT_COOLDOWN_GRACE: f64 = 60.0;
+/// Maximum number of times a ready exit cooldown window may be extended before
+/// a fresh cooldown is required (preserves WCAG 2.2 Timing Adjustable).
+pub const EXIT_COOLDOWN_MAX_EXTENSIONS: u32 = 10;
+/// Maximum total armed lifetime (seconds) of a ready exit cooldown from its
+/// initial ready timestamp.
+pub const EXIT_COOLDOWN_MAX_LIFETIME: f64 =
+    (EXIT_COOLDOWN_MAX_EXTENSIONS as f64 + 1.0) * EXIT_COOLDOWN_GRACE;
 
 pub const MIN_RANDOM_LENGTH: u32 = 24;
 pub const MAX_RANDOM_LENGTH: u32 = 500;

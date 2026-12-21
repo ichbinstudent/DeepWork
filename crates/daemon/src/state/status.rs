@@ -1,6 +1,6 @@
 use deepwork_core::model::{
-    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, PomodoroDetail,
-    Settings, TimeZone, current_zone, minute_of_week_in,
+    Block, BlockConfig, ExitCooldownAction, LockKind, PomodoroDetail, Settings, TimeZone,
+    current_zone, minute_of_week_in,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -159,9 +159,9 @@ fn active_exit_cooldown_for_window(
     }
     b.rt.exit_cooldowns
         .iter()
-        .filter(|&(_, &until)| until > 0.0 && now <= until + EXIT_COOLDOWN_GRACE)
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(&action, &until)| (action, until))
+        .filter(|&(_, cd)| cd.is_valid(now))
+        .max_by(|a, b| a.1.until.total_cmp(&b.1.until))
+        .map(|(&action, cd)| (action, cd.until))
 }
 
 fn is_zero_f64(v: &f64) -> bool {
