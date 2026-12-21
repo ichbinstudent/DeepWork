@@ -184,6 +184,7 @@ fn settings_follow_the_lock_type() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 30,
+            pomodoro: None,
         },
         T,
     );
@@ -220,6 +221,7 @@ fn settings_follow_the_lock_type() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 30,
+            pomodoro: None,
         },
         T,
     );
@@ -267,7 +269,14 @@ fn settings_follow_the_lock_type() {
         None,
     );
     set(&mut d, &on, T);
-    d.handle(Request::StartBlock { id, minutes: 30 }, T);
+    d.handle(
+        Request::StartBlock {
+            id,
+            minutes: 30,
+            pomodoro: None,
+        },
+        T,
+    );
     assert!(!set(&mut d, &off, T + 60.0));
     d.tick(T + 1801.0, 1.0, 1.0);
     assert!(set(&mut d, &off, T + 1801.0));
@@ -307,7 +316,17 @@ fn locked_schedule_can_only_change_when_off() {
 #[test]
 fn empty_block_cannot_start() {
     let (mut d, id) = daemon_with(BlockConfig::default(), None);
-    assert!(!d.handle(Request::StartBlock { id, minutes: 30 }, T).ok);
+    assert!(
+        !d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 30,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
 }
 
 #[test]
@@ -428,7 +447,15 @@ fn allow_only_blocks() {
     };
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(
-        d.handle(Request::StartBlock { id, minutes: 10 }, T).ok,
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 10,
+                pomodoro: None
+            },
+            T
+        )
+        .ok,
         "allowing some apps is enough to start"
     );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
@@ -460,7 +487,8 @@ fn allow_only_blocks() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 10
+                minutes: 10,
+                pomodoro: None,
             },
             T
         )
@@ -716,6 +744,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -838,6 +867,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
             Request::StartBlock {
                 id: extra_id.clone(),
                 minutes: 5,
+                pomodoro: None,
             },
             now + 1.0,
         )
@@ -872,7 +902,8 @@ fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -929,7 +960,8 @@ fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             t2
         )
@@ -961,7 +993,8 @@ fn extend_exit_extends_ready_window_repeatedly_and_rejects_early_or_expired() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 120
+                minutes: 120,
+                pomodoro: None,
             },
             T
         )
@@ -1048,7 +1081,8 @@ fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_br
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -1154,6 +1188,7 @@ fn unlocked_active_weakening_update_requires_cooldown_and_respects_grace_window(
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1251,6 +1286,7 @@ fn per_action_exit_cooldowns_are_isolated() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1356,6 +1392,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1385,6 +1422,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T + 100.0,
         )
@@ -1408,6 +1446,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             after + 10.0,
         )
@@ -1423,6 +1462,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: hc_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T + 500.0,
         )
@@ -1441,6 +1481,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: hc_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T + 600.0,
         )
@@ -1485,6 +1526,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             start_at,
         )
@@ -1532,6 +1574,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: strict2_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             start_at,
         )
@@ -1578,6 +1621,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: hc_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             start_at,
         )
@@ -1613,6 +1657,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: skipped_sched_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1649,6 +1694,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: usage_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1751,6 +1797,7 @@ fn weakening_active_unlocked_block_requires_exit_cooldown() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1912,6 +1959,7 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T + 1.0
         )
@@ -1981,6 +2029,7 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
             Request::StartBlock {
                 id: id2.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -2256,6 +2305,7 @@ fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
         Request::StartBlock {
             id: id_open.clone(),
             minutes: 15,
+            pomodoro: None,
         },
         ready + 1.0,
     );
@@ -2306,7 +2356,8 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 10
+                minutes: 10,
+                pomodoro: None,
             },
             T
         )
@@ -2389,6 +2440,441 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
 }
 
 #[test]
+fn commitment_horizon_locks_strict_and_hardcore_inside_boundary_without_early_enforcement() {
+    let start = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start) as u32;
+    let end = start + 3600.0;
+    let outside = start - 301.0;
+    let boundary = start - 300.0;
+    let inside = start - 60.0;
+
+    for lock in [LockKind::Strict, LockKind::Hardcore] {
+        let (mut d, id) = daemon_with(
+            BlockConfig {
+                name: "Deep".into(),
+                websites: vec!["reddit.com".into()],
+                schedule: vec![[mow, mow + 60]],
+                schedule_enabled: true,
+                lock,
+                protect_until: 0.0,
+                ..Default::default()
+            },
+            None,
+        );
+
+        // Just outside the 5-minute horizon: not committed, skip & pause succeed.
+        let st_out = d.status(outside);
+        assert!(!st_out.blocks[0].commitment_locked);
+        assert!(!st_out.blocks[0].settings_locked);
+        assert!(!st_out.blocks[0].locked);
+        assert!(
+            d.handle(Request::SkipNextSchedule { id: id.clone() }, outside)
+                .ok
+        );
+        assert!(
+            d.handle(Request::ResumeSchedule { id: id.clone() }, outside)
+                .ok
+        );
+        assert!(
+            d.handle(
+                Request::PauseSchedule {
+                    id: id.clone(),
+                    until: end,
+                },
+                outside,
+            )
+            .ok
+        );
+        assert!(
+            d.handle(Request::ResumeSchedule { id: id.clone() }, outside)
+                .ok
+        );
+
+        // Exactly at the 5-minute horizon boundary: committed and locked, but not active/enforcing.
+        let plan = d.tick(boundary, 1.0, 1.0);
+        let st_in = d.status(boundary);
+        assert!(st_in.blocks[0].commitment_locked);
+        assert!(st_in.blocks[0].settings_locked);
+        assert!(st_in.blocks[0].locked);
+        assert!(!st_in.blocks[0].active);
+        assert!(!st_in.blocks[0].enforcing);
+        assert!(!st_in.blocks[0].session_locked);
+        assert!(!st_in.blocks[0].protected);
+
+        // Constraint 3: Hardcore admin revocation and blocking do not trigger before the window starts.
+        assert_eq!(plan.hardcore_until, 0.0);
+        assert!(!plan.block_tunnels);
+        assert!(plan.domains.is_empty());
+
+        // Advance warning at 5 minutes fires only once commitment_locked is already true.
+        assert_eq!(warning_events(&d).len(), 1);
+
+        // pause_schedule, skip_next_schedule, delete, and schedule-weakening update all return Locked.
+        assert_eq!(
+            d.handle(
+                Request::PauseSchedule {
+                    id: id.clone(),
+                    until: end,
+                },
+                boundary,
+            )
+            .error_code,
+            Some(ErrorCode::Locked)
+        );
+        assert_eq!(
+            d.handle(Request::SkipNextSchedule { id: id.clone() }, inside)
+                .error_code,
+            Some(ErrorCode::Locked)
+        );
+        assert_eq!(
+            d.handle(Request::DeleteBlock { id: id.clone() }, inside)
+                .error_code,
+            Some(ErrorCode::Locked)
+        );
+        let mut weaker = (*d.p.blocks[0].config).clone();
+        weaker.schedule_enabled = false;
+        assert_eq!(
+            d.handle(
+                Request::UpdateBlock {
+                    id: id.clone(),
+                    config: weaker,
+                    password: None,
+                },
+                inside,
+            )
+            .error_code,
+            Some(ErrorCode::Locked)
+        );
+
+        // Strengthening update (adding a website) is still permitted.
+        let mut stronger = (*d.p.blocks[0].config).clone();
+        stronger.websites.push("news.ycombinator.com".into());
+        assert!(
+            d.handle(
+                Request::UpdateBlock {
+                    id: id.clone(),
+                    config: stronger,
+                    password: None,
+                },
+                inside,
+            )
+            .ok
+        );
+
+        // Strict/Hardcore cannot unlock during the commitment horizon.
+        assert_eq!(
+            d.handle(
+                Request::UnlockChallenge {
+                    id: id.clone(),
+                    scope: UnlockScope::Settings,
+                },
+                inside,
+            )
+            .error_code,
+            Some(ErrorCode::Locked)
+        );
+    }
+}
+
+#[test]
+fn commitment_horizon_unlockable_locks_require_settings_unlock_flow() {
+    let start = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start) as u32;
+    let end = start + 3600.0;
+    let inside = start - 180.0;
+
+    // 1. Random lock: refused directly, succeeds after UnlockScope::Settings challenge.
+    let (mut d_rand, id_rand) = daemon_with(
+        BlockConfig {
+            name: "RandSched".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Random,
+            random_length: 24,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(
+        d_rand
+            .handle(
+                Request::SkipNextSchedule {
+                    id: id_rand.clone(),
+                },
+                inside,
+            )
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+    let ch = d_rand.handle(
+        Request::UnlockChallenge {
+            id: id_rand.clone(),
+            scope: UnlockScope::Settings,
+        },
+        inside,
+    );
+    assert!(ch.ok, "{:?}", ch.error);
+    let text = ch.data.as_str().unwrap().to_string();
+    let typed_at = inside + min_typing_seconds(text.chars().count()) + 1.0;
+    let unlocked = d_rand.handle(
+        Request::Unlock {
+            id: id_rand.clone(),
+            response: text,
+            scope: UnlockScope::Settings,
+        },
+        typed_at,
+    );
+    assert!(unlocked.ok, "{:?}", unlocked.error);
+    assert!(!d_rand.status(typed_at).blocks[0].commitment_locked);
+    assert!(
+        d_rand
+            .handle(
+                Request::SkipNextSchedule {
+                    id: id_rand.clone(),
+                },
+                typed_at,
+            )
+            .ok
+    );
+
+    // 2. Password lock: refused directly, succeeds after UnlockScope::Settings password unlock.
+    let (pw, _) = test_password();
+    let (mut d_pw, id_pw) = daemon_with(
+        BlockConfig {
+            name: "PwSched".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Password,
+            ..Default::default()
+        },
+        Some(&pw),
+    );
+    assert_eq!(
+        d_pw.handle(
+            Request::PauseSchedule {
+                id: id_pw.clone(),
+                until: end,
+            },
+            inside,
+        )
+        .error_code,
+        Some(ErrorCode::Locked)
+    );
+    let step = d_pw.begin_unlock(&id_pw, &pw, UnlockScope::Settings, inside);
+    let hash = match step {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+    let done = d_pw.finish_password_unlock(&id_pw, &hash, true, UnlockScope::Settings, inside);
+    assert!(done.ok, "{:?}", done.error);
+    assert!(
+        d_pw.handle(
+            Request::PauseSchedule {
+                id: id_pw.clone(),
+                until: end,
+            },
+            inside,
+        )
+        .ok
+    );
+
+    // 3. Cooldown lock: refused directly, survives tick while counting down, succeeds after confirm.
+    let (mut d_cd, id_cd) = daemon_with(
+        BlockConfig {
+            name: "CdSched".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..Default::default()
+        },
+        None,
+    );
+    d_cd.p.settings.warning_minutes = vec![15, 5];
+    let cd_start = start - 600.0;
+    assert_eq!(
+        d_cd.handle(Request::SkipNextSchedule { id: id_cd.clone() }, cd_start,)
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+    let req = d_cd.handle(
+        Request::RequestCooldownUnlock { id: id_cd.clone() },
+        cd_start,
+    );
+    assert!(req.ok, "{:?}", req.error);
+    let unlock_at = req.data.as_f64().unwrap();
+    // Tick mid-countdown: cooldown_unlock_at must not be cleared while commitment_locked is active.
+    d_cd.tick(cd_start + 60.0, 60.0, 60.0);
+    assert_eq!(d_cd.p.blocks[0].rt.cooldown_unlock_at, unlock_at);
+    // Confirm once countdown finishes (still inside commitment horizon, before window starts).
+    let confirm_at = unlock_at + 1.0;
+    let res = d_cd.handle(
+        Request::Unlock {
+            id: id_cd.clone(),
+            response: String::new(),
+            scope: UnlockScope::Settings,
+        },
+        confirm_at,
+    );
+    assert!(res.ok, "{:?}", res.error);
+    assert!(
+        d_cd.handle(Request::SkipNextSchedule { id: id_cd.clone() }, confirm_at)
+            .ok
+    );
+
+    // 4. Restart lock: refused directly and refuses challenge.
+    let (mut d_rst, id_rst) = daemon_with(
+        BlockConfig {
+            name: "RstSched".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Restart,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(
+        d_rst
+            .handle(Request::SkipNextSchedule { id: id_rst.clone() }, inside,)
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+    assert_eq!(
+        d_rst
+            .handle(
+                Request::UnlockChallenge {
+                    id: id_rst.clone(),
+                    scope: UnlockScope::Settings,
+                },
+                inside,
+            )
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+}
+
+#[test]
+fn commitment_horizon_respects_custom_warning_minutes_floor_none_lock_and_timezones() {
+    let start = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start) as u32;
+
+    // 1. Custom warning_minutes [15, 5] expands horizon to 15 minutes.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "CustomWarn".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.settings.warning_minutes = vec![15, 5];
+    assert!(!d.status(start - 901.0).blocks[0].commitment_locked);
+    assert!(d.status(start - 900.0).blocks[0].commitment_locked);
+    d.tick(start - 900.0, 1.0, 1.0);
+    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(
+        d.handle(Request::SkipNextSchedule { id: id.clone() }, start - 900.0)
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+
+    // 2. Empty or short warning_minutes still enforces the 5-minute floor.
+    for warnings in [vec![], vec![2]] {
+        d.p.settings.warning_minutes = warnings;
+        assert!(!d.status(start - 301.0).blocks[0].commitment_locked);
+        assert!(d.status(start - 300.0).blocks[0].commitment_locked);
+    }
+
+    // 3. LockKind::None is completely unaffected by the commitment horizon.
+    let (mut d_none, id_none) = daemon_with(
+        BlockConfig {
+            name: "Unlocked".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(!d_none.status(start - 60.0).blocks[0].commitment_locked);
+    assert!(
+        d_none
+            .handle(
+                Request::SkipNextSchedule {
+                    id: id_none.clone(),
+                },
+                start - 60.0,
+            )
+            .ok
+    );
+
+    // 4. Non-UTC fixed timezone offset (+05:30) and DST-observing IANA timezone.
+    let tz_plus530 = fixed_zone(5 * 3600 + 1800);
+    let mow_530 = minute_of_week_in(start, &tz_plus530) as u32;
+    let (mut d_tz, id_tz) = daemon_with(
+        BlockConfig {
+            name: "TzBlock".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow_530, mow_530 + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    d_tz.zone = Some(tz_plus530);
+    assert!(!d_tz.status(start - 301.0).blocks[0].commitment_locked);
+    assert!(d_tz.status(start - 300.0).blocks[0].commitment_locked);
+    let r_tz: deepwork_core::protocol::Response =
+        serde_json::from_slice(&d_tz.handle_prehashed_to_wire_synced(
+            Request::SkipNextSchedule { id: id_tz.clone() },
+            None,
+            start - 300.0,
+        ))
+        .unwrap();
+    assert_eq!(r_tz.error_code, Some(ErrorCode::Locked));
+
+    if let Ok(ny) = TimeZone::get("America/New_York") {
+        // 2026-03-08 04:00 EDT (post US spring-forward DST transition, UTC-4 instead of EST UTC-5)
+        // UTC timestamp: 2026-03-08T08:00:00Z = 1_772_956_800.0
+        let dst_start = 1_772_956_800.0;
+        let dst_mow = minute_of_week_in(dst_start, &ny) as u32;
+        let (mut d_dst, id_dst) = daemon_with(
+            BlockConfig {
+                name: "DstBlock".into(),
+                websites: vec!["reddit.com".into()],
+                schedule: vec![[dst_mow, dst_mow + 60]],
+                schedule_enabled: true,
+                lock: LockKind::Strict,
+                ..Default::default()
+            },
+            None,
+        );
+        d_dst.zone = Some(ny);
+        // 03:54:59 EDT (301s before 04:00 EDT) -> outside horizon
+        assert!(!d_dst.status(dst_start - 301.0).blocks[0].commitment_locked);
+        // 03:55:00 EDT (300s before 04:00 EDT) -> inside horizon
+        assert!(d_dst.status(dst_start - 300.0).blocks[0].commitment_locked);
+        let r_dst: deepwork_core::protocol::Response =
+            serde_json::from_slice(&d_dst.handle_prehashed_to_wire_synced(
+                Request::SkipNextSchedule { id: id_dst.clone() },
+                None,
+                dst_start - 300.0,
+            ))
+            .unwrap();
+        assert_eq!(r_dst.error_code, Some(ErrorCode::Locked));
+    }
+}
+
+#[test]
 fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
     use deepwork_core::model::{
         EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
@@ -2406,6 +2892,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -2449,6 +2936,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             t2,
         )
@@ -2515,6 +3003,7 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
             Request::StartBlock {
                 id: b1.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -2525,6 +3014,7 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
             Request::StartBlock {
                 id: b2.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )

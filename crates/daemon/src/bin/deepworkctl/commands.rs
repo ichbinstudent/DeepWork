@@ -76,7 +76,7 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
             return Err(CliExit::raw(1, "Cancelled."));
         }
     }
-    client.start_block(&b.id, m).map_err(CliExit::fail)?;
+    client.start_block(&b.id, m, None).map_err(CliExit::fail)?;
     let after_status = client.status().map_err(CliExit::fail)?;
     let after = after_status.blocks.iter().find(|x| x.id == b.id);
     let t = if after_status.now > 0.0 {
@@ -190,6 +190,13 @@ pub(crate) fn cmd_pause_schedule(client: &Client, rest: &[&str]) -> Result<(), C
             );
             return Err(CliExit::silent(1));
         }
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Locked),
+            message,
+        }) => {
+            report_schedule_locked(b, key, &message);
+            return Err(CliExit::silent(1));
+        }
         Err(e) => return Err(CliExit::fail(e)),
     }
     println!(
@@ -210,6 +217,13 @@ pub(crate) fn cmd_skip_next(client: &Client, key: &str) -> Result<(), CliExit> {
             message,
         }) => {
             report_cooldown(client, &b.id, key, "skip-next", &message);
+            return Err(CliExit::silent(1));
+        }
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Locked),
+            message,
+        }) => {
+            report_schedule_locked(b, key, &message);
             return Err(CliExit::silent(1));
         }
         Err(e) => return Err(CliExit::fail(e)),
@@ -669,6 +683,16 @@ pub(crate) fn handle_cooldown_result(
             Err(CliExit::silent(1))
         }
         Err(e) => Err(CliExit::fail(e)),
+    }
+}
+
+fn report_schedule_locked(b: &BlockStatus, key: &str, message: &str) {
+    eprintln!("deepworkctl: {message}");
+    if matches!(
+        b.config.lock,
+        LockKind::Random | LockKind::Password | LockKind::Cooldown
+    ) {
+        eprintln!("Run `deepworkctl unlock {key} settings` first, then try again.");
     }
 }
 

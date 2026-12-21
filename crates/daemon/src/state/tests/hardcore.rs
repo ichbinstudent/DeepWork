@@ -22,6 +22,7 @@ fn hardcore_blocks() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes,
+                pomodoro: None,
             },
             now,
         )
@@ -128,6 +129,7 @@ fn hardcore_blocks_together_stop_after_7_days() {
             Request::StartBlock {
                 id: ids[i].clone(),
                 minutes,
+                pomodoro: None,
             },
             now,
         )
@@ -239,7 +241,8 @@ fn long_sessions_cant_become_hardcore() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30 * 24 * 60
+                minutes: 30 * 24 * 60,
+                pomodoro: None,
             },
             T
         )
@@ -263,7 +266,8 @@ fn long_sessions_cant_become_hardcore() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 120
+                minutes: 120,
+                pomodoro: None,
             },
             T + 180.0
         )
@@ -339,6 +343,7 @@ fn hardcore_break_keeps_tunnel_blocking_while_unblocking_sites_and_apps() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )

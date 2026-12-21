@@ -82,16 +82,55 @@ impl Daemon {
 
     pub(super) fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
         self.check_not_frozen(now)?;
-        let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if !b.locked_for(scope, now, &boot) {
+        let (
+            locked_for_scope,
+            lock,
+            random_len,
+            protected_only,
+            metering_only,
+            commitment_start,
+            until,
+        ) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            let zone = self.effective_zone();
+            let mow = deepwork_core::model::minute_of_week_in(now, &zone);
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            let commitment_start =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
+            let locked_for_scope = match scope {
+                UnlockScope::Session => {
+                    b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+                }
+                UnlockScope::Settings => {
+                    b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+                        || commitment_start.is_some()
+                }
+            };
+            let protected_only = scope == UnlockScope::Settings
+                && !in_window
+                && b.protection_active(now, &self.boot_id);
+            let metering_only =
+                scope == UnlockScope::Settings && !in_window && b.usage_metering_protected(now);
+            (
+                locked_for_scope,
+                b.config.lock,
+                b.config.random_length.max(1) as usize,
+                protected_only,
+                metering_only,
+                commitment_start,
+                deepwork_core::format_time(b.config.protect_until),
+            )
+        };
+        if !locked_for_scope {
             return Err("This block isn't locked".into());
         }
-        let protected_only = scope == UnlockScope::Settings && !b.in_window(now);
-        let protection_active = b.protection_active(now, &boot);
-        let until = deepwork_core::format_time(b.config.protect_until);
-        let random_len = b.config.random_length.max(1) as usize;
-        match b.config.lock {
+        match lock {
             LockKind::Random => {
                 // If a previous failed unlock rotated the challenge, deliver it once
                 // without penalizing the client's automatic refresh.
@@ -162,14 +201,22 @@ impl Daemon {
                 ErrorCode::Locked,
                 "This block unlocks after you restart your computer",
             )),
-            LockKind::Strict | LockKind::Hardcore if protected_only => {
-                let msg = if protection_active {
-                    format!("This block is strict. Its settings stay protected until {until}.")
-                } else {
-                    "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active."
-                        .into()
-                };
-                Err(RequestError::new(ErrorCode::Locked, msg))
+            LockKind::Strict | LockKind::Hardcore if protected_only => Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("This block is strict. Its settings stay protected until {until}."),
+            )),
+            LockKind::Strict | LockKind::Hardcore if metering_only => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active.",
+            )),
+            LockKind::Strict | LockKind::Hardcore if commitment_start.is_some() => {
+                let start = deepwork_core::format_time(commitment_start.unwrap_or(now));
+                Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "This block is strict and starts soon (at {start}). It can't be skipped, paused, or weakened once committed."
+                    ),
+                ))
             }
             LockKind::Strict | LockKind::Hardcore => Err(RequestError::new(
                 ErrorCode::Locked,
@@ -209,22 +256,33 @@ impl Daemon {
         if let Err(e) = self.check_not_frozen(now) {
             return UnlockStep::Done(wrap::<()>(Err(e)));
         }
-        let boot = self.boot_id.clone();
         let challenge = self.challenges.get(id).cloned();
-        let b = match self.block_mut(id) {
-            Ok(b) => b,
-            Err(e) => return UnlockStep::Done(wrap::<()>(Err(e))),
+        let (locked_for_scope, locked_any, lock, random_length, password_hash) = {
+            let b = match self.p.blocks.iter().find(|b| b.id == id) {
+                Some(b) => b,
+                None => {
+                    return UnlockStep::Done(wrap::<()>(Err(RequestError::new(
+                        ErrorCode::NotFound,
+                        "No such block",
+                    ))));
+                }
+            };
+            let lock = b.config.lock;
+            (
+                self.block_locked_for(b, scope, now),
+                self.block_locked(b, now),
+                lock,
+                b.config.random_length,
+                (lock == LockKind::Password).then(|| b.password_hash.clone()),
+            )
         };
-        if !b.locked_for(scope, now, &boot) {
-            if !b.locked(now, &boot) {
+        if !locked_for_scope {
+            if !locked_any {
                 self.p.guesses.remove(id);
             }
             self.runtime_dirty = true;
             return UnlockStep::Done(Response::ok(()));
         }
-        let lock = b.config.lock;
-        let random_length = b.config.random_length;
-        let password_hash = (lock == LockKind::Password).then(|| b.password_hash.clone());
         match lock {
             LockKind::Random => UnlockStep::Done(wrap(self.unlock_random(
                 id,
@@ -373,11 +431,19 @@ impl Daemon {
 
     pub(super) fn request_cooldown_unlock(&mut self, id: &str, now: f64) -> R<f64> {
         self.check_not_frozen(now)?;
-        let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if !b.locked(now, &boot) {
+        let is_locked = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            self.block_locked(b, now)
+        };
+        if !is_locked {
             return Err("This block isn't locked".into());
         }
+        let b = self.block_mut(id)?;
         if b.config.lock != LockKind::Cooldown {
             return Err(RequestError::new(
                 ErrorCode::Locked,
@@ -451,11 +517,19 @@ impl Daemon {
         now: f64,
     ) -> R<()> {
         self.check_not_frozen(now)?;
-        let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if !b.locked_for(scope, now, &boot) {
+        let locked_for_scope = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            self.block_locked_for(b, scope, now)
+        };
+        if !locked_for_scope {
             return Ok(());
         }
+        let b = self.block_mut(id)?;
         if b.config.lock != LockKind::Password {
             return Err(RequestError::new(
                 ErrorCode::Locked,

@@ -239,6 +239,9 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
         let (text, class) = badge(b);
         row.add_suffix(&pill(text, class));
     }
+    if b.commitment_locked {
+        row.add_suffix(&pill("Committed", "locked"));
+    }
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
@@ -299,6 +302,13 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                 &format!("Skip next scheduled window for {}", b.config.name),
             );
             set_control_name(&skip, "skip-next");
+            if b.commitment_locked {
+                skip.set_tooltip_text(Some(if b.config.lock.is_strict() {
+                    "Committed — starts soon and can't be skipped"
+                } else {
+                    "Committed — unlock required to skip"
+                }));
+            }
             {
                 let (ctx, id) = (ctx.clone(), b.id.clone());
                 skip.connect_clicked(move |_| {
@@ -309,9 +319,18 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
             }
             row.add_suffix(&skip);
 
+            let pause_tooltip = if b.commitment_locked {
+                if b.config.lock.is_strict() {
+                    "Committed — starts soon and can't be paused"
+                } else {
+                    "Committed — unlock required to pause schedule"
+                }
+            } else {
+                "Pause schedule"
+            };
             let pause = icon_button_labeled(
                 "media-playback-pause-symbolic",
-                "Pause schedule",
+                pause_tooltip,
                 &format!("Pause schedule for {}", b.config.name),
             );
             set_control_name(&pause, "pause-schedule");
@@ -617,7 +636,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let minutes = target.duration_minutes;
             let (ctx2, btn, in_flight) = (ctx.clone(), btn.clone(), in_flight.clone());
             ctx.act(
-                move |c| c.start_block(&id_rpc, minutes),
+                move |c| c.start_block(&id_rpc, minutes, None),
                 move |res| {
                     in_flight.set(false);
                     btn.set_sensitive(true);

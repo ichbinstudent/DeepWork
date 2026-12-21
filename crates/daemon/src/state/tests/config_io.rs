@@ -18,6 +18,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -314,6 +315,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -814,7 +816,17 @@ fn import_replace_refuses_active_unlocked_block() {
         },
         None,
     );
-    assert!(d.handle(Request::StartBlock { id, minutes: 30 }, T,).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
     let snapshot_blocks = d.p.blocks.clone();
     let ver_before = d.config_version;
 
@@ -856,6 +868,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1062,6 +1075,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
             Request::StartBlock {
                 id: id1.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1072,6 +1086,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
             Request::StartBlock {
                 id: id2.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1204,6 +1219,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
             Request::StartBlock {
                 id: rand_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1310,6 +1326,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
             Request::StartBlock {
                 id: rand_id2.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             T,
         )
@@ -1432,6 +1449,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
             Request::StartBlock {
                 id: replace_rand_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             T,
         )
