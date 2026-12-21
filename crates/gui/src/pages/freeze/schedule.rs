@@ -1,0 +1,319 @@
+//! Recurring weekly freeze schedule UI, draft sync, and save/skip handlers.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use deepwork_core::client::ClientError;
+use deepwork_core::model::Settings;
+use deepwork_core::protocol::Status;
+
+use crate::util::{AsyncFocusGuard, FormError, log_and_format_client_error};
+use crate::widgets::schedule::ScheduleGrid;
+use crate::window::Ctx;
+
+use super::state::{
+    RemoteSync, SaveStart, ScheduleDraftState, next_freeze_display, schedule_presets,
+};
+
+#[derive(Clone)]
+pub(super) struct ScheduleSection {
+    pub(super) root: adw::PreferencesGroup,
+    state: Rc<RefCell<ScheduleDraftState>>,
+    sched_switch: adw::SwitchRow,
+    next_row: adw::ActionRow,
+    skip_btn: gtk::Button,
+    grid: ScheduleGrid,
+    sched_error: FormError,
+    save_btn: gtk::Button,
+    reset_btn: gtk::Button,
+}
+
+impl ScheduleSection {
+    pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
+        let root = adw::PreferencesGroup::builder()
+            .title("Recurring freeze schedule")
+            .description(
+                "Lock your computer automatically every week with advance warnings before each \
+                 window starts. Each continuous window can be at most 12 hours and must leave at \
+                 least a 30-minute unlocked gap.",
+            )
+            .build();
+
+        let sched_switch = adw::SwitchRow::builder()
+            .title("Freeze on a schedule")
+            .subtitle("No times selected")
+            .build();
+        root.add(&sched_switch);
+
+        let next_row = adw::ActionRow::builder()
+            .title("Next scheduled freeze")
+            .visible(false)
+            .build();
+        let skip_btn = gtk::Button::builder()
+            .label("Skip next freeze")
+            .valign(gtk::Align::Center)
+            .build();
+        next_row.add_suffix(&skip_btn);
+        root.add(&next_row);
+
+        let grid = ScheduleGrid::new();
+        let grid_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(12)
+            .build();
+        grid_card.add_css_class("schedule-card");
+        grid_card.append(&grid.widget);
+
+        let preset_row = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(6)
+            .align(0.5)
+            .build();
+
+        let sched_error = FormError::unbound();
+
+        let save_btn = gtk::Button::builder()
+            .label("Save schedule")
+            .sensitive(false)
+            .build();
+        save_btn.add_css_class("suggested-action");
+        let reset_btn = gtk::Button::builder()
+            .label("Reset")
+            .sensitive(false)
+            .build();
+        reset_btn.add_css_class("flat");
+        let action_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk::Align::End)
+            .margin_top(8)
+            .build();
+        action_bar.append(&reset_btn);
+        action_bar.append(&save_btn);
+
+        let section = Self {
+            root: root.clone(),
+            state: Rc::new(RefCell::new(ScheduleDraftState::new())),
+            sched_switch,
+            next_row,
+            skip_btn,
+            grid,
+            sched_error: sched_error.clone(),
+            save_btn,
+            reset_btn,
+        };
+
+        for (label, ranges) in schedule_presets() {
+            let btn = gtk::Button::builder().label(label).build();
+            btn.add_css_class("flat");
+            let s = section.clone();
+            btn.connect_clicked(move |_| {
+                s.apply_preset(&ranges);
+            });
+            preset_row.append(&btn);
+        }
+        grid_card.append(&preset_row);
+        root.add(&grid_card);
+        root.add(sched_error.widget());
+        root.add(&action_bar);
+
+        section.connect_signals(ctx);
+        section
+    }
+
+    pub(super) fn update(&self, status: &Status, freeze_supported: bool, frozen: bool, now: f64) {
+        self.root.set_sensitive(freeze_supported && !frozen);
+
+        let sync = self.state.borrow_mut().reconcile_remote(
+            &status.settings.freeze_schedule,
+            status.settings.freeze_schedule_enabled,
+        );
+        match sync {
+            RemoteSync::Unchanged => {}
+            RemoteSync::UpdatedClean => {
+                self.sync_widgets(
+                    &status.settings.freeze_schedule,
+                    status.settings.freeze_schedule_enabled,
+                );
+                self.refresh_draft_ui();
+            }
+            RemoteSync::UpdatedWhileDirty => {
+                self.refresh_draft_ui();
+            }
+        }
+
+        if let Some(display) = next_freeze_display(
+            &status.settings,
+            status.freeze_skip_until,
+            now,
+            frozen,
+            freeze_supported,
+        ) {
+            self.next_row.set_visible(true);
+            self.next_row.set_title(&display.title);
+            self.next_row.set_subtitle(&display.subtitle);
+            self.skip_btn.set_visible(display.can_skip);
+            if display.imminent {
+                self.skip_btn.add_css_class("suggested-action");
+            } else {
+                self.skip_btn.remove_css_class("suggested-action");
+            }
+        } else {
+            self.next_row.set_visible(false);
+        }
+    }
+
+    fn refresh_draft_ui(&self) {
+        let (subtitle, can_act) = {
+            let st = self.state.borrow();
+            (st.subtitle(), st.can_save_or_reset())
+        };
+        self.sched_switch.set_subtitle(&subtitle);
+        self.save_btn.set_sensitive(can_act);
+        self.reset_btn.set_sensitive(can_act);
+    }
+
+    fn sync_widgets(&self, ranges: &[[u32; 2]], enabled: bool) {
+        self.state.borrow_mut().set_syncing(true);
+        self.sched_switch.set_active(enabled);
+        self.grid.set_ranges(ranges);
+        self.state.borrow_mut().set_syncing(false);
+    }
+
+    fn apply_preset(&self, ranges: &[[u32; 2]]) {
+        self.sched_error.clear();
+        let next = self.state.borrow_mut().apply_preset(ranges);
+        self.grid.set_ranges(&next);
+        self.refresh_draft_ui();
+    }
+
+    fn on_grid_changed(&self, ranges: &[[u32; 2]]) {
+        self.sched_error.clear();
+        if let Some(normalized) = self.state.borrow_mut().apply_grid_change(ranges) {
+            self.grid.set_ranges(&normalized);
+        }
+        self.refresh_draft_ui();
+    }
+
+    fn on_switch_toggled(&self, active: bool) {
+        if !self.state.borrow_mut().set_draft_enabled(active) {
+            return;
+        }
+        self.sched_error.clear();
+        self.refresh_draft_ui();
+    }
+
+    fn on_reset_clicked(&self) {
+        self.sched_error.clear();
+        let (saved_ranges, saved_enabled) = self.state.borrow_mut().reset();
+        self.sync_widgets(&saved_ranges, saved_enabled);
+        self.refresh_draft_ui();
+    }
+
+    fn on_save_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
+        let (validated, enabled) = match self.state.borrow_mut().begin_save() {
+            SaveStart::AlreadySaving => return,
+            SaveStart::Invalid(msg) => {
+                self.sched_error.set(&msg);
+                return;
+            }
+            SaveStart::Started { ranges, enabled } => (ranges, enabled),
+        };
+        self.sched_error.clear();
+
+        let current = ctx
+            .store
+            .status()
+            .map(|s| s.settings.clone())
+            .unwrap_or_default();
+        let settings = Settings {
+            freeze_schedule: validated,
+            freeze_schedule_enabled: enabled,
+            ..current
+        };
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        self.refresh_draft_ui();
+
+        let (ctx2, section) = (ctx.clone(), self.clone());
+        ctx.store.run_and_refresh(
+            move |c| c.set_settings(settings),
+            move |res| {
+                section.finish_save(&ctx2, res, focus_guard);
+            },
+        );
+    }
+
+    fn finish_save(
+        &self,
+        ctx: &Rc<Ctx>,
+        res: Result<(), ClientError>,
+        focus_guard: AsyncFocusGuard,
+    ) {
+        match res {
+            Ok(()) => {
+                let synced = ctx.store.status().map(|s| {
+                    (
+                        s.settings.freeze_schedule.clone(),
+                        s.settings.freeze_schedule_enabled,
+                    )
+                });
+                let synced_ref = synced
+                    .as_ref()
+                    .map(|(ranges, enabled)| (ranges.as_slice(), *enabled));
+                self.state.borrow_mut().finish_save(synced_ref);
+            }
+            Err(e) => {
+                self.state.borrow_mut().finish_save(None);
+                self.sched_error.set(&log_and_format_client_error(&e));
+            }
+        }
+        self.refresh_draft_ui();
+        focus_guard.restore();
+    }
+
+    fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        self.sched_error.clear();
+        btn.set_sensitive(false);
+        let (btn, sched_error) = (btn.clone(), self.sched_error.clone());
+        ctx.store.run_and_refresh(
+            move |c| c.skip_next_freeze().map(|_| ()),
+            move |res| {
+                btn.set_sensitive(true);
+                if let Err(e) = res {
+                    sched_error.set(&log_and_format_client_error(&e));
+                }
+                focus_guard.restore();
+            },
+        );
+    }
+
+    fn connect_signals(&self, ctx: &Rc<Ctx>) {
+        let s = self.clone();
+        self.grid.connect_changed(move |ranges| {
+            s.on_grid_changed(&ranges);
+        });
+
+        let s = self.clone();
+        self.sched_switch.connect_active_notify(move |sw| {
+            s.on_switch_toggled(sw.is_active());
+        });
+
+        let s = self.clone();
+        self.reset_btn.connect_clicked(move |_| {
+            s.on_reset_clicked();
+        });
+
+        let (s, ctx1) = (self.clone(), ctx.clone());
+        self.save_btn.connect_clicked(move |btn| {
+            s.on_save_clicked(&ctx1, btn);
+        });
+
+        let (s, ctx2) = (self.clone(), ctx.clone());
+        self.skip_btn.connect_clicked(move |btn| {
+            s.on_skip_clicked(&ctx2, btn);
+        });
+    }
+}
