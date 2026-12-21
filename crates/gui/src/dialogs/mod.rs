@@ -23,7 +23,10 @@ use crate::window::Ctx;
 pub use apps::choose_app;
 #[cfg(test)]
 pub(crate) use apps::choose_app_with_lists;
-pub use confirm::{CooldownDialogSpec, confirm_action_with_cooldown, confirm_stop};
+pub use confirm::{
+    CooldownDialogSpec, confirm_action_with_cooldown, confirm_freeze, confirm_freeze_with_hooks,
+    confirm_stop,
+};
 #[cfg(test)]
 pub(crate) use exit_cooldown::{
     EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown,

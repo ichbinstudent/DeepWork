@@ -319,38 +319,21 @@ impl ImmediateSection {
         now: f64,
         focus_guard: AsyncFocusGuard,
     ) {
-        let until = format_time(now + minutes as f64 * 60.0);
-        let duration = format_duration(minutes as f64 * 60.0);
-        let heading = if mode == MODE_UNTIL {
-            format!("Freeze until {until}?")
-        } else {
-            format!("Freeze for {duration}?")
-        };
-        let body = format!(
-            "Save your work first. Your screen will lock now for {duration} and keep locking until {until}. This can't be cancelled."
+        let section_start = self.clone();
+        let section_done = self.clone();
+        crate::dialogs::confirm_freeze_with_hooks(
+            ctx,
+            minutes,
+            now,
+            mode == MODE_UNTIL,
+            move || {
+                section_start.go.set_sensitive(false);
+            },
+            move || {
+                section_done.refresh();
+                focus_guard.restore();
+            },
         );
-        let d = adw::AlertDialog::new(Some(&heading), Some(&body));
-        d.add_response("cancel", "Cancel");
-        d.add_response("freeze", "Freeze");
-        d.set_response_appearance("freeze", adw::ResponseAppearance::Destructive);
-        d.set_default_response(Some("cancel"));
-
-        let (ctx2, section) = (ctx.clone(), self.clone());
-        d.connect_response(None, move |_, r| {
-            if r != "freeze" {
-                return;
-            }
-            section.go.set_sensitive(false);
-            let (section2, focus_guard) = (section.clone(), focus_guard.clone());
-            ctx2.act(
-                move |c| c.freeze(minutes),
-                move |_| {
-                    section2.refresh();
-                    focus_guard.restore();
-                },
-            );
-        });
-        d.present(Some(&ctx.window));
     }
 
     fn connect_signals(&self, ctx: &Rc<Ctx>) {

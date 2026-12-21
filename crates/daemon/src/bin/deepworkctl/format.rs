@@ -203,10 +203,35 @@ fn format_lock_label(b: &BlockStatus) -> String {
     }
 }
 
+fn format_upcoming_sessions_badge(b: &BlockStatus, now: f64) -> Option<String> {
+    let upcoming: Vec<[f64; 2]> = if !b.upcoming_sessions.is_empty() {
+        b.upcoming_sessions.clone()
+    } else {
+        b.config
+            .one_off_sessions
+            .iter()
+            .copied()
+            .filter(|&[s, e]| s > now && e > s)
+            .collect()
+    };
+    let &[start, end] = upcoming.first()?;
+    let extra = if upcoming.len() > 1 {
+        format!(" (+{} more)", upcoming.len() - 1)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        " (scheduled: {} for {}{extra})",
+        format_time(start),
+        format_duration((end - start).max(0.0))
+    ))
+}
+
 pub(crate) fn format_status_line(b: &BlockStatus, now: f64) -> String {
     let mut state = format_primary_state(b, now);
     for badge in [
         format_schedule_pause_badge(b, now),
+        format_upcoming_sessions_badge(b, now),
         format_grace_or_cooldown_badge(b, now),
         format_break_allowance_badge(b, now),
     ]
@@ -251,6 +276,16 @@ pub(crate) fn format_start_message(
             before.config.name
         )
     }
+}
+
+pub(crate) fn format_schedule_message(b: &BlockStatus, start_ts: f64, end_ts: f64) -> String {
+    format!(
+        "Scheduled “{}” for {} (from {} to {})",
+        b.config.name,
+        format_duration((end_ts - start_ts).max(0.0)),
+        format_time(start_ts),
+        format_time(end_ts),
+    )
 }
 
 pub(crate) fn format_break_message(

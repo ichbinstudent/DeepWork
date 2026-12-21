@@ -10,9 +10,10 @@ use deepwork_core::client::Client;
 use deepwork_core::protocol::UnlockScope;
 
 use crate::commands::{
-    cmd_add, cmd_break, cmd_cancel_unlock, cmd_clone, cmd_delete, cmd_dismiss_recovery,
-    cmd_end_break, cmd_export, cmd_freeze, cmd_import, cmd_lists, cmd_locked, cmd_pause_schedule,
-    cmd_resume_schedule, cmd_skip_next, cmd_start, cmd_status, cmd_stop, cmd_unlock, cmd_usage,
+    cmd_add, cmd_break, cmd_cancel_scheduled, cmd_cancel_unlock, cmd_clone, cmd_delete,
+    cmd_dismiss_recovery, cmd_end_break, cmd_export, cmd_freeze, cmd_import, cmd_lists, cmd_locked,
+    cmd_pause_schedule, cmd_resume_schedule, cmd_skip_next, cmd_start, cmd_status, cmd_stop,
+    cmd_unlock, cmd_usage,
 };
 use crate::custom_lists::cmd_list;
 
@@ -23,8 +24,11 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
   dismiss-recovery       clear a startup state recovery warning
   start <block> <min> [--yes]
   start <block> --until <HH:MM|YYYY-MM-DDTHH:MM> [--yes]
-                         start a block for <min> minutes or until a local time
+  start <block> --at <HH:MM|YYYY-MM-DDTHH:MM> (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]
+                         start a block now or schedule a one-off future session
                          (--yes skips Strict/Hardcore prompt)
+  cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]
+                         cancel an upcoming one-off scheduled session
   stop <block>           stop a block (unlocked active blocks require a cooldown;
                          Strict/Hardcore blocks can be undone within 60s)
   break <block> <min>    take a break from an active block for <min> minutes
@@ -141,6 +145,7 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
         }
         ["dismiss-recovery"] => cmd_dismiss_recovery(client),
         ["start", rest @ ..] => cmd_start(client, rest),
+        ["cancel-scheduled", rest @ ..] => cmd_cancel_scheduled(client, rest),
         ["stop", key] => cmd_stop(client, key),
         ["break", rest @ ..] => cmd_break(client, rest),
         ["end-break", key] => cmd_end_break(client, key),

@@ -478,17 +478,42 @@ pub(crate) fn confirm_freeze(
     Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
 }
 
-/// Parse `start` arguments: `<block> <min>` or `<block> --until <spec>`, plus optional `--yes` / `-y`.
-pub(crate) fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, DurationArg, bool), String> {
-    const USAGE_MSG: &str =
-        "usage: deepworkctl start <block> (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]";
+/// Parsed arguments for `deepworkctl start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StartArgs<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) at: Option<String>,
+    pub(crate) target: DurationArg,
+    pub(crate) yes: bool,
+}
+
+/// Parse `start` arguments: `<block> [--at <spec>] (<min> | --until <spec>) [--yes]`.
+pub(crate) fn parse_start<'a>(rest: &[&'a str]) -> Result<StartArgs<'a>, String> {
+    const USAGE_MSG: &str = "usage: deepworkctl start <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]";
     let mut yes = false;
+    let mut at: Option<String> = None;
     let mut until: Option<String> = None;
     let mut positional = Vec::new();
     let mut iter = rest.iter().copied();
     while let Some(arg) = iter.next() {
         if arg == "--yes" || arg == "-y" {
             yes = true;
+        } else if arg == "--at" {
+            if at.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            let val = iter
+                .next()
+                .ok_or_else(|| "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
+            at = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("--at=") {
+            if at.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            if val.is_empty() {
+                return Err("--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
+            }
+            at = Some(val.to_string());
         } else if arg == "--until" {
             if until.is_some() {
                 return Err(USAGE_MSG.into());
@@ -506,16 +531,18 @@ pub(crate) fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, DurationArg,
             }
             until = Some(val.to_string());
         } else if arg.starts_with('-') {
-            return Err(format!("unknown flag “{arg}” (expected --yes or --until)"));
+            return Err(format!(
+                "unknown flag “{arg}” (expected --yes, --at, or --until)"
+            ));
         } else {
             positional.push(arg);
         }
     }
-    if let Some(spec) = until {
+    let (key, target) = if let Some(spec) = until {
         match positional.as_slice() {
-            [key] => Ok((key, DurationArg::Until(spec), yes)),
-            [_, _] => Err("specify either minutes or --until, not both".into()),
-            _ => Err(USAGE_MSG.into()),
+            [key] => (*key, DurationArg::Until(spec)),
+            [_, _] => return Err("specify either minutes or --until, not both".into()),
+            _ => return Err(USAGE_MSG.into()),
         }
     } else {
         let [key, mins] = positional.as_slice() else {
@@ -524,8 +551,80 @@ pub(crate) fn parse_start<'a>(rest: &[&'a str]) -> Result<(&'a str, DurationArg,
         let m: u32 = mins
             .parse()
             .map_err(|_| "minutes must be a number".to_string())?;
-        Ok((key, DurationArg::Minutes(m), yes))
+        (*key, DurationArg::Minutes(m))
+    };
+    Ok(StartArgs {
+        key,
+        at,
+        target,
+        yes,
+    })
+}
+
+/// Resolve a scheduled one-off start (`--at`) and duration or end time (`--until`)
+/// into `(start_ts, end_ts)`.
+pub(crate) fn resolve_scheduled_window(
+    at_spec: &str,
+    target: &DurationArg,
+    now: f64,
+    zone: &TimeZone,
+) -> Result<(f64, f64), String> {
+    let (_, start_ts) = parse_until_spec_in(at_spec, now, zone)?;
+    if !start_ts.is_finite() || start_ts <= now {
+        return Err("Choose a start time in the future".into());
     }
+    let end_ts = match target {
+        DurationArg::Minutes(m) => {
+            if *m == 0 || *m > MAX_SESSION_MINUTES {
+                return Err("Pick a duration between 1 minute and 30 days".into());
+            }
+            start_ts + *m as f64 * 60.0
+        }
+        DurationArg::Until(spec) => {
+            let (_, end_ts) = parse_until_spec_in(spec, start_ts, zone)?;
+            target_to_minutes(end_ts, start_ts, MAX_SESSION_MINUTES, None, "30 days")?;
+            end_ts
+        }
+    };
+    Ok((start_ts, end_ts))
+}
+
+/// Parse `cancel-scheduled` arguments: `<block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]`.
+pub(crate) fn parse_cancel_scheduled<'a>(
+    rest: &[&'a str],
+) -> Result<(&'a str, Option<String>), String> {
+    const USAGE_MSG: &str =
+        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]";
+    let mut at: Option<String> = None;
+    let mut positional = Vec::new();
+    let mut iter = rest.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--at" {
+            if at.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            let val = iter
+                .next()
+                .ok_or_else(|| "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
+            at = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("--at=") {
+            if at.is_some() {
+                return Err(USAGE_MSG.into());
+            }
+            if val.is_empty() {
+                return Err("--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
+            }
+            at = Some(val.to_string());
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag “{arg}” (expected --at)"));
+        } else {
+            positional.push(arg);
+        }
+    }
+    let [key] = positional.as_slice() else {
+        return Err(USAGE_MSG.into());
+    };
+    Ok((*key, at))
 }
 
 /// Resolve a block start target argument into minutes from `now`, guarding active block extensions.
@@ -602,6 +701,31 @@ pub(crate) fn confirm_strict_start(
         );
     }
     write!(writer, "Confirm start? [y/N]: ")?;
+    writer.flush()?;
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
+pub(crate) fn confirm_strict_schedule(
+    block: &BlockStatus,
+    start_ts: f64,
+    end_ts: f64,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> std::io::Result<bool> {
+    let _ = writeln!(
+        writer,
+        "Scheduling {} block “{}” for {} (from {} to {}).",
+        block.config.lock.label(),
+        block.config.name,
+        format_duration((end_ts - start_ts).max(0.0)),
+        format_time(start_ts),
+        format_time(end_ts),
+    );
+    let _ = writeln!(writer, "Lock rule: {}.", block.config.lock.description());
+    write!(writer, "Confirm schedule? [y/N]: ")?;
     writer.flush()?;
     let mut line = String::new();
     reader.read_line(&mut line)?;
