@@ -7,15 +7,22 @@ use deepwork_core::model::{
 };
 use deepwork_core::{format_duration, format_time};
 
-use crate::platform::WindowClose;
+use crate::platform::{UserActivity, WindowClose};
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
 use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
-    /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines.
-    pub fn tick_clock(&mut self, wall: f64, mono: f64) -> Arc<Plan> {
+    /// Whether the user counts as active under the configured idle timeout.
+    /// When the platform cannot report activity (`None`), defaults to active.
+    pub fn is_user_active(&self, activity: Option<UserActivity>) -> bool {
+        activity.is_none_or(|a| a.is_active(self.p.settings.idle_timeout_minutes))
+    }
+
+    /// Advance bookkeeping using the daemon's shared wall/monotonic clock baselines
+    /// and the latest OS user-activity state.
+    pub fn tick_clock(&mut self, wall: f64, mono: f64, user_active: bool) -> Arc<Plan> {
         let stats_mono_dt = self
             .last_tick_mono
             .map(|prev| (mono - prev).max(0.0))
@@ -23,19 +30,38 @@ impl Daemon {
         self.last_tick_mono = Some(mono);
         self.sync_clock_and_zone(wall, mono, system_zone());
         let clock_jumped = std::mem::take(&mut self.clock_jumped_since_tick);
-        self.finish_tick(wall, stats_mono_dt, clock_jumped)
+        self.finish_tick(wall, stats_mono_dt, clock_jumped, user_active)
     }
 
     /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
     /// the last tick according to the wall clock and the monotonic clock.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
-        let clock_jumped = self.adjust_for_clock_jump(now, wall_dt, mono_dt);
-        self.follow_zone(now);
-        self.finish_tick(now, mono_dt, clock_jumped)
+        self.tick_with_activity(now, wall_dt, mono_dt, true)
     }
 
-    fn finish_tick(&mut self, now: f64, mono_dt: f64, clock_jumped: bool) -> Arc<Plan> {
+    /// Advance bookkeeping with explicit OS user-activity state (`false` when
+    /// idle past the configured timeout or screen-locked).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tick_with_activity(
+        &mut self,
+        now: f64,
+        wall_dt: f64,
+        mono_dt: f64,
+        user_active: bool,
+    ) -> Arc<Plan> {
+        let clock_jumped = self.adjust_for_clock_jump(now, wall_dt, mono_dt);
+        self.follow_zone(now);
+        self.finish_tick(now, mono_dt, clock_jumped, user_active)
+    }
+
+    fn finish_tick(
+        &mut self,
+        now: f64,
+        mono_dt: f64,
+        clock_jumped: bool,
+        user_active: bool,
+    ) -> Arc<Plan> {
         let zone = self.zone.clone().unwrap_or_else(current_zone);
         let mow = minute_of_week_in(now, &zone);
         let mut windows = std::mem::take(&mut self.tick_windows);
@@ -52,7 +78,7 @@ impl Daemon {
         let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
-        self.update_stats(now, mono_dt, plan.frozen);
+        self.update_stats(now, mono_dt, plan.frozen, user_active);
         plan
     }
 
@@ -85,8 +111,8 @@ impl Daemon {
         }
     }
 
-    fn update_stats(&mut self, now: f64, mono_dt: f64, frozen: bool) {
-        if !self.was_enforcing.is_empty() || frozen {
+    fn update_stats(&mut self, now: f64, mono_dt: f64, frozen: bool, user_active: bool) {
+        if user_active && (!self.was_enforcing.is_empty() || frozen) {
             let dt = mono_dt.clamp(0.0, 5.0);
             if dt > 0.0 {
                 self.day(now).focus_seconds += dt;
@@ -161,10 +187,27 @@ impl Daemon {
     ///
     /// Uses a bounded monotonic delta (`0..=5s`) so system sleep or clock jumps
     /// cannot drain a user's daily quota in a single tick.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn record_metered_usage(&mut self, now: f64, mono_dt: f64, active_blocks: HashSet<String>) {
-        let dt = mono_dt.clamp(0.0, 5.0);
+        self.record_metered_usage_with_activity(now, mono_dt, active_blocks, true);
+    }
+
+    /// Record metered active app/website usage observed during the latest tick,
+    /// pausing accounting while the user is idle or the session is locked.
+    pub fn record_metered_usage_with_activity(
+        &mut self,
+        now: f64,
+        mono_dt: f64,
+        active_blocks: HashSet<String>,
+        user_active: bool,
+    ) {
         let today = today_key(now);
         self.sent_usage_warnings.retain(|(_, day, _)| day == &today);
+        if !user_active {
+            self.active_metered_blocks.clear();
+            return;
+        }
+        let dt = mono_dt.clamp(0.0, 5.0);
 
         let mut actively_metering = HashSet::new();
         let mut pending_warnings: Vec<(String, u32)> = Vec::new();

@@ -34,22 +34,25 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
-use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
+use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess,
     GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
     STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, WM_CLOSE,
+    EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 
 use deepwork_core::model::{is_protected_process, window_title_matches};
 use deepwork_core::windows::{owned_by_system, sid_string};
+use serde::{Deserialize, Serialize};
 
-use crate::platform::{ProcessTable, WindowClose, WindowGuard};
+use crate::platform::{ProcessTable, UserActivity, WindowClose, WindowGuard};
 use crate::procs::Proc;
 
 /// `deepwork-daemon --close-windows PID,PID…`: ask these processes to close
@@ -60,6 +63,18 @@ pub const CLOSE_WINDOWS: &str = "--close-windows";
 /// windows whose titles match the encoded `(pattern, block)` rules to close
 /// via `WM_CLOSE`.
 pub const CLOSE_WINDOW_TITLES: &str = "--close-window-titles";
+
+/// `deepwork-daemon --query-session-activity`: report the active foreground
+/// window PID, input idle milliseconds, and desktop lock state for the current
+/// interactive user session as JSON on stdout.
+pub const QUERY_SESSION_ACTIVITY: &str = "--query-session-activity";
+
+/// Minimum interval between Session 0 helper polls for user activity / foreground PID.
+const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Discard stale cached user-session activity reports after this duration.
+const ACTIVITY_CACHE_TTL: Duration = Duration::from_secs(15);
+/// `DESKTOP_READOBJECTS` access mask for `OpenInputDesktop`.
+const DESKTOP_READOBJECTS: u32 = 0x0001;
 
 /// A program younger than this (in 100 ns, as in FILETIME) has nothing to
 /// save yet and is closed right away.
@@ -559,27 +574,109 @@ fn hosts(window: HWND, pids: &HashSet<u32>) -> bool {
 
 // ------------------------------------------------------------------ window-title blocking
 
-/// Windows window-title enforcer. Enumerates visible top-level windows in user
-/// sessions using `EnumWindows` + `GetWindowTextW` and sends `WM_CLOSE` to
-/// matching non-protected windows without terminating the host process.
+/// Activity snapshot produced by [`QUERY_SESSION_ACTIVITY`] inside an
+/// interactive user session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionActivityReport {
+    foreground_pid: Option<u32>,
+    idle_ms: Option<u64>,
+    locked: bool,
+}
+
+/// Windows window-title enforcer and foreground/idle session inspector.
+///
+/// Enumerates visible top-level windows in user sessions using
+/// `EnumWindows` + `GetWindowTextW` and sends `WM_CLOSE` to matching
+/// non-protected windows without terminating the host process. Also polls
+/// foreground window PID, input idle duration, and desktop lock state via
+/// rate-limited user-session helpers when running as SYSTEM in Session 0.
 pub struct WindowsWindowGuard {
     tx: mpsc::Sender<Vec<WindowClose>>,
     rx: mpsc::Receiver<Vec<WindowClose>>,
     in_flight: HashSet<u32>,
     done_tx: mpsc::Sender<u32>,
     done_rx: mpsc::Receiver<u32>,
+    activity_tx: mpsc::Sender<(u32, SessionActivityReport)>,
+    activity_rx: mpsc::Receiver<(u32, SessionActivityReport)>,
+    activity_in_flight: HashSet<u32>,
+    activity_done_tx: mpsc::Sender<u32>,
+    activity_done_rx: mpsc::Receiver<u32>,
+    last_activity_poll: Option<Instant>,
+    cached_reports: HashMap<u32, (Instant, SessionActivityReport)>,
 }
 
 impl WindowsWindowGuard {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let (activity_tx, activity_rx) = mpsc::channel();
+        let (activity_done_tx, activity_done_rx) = mpsc::channel();
         Self {
             tx,
             rx,
             in_flight: HashSet::new(),
             done_tx,
             done_rx,
+            activity_tx,
+            activity_rx,
+            activity_in_flight: HashSet::new(),
+            activity_done_tx,
+            activity_done_rx,
+            last_activity_poll: None,
+            cached_reports: HashMap::new(),
+        }
+    }
+
+    fn poll_session_activity(&mut self) {
+        let now = Instant::now();
+        while let Ok(session) = self.activity_done_rx.try_recv() {
+            self.activity_in_flight.remove(&session);
+        }
+        while let Ok((session, report)) = self.activity_rx.try_recv() {
+            self.cached_reports.insert(session, (now, report));
+        }
+        self.cached_reports
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= ACTIVITY_CACHE_TTL);
+
+        // SAFETY: no preconditions.
+        let my_session = session_of(unsafe { GetCurrentProcessId() });
+        if let Some(session) = my_session {
+            if self
+                .last_activity_poll
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+            {
+                self.last_activity_poll = Some(now);
+                let report = query_session_activity_in_current_session();
+                self.cached_reports.insert(session, (now, report));
+            }
+            return;
+        }
+
+        if self
+            .last_activity_poll
+            .is_some_and(|t| now.saturating_duration_since(t) < ACTIVITY_POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_activity_poll = Some(now);
+
+        let mut sessions = HashSet::new();
+        for (pid, _) in snapshot() {
+            if let Some(session) = session_of(pid) {
+                sessions.insert(session);
+            }
+        }
+        self.cached_reports
+            .retain(|session, _| sessions.contains(session));
+        for session in sessions {
+            if !self.activity_in_flight.insert(session) {
+                continue;
+            }
+            spawn_query_session_activity_in(
+                session,
+                self.activity_tx.clone(),
+                self.activity_done_tx.clone(),
+            );
         }
     }
 }
@@ -625,6 +722,261 @@ impl WindowGuard for WindowsWindowGuard {
             spawn_close_window_titles_in(session, &encoded, self.tx.clone(), self.done_tx.clone());
         }
         closed
+    }
+
+    fn supports_foreground_pids(&self) -> bool {
+        true
+    }
+
+    fn foreground_pids(&mut self) -> Option<HashSet<u32>> {
+        self.poll_session_activity();
+        if self.cached_reports.is_empty() {
+            return None;
+        }
+        let mut pids = HashSet::new();
+        for (_, report) in self.cached_reports.values() {
+            if !report.locked
+                && let Some(pid) = report.foreground_pid
+            {
+                pids.insert(pid);
+            }
+        }
+        Some(pids)
+    }
+
+    fn supports_idle_detection(&self) -> bool {
+        true
+    }
+
+    fn user_activity(&mut self) -> Option<UserActivity> {
+        self.poll_session_activity();
+        if self.cached_reports.is_empty() {
+            return None;
+        }
+        let mut any_unlocked = false;
+        let mut min_idle: Option<Duration> = None;
+        for (_, report) in self.cached_reports.values() {
+            if report.locked {
+                continue;
+            }
+            any_unlocked = true;
+            if let Some(ms) = report.idle_ms {
+                let d = Duration::from_millis(ms);
+                min_idle = Some(match min_idle {
+                    Some(prev) => prev.min(d),
+                    None => d,
+                });
+            }
+        }
+        if !any_unlocked {
+            return Some(UserActivity {
+                locked: true,
+                idle_for: None,
+            });
+        }
+        Some(UserActivity {
+            locked: false,
+            idle_for: min_idle,
+        })
+    }
+}
+
+/// The [`QUERY_SESSION_ACTIVITY`] user-session helper command.
+pub fn query_session_activity_command() {
+    let report = query_session_activity_in_current_session();
+    if let Ok(out) = serde_json::to_string(&report) {
+        println!("{out}");
+    }
+}
+
+fn query_session_activity_in_current_session() -> SessionActivityReport {
+    // SAFETY: OpenInputDesktop returns null when the secure/lock desktop is
+    // active or inaccessible; valid handles are immediately closed.
+    let locked = unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            true
+        } else {
+            CloseDesktop(desk);
+            false
+        }
+    };
+
+    // SAFETY: LASTINPUTINFO is initialized with its exact byte size.
+    let idle_ms = unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii) != 0 {
+            let now_tick = GetTickCount();
+            Some(u64::from(now_tick.wrapping_sub(lii.dwTime)))
+        } else {
+            None
+        }
+    };
+
+    let foreground_pid = if locked {
+        None
+    } else {
+        foreground_window_pid()
+    };
+
+    SessionActivityReport {
+        foreground_pid,
+        idle_ms,
+        locked,
+    }
+}
+
+fn foreground_window_pid() -> Option<u32> {
+    // SAFETY: GetForegroundWindow and GetWindowThreadProcessId handle null or
+    // concurrently closed windows safely.
+    let (hwnd, pid) = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (hwnd, pid)
+    };
+    if pid == 0 {
+        return None;
+    }
+    // UWP / Store apps are framed by ApplicationFrameHost.exe; resolve the
+    // hosted child window's PID when present.
+    let is_frame_host = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        .and_then(|h| exe(&h))
+        .is_some_and(|path| {
+            path.rsplit('\\')
+                .next()
+                .is_some_and(|f| f.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+        });
+    if is_frame_host && let Some(child_pid) = hosted_child_pid(hwnd, pid) {
+        return Some(child_pid);
+    }
+    Some(pid)
+}
+
+fn hosted_child_pid(window: HWND, host_pid: u32) -> Option<u32> {
+    struct Search {
+        host_pid: u32,
+        found: Option<u32>,
+    }
+    unsafe extern "system" fn each(child: HWND, param: LPARAM) -> i32 {
+        // SAFETY: pointer passed to EnumChildWindows below.
+        let search = unsafe { &mut *(param as *mut Search) };
+        let mut pid = 0u32;
+        // SAFETY: valid out pointer.
+        unsafe { GetWindowThreadProcessId(child, &mut pid) };
+        if pid != 0 && pid != search.host_pid {
+            search.found = Some(pid);
+            0
+        } else {
+            1
+        }
+    }
+    let mut search = Search {
+        host_pid,
+        found: None,
+    };
+    // SAFETY: callback only uses `search` during EnumChildWindows.
+    unsafe { EnumChildWindows(window, Some(each), &raw mut search as LPARAM) };
+    search.found
+}
+
+fn spawn_query_session_activity_in(
+    session: u32,
+    tx: mpsc::Sender<(u32, SessionActivityReport)>,
+    done_tx: mpsc::Sender<u32>,
+) {
+    let Ok(me) = std::env::current_exe() else {
+        let _ = done_tx.send(session);
+        return;
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let exe = wide(&me.to_string_lossy());
+    let mut line = wide(&format!("\"{}\" {QUERY_SESSION_ACTIVITY}", me.display(),));
+    let mut desktop = wide(r"winsta0\default");
+
+    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
+    // pointers; every handle is wrapped in OwnedHandle and closed.
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            let _ = done_tx.send(session);
+            return;
+        }
+        let token = OwnedHandle::from_raw_handle(token as RawHandle);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read_pipe: HANDLE = null_mut();
+        let mut write_pipe: HANDLE = null_mut();
+        if CreatePipe(&mut read_pipe, &mut write_pipe, &sa, 0) == 0 {
+            let _ = done_tx.send(session);
+            return;
+        }
+        let read_pipe = OwnedHandle::from_raw_handle(read_pipe as RawHandle);
+        let write_pipe = OwnedHandle::from_raw_handle(write_pipe as RawHandle);
+        SetHandleInformation(read_pipe.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0);
+
+        let mut startup: STARTUPINFOW = zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.lpDesktop = desktop.as_mut_ptr();
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdOutput = write_pipe.as_raw_handle() as HANDLE;
+        let mut info: PROCESS_INFORMATION = zeroed();
+        let ok = CreateProcessAsUserW(
+            token.as_raw_handle() as HANDLE,
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        );
+        drop(write_pipe);
+        if ok == 0 {
+            let _ = done_tx.send(session);
+            return;
+        }
+        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
+        let helper = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let mut n = 0u32;
+                let ok = ReadFile(
+                    read_pipe.as_raw_handle() as HANDLE,
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    &mut n,
+                    null_mut(),
+                );
+                if ok == 0 || n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n as usize]);
+                if raw.len() >= 1 << 16 {
+                    break;
+                }
+            }
+            WaitForSingleObject(helper.as_raw_handle() as HANDLE, 5_000);
+            if let Ok(report) = serde_json::from_slice::<SessionActivityReport>(&raw) {
+                let _ = tx.send((session, report));
+            }
+            let _ = done_tx.send(session);
+        });
     }
 }
 

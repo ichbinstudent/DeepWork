@@ -4,8 +4,8 @@ use deepwork_core::protocol::{
 };
 
 use super::display::{
-    browser_protection_display, firewall_status_display, format_diagnostics,
-    should_clear_settings_error, website_blocking_visible,
+    activity_settings_display, browser_protection_display, firewall_status_display,
+    format_diagnostics, should_clear_settings_error, website_blocking_visible,
 };
 
 fn net_available() -> NetStatus {
@@ -356,4 +356,36 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
     assert!(!report.contains("secret-diary.example"));
     assert!(!report.contains("blk-secret"));
     assert!(!report.to_ascii_lowercase().contains("password"));
+}
+
+#[test]
+fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
+    let full = Capabilities::all("Linux");
+    let d_full = activity_settings_display(&full);
+    assert!(d_full.idle_sensitive);
+    assert!(d_full.foreground_sensitive);
+    assert!(d_full.foreground_subtitle.contains("foreground"));
+
+    // Wayland: idle detection works via logind, foreground metering falls back.
+    let wayland = Capabilities {
+        os: "Linux".into(),
+        idle_detection: true,
+        foreground_metering: false,
+        ..Default::default()
+    };
+    let d_wl = activity_settings_display(&wayland);
+    assert!(d_wl.idle_sensitive);
+    assert!(!d_wl.foreground_sensitive);
+    assert!(d_wl.foreground_subtitle.contains("X11 or Windows"));
+
+    // Unsupported OS: both disabled.
+    let unsupported = Capabilities {
+        os: "macOS".into(),
+        idle_detection: false,
+        foreground_metering: false,
+        ..Default::default()
+    };
+    let d_unsup = activity_settings_display(&unsupported);
+    assert!(!d_unsup.idle_sensitive);
+    assert!(!d_unsup.foreground_sensitive);
 }

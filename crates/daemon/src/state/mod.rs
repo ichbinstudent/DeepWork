@@ -162,6 +162,9 @@ pub struct Plan {
     pub apps: AppRules,
     /// Usage-limited block app rules to observe without terminating.
     pub meter_apps: MeterAppRules,
+    /// Whether app usage metering should restrict to foreground window PIDs
+    /// when supported by the desktop session.
+    pub foreground_app_metering: bool,
     /// Usage-limited block website rules to observe via the transparent proxy.
     pub meter_websites: HashMap<String, WebRules>,
     /// Active `(pattern, block_name)` window-title rules to enforce.

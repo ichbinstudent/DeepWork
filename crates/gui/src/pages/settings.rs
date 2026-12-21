@@ -1,5 +1,6 @@
 //! "Settings" page: how deep website blocking goes.
 
+mod activity;
 mod browser_protection;
 mod display;
 mod hardcore;
@@ -17,6 +18,7 @@ use adw::prelude::*;
 
 use crate::window::Ctx;
 
+use activity::ActivitySection;
 use browser_protection::BrowserProtectionSection;
 #[cfg(test)]
 pub use display::LIMITS;
@@ -32,11 +34,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let website_blocking = WebsiteBlockingSection::new(ctx);
     let browser_protection = BrowserProtectionSection::new();
     let notifications = NotificationsSection::new(ctx);
+    let activity = ActivitySection::new(ctx);
     let hardcore = HardcoreSection::new(website_blocking.focus_fallback());
 
     content.append(website_blocking.widget());
     content.append(browser_protection.widget());
     content.append(notifications.widget());
+    content.append(activity.widget());
     content.append(hardcore.widget());
     content.append(&sections::backup_group(ctx));
     content.append(&limits_group(Some("What can still get through")));
@@ -52,6 +56,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             website_blocking.update(&ctx, &status, &caps);
             browser_protection.update(&ctx, &status, &caps);
             notifications.update(&status);
+            activity.update(&status, &caps);
             hardcore.update(&ctx, &status);
         }
     };

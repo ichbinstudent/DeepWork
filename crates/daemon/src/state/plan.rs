@@ -67,12 +67,15 @@ impl Daemon {
             );
         }
 
+        let foreground_app_metering = self.p.settings.foreground_app_metering;
         let needs_rebuild = self.plan_dirty
             || snap.enforcing_now != self.was_enforcing
             || snap.locked_now != self.was_locked
             || frozen != self.was_frozen
             || self.cached_plan.as_ref().is_none_or(|p| {
-                p.hardcore_until != hardcore_until || p.block_tunnels != snap.block_tunnels
+                p.hardcore_until != hardcore_until
+                    || p.block_tunnels != snap.block_tunnels
+                    || p.foreground_app_metering != foreground_app_metering
             });
 
         self.was_enforcing = snap.enforcing_now;
@@ -89,6 +92,7 @@ impl Daemon {
             block_tunnels: snap.block_tunnels,
             hardcore_until,
             frozen,
+            foreground_app_metering,
             ..Plan::default()
         };
         let rules = self.populate_enforcing_targets(&mut plan, now, windows);
