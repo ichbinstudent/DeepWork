@@ -1098,9 +1098,23 @@ impl Block {
             && self.rt.session_unlocked_until <= now
     }
 
+    /// Whether active daily usage metering locks the block's settings right now.
+    fn metering_locked(&self, now: f64, boot_id: &str) -> bool {
+        self.usage_metering_protected(now)
+            && match self.config.lock {
+                LockKind::None => false,
+                LockKind::Restart => {
+                    self.rt.lock_boot_id.is_empty() || self.rt.lock_boot_id == boot_id
+                }
+                _ => true,
+            }
+    }
+
     /// Whether the block's settings may NOT be weakened or deleted right now.
     pub fn settings_locked(&self, now: f64, boot_id: &str) -> bool {
-        (self.running_locked(now, boot_id) || self.protection_active(now, boot_id))
+        (self.running_locked(now, boot_id)
+            || self.protection_active(now, boot_id)
+            || self.metering_locked(now, boot_id))
             && self.rt.settings_unlocked_until <= now
     }
 
@@ -1114,7 +1128,8 @@ impl Block {
         in_undo_grace: bool,
     ) -> bool {
         (self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
-            || self.protection_active(now, boot_id))
+            || self.protection_active(now, boot_id)
+            || self.metering_locked(now, boot_id))
             && self.rt.settings_unlocked_until <= now
     }
 
@@ -1213,6 +1228,19 @@ impl Block {
         }
         let limit = self.config.usage_limit_minutes as f64 * 60.0;
         (limit - self.usage_used_today_in(now, zone)).max(0.0)
+    }
+
+    /// Whether today's daily usage quota is actively metering and should
+    /// protect block settings (unless skipped via `skip_until`).
+    pub fn usage_metering_protected(&self, now: f64) -> bool {
+        self.usage_metering_protected_in(now, &current_zone())
+    }
+
+    /// [`Block::usage_metering_protected`] in `zone`.
+    pub fn usage_metering_protected_in(&self, now: f64, zone: &TimeZone) -> bool {
+        self.usage_limit_active()
+            && self.usage_used_today_in(now, zone) > 0.0
+            && self.rt.skip_until <= now
     }
 
     /// Whether today's daily usage quota has been exhausted.

@@ -329,6 +329,8 @@ pub struct Status {
     pub frozen_until: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub freeze_skip_until: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub freeze_exit_cooldown_until: f64,
     pub blocks: Vec<BlockStatus>,
     #[serde(default)]
     pub settings: Settings,
