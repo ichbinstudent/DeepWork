@@ -1,12 +1,11 @@
 //! Windows: website blocking through the hosts file and
 //! browser policies (Chrome, Edge, Brave and Chromium in the registry,
 //! Firefox's `policies.json`), closing open connections to blocked sites,
-//! closing apps ([`procs`]), and the named pipe the app and `deepworkctl` talk to. It runs as the
+//! closing apps ([`procs`]), Freeze screen locking and boot tracking ([`session`]),
+//! and the named pipe the app and `deepworkctl` talk to. It runs as the
 //! `DeepWork` Windows service ([`service`]), installed by `windows/deepwork.iss`.
 //!
 //! Still to do, roughly in order:
-//! - freeze: `LockWorkStation` from a helper in the user's session.
-//! - boot id: `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters\BootId`.
 //! - network ([`NetGuard`](super::NetGuard)): Windows Filtering Platform for
 //!   encrypted DNS and tunnels; the web filter can drop connections by SNI
 //!   with the WinDivert driver.
@@ -23,8 +22,10 @@ mod chromium;
 mod pipe;
 pub mod procs;
 pub mod service;
+mod session;
 mod tcp;
 pub use pipe::serve;
+pub use session::{LOCK_SCREEN, lock_screen_command};
 
 fn env_dir(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var)
@@ -104,6 +105,21 @@ impl System for WindowsSystem {
             tcp::cut(ips);
         }
     }
+
+    fn can_lock_screen(&self) -> bool {
+        true
+    }
+
+    fn lock_screen(&self) -> Result<(), String> {
+        if !self.run {
+            return Ok(());
+        }
+        session::lock_all_sessions()
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        session::boot_id()
+    }
 }
 
 const LOG: &str = "deepwork.log";
@@ -142,3 +158,6 @@ fn log_to_file(path: &Path) {
         deepwork_core::now()
     );
 }
+
+#[cfg(test)]
+mod tests;

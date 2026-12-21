@@ -1456,6 +1456,212 @@ fn strict_and_hardcore_undo_grace_window() {
 }
 
 #[test]
+fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
+    let m = deepwork_core::model::minute_of_week(T) as u32;
+    assert!(m + 65 <= WEEK_MINUTES);
+    let schedule = vec![[m + 2, m + 62]];
+
+    // 1. Strict block with protect_until: starting 10s before schedule caps grace at
+    // schedule start, allows StopBlock before schedule without setting skip_until,
+    // and keeps protect_until enforced throughout.
+    let (mut d, strict_id) = daemon_with(
+        BlockConfig {
+            name: "ScheduledStrict".into(),
+            lock: LockKind::Strict,
+            schedule_enabled: true,
+            schedule: schedule.clone(),
+            protect_until: T + 7200.0,
+            ..sites()
+        },
+        None,
+    );
+    let sched_start = d.status(T).blocks[0]
+        .next_sched_start
+        .expect("upcoming scheduled window");
+    let start_at = sched_start - 10.0;
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 30,
+            },
+            start_at,
+        )
+        .ok
+    );
+    let during_grace = d.status(start_at + 1.0).blocks[0].clone();
+    assert!((during_grace.undo_grace_until - sched_start).abs() < 1e-6);
+    assert!(!during_grace.session_locked);
+    assert!(during_grace.settings_locked);
+    assert!(during_grace.protected);
+
+    // Stopping before the schedule starts cancels only the manual session and
+    // does not write skip_until.
+    assert!(
+        d.handle(
+            Request::StopBlock {
+                id: strict_id.clone(),
+            },
+            start_at + 5.0,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.skip_until, 0.0);
+    let at_sched_after_undo = d.status(sched_start).blocks[0].clone();
+    assert!(at_sched_after_undo.active);
+    assert!(at_sched_after_undo.session_locked);
+    assert!(at_sched_after_undo.settings_locked);
+
+    // 2. Starting 10s before schedule and letting the schedule begin:
+    // StopBlock fails with Locked once the schedule starts, protect_until stays
+    // enforced, and tick clears any superseded undo_grace_until timer.
+    let (mut d2, strict2_id) = daemon_with(
+        BlockConfig {
+            name: "ScheduledStrict2".into(),
+            lock: LockKind::Strict,
+            schedule_enabled: true,
+            schedule: schedule.clone(),
+            protect_until: T + 7200.0,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: strict2_id.clone(),
+                minutes: 30,
+            },
+            start_at,
+        )
+        .ok
+    );
+    let at_sched = d2.status(sched_start).blocks[0].clone();
+    assert_eq!(at_sched.undo_grace_until, 0.0);
+    assert!(at_sched.session_locked);
+    assert!(at_sched.settings_locked);
+    assert!(at_sched.protected);
+    let stop_at_sched = d2.handle(
+        Request::StopBlock {
+            id: strict2_id.clone(),
+        },
+        sched_start,
+    );
+    assert!(!stop_at_sched.ok);
+    assert_eq!(stop_at_sched.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d2.p.blocks[0].rt.skip_until, 0.0);
+
+    // Even if undo_grace_until were still in the future (e.g. after a clock jump),
+    // tick must clear it and mark runtime_dirty once the schedule is active.
+    d2.p.blocks[0].rt.undo_grace_until = sched_start + 30.0;
+    d2.runtime_dirty = false;
+    d2.tick(sched_start + 1.0, 1.0, 1.0);
+    assert_eq!(d2.p.blocks[0].rt.undo_grace_until, 0.0);
+    assert!(d2.runtime_dirty);
+
+    // 3. Hardcore block started 10s before schedule: admin revocation stays
+    // deferred before schedule start and arms immediately on schedule start.
+    let (mut d3, hc_id) = daemon_with(
+        BlockConfig {
+            name: "ScheduledHardcore".into(),
+            lock: LockKind::Hardcore,
+            schedule_enabled: true,
+            schedule,
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d3.handle(
+            Request::StartBlock {
+                id: hc_id.clone(),
+                minutes: 30,
+            },
+            start_at,
+        )
+        .ok
+    );
+    assert!((d3.status(start_at + 1.0).blocks[0].undo_grace_until - sched_start).abs() < 1e-6);
+    let plan_before = d3.tick(start_at + 5.0, 1.0, 1.0);
+    assert_eq!(plan_before.hardcore_until, 0.0);
+    assert!(!plan_before.block_tunnels);
+
+    let plan_at_sched = d3.tick(sched_start, 1.0, 1.0);
+    assert!(plan_at_sched.hardcore_until > sched_start);
+    assert!(plan_at_sched.block_tunnels);
+    let hc_stop = d3.handle(Request::StopBlock { id: hc_id }, sched_start);
+    assert!(!hc_stop.ok);
+    assert_eq!(hc_stop.error_code, Some(ErrorCode::Locked));
+
+    // 4. Clearing skip_until in StartBlock during an overlapping schedule or
+    // exhausted daily usage window must not grant undo grace.
+    let (mut d4, skipped_sched_id) = daemon_with(
+        BlockConfig {
+            name: "SkippedSched".into(),
+            lock: LockKind::Strict,
+            schedule_enabled: true,
+            schedule: window_around_t(),
+            ..sites()
+        },
+        None,
+    );
+    d4.p.blocks[0].rt.skip_until = T + 300.0;
+    assert!(
+        d4.handle(
+            Request::StartBlock {
+                id: skipped_sched_id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+    assert_eq!(d4.p.blocks[0].rt.skip_until, 0.0);
+    assert_eq!(d4.p.blocks[0].rt.undo_grace_until, 0.0);
+    let stop_sched = d4.handle(
+        Request::StopBlock {
+            id: skipped_sched_id,
+        },
+        T + 1.0,
+    );
+    assert!(!stop_sched.ok);
+    assert_eq!(stop_sched.error_code, Some(ErrorCode::Locked));
+
+    let (mut d5, usage_id) = daemon_with(
+        BlockConfig {
+            name: "UsageStrict".into(),
+            lock: LockKind::Strict,
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            ..sites()
+        },
+        None,
+    );
+    d5.p.blocks[0]
+        .rt
+        .usage_used
+        .insert(today_key(T), 30.0 * 60.0);
+    d5.p.blocks[0].rt.skip_until = T + 300.0;
+    assert!(
+        d5.handle(
+            Request::StartBlock {
+                id: usage_id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+    assert_eq!(d5.p.blocks[0].rt.skip_until, 0.0);
+    assert_eq!(d5.p.blocks[0].rt.undo_grace_until, 0.0);
+    let stop_usage = d5.handle(Request::StopBlock { id: usage_id }, T + 1.0);
+    assert!(!stop_usage.ok);
+    assert_eq!(stop_usage.error_code, Some(ErrorCode::Locked));
+}
+
+#[test]
 fn daemon_rejects_protect_until_beyond_90_days() {
     let mut d = Daemon::new(
         Persisted::default(),

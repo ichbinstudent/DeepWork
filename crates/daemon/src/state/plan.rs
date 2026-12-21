@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    Block, BlockConfig, HARDCORE_LIST, LockKind, Settings, WebsiteMode, current_zone,
+    Block, BlockConfig, HARDCORE_LIST, LockKind, Settings, TimeZone, WebsiteMode, current_zone,
     domain_matches, domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule,
     minute_of_week_in, website_rule_covered_by, website_rule_host,
 };
@@ -43,9 +43,10 @@ impl Daemon {
         &mut self,
         now: f64,
         mow: f64,
+        zone: &TimeZone,
         windows: &[Option<(f64, f64)>],
     ) -> Arc<Plan> {
-        let snap = self.collect_plan_snapshot(now, windows);
+        let snap = self.collect_plan_snapshot(now, mow, zone, windows);
         self.emit_transitions(now, snap.transitions);
 
         let hardcore_until = self.hardcore_cap(now, snap.hardcore_wanted);
@@ -109,7 +110,13 @@ impl Daemon {
         plan
     }
 
-    fn collect_plan_snapshot(&self, now: f64, windows: &[Option<(f64, f64)>]) -> PlanSnapshot {
+    fn collect_plan_snapshot(
+        &self,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+        windows: &[Option<(f64, f64)>],
+    ) -> PlanSnapshot {
         let mut snap = PlanSnapshot {
             enforcing_now: HashSet::new(),
             active_now: HashSet::new(),
@@ -120,11 +127,12 @@ impl Daemon {
             block_tunnels: false,
         };
         for (b, &window) in self.p.blocks.iter().zip(windows) {
-            if let Some(until) = b.hardcore_until_for_window(now, window) {
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+            if let Some(until) = b.hardcore_until_for_window(now, window, in_undo_grace) {
                 snap.hardcore_wanted = snap.hardcore_wanted.max(until);
                 snap.block_tunnels = true;
             }
-            if b.settings_locked_for_window(now, &self.boot_id, window.is_some()) {
+            if b.settings_locked_for_window(now, &self.boot_id, window.is_some(), in_undo_grace) {
                 snap.locked_now.insert(b.id.clone());
             }
             let in_window = window.is_some();
@@ -525,7 +533,8 @@ impl Daemon {
     /// isn't running too: websites added to it then must still go behind
     /// the ones it had.
     pub(super) fn order_locked_sites(&mut self, now: f64) {
-        let mow = minute_of_week_in(now, &current_zone());
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
         let compiled_schedules = &self.compiled_schedules;
         let boot_id = &self.boot_id;
         order_locked_sites_inner(&mut self.p, &mut self.config_dirty, |b| {
@@ -533,7 +542,11 @@ impl Daemon {
                 .get(&b.id)
                 .map_or_else(|| b.window(now), |c| b.window_at(now, c, mow))
                 .is_some();
-            b.settings_locked_for_window(now, boot_id, in_window)
+            let in_undo_grace = compiled_schedules.get(&b.id).map_or_else(
+                || b.in_undo_grace_in(now, &zone),
+                |c| b.in_undo_grace_at(now, c, mow, &zone),
+            );
+            b.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
         });
     }
 }

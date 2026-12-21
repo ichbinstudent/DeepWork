@@ -1,0 +1,351 @@
+//! Windows boot identifier lookup and interactive session screen locking.
+//!
+//! The `DeepWork` Windows service runs in Session 0 as `SYSTEM`, where
+//! `LockWorkStation` cannot lock interactive desktops directly. Instead,
+//! [`lock_all_sessions`] enumerates active user sessions via WTS, skips
+//! sessions that are already locked, and launches `deepwork-daemon.exe
+//! --lock-screen` in each unlocked session via `WTSQueryUserToken` and
+//! `CreateProcessAsUserW` on `winsta0\default`.
+
+use std::ffi::c_void;
+use std::mem::{MaybeUninit, size_of, zeroed};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::ptr::{NonNull, null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
+};
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    WTS_SESSIONSTATE_LOCK, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
+};
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess,
+    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+};
+
+/// `deepwork-daemon --lock-screen`: lock the caller's interactive Windows session.
+pub const LOCK_SCREEN: &str = "--lock-screen";
+
+const PREFETCH_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+const BOOT_ID_VALUE: &str = "BootId";
+
+/// Coarse rounding window (10 seconds in 100 ns FILETIME ticks) for the
+/// fallback boot-time identifier when `PrefetchParameters\BootId` is absent.
+pub(crate) const FALLBACK_WINDOW_100NS: u64 = 10 * 10_000_000;
+
+/// Maximum total time [`lock_all_sessions`] waits for spawned `--lock-screen`
+/// helpers so it never stalls the enforcer's 2-second Freeze loop.
+const LOCK_HELPER_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Return a boot identifier that stays stable across service restarts on the
+/// same Windows boot and changes after a full Windows restart.
+pub fn boot_id() -> Option<String> {
+    if let Some(id) = read_registry_boot_id() {
+        return Some(format_registry_boot_id(id));
+    }
+    Some(fallback_boot_id())
+}
+
+pub(crate) fn format_registry_boot_id(id: u32) -> String {
+    format!("win-boot-{id}")
+}
+
+pub(crate) fn format_fallback_boot_id(filetime_100ns: u64, uptime_ms: u64) -> String {
+    let uptime_100ns = uptime_ms.saturating_mul(10_000);
+    let boot_100ns = filetime_100ns.saturating_sub(uptime_100ns);
+    let bucket = boot_100ns.saturating_add(FALLBACK_WINDOW_100NS / 2) / FALLBACK_WINDOW_100NS;
+    format!("win-boottime-{bucket}")
+}
+
+fn read_registry_boot_id() -> Option<u32> {
+    let subkey = wide(PREFETCH_KEY);
+    let mut key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated path and out pointer.
+    let open = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if open != ERROR_SUCCESS {
+        return None;
+    }
+    let _guard = RegKey(key);
+
+    let value = wide(BOOT_ID_VALUE);
+    let mut ty: u32 = 0;
+    let mut data = [0u8; 4];
+    let mut len: u32 = data.len() as u32;
+    // SAFETY: valid open key handle, NUL-terminated name, and 4-byte buffer.
+    let query = unsafe {
+        RegQueryValueExW(
+            key,
+            value.as_ptr(),
+            null(),
+            &mut ty,
+            data.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if query == ERROR_SUCCESS && ty == REG_DWORD && len == 4 {
+        Some(u32::from_le_bytes(data))
+    } else {
+        None
+    }
+}
+
+fn fallback_boot_id() -> String {
+    let mut ft: FILETIME = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `ft` is a valid out pointer; `GetTickCount64` has no preconditions.
+    let uptime_ms = unsafe {
+        GetSystemTimeAsFileTime(&mut ft);
+        GetTickCount64()
+    };
+    let filetime_100ns = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    format_fallback_boot_id(filetime_100ns, uptime_ms)
+}
+
+/// The [`LOCK_SCREEN`] user-session helper entry point.
+pub fn lock_screen_command() {
+    if let Err(e) = lock_workstation() {
+        eprintln!("deepwork: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn lock_workstation() -> Result<(), String> {
+    // SAFETY: `LockWorkStation` takes no arguments and locks the caller's interactive desktop.
+    if unsafe { LockWorkStation() } == 0 {
+        return Err(format!(
+            "LockWorkStation failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Lock every unlocked active interactive user session.
+pub fn lock_all_sessions() -> Result<(), String> {
+    let sessions = active_user_sessions()?;
+    let my_session = current_session_id();
+    let mut helpers: Vec<(u32, OwnedHandle)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for session_id in sessions {
+        if is_session_locked(session_id) {
+            continue;
+        }
+        if my_session == Some(session_id) {
+            if let Err(e) = lock_workstation() {
+                errors.push(format!("session {session_id}: {e}"));
+            }
+            continue;
+        }
+        match spawn_lock_helper(session_id) {
+            Ok(helper) => helpers.push((session_id, helper)),
+            Err(e) => errors.push(format!("session {session_id}: {e}")),
+        }
+    }
+
+    let deadline = Instant::now() + LOCK_HELPER_TIMEOUT;
+    for (session_id, helper) in helpers {
+        let wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        let h = helper.as_raw_handle() as HANDLE;
+        // SAFETY: `helper` is a valid process handle owned by us.
+        let wait = unsafe { WaitForSingleObject(h, wait_ms) };
+        match wait {
+            WAIT_OBJECT_0 => {
+                let mut code: u32 = 0;
+                // SAFETY: valid process handle and out pointer.
+                if unsafe { GetExitCodeProcess(h, &mut code) } != 0 && code != 0 {
+                    errors.push(format!(
+                        "lock helper in session {session_id} exited with code {code}"
+                    ));
+                }
+            }
+            WAIT_TIMEOUT => {
+                eprintln!(
+                    "deepwork: lock helper in session {session_id} did not finish within {} ms",
+                    LOCK_HELPER_TIMEOUT.as_millis()
+                );
+            }
+            _ => {
+                errors.push(format!(
+                    "waiting for lock helper in session {session_id} failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+pub(crate) fn filter_active_user_sessions(sessions: &[(u32, WTS_CONNECTSTATE_CLASS)]) -> Vec<u32> {
+    sessions
+        .iter()
+        .filter_map(|&(id, state)| (id != 0 && state == WTSActive).then_some(id))
+        .collect()
+}
+
+pub(crate) fn session_flags_is_locked(level: u32, session_flags: i32) -> bool {
+    level == 1 && session_flags == WTS_SESSIONSTATE_LOCK as i32
+}
+
+fn active_user_sessions() -> Result<Vec<u32>, String> {
+    let mut ptr: *mut WTS_SESSION_INFOW = null_mut();
+    let mut count: u32 = 0;
+    // SAFETY: valid out pointers; buffer is freed by `WtsBuf`.
+    let ok =
+        unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut ptr, &mut count) };
+    if ok == 0 {
+        return Err(format!(
+            "WTSEnumerateSessionsW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let _guard = WtsBuf(ptr.cast());
+    if ptr.is_null() || count == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `WTSEnumerateSessionsW` succeeded and returned `count` valid entries.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+    let pairs: Vec<(u32, WTS_CONNECTSTATE_CLASS)> =
+        slice.iter().map(|s| (s.SessionId, s.State)).collect();
+    Ok(filter_active_user_sessions(&pairs))
+}
+
+fn is_session_locked(session_id: u32) -> bool {
+    let mut buf = MaybeUninit::<*mut u16>::uninit();
+    let mut bytes: u32 = 0;
+    // SAFETY: valid out pointers; on success WTS writes `buf` and `WtsBuf` frees it.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSSessionInfoEx,
+            buf.as_mut_ptr(),
+            &mut bytes,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    // SAFETY: `WTSQuerySessionInformationW` succeeded and initialized `buf`.
+    let buf = unsafe { buf.assume_init() };
+    let _guard = WtsBuf(buf.cast());
+    let Some(ptr) = NonNull::new(buf) else {
+        return false;
+    };
+    if (bytes as usize) < size_of::<WTSINFOEXW>() {
+        return false;
+    }
+    // SAFETY: `ptr` is non-null, `bytes >= size_of::<WTSINFOEXW>()`, and `buf` is valid for reads.
+    let info = unsafe { ptr.cast::<WTSINFOEXW>().read_unaligned() };
+    if info.Level != 1 {
+        return false;
+    }
+    // SAFETY: `info.Level == 1` selects `WTSInfoExLevel1`.
+    let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+    session_flags_is_locked(info.Level, flags)
+}
+
+fn current_session_id() -> Option<u32> {
+    let mut session: u32 = 0;
+    // SAFETY: valid out pointer; `GetCurrentProcessId` has no preconditions.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    (ok != 0 && session != 0).then_some(session)
+}
+
+fn spawn_lock_helper(session_id: u32) -> Result<OwnedHandle, String> {
+    let me = std::env::current_exe().map_err(|e| format!("cannot locate current_exe: {e}"))?;
+    let exe = wide(&me.to_string_lossy());
+    let mut line = wide(&format!("\"{}\" {LOCK_SCREEN}", me.display()));
+    let mut desktop = wide(r"winsta0\default");
+
+    // SAFETY: valid NUL-terminated UTF-16 buffers and out pointers; every handle
+    // is wrapped in `OwnedHandle` and closed on drop.
+    unsafe {
+        let mut raw_token: HANDLE = null_mut();
+        if WTSQueryUserToken(session_id, &mut raw_token) == 0 {
+            return Err(format!(
+                "WTSQueryUserToken failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let token = OwnedHandle::from_raw_handle(raw_token as RawHandle);
+
+        let mut startup: STARTUPINFOW = zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.lpDesktop = desktop.as_mut_ptr();
+        let mut info: PROCESS_INFORMATION = zeroed();
+        if CreateProcessAsUserW(
+            token.as_raw_handle() as HANDLE,
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        ) == 0
+        {
+            return Err(format!(
+                "CreateProcessAsUserW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
+        Ok(OwnedHandle::from_raw_handle(info.hProcess as RawHandle))
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: we own this open registry key handle.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+struct WtsBuf(*mut c_void);
+
+impl Drop for WtsBuf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: pointer was allocated by WTS APIs.
+            unsafe { WTSFreeMemory(self.0) };
+        }
+    }
+}

@@ -73,6 +73,58 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
     d.present(Some(&ctx.window));
 }
 
+/// Ask for explicit confirmation before freezing the computer.
+///
+/// When `until_heading` is `true`, the heading reads `"Freeze until <time>?"`;
+/// otherwise it reads `"Freeze for <duration>?"`.
+pub fn confirm_freeze_with_hooks(
+    ctx: &Rc<Ctx>,
+    minutes: u32,
+    now: f64,
+    until_heading: bool,
+    on_start: impl Fn() + 'static,
+    on_done: impl Fn() + 'static,
+) {
+    let until = deepwork_core::format_time(now + minutes as f64 * 60.0);
+    let duration = deepwork_core::format_duration(minutes as f64 * 60.0);
+    let heading = if until_heading {
+        format!("Freeze until {until}?")
+    } else {
+        format!("Freeze for {duration}?")
+    };
+    let body = format!(
+        "Save your work first. Your screen will lock now for {duration} and keep locking until {until}. This can't be cancelled."
+    );
+    let d = adw::AlertDialog::new(Some(&heading), Some(&body));
+    d.add_response("cancel", "Cancel");
+    d.add_response("freeze", "Freeze");
+    d.set_response_appearance("freeze", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+
+    let ctx2 = ctx.clone();
+    let on_done = Rc::new(on_done);
+    d.connect_response(None, move |_, r| {
+        if r != "freeze" {
+            return;
+        }
+        on_start();
+        let on_done = Rc::clone(&on_done);
+        ctx2.act(
+            move |c| c.freeze(minutes),
+            move |_| {
+                on_done();
+            },
+        );
+    });
+    d.present(Some(&ctx.window));
+}
+
+/// Ask for explicit confirmation before freezing the computer for `minutes`.
+pub fn confirm_freeze(ctx: &Rc<Ctx>, minutes: u32) {
+    confirm_freeze_with_hooks(ctx, minutes, deepwork_core::now(), false, || {}, || {});
+}
+
 /// Configuration for [`confirm_action_with_cooldown`].
 pub struct CooldownDialogSpec {
     pub action: ExitCooldownAction,

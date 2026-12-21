@@ -1194,6 +1194,93 @@ fn verify_flatpak_and_snap_trees_on_disk() {
 }
 
 #[test]
+fn website_rule_narrower_conflict_and_overlap_detection() {
+    // Narrower path on same host conflicts with bare domain or broader path.
+    assert!(website_rule_has_narrower_conflict(
+        "youtube.com",
+        "youtube.com/shorts"
+    ));
+    assert!(website_rule_has_narrower_conflict(
+        "youtube.com/watch",
+        "youtube.com/watch/bad"
+    ));
+    assert!(website_rule_has_narrower_conflict(
+        "youtube.com/watch",
+        "youtube.com/watch"
+    ));
+
+    // Narrower path on subdomain or parent host conflicts.
+    assert!(website_rule_has_narrower_conflict(
+        "youtube.com",
+        "m.youtube.com/shorts"
+    ));
+    assert!(website_rule_has_narrower_conflict(
+        "m.youtube.com",
+        "youtube.com/shorts"
+    ));
+    assert!(website_rule_has_narrower_conflict(
+        "m.youtube.com/watch",
+        "youtube.com/watch/bad"
+    ));
+
+    // Wildcard narrower or cross-overlapping paths conflict.
+    assert!(website_rule_has_narrower_conflict(
+        "reddit.com/r/*",
+        "reddit.com/r/all/top"
+    ));
+    assert!(website_rule_has_narrower_conflict(
+        "reddit.com/r/all",
+        "reddit.com/r/*/top"
+    ));
+
+    // Bare-domain or strictly broader path deny is NOT a narrower conflict
+    // (intentional parent block for block-mode path exceptions).
+    assert!(!website_rule_has_narrower_conflict(
+        "youtube.com/@mitocw",
+        "youtube.com"
+    ));
+    assert!(!website_rule_has_narrower_conflict(
+        "youtube.com/watch/good",
+        "youtube.com/watch"
+    ));
+    assert!(!website_rule_has_narrower_conflict(
+        "youtube.com",
+        "youtube.com"
+    ));
+
+    // Disjoint paths or unrelated hosts do not conflict.
+    assert!(!website_rule_has_narrower_conflict(
+        "youtube.com/@mitocw",
+        "youtube.com/shorts"
+    ));
+    assert!(!website_rule_has_narrower_conflict(
+        "notyoutube.com",
+        "youtube.com/shorts"
+    ));
+    assert!(!website_rule_has_narrower_conflict(
+        "reddit.com/r/*/top",
+        "reddit.com/u/*/top"
+    ));
+
+    // General overlap covers both directions (bare vs path, subdomain vs parent, wildcards).
+    assert!(website_rule_overlaps("youtube.com", "m.youtube.com/shorts"));
+    assert!(website_rule_overlaps("youtube.com/watch", "m.youtube.com"));
+    assert!(website_rule_overlaps(
+        "youtube.com/watch",
+        "m.youtube.com/watch/bad"
+    ));
+    assert!(website_rule_overlaps(
+        "reddit.com/r/all",
+        "reddit.com/r/*/top"
+    ));
+    assert!(!website_rule_overlaps(
+        "youtube.com/@mitocw",
+        "m.youtube.com/shorts"
+    ));
+    assert!(!website_rule_overlaps("example.com", "notexample.com"));
+}
+
+#[test]
 fn legacy_block_config_and_settings_json_deserialize_without_block_page_fields() {
     let legacy_block = r#"{"name":"Focus","color":"blue","websites":["reddit.com"]}"#;
     let cfg: BlockConfig = serde_json::from_str(legacy_block).unwrap();
