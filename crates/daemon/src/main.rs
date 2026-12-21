@@ -500,8 +500,43 @@ fn allow_user(path: &Path, id: &str) -> std::io::Result<()> {
     write_atomic(path, text.as_bytes(), 0o644)
 }
 
-fn run() {
-    let defaults = platform::default_paths();
+#[derive(Debug)]
+enum CliAction {
+    Version,
+    AllowUser {
+        opts: Options,
+        config_path: PathBuf,
+        id: String,
+    },
+    Cleanup {
+        opts: Options,
+        force_recovery: bool,
+    },
+    Serve {
+        opts: Options,
+        config_path: PathBuf,
+        socket: PathBuf,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliError {
+    Usage,
+    Message(&'static str),
+}
+
+fn parse_proxy_ports(value: &str) -> Result<(u16, u16), CliError> {
+    let (t, h) = value.split_once(',').ok_or(CliError::Usage)?;
+    let tls = t.parse().map_err(|_| CliError::Usage)?;
+    let http = h.parse().map_err(|_| CliError::Usage)?;
+    Ok((tls, http))
+}
+
+fn parse_cli_args<I, S>(args: I, defaults: platform::Paths) -> Result<CliAction, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut opts = Options {
         root: PathBuf::from("/"),
         state_dir: defaults.state_dir,
@@ -515,19 +550,22 @@ fn run() {
     let mut cleanup = false;
     let mut force_recovery = false;
     let mut allow: Option<String> = None;
-    let mut args = std::env::args().skip(1).filter(|a| a != "--service");
+    let mut args = args
+        .into_iter()
+        .map(Into::into)
+        .filter(|a| a != "--service");
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--allow-user" => allow = Some(args.next().unwrap_or_else(|| usage())),
+            "--allow-user" => allow = Some(args.next().ok_or(CliError::Usage)?),
             "--sandbox" => {
-                let dir = PathBuf::from(args.next().unwrap_or_else(|| usage()));
+                let dir = PathBuf::from(args.next().ok_or(CliError::Usage)?);
                 opts.state_dir = dir.join("state");
                 config_path = dir.join("config.json");
                 socket.get_or_insert_with(|| dir.join("deepwork.sock"));
                 opts.root = dir;
                 opts.sandbox = true;
             }
-            "--socket" => socket = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--socket" => socket = Some(args.next().ok_or(CliError::Usage)?.into()),
             "--cleanup" => cleanup = true,
             "--force-recovery" => force_recovery = true,
             "--net" => opts.force_net = true,
@@ -535,61 +573,77 @@ fn run() {
                 opts.filter_uid_min = args
                     .next()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| usage())
+                    .ok_or(CliError::Usage)?;
             }
             "--proxy-ports" => {
-                let v = args.next().unwrap_or_else(|| usage());
-                let (t, h) = v.split_once(',').unwrap_or_else(|| usage());
-                opts.filter_ports = (
-                    t.parse().unwrap_or_else(|_| usage()),
-                    h.parse().unwrap_or_else(|_| usage()),
-                );
+                let v = args.next().ok_or(CliError::Usage)?;
+                opts.filter_ports = parse_proxy_ports(&v)?;
             }
-            "--version" => {
-                println!("deepwork-daemon {}", deepwork_core::VERSION);
-                return;
-            }
-            _ => usage(),
+            "--version" => return Ok(CliAction::Version),
+            _ => return Err(CliError::Usage),
         }
     }
     if force_recovery && !cleanup {
-        eprintln!("deepwork: --force-recovery may only be used with --cleanup");
-        usage();
+        return Err(CliError::Message(
+            "--force-recovery may only be used with --cleanup",
+        ));
+    }
+    if let Some(id) = allow {
+        return Ok(CliAction::AllowUser {
+            opts,
+            config_path,
+            id,
+        });
+    }
+    if cleanup {
+        return Ok(CliAction::Cleanup {
+            opts,
+            force_recovery,
+        });
     }
     let socket = socket.unwrap_or_else(|| DEFAULT_SOCKET.into());
+    Ok(CliAction::Serve {
+        opts,
+        config_path,
+        socket,
+    })
+}
+
+fn prepare_data_dir(opts: &Options) -> Result<(), String> {
     // Windows: the data folder must belong to administrators before
     // anything in it is trusted or written (any user may create folders in
     // C:\ProgramData, so it might be theirs).
     #[cfg(windows)]
-    if !opts.sandbox
-        && let Err(e) = platform::windows::prepare_data_dir(&opts.state_dir)
-    {
-        eprintln!(
-            "deepwork: cannot make {} safe: {e}",
-            opts.state_dir.parent().unwrap_or(&opts.state_dir).display()
-        );
-        std::process::exit(1);
+    if !opts.sandbox {
+        platform::windows::prepare_data_dir(&opts.state_dir).map_err(|e| {
+            format!(
+                "cannot make {} safe: {e}",
+                opts.state_dir.parent().unwrap_or(&opts.state_dir).display()
+            )
+        })?;
     }
-    if let Some(id) = allow {
-        match allow_user(&config_path, &id) {
-            Ok(()) => println!("{id} may now control DeepWork (restart the service to apply)."),
-            Err(e) => {
-                eprintln!("deepwork: cannot update {}: {e}", config_path.display());
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
+    #[cfg(not(windows))]
+    let _ = opts;
+    Ok(())
+}
 
-    if let Err(e) = fs::create_dir_all(&opts.state_dir) {
-        eprintln!("deepwork: cannot create {}: {e}", opts.state_dir.display());
-        std::process::exit(1);
-    }
+fn run_allow_user(opts: &Options, config_path: &Path, id: &str) -> Result<(), String> {
+    prepare_data_dir(opts)?;
+    allow_user(config_path, id)
+        .map_err(|e| format!("cannot update {}: {e}", config_path.display()))?;
+    println!("{id} may now control DeepWork (restart the service to apply).");
+    Ok(())
+}
+
+fn prepare_runtime(opts: &Options) -> Result<(PathBuf, Enforcer), String> {
+    prepare_data_dir(opts)?;
+    fs::create_dir_all(&opts.state_dir)
+        .map_err(|e| format!("cannot create {}: {e}", opts.state_dir.display()))?;
     let _ = set_mode(&opts.state_dir, 0o700);
     #[cfg(unix)]
     raise_open_files_limit();
 
-    let platform = platform::native(&opts);
+    let platform = platform::native(opts);
     // The sandbox starts from a copy of the real hosts file.
     if opts.sandbox
         && let Some(hosts) = platform.system.hosts_file()
@@ -599,38 +653,62 @@ fn run() {
         let _ = fs::copy(platform::system_hosts_file(), &hosts);
     }
     let state_file = opts.state_dir.join("state.json");
-    let mut enforcer = Enforcer::new(platform, &opts);
-    if cleanup {
-        let boot_id = enforcer.boot_id();
-        if let Err(e) = check_cleanup_allowed(
-            &state_file,
-            deepwork_core::now(),
-            &boot_id,
-            force_recovery,
-            is_rescue_environment(),
-        ) {
-            eprintln!("deepwork: {e}");
-            std::process::exit(1);
-        }
-        match enforcer.cleanup() {
-            Ok(()) => println!("DeepWork blocks removed from the system."),
-            Err(e) => {
-                eprintln!("deepwork: cleanup failed: {e}");
-                std::process::exit(1)
-            }
-        }
-        return;
-    }
+    let enforcer = Enforcer::new(platform, opts);
+    Ok((state_file, enforcer))
+}
 
-    let loaded = persist::load(&state_file).unwrap_or_else(|e| {
-        eprintln!("deepwork: {e}");
-        std::process::exit(1);
-    });
+fn run_cleanup(opts: &Options, force_recovery: bool) -> Result<(), String> {
+    let (state_file, mut enforcer) = prepare_runtime(opts)?;
+    let boot_id = enforcer.boot_id();
+    check_cleanup_allowed(
+        &state_file,
+        deepwork_core::now(),
+        &boot_id,
+        force_recovery,
+        is_rescue_environment(),
+    )?;
+    enforcer
+        .cleanup()
+        .map_err(|e| format!("cleanup failed: {e}"))?;
+    println!("DeepWork blocks removed from the system.");
+    Ok(())
+}
+
+fn format_startup_banner(caps: &deepwork_core::protocol::Capabilities, socket: &Path) -> String {
+    let missing: Vec<&str> = [
+        ("apps", caps.apps),
+        ("window titles", caps.window_titles),
+        ("browser policies", caps.browser_policies),
+        ("encrypted DNS blocking", caps.encrypted_dns),
+        ("HTTPS filter", caps.https_filter),
+        ("freeze", caps.freeze),
+        ("hardcore", caps.hardcore),
+    ]
+    .iter()
+    .filter(|(_, ok)| !ok)
+    .map(|(name, _)| *name)
+    .collect();
+    format!(
+        "deepwork: daemon {} running on {}, socket {}{}",
+        deepwork_core::VERSION,
+        caps.os,
+        socket.display(),
+        if missing.is_empty() {
+            String::new()
+        } else {
+            format!(" (not available here: {})", missing.join(", "))
+        }
+    )
+}
+
+fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(), String> {
+    let (state_file, mut enforcer) = prepare_runtime(opts)?;
+    let loaded = persist::load(&state_file).map_err(|e| e.to_string())?;
     // A sandbox without a config file is a developer's test: anyone may use it.
     let allowed = if opts.sandbox && !config_path.exists() {
         None
     } else {
-        Some(allowed_users(&config_path))
+        Some(allowed_users(config_path))
     };
 
     let caps = enforcer.capabilities();
@@ -657,30 +735,7 @@ fn run() {
             }
         });
     }
-    let missing: Vec<&str> = [
-        ("apps", caps.apps),
-        ("window titles", caps.window_titles),
-        ("browser policies", caps.browser_policies),
-        ("encrypted DNS blocking", caps.encrypted_dns),
-        ("HTTPS filter", caps.https_filter),
-        ("freeze", caps.freeze),
-        ("hardcore", caps.hardcore),
-    ]
-    .iter()
-    .filter(|(_, ok)| !ok)
-    .map(|(name, _)| *name)
-    .collect();
-    eprintln!(
-        "deepwork: daemon {} running on {}, socket {}{}",
-        deepwork_core::VERSION,
-        caps.os,
-        socket.display(),
-        if missing.is_empty() {
-            String::new()
-        } else {
-            format!(" (not available here: {})", missing.join(", "))
-        }
-    );
+    eprintln!("{}", format_startup_banner(&caps, &socket));
 
     run_enforcement_loop(
         &daemon,
@@ -689,6 +744,42 @@ fn run() {
         shutting_down,
         Duration::from_millis(100),
     );
+    Ok(())
+}
+
+fn run() {
+    let action = match parse_cli_args(std::env::args().skip(1), platform::default_paths()) {
+        Ok(action) => action,
+        Err(CliError::Usage) => usage(),
+        Err(CliError::Message(msg)) => {
+            eprintln!("deepwork: {msg}");
+            usage();
+        }
+    };
+    let result = match action {
+        CliAction::Version => {
+            println!("deepwork-daemon {}", deepwork_core::VERSION);
+            Ok(())
+        }
+        CliAction::AllowUser {
+            opts,
+            config_path,
+            id,
+        } => run_allow_user(&opts, &config_path, &id),
+        CliAction::Cleanup {
+            opts,
+            force_recovery,
+        } => run_cleanup(&opts, force_recovery),
+        CliAction::Serve {
+            opts,
+            config_path,
+            socket,
+        } => run_daemon(&opts, &config_path, socket),
+    };
+    if let Err(e) = result {
+        eprintln!("deepwork: {e}");
+        std::process::exit(1);
+    }
 }
 
 fn run_enforcement_loop(
