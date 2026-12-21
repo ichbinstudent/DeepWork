@@ -620,8 +620,36 @@ impl Block {
 
     /// Whether a newly started `Strict` or `Hardcore` session is still within
     /// its short undo grace window.
+    ///
+    /// Undo grace applies only to standalone manual sessions and ends as soon
+    /// as a scheduled or daily usage window is active.
     pub fn in_undo_grace(&self, now: f64) -> bool {
-        self.config.lock.is_strict() && self.rt.undo_grace_until > now && self.session_active(now)
+        self.in_undo_grace_in(now, &current_zone())
+    }
+
+    /// [`Block::in_undo_grace`] evaluated in `zone`.
+    pub fn in_undo_grace_in(&self, now: f64, zone: &TimeZone) -> bool {
+        self.config.lock.is_strict()
+            && self.rt.undo_grace_until > now
+            && self.session_active(now)
+            && self.sched_window_in(now, zone).is_none()
+            && self.usage_window_in(now, zone).is_none()
+    }
+
+    /// [`Block::in_undo_grace`] using a precomputed [`CompiledSchedule`],
+    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
+    pub fn in_undo_grace_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        self.config.lock.is_strict()
+            && self.rt.undo_grace_until > now
+            && self.session_active(now)
+            && self.sched_window_at(now, compiled, mow).is_none()
+            && self.usage_window_in(now, zone).is_none()
     }
 
     /// Whether a cooldown unlock request is currently counting down.
@@ -640,12 +668,18 @@ impl Block {
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {
-        self.running_locked_for_window(now, boot_id, self.in_window(now))
+        self.running_locked_for_window(now, boot_id, self.in_window(now), self.in_undo_grace(now))
     }
 
-    fn running_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
+    fn running_locked_for_window(
+        &self,
+        _now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
         in_window
-            && !self.in_undo_grace(now)
+            && !in_undo_grace
             && match self.config.lock {
                 LockKind::None => false,
                 LockKind::Restart => {
@@ -660,9 +694,16 @@ impl Block {
         self.running_locked(now, boot_id) && self.rt.session_unlocked_until <= now
     }
 
-    /// [`Block::session_locked`] computed from an already-resolved `in_window` flag.
-    pub fn session_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
-        self.running_locked_for_window(now, boot_id, in_window)
+    /// [`Block::session_locked`] computed from already-resolved `in_window` and
+    /// `in_undo_grace` flags.
+    pub fn session_locked_for_window(
+        &self,
+        now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
+        self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
             && self.rt.session_unlocked_until <= now
     }
 
@@ -672,9 +713,16 @@ impl Block {
             && self.rt.settings_unlocked_until <= now
     }
 
-    /// [`Block::settings_locked`] computed from an already-resolved `in_window` flag.
-    pub fn settings_locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
-        (self.running_locked_for_window(now, boot_id, in_window)
+    /// [`Block::settings_locked`] computed from already-resolved `in_window`
+    /// and `in_undo_grace` flags.
+    pub fn settings_locked_for_window(
+        &self,
+        now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
+        (self.running_locked_for_window(now, boot_id, in_window, in_undo_grace)
             || self.protection_active(now, boot_id))
             && self.rt.settings_unlocked_until <= now
     }
@@ -692,10 +740,17 @@ impl Block {
         self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
     }
 
-    /// [`Block::locked`] computed from an already-resolved `in_window` flag.
-    pub fn locked_for_window(&self, now: f64, boot_id: &str, in_window: bool) -> bool {
-        self.session_locked_for_window(now, boot_id, in_window)
-            || self.settings_locked_for_window(now, boot_id, in_window)
+    /// [`Block::locked`] computed from already-resolved `in_window` and
+    /// `in_undo_grace` flags.
+    pub fn locked_for_window(
+        &self,
+        now: f64,
+        boot_id: &str,
+        in_window: bool,
+        in_undo_grace: bool,
+    ) -> bool {
+        self.session_locked_for_window(now, boot_id, in_window, in_undo_grace)
+            || self.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
     }
 
     /// End of the current hardcore window: while it runs, nobody gets
@@ -708,9 +763,15 @@ impl Block {
         self.window(now).map(|w| w.1)
     }
 
-    /// [`Block::hardcore_until`] computed from an already-resolved active `window`.
-    pub fn hardcore_until_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<f64> {
-        if self.config.lock != LockKind::Hardcore || self.in_undo_grace(now) {
+    /// [`Block::hardcore_until`] computed from an already-resolved active
+    /// `window` and `in_undo_grace` flag.
+    pub fn hardcore_until_for_window(
+        &self,
+        _now: f64,
+        window: Option<(f64, f64)>,
+        in_undo_grace: bool,
+    ) -> Option<f64> {
+        if self.config.lock != LockKind::Hardcore || in_undo_grace {
             return None;
         }
         window.map(|w| w.1)
