@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, LockKind, MAX_WARNING_MINUTES, TimeZone, current_zone,
-    minute_of_week_in, system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
+    TimeZone, current_zone, minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -72,6 +72,12 @@ impl Daemon {
         }
         if self.p.freeze_skip_until != 0.0 && self.p.freeze_skip_until <= now {
             self.p.freeze_skip_until = 0.0;
+            self.runtime_dirty = true;
+        }
+        if self.p.freeze_exit_cooldown_until != 0.0
+            && now > self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE
+        {
+            self.p.freeze_exit_cooldown_until = 0.0;
             self.runtime_dirty = true;
         }
         let frozen = self.effective_frozen_until_at(now, mow) > now;
