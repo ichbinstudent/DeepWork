@@ -411,6 +411,8 @@ fn freeze_item_omitted_when_unsupported_on_windows() {
         hardcore: false,
         usage_limit_apps: true,
         usage_limit_websites: false,
+        idle_detection: true,
+        foreground_metering: true,
     };
     let (_, items) = compute(Some(&s), None, 0.0, None);
     assert!(!items.iter().any(|i| {

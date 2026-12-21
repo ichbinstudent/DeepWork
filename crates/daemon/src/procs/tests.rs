@@ -838,7 +838,7 @@ fn enforce_and_meter_reports_all_metered_blocks_without_terminating() {
         ..Default::default()
     };
 
-    let (reported, active) = k.enforce_and_meter(&enforce, &meter);
+    let (reported, active) = k.enforce_and_meter(&enforce, &meter, None);
     // Only the enforced app (steam) was terminated; discord was metered only.
     assert_eq!(*log.lock().unwrap(), vec![(11, false)]);
     assert_eq!(reported, vec![("steam".into(), "BlockedGames".into())]);
@@ -848,12 +848,93 @@ fn enforce_and_meter_reports_all_metered_blocks_without_terminating() {
 
     // Metering without any enforce rules also works and touches no processes.
     log.lock().unwrap().clear();
-    let (reported2, active2) = k.enforce_and_meter(&AppRules::default(), &meter);
+    let (reported2, active2) = k.enforce_and_meter(&AppRules::default(), &meter, None);
     assert!(reported2.is_empty());
     assert!(log.lock().unwrap().is_empty());
     assert!(active2.contains("b1"));
     assert!(active2.contains("b2"));
     assert!(!active2.contains("b3"));
+}
+
+#[test]
+fn enforce_and_meter_filters_by_foreground_pid_and_app_unit_while_blocking_background_apps() {
+    let processes = vec![
+        Proc {
+            pid: 10,
+            comm: "discord".into(),
+            exe: "/usr/bin/discord".into(),
+            app_unit: Some("app-discord.scope".into()),
+            start_time: 1,
+            ..Default::default()
+        },
+        Proc {
+            pid: 11,
+            comm: "discord-gpu".into(),
+            exe: "/usr/bin/discord-gpu".into(),
+            app_unit: Some("app-discord.scope".into()),
+            start_time: 1,
+            ..Default::default()
+        },
+        Proc {
+            pid: 20,
+            comm: "spotify".into(),
+            exe: "/usr/bin/spotify".into(),
+            app_unit: Some("app-spotify.scope".into()),
+            start_time: 1,
+            ..Default::default()
+        },
+        Proc {
+            pid: 30,
+            comm: "steam".into(),
+            exe: "/usr/bin/steam".into(),
+            app_unit: Some("app-steam.scope".into()),
+            start_time: 1,
+            ..Default::default()
+        },
+    ];
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = fake_killer(Fake(processes, log.clone()));
+
+    let enforce = AppRules {
+        block: vec![("steam".into(), "BlockedGames".into())],
+        ..Default::default()
+    };
+    let meter = MeterAppRules {
+        block: vec![
+            ("b_discord".into(), vec!["discord".into()]),
+            ("b_spotify".into(), vec!["spotify".into()]),
+        ],
+        ..Default::default()
+    };
+
+    // Foreground PID 11 shares app_unit with discord (PID 10), so discord is
+    // metered while background spotify is paused; blocked background steam is
+    // still terminated.
+    let fg_discord_helper = HashSet::from([11]);
+    let (reported, active) = k.enforce_and_meter(&enforce, &meter, Some(&fg_discord_helper));
+    assert_eq!(*log.lock().unwrap(), vec![(30, false)]);
+    assert_eq!(reported, vec![("steam".into(), "BlockedGames".into())]);
+    assert_eq!(active, HashSet::from(["b_discord".to_string()]));
+
+    // Direct foreground PID match meters spotify only.
+    let fg_spotify = HashSet::from([20]);
+    let (_, active_spotify) = k.enforce_and_meter(&AppRules::default(), &meter, Some(&fg_spotify));
+    assert_eq!(active_spotify, HashSet::from(["b_spotify".to_string()]));
+
+    // Empty foreground PID set (e.g. desktop background focused) meters nothing
+    // while still terminating blocked background apps.
+    log.lock().unwrap().clear();
+    let fg_empty = HashSet::new();
+    let (_, active_empty) = k.enforce_and_meter(&enforce, &meter, Some(&fg_empty));
+    assert!(active_empty.is_empty());
+    assert_eq!(*log.lock().unwrap(), vec![(30, false)]);
+
+    // `None` falls back to process-table metering (both apps metered).
+    let (_, active_fallback) = k.enforce_and_meter(&AppRules::default(), &meter, None);
+    assert_eq!(
+        active_fallback,
+        HashSet::from(["b_discord".to_string(), "b_spotify".to_string()])
+    );
 }
 
 #[cfg(target_os = "linux")]

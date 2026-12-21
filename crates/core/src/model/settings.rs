@@ -19,9 +19,14 @@ pub const MAX_WARNING_MINUTES: u32 = 60;
 pub const MAX_FREEZE_SCHEDULE_WINDOW_MINUTES: u32 = 12 * 60;
 /// Minimum unlocked gap between consecutive scheduled freeze windows (30 minutes).
 pub const MIN_FREEZE_SCHEDULE_GAP_MINUTES: u32 = 30;
+/// Default OS inactivity timeout (in minutes) before focus stats and usage
+/// metering pause.
+pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u32 = 3;
+/// Maximum configurable OS inactivity timeout in minutes (4 hours).
+pub const MAX_IDLE_TIMEOUT_MINUTES: u32 = 240;
 
 /// Global switches that make website blocking harder to get around, plus
-/// notification and recurring freeze preferences.
+/// notification, activity gating, and recurring freeze preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -41,6 +46,12 @@ pub struct Settings {
     /// Whether the recurring weekly freeze schedule is active.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub freeze_schedule_enabled: bool,
+    /// Minutes of OS inactivity before focus stats and usage metering pause
+    /// (`0` disables idle pause; screen-lock still pauses accounting).
+    pub idle_timeout_minutes: u32,
+    /// Whether daily app usage limits only meter processes matching the active
+    /// foreground window when supported by the desktop session.
+    pub foreground_app_metering: bool,
 }
 
 impl Settings {
@@ -71,6 +82,8 @@ impl Default for Settings {
             warning_minutes: DEFAULT_WARNING_MINUTES.to_vec(),
             freeze_schedule: Vec::new(),
             freeze_schedule_enabled: false,
+            idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
+            foreground_app_metering: true,
         }
     }
 }
@@ -216,10 +229,21 @@ pub fn validate_freeze_schedule(ranges: &[[u32; 2]]) -> Result<Vec<[u32; 2]>, Va
     Ok(normalized)
 }
 
+/// Validate OS inactivity timeout in minutes (`0` disables idle pause; max [`MAX_IDLE_TIMEOUT_MINUTES`]).
+pub fn validate_idle_timeout_minutes(minutes: u32) -> Result<u32, ValidationError> {
+    if minutes > MAX_IDLE_TIMEOUT_MINUTES {
+        return invalid(format!(
+            "Idle timeout must be between 0 and {MAX_IDLE_TIMEOUT_MINUTES} minutes"
+        ));
+    }
+    Ok(minutes)
+}
+
 /// Validate and normalize [`Settings`] coming from a client.
 pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationError> {
     settings.warning_minutes = validate_warning_minutes(&settings.warning_minutes)?;
     settings.freeze_schedule = validate_freeze_schedule(&settings.freeze_schedule)?;
+    settings.idle_timeout_minutes = validate_idle_timeout_minutes(settings.idle_timeout_minutes)?;
     Ok(settings)
 }
 

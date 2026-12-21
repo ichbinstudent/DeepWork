@@ -427,6 +427,10 @@ pub struct Capabilities {
     pub usage_limit_apps: bool,
     /// Automatically meter website visits via the HTTPS filter for daily usage limits.
     pub usage_limit_websites: bool,
+    /// Detect OS user inactivity and screen-lock state for focus stats and usage metering.
+    pub idle_detection: bool,
+    /// Inspect the active foreground window PID so app usage limits meter only foreground apps.
+    pub foreground_metering: bool,
 }
 
 impl Capabilities {
@@ -451,6 +455,8 @@ impl Capabilities {
             hardcore: true,
             usage_limit_apps: true,
             usage_limit_websites: true,
+            idle_detection: true,
+            foreground_metering: true,
         }
     }
 
