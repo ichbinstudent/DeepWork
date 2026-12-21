@@ -89,6 +89,286 @@ pub struct CooldownDialogSpec {
 /// the cooldown-gated action.
 pub type CooldownOp = Arc<dyn Fn(&Client) -> Result<(), ClientError> + Send + Sync + 'static>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DialogPhase {
+    Idle,
+    ConfirmInFlight,
+    ExtendInFlight,
+    Completed,
+    Canceled,
+}
+
+impl DialogPhase {
+    pub(super) fn is_busy(self) -> bool {
+        matches!(self, Self::ConfirmInFlight | Self::ExtendInFlight)
+    }
+
+    pub(super) fn should_cancel_on_close(self) -> bool {
+        !matches!(self, Self::Completed | Self::Canceled)
+    }
+
+    pub(super) fn begin_confirm(&mut self) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = Self::ConfirmInFlight;
+        true
+    }
+
+    pub(super) fn begin_extend(&mut self) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = Self::ExtendInFlight;
+        true
+    }
+
+    pub(super) fn finish_success(&mut self) {
+        *self = Self::Completed;
+    }
+
+    pub(super) fn finish_idle(&mut self) {
+        if self.is_busy() {
+            *self = Self::Idle;
+        }
+    }
+
+    pub(super) fn mark_canceled(&mut self) {
+        if *self != Self::Completed {
+            *self = Self::Canceled;
+        }
+    }
+}
+
+fn restore_focus_chain(guard: &AsyncFocusGuard, fallbacks: &[&gtk::Widget]) {
+    if guard.restore() {
+        return;
+    }
+    for widget in fallbacks {
+        if guard.restore_to(*widget) {
+            return;
+        }
+    }
+}
+
+struct CooldownDialogController {
+    ctx: Rc<Ctx>,
+    id: String,
+    action: ExitCooldownAction,
+    dialog: adw::Dialog,
+    countdown: gtk::Label,
+    detail: gtk::Label,
+    confirm: gtk::Button,
+    extend: gtk::Button,
+    keep: gtk::Button,
+    confirm_label: String,
+    ready_detail: String,
+    op: CooldownOp,
+    on_success: Box<dyn Fn()>,
+    phase: Cell<DialogPhase>,
+    saw_cooldown: Cell<bool>,
+}
+
+impl CooldownDialogController {
+    fn update_phase<R>(&self, f: impl FnOnce(&mut DialogPhase) -> R) -> R {
+        let mut phase = self.phase.get();
+        let out = f(&mut phase);
+        self.phase.set(phase);
+        out
+    }
+
+    fn refresh_ui(&self) {
+        let Some(b) = self.ctx.store.block(&self.id) else {
+            self.dialog.close();
+            return;
+        };
+        if !b.active {
+            self.dialog.close();
+            return;
+        }
+        let matching_until = if b.exit_cooldown_until > 0.0
+            && b.exit_cooldown_action.is_none_or(|a| a == self.action)
+        {
+            b.exit_cooldown_until
+        } else {
+            0.0
+        };
+        if matching_until > 0.0 {
+            self.saw_cooldown.set(true);
+        }
+        let view = describe_exit_cooldown_for(
+            matching_until,
+            deepwork_core::now(),
+            self.saw_cooldown.get(),
+            &self.confirm_label,
+            &self.ready_detail,
+        );
+        self.countdown.set_label(&view.countdown);
+        self.detail.set_label(&view.detail);
+        let busy = self.phase.get().is_busy();
+        self.confirm.set_sensitive(view.can_stop && !busy);
+        self.extend.set_visible(view.show_extend);
+        self.extend.set_sensitive(view.show_extend && !busy);
+        self.ctx.announce_change(
+            EXIT_COOLDOWN_ANNOUNCE_KEY,
+            view.phase.state_key(),
+            view.announcement.as_deref(),
+            view.priority,
+        );
+    }
+
+    fn handle_action_result(
+        &self,
+        res: Result<(), ClientError>,
+        focus_guard: Option<AsyncFocusGuard>,
+        close_on_error: bool,
+    ) {
+        match res {
+            Ok(()) => {
+                self.update_phase(DialogPhase::finish_success);
+                self.dialog.close();
+                (self.on_success)();
+            }
+            Err(ClientError::Refused {
+                code: Some(ErrorCode::Cooldown),
+                ..
+            }) => {
+                self.update_phase(DialogPhase::finish_idle);
+                self.refresh_ui();
+                if let Some(guard) = focus_guard {
+                    restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
+                }
+            }
+            Err(e) => {
+                self.update_phase(DialogPhase::finish_idle);
+                self.ctx
+                    .toast(&crate::util::log_and_format_client_error(&e));
+                if close_on_error {
+                    self.dialog.close();
+                } else {
+                    self.refresh_ui();
+                    if let Some(guard) = focus_guard {
+                        restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn arm_on_open(self: &Rc<Self>) {
+        let ctrl = Rc::clone(self);
+        let op = self.op.clone();
+        self.ctx.store.run_and_refresh(
+            move |c| op(c),
+            move |res| ctrl.handle_action_result(res, None, true),
+        );
+    }
+
+    fn on_extend_clicked(self: &Rc<Self>, btn: &gtk::Button) {
+        if !self.update_phase(DialogPhase::begin_extend) {
+            return;
+        }
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        btn.set_sensitive(false);
+        self.confirm.set_sensitive(false);
+        let ctrl = Rc::clone(self);
+        let id = self.id.clone();
+        self.ctx.store.run_and_refresh(
+            move |c| c.extend_exit(&id),
+            move |res| {
+                ctrl.update_phase(DialogPhase::finish_idle);
+                match res {
+                    Ok(()) => {
+                        ctrl.ctx.record_announcement_state(
+                            EXIT_COOLDOWN_ANNOUNCE_KEY,
+                            ExitCooldownPhase::Ready.state_key(),
+                        );
+                        ctrl.ctx.announce(
+                            "Ready window extended by 1 minute",
+                            gtk::AccessibleAnnouncementPriority::Medium,
+                        );
+                        ctrl.refresh_ui();
+                    }
+                    Err(e) => {
+                        ctrl.ctx
+                            .toast(&crate::util::log_and_format_client_error(&e));
+                        ctrl.refresh_ui();
+                    }
+                }
+                restore_focus_chain(
+                    &focus_guard,
+                    &[ctrl.confirm.upcast_ref(), ctrl.keep.upcast_ref()],
+                );
+            },
+        );
+    }
+
+    fn on_keep_clicked(&self) {
+        if self.phase.get().should_cancel_on_close() {
+            self.update_phase(DialogPhase::mark_canceled);
+            let id = self.id.clone();
+            self.ctx
+                .store
+                .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
+        }
+        self.dialog.close();
+    }
+
+    fn on_confirm_clicked(self: &Rc<Self>, btn: &gtk::Button) {
+        if !self.update_phase(DialogPhase::begin_confirm) {
+            return;
+        }
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        btn.set_sensitive(false);
+        self.extend.set_sensitive(false);
+        let ctrl = Rc::clone(self);
+        let op = self.op.clone();
+        self.ctx.store.run_and_refresh(
+            move |c| op(c),
+            move |res| ctrl.handle_action_result(res, Some(focus_guard), false),
+        );
+    }
+
+    fn on_closed(&self) {
+        self.ctx
+            .clear_announcement_state(EXIT_COOLDOWN_ANNOUNCE_KEY);
+        if self.phase.get().should_cancel_on_close() {
+            self.update_phase(DialogPhase::mark_canceled);
+            let id = self.id.clone();
+            self.ctx
+                .store
+                .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
+        }
+    }
+
+    fn connect_signals(self: &Rc<Self>) {
+        let ctrl = Rc::clone(self);
+        attach_periodic_timer(&self.dialog, Duration::from_millis(250), move || {
+            ctrl.refresh_ui();
+        });
+
+        let ctrl = Rc::clone(self);
+        self.extend.connect_clicked(move |btn| {
+            ctrl.on_extend_clicked(btn);
+        });
+
+        let ctrl = Rc::clone(self);
+        self.keep.connect_clicked(move |_| {
+            ctrl.on_keep_clicked();
+        });
+
+        let ctrl = Rc::clone(self);
+        self.confirm.connect_clicked(move |btn| {
+            ctrl.on_confirm_clicked(btn);
+        });
+
+        let ctrl = Rc::clone(self);
+        self.dialog.connect_closed(move |_| {
+            ctrl.on_closed();
+        });
+    }
+}
+
 /// Confirm a cooldown-gated action on an active unlocked (`LockKind::None`)
 /// block after the daemon-enforced per-action cooldown expires, allowing the
 /// user to cancel and keep the focus session running.
@@ -99,11 +379,6 @@ pub fn confirm_action_with_cooldown(
     op: CooldownOp,
     on_success: impl Fn() + 'static,
 ) {
-    let id = block_id;
-    let action = spec.action;
-    let on_success: Rc<dyn Fn()> = Rc::new(on_success);
-    let confirm_label = Rc::new(spec.confirm_label.clone());
-    let ready_detail = Rc::new(spec.ready_detail);
     let content = vbox(18);
 
     let heading = a11y::heading_label(&spec.heading, 2, "title-4");
@@ -161,270 +436,38 @@ pub fn confirm_action_with_cooldown(
     content.append(&buttons);
 
     let dialog = dialog_shell(&spec.window_title, 420, &content);
-    let completed = Rc::new(Cell::new(false));
-    let canceled = Rc::new(Cell::new(false));
-    let in_flight = Rc::new(Cell::new(false));
-    let extend_in_flight = Rc::new(Cell::new(false));
-    let already_armed = ctx.store.block(&id).is_some_and(|b| {
-        b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == action)
+    let already_armed = ctx.store.block(&block_id).is_some_and(|b| {
+        b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == spec.action)
     });
-    let saw_cooldown = Rc::new(Cell::new(already_armed));
+    let controller = Rc::new(CooldownDialogController {
+        ctx: ctx.clone(),
+        id: block_id,
+        action: spec.action,
+        dialog,
+        countdown,
+        detail,
+        confirm,
+        extend,
+        keep,
+        confirm_label: spec.confirm_label,
+        ready_detail: spec.ready_detail,
+        op,
+        on_success: Box::new(on_success),
+        phase: Cell::new(DialogPhase::Idle),
+        saw_cooldown: Cell::new(already_armed),
+    });
 
     ctx.record_announcement_state(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
         ExitCooldownPhase::Starting.state_key(),
     );
 
-    let refresh_ui: Rc<dyn Fn()> = {
-        let (
-            ctx,
-            id,
-            dialog,
-            countdown,
-            detail,
-            confirm,
-            extend,
-            in_flight,
-            extend_in_flight,
-            saw_cooldown,
-            confirm_label,
-            ready_detail,
-        ) = (
-            ctx.clone(),
-            id.clone(),
-            dialog.clone(),
-            countdown.clone(),
-            detail.clone(),
-            confirm.clone(),
-            extend.clone(),
-            in_flight.clone(),
-            extend_in_flight.clone(),
-            saw_cooldown.clone(),
-            confirm_label.clone(),
-            ready_detail.clone(),
-        );
-        Rc::new(move || {
-            let Some(b) = ctx.store.block(&id) else {
-                dialog.close();
-                return;
-            };
-            if !b.active {
-                dialog.close();
-                return;
-            }
-            let matching_until = if b.exit_cooldown_until > 0.0
-                && b.exit_cooldown_action.is_none_or(|a| a == action)
-            {
-                b.exit_cooldown_until
-            } else {
-                0.0
-            };
-            if matching_until > 0.0 {
-                saw_cooldown.set(true);
-            }
-            let now = deepwork_core::now();
-            let view = describe_exit_cooldown_for(
-                matching_until,
-                now,
-                saw_cooldown.get(),
-                confirm_label.as_str(),
-                ready_detail.as_str(),
-            );
-            countdown.set_label(&view.countdown);
-            detail.set_label(&view.detail);
-            let busy = in_flight.get() || extend_in_flight.get();
-            confirm.set_sensitive(view.can_stop && !busy);
-            extend.set_visible(view.show_extend);
-            extend.set_sensitive(view.show_extend && !busy);
-            ctx.announce_change(
-                EXIT_COOLDOWN_ANNOUNCE_KEY,
-                view.phase.state_key(),
-                view.announcement.as_deref(),
-                view.priority,
-            );
-        })
-    };
-
-    refresh_ui();
-
-    // Initiate the daemon cooldown on open when requested and not already armed.
+    controller.refresh_ui();
     if spec.arm_on_open && !already_armed {
-        let (ctx2, dialog2, completed2, refresh2, on_success2, op_rpc) = (
-            ctx.clone(),
-            dialog.clone(),
-            completed.clone(),
-            refresh_ui.clone(),
-            on_success.clone(),
-            op.clone(),
-        );
-        ctx.store.run_and_refresh(
-            move |c| op_rpc(c),
-            move |res| match res {
-                Ok(()) => {
-                    completed2.set(true);
-                    dialog2.close();
-                    on_success2();
-                }
-                Err(ClientError::Refused {
-                    code: Some(ErrorCode::Cooldown),
-                    ..
-                }) => {
-                    refresh2();
-                }
-                Err(e) => {
-                    ctx2.toast(&crate::util::log_and_format_client_error(&e));
-                    dialog2.close();
-                }
-            },
-        );
+        controller.arm_on_open();
     }
+    controller.connect_signals();
 
-    {
-        let refresh = refresh_ui.clone();
-        attach_periodic_timer(&dialog, Duration::from_millis(250), move || refresh());
-    }
-
-    {
-        let (ctx, id, extend_in_flight, in_flight, confirm, keep, refresh_ui) = (
-            ctx.clone(),
-            id.clone(),
-            extend_in_flight.clone(),
-            in_flight.clone(),
-            confirm.clone(),
-            keep.clone(),
-            refresh_ui.clone(),
-        );
-        extend.connect_clicked(move |btn| {
-            if in_flight.get() || extend_in_flight.get() {
-                return;
-            }
-            let focus_guard = AsyncFocusGuard::capture(btn);
-            extend_in_flight.set(true);
-            btn.set_sensitive(false);
-            confirm.set_sensitive(false);
-            let (ctx2, id_rpc, extend_in_flight2, confirm2, keep2, refresh2) = (
-                ctx.clone(),
-                id.clone(),
-                extend_in_flight.clone(),
-                confirm.clone(),
-                keep.clone(),
-                refresh_ui.clone(),
-            );
-            ctx.store.run_and_refresh(
-                move |c| c.extend_exit(&id_rpc),
-                move |res| {
-                    extend_in_flight2.set(false);
-                    match res {
-                        Ok(()) => {
-                            ctx2.record_announcement_state(
-                                EXIT_COOLDOWN_ANNOUNCE_KEY,
-                                ExitCooldownPhase::Ready.state_key(),
-                            );
-                            ctx2.announce(
-                                "Ready window extended by 1 minute",
-                                gtk::AccessibleAnnouncementPriority::Medium,
-                            );
-                            refresh2();
-                        }
-                        Err(e) => {
-                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
-                            refresh2();
-                        }
-                    }
-                    if !focus_guard.restore() && !focus_guard.restore_to(&confirm2) {
-                        focus_guard.restore_to(&keep2);
-                    }
-                },
-            );
-        });
-    }
-
-    {
-        let (ctx, id, dialog, canceled) =
-            (ctx.clone(), id.clone(), dialog.clone(), canceled.clone());
-        keep.connect_clicked(move |_| {
-            canceled.set(true);
-            let id = id.clone();
-            ctx.store
-                .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
-            dialog.close();
-        });
-    }
-
-    {
-        let (ctx, dialog, completed, in_flight, extend_in_flight, extend, refresh_ui, keep) = (
-            ctx.clone(),
-            dialog.clone(),
-            completed.clone(),
-            in_flight.clone(),
-            extend_in_flight.clone(),
-            extend.clone(),
-            refresh_ui.clone(),
-            keep.clone(),
-        );
-        confirm.connect_clicked(move |btn| {
-            if in_flight.get() || extend_in_flight.get() {
-                return;
-            }
-            let focus_guard = AsyncFocusGuard::capture(btn);
-            in_flight.set(true);
-            btn.set_sensitive(false);
-            extend.set_sensitive(false);
-            let (ctx2, dialog2, completed2, in_flight2, refresh2, keep2, on_success2, op_rpc) = (
-                ctx.clone(),
-                dialog.clone(),
-                completed.clone(),
-                in_flight.clone(),
-                refresh_ui.clone(),
-                keep.clone(),
-                on_success.clone(),
-                op.clone(),
-            );
-            ctx.store.run_and_refresh(
-                move |c| op_rpc(c),
-                move |res| {
-                    in_flight2.set(false);
-                    match res {
-                        Ok(()) => {
-                            completed2.set(true);
-                            dialog2.close();
-                            on_success2();
-                        }
-                        Err(ClientError::Refused {
-                            code: Some(ErrorCode::Cooldown),
-                            ..
-                        }) => {
-                            refresh2();
-                            if !focus_guard.restore() {
-                                focus_guard.restore_to(&keep2);
-                            }
-                        }
-                        Err(e) => {
-                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
-                            refresh2();
-                            if !focus_guard.restore() {
-                                focus_guard.restore_to(&keep2);
-                            }
-                        }
-                    }
-                },
-            );
-        });
-    }
-
-    {
-        let (ctx, id, completed, canceled) =
-            (ctx.clone(), id.clone(), completed.clone(), canceled.clone());
-        dialog.connect_closed(move |_| {
-            ctx.clear_announcement_state(EXIT_COOLDOWN_ANNOUNCE_KEY);
-            if !completed.get() && !canceled.get() {
-                let id = id.clone();
-                ctx.store
-                    .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
-            }
-        });
-    }
-
-    dialog.set_default_widget(Some(&keep));
-    present_dialog_with_focus(&dialog, &ctx.window, Some(&keep));
+    controller.dialog.set_default_widget(Some(&controller.keep));
+    present_dialog_with_focus(&controller.dialog, &ctx.window, Some(&controller.keep));
 }
