@@ -270,7 +270,7 @@ jobs:
           path: |
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
-          key: msys2-env-v3-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
+          key: msys2-env-v4-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:
@@ -279,6 +279,24 @@ jobs:
           update: true
           cache: false
           pacboy: ${{ steps.msys-week.outputs.pacboy }}
+      - name: Normalize MSYS2 wrapper for cache
+        if: steps.msys-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $wrapperSrc = @(
+            Get-ChildItem -Path $env:RUNNER_TEMP -Directory -Filter 'setup-msys2-*' -ErrorAction SilentlyContinue |
+              Where-Object { Test-Path -Path (Join-Path $_.FullName 'msys2.cmd') -PathType Leaf }
+          )
+          if ($wrapperSrc.Count -ne 1) {
+            throw "Expected 1 setup-msys2-* directory containing msys2.cmd under $env:RUNNER_TEMP, found $($wrapperSrc.Count)"
+          }
+          $wrapperDest = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          New-Item -ItemType Directory -Path $wrapperDest -Force | Out-Null
+          Copy-Item -Path (Join-Path $wrapperSrc[0].FullName '*') -Destination $wrapperDest -Recurse -Force
+          $wrapperCmd = Join-Path $wrapperDest 'msys2.cmd'
+          if (-not (Test-Path -Path $wrapperCmd -PathType Leaf)) {
+            throw "Expected MSYS2 wrapper at $wrapperCmd after normalization"
+          }
       - name: Trim MSYS2 package archives
         if: steps.msys-cache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -287,7 +305,12 @@ jobs:
         if: steps.msys-cache.outputs.cache-hit == 'true'
         shell: pwsh
         run: |
-          "${{ runner.temp }}\setup-msys2" >> $env:GITHUB_PATH
+          $wrapperDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          $wrapperCmd = Join-Path $wrapperDir 'msys2.cmd'
+          if (-not (Test-Path -Path $wrapperCmd -PathType Leaf)) {
+            throw "Cached MSYS2 wrapper not found at $wrapperCmd"
+          }
+          $wrapperDir >> $env:GITHUB_PATH
           "MSYSTEM=${{ matrix.msystem }}" >> $env:GITHUB_ENV
       # Native libraries and the Rust toolchain both come from MSYS2.
       - name: Fingerprint the Windows app build environment
