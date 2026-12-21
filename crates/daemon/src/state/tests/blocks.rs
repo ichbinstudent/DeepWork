@@ -2181,3 +2181,173 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
     assert!(!bad_edit.ok);
     assert_eq!(bad_edit.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn start_blocks_starts_multiple_blocks_with_shared_end_time_and_deduplicates() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let create = |d: &mut Daemon, name: &str, site: &str, lock: LockKind| {
+        d.handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: name.into(),
+                    websites: vec![site.into()],
+                    lock,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string()
+    };
+    let id1 = create(&mut d, "Social", "reddit.com", LockKind::None);
+    let id2 = create(&mut d, "News", "news.ycombinator.com", LockKind::Strict);
+    let id3 = create(&mut d, "Games", "steampowered.com", LockKind::None);
+
+    let r = d.handle(
+        Request::StartBlocks {
+            ids: vec![id1.clone(), id2.clone(), id1.clone()],
+            minutes: 90,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+
+    let st = d.status(T + 1.0);
+    let b1 = st.blocks.iter().find(|b| b.id == id1).unwrap();
+    let b2 = st.blocks.iter().find(|b| b.id == id2).unwrap();
+    let b3 = st.blocks.iter().find(|b| b.id == id3).unwrap();
+    assert!(b1.active);
+    assert!(b2.active);
+    assert!(!b3.active);
+    assert_eq!(b1.session_until, T + 90.0 * 60.0);
+    assert_eq!(b2.session_until, T + 90.0 * 60.0);
+    assert_eq!(b1.window_end, b2.window_end);
+    assert!(b2.undo_grace_until > T);
+}
+
+#[test]
+fn start_blocks_is_atomic_on_missing_empty_invalid_or_hardcore_limit() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let valid_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Valid".into(),
+                    websites: vec!["example.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let empty_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Empty".into(),
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hardcore_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Hardcore".into(),
+                    websites: vec!["youtube.com".into()],
+                    lock: LockKind::Hardcore,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Empty ID list is rejected.
+    let r = d.handle(
+        Request::StartBlocks {
+            ids: vec![],
+            minutes: 30,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+
+    // Invalid duration bounds (0 and > MAX_SESSION_MINUTES) are rejected.
+    for bad_mins in [0, MAX_SESSION_MINUTES + 1] {
+        let r = d.handle(
+            Request::StartBlocks {
+                ids: vec![valid_id.clone()],
+                minutes: bad_mins,
+            },
+            T,
+        );
+        assert!(!r.ok);
+        assert!(!d.status(T).blocks.iter().any(|b| b.active));
+    }
+
+    // Missing block ID rolls back the entire batch: valid_id must remain idle.
+    let r = d.handle(
+        Request::StartBlocks {
+            ids: vec![valid_id.clone(), "does-not-exist".into()],
+            minutes: 30,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::NotFound));
+    assert!(!d.status(T).blocks.iter().any(|b| b.active));
+
+    // Block with nothing to block rolls back the entire batch.
+    let r = d.handle(
+        Request::StartBlocks {
+            ids: vec![valid_id.clone(), empty_id],
+            minutes: 30,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert!(r.error.unwrap().contains("nothing to block"));
+    assert!(!d.status(T).blocks.iter().any(|b| b.active));
+
+    // Hardcore duration > 7 days rolls back the entire batch.
+    let r = d.handle(
+        Request::StartBlocks {
+            ids: vec![valid_id.clone(), hardcore_id],
+            minutes: 60 * 24 * 8,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert!(r.error.unwrap().contains("7 days"));
+    assert!(!d.status(T).blocks.iter().any(|b| b.active));
+}

@@ -1,6 +1,8 @@
-use deepwork_core::model::LockKind;
+use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::protocol::BlockStatus;
 
 use super::confirm::DialogPhase;
+use super::start::build_strict_start_confirmation;
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 
 #[test]
@@ -107,4 +109,60 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
         phase.finish_idle();
         assert_eq!(phase, DialogPhase::Canceled);
     }
+}
+
+#[test]
+fn build_strict_start_confirmation_handles_single_and_multi_block_selections() {
+    let make = |id: &str, name: &str, lock: LockKind| BlockStatus {
+        id: id.into(),
+        config: BlockConfig {
+            name: name.into(),
+            lock,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let unlocked = make("u1", "Social Media", LockKind::None);
+    let random = make("r1", "News", LockKind::Random);
+    let strict = make("s1", "Video Sites", LockKind::Strict);
+    let hardcore = make("h1", "Games", LockKind::Hardcore);
+    let now = 1_800_000_000.0;
+
+    // No strict/hardcore blocks -> None.
+    assert!(build_strict_start_confirmation(&[&unlocked, &random], 60, false, now).is_none());
+
+    // Single strict block -> single-block copy preserved.
+    let single = build_strict_start_confirmation(&[&strict], 60, false, now).unwrap();
+    assert_eq!(single.heading, "Start strict block?");
+    assert_eq!(single.confirm_label, "Start Block");
+    assert!(single.body.contains("Video Sites"));
+    assert!(single.body.contains("60 seconds"));
+
+    // Single hardcore extend -> extend copy preserved.
+    let extend = build_strict_start_confirmation(&[&hardcore], 30, true, now).unwrap();
+    assert_eq!(extend.heading, "Extend hardcore block?");
+    assert_eq!(extend.confirm_label, "Add Time");
+    assert!(extend.body.contains("Games"));
+
+    // Multi-block selection with 2 unlocked + 1 hardcore -> consolidated alert naming hardcore block.
+    let multi_one =
+        build_strict_start_confirmation(&[&unlocked, &random, &hardcore], 90, false, now).unwrap();
+    assert_eq!(multi_one.heading, "Start session with hardcore block?");
+    assert_eq!(multi_one.confirm_label, "Start Session");
+    assert!(multi_one.body.contains("• “Games” (Hardcore)"));
+    assert!(!multi_one.body.contains("Social Media"));
+    assert!(
+        multi_one
+            .body
+            .contains(&deepwork_core::format_duration(90.0 * 60.0))
+    );
+
+    // Multi-block selection with both strict and hardcore -> consolidated alert naming both.
+    let multi_both =
+        build_strict_start_confirmation(&[&unlocked, &strict, &hardcore], 120, false, now).unwrap();
+    assert_eq!(multi_both.heading, "Start session with hardcore blocks?");
+    assert_eq!(multi_both.confirm_label, "Start Session");
+    assert!(multi_both.body.contains("• “Video Sites” (Strict)"));
+    assert!(multi_both.body.contains("• “Games” (Hardcore)"));
+    assert!(multi_both.body.contains("2 locked blocks"));
 }

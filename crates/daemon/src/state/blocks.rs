@@ -520,11 +520,7 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn start(&mut self, id: &str, minutes: u32, now: f64) -> R<()> {
-        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
-            return Err("Pick a duration between 1 minute and 30 days".into());
-        }
-        let boot = self.boot_id.clone();
+    fn validate_start_block(&self, id: &str, minutes: u32, now: f64) -> R<()> {
         let b = self
             .p
             .blocks
@@ -543,6 +539,10 @@ impl Daemon {
             )
             .into());
         }
+        Ok(())
+    }
+
+    fn apply_start_block(&mut self, id: &str, minutes: u32, now: f64, boot: &str) -> R<()> {
         let b = self.block_mut(id)?;
         let was_in_window = b.in_window(now);
         if !was_in_window {
@@ -559,8 +559,49 @@ impl Daemon {
         b.rt.session_unlocked_until = 0.0;
         b.rt.skip_until = 0.0;
         b.rt.exit_cooldowns.clear();
-        b.rt.lock_boot_id = boot;
+        b.rt.lock_boot_id = boot.to_string();
         self.announced_cooldowns.remove(id);
+        Ok(())
+    }
+
+    pub(super) fn start(&mut self, id: &str, minutes: u32, now: f64) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        self.validate_start_block(id, minutes, now)?;
+        let boot = self.boot_id.clone();
+        self.apply_start_block(id, minutes, now, &boot)?;
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn start_blocks(&mut self, ids: &[String], minutes: u32, now: f64) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.as_str());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Pick at least one block to start",
+            ));
+        }
+        // Phase 1: validate every block before mutating any runtime state.
+        for &id in &unique_ids {
+            self.validate_start_block(id, minutes, now)?;
+        }
+        // Phase 2: apply the shared start transition to all validated blocks.
+        let boot = self.boot_id.clone();
+        for &id in &unique_ids {
+            self.apply_start_block(id, minutes, now, &boot)?;
+        }
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())

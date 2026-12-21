@@ -752,3 +752,40 @@ fn select_quick_start_target_prefers_last_block_and_falls_back_to_first_idle() {
         None
     );
 }
+
+#[test]
+fn block_matches_search_matches_name_websites_apps_and_filter_lists() {
+    use super::state::block_matches_search;
+
+    let cfg = BlockConfig {
+        name: "Video Sites".into(),
+        websites: vec!["youtube.com".into(), "twitch.tv".into()],
+        apps: vec!["Discord".into(), "org.videolan.VLC".into()],
+        lists: vec!["social".into(), "news".into()],
+        ..Default::default()
+    };
+
+    // Empty / whitespace query matches everything.
+    assert!(block_matches_search(&cfg, ""));
+    assert!(block_matches_search(&cfg, "   "));
+
+    // Matches block name (case-insensitive substring).
+    assert!(block_matches_search(&cfg, "video"));
+    assert!(block_matches_search(&cfg, "SITES"));
+
+    // Matches websites.
+    assert!(block_matches_search(&cfg, "YOUTUBE"));
+    assert!(block_matches_search(&cfg, "twitch"));
+
+    // Matches apps.
+    assert!(block_matches_search(&cfg, "discord"));
+    assert!(block_matches_search(&cfg, "vlc"));
+
+    // Matches included filter list title ("Social media", "News").
+    assert!(block_matches_search(&cfg, "Social Media"));
+    assert!(block_matches_search(&cfg, "news"));
+
+    // Non-matching query returns false.
+    assert!(!block_matches_search(&cfg, "gambling"));
+    assert!(!block_matches_search(&cfg, "reddit.com"));
+}

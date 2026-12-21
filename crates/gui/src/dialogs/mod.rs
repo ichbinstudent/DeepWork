@@ -34,8 +34,8 @@ pub use lists::choose_lists;
 pub use schedule_pause::{pause_schedule, resume_schedule, skip_next_schedule};
 // Preserved as a public `crate::dialogs` export for the shared dialog API contract.
 #[allow(unused_imports)]
-pub use start::confirm_strict_start;
-pub use start::{effective_minutes, start};
+pub use start::{confirm_strict_start, confirm_strict_start_blocks};
+pub use start::{effective_minutes, start, start_session};
 pub use take_break::take_break;
 pub use unlock::{unlock, unlock_then};
 

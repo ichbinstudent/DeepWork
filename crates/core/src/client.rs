@@ -364,6 +364,12 @@ impl Client {
             minutes,
         })
     }
+    pub fn start_blocks(&self, ids: &[String], minutes: u32) -> Result<()> {
+        self.call_unit(&Request::StartBlocks {
+            ids: ids.to_vec(),
+            minutes,
+        })
+    }
     pub fn stop_block(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::StopBlock { id: id.into() })
     }

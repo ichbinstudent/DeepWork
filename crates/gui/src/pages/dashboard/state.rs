@@ -3,12 +3,43 @@
 
 use std::collections::BTreeSet;
 
+use deepwork_core::model::BlockConfig;
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
 use crate::util::{all_apps_but, all_websites_but, plural, short_duration, usage_quota_label};
 use crate::widgets::ring::{RingColor, RingMode};
+
+/// Case-insensitive substring match against a block's name, websites, apps,
+/// and included filter list titles.
+pub(crate) fn block_matches_search(config: &BlockConfig, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    if config.name.to_lowercase().contains(&needle) {
+        return true;
+    }
+    if config
+        .websites
+        .iter()
+        .any(|w| w.to_lowercase().contains(&needle))
+    {
+        return true;
+    }
+    if config
+        .apps
+        .iter()
+        .any(|a| a.to_lowercase().contains(&needle))
+    {
+        return true;
+    }
+    config
+        .effective_lists()
+        .iter()
+        .any(|l| l.name.to_lowercase().contains(&needle))
+}
 
 /// Tracks the denominator for the hero break countdown ring without requiring
 /// wire-protocol changes. Pomodoro breaks use `BlockConfig::break_length`;

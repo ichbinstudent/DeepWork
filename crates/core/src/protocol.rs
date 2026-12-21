@@ -113,6 +113,10 @@ pub enum Request {
         id: String,
         minutes: u32,
     },
+    StartBlocks {
+        ids: Vec<String>,
+        minutes: u32,
+    },
     StopBlock {
         id: String,
     },

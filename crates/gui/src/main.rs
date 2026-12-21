@@ -439,6 +439,7 @@ fn main() -> glib::ExitCode {
             gapp.set_accels_for_action("app.quit", &["<Control>q"]);
             gapp.set_accels_for_action("window.close", &["<Control>w"]);
             gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
+            gapp.set_accels_for_action("win.focus-search", &["<Control>f"]);
             gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
             gapp.set_accels_for_action("win.nav-freeze", &["<Control>2"]);
             gapp.set_accels_for_action("win.nav-stats", &["<Control>3"]);
