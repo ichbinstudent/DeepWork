@@ -15,4 +15,9 @@ fn capabilities_follow_the_pieces() {
     assert!(!caps.apps && !caps.freeze && !caps.hardcore && !caps.https_filter);
     let native = native(&opts).capabilities();
     assert!(native.websites);
+    #[cfg(windows)]
+    {
+        assert!(native.freeze);
+        assert!(native.restart_lock);
+    }
 }
