@@ -20,7 +20,19 @@ use crate::window::Ctx;
 
 const MODE_DURATION: u32 = 0;
 const MODE_UNTIL: u32 = 1;
-const MODE_CHOICES: &[(u32, &str)] = &[(MODE_DURATION, "Duration"), (MODE_UNTIL, "Until")];
+const MODE_LATER: u32 = 2;
+const MODE_CHOICES: &[(u32, &str)] = &[
+    (MODE_DURATION, "Duration"),
+    (MODE_UNTIL, "Until"),
+    (MODE_LATER, "Start Later"),
+];
+
+const LATER_END_DURATION: u32 = 0;
+const LATER_END_UNTIL: u32 = 1;
+const LATER_END_CHOICES: &[(u32, &str)] = &[
+    (LATER_END_DURATION, "Duration"),
+    (LATER_END_UNTIL, "End time"),
+];
 
 const PRESETS: &[(u32, &str)] = &[
     (15, "15m"),
@@ -175,6 +187,48 @@ pub fn confirm_strict_start(
     d.present(Some(&ctx.window));
 }
 
+/// Ask for explicit confirmation showing the exact scheduled window and
+/// equivalent duration before scheduling a Strict or Hardcore one-off session.
+pub fn confirm_strict_schedule(
+    ctx: &Rc<Ctx>,
+    block: &BlockStatus,
+    start_ts: f64,
+    end_ts: f64,
+    on_confirm: impl Fn() + 'static,
+    on_cancel: impl Fn() + 'static,
+) {
+    let start = format_time(start_ts);
+    let end = format_time(end_ts);
+    let duration = format_duration((end_ts - start_ts).max(0.0));
+    let is_hardcore = block.config.lock == LockKind::Hardcore;
+    let heading = if is_hardcore {
+        "Schedule hardcore block?"
+    } else {
+        "Schedule strict block?"
+    };
+    let body = format!(
+        "“{}” uses {} lock and will run for {duration}, from {start} to {end}.\n\n{}\n\n\
+         Once it starts, it cannot be stopped until {end}.",
+        block.config.name,
+        block.config.lock.label(),
+        block.config.lock.description(),
+    );
+    let d = adw::AlertDialog::new(Some(heading), Some(&body));
+    d.add_response("cancel", "Cancel");
+    d.add_response("confirm", "Schedule Block");
+    d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d.connect_response(None, move |_, resp| {
+        if resp == "confirm" {
+            on_confirm();
+        } else {
+            on_cancel();
+        }
+    });
+    d.present(Some(&ctx.window));
+}
+
 pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let extending = block.active;
     let title = if extending { "Add time" } else { "Start block" };
@@ -205,6 +259,47 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     big_box.append(&big);
     big_box.append(&ends);
     content.append(&big_box);
+
+    let later_hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
+    later_hour.set_title("Start hour");
+    let later_minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
+    later_minute.set_title("Start minute");
+    let later_date_row = adw::ActionRow::builder().title("Start date").build();
+    let later_cal = gtk::Calendar::new();
+    a11y::set_label(&later_cal, "Start date");
+    let later_pop = gtk::Popover::builder().child(&later_cal).build();
+    let later_date_btn = gtk::MenuButton::builder()
+        .icon_name("x-office-calendar-symbolic")
+        .tooltip_text("Choose start date")
+        .popover(&later_pop)
+        .valign(gtk::Align::Center)
+        .build();
+    a11y::set_label(&later_date_btn, "Choose start date");
+    later_date_btn.add_css_class("flat");
+    later_date_row.add_suffix(&later_date_btn);
+
+    let later_start_group = adw::PreferencesGroup::builder().title("Starts at").build();
+    later_start_group.add(&later_hour);
+    later_start_group.add(&later_minute);
+    later_start_group.add(&later_date_row);
+    let later_error = FormError::new(&later_start_group);
+
+    let later_end_toggles = WrapToggleGroup::new(LATER_END_CHOICES);
+    a11y::set_label(
+        later_end_toggles.widget.upcast_ref::<gtk::Widget>(),
+        "Scheduled session length mode",
+    );
+    later_end_toggles.set_active(Some(LATER_END_DURATION));
+
+    let later_start_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .visible(false)
+        .build();
+    later_start_box.append(&later_start_group);
+    later_start_box.append(later_error.widget());
+    later_start_box.append(&later_end_toggles.widget);
+    content.append(&later_start_box);
 
     let toggles = WrapToggleGroup::new(PRESETS);
     a11y::set_label(
@@ -329,7 +424,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     });
     let init_now = deepwork_core::now();
     let init_target = default_until_target(init_now, initial, active_min_end(block, init_now));
+    let init_later_start = default_until_target(init_now, 60, None);
     let mode = Rc::new(Cell::new(MODE_DURATION));
+    let later_end_mode = Rc::new(Cell::new(LATER_END_DURATION));
     let total = Rc::new(Cell::new(initial));
     let until_date = Rc::new(Cell::new((
         init_target.year,
@@ -337,8 +434,15 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         init_target.day,
     )));
     let date_pinned = Rc::new(Cell::new(false));
+    let later_start_date = Rc::new(Cell::new((
+        init_later_start.year,
+        init_later_start.month,
+        init_later_start.day,
+    )));
+    let later_date_pinned = Rc::new(Cell::new(false));
     let updating = Rc::new(Cell::new(false));
     let cal_syncing = Rc::new(Cell::new(false));
+    let later_cal_syncing = Rc::new(Cell::new(false));
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     let in_flight = Rc::new(Cell::new(false));
 
@@ -346,6 +450,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     until_hour.set_value(f64::from(init_target.hour));
     until_minute.set_value(f64::from(init_target.minute));
     date_row.set_subtitle(&init_target.format_date_label(init_now));
+    later_hour.set_value(f64::from(init_later_start.hour));
+    later_minute.set_value(f64::from(init_later_start.minute));
+    later_date_row.set_subtitle(&init_later_start.format_date_label(init_now));
     updating.set(false);
 
     let current_until_target = {
@@ -363,39 +470,105 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         }
     };
 
+    let current_later_start_target = {
+        let (later_start_date, later_hour, later_minute) = (
+            later_start_date.clone(),
+            later_hour.clone(),
+            later_minute.clone(),
+        );
+        move || {
+            let (year, month, day) = later_start_date.get();
+            LocalDateTimeTarget {
+                year,
+                month,
+                day,
+                hour: later_hour.value() as u8,
+                minute: later_minute.value() as u8,
+            }
+        }
+    };
+
+    let resolve_later_window = {
+        let (later_end_mode, total, current_later_start_target, current_until_target) = (
+            later_end_mode.clone(),
+            total.clone(),
+            current_later_start_target.clone(),
+            current_until_target.clone(),
+        );
+        move |now: f64| -> Result<(f64, f64), (bool, String)> {
+            let start_target = current_later_start_target();
+            let start_ts = start_target.resolve().map_err(|e| (true, e))?;
+            if !start_ts.is_finite() || start_ts <= now {
+                return Err((true, "Choose a start time in the future".into()));
+            }
+            if later_end_mode.get() == LATER_END_DURATION {
+                let m = total.get();
+                if m == 0 || m > MAX_SESSION_MINUTES {
+                    return Err((true, "Pick a duration between 1 minute and 30 days".into()));
+                }
+                Ok((start_ts, start_ts + m as f64 * 60.0))
+            } else {
+                let end_target = current_until_target();
+                let end_ts = end_target.resolve().map_err(|e| (false, e))?;
+                target_to_minutes(end_ts, start_ts, MAX_SESSION_MINUTES, None, "30 days")
+                    .map_err(|e| (false, e))?;
+                Ok((start_ts, end_ts))
+            }
+        }
+    };
+
     let refresh = {
         let (
             ctx,
             big,
             ends,
             mode,
+            later_end_mode,
             total,
             go,
             block,
             debounce,
             in_flight,
             date_row,
+            later_date_row,
             until_error,
+            later_error,
             current_until_target,
+            current_later_start_target,
+            resolve_later_window,
         ) = (
             ctx.clone(),
             big.clone(),
             ends.clone(),
             mode.clone(),
+            later_end_mode.clone(),
             total.clone(),
             go.clone(),
             block.clone(),
             debounce,
             in_flight.clone(),
             date_row.clone(),
+            later_date_row.clone(),
             until_error.clone(),
+            later_error.clone(),
             current_until_target.clone(),
+            current_later_start_target.clone(),
+            resolve_later_window.clone(),
         );
         move |announce: bool| {
             let now = deepwork_core::now();
             let current = ctx.store.block(&block.id).unwrap_or_else(|| block.clone());
-            if mode.get() == MODE_DURATION {
+            let active_mode = mode.get();
+            go.set_label(if active_mode == MODE_LATER {
+                "Schedule block"
+            } else if extending {
+                "Add time"
+            } else {
+                "Start blocking"
+            });
+            if active_mode == MODE_DURATION {
                 until_error.clear();
+                later_error.clear();
                 let m = total.get();
                 let duration = format_duration(m as f64 * 60.0);
                 big.set_label(&duration);
@@ -412,7 +585,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                         ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                     });
                 }
-            } else {
+            } else if active_mode == MODE_UNTIL {
+                later_error.clear();
                 let target = current_until_target();
                 date_row.set_subtitle(&target.format_date_label(now));
                 let min_after = active_min_end(&current, now);
@@ -454,6 +628,60 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                         go.set_sensitive(false);
                     }
                 }
+            } else {
+                let start_target = current_later_start_target();
+                later_date_row.set_subtitle(&start_target.format_date_label(now));
+                if later_end_mode.get() == LATER_END_UNTIL {
+                    let end_target = current_until_target();
+                    date_row.set_subtitle(&end_target.format_date_label(now));
+                }
+                match resolve_later_window(now) {
+                    Ok((start_ts, end_ts)) => {
+                        later_error.clear();
+                        until_error.clear();
+                        let start_text = format_time(start_ts);
+                        let end_text = format_time(end_ts);
+                        let dur_text = format_duration((end_ts - start_ts).max(0.0));
+                        let big_text = format!("Starts {start_text}");
+                        let sub_text = format!("for {dur_text} · until {end_text}");
+                        big.set_label(&big_text);
+                        ends.set_label(&sub_text);
+                        go.set_sensitive(!in_flight.get());
+                        if announce {
+                            let msg = format_duration_announcement(
+                                &format!("for {dur_text}"),
+                                &format!("from {start_text} to {end_text}"),
+                            );
+                            let ctx = ctx.clone();
+                            debounce.schedule(move || {
+                                ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                            });
+                        }
+                    }
+                    Err((is_start_err, msg)) => {
+                        if is_start_err {
+                            until_error.clear();
+                            if !later_error.is_showing(&msg) {
+                                later_error.set(&msg);
+                            }
+                        } else {
+                            later_error.clear();
+                            if !until_error.is_showing(&msg) {
+                                until_error.set(&msg);
+                            }
+                        }
+                        let preview = start_target
+                            .resolve()
+                            .ok()
+                            .map(format_time)
+                            .filter(|s| !s.is_empty())
+                            .map(|t| format!("Starts {t}"))
+                            .unwrap_or_else(|| "—".into());
+                        big.set_label(&preview);
+                        ends.set_label("");
+                        go.set_sensitive(false);
+                    }
+                }
             }
         }
     };
@@ -479,55 +707,144 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             refresh(announce);
         }
     };
+    let sync_mode_visibility = {
+        let (
+            mode,
+            later_end_mode,
+            toggles_w,
+            group,
+            until_box,
+            later_start_box,
+            pomo_group,
+            pomo_switch,
+            rounds_row,
+        ) = (
+            mode.clone(),
+            later_end_mode.clone(),
+            toggles.widget.clone(),
+            group.clone(),
+            until_box.clone(),
+            later_start_box.clone(),
+            pomo_group.clone(),
+            pomo_switch.clone(),
+            rounds_row.clone(),
+        );
+        move || {
+            let m = mode.get();
+            let is_later = m == MODE_LATER;
+            let show_duration =
+                m == MODE_DURATION || (is_later && later_end_mode.get() == LATER_END_DURATION);
+            let show_until =
+                m == MODE_UNTIL || (is_later && later_end_mode.get() == LATER_END_UNTIL);
+            later_start_box.set_visible(is_later);
+            toggles_w.set_visible(show_duration);
+            group.set_visible(show_duration);
+            until_box.set_visible(show_until);
+            pomo_group.set_visible(!is_later);
+            rounds_row.set_visible(pomo_switch.is_active() && m == MODE_DURATION);
+        }
+    };
     {
         let (
             ctx,
             block,
             mode,
             total,
-            toggles_w,
-            group,
-            until_box,
             until_hour,
             until_minute,
             until_date,
             date_pinned,
+            later_hour,
+            later_minute,
+            later_start_date,
+            later_date_pinned,
             updating,
-            pomo_switch,
-            rounds_row,
+            sync_mode_visibility,
             refresh,
         ) = (
             ctx.clone(),
             block.clone(),
             mode.clone(),
             total.clone(),
-            toggles.widget.clone(),
-            group.clone(),
-            until_box.clone(),
             until_hour.clone(),
             until_minute.clone(),
             until_date.clone(),
             date_pinned.clone(),
+            later_hour.clone(),
+            later_minute.clone(),
+            later_start_date.clone(),
+            later_date_pinned.clone(),
             updating.clone(),
-            pomo_switch.clone(),
-            rounds_row.clone(),
+            sync_mode_visibility.clone(),
             refresh.clone(),
         );
         mode_toggles.connect_changed(move |next_mode| {
             mode.set(next_mode);
-            let is_until = next_mode == MODE_UNTIL;
-            toggles_w.set_visible(!is_until);
-            group.set_visible(!is_until);
-            until_box.set_visible(is_until);
-            rounds_row.set_visible(pomo_switch.is_active() && !is_until);
-            if is_until && !date_pinned.get() {
-                let now = deepwork_core::now();
+            sync_mode_visibility();
+            let now = deepwork_core::now();
+            if next_mode == MODE_UNTIL && !date_pinned.get() {
                 let current = ctx.store.block(&block.id).unwrap_or_else(|| block.clone());
                 let def = default_until_target(now, total.get(), active_min_end(&current, now));
                 updating.set(true);
                 until_hour.set_value(f64::from(def.hour));
                 until_minute.set_value(f64::from(def.minute));
                 until_date.set((def.year, def.month, def.day));
+                updating.set(false);
+            } else if next_mode == MODE_LATER && !later_date_pinned.get() {
+                let def_start = default_until_target(now, 60, None);
+                updating.set(true);
+                later_hour.set_value(f64::from(def_start.hour));
+                later_minute.set_value(f64::from(def_start.minute));
+                later_start_date.set((def_start.year, def_start.month, def_start.day));
+                if !date_pinned.get()
+                    && let Ok(start_ts) = def_start.resolve()
+                {
+                    let def_end = default_until_target(start_ts, total.get(), None);
+                    until_hour.set_value(f64::from(def_end.hour));
+                    until_minute.set_value(f64::from(def_end.minute));
+                    until_date.set((def_end.year, def_end.month, def_end.day));
+                }
+                updating.set(false);
+            }
+            refresh(true);
+        });
+    }
+    {
+        let (
+            later_end_mode,
+            total,
+            until_hour,
+            until_minute,
+            until_date,
+            date_pinned,
+            updating,
+            current_later_start_target,
+            sync_mode_visibility,
+            refresh,
+        ) = (
+            later_end_mode.clone(),
+            total.clone(),
+            until_hour.clone(),
+            until_minute.clone(),
+            until_date.clone(),
+            date_pinned.clone(),
+            updating.clone(),
+            current_later_start_target.clone(),
+            sync_mode_visibility,
+            refresh.clone(),
+        );
+        later_end_toggles.connect_changed(move |next_end_mode| {
+            later_end_mode.set(next_end_mode);
+            sync_mode_visibility();
+            if next_end_mode == LATER_END_UNTIL
+                && !date_pinned.get()
+                && let Ok(start_ts) = current_later_start_target().resolve()
+            {
+                let def_end = default_until_target(start_ts, total.get(), None);
+                updating.set(true);
+                until_hour.set_value(f64::from(def_end.hour));
+                until_minute.set_value(f64::from(def_end.minute));
+                until_date.set((def_end.year, def_end.month, def_end.day));
                 updating.set(false);
             }
             refresh(true);
@@ -651,6 +968,62 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             refresh(true);
         });
     }
+    for row in [&later_hour, &later_minute] {
+        let (later_hour, later_minute, later_start_date, later_date_pinned, updating, refresh) = (
+            later_hour.clone(),
+            later_minute.clone(),
+            later_start_date.clone(),
+            later_date_pinned.clone(),
+            updating.clone(),
+            refresh.clone(),
+        );
+        row.connect_value_notify(move |_| {
+            if !updating.get() {
+                if !later_date_pinned.get()
+                    && let Ok((next, _)) = next_local_occurrence(
+                        deepwork_core::now(),
+                        later_hour.value() as u8,
+                        later_minute.value() as u8,
+                    )
+                {
+                    later_start_date.set((next.year, next.month, next.day));
+                }
+                refresh(true);
+            }
+        });
+    }
+    {
+        let (later_cal, later_start_date, later_cal_syncing) = (
+            later_cal.clone(),
+            later_start_date.clone(),
+            later_cal_syncing.clone(),
+        );
+        later_pop.connect_show(move |_| {
+            later_cal_syncing.set(true);
+            select_calendar_date(&later_cal, later_start_date.get());
+            later_cal_syncing.set(false);
+            later_cal.grab_focus();
+        });
+    }
+    {
+        let (later_start_date, later_date_pinned, later_cal_syncing, later_pop, refresh) = (
+            later_start_date.clone(),
+            later_date_pinned.clone(),
+            later_cal_syncing.clone(),
+            later_pop.clone(),
+            refresh.clone(),
+        );
+        later_cal.connect_day_selected(move |cal| {
+            if later_cal_syncing.get() {
+                return;
+            }
+            let d = cal.date();
+            later_start_date.set((d.year() as i16, d.month() as i8, d.day_of_month() as i8));
+            later_date_pinned.set(true);
+            later_pop.popdown();
+            refresh(true);
+        });
+    }
     set_total(initial, false, false);
 
     {
@@ -664,7 +1037,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             in_flight,
             block_snapshot,
             current_until_target,
+            resolve_later_window,
             until_error,
+            later_error,
             pomo_switch,
             refresh,
         ) = (
@@ -677,7 +1052,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             in_flight.clone(),
             block.clone(),
             current_until_target.clone(),
+            resolve_later_window,
             until_error.clone(),
+            later_error.clone(),
             pomo_switch.clone(),
             refresh.clone(),
         );
@@ -690,6 +1067,84 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 .store
                 .block(&id)
                 .unwrap_or_else(|| block_snapshot.clone());
+            if mode.get() == MODE_LATER {
+                let now = deepwork_core::now();
+                let (start_ts, end_ts) = match resolve_later_window(now) {
+                    Ok(window) => window,
+                    Err((is_start_err, msg)) => {
+                        if is_start_err {
+                            if !later_error.is_showing(&msg) {
+                                later_error.set(&msg);
+                            }
+                        } else if !until_error.is_showing(&msg) {
+                            until_error.set(&msg);
+                        }
+                        refresh(false);
+                        focus_guard.restore();
+                        return;
+                    }
+                };
+                in_flight.set(true);
+                btn.set_sensitive(false);
+                let run_schedule = {
+                    let (ctx2, dialog, id_rpc, name, in_flight, refresh, focus_guard) = (
+                        ctx.clone(),
+                        dialog.clone(),
+                        id.clone(),
+                        name.clone(),
+                        in_flight.clone(),
+                        refresh.clone(),
+                        focus_guard.clone(),
+                    );
+                    move || {
+                        let (ctx3, dialog, id_rpc, name, in_flight, refresh, focus_guard) = (
+                            ctx2.clone(),
+                            dialog.clone(),
+                            id_rpc.clone(),
+                            name.clone(),
+                            in_flight.clone(),
+                            refresh.clone(),
+                            focus_guard.clone(),
+                        );
+                        ctx2.act(
+                            move |c| c.schedule_session(&id_rpc, start_ts, end_ts),
+                            move |res| {
+                                in_flight.set(false);
+                                if res.is_some() {
+                                    dialog.close();
+                                    ctx3.toast(&format!(
+                                        "Scheduled “{name}” for {} – {}",
+                                        format_time(start_ts),
+                                        format_time(end_ts)
+                                    ));
+                                } else {
+                                    refresh(false);
+                                    focus_guard.restore();
+                                }
+                            },
+                        );
+                    }
+                };
+                if current.config.lock.is_strict() {
+                    let (in_flight_cancel, refresh_cancel, focus_guard_cancel) =
+                        (in_flight.clone(), refresh.clone(), focus_guard.clone());
+                    confirm_strict_schedule(
+                        &ctx,
+                        &current,
+                        start_ts,
+                        end_ts,
+                        run_schedule,
+                        move || {
+                            in_flight_cancel.set(false);
+                            refresh_cancel(false);
+                            focus_guard_cancel.restore();
+                        },
+                    );
+                } else {
+                    run_schedule();
+                }
+                return;
+            }
             let pomo_override =
                 start_pomodoro_override(&current, pomo_switch.is_active(), session_pomo);
             let (minutes, pref_minutes) = if mode.get() == MODE_DURATION {
@@ -784,6 +1239,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     bind_spin_activate(&minutes, &go);
     bind_spin_activate(&until_hour, &go);
     bind_spin_activate(&until_minute, &go);
+    bind_spin_activate(&later_hour, &go);
+    bind_spin_activate(&later_minute, &go);
     dialog.set_default_widget(Some(&go));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&hours));
 }
