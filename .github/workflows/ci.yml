@@ -244,6 +244,16 @@ jobs:
         shell: pwsh
         run: |
           "week=$(Get-Date -UFormat '%Y-W%V')" >> $env:GITHUB_OUTPUT
+          $setupShas = @(
+            Select-String -Path .github/workflows/ci.yml -Pattern 'msys2/setup-msys2@([0-9a-f]{40})\b' -AllMatches |
+              ForEach-Object { $_.Matches } |
+              ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } |
+              Select-Object -Unique
+          )
+          if ($setupShas.Count -ne 1) {
+            throw "Expected 1 unique msys2/setup-msys2 SHA in .github/workflows/ci.yml, found $($setupShas.Count)"
+          }
+          "setup_sha=$($setupShas[0].Substring(0, 7))" >> $env:GITHUB_OUTPUT
           $packages = Get-Content .github/msys2-packages.txt |
             ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
             Where-Object { $_ -ne '' }
@@ -251,8 +261,8 @@ jobs:
           "pacboy=$($packages -join ' ')" >> $env:GITHUB_OUTPUT
       # Cache the installed MSYS2 environment weekly so runs skip unpacking and
       # reinstalling ~150 GTK/Rust packages (takes 2-3 min on ARM64).
-      # The setup-msys2 short SHA and package manifest hash invalidate the snapshot
-      # when setup inputs change (keep the short SHA in sync with setup-msys2 below).
+      # The setup-msys2 short SHA (derived automatically by msys-week) and package
+      # manifest hash invalidate the snapshot when setup inputs change.
       - name: Cache MSYS2 environment
         id: msys-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -260,7 +270,7 @@ jobs:
           path: |
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
-          key: msys2-env-v3-${{ matrix.arch }}-${{ matrix.msystem }}-ec48f7c-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
+          key: msys2-env-v3-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:
