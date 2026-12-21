@@ -1,0 +1,359 @@
+use deepwork_core::model::Settings;
+use deepwork_core::protocol::{
+    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+};
+
+use super::display::{
+    browser_protection_display, firewall_status_display, format_diagnostics,
+    should_clear_settings_error, website_blocking_visible,
+};
+
+fn net_available() -> NetStatus {
+    NetStatus {
+        firewall_available: true,
+        ..Default::default()
+    }
+}
+
+fn status_with(settings: Settings, locked: bool, enforcing: bool, frozen: bool) -> Status {
+    let block = BlockStatus {
+        locked,
+        enforcing,
+        ..Default::default()
+    };
+    Status {
+        now: 100.0,
+        frozen_until: if frozen { 200.0 } else { 0.0 },
+        settings,
+        blocks: vec![block],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn firewall_status_shows_off_when_both_switches_disabled() {
+    let settings = Settings {
+        block_doh: false,
+        https_filter: false,
+        ..Default::default()
+    };
+    let fw = firewall_status_display(&net_available(), &settings, "Linux");
+    assert_eq!(fw.text, "Off");
+    assert_eq!(fw.state_key, "off");
+    assert_eq!(fw.spoken, "Website protection is off.");
+    assert!(!fw.alert);
+}
+
+#[test]
+fn firewall_status_shows_waiting_when_any_switch_enabled() {
+    for settings in [
+        Settings {
+            block_doh: true,
+            https_filter: false,
+            ..Default::default()
+        },
+        Settings {
+            block_doh: false,
+            https_filter: true,
+            ..Default::default()
+        },
+        Settings {
+            block_doh: true,
+            https_filter: true,
+            ..Default::default()
+        },
+    ] {
+        let fw = firewall_status_display(&net_available(), &settings, "Linux");
+        assert_eq!(fw.text, "Waiting for the next website block");
+        assert_eq!(fw.state_key, "waiting");
+        assert!(!fw.alert);
+    }
+}
+
+#[test]
+fn firewall_status_hides_nft_and_raw_net_error_jargon() {
+    let settings = Settings {
+        block_doh: true,
+        https_filter: false,
+        ..Default::default()
+    };
+    let unavailable = NetStatus {
+        firewall_available: false,
+        ..Default::default()
+    };
+    let fw = firewall_status_display(&unavailable, &settings, "Linux");
+    assert!(!fw.text.to_ascii_lowercase().contains("nft"));
+    assert!(!fw.spoken.to_ascii_lowercase().contains("nft"));
+
+    let errored = NetStatus {
+        firewall_available: true,
+        error: Some("nft: Error: Could not process rule: Operation not permitted\nline 2".into()),
+        ..Default::default()
+    };
+    let fw = firewall_status_display(&errored, &settings, "Linux");
+    assert!(!fw.text.to_ascii_lowercase().contains("nft"));
+    assert!(!fw.text.contains("Operation not permitted"));
+    assert!(!fw.spoken.to_ascii_lowercase().contains("nft"));
+    assert!(fw.alert);
+}
+
+#[test]
+fn settings_error_clears_on_unlock_freeze_end_or_settings_change() {
+    let s_on = Settings {
+        block_doh: true,
+        https_filter: false,
+        ..Default::default()
+    };
+    let s_off = Settings {
+        block_doh: false,
+        https_filter: false,
+        ..Default::default()
+    };
+
+    // Remains visible while a locked block is still active and settings haven't changed.
+    assert!(!should_clear_settings_error(
+        &status_with(s_on.clone(), true, true, false),
+        Some(s_on.clone()),
+        true,
+    ));
+
+    // Clears once the locked block unlocks (even if still enforcing).
+    assert!(should_clear_settings_error(
+        &status_with(s_on.clone(), false, true, false),
+        Some(s_on.clone()),
+        true,
+    ));
+
+    // Remains visible while a freeze is active.
+    assert!(!should_clear_settings_error(
+        &status_with(s_on.clone(), false, false, true),
+        Some(s_on.clone()),
+        false,
+    ));
+
+    // Clears once the freeze ends and no block is locked/enforcing.
+    assert!(should_clear_settings_error(
+        &status_with(s_on.clone(), false, false, false),
+        Some(s_on.clone()),
+        false,
+    ));
+
+    // Clears immediately when daemon settings change externally.
+    assert!(should_clear_settings_error(
+        &status_with(s_off, true, true, false),
+        Some(s_on),
+        true,
+    ));
+}
+
+#[test]
+fn website_blocking_section_hidden_on_non_linux_without_firewall_capabilities() {
+    for os in ["Windows", "macOS"] {
+        let caps = Capabilities {
+            os: os.into(),
+            websites: true,
+            browser_policies: true,
+            encrypted_dns: false,
+            https_filter: false,
+            hardcore: false,
+            ..Default::default()
+        };
+        assert!(!website_blocking_visible(&caps));
+
+        let mut with_doh = caps.clone();
+        with_doh.encrypted_dns = true;
+        assert!(website_blocking_visible(&with_doh));
+
+        let mut with_https = caps;
+        with_https.https_filter = true;
+        assert!(website_blocking_visible(&with_https));
+    }
+
+    let linux_without_fw = Capabilities {
+        os: "Linux".into(),
+        encrypted_dns: false,
+        https_filter: false,
+        ..Default::default()
+    };
+    assert!(website_blocking_visible(&linux_without_fw));
+}
+
+#[test]
+fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
+    use deepwork_core::protocol::BrowserEntry;
+
+    let caps = Capabilities::all("Linux");
+
+    // Enforcing browsers without warnings.
+    let enforcing = BrowserPolicyStatus {
+        browsers: vec![
+            BrowserEntry {
+                name: "Chrome".into(),
+                state: BrowserEnforcementState::Enforcing,
+            },
+            BrowserEntry {
+                name: "Brave".into(),
+                state: BrowserEnforcementState::Enforcing,
+            },
+        ],
+        ..Default::default()
+    };
+    let d = browser_protection_display(&enforcing, &caps);
+    assert_eq!(d.summary, "Protecting 2 browsers");
+    assert_eq!(d.rows.len(), 2);
+    assert!(d.warnings.is_empty());
+    assert!(!d.alert);
+
+    // Firefox restart reminder + truncation counts.
+    let warn = BrowserPolicyStatus {
+        browsers: vec![
+            BrowserEntry {
+                name: "Chrome".into(),
+                state: BrowserEnforcementState::Enforcing,
+            },
+            BrowserEntry {
+                name: "Firefox".into(),
+                state: BrowserEnforcementState::RestartRequired,
+            },
+        ],
+        firefox_restart_required: true,
+        chromium_blocked_truncated: 15,
+        firefox_blocked_truncated: 15,
+        ..Default::default()
+    };
+    let d = browser_protection_display(&warn, &caps);
+    assert!(d.summary.contains("Restart Firefox"));
+    assert!(d.alert);
+    assert_eq!(d.warnings.len(), 3);
+    assert!(d.warnings.iter().any(|(t, _)| t == "Restart Firefox"));
+    assert!(
+        d.warnings
+            .iter()
+            .any(|(t, s)| t == "Chromium domain limit reached" && s.contains("15 blocked"))
+    );
+    assert!(
+        d.warnings
+            .iter()
+            .any(|(t, s)| t == "Firefox domain limit reached" && s.contains("15 blocked"))
+    );
+
+    // Truncation-only (e.g. large filter list): shown as warning without
+    // firing an urgent startup alert on unrelated pages.
+    let truncated_only = BrowserPolicyStatus {
+        browsers: vec![BrowserEntry {
+            name: "Chrome".into(),
+            state: BrowserEnforcementState::Enforcing,
+        }],
+        chromium_blocked_truncated: 250,
+        ..Default::default()
+    };
+    let d = browser_protection_display(&truncated_only, &caps);
+    assert!(d.summary.contains("1,000-entry"));
+    assert!(!d.alert);
+    assert_eq!(d.warnings.len(), 1);
+
+    // Skipped non-admin Firefox directory.
+    let skipped = BrowserPolicyStatus {
+        browsers: vec![BrowserEntry {
+            name: "Firefox".into(),
+            state: BrowserEnforcementState::SkippedNonAdmin,
+        }],
+        firefox_skipped_non_admin: true,
+        ..Default::default()
+    };
+    let d = browser_protection_display(&skipped, &caps);
+    assert!(d.summary.contains("Firefox was skipped"));
+    assert!(d.alert);
+    assert!(d.warnings.iter().any(|(t, _)| t == "Firefox skipped"));
+
+    // Write error hides raw OS paths and errno jargon in primary status.
+    let errored = BrowserPolicyStatus {
+        browsers: vec![BrowserEntry {
+            name: "Chrome".into(),
+            state: BrowserEnforcementState::Error,
+        }],
+        error: Some(
+            "/etc/opt/chrome/policies/managed/deepwork.json: EACCES Permission denied".into(),
+        ),
+        ..Default::default()
+    };
+    let d = browser_protection_display(&errored, &caps);
+    assert!(!d.summary.contains("EACCES"));
+    assert!(!d.summary.contains("/etc/opt/chrome"));
+    assert!(!d.spoken.contains("EACCES"));
+    assert!(d.alert);
+    assert!(d.warnings.iter().any(|(t, _)| t == "Policy update failed"));
+}
+
+#[test]
+fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_data() {
+    use deepwork_core::model::BlockConfig;
+    use deepwork_core::protocol::BrowserEntry;
+
+    let caps = Capabilities {
+        os: "Windows".into(),
+        websites: true,
+        browser_policies: true,
+        chromium_policies: true,
+        firefox_policies: true,
+        ..Default::default()
+    };
+    let status = Status {
+        version: "0.3.1".into(),
+        blocks: vec![BlockStatus {
+            id: "blk-secret".into(),
+            config: BlockConfig {
+                name: "My Private Therapy Block".into(),
+                websites: vec!["secret-diary.example".into()],
+                ..Default::default()
+            },
+            has_password: true,
+            active: true,
+            enforcing: true,
+            ..Default::default()
+        }],
+        net: NetStatus {
+            firewall_available: false,
+            ..Default::default()
+        },
+        browser_policies: BrowserPolicyStatus {
+            browsers: vec![
+                BrowserEntry {
+                    name: "Chrome".into(),
+                    state: BrowserEnforcementState::Enforcing,
+                },
+                BrowserEntry {
+                    name: "Firefox".into(),
+                    state: BrowserEnforcementState::RestartRequired,
+                },
+            ],
+            firefox_skipped_non_admin: false,
+            firefox_restart_required: true,
+            chromium_blocked_truncated: 42,
+            chromium_allowed_truncated: 0,
+            firefox_blocked_truncated: 42,
+            firefox_allowed_truncated: 0,
+            error: Some("registry write failed".into()),
+        },
+        capabilities: caps.clone(),
+        ..Default::default()
+    };
+
+    let report = format_diagnostics(Some(&status), &caps, "0.3.1");
+    assert!(report.contains("OS: Windows"));
+    assert!(report.contains("App version: 0.3.1"));
+    assert!(report.contains("Service version: 0.3.1"));
+    assert!(report.contains("browser_policies=true"));
+    assert!(report.contains("Firewall: available=false"));
+    assert!(report.contains("Chrome (enforcing)"));
+    assert!(report.contains("Firefox (restart_required)"));
+    assert!(report.contains("firefox_restart_required=true"));
+    assert!(report.contains("chromium_blocked=42"));
+    assert!(report.contains("Browser policy error: registry write failed"));
+
+    // Must never leak block names, block IDs, domain lists, or passwords.
+    assert!(!report.contains("My Private Therapy Block"));
+    assert!(!report.contains("secret-diary.example"));
+    assert!(!report.contains("blk-secret"));
+    assert!(!report.to_ascii_lowercase().contains("password"));
+}
