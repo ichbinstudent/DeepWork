@@ -26,8 +26,12 @@ impl Daemon {
         let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
         let session_locked =
             b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
+        let commitment_locked = self
+            .commitment_locked_at(b, now, mow, zone, in_window, in_undo_grace)
+            .is_some();
         let settings_locked =
-            b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
+            b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+                || commitment_locked;
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
@@ -56,6 +60,7 @@ impl Daemon {
             locked,
             session_locked,
             settings_locked,
+            commitment_locked,
             on_break,
             paused,
             session_until: if b.session_active(now) {
@@ -178,6 +183,8 @@ pub(super) struct BlockStatusWire<'a> {
     locked: bool,
     session_locked: bool,
     settings_locked: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    commitment_locked: bool,
     on_break: bool,
     paused: bool,
     session_until: f64,
@@ -249,6 +256,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             locked,
             session_locked,
             settings_locked,
+            commitment_locked,
             on_break,
             paused,
             session_until,
@@ -283,6 +291,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             locked,
             session_locked,
             settings_locked,
+            commitment_locked,
             on_break,
             paused,
             session_until,

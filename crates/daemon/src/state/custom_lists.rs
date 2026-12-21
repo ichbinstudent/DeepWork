@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    CustomList, MAX_CUSTOM_LISTS, MAX_WEBSITES, custom_list_update_weakens_block,
+    CustomList, MAX_CUSTOM_LISTS, MAX_WEBSITES, UnlockScope, custom_list_update_weakens_block,
     new_custom_list_id, validate_custom_list,
 };
 use deepwork_core::protocol::ErrorCode;
@@ -121,7 +121,7 @@ impl Daemon {
             if !b.config.lists.iter().any(|l| l == id) {
                 continue;
             }
-            if b.settings_locked(now, &self.boot_id)
+            if self.block_locked_for(b, UnlockScope::Settings, now)
                 && custom_list_update_weakens_block(
                     &b.config,
                     &self.p.custom_lists,
@@ -159,7 +159,9 @@ impl Daemon {
         };
         let list_name = self.p.custom_lists[idx].name.clone();
         for b in &self.p.blocks {
-            if b.config.lists.iter().any(|l| l == id) && b.settings_locked(now, &self.boot_id) {
+            if b.config.lists.iter().any(|l| l == id)
+                && self.block_locked_for(b, UnlockScope::Settings, now)
+            {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
