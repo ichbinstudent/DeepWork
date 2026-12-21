@@ -719,3 +719,773 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
     assert_eq!(r.error_code, Some(ErrorCode::Unsupported));
     assert!(limited.p.blocks.is_empty());
 }
+
+#[test]
+fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and_tighter_settings()
+{
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Social".into(),
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(d.handle(Request::Freeze { minutes: 10 }, T).ok);
+    let frozen_now = T + 1.0;
+    let snapshot_blocks = d.p.blocks.clone();
+    let ver_before = d.config_version;
+
+    // Editing an existing block via Merge during a manual freeze is refused (even if strengthening).
+    let edit_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![ExportBlock {
+            id: Some(id.clone()),
+            config: BlockConfig {
+                name: "Social".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: edit_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        frozen_now,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.blocks, snapshot_blocks);
+    assert_eq!(d.config_version, ver_before);
+
+    // Skipping unchanged blocks, adding new blocks, and tightening settings still succeed.
+    let add_skip_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![
+            ExportBlock {
+                id: Some(id),
+                config: BlockConfig {
+                    name: "Social".into(),
+                    websites: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+            ExportBlock {
+                id: None,
+                config: BlockConfig {
+                    name: "News".into(),
+                    websites: vec!["news.ycombinator.com".into()],
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+        ],
+        custom_lists: vec![],
+        settings: Settings {
+            https_filter: true,
+            ..d.p.settings.clone()
+        },
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: add_skip_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        frozen_now,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    assert_eq!(report.blocks_added, 1);
+    assert_eq!(report.blocks_skipped, 1);
+    assert_eq!(report.blocks_updated, 0);
+    assert!(d.p.settings.https_filter);
+    assert_eq!(d.p.blocks.len(), 2);
+}
+
+#[test]
+fn import_replace_refuses_active_unlocked_block() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "UnlockedActive".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(d.handle(Request::StartBlock { id, minutes: 30 }, T,).ok);
+    let snapshot_blocks = d.p.blocks.clone();
+    let ver_before = d.config_version;
+
+    let replace_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: replace_bundle,
+            mode: ImportMode::Replace,
+            import_stats: false,
+        },
+        T + 1.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.blocks, snapshot_blocks);
+    assert_eq!(d.config_version, ver_before);
+}
+
+#[test]
+fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Social".into(),
+            websites: vec!["reddit.com".into(), "x.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Non-weakening merge update (adding a site) succeeds immediately without cooldown.
+    let strengthen_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![ExportBlock {
+            id: Some(id.clone()),
+            config: BlockConfig {
+                name: "Social".into(),
+                websites: vec!["reddit.com".into(), "x.com".into(), "tiktok.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: strengthen_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 1.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
+
+    // Invalid bundle (bad stats) that also weakens the active unlocked block must not start cooldown.
+    d.runtime_dirty = false;
+    let invalid_weak_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![ExportBlock {
+            id: Some(id.clone()),
+            config: BlockConfig {
+                name: "Social".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: Some(BTreeMap::from([(
+            "2026-03-01".into(),
+            DayStats {
+                focus_seconds: -5.0,
+                ..Default::default()
+            },
+        )])),
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: invalid_weak_bundle,
+            mode: ImportMode::Merge,
+            import_stats: true,
+        },
+        T + 2.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+    assert!(d.p.blocks[0].rt.exit_cooldowns.is_empty());
+    assert!(!d.runtime_dirty);
+
+    // Valid weakening merge starts the 30-second exit cooldown.
+    let weak_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![ExportBlock {
+            id: Some(id.clone()),
+            config: BlockConfig {
+                name: "Social".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let t_arm = T + 5.0;
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: weak_bundle.clone(),
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t_arm,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(
+        d.p.blocks[0]
+            .rt
+            .exit_cooldowns
+            .get(&ExitCooldownAction::Update)
+            .copied(),
+        Some(t_arm + EXIT_COOLDOWN_SECONDS)
+    );
+    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
+
+    // Retrying before 30 seconds stays refused with Cooldown.
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: weak_bundle.clone(),
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t_arm + 10.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.p.blocks[0].config.websites.len(), 3);
+
+    // Retrying at 30 seconds succeeds and consumes the cooldown window.
+    let t_ready = t_arm + EXIT_COOLDOWN_SECONDS;
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: weak_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t_ready,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].config.websites, vec!["reddit.com", "x.com"]);
+    assert!(
+        !d.p.blocks[0]
+            .rt
+            .exit_cooldowns
+            .contains_key(&ExitCooldownAction::Update)
+    );
+
+    // A subsequent weakening immediately afterward must start a new cooldown.
+    let weaker_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![ExportBlock {
+            id: Some(id),
+            config: BlockConfig {
+                name: "Social".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: weaker_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t_ready + 1.0,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.p.blocks[0].config.websites, vec!["reddit.com", "x.com"]);
+}
+
+#[test]
+fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
+    let (mut d, id1) = daemon_with(
+        BlockConfig {
+            name: "First".into(),
+            websites: vec!["a.com".into(), "b.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Second".into(),
+                websites: vec!["c.com".into(), "d.com".into()],
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r2.ok);
+    let id2 = r2.data.as_str().unwrap().to_string();
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm only First's Update cooldown at t1.
+    let t1 = T + 5.0;
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                exported_at: None,
+                deepwork_version: None,
+                blocks: vec![ExportBlock {
+                    id: Some(id1.clone()),
+                    config: BlockConfig {
+                        name: "First".into(),
+                        websites: vec!["a.com".into()],
+                        lock: LockKind::None,
+                        ..Default::default()
+                    },
+                    had_password: false,
+                }],
+                custom_lists: vec![],
+                settings: d.p.settings.clone(),
+                stats: None,
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t1,
+    );
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+
+    // At t2 = t1 + 30s, First is ready while Second has no cooldown yet.
+    // A combined weakening merge must fail for Second WITHOUT consuming First's ready window.
+    let t2 = t1 + EXIT_COOLDOWN_SECONDS;
+    let combined_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![
+            ExportBlock {
+                id: Some(id1.clone()),
+                config: BlockConfig {
+                    name: "First".into(),
+                    websites: vec!["a.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+            ExportBlock {
+                id: Some(id2.clone()),
+                config: BlockConfig {
+                    name: "Second".into(),
+                    websites: vec!["c.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+        ],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: combined_bundle.clone(),
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t2,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Cooldown));
+    let b1 = d.p.blocks.iter().find(|b| b.id == id1).unwrap();
+    let b2 = d.p.blocks.iter().find(|b| b.id == id2).unwrap();
+    assert_eq!(
+        b1.rt
+            .exit_cooldowns
+            .get(&ExitCooldownAction::Update)
+            .copied(),
+        Some(t2),
+        "First's ready window must not be burned when Second is unready"
+    );
+    assert_eq!(
+        b2.rt
+            .exit_cooldowns
+            .get(&ExitCooldownAction::Update)
+            .copied(),
+        Some(t2 + EXIT_COOLDOWN_SECONDS)
+    );
+
+    // At t3 = t2 + 30s (still inside First's 60s grace window, and Second is now ready),
+    // retrying the combined merge succeeds and consumes both windows.
+    let t3 = t2 + EXIT_COOLDOWN_SECONDS;
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: combined_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t3,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let b1 = d.p.blocks.iter().find(|b| b.id == id1).unwrap();
+    let b2 = d.p.blocks.iter().find(|b| b.id == id2).unwrap();
+    assert_eq!(b1.config.websites, vec!["a.com"]);
+    assert_eq!(b2.config.websites, vec!["c.com"]);
+    assert!(b1.rt.exit_cooldowns.is_empty());
+    assert!(b2.rt.exit_cooldowns.is_empty());
+}
+
+#[test]
+fn import_clears_stale_lock_and_challenge_runtime_state() {
+    // 1. Merge increasing random_length invalidates stale challenge while preserving backoff.
+    let (mut d, rand_id) = daemon_with(
+        BlockConfig {
+            name: "RandomBlock".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Random,
+            random_length: 20,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: rand_id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    let ch = d.handle(
+        Request::UnlockChallenge {
+            id: rand_id.clone(),
+            scope: UnlockScope::Session,
+        },
+        after_grace,
+    );
+    assert!(ch.ok, "{:?}", ch.error);
+    d.random_backoff
+        .insert(rand_id.clone(), (2, after_grace + 10.0));
+    assert!(d.challenges.contains_key(&rand_id));
+    assert!(d.challenge_requests.contains_key(&rand_id));
+
+    let longer_random_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![ExportBlock {
+            id: Some(rand_id.clone()),
+            config: BlockConfig {
+                name: "RandomBlock".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Random,
+                random_length: 40,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        custom_lists: vec![],
+        settings: d.p.settings.clone(),
+        stats: None,
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: longer_random_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        after_grace + 1.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert!(
+        !d.challenges.contains_key(&rand_id),
+        "stale shorter challenge must be removed when random_length changes"
+    );
+    assert!(d.random_backoff.contains_key(&rand_id));
+    assert!(d.challenge_requests.contains_key(&rand_id));
+
+    // 2. Merge changing lock away from Random, Cooldown, and None clears all stale lock state.
+    let (mut d2, rand_id2) = daemon_with(
+        BlockConfig {
+            name: "Rand".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Random,
+            random_length: 20,
+            ..Default::default()
+        },
+        None,
+    );
+    let cool_id = d2
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Cool".into(),
+                    websites: vec!["x.com".into()],
+                    lock: LockKind::Cooldown,
+                    cooldown_minutes: 5,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let none_id = d2
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "NoneBlock".into(),
+                    websites: vec!["youtube.com".into()],
+                    lock: LockKind::None,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Start Rand briefly to issue a real RandomChallenge, then let the session end.
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: rand_id2.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    let ch2 = d2.handle(
+        Request::UnlockChallenge {
+            id: rand_id2.clone(),
+            scope: UnlockScope::Session,
+        },
+        after_grace,
+    );
+    assert!(ch2.ok, "{:?}", ch2.error);
+    d2.random_backoff
+        .insert(rand_id2.clone(), (1, after_grace + 30.0));
+    d2.p.blocks
+        .iter_mut()
+        .find(|b| b.id == cool_id)
+        .unwrap()
+        .rt
+        .cooldown_unlock_at = T + 300.0;
+    d2.announced_cooldowns
+        .insert(cool_id.clone(), (T + 300.0) as i64);
+    d2.p.blocks
+        .iter_mut()
+        .find(|b| b.id == none_id)
+        .unwrap()
+        .rt
+        .exit_cooldowns
+        .insert(ExitCooldownAction::Stop, T + EXIT_COOLDOWN_SECONDS);
+
+    let after_session = T + 700.0;
+    let switch_locks_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        exported_at: None,
+        deepwork_version: None,
+        blocks: vec![
+            ExportBlock {
+                id: Some(rand_id2.clone()),
+                config: BlockConfig {
+                    name: "Rand".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+            ExportBlock {
+                id: Some(cool_id.clone()),
+                config: BlockConfig {
+                    name: "Cool".into(),
+                    websites: vec!["x.com".into()],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+            ExportBlock {
+                id: Some(none_id.clone()),
+                config: BlockConfig {
+                    name: "NoneBlock".into(),
+                    websites: vec!["youtube.com".into()],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+        ],
+        custom_lists: vec![],
+        settings: d2.p.settings.clone(),
+        stats: None,
+    };
+    let r = d2.handle(
+        Request::ImportConfig {
+            bundle: switch_locks_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        after_session,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert!(!d2.challenges.contains_key(&rand_id2));
+    assert!(!d2.random_backoff.contains_key(&rand_id2));
+    assert!(!d2.challenge_requests.contains_key(&rand_id2));
+    assert!(!d2.announced_cooldowns.contains_key(&cool_id));
+    assert_eq!(
+        d2.p.blocks
+            .iter()
+            .find(|b| b.id == cool_id)
+            .unwrap()
+            .rt
+            .cooldown_unlock_at,
+        0.0
+    );
+    assert!(
+        d2.p.blocks
+            .iter()
+            .find(|b| b.id == none_id)
+            .unwrap()
+            .rt
+            .exit_cooldowns
+            .is_empty()
+    );
+
+    // 3. ImportMode::Replace clears all four runtime maps.
+    let (mut d3, replace_rand_id) = daemon_with(
+        BlockConfig {
+            name: "ReplaceRand".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Random,
+            random_length: 20,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d3.handle(
+            Request::StartBlock {
+                id: replace_rand_id.clone(),
+                minutes: 10,
+            },
+            T,
+        )
+        .ok
+    );
+    let ch3 = d3.handle(
+        Request::UnlockChallenge {
+            id: replace_rand_id.clone(),
+            scope: UnlockScope::Session,
+        },
+        after_grace,
+    );
+    assert!(ch3.ok, "{:?}", ch3.error);
+    d3.random_backoff
+        .insert(replace_rand_id.clone(), (1, after_grace + 30.0));
+    d3.announced_cooldowns.insert("stale".into(), T as i64);
+    assert!(!d3.challenges.is_empty());
+    assert!(!d3.random_backoff.is_empty());
+    assert!(!d3.challenge_requests.is_empty());
+    assert!(!d3.announced_cooldowns.is_empty());
+
+    let r = d3.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                ..Default::default()
+            },
+            mode: ImportMode::Replace,
+            import_stats: false,
+        },
+        after_session,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert!(d3.challenges.is_empty());
+    assert!(d3.random_backoff.is_empty());
+    assert!(d3.challenge_requests.is_empty());
+    assert!(d3.announced_cooldowns.is_empty());
+}

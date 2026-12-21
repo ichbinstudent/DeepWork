@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, CustomList, LockKind, MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES,
+    Block, CompiledSchedule, CustomList, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
+    ExitCooldownAction, LockKind, MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES,
     custom_list_update_weakens_block, new_custom_list_id, schedule_minutes,
     validate_config_with_lists_at, validate_custom_list, validate_settings, weakening_reasons_with,
 };
@@ -12,7 +13,19 @@ use deepwork_core::protocol::{
 };
 
 use super::blocks::{check_protection, locked_weakening_error};
-use super::{Daemon, MAX_BLOCKS, MAX_TOTAL_WEBSITES, R, RequestError};
+use super::{Daemon, MAX_BLOCKS, MAX_TOTAL_WEBSITES, R, RequestError, seconds_text};
+
+#[derive(Default)]
+struct ImportStaging {
+    blocks: Vec<Block>,
+    custom_lists: Vec<CustomList>,
+    existing_count: usize,
+    weakened_unlocked: Vec<String>,
+    invalidated_challenges: Vec<String>,
+    left_random_locks: Vec<String>,
+    left_cooldown_locks: Vec<String>,
+    report: ImportReport,
+}
 
 impl Daemon {
     fn export_bundle(&self, include_stats: bool, now: f64) -> ExportBundle {
@@ -67,57 +80,50 @@ impl Daemon {
         let settings = validate_settings(bundle.settings).map_err(|e| e.0)?;
         self.check_settings_change(&settings, now)?;
 
-        let mut staged_custom_lists: Vec<CustomList> = match mode {
+        let custom_lists = match mode {
             ImportMode::Merge => self.p.custom_lists.clone(),
             ImportMode::Replace => Vec::new(),
         };
-        let mut staged_blocks: Vec<Block> = match mode {
+        let blocks = match mode {
             ImportMode::Merge => self.p.blocks.clone(),
             ImportMode::Replace => Vec::new(),
         };
-        let mut report = ImportReport::default();
+        let mut staging = ImportStaging {
+            existing_count: blocks.len(),
+            blocks,
+            custom_lists,
+            ..Default::default()
+        };
 
         for list in bundle.custom_lists {
-            self.stage_import_custom_list(&mut staged_custom_lists, list, mode, now, &mut report)?;
+            self.stage_import_custom_list(&mut staging, list, mode, now)?;
         }
         for entry in bundle.blocks {
-            self.stage_import_block(
-                &mut staged_blocks,
-                &staged_custom_lists,
-                entry,
-                mode,
-                now,
-                &mut report,
-            )?;
+            self.stage_import_block(&mut staging, entry, mode, now)?;
         }
-        self.validate_staged_blocks(&staged_blocks, &staged_custom_lists, now)?;
+        self.validate_staged_blocks(&staging.blocks, &staging.custom_lists, now)?;
         let staged_stats = if import_stats {
-            self.stage_import_stats(bundle.stats, mode, &mut report)?
+            self.stage_import_stats(bundle.stats, mode, &mut staging.report)?
         } else {
             None
         };
+        self.enforce_import_exit_cooldowns(&staging.weakened_unlocked, &mut staging.blocks, now)?;
 
-        self.commit_import(
-            staged_blocks,
-            staged_custom_lists,
-            settings,
-            staged_stats,
-            mode,
-            now,
-        );
+        let mut report = std::mem::take(&mut staging.report);
+        self.commit_import(staging, settings, staged_stats, mode, now);
         report.settings_applied = true;
         Ok(report)
     }
 
     fn stage_import_custom_list(
         &self,
-        staged_lists: &mut Vec<CustomList>,
+        staging: &mut ImportStaging,
         list: CustomList,
         mode: ImportMode,
         now: f64,
-        report: &mut ImportReport,
     ) -> R<()> {
         let mut validated = validate_custom_list(list).map_err(|e| e.0)?;
+        let staged_lists = &mut staging.custom_lists;
         let match_idx = if mode == ImportMode::Merge {
             (!validated.id.is_empty())
                 .then(|| staged_lists.iter().position(|l| l.id == validated.id))
@@ -136,27 +142,37 @@ impl Daemon {
         if let Some(idx) = match_idx {
             validated.id = staged_lists[idx].id.clone();
             if staged_lists[idx] == validated {
-                report.custom_lists_skipped += 1;
+                staging.report.custom_lists_skipped += 1;
                 return Ok(());
             }
+            self.check_not_frozen(now)?;
             let mut candidate = staged_lists.clone();
             candidate[idx] = validated.clone();
             for b in &self.p.blocks {
-                if b.config.lists.iter().any(|l| l == &validated.id)
-                    && b.settings_locked(now, &self.boot_id)
+                if !b.config.lists.iter().any(|l| l == &validated.id) {
+                    continue;
+                }
+                let settings_locked = b.settings_locked(now, &self.boot_id);
+                let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+                if (settings_locked || unlocked_active)
                     && custom_list_update_weakens_block(&b.config, &self.p.custom_lists, &candidate)
                 {
-                    return Err(RequestError::new(
-                        ErrorCode::Locked,
-                        format!(
-                            "“{}” is locked, so you can't remove websites from “{}”.",
-                            b.config.name, staged_lists[idx].name
-                        ),
-                    ));
+                    if settings_locked {
+                        return Err(RequestError::new(
+                            ErrorCode::Locked,
+                            format!(
+                                "“{}” is locked, so you can't remove websites from “{}”.",
+                                b.config.name, staged_lists[idx].name
+                            ),
+                        ));
+                    }
+                    if unlocked_active && !staging.weakened_unlocked.contains(&b.id) {
+                        staging.weakened_unlocked.push(b.id.clone());
+                    }
                 }
             }
             staged_lists[idx] = validated;
-            report.custom_lists_updated += 1;
+            staging.report.custom_lists_updated += 1;
         } else {
             if validated.id.is_empty() {
                 loop {
@@ -168,7 +184,7 @@ impl Daemon {
                 }
             }
             staged_lists.push(validated);
-            report.custom_lists_added += 1;
+            staging.report.custom_lists_added += 1;
         }
         Ok(())
     }
@@ -206,6 +222,21 @@ impl Daemon {
                     ),
                 ));
             }
+            if let Some(b) = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.config.lock == LockKind::None && b.in_window(now))
+            {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is currently active, so you can't replace all blocks right now. \
+                         Stop or delete active blocks first.",
+                        b.config.name
+                    ),
+                ));
+            }
             if self.is_frozen(now) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
@@ -218,13 +249,12 @@ impl Daemon {
 
     fn stage_import_block(
         &self,
-        staged_blocks: &mut Vec<Block>,
-        staged_custom_lists: &[CustomList],
+        staging: &mut ImportStaging,
         entry: ExportBlock,
         mode: ImportMode,
         now: f64,
-        report: &mut ImportReport,
     ) -> R<()> {
+        let staged_blocks = &mut staging.blocks;
         let match_idx = if mode == ImportMode::Merge {
             entry
                 .id
@@ -255,7 +285,7 @@ impl Daemon {
             } else {
                 cfg.name.trim()
             };
-            report.warnings.push(format!(
+            staging.report.warnings.push(format!(
                 "“{display_name}” used a password lock, which is not included in backups. \
                  It was imported without a lock — set a new password in the block editor."
             ));
@@ -264,7 +294,7 @@ impl Daemon {
         }
 
         let new_cfg =
-            validate_config_with_lists_at(cfg, staged_custom_lists, now).map_err(|e| e.0)?;
+            validate_config_with_lists_at(cfg, &staging.custom_lists, now).map_err(|e| e.0)?;
         check_protection(&new_cfg, now)?;
 
         if let Some(idx) = match_idx {
@@ -283,26 +313,46 @@ impl Daemon {
             )?;
 
             if *staged_blocks[idx].config == new_cfg {
-                report.blocks_skipped += 1;
+                staging.report.blocks_skipped += 1;
                 return Ok(());
             }
 
-            if staged_blocks[idx].settings_locked(now, &self.boot_id) {
-                let reasons = weakening_reasons_with(
+            self.check_not_frozen(now)?;
+
+            let settings_locked = staged_blocks[idx].settings_locked(now, &self.boot_id);
+            let unlocked_active = idx < staging.existing_count
+                && staged_blocks[idx].config.lock == LockKind::None
+                && staged_blocks[idx].in_window(now);
+            let reasons = if settings_locked || unlocked_active {
+                weakening_reasons_with(
                     &staged_blocks[idx].config,
                     &new_cfg,
                     &self.p.custom_lists,
-                    staged_custom_lists,
+                    &staging.custom_lists,
                     false,
-                );
-                if !reasons.is_empty() {
-                    return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
+                )
+            } else {
+                Vec::new()
+            };
+            if settings_locked && !reasons.is_empty() {
+                return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
+            }
+            if unlocked_active && !reasons.is_empty() {
+                let id = staged_blocks[idx].id.clone();
+                if !staging.weakened_unlocked.contains(&id) {
+                    staging.weakened_unlocked.push(id);
                 }
             }
 
             let b = &mut staged_blocks[idx];
             if new_cfg.lock != LockKind::Password {
                 b.password_hash.clear();
+            }
+            if new_cfg.lock != LockKind::None {
+                b.rt.exit_cooldowns.clear();
+            }
+            if new_cfg.lock != LockKind::Cooldown {
+                b.rt.cooldown_unlock_at = 0.0;
             }
             if new_cfg.protect_until > now && new_cfg.protect_until != b.config.protect_until {
                 b.rt.protect_boot_id = self.boot_id.clone();
@@ -318,8 +368,22 @@ impl Daemon {
                     start
                 };
             }
+            let challenge_invalidated =
+                new_cfg.lock != LockKind::Random || new_cfg.random_length != b.config.random_length;
+            let left_random_lock = new_cfg.lock != LockKind::Random;
+            let left_cooldown_lock = new_cfg.lock != LockKind::Cooldown;
+            let id = b.id.clone();
             b.config = Arc::new(new_cfg);
-            report.blocks_updated += 1;
+            if challenge_invalidated {
+                staging.invalidated_challenges.push(id.clone());
+            }
+            if left_random_lock {
+                staging.left_random_locks.push(id.clone());
+            }
+            if left_cooldown_lock {
+                staging.left_cooldown_locks.push(id);
+            }
+            staging.report.blocks_updated += 1;
         } else {
             self.check_supported(&new_cfg, None, None, None, None, None)?;
             let mut b = Block::new(new_cfg);
@@ -327,7 +391,70 @@ impl Daemon {
                 b.rt.protect_boot_id = self.boot_id.clone();
             }
             staged_blocks.push(b);
-            report.blocks_added += 1;
+            staging.report.blocks_added += 1;
+        }
+        Ok(())
+    }
+
+    fn enforce_import_exit_cooldowns(
+        &mut self,
+        ids: &[String],
+        staged_blocks: &mut [Block],
+        now: f64,
+    ) -> R<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut first_err: Option<RequestError> = None;
+        for id in ids {
+            let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *id) else {
+                continue;
+            };
+            if b.config.lock != LockKind::None || !b.in_window(now) {
+                continue;
+            }
+            let until =
+                b.rt.exit_cooldowns
+                    .get(&ExitCooldownAction::Update)
+                    .copied()
+                    .unwrap_or(0.0);
+            if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+                continue;
+            }
+            let name = b.config.name.clone();
+            let err = if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
+                b.rt.exit_cooldowns
+                    .insert(ExitCooldownAction::Update, now + EXIT_COOLDOWN_SECONDS);
+                self.runtime_dirty = true;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Weakening “{name}” requires a {}-second cooldown. Try again in {}.",
+                        EXIT_COOLDOWN_SECONDS as u64,
+                        seconds_text(EXIT_COOLDOWN_SECONDS)
+                    ),
+                )
+            } else {
+                let remaining = until - now;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Cooldown active for “{name}”. Try again in {}.",
+                        seconds_text(remaining)
+                    ),
+                )
+            };
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        for id in ids {
+            if let Some(b) = staged_blocks.iter_mut().find(|b| b.id == *id) {
+                b.rt.exit_cooldowns.remove(&ExitCooldownAction::Update);
+            }
         }
         Ok(())
     }
@@ -453,8 +580,7 @@ impl Daemon {
 
     fn commit_import(
         &mut self,
-        staged_blocks: Vec<Block>,
-        staged_custom_lists: Vec<CustomList>,
+        staging: ImportStaging,
         settings: Settings,
         staged_stats: Option<Stats>,
         mode: ImportMode,
@@ -462,8 +588,8 @@ impl Daemon {
     ) {
         // All validations succeeded — commit atomically.
         self.order_locked_sites(now);
-        self.p.custom_lists = staged_custom_lists;
-        self.p.blocks = staged_blocks;
+        self.p.custom_lists = staging.custom_lists;
+        self.p.blocks = staging.blocks;
         self.p.settings = settings;
         if let Some(stats) = staged_stats {
             self.p.stats = stats;
@@ -496,9 +622,22 @@ impl Daemon {
         }
         if mode == ImportMode::Replace {
             self.challenges.clear();
+            self.random_backoff.clear();
+            self.challenge_requests.clear();
+            self.announced_cooldowns.clear();
             self.p.guesses.clear();
             self.verifying.clear();
         } else {
+            for id in &staging.invalidated_challenges {
+                self.challenges.remove(id);
+            }
+            for id in &staging.left_random_locks {
+                self.random_backoff.remove(id);
+                self.challenge_requests.remove(id);
+            }
+            for id in &staging.left_cooldown_locks {
+                self.announced_cooldowns.remove(id);
+            }
             self.p.guesses.retain(|id, _| {
                 self.p
                     .blocks

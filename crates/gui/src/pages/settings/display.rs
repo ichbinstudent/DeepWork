@@ -466,7 +466,7 @@ pub(super) fn format_diagnostics(
             "Capabilities: websites={}, website_allowlist={}, browser_policies={}, \
              chromium_policies={}, firefox_policies={}, apps={}, app_allowlist={}, \
              window_titles={}, encrypted_dns={}, https_filter={}, tunnels={}, freeze={}, \
-             restart_lock={}, hardcore={}",
+             restart_lock={}, hardcore={}, idle_detection={}, foreground_metering={}",
             caps.websites,
             caps.website_allowlist,
             caps.browser_policies,
@@ -481,6 +481,8 @@ pub(super) fn format_diagnostics(
             caps.freeze,
             caps.restart_lock,
             caps.hardcore,
+            caps.idle_detection,
+            caps.foreground_metering,
         ),
     ];
 
@@ -609,4 +611,36 @@ pub const LIMITS: &[(&str, &str)] = &[
 /// is shown only when firewall-backed capabilities are actually available.
 pub(super) fn website_blocking_visible(caps: &Capabilities) -> bool {
     caps.os == "Linux" || caps.encrypted_dns || caps.https_filter
+}
+
+/// Capability-aware copy and sensitivity for the "Activity & usage metering"
+/// Settings section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActivitySettingsDisplay {
+    pub(super) idle_subtitle: &'static str,
+    pub(super) idle_sensitive: bool,
+    pub(super) foreground_subtitle: &'static str,
+    pub(super) foreground_sensitive: bool,
+}
+
+pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettingsDisplay {
+    let idle_subtitle = if caps.idle_detection {
+        "Pause focus stats and usage limits after this many minutes without input \
+         (0 disables idle pause; locking the screen still pauses)."
+    } else {
+        "Idle and screen-lock detection is not available on this system."
+    };
+    let foreground_subtitle = if caps.foreground_metering {
+        "Count daily app usage only while the app's window is in the foreground. \
+         Minimized or tray apps pause automatically."
+    } else {
+        "Foreground-only app filtering requires X11 or Windows. Falling back to \
+         counting any running process."
+    };
+    ActivitySettingsDisplay {
+        idle_subtitle,
+        idle_sensitive: caps.idle_detection,
+        foreground_subtitle,
+        foreground_sensitive: caps.foreground_metering,
+    }
 }

@@ -22,13 +22,17 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::{Options, Paths, Platform, System, spawn_quiet};
+use super::{Options, Paths, Platform, System, UserActivity, spawn_quiet};
 use crate::browser::{ChromiumFlavor, Layout};
 
 /// Upper bound on any single `ss -tnHe` socket scan.
 const SS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum interval between `loginctl` user-activity polls.
+const LOGIND_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Upper bound on any single `loginctl` user-activity query.
+const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn paths() -> Paths {
     Paths {
@@ -232,20 +236,31 @@ fn cut_worker_loop(
     }
 }
 
+#[derive(Default)]
+struct ActivityCache {
+    last_poll: Option<Instant>,
+    last_activity: Option<UserActivity>,
+}
+
 struct LinuxSystem {
     hosts: PathBuf,
     /// Run system commands (off in the sandbox).
     run: bool,
+    loginctl_ok: bool,
     cut_worker: Option<CutWorker>,
+    activity_cache: Mutex<ActivityCache>,
 }
 
 impl LinuxSystem {
     fn new(hosts: PathBuf, run: bool, uid_min: u32) -> Self {
+        let loginctl_ok = run && loginctl_available();
         let cut_worker = run.then(|| CutWorker::new(uid_min, Box::new(SystemSocketCutter)));
         Self {
             hosts,
             run,
+            loginctl_ok,
             cut_worker,
+            activity_cache: Mutex::new(ActivityCache::default()),
         }
     }
 
@@ -254,7 +269,9 @@ impl LinuxSystem {
         Self {
             hosts,
             run: true,
+            loginctl_ok: false,
             cut_worker: Some(CutWorker::new(uid_min, cutter)),
+            activity_cache: Mutex::new(ActivityCache::default()),
         }
     }
 }
@@ -306,7 +323,7 @@ impl System for LinuxSystem {
     }
 
     fn can_lock_screen(&self) -> bool {
-        !self.run || loginctl_available()
+        !self.run || self.loginctl_ok
     }
 
     fn lock_screen(&self) -> Result<(), String> {
@@ -339,6 +356,83 @@ impl System for LinuxSystem {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+
+    fn supports_idle_detection(&self) -> bool {
+        self.loginctl_ok
+    }
+
+    fn user_activity(&self) -> Option<UserActivity> {
+        if !self.loginctl_ok {
+            return None;
+        }
+        let now = Instant::now();
+        {
+            let cache = self
+                .activity_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache
+                .last_poll
+                .is_some_and(|t| now.saturating_duration_since(t) < LOGIND_POLL_INTERVAL)
+            {
+                return cache.last_activity;
+            }
+        }
+        let activity = query_logind_activity();
+        let mut cache = self
+            .activity_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.last_poll = Some(Instant::now());
+        cache.last_activity = activity;
+        activity
+    }
+}
+
+fn query_logind_activity() -> Option<UserActivity> {
+    let listing = run_loginctl_timeout(&["list-sessions", "--no-legend", "--no-pager"]).ok()?;
+    let mut sessions = Vec::new();
+    for id in parse_session_ids(&listing) {
+        if let Ok(out) = run_loginctl_timeout(&[
+            "show-session",
+            id,
+            "-p",
+            "Type",
+            "-p",
+            "State",
+            "-p",
+            "LockedHint",
+            "-p",
+            "IdleHint",
+            "-p",
+            "IdleSinceHintMonotonic",
+            "--no-pager",
+        ]) {
+            sessions.push(SessionInfo::parse(&out));
+        }
+    }
+    summarize_sessions_activity(&sessions, monotonic_micros())
+}
+
+fn run_loginctl_timeout(args: &[&str]) -> Result<String, String> {
+    let out = cmd::run_with_timeout("loginctl", args, None, true, false, LOGIND_TIMEOUT)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!("loginctl failed ({})", out.status))
+    }
+}
+
+fn monotonic_micros() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec; CLOCK_MONOTONIC always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000)
 }
 
 fn loginctl_available() -> bool {
@@ -382,6 +476,8 @@ struct SessionInfo {
     session_type: String,
     state: String,
     locked_hint: bool,
+    idle_hint: bool,
+    idle_since_hint_monotonic: u64,
 }
 
 impl SessionInfo {
@@ -393,6 +489,10 @@ impl SessionInfo {
                     "Type" => info.session_type = value.trim().to_string(),
                     "State" => info.state = value.trim().to_string(),
                     "LockedHint" => info.locked_hint = value.trim() == "yes",
+                    "IdleHint" => info.idle_hint = value.trim() == "yes",
+                    "IdleSinceHintMonotonic" => {
+                        info.idle_since_hint_monotonic = value.trim().parse().unwrap_or(0);
+                    }
                     _ => {}
                 }
             }
@@ -400,8 +500,66 @@ impl SessionInfo {
         info
     }
 
+    fn is_graphical(&self) -> bool {
+        matches!(self.session_type.as_str(), "x11" | "wayland" | "mir")
+    }
+
     fn is_active_graphical(&self) -> bool {
-        self.state == "active" && matches!(self.session_type.as_str(), "x11" | "wayland" | "mir")
+        self.state == "active" && self.is_graphical()
+    }
+}
+
+/// Summarize `systemd-logind` session properties into a single [`UserActivity`]
+/// snapshot across X11 and Wayland sessions.
+fn summarize_sessions_activity(
+    sessions: &[SessionInfo],
+    now_mono_usec: u64,
+) -> Option<UserActivity> {
+    let mut saw_graphical = false;
+    let mut saw_active_graphical = false;
+    let mut min_idle: Option<Duration> = None;
+
+    for info in sessions {
+        if !info.is_graphical() {
+            continue;
+        }
+        saw_graphical = true;
+        if !info.is_active_graphical() {
+            continue;
+        }
+        saw_active_graphical = true;
+        if info.locked_hint {
+            continue;
+        }
+        let idle = if info.idle_hint && info.idle_since_hint_monotonic > 0 {
+            Duration::from_micros(now_mono_usec.saturating_sub(info.idle_since_hint_monotonic))
+        } else {
+            Duration::ZERO
+        };
+        min_idle = Some(match min_idle {
+            Some(prev) => prev.min(idle),
+            None => idle,
+        });
+    }
+
+    if !saw_graphical {
+        return None;
+    }
+    if !saw_active_graphical {
+        return Some(UserActivity {
+            locked: true,
+            idle_for: None,
+        });
+    }
+    match min_idle {
+        Some(idle) => Some(UserActivity {
+            locked: false,
+            idle_for: Some(idle),
+        }),
+        None => Some(UserActivity {
+            locked: true,
+            idle_for: None,
+        }),
     }
 }
 
