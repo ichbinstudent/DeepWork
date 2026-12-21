@@ -4,9 +4,10 @@ use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_SECONDS, ExitCooldown,
     ExitCooldownAction, HARDCORE_BREAK, LockKind, MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS,
-    MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS, STRICT_UNDO_GRACE, Settings, TimeZone,
-    WebsiteMode, current_zone, minute_of_week_in, normalize_one_off_sessions, schedule_window_in,
-    settings_weakening, validate_config_at, validate_settings, weakening_reasons,
+    MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS, PomodoroOverride, STRICT_UNDO_GRACE,
+    Settings, TimeZone, WebsiteMode, current_zone, minute_of_week_in, normalize_one_off_sessions,
+    pomodoro_weakened, schedule_window_in, settings_weakening, validate_config_at,
+    validate_settings, weakening_reasons,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -445,8 +446,8 @@ impl Daemon {
         // earlier. A new rhythm starts now, with focus: picked up halfway, it
         // could land straight in a break.
         if let Some((start, _)) = b.window(now) {
-            let same = (b.config.break_every, b.config.break_length)
-                == (new.break_every, new.break_length);
+            let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
+                || b.config.pomodoro_config() == new.pomodoro_config();
             let next_cycle_start = if !same {
                 now
             } else if (start..=now).contains(&b.rt.cycle_start) {
@@ -641,7 +642,17 @@ impl Daemon {
         Ok(())
     }
 
-    fn validate_start_block(&self, id: &str, minutes: u32, now: f64, mow: f64) -> R<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn validate_start_block(
+        &self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+        boot: &str,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> R<()> {
         let b = self
             .p
             .blocks
@@ -660,18 +671,49 @@ impl Daemon {
             )
             .into());
         }
+        let was_in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+        let prev_effective_pomo = b.effective_pomodoro(now);
+        if was_in_window
+            && b.locked_for_window(now, boot, was_in_window, in_undo_grace)
+            && let Some(ov) = pomodoro
+            && pomodoro_weakened(prev_effective_pomo, ov)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked and can't add or lengthen breaks while running",
+                    b.config.name
+                ),
+            ));
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_start_block(
         &mut self,
         id: &str,
         minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
         now: f64,
         boot: &str,
         zone: &TimeZone,
         mow: f64,
     ) -> R<()> {
+        let (was_in_window, was_session_active, prev_effective_pomo) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            (
+                self.block_window_at(b, now, mow).is_some(),
+                b.session_active(now),
+                b.effective_pomodoro(now),
+            )
+        };
         let compiled = self.compiled_schedules.get(id);
         let b = self
             .p
@@ -679,15 +721,19 @@ impl Daemon {
             .iter_mut()
             .find(|b| b.id == id)
             .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
-        let was_in_window = match compiled {
-            Some(c) => b.window_at(now, c, mow).is_some(),
-            None => b.window(now).is_some(),
-        };
         if !was_in_window {
             b.rt.cycle_start = now;
         }
-        if !b.session_active(now) {
+        if !was_session_active {
             b.rt.session_start = now;
+        }
+        if let Some(ov) = pomodoro {
+            if was_in_window && ov != prev_effective_pomo {
+                b.rt.cycle_start = now;
+            }
+            b.rt.pomodoro_override = Some(ov);
+        } else if !was_session_active {
+            b.rt.pomodoro_override = None;
         }
         b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
         // Clear skip_until before computing undo grace so a re-activated
@@ -718,15 +764,22 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn start(&mut self, id: &str, minutes: u32, now: f64) -> R<()> {
+    pub(super) fn start(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+    ) -> R<()> {
         if minutes == 0 || minutes > MAX_SESSION_MINUTES {
             return Err("Pick a duration between 1 minute and 30 days".into());
         }
+        let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
+        let boot = self.boot_id.clone();
         let zone = self.zone.clone().unwrap_or_else(current_zone);
         let mow = minute_of_week_in(now, &zone);
-        self.validate_start_block(id, minutes, now, mow)?;
-        let boot = self.boot_id.clone();
-        self.apply_start_block(id, minutes, now, &boot, &zone, mow)?;
+        self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        self.apply_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
         self.runtime_dirty = true;
         self.plan_dirty = true;
         Ok(())
@@ -749,16 +802,16 @@ impl Daemon {
                 "Pick at least one block to start",
             ));
         }
+        let boot = self.boot_id.clone();
         let zone = self.zone.clone().unwrap_or_else(current_zone);
         let mow = minute_of_week_in(now, &zone);
         // Phase 1: validate every block before mutating any runtime state.
         for &id in &unique_ids {
-            self.validate_start_block(id, minutes, now, mow)?;
+            self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
         }
         // Phase 2: apply the shared start transition to all validated blocks.
-        let boot = self.boot_id.clone();
         for &id in &unique_ids {
-            self.apply_start_block(id, minutes, now, &boot, &zone, mow)?;
+            self.apply_start_block(id, minutes, None, now, &boot, &zone, mow)?;
         }
         self.runtime_dirty = true;
         self.plan_dirty = true;
@@ -952,6 +1005,7 @@ impl Daemon {
         }
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;
+        b.rt.pomodoro_override = None;
         b.rt.undo_grace_until = 0.0;
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;

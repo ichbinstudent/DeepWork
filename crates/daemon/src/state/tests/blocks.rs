@@ -184,6 +184,7 @@ fn settings_follow_the_lock_type() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 30,
+            pomodoro: None,
         },
         T,
     );
@@ -220,6 +221,7 @@ fn settings_follow_the_lock_type() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 30,
+            pomodoro: None,
         },
         T,
     );
@@ -267,7 +269,14 @@ fn settings_follow_the_lock_type() {
         None,
     );
     set(&mut d, &on, T);
-    d.handle(Request::StartBlock { id, minutes: 30 }, T);
+    d.handle(
+        Request::StartBlock {
+            id,
+            minutes: 30,
+            pomodoro: None,
+        },
+        T,
+    );
     assert!(!set(&mut d, &off, T + 60.0));
     d.tick(T + 1801.0, 1.0, 1.0);
     assert!(set(&mut d, &off, T + 1801.0));
@@ -307,7 +316,17 @@ fn locked_schedule_can_only_change_when_off() {
 #[test]
 fn empty_block_cannot_start() {
     let (mut d, id) = daemon_with(BlockConfig::default(), None);
-    assert!(!d.handle(Request::StartBlock { id, minutes: 30 }, T).ok);
+    assert!(
+        !d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 30,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
 }
 
 #[test]
@@ -428,7 +447,15 @@ fn allow_only_blocks() {
     };
     let (mut d, id) = daemon_with(cfg.clone(), None);
     assert!(
-        d.handle(Request::StartBlock { id, minutes: 10 }, T).ok,
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 10,
+                pomodoro: None
+            },
+            T
+        )
+        .ok,
         "allowing some apps is enough to start"
     );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
@@ -460,7 +487,8 @@ fn allow_only_blocks() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 10
+                minutes: 10,
+                pomodoro: None,
             },
             T
         )
@@ -716,6 +744,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -838,6 +867,7 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
             Request::StartBlock {
                 id: extra_id.clone(),
                 minutes: 5,
+                pomodoro: None,
             },
             now + 1.0,
         )
@@ -872,7 +902,8 @@ fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -929,7 +960,8 @@ fn unlocked_active_stop_and_delete_require_cooldown_and_can_be_canceled() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             t2
         )
@@ -961,7 +993,8 @@ fn extend_exit_extends_ready_window_repeatedly_and_rejects_early_or_expired() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 120
+                minutes: 120,
+                pomodoro: None,
             },
             T
         )
@@ -1048,7 +1081,8 @@ fn set_settings_refuses_weakening_while_unlocked_block_is_active_including_on_br
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -1154,6 +1188,7 @@ fn unlocked_active_weakening_update_requires_cooldown_and_respects_grace_window(
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1251,6 +1286,7 @@ fn per_action_exit_cooldowns_are_isolated() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1356,6 +1392,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1385,6 +1422,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T + 100.0,
         )
@@ -1408,6 +1446,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             after + 10.0,
         )
@@ -1423,6 +1462,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: hc_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T + 500.0,
         )
@@ -1441,6 +1481,7 @@ fn strict_and_hardcore_undo_grace_window() {
             Request::StartBlock {
                 id: hc_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T + 600.0,
         )
@@ -1485,6 +1526,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             start_at,
         )
@@ -1532,6 +1574,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: strict2_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             start_at,
         )
@@ -1578,6 +1621,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: hc_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             start_at,
         )
@@ -1613,6 +1657,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: skipped_sched_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1649,6 +1694,7 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
             Request::StartBlock {
                 id: usage_id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1751,6 +1797,7 @@ fn weakening_active_unlocked_block_requires_exit_cooldown() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1912,6 +1959,7 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T + 1.0
         )
@@ -1981,6 +2029,7 @@ fn strengthening_and_lock_upgrades_on_active_unlocked_block_skip_exit_cooldown()
             Request::StartBlock {
                 id: id2.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -2256,6 +2305,7 @@ fn schedule_pause_and_skip_enforce_locks_protection_freeze_and_exit_cooldown() {
         Request::StartBlock {
             id: id_open.clone(),
             minutes: 15,
+            pomodoro: None,
         },
         ready + 1.0,
     );
@@ -2306,7 +2356,8 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 10
+                minutes: 10,
+                pomodoro: None,
             },
             T
         )
@@ -3011,6 +3062,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -3054,6 +3106,7 @@ fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             t2,
         )
@@ -3120,6 +3173,7 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
             Request::StartBlock {
                 id: b1.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -3130,6 +3184,7 @@ fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
             Request::StartBlock {
                 id: b2.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )

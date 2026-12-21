@@ -775,7 +775,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let minutes = target.duration_minutes;
             let (ctx2, btn, in_flight) = (ctx.clone(), btn.clone(), in_flight.clone());
             ctx.act(
-                move |c| c.start_block(&id_rpc, minutes),
+                move |c| c.start_block(&id_rpc, minutes, None),
                 move |res| {
                     in_flight.set(false);
                     btn.set_sensitive(true);

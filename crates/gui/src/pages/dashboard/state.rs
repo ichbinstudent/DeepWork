@@ -63,6 +63,10 @@ impl BreakRingTracker {
         for b in active {
             let (b_back, b_total) = if b.paused {
                 (b.pause_until, None)
+            } else if let Some(detail) = b.pomodoro_detail {
+                let total =
+                    (detail.break_total_seconds > 0.0).then_some(detail.break_total_seconds);
+                (now + detail.seconds_until_switch, total)
             } else {
                 let rem = b.pomodoro.map(|p| p.1).unwrap_or(0.0);
                 let total = if b.config.break_length > 0 {

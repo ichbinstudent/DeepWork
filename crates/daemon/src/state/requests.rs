@@ -142,7 +142,11 @@ impl Daemon {
                 wrap(self.update(&id, config, password_hash, now))
             }
             Request::DeleteBlock { id } => wrap(self.delete(&id, now)),
-            Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
+            Request::StartBlock {
+                id,
+                minutes,
+                pomodoro,
+            } => wrap(self.start(&id, minutes, pomodoro, now)),
             Request::StartBlocks { ids, minutes } => wrap(self.start_blocks(&ids, minutes, now)),
             Request::ScheduleSession {
                 id,

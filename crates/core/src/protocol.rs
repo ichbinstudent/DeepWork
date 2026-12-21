@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{BlockConfig, LockKind, Settings};
-pub use crate::model::{ExitCooldownAction, UnlockScope};
+use crate::model::{BlockConfig, LockKind, PomodoroDetail, PomodoroOverride, Settings};
+pub use crate::model::{ExitCooldownAction, PomodoroPhase, UnlockScope};
 
 #[cfg(target_os = "linux")]
 pub const DEFAULT_SOCKET: &str = "/run/deepwork/deepwork.sock";
@@ -112,6 +112,8 @@ pub enum Request {
     StartBlock {
         id: String,
         minutes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pomodoro: Option<PomodoroOverride>,
     },
     StartBlocks {
         ids: Vec<String>,
@@ -293,6 +295,9 @@ pub struct BlockStatus {
     pub break_cooldown_until: f64,
     /// `(on_break, seconds_until_switch)` for pomodoro blocks.
     pub pomodoro: Option<(bool, f64)>,
+    /// Detailed pomodoro phase, break duration, and cycle progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pomodoro_detail: Option<PomodoroDetail>,
     pub allowance_left: f64,
     /// Remaining daily usage seconds before automatic enforcement activates.
     pub usage_left: f64,

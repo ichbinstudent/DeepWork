@@ -295,7 +295,7 @@ impl App {
                             let app = Rc::downgrade(self);
                             let id_rpc = id.clone();
                             self.store.run_and_refresh(
-                                move |c| c.start_block(&id_rpc, m),
+                                move |c| c.start_block(&id_rpc, m, None),
                                 move |r| match r {
                                     Ok(_) => prefs::save_last_start(&id, m),
                                     Err(e) => {
@@ -322,7 +322,7 @@ impl App {
                             dialogs::start(&self.show(Some("focus")), &b, Some(m));
                         }
                         TrayStartDecision::Execute(m) => {
-                            self.report(move |c| c.start_block(&id, m));
+                            self.report(move |c| c.start_block(&id, m, None));
                         }
                     }
                 }

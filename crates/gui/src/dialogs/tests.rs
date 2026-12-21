@@ -1,8 +1,11 @@
-use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::model::{BlockConfig, LockKind, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
 
 use super::confirm::DialogPhase;
-use super::start::build_strict_start_confirmation;
+use super::start::{
+    DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
+    pomodoro_rounds_minutes, start_pomodoro_override,
+};
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 
 #[test]
@@ -165,4 +168,54 @@ fn build_strict_start_confirmation_handles_single_and_multi_block_selections() {
     assert!(multi_both.body.contains("• “Video Sites” (Strict)"));
     assert!(multi_both.body.contains("• “Games” (Hardcore)"));
     assert!(multi_both.body.contains("2 locked blocks"));
+}
+
+#[test]
+fn start_dialog_pomodoro_rounds_and_override_logic() {
+    let pomo = DEFAULT_SESSION_POMODORO; // 25m focus, 5m short, 15m long every 4
+    assert_eq!(pomodoro_rounds_minutes(pomo, 0), 0);
+    // 1 round = 25m focus
+    assert_eq!(pomodoro_rounds_minutes(pomo, 1), 25);
+    // 4 rounds = 4 * 25 + 3 * 5 = 115m
+    assert_eq!(pomodoro_rounds_minutes(pomo, 4), 115);
+    // 5 rounds = 5 * 25 + 3 * 5 + 1 * 15 = 155m (long break after 4th focus)
+    assert_eq!(pomodoro_rounds_minutes(pomo, 5), 155);
+    // 8 rounds = 8 * 25 + 6 * 5 + 1 * 15 = 245m
+    assert_eq!(pomodoro_rounds_minutes(pomo, 8), 245);
+    // 9 rounds = 9 * 25 + 6 * 5 + 2 * 15 = 285m (long breaks after 4th and 8th focus)
+    assert_eq!(pomodoro_rounds_minutes(pomo, 9), 285);
+
+    // Without long breaks: 5 rounds = 5 * 25 + 4 * 5 = 145m
+    let short_only = PomodoroOverride {
+        break_every: 25,
+        break_length: 5,
+        long_break_length: 0,
+        long_break_every: 0,
+    };
+    assert_eq!(pomodoro_rounds_minutes(short_only, 5), 145);
+    assert_eq!(format_pomodoro_rhythm(short_only), "25m focus · 5m break");
+    assert_eq!(
+        format_pomodoro_rhythm(pomo),
+        "25m focus · 5m break · 15m long every 4"
+    );
+
+    // Override selection: non-Pomodoro block toggled ON sends Some(session_pomo); OFF sends None.
+    let no_pomo = BlockStatus::default();
+    assert_eq!(start_pomodoro_override(&no_pomo, false, pomo), None);
+    assert_eq!(start_pomodoro_override(&no_pomo, true, pomo), Some(pomo));
+
+    // Pomodoro-configured block toggled OFF sends Some(disabled()); ON sends None.
+    let with_pomo = BlockStatus {
+        config: BlockConfig {
+            break_every: 25,
+            break_length: 5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(start_pomodoro_override(&with_pomo, true, pomo), None);
+    assert_eq!(
+        start_pomodoro_override(&with_pomo, false, pomo),
+        Some(PomodoroOverride::disabled())
+    );
 }
