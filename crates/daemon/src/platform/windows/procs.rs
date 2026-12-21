@@ -11,6 +11,7 @@ use std::fs::File;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -414,6 +415,166 @@ fn elevated_token(process: &OwnedHandle) -> Option<OwnedHandle> {
     }
 }
 
+/// Encode a string as NUL-terminated UTF-16 for Win32 `*W` APIs.
+fn encode_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+/// Build the Win32 command line for launching the current executable as a
+/// user-session helper.
+fn format_helper_command_line(exe: &Path, args: &[&str]) -> String {
+    let mut line = format!("\"{}\"", exe.display());
+    for arg in args {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    line
+}
+
+/// Handles returned by [`spawn_session_helper`] on success.
+struct SpawnedSessionHelper {
+    process: OwnedHandle,
+    stdout: Option<OwnedHandle>,
+}
+
+/// Failure modes for [`spawn_session_helper`].
+enum SpawnSessionHelperError {
+    /// Resolving `std::env::current_exe()` failed.
+    CurrentExe,
+    /// `WTSQueryUserToken` failed for the target session.
+    UserToken(std::io::Error),
+    /// Creating the stdout pipe failed.
+    Pipe,
+    /// `CreateProcessAsUserW` failed.
+    Spawn(std::io::Error),
+}
+
+/// Spawn the current executable inside `session` on `winsta0\default` with
+/// `CREATE_NO_WINDOW`.
+///
+/// Uses `token` when provided (e.g. an elevated process token), otherwise
+/// queries the session's primary user token via `WTSQueryUserToken`. When
+/// `capture_stdout` is `true`, creates an inheritable stdout pipe, clears
+/// `HANDLE_FLAG_INHERIT` on the parent read end, and closes the parent write
+/// end immediately after `CreateProcessAsUserW` returns so `ReadFile` reaches
+/// EOF when the child exits.
+fn spawn_session_helper(
+    session: u32,
+    args: &[&str],
+    token: Option<OwnedHandle>,
+    capture_stdout: bool,
+) -> Result<SpawnedSessionHelper, SpawnSessionHelperError> {
+    let me = std::env::current_exe().map_err(|_| SpawnSessionHelperError::CurrentExe)?;
+    let exe = encode_wide(&me.to_string_lossy());
+    let mut line = encode_wide(&format_helper_command_line(&me, args));
+    let mut desktop = encode_wide(r"winsta0\default");
+
+    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
+    // pointers, all alive during the calls; every handle is wrapped in
+    // OwnedHandle and closed.
+    unsafe {
+        let token = match token {
+            Some(token) => token,
+            None => {
+                let mut token: HANDLE = null_mut();
+                // Needs SYSTEM. Without it, programs are closed without asking.
+                if WTSQueryUserToken(session, &mut token) == 0 {
+                    return Err(SpawnSessionHelperError::UserToken(
+                        std::io::Error::last_os_error(),
+                    ));
+                }
+                OwnedHandle::from_raw_handle(token as RawHandle)
+            }
+        };
+
+        let (read_pipe, write_pipe) = if capture_stdout {
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: null_mut(),
+                bInheritHandle: 1,
+            };
+            let mut read_pipe: HANDLE = null_mut();
+            let mut write_pipe: HANDLE = null_mut();
+            if CreatePipe(&mut read_pipe, &mut write_pipe, &sa, 0) == 0 {
+                return Err(SpawnSessionHelperError::Pipe);
+            }
+            let read_pipe = OwnedHandle::from_raw_handle(read_pipe as RawHandle);
+            let write_pipe = OwnedHandle::from_raw_handle(write_pipe as RawHandle);
+            SetHandleInformation(read_pipe.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0);
+            (Some(read_pipe), Some(write_pipe))
+        } else {
+            (None, None)
+        };
+
+        let mut startup: STARTUPINFOW = zeroed();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.lpDesktop = desktop.as_mut_ptr();
+        if let Some(write_pipe) = write_pipe.as_ref() {
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdOutput = write_pipe.as_raw_handle() as HANDLE;
+        }
+
+        let mut info: PROCESS_INFORMATION = zeroed();
+        let ok = CreateProcessAsUserW(
+            token.as_raw_handle() as HANDLE,
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            i32::from(capture_stdout),
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        );
+        // Capture last_os_error before dropping write_pipe (CloseHandle may
+        // overwrite the thread's last-error value).
+        let spawn_err = (ok == 0).then(std::io::Error::last_os_error);
+        // Drop the parent's write end so ReadFile reaches EOF when the child exits.
+        drop(write_pipe);
+        if let Some(err) = spawn_err {
+            return Err(SpawnSessionHelperError::Spawn(err));
+        }
+
+        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
+        let process = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
+        Ok(SpawnedSessionHelper {
+            process,
+            stdout: read_pipe,
+        })
+    }
+}
+
+/// Read up to `max_bytes` from a session helper's stdout pipe and wait briefly
+/// for the helper process to exit.
+fn read_helper_stdout(read_pipe: &OwnedHandle, helper: &OwnedHandle, max_bytes: usize) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // SAFETY: valid pipe and process handles; `chunk` is writable for its full length.
+    unsafe {
+        loop {
+            let mut n = 0u32;
+            let ok = ReadFile(
+                read_pipe.as_raw_handle() as HANDLE,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                &mut n,
+                null_mut(),
+            );
+            if ok == 0 || n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n as usize]);
+            if raw.len() >= max_bytes {
+                break;
+            }
+        }
+        WaitForSingleObject(helper.as_raw_handle() as HANDLE, 5_000);
+    }
+    raw
+}
+
 /// Ask processes of a session to close, in that session: with the rights of
 /// `token` (elevated programs' windows only take messages from elevated
 /// programs), otherwise those of the person signed in there.
@@ -423,63 +584,24 @@ fn close_windows_in(session: u32, pids: &[u32], token: Option<OwnedHandle>) {
         close_windows(pids);
         return;
     }
-    let Ok(me) = std::env::current_exe() else {
-        return;
-    };
-    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let exe = wide(&me.to_string_lossy());
-    let mut line = wide(&format!(
-        "\"{}\" {CLOSE_WINDOWS} {}",
-        me.display(),
-        pids.join(",")
-    ));
-    let mut desktop = wide(r"winsta0\default");
-    // SAFETY: valid NUL-terminated strings and out pointers, all alive
-    // during the calls; every handle is closed.
-    unsafe {
-        let token = match token {
-            Some(token) => token,
-            None => {
-                let mut token: HANDLE = null_mut();
-                // Needs SYSTEM. Without it, programs are closed without asking.
-                if WTSQueryUserToken(session, &mut token) == 0 {
-                    eprintln!(
-                        "deepwork: cannot ask programs in session {session} to close: {}",
-                        std::io::Error::last_os_error()
-                    );
-                    return;
-                }
-                OwnedHandle::from_raw_handle(token as RawHandle)
-            }
-        };
-        let mut startup: STARTUPINFOW = zeroed();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.lpDesktop = desktop.as_mut_ptr();
-        let mut info: PROCESS_INFORMATION = zeroed();
-        if CreateProcessAsUserW(
-            token.as_raw_handle() as HANDLE,
-            exe.as_ptr(),
-            line.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup,
-            &mut info,
-        ) == 0
-        {
-            eprintln!(
-                "deepwork: cannot ask programs to close: {}",
-                std::io::Error::last_os_error()
-            );
-            return;
+    let pids_arg = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    match spawn_session_helper(session, &[CLOSE_WINDOWS, &pids_arg], token, false) {
+        Ok(SpawnedSessionHelper {
+            process: helper, ..
+        }) => {
+            std::thread::spawn(move || watch(&helper));
         }
-        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
-        let helper = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
-        std::thread::spawn(move || watch(&helper));
+        Err(SpawnSessionHelperError::CurrentExe | SpawnSessionHelperError::Pipe) => {}
+        Err(SpawnSessionHelperError::UserToken(err)) => {
+            eprintln!("deepwork: cannot ask programs in session {session} to close: {err}");
+        }
+        Err(SpawnSessionHelperError::Spawn(err)) => {
+            eprintln!("deepwork: cannot ask programs to close: {err}");
+        }
     }
 }
 
@@ -891,93 +1013,21 @@ fn spawn_query_session_activity_in(
     tx: mpsc::Sender<(u32, SessionActivityReport)>,
     done_tx: mpsc::Sender<u32>,
 ) {
-    let Ok(me) = std::env::current_exe() else {
+    let Ok(SpawnedSessionHelper {
+        process: helper,
+        stdout: Some(read_pipe),
+    }) = spawn_session_helper(session, &[QUERY_SESSION_ACTIVITY], None, true)
+    else {
         let _ = done_tx.send(session);
         return;
     };
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let exe = wide(&me.to_string_lossy());
-    let mut line = wide(&format!("\"{}\" {QUERY_SESSION_ACTIVITY}", me.display(),));
-    let mut desktop = wide(r"winsta0\default");
-
-    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
-    // pointers; every handle is wrapped in OwnedHandle and closed.
-    unsafe {
-        let mut token: HANDLE = null_mut();
-        if WTSQueryUserToken(session, &mut token) == 0 {
-            let _ = done_tx.send(session);
-            return;
+    std::thread::spawn(move || {
+        let raw = read_helper_stdout(&read_pipe, &helper, 1 << 16);
+        if let Ok(report) = serde_json::from_slice::<SessionActivityReport>(&raw) {
+            let _ = tx.send((session, report));
         }
-        let token = OwnedHandle::from_raw_handle(token as RawHandle);
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
-        let mut read_pipe: HANDLE = null_mut();
-        let mut write_pipe: HANDLE = null_mut();
-        if CreatePipe(&mut read_pipe, &mut write_pipe, &sa, 0) == 0 {
-            let _ = done_tx.send(session);
-            return;
-        }
-        let read_pipe = OwnedHandle::from_raw_handle(read_pipe as RawHandle);
-        let write_pipe = OwnedHandle::from_raw_handle(write_pipe as RawHandle);
-        SetHandleInformation(read_pipe.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0);
-
-        let mut startup: STARTUPINFOW = zeroed();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.lpDesktop = desktop.as_mut_ptr();
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdOutput = write_pipe.as_raw_handle() as HANDLE;
-        let mut info: PROCESS_INFORMATION = zeroed();
-        let ok = CreateProcessAsUserW(
-            token.as_raw_handle() as HANDLE,
-            exe.as_ptr(),
-            line.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup,
-            &mut info,
-        );
-        drop(write_pipe);
-        if ok == 0 {
-            let _ = done_tx.send(session);
-            return;
-        }
-        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
-        let helper = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
-        std::thread::spawn(move || {
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let mut n = 0u32;
-                let ok = ReadFile(
-                    read_pipe.as_raw_handle() as HANDLE,
-                    chunk.as_mut_ptr(),
-                    chunk.len() as u32,
-                    &mut n,
-                    null_mut(),
-                );
-                if ok == 0 || n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n as usize]);
-                if raw.len() >= 1 << 16 {
-                    break;
-                }
-            }
-            WaitForSingleObject(helper.as_raw_handle() as HANDLE, 5_000);
-            if let Ok(report) = serde_json::from_slice::<SessionActivityReport>(&raw) {
-                let _ = tx.send((session, report));
-            }
-            let _ = done_tx.send(session);
-        });
-    }
+        let _ = done_tx.send(session);
+    });
 }
 
 /// The [`CLOSE_WINDOW_TITLES`] user-session helper command.
@@ -1093,103 +1143,27 @@ fn spawn_close_window_titles_in(
     tx: mpsc::Sender<Vec<WindowClose>>,
     done_tx: mpsc::Sender<u32>,
 ) {
-    let Ok(me) = std::env::current_exe() else {
+    let Ok(SpawnedSessionHelper {
+        process: helper,
+        stdout: Some(read_pipe),
+    }) = spawn_session_helper(session, &[CLOSE_WINDOW_TITLES, encoded_rules], None, true)
+    else {
         let _ = done_tx.send(session);
         return;
     };
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let exe = wide(&me.to_string_lossy());
-    let mut line = wide(&format!(
-        "\"{}\" {CLOSE_WINDOW_TITLES} {encoded_rules}",
-        me.display(),
-    ));
-    let mut desktop = wide(r"winsta0\default");
-
-    // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
-    // pointers; every handle is wrapped in OwnedHandle and closed.
-    unsafe {
-        let mut token: HANDLE = null_mut();
-        if WTSQueryUserToken(session, &mut token) == 0 {
-            let _ = done_tx.send(session);
-            return;
-        }
-        let token = OwnedHandle::from_raw_handle(token as RawHandle);
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: null_mut(),
-            bInheritHandle: 1,
-        };
-        let mut read_pipe: HANDLE = null_mut();
-        let mut write_pipe: HANDLE = null_mut();
-        if CreatePipe(&mut read_pipe, &mut write_pipe, &sa, 0) == 0 {
-            let _ = done_tx.send(session);
-            return;
-        }
-        let read_pipe = OwnedHandle::from_raw_handle(read_pipe as RawHandle);
-        let write_pipe = OwnedHandle::from_raw_handle(write_pipe as RawHandle);
-        SetHandleInformation(read_pipe.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0);
-
-        let mut startup: STARTUPINFOW = zeroed();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.lpDesktop = desktop.as_mut_ptr();
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdOutput = write_pipe.as_raw_handle() as HANDLE;
-        let mut info: PROCESS_INFORMATION = zeroed();
-        let ok = CreateProcessAsUserW(
-            token.as_raw_handle() as HANDLE,
-            exe.as_ptr(),
-            line.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            CREATE_NO_WINDOW,
-            null(),
-            null(),
-            &startup,
-            &mut info,
-        );
-        // Drop the parent's write end so ReadFile reaches EOF when the child exits.
-        drop(write_pipe);
-        if ok == 0 {
-            let _ = done_tx.send(session);
-            return;
-        }
-        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
-        let helper = OwnedHandle::from_raw_handle(info.hProcess as RawHandle);
-        std::thread::spawn(move || {
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let mut n = 0u32;
-                let ok = ReadFile(
-                    read_pipe.as_raw_handle() as HANDLE,
-                    chunk.as_mut_ptr(),
-                    chunk.len() as u32,
-                    &mut n,
-                    null_mut(),
-                );
-                if ok == 0 || n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n as usize]);
-                if raw.len() >= 1 << 20 {
-                    break;
-                }
+    std::thread::spawn(move || {
+        let raw = read_helper_stdout(&read_pipe, &helper, 1 << 20);
+        if let Ok(rows) = serde_json::from_slice::<Vec<(String, String, String)>>(&raw) {
+            let closes: Vec<WindowClose> = rows
+                .into_iter()
+                .map(|(title, rule, block)| WindowClose { title, rule, block })
+                .collect();
+            if !closes.is_empty() {
+                let _ = tx.send(closes);
             }
-            WaitForSingleObject(helper.as_raw_handle() as HANDLE, 5_000);
-            if let Ok(rows) = serde_json::from_slice::<Vec<(String, String, String)>>(&raw) {
-                let closes: Vec<WindowClose> = rows
-                    .into_iter()
-                    .map(|(title, rule, block)| WindowClose { title, rule, block })
-                    .collect();
-                if !closes.is_empty() {
-                    let _ = tx.send(closes);
-                }
-            }
-            let _ = done_tx.send(session);
-        });
-    }
+        }
+        let _ = done_tx.send(session);
+    });
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
