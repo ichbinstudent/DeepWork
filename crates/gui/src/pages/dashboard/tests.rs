@@ -83,6 +83,74 @@ fn pomodoro_break_ring_drains_proportionally_for_5_10_and_15_min() {
 }
 
 #[test]
+fn pomodoro_break_ring_uses_pomodoro_detail_for_short_long_and_override_breaks() {
+    use deepwork_core::model::{PomodoroDetail, PomodoroPhase};
+
+    let now = 1_800_000_000.0;
+
+    // Block with 5m short break and 15m long break: long break drains over 15m (900s), not 5m.
+    let mut tracker = BreakRingTracker::default();
+    let long_half = BlockStatus {
+        id: "pomo".into(),
+        config: BlockConfig {
+            break_every: 25,
+            break_length: 5,
+            long_break_length: 15,
+            long_break_every: 4,
+            ..Default::default()
+        },
+        active: true,
+        on_break: true,
+        pomodoro: Some((true, 450.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::LongBreak,
+            seconds_until_switch: 450.0,
+            break_total_seconds: 900.0,
+            cycle: 4,
+            cycles_per_long_break: 4,
+        }),
+        ..Default::default()
+    };
+    let (back, frac) = tracker.progress(&[&long_half], now);
+    assert!((back - (now + 450.0)).abs() < 1e-6);
+    assert!((frac - 0.5).abs() < 1e-6);
+
+    // Short break on the same block drains over 5m (300s).
+    let short_quarter = BlockStatus {
+        pomodoro: Some((true, 75.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::ShortBreak,
+            seconds_until_switch: 75.0,
+            break_total_seconds: 300.0,
+            cycle: 1,
+            cycles_per_long_break: 4,
+        }),
+        ..long_half.clone()
+    };
+    let (_, frac_short) = tracker.progress(&[&short_quarter], now + 1000.0);
+    assert!((frac_short - 0.25).abs() < 1e-6);
+
+    // Ad-hoc StartBlock override (config.break_length == 0) still uses break_total_seconds.
+    let adhoc = BlockStatus {
+        id: "adhoc".into(),
+        config: BlockConfig::default(),
+        active: true,
+        on_break: true,
+        pomodoro: Some((true, 600.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::LongBreak,
+            seconds_until_switch: 600.0,
+            break_total_seconds: 900.0,
+            cycle: 4,
+            cycles_per_long_break: 4,
+        }),
+        ..Default::default()
+    };
+    let (_, frac_adhoc) = tracker.progress(&[&adhoc], now + 2000.0);
+    assert!((frac_adhoc - (600.0 / 900.0)).abs() < 1e-6);
+}
+
+#[test]
 fn manual_break_ring_tracks_initial_observed_duration_and_resets() {
     for mins in [5u32, 10, 15] {
         let total = mins as f64 * 60.0;

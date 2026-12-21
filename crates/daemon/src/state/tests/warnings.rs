@@ -104,7 +104,8 @@ fn tick_emits_block_warning_for_pomodoro_break_end() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 60
+                minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -157,7 +158,8 @@ fn tick_emits_block_warning_for_allowance_break_end() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 60
+                minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -219,7 +221,17 @@ fn updating_warning_minutes_allowed_while_locked_and_validates_inputs() {
         },
         None,
     );
-    assert!(d.handle(Request::StartBlock { id, minutes: 30 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 30,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
     let after_grace = T + STRICT_UNDO_GRACE + 1.0;
     d.tick(after_grace, 1.0, 1.0);
     assert!(d.status(after_grace).blocks[0].locked);
@@ -288,7 +300,8 @@ fn clock_jump_does_not_trigger_duplicate_or_spurious_warnings() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 60
+                minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -359,4 +372,49 @@ fn persisted_state_without_warning_minutes_loads_with_defaults() {
     let p: Persisted = serde_json::from_str(raw).unwrap();
     assert_eq!(p.format, STATE_FORMAT);
     assert_eq!(p.settings.warning_minutes, vec![5, 1]);
+}
+
+#[test]
+fn pomodoro_long_break_emits_break_end_warnings_at_long_break_end() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "LongPomo".into(),
+            websites: vec!["reddit.com".into()],
+            break_every: 25,
+            break_length: 5,
+            long_break_length: 15,
+            long_break_every: 2,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 120,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Cycle 2 long break spans [T + 55m, T + 70m].
+    // At T + 58m (12m left in long break): no warning yet.
+    d.tick(T + 58.0 * 60.0, 1.0, 1.0);
+    assert!(warning_events(&d).is_empty());
+
+    // At T + 65m (5m left in long break): 5-minute warning fires.
+    d.tick(T + 65.0 * 60.0, 1.0, 1.0);
+    let w5 = warning_events(&d);
+    assert_eq!(w5.len(), 1);
+    assert_eq!(w5[0].title, "LongPomo resumes soon");
+    assert!(w5[0].body.contains("5 minutes"));
+
+    // At T + 69m (1m left in long break): 1-minute warning fires.
+    d.tick(T + 69.0 * 60.0, 1.0, 1.0);
+    let w1 = warning_events(&d);
+    assert_eq!(w1.len(), 2);
+    assert!(w1[1].body.contains("1 minute"));
 }
