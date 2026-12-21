@@ -187,6 +187,14 @@ Runs the full suite including the Microsoft Defender custom scan (falling back t
 
 If you have a pre-built Win32 window helper (`windowed.exe` compiled from `.github/scripts/windowed.c`), pass `-WindowedExe <path>` to skip compiling the temporary `.NET` helper.
 
+### Defender fallback unit test (matches `portable` CI job)
+
+Verifies `Wait-DefenderReady`, `Start-MpScan` fallback, transient RPC retries, and immediate threat failure handling without requiring Administrator elevation:
+
+```powershell
+./.github/scripts/test-windows-e2e-defender.ps1
+```
+
 ## Repository Conventions
 
 - Put unit tests in a sibling `tests.rs` file or `tests/` directory (`#[cfg(test)] mod tests;`), not inline. CodeQL (`.github/workflows/codeql.yml`) skips `tests.rs` files and `tests/` directories.
