@@ -160,18 +160,19 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
 
 #[cfg(test)]
 use crate::{commands::*, format::*, parse::*, tty::*};
+#[cfg(all(test, unix))]
+use deepwork_core::now;
 #[cfg(test)]
 use deepwork_core::{
     client::ClientError,
     format_duration, lists,
     model::{AppMode, BlockConfig, LockKind},
-    now,
     protocol::{
         BlockStatus, ErrorCode, ImportMode, MAX_IPC_FRAME, StateRecoveryOutcome,
         StateRecoveryStatus, Status,
     },
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::io::{self, BufRead};
 #[cfg(test)]
 use std::time::{Duration, Instant};
