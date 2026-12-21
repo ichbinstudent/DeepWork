@@ -77,6 +77,7 @@ fn blocked_tls_and_http_enqueue_throttled_refusals() {
         block_name: "Deep Focus".into(),
         unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: true,
+        ..BlockMeta::default()
     };
     let shared = Arc::new(Shared::with_cooldown(vec![], 4, Duration::from_secs(30)));
     *shared.blocked.write().unwrap() = Arc::new(BlockedState {
@@ -292,6 +293,7 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
                     block_name: "Docs Only".into(),
                     unblock_at: Some(deepwork_core::now() + 1800.0),
                     break_available: true,
+                    ..BlockMeta::default()
                 },
             }],
         },
@@ -430,16 +432,19 @@ fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
         block_name: "Docs Session".into(),
         unblock_at: Some(1_700_001_800.0),
         break_available: true,
+        ..BlockMeta::default()
     };
     let meta_b = BlockMeta {
         block_name: "Strict Study".into(),
         unblock_at: Some(1_700_003_600.0),
         break_available: false,
+        ..BlockMeta::default()
     };
     let meta_deny = BlockMeta {
         block_name: "Social Ban".into(),
         unblock_at: Some(1_700_000_900.0),
         break_available: true,
+        ..BlockMeta::default()
     };
 
     let state = BlockedState {
@@ -483,6 +488,7 @@ fn match_host_resolves_allowlists_merges_overlaps_and_prefers_denylist() {
                 block_name: "Strict Study".into(),
                 unblock_at: Some(1_700_003_600.0),
                 break_available: false,
+                ..BlockMeta::default()
             }),
         })
     );
@@ -505,6 +511,7 @@ fn refusal_tracker_throttles_distinct_hosts_under_same_allowlist_rule_key() {
         block_name: "Allowlist Focus".into(),
         unblock_at: Some(1_700_003_600.0),
         break_available: true,
+        ..BlockMeta::default()
     };
 
     tracker.record_at(t0, "allowlist:focus-1", "cdn.example", Some(meta.clone()));
@@ -545,16 +552,19 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
         block_name: "Docs Focus".into(),
         unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: true,
+        ..BlockMeta::default()
     };
     let meta_b = BlockMeta {
         block_name: "Research Only".into(),
         unblock_at: Some(deepwork_core::now() + 3600.0),
         break_available: false,
+        ..BlockMeta::default()
     };
     let meta_deny = BlockMeta {
         block_name: "Deny Social".into(),
         unblock_at: Some(deepwork_core::now() + 900.0),
         break_available: true,
+        ..BlockMeta::default()
     };
 
     let shared = Arc::new(Shared::with_cooldown(vec![], 8, REFUSAL_COOLDOWN));
@@ -674,5 +684,81 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
             ("second.blocked.example".into(), 1),
             ("third.blocked.example".into(), 1),
         ])
+    );
+}
+
+#[test]
+fn http_proxy_redirects_to_unblocked_target_and_falls_back_on_blocked_target_and_tls_carries_message()
+ {
+    use crate::webfilter::tests::client_hello;
+
+    let meta_redirect = BlockMeta {
+        block_name: "Work".into(),
+        unblock_at: Some(deepwork_core::now() + 1800.0),
+        break_available: false,
+        message: Some("Back to tasks!".into()),
+        redirect_url: Some("https://tasks.example.com/today".into()),
+    };
+    let meta_loop = BlockMeta {
+        block_name: "Work".into(),
+        unblock_at: Some(deepwork_core::now() + 1800.0),
+        break_available: false,
+        message: Some("No redirect loop!".into()),
+        redirect_url: Some("https://news.example/home".into()),
+    };
+
+    let shared = Arc::new(Shared::with_cooldown(vec![], 4, Duration::from_secs(0)));
+    *shared.blocked.write().unwrap() = Arc::new(BlockedState {
+        rules: WebRules {
+            blocked: ["reddit.com".into(), "news.example".into()].into(),
+            allowlists: vec![],
+        },
+        meta: HashMap::from([
+            ("reddit.com".into(), meta_redirect.clone()),
+            ("news.example".into(), meta_loop.clone()),
+        ]),
+    });
+
+    let http_dst: SocketAddr = "127.0.0.1:80".parse().unwrap();
+    let tls_dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+    // 1. Plain HTTP to reddit.com -> 302 Found to unblocked tasks.example.com.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, http_dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: reddit.com\r\n\r\n")
+        .unwrap();
+    let resp = String::from_utf8(drain(&browser)).unwrap();
+    done.join().unwrap().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 302 Found\r\n"));
+    assert!(resp.contains("Location: https://tasks.example.com/today\r\n"));
+    assert!(resp.contains("Cache-Control: no-store\r\n"));
+
+    // 2. Plain HTTP to news.example whose redirect target is also blocked -> 403 block page with custom message.
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Http, http_dst, &s));
+    (&browser)
+        .write_all(b"GET / HTTP/1.1\r\nHost: news.example\r\n\r\n")
+        .unwrap();
+    let loop_resp = String::from_utf8(drain(&browser)).unwrap();
+    done.join().unwrap().unwrap();
+    assert!(loop_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(loop_resp.contains("<p class=quote>No redirect loop!</p>"));
+
+    // 3. HTTPS (TLS) to reddit.com -> closes without HTML/redirect, enqueues refusal with custom message.
+    let _ = shared.drain_refusals();
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, tls_dst, &s));
+    (&browser).write_all(&client_hello("reddit.com")).unwrap();
+    assert!(drain(&browser).is_empty());
+    done.join().unwrap().unwrap();
+    let events = shared.drain_refusals();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].meta.as_ref().and_then(|m| m.message.as_deref()),
+        Some("Back to tasks!")
     );
 }
