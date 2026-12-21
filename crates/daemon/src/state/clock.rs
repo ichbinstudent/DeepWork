@@ -154,6 +154,11 @@ impl Daemon {
         }
         shift(&mut self.p.frozen_until);
         shift(&mut self.p.freeze_skip_until);
+        if self.p.freeze_exit_cooldown_until > 0.0
+            && self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE > real_now
+        {
+            self.p.freeze_exit_cooldown_until += skew;
+        }
         // How long hardcore mode has been on stays the same.
         for t in [&mut self.p.hardcore_since, &mut self.p.hardcore_last] {
             if *t != 0.0 {

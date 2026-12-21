@@ -233,13 +233,26 @@ pub(crate) enum DurationArg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FreezeCmd {
-    Now { target: DurationArg, yes: bool },
+    Now {
+        target: DurationArg,
+        yes: bool,
+    },
     Show,
     Enable,
-    Disable,
-    Set { ranges: Vec<[u32; 2]>, enable: bool },
-    Clear,
-    Skip,
+    Disable {
+        yes: bool,
+    },
+    Set {
+        ranges: Vec<[u32; 2]>,
+        enable: bool,
+        yes: bool,
+    },
+    Clear {
+        yes: bool,
+    },
+    Skip {
+        yes: bool,
+    },
 }
 
 fn parse_day_name(token: &str) -> Result<u32, String> {
@@ -407,23 +420,45 @@ pub(crate) fn resolve_freeze_minutes(
     }
 }
 
+/// Parse optional `--yes` / `-y` flag for a zero-argument freeze subcommand.
+fn parse_yes_only(subcmd: &str, rest: &[&str]) -> Result<bool, String> {
+    let mut yes = false;
+    for &a in rest {
+        if a == "--yes" || a == "-y" {
+            yes = true;
+        } else {
+            return Err(format!("usage: deepworkctl freeze {subcmd} [--yes]"));
+        }
+    }
+    Ok(yes)
+}
+
 /// Parse arguments for `deepworkctl freeze ...`.
 pub(crate) fn parse_freeze_cmd(args: &[&str]) -> Result<FreezeCmd, String> {
     match args {
         ["show"] => Ok(FreezeCmd::Show),
         ["enable"] => Ok(FreezeCmd::Enable),
-        ["disable"] => Ok(FreezeCmd::Disable),
-        ["clear"] => Ok(FreezeCmd::Clear),
-        ["skip"] => Ok(FreezeCmd::Skip),
+        ["disable", rest @ ..] => Ok(FreezeCmd::Disable {
+            yes: parse_yes_only("disable", rest)?,
+        }),
+        ["clear", rest @ ..] => Ok(FreezeCmd::Clear {
+            yes: parse_yes_only("clear", rest)?,
+        }),
+        ["skip", rest @ ..] => Ok(FreezeCmd::Skip {
+            yes: parse_yes_only("skip", rest)?,
+        }),
         ["set", rest @ ..] => {
             let mut enable = false;
+            let mut yes = false;
             let mut ranges = Vec::new();
             let mut spec_count = 0usize;
             for &a in rest {
                 if a == "--enable" {
                     enable = true;
+                } else if a == "--yes" || a == "-y" {
+                    yes = true;
                 } else if a.starts_with('-') {
-                    return Err(format!("unknown flag “{a}” (expected --enable)"));
+                    return Err(format!("unknown flag “{a}” (expected --enable or --yes)"));
                 } else {
                     ranges.extend(parse_freeze_schedule_spec(a)?);
                     spec_count += 1;
@@ -431,23 +466,49 @@ pub(crate) fn parse_freeze_cmd(args: &[&str]) -> Result<FreezeCmd, String> {
             }
             if spec_count == 0 {
                 return Err(
-                    "usage: deepworkctl freeze set [--enable] <days>:<HH:MM>-<HH:MM>...".into(),
+                    "usage: deepworkctl freeze set [--enable] [--yes] <days>:<HH:MM>-<HH:MM>..."
+                        .into(),
                 );
             }
             let validated = validate_freeze_schedule(&ranges).map_err(|e| e.0)?;
             Ok(FreezeCmd::Set {
                 ranges: validated,
                 enable,
+                yes,
             })
         }
-        ["show" | "enable" | "disable" | "clear" | "skip", ..] => {
-            Err(format!("usage: deepworkctl freeze {}", args[0]))
-        }
+        ["show" | "enable", ..] => Err(format!("usage: deepworkctl freeze {}", args[0])),
         _ => {
             let (target, yes) = parse_freeze(args)?;
             Ok(FreezeCmd::Now { target, yes })
         }
     }
+}
+
+/// Prompt for confirmation before skipping or weakening a freeze schedule,
+/// unless `--yes` was passed.
+pub(crate) fn confirm_freeze_schedule_action(
+    prompt: &str,
+    action: &str,
+    yes: bool,
+    is_tty: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !is_tty {
+        return Err(format!(
+            "refusing to {action} without a terminal; pass --yes to confirm"
+        ));
+    }
+    write!(writer, "{prompt} [y/N] ").map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    reader.read_line(&mut answer).map_err(|e| e.to_string())?;
+    let trimmed = answer.trim();
+    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
 }
 
 /// Prompt for confirmation before starting a freeze, unless `--yes` was passed.

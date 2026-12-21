@@ -124,6 +124,13 @@ impl Daemon {
             } else {
                 0.0
             },
+            freeze_exit_cooldown_until: if self.p.freeze_exit_cooldown_until > 0.0
+                && now <= self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE
+            {
+                self.p.freeze_exit_cooldown_until
+            } else {
+                0.0
+            },
             blocks: self
                 .p
                 .blocks
@@ -214,6 +221,8 @@ pub(super) struct StatusWire<'a> {
     frozen_until: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     freeze_skip_until: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    freeze_exit_cooldown_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
     settings: &'a Settings,
     net: &'a NetStatus,
@@ -307,6 +316,7 @@ impl From<StatusWire<'_>> for Status {
             now,
             frozen_until,
             freeze_skip_until,
+            freeze_exit_cooldown_until,
             blocks,
             settings,
             net,
@@ -322,6 +332,7 @@ impl From<StatusWire<'_>> for Status {
             now,
             frozen_until,
             freeze_skip_until,
+            freeze_exit_cooldown_until,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
             settings: settings.clone(),
             net: net.clone(),

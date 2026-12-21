@@ -3,8 +3,9 @@ use std::sync::Arc;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
     ExitCooldownAction, LockKind, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS,
-    STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone, minute_of_week_in, schedule_window_in,
-    settings_weakening, validate_config_at, validate_settings, weakening_reasons,
+    MAX_WARNING_MINUTES, STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone,
+    freeze_schedule_weakening, minute_of_week_in, schedule_window_in, settings_weakening,
+    validate_config_at, validate_settings, weakening_reasons,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -13,6 +14,10 @@ use super::{
     Daemon, MAX_BLOCKS, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, MAX_TOTAL_WEBSITES, R,
     RequestError, join_human, seconds_text,
 };
+
+/// Minimum lead time (minutes) before a scheduled freeze starts during which
+/// weakening or skipping the freeze schedule requires an exit cooldown.
+const MIN_FREEZE_GUARD_MINUTES: u32 = 15;
 
 pub(super) fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
     if cfg.protect_until > now && cfg.lock == LockKind::None {
@@ -741,7 +746,62 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn check_settings_change(&self, settings: &Settings, now: f64) -> R<()> {
+    fn freeze_guard_window_seconds(&self) -> f64 {
+        let max_warning = self
+            .p
+            .settings
+            .warning_minutes
+            .iter()
+            .copied()
+            .filter(|&m| m > 0 && m <= MAX_WARNING_MINUTES)
+            .max()
+            .unwrap_or(0);
+        max_warning.max(MIN_FREEZE_GUARD_MINUTES) as f64 * 60.0
+    }
+
+    fn freeze_imminent(&self, now: f64) -> bool {
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        let Some((start, _)) = self.next_scheduled_freeze_window(now, &zone, mow) else {
+            return false;
+        };
+        let remaining = start - now;
+        remaining > 0.0 && remaining <= self.freeze_guard_window_seconds()
+    }
+
+    fn require_freeze_exit_cooldown(&mut self, action_desc: &str, now: f64) -> R<()> {
+        if !self.freeze_imminent(now) {
+            return Ok(());
+        }
+        let until = self.p.freeze_exit_cooldown_until;
+        if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+            self.p.freeze_exit_cooldown_until = 0.0;
+            self.runtime_dirty = true;
+            return Ok(());
+        }
+        if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
+            self.p.freeze_exit_cooldown_until = now + EXIT_COOLDOWN_SECONDS;
+            self.runtime_dirty = true;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "{action_desc} requires a {}-second cooldown. Try again in {}.",
+                    EXIT_COOLDOWN_SECONDS as u64,
+                    seconds_text(EXIT_COOLDOWN_SECONDS)
+                ),
+            ));
+        }
+        let remaining = until - now;
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!(
+                "Freeze schedule cooldown active. Try again in {}.",
+                seconds_text(remaining)
+            ),
+        ))
+    }
+
+    pub(super) fn check_settings_change(&mut self, settings: &Settings, now: f64) -> R<()> {
         if !self.caps.freeze
             && (settings.freeze_schedule_enabled
                 || settings.freeze_schedule != self.p.settings.freeze_schedule)
@@ -751,11 +811,11 @@ impl Daemon {
                 format!("Freeze isn't available on {} yet", self.caps.os),
             ));
         }
-        let boot = &self.boot_id;
+        let boot = self.boot_id.clone();
         let frozen = self.is_frozen(now);
         let reasons = settings_weakening(&self.p.settings, settings);
         if !reasons.is_empty() {
-            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, boot)) {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, &boot)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -782,15 +842,35 @@ impl Daemon {
                 ));
             }
         }
-        if frozen {
-            let freeze_reasons =
-                deepwork_core::model::freeze_schedule_weakening(&self.p.settings, settings);
-            if !freeze_reasons.is_empty() {
+        let freeze_reasons = freeze_schedule_weakening(&self.p.settings, settings);
+        if !freeze_reasons.is_empty() {
+            if let Some(b) = self.p.blocks.iter().find(|b| b.settings_locked(now, &boot)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is locked, so you can't {} right now.",
+                        b.config.name,
+                        join_human(&freeze_reasons)
+                    ),
+                ));
+            }
+            if let Some(b) = self.p.blocks.iter().find(|b| b.in_window(now)) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!(
+                        "“{}” is currently active, so you can't {} right now.",
+                        b.config.name,
+                        join_human(&freeze_reasons)
+                    ),
+                ));
+            }
+            if frozen {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!("You can't {} during a freeze.", join_human(&freeze_reasons)),
                 ));
             }
+            self.require_freeze_exit_cooldown("Weakening the freeze schedule", now)?;
         }
         Ok(())
     }
@@ -805,13 +885,6 @@ impl Daemon {
             self.compiled_freeze_schedule = CompiledSchedule::new(&self.p.settings.freeze_schedule);
             self.sent_warnings
                 .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);
-            if (!self.p.settings.freeze_schedule_enabled
-                || self.p.settings.freeze_schedule.is_empty())
-                && self.p.freeze_skip_until != 0.0
-            {
-                self.p.freeze_skip_until = 0.0;
-                self.runtime_dirty = true;
-            }
         }
         self.bump_config_version();
         self.config_dirty = true;
@@ -866,14 +939,39 @@ impl Daemon {
                 "The next scheduled freeze is already skipped",
             ));
         }
-        let zone = deepwork_core::model::current_zone();
-        let mow = deepwork_core::model::minute_of_week_in(now, &zone);
+        let boot = self.boot_id.clone();
+        if let Some(b) = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.settings_locked(now, &boot) || b.session_locked(now, &boot))
+        {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked, so you can't skip the next freeze right now.",
+                    b.config.name
+                ),
+            ));
+        }
+        if let Some(b) = self.p.blocks.iter().find(|b| b.in_window(now)) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is currently active, so you can't skip the next freeze right now.",
+                    b.config.name
+                ),
+            ));
+        }
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
         let Some((_, end)) = self.next_scheduled_freeze_window(now, &zone, mow) else {
             return Err(RequestError::new(
                 ErrorCode::InvalidInput,
                 "No upcoming scheduled freeze found",
             ));
         };
+        self.require_freeze_exit_cooldown("Skipping the next freeze", now)?;
         self.p.freeze_skip_until = end;
         self.sent_warnings
             .retain(|k| k.kind != super::warnings::WarningKind::FreezeStarting);

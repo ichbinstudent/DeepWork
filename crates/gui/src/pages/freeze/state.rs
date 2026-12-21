@@ -1,7 +1,8 @@
 //! Pure state models and schedule helpers for the Freeze page.
 
 use deepwork_core::model::{
-    CompiledSchedule, Settings, current_zone, normalize_schedule, validate_freeze_schedule,
+    CompiledSchedule, EXIT_COOLDOWN_GRACE, Settings, current_zone, freeze_schedule_weakening,
+    normalize_schedule, validate_freeze_schedule,
 };
 use deepwork_core::until::LocalDateTimeTarget;
 use deepwork_core::{describe_schedule, format_duration, format_time};
@@ -30,6 +31,19 @@ pub(super) struct NextFreezeDisplay {
     pub(super) subtitle: String,
     pub(super) can_skip: bool,
     pub(super) imminent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FreezeCooldownDisplay {
+    pub(super) message: String,
+    pub(super) ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WeakeningPromptCopy {
+    pub(super) heading: &'static str,
+    pub(super) body: &'static str,
+    pub(super) confirm_label: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,21 +207,27 @@ impl ScheduleDraftState {
         (self.draft_ranges.clone(), self.draft_enabled)
     }
 
-    /// Validates the draft and enters the `saving` state if not already saving.
-    pub(super) fn begin_save(&mut self) -> SaveStart {
+    /// Validates the draft without entering the `saving` state.
+    pub(super) fn validate_draft(&self) -> SaveStart {
         if self.saving {
             return SaveStart::AlreadySaving;
         }
         match validate_freeze_schedule(&self.draft_ranges) {
-            Ok(ranges) => {
-                self.saving = true;
-                SaveStart::Started {
-                    ranges,
-                    enabled: self.draft_enabled,
-                }
-            }
+            Ok(ranges) => SaveStart::Started {
+                ranges,
+                enabled: self.draft_enabled,
+            },
             Err(e) => SaveStart::Invalid(e.0),
         }
+    }
+
+    /// Validates the draft and enters the `saving` state if not already saving.
+    pub(super) fn begin_save(&mut self) -> SaveStart {
+        let res = self.validate_draft();
+        if matches!(res, SaveStart::Started { .. }) {
+            self.saving = true;
+        }
+        res
     }
 
     /// Completes an in-flight save. Passing `Some((ranges, enabled))` commits the saved
@@ -334,5 +354,66 @@ pub(super) fn next_freeze_display(
         ),
         can_skip: true,
         imminent,
+    })
+}
+
+/// Returns confirmation dialog copy when saving `new` weakens an active freeze
+/// schedule in `old`, or `None` for strengthening / non-weakening edits.
+pub(super) fn weakening_confirmation_copy(
+    old: &Settings,
+    new: &Settings,
+) -> Option<WeakeningPromptCopy> {
+    if freeze_schedule_weakening(old, new).is_empty() {
+        return None;
+    }
+    if !new.freeze_schedule_enabled {
+        Some(WeakeningPromptCopy {
+            heading: "Disable freeze schedule?",
+            body: "Your computer will no longer lock automatically on this schedule.",
+            confirm_label: "Disable Schedule",
+        })
+    } else {
+        Some(WeakeningPromptCopy {
+            heading: "Shorten freeze schedule?",
+            body: "Scheduled freeze time will be removed from your weekly schedule.",
+            confirm_label: "Save Changes",
+        })
+    }
+}
+
+/// Formats inline pre-freeze cooldown feedback from the daemon's
+/// `freeze_exit_cooldown_until` deadline, or `None` when inactive/expired.
+pub(super) fn freeze_cooldown_display(
+    cooldown_until: f64,
+    now: f64,
+) -> Option<FreezeCooldownDisplay> {
+    if cooldown_until <= 0.0 {
+        return None;
+    }
+    if cooldown_until > now {
+        let left = (cooldown_until - now).ceil().max(1.0) as u64;
+        let secs = if left == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{left} seconds")
+        };
+        return Some(FreezeCooldownDisplay {
+            message: format!("Pre-freeze cooldown active — try again in {secs}."),
+            ready: false,
+        });
+    }
+    let grace_left = cooldown_until + EXIT_COOLDOWN_GRACE - now;
+    if grace_left <= 0.0 {
+        return None;
+    }
+    let left = grace_left.ceil().max(1.0) as u64;
+    let secs = if left == 1 {
+        "1 second".to_string()
+    } else {
+        format!("{left} seconds")
+    };
+    Some(FreezeCooldownDisplay {
+        message: format!("Pre-freeze cooldown complete — retry now (expires in {secs})."),
+        ready: true,
     })
 }

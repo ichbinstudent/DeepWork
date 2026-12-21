@@ -91,6 +91,9 @@ pub struct Persisted {
     /// End of a skipped upcoming scheduled freeze window (`0.0` = none).
     #[serde(default)]
     pub freeze_skip_until: f64,
+    /// Pending pre-freeze exit cooldown deadline (`0.0` = none).
+    #[serde(default)]
+    pub freeze_exit_cooldown_until: f64,
     pub stats: Stats,
     pub settings: Settings,
     /// Start of the current stretch of hardcore mode: administrator rights

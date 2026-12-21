@@ -1551,9 +1551,34 @@ fn pause_schedule_cli_parsing_and_status_display() {
 fn freeze_schedule_subcommands_parse_and_validate() {
     assert_eq!(parse_freeze_cmd(&["show"]), Ok(FreezeCmd::Show));
     assert_eq!(parse_freeze_cmd(&["enable"]), Ok(FreezeCmd::Enable));
-    assert_eq!(parse_freeze_cmd(&["disable"]), Ok(FreezeCmd::Disable));
-    assert_eq!(parse_freeze_cmd(&["clear"]), Ok(FreezeCmd::Clear));
-    assert_eq!(parse_freeze_cmd(&["skip"]), Ok(FreezeCmd::Skip));
+    assert_eq!(
+        parse_freeze_cmd(&["disable"]),
+        Ok(FreezeCmd::Disable { yes: false })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["disable", "--yes"]),
+        Ok(FreezeCmd::Disable { yes: true })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["disable", "-y"]),
+        Ok(FreezeCmd::Disable { yes: true })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["clear"]),
+        Ok(FreezeCmd::Clear { yes: false })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["clear", "--yes"]),
+        Ok(FreezeCmd::Clear { yes: true })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["skip"]),
+        Ok(FreezeCmd::Skip { yes: false })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["skip", "--yes"]),
+        Ok(FreezeCmd::Skip { yes: true })
+    );
     assert_eq!(
         parse_freeze_cmd(&["--yes", "30"]),
         Ok(FreezeCmd::Now {
@@ -1570,10 +1595,15 @@ fn freeze_schedule_subcommands_parse_and_validate() {
     );
 
     // Overnight bedtime schedule on weekdays wraps onto the next day.
-    let set_cmd = parse_freeze_cmd(&["set", "--enable", "mon-fri:23:00-07:00"]).unwrap();
+    let set_cmd = parse_freeze_cmd(&["set", "--enable", "--yes", "mon-fri:23:00-07:00"]).unwrap();
     match set_cmd {
-        FreezeCmd::Set { ranges, enable } => {
+        FreezeCmd::Set {
+            ranges,
+            enable,
+            yes,
+        } => {
             assert!(enable);
+            assert!(yes);
             assert!(!ranges.is_empty());
             // Mon 23:00-24:00 -> [1380, 1440], Tue 00:00-07:00 -> [1440, 1860], merged as [1380, 1860].
             assert!(ranges.contains(&[1380, 1860]), "got: {ranges:?}");
@@ -1589,8 +1619,73 @@ fn freeze_schedule_subcommands_parse_and_validate() {
     assert!(parse_freeze_cmd(&["set"]).is_err());
     // Extra args on simple subcommands rejected.
     assert!(parse_freeze_cmd(&["skip", "extra"]).is_err());
+    assert!(parse_freeze_cmd(&["disable", "extra"]).is_err());
+    assert!(parse_freeze_cmd(&["clear", "extra"]).is_err());
     assert!(USAGE.contains("freeze show"));
-    assert!(USAGE.contains("freeze skip"));
+    assert!(USAGE.contains("freeze skip [--yes]"));
+    assert!(USAGE.contains("freeze disable [--yes]"));
+    assert!(USAGE.contains("freeze clear [--yes]"));
+}
+
+#[test]
+fn freeze_schedule_confirmation_helper() {
+    // --yes skips prompt even without a TTY.
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"";
+    assert_eq!(
+        confirm_freeze_schedule_action(
+            "Skip next freeze?",
+            "skip the next freeze",
+            true,
+            false,
+            &mut input,
+            &mut out,
+        ),
+        Ok(true)
+    );
+    assert!(out.is_empty());
+
+    // Without a TTY and without --yes fails cleanly.
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"y\n";
+    let err = confirm_freeze_schedule_action(
+        "Skip next freeze?",
+        "skip the next freeze",
+        false,
+        false,
+        &mut input,
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(err.contains("--yes"), "unexpected error: {err}");
+    assert!(
+        err.contains("skip the next freeze"),
+        "unexpected error: {err}"
+    );
+
+    // With a TTY, "y"/"yes" confirms and "n"/empty declines.
+    for (line, expected) in [
+        ("y\n", true),
+        ("YES\n", true),
+        ("n\n", false),
+        ("\n", false),
+    ] {
+        let mut out = Vec::new();
+        let mut input = line.as_bytes();
+        assert_eq!(
+            confirm_freeze_schedule_action(
+                "Disable freeze schedule?",
+                "disable the freeze schedule",
+                false,
+                true,
+                &mut input,
+                &mut out,
+            ),
+            Ok(expected)
+        );
+        let prompt = String::from_utf8(out).unwrap();
+        assert!(prompt.contains("[y/N]"), "missing prompt: {prompt}");
+    }
 }
 
 #[test]

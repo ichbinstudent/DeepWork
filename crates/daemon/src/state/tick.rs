@@ -48,6 +48,12 @@ impl Daemon {
             self.p.freeze_skip_until = 0.0;
             self.runtime_dirty = true;
         }
+        if self.p.freeze_exit_cooldown_until != 0.0
+            && now > self.p.freeze_exit_cooldown_until + EXIT_COOLDOWN_GRACE
+        {
+            self.p.freeze_exit_cooldown_until = 0.0;
+            self.runtime_dirty = true;
+        }
         self.advance_blocks(now, &windows);
         let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
