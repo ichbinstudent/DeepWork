@@ -132,36 +132,95 @@ function ServiceUp {
     }
     $false
 }
-function Invoke-DefenderScan([string]$Path) {
-    try {
-        Start-MpScan -ScanType CustomScan -ScanPath $Path -ErrorAction Stop
-        return
-    } catch {
-        $errType = if ($_.Exception) { $_.Exception.GetType().FullName } else { 'UnknownError' }
-        Write-Host "note: Start-MpScan failed ($($errType): $($_.Exception.Message)); falling back to MpCmdRun.exe"
-    }
-
-    $platformGlob = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform\*\MpCmdRun.exe'
-    $mpCmdRun = Get-ChildItem -Path $platformGlob -ErrorAction SilentlyContinue |
-        Sort-Object -Property LastWriteTimeUtc, FullName -Descending |
-        Select-Object -First 1 -ExpandProperty FullName
-    if (-not $mpCmdRun) {
-        $fallback = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
-        if (Test-Path $fallback) {
-            $mpCmdRun = $fallback
+function Wait-DefenderReady([int]$TimeoutSeconds = 60) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $startAttempted = $false
+    while ($true) {
+        $svc = Get-Service WinDefend -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -eq 'Running') {
+            return $true
         }
+        if ($svc -and $svc.Status -eq 'Stopped' -and -not $startAttempted) {
+            Write-Host 'note: WinDefend service is stopped; attempting to start it'
+            Start-Service WinDefend -ErrorAction SilentlyContinue
+            $startAttempted = $true
+        }
+        if ((Get-Date) -ge $deadline) {
+            $status = if ($svc) { $svc.Status } else { 'missing' }
+            Write-Host "note: WinDefend service not ready after ${TimeoutSeconds}s (status: $status)"
+            return $false
+        }
+        Start-Sleep -Seconds 2
     }
-    Check ([bool]$mpCmdRun) "MpCmdRun.exe is available for Defender scan of $Path"
+}
+function Invoke-DefenderScan(
+    [string]$Path,
+    [int]$MaxAttempts = 4,
+    [int[]]$RetryDelaysSeconds = @(5, 10, 20)
+) {
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            Start-MpScan -ScanType CustomScan -ScanPath $Path -ErrorAction Stop
+            return
+        } catch {
+            $errType = if ($_.Exception) { $_.Exception.GetType().FullName } else { 'UnknownError' }
+            Write-Host "note: Start-MpScan failed on attempt $attempt/$MaxAttempts ($($errType): $($_.Exception.Message)); falling back to MpCmdRun.exe"
+        }
 
-    $ErrorActionPreference = 'Continue'
-    try {
-        $out = & $mpCmdRun -Scan -ScanType 3 -File $Path 2>&1 | Out-String
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = 'Stop'
+        $platformGlob = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform\*\MpCmdRun.exe'
+        $mpCmdRun = Get-ChildItem -Path $platformGlob -ErrorAction SilentlyContinue |
+            Sort-Object -Property LastWriteTimeUtc, FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+        if (-not $mpCmdRun) {
+            $fallback = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+            if (Test-Path $fallback) {
+                $mpCmdRun = $fallback
+            }
+        }
+        Check ([bool]$mpCmdRun) "MpCmdRun.exe is available for Defender scan of $Path"
+
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $mpCmdRun -Scan -ScanType 3 -File $Path 2>&1 | Out-String
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = 'Stop'
+        }
+        Write-Host "> $mpCmdRun -Scan -ScanType 3 -File $Path`n$out"
+
+        if ($code -eq 0) {
+            Check $true "Microsoft Defender scan of $Path (exit 0)"
+            return
+        }
+
+        $isTransientRpc = $out -match '(0x800106ba|0x800706ba|RPC server is unavailable)'
+        if (-not $isTransientRpc) {
+            Check $false "Microsoft Defender scan of $Path (exit $code)"
+            return
+        }
+
+        if ($attempt -lt $MaxAttempts) {
+            $delay = if ($RetryDelaysSeconds.Count -gt 0) {
+                $RetryDelaysSeconds[[math]::Min($attempt - 1, $RetryDelaysSeconds.Count - 1)]
+            } else {
+                5
+            }
+            Write-Host "note: MpCmdRun.exe hit transient RPC error on attempt $attempt/$MaxAttempts (exit $code); waiting ${delay}s and checking WinDefend before retry"
+            if ($delay -gt 0) { Start-Sleep -Seconds $delay }
+            Wait-DefenderReady | Out-Null
+            continue
+        }
+
+        if ($env:TEMP) {
+            $mpLog = Join-Path $env:TEMP 'MpCmdRun.log'
+            if (Test-Path $mpLog) {
+                Write-Host "note: tail of $mpLog"
+                Get-Content -Path $mpLog -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+            }
+        }
+        Check $false "Microsoft Defender scan of $Path failed after $MaxAttempts attempts due to transient RPC error (exit $code)"
+        return
     }
-    Write-Host "> $mpCmdRun -Scan -ScanType 3 -File $Path`n$out"
-    Check ($code -eq 0) "Microsoft Defender scan of $Path (exit $code)"
 }
 
 Check ((Install $Setup 'install') -eq 0) 'the installer succeeds'
@@ -288,6 +347,7 @@ if ($Fast) {
     $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue
     if ($defender -and $defender.AntivirusEnabled -and $defender.RealTimeProtectionEnabled) {
         Update-MpSignature -ErrorAction SilentlyContinue
+        Wait-DefenderReady | Out-Null
         Invoke-DefenderScan $dir
         Invoke-DefenderScan $Setup
         $found = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)
