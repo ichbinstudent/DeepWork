@@ -92,11 +92,13 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         });
     }
     breaks.add(&allowance);
+    let pomo_enabled = cfg.break_every > 0 && cfg.break_length > 0;
     let pomo = adw::ExpanderRow::builder()
         .title("Pomodoro breaks")
-        .subtitle("Unblock everything for a short break at regular intervals")
+        .subtitle("Unblock everything for regular short and optional long breaks")
         .show_enable_switch(true)
-        .enable_expansion(cfg.break_every > 0 && cfg.break_length > 0)
+        .enable_expansion(pomo_enabled)
+        .expanded(pomo_enabled)
         .build();
     let every = adw::SpinRow::with_range(5.0, 240.0, 5.0);
     every.set_title("Focus for (minutes)");
@@ -112,19 +114,41 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
     } else {
         5
     } as f64);
+    let long_length = adw::SpinRow::with_range(0.0, 240.0, 5.0);
+    long_length.set_title("Long break (minutes)");
+    long_length.set_subtitle("Set to 0 to disable long breaks");
+    long_length.set_value(cfg.long_break_length as f64);
+    let long_every =
+        adw::SpinRow::with_range(0.0, deepwork_core::model::MAX_LONG_BREAK_EVERY as f64, 1.0);
+    long_every.set_title("Cycles before long break");
+    long_every.set_subtitle("Focus intervals before a long break (0 = off)");
+    long_every.set_value(cfg.long_break_every as f64);
     pomo.add_row(&every);
     pomo.add_row(&length);
+    pomo.add_row(&long_length);
+    pomo.add_row(&long_every);
     let sync_pomo = {
-        let (ed, pomo, every, length) = (ed.clone(), pomo.clone(), every.clone(), length.clone());
+        let (ed, pomo, every, length, long_length, long_every) = (
+            ed.clone(),
+            pomo.clone(),
+            every.clone(),
+            length.clone(),
+            long_length.clone(),
+            long_every.clone(),
+        );
         move || {
             let mut draft = ed.draft.borrow_mut();
             let c = &mut draft.config;
             if pomo.enables_expansion() {
                 c.break_every = every.value() as u32;
                 c.break_length = length.value() as u32;
+                c.long_break_length = long_length.value() as u32;
+                c.long_break_every = long_every.value() as u32;
             } else {
                 c.break_every = 0;
                 c.break_length = 0;
+                c.long_break_length = 0;
+                c.long_break_every = 0;
             }
         }
     };
@@ -136,7 +160,15 @@ pub(super) fn build_breaks_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         let f = sync_pomo.clone();
         every.connect_value_notify(move |_| f());
     }
-    length.connect_value_notify(move |_| sync_pomo());
+    {
+        let f = sync_pomo.clone();
+        length.connect_value_notify(move |_| f());
+    }
+    {
+        let f = sync_pomo.clone();
+        long_length.connect_value_notify(move |_| f());
+    }
+    long_every.connect_value_notify(move |_| sync_pomo());
     if locked {
         allowance
             .adjustment()

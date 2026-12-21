@@ -76,7 +76,7 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
             return Err(CliExit::raw(1, "Cancelled."));
         }
     }
-    client.start_block(&b.id, m).map_err(CliExit::fail)?;
+    client.start_block(&b.id, m, None).map_err(CliExit::fail)?;
     let after_status = client.status().map_err(CliExit::fail)?;
     let after = after_status.blocks.iter().find(|x| x.id == b.id);
     let t = if after_status.now > 0.0 {

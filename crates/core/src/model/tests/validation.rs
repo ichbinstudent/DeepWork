@@ -1194,6 +1194,66 @@ fn verify_flatpak_and_snap_trees_on_disk() {
 }
 
 #[test]
+fn pomodoro_long_break_validation_and_anti_weakening() {
+    // Clamping upper bounds.
+    let clamped = validate_config(BlockConfig {
+        break_every: 5_000,
+        break_length: 5_000,
+        long_break_length: 5_000,
+        long_break_every: 5_000,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(clamped.break_every, MAX_POMODORO_MINUTES);
+    assert_eq!(clamped.break_length, MAX_POMODORO_MINUTES);
+    assert_eq!(clamped.long_break_length, MAX_POMODORO_MINUTES);
+    assert_eq!(clamped.long_break_every, MAX_LONG_BREAK_EVERY);
+
+    // Locked block with short breaks only: enabling long breaks is weakening.
+    let short_only = BlockConfig {
+        websites: vec!["reddit.com".into()],
+        break_every: 25,
+        break_length: 5,
+        ..Default::default()
+    };
+    let with_long = BlockConfig {
+        long_break_length: 15,
+        long_break_every: 4,
+        ..short_only.clone()
+    };
+    assert!(weakening_reasons(&short_only, &with_long, false).contains(&"add or lengthen breaks"));
+
+    // Increasing long_break_length is weakening.
+    let longer = BlockConfig {
+        long_break_length: 20,
+        ..with_long.clone()
+    };
+    assert!(weakening_reasons(&with_long, &longer, false).contains(&"add or lengthen breaks"));
+
+    // Decreasing long_break_every (more frequent long breaks) is weakening.
+    let more_often = BlockConfig {
+        long_break_every: 3,
+        ..with_long.clone()
+    };
+    assert!(weakening_reasons(&with_long, &more_often, false).contains(&"add or lengthen breaks"));
+
+    // Stricter changes are allowed: shorter long break, rarer long break, or turning long breaks off.
+    let shorter_long = BlockConfig {
+        long_break_length: 10,
+        ..with_long.clone()
+    };
+    assert!(weakening_reasons(&with_long, &shorter_long, false).is_empty());
+
+    let rarer_long = BlockConfig {
+        long_break_every: 6,
+        ..with_long.clone()
+    };
+    assert!(weakening_reasons(&with_long, &rarer_long, false).is_empty());
+
+    assert!(weakening_reasons(&with_long, &short_only, false).is_empty());
+}
+
+#[test]
 fn website_rule_narrower_conflict_and_overlap_detection() {
     // Narrower path on same host conflicts with bare domain or broader path.
     assert!(website_rule_has_narrower_conflict(

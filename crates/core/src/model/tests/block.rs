@@ -390,6 +390,8 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
         usage_limit_minutes: 30,
         break_every: 25,
         break_length: 5,
+        long_break_length: 15,
+        long_break_every: 4,
         protect_until: 2_000_000_000.0,
         block_message: "Ship the milestone".into(),
         redirect_url: "https://tasks.example.com".into(),
@@ -419,6 +421,8 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
     assert_eq!(copy.usage_limit_minutes, source.usage_limit_minutes);
     assert_eq!(copy.break_every, source.break_every);
     assert_eq!(copy.break_length, source.break_length);
+    assert_eq!(copy.long_break_length, source.long_break_length);
+    assert_eq!(copy.long_break_every, source.long_break_every);
 
     let renamed = source.duplicate_with_name("Weekend Work");
     assert_eq!(renamed.name, "Weekend Work");
@@ -492,7 +496,167 @@ fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
     let parsed: BlockConfig = serde_json::from_str(legacy).unwrap();
     assert_eq!(parsed.name, "Legacy");
     assert!(parsed.window_titles.is_empty());
+    assert_eq!(parsed.long_break_length, 0);
+    assert_eq!(parsed.long_break_every, 0);
     assert!(parsed.one_off_sessions.is_empty());
+}
+
+#[test]
+fn pomodoro_super_cycle_transitions_and_resets_across_multiple_cycles() {
+    let mut b = Block::new(BlockConfig {
+        break_every: 25,
+        break_length: 5,
+        long_break_length: 15,
+        long_break_every: 4,
+        ..Default::default()
+    });
+    let start = 1_800_000_000.0;
+    let window = Some((start, start + 10.0 * 3600.0));
+    b.rt.cycle_start = start;
+
+    // Super-cycle: 3 * (25 + 5) + (25 + 15) = 90 + 40 = 130 minutes.
+    let at = |mins: f64| {
+        b.pomodoro_detail_for_window(start + mins * 60.0, window)
+            .unwrap()
+    };
+
+    // Cycle 1: focus [0, 25), short break [25, 30)
+    let c1_focus = at(0.0);
+    assert_eq!(c1_focus.phase, PomodoroPhase::Focus);
+    assert_eq!(c1_focus.cycle, 1);
+    assert_eq!(c1_focus.cycles_per_long_break, 4);
+    assert_eq!(c1_focus.break_total_seconds, 0.0);
+    assert!((c1_focus.seconds_until_switch - 25.0 * 60.0).abs() < 1e-6);
+
+    let c1_break = at(26.0);
+    assert_eq!(c1_break.phase, PomodoroPhase::ShortBreak);
+    assert_eq!(c1_break.cycle, 1);
+    assert_eq!(c1_break.break_total_seconds, 5.0 * 60.0);
+    assert!((c1_break.seconds_until_switch - 4.0 * 60.0).abs() < 1e-6);
+
+    // Cycle 2: focus [30, 55), short break [55, 60)
+    assert_eq!(at(30.0).phase, PomodoroPhase::Focus);
+    assert_eq!(at(30.0).cycle, 2);
+    assert_eq!(at(55.0).phase, PomodoroPhase::ShortBreak);
+    assert_eq!(at(55.0).cycle, 2);
+
+    // Cycle 3: focus [60, 85), short break [85, 90)
+    assert_eq!(at(60.0).phase, PomodoroPhase::Focus);
+    assert_eq!(at(60.0).cycle, 3);
+    assert_eq!(at(89.0).phase, PomodoroPhase::ShortBreak);
+    assert_eq!(at(89.0).cycle, 3);
+
+    // Cycle 4: focus [90, 115), LONG break [115, 130)
+    let c4_focus = at(90.0);
+    assert_eq!(c4_focus.phase, PomodoroPhase::Focus);
+    assert_eq!(c4_focus.cycle, 4);
+    assert!((c4_focus.seconds_until_switch - 25.0 * 60.0).abs() < 1e-6);
+
+    let c4_long = at(115.0);
+    assert_eq!(c4_long.phase, PomodoroPhase::LongBreak);
+    assert_eq!(c4_long.cycle, 4);
+    assert_eq!(c4_long.cycles_per_long_break, 4);
+    assert_eq!(c4_long.break_total_seconds, 15.0 * 60.0);
+    assert!((c4_long.seconds_until_switch - 15.0 * 60.0).abs() < 1e-6);
+    assert_eq!(
+        b.pomodoro_for_window(start + 120.0 * 60.0, window),
+        Some((true, 10.0 * 60.0))
+    );
+
+    // Second super-cycle starts at 130m: cycle resets to 1.
+    let sc2_c1 = at(130.0);
+    assert_eq!(sc2_c1.phase, PomodoroPhase::Focus);
+    assert_eq!(sc2_c1.cycle, 1);
+    assert!((sc2_c1.seconds_until_switch - 25.0 * 60.0).abs() < 1e-6);
+
+    // Second super-cycle long break at 130 + 115 = 245m.
+    let sc2_long = at(245.0);
+    assert_eq!(sc2_long.phase, PomodoroPhase::LongBreak);
+    assert_eq!(sc2_long.cycle, 4);
+    assert_eq!(sc2_long.break_total_seconds, 15.0 * 60.0);
+}
+
+#[test]
+fn pomodoro_without_long_breaks_matches_two_parameter_behavior() {
+    let start = 1_800_000_000.0;
+    let window = Some((start, start + 5.0 * 3600.0));
+    for (long_len, long_every) in [(0, 0), (15, 0), (0, 4)] {
+        let mut b = Block::new(BlockConfig {
+            break_every: 25,
+            break_length: 5,
+            long_break_length: long_len,
+            long_break_every: long_every,
+            ..Default::default()
+        });
+        b.rt.cycle_start = start;
+        // 4th break at 115m is still a 5m short break.
+        let d = b
+            .pomodoro_detail_for_window(start + 115.0 * 60.0, window)
+            .unwrap();
+        assert_eq!(d.phase, PomodoroPhase::ShortBreak);
+        assert_eq!(d.cycle, 4);
+        assert_eq!(d.cycles_per_long_break, 0);
+        assert_eq!(d.break_total_seconds, 5.0 * 60.0);
+        assert!((d.seconds_until_switch - 5.0 * 60.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn pomodoro_long_break_every_one_uses_long_break_every_cycle() {
+    let mut b = Block::new(BlockConfig {
+        break_every: 20,
+        break_length: 5,
+        long_break_length: 12,
+        long_break_every: 1,
+        ..Default::default()
+    });
+    let start = 1_800_000_000.0;
+    let window = Some((start, start + 3.0 * 3600.0));
+    b.rt.cycle_start = start;
+
+    let d_break = b
+        .pomodoro_detail_for_window(start + 20.0 * 60.0, window)
+        .unwrap();
+    assert_eq!(d_break.phase, PomodoroPhase::LongBreak);
+    assert_eq!(d_break.cycle, 1);
+    assert_eq!(d_break.cycles_per_long_break, 1);
+    assert_eq!(d_break.break_total_seconds, 12.0 * 60.0);
+
+    let d_next = b
+        .pomodoro_detail_for_window(start + 32.0 * 60.0, window)
+        .unwrap();
+    assert_eq!(d_next.phase, PomodoroPhase::Focus);
+    assert_eq!(d_next.cycle, 1);
+}
+
+#[test]
+fn pomodoro_override_applies_only_while_manual_session_is_active() {
+    let mut b = Block::new(BlockConfig {
+        break_every: 0,
+        break_length: 0,
+        ..Default::default()
+    });
+    let start = 1_800_000_000.0;
+    b.rt.session_start = start;
+    b.rt.session_until = start + 60.0 * 60.0;
+    b.rt.cycle_start = start;
+    b.rt.pomodoro_override = Some(PomodoroOverride {
+        break_every: 25,
+        break_length: 5,
+        long_break_length: 15,
+        long_break_every: 4,
+    });
+
+    // During manual session: override is active.
+    let d = b.pomodoro_detail(start + 26.0 * 60.0).unwrap();
+    assert_eq!(d.phase, PomodoroPhase::ShortBreak);
+    assert_eq!(d.cycle, 1);
+
+    // After manual session ends: falls back to BlockConfig (off).
+    assert!(
+        b.pomodoro_detail_for_window(start + 61.0 * 60.0, Some((start, start + 120.0 * 60.0)))
+            .is_none()
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::{LockKind, MAX_SESSION_MINUTES};
+use deepwork_core::model::{LockKind, MAX_SESSION_MINUTES, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::until::{
     LocalDateTimeTarget, default_until_target, next_local_occurrence, target_to_minutes,
@@ -43,6 +43,64 @@ const PRESETS: &[(u32, &str)] = &[
     (240, "4h"),
     (480, "8h"),
 ];
+
+pub(super) const DEFAULT_SESSION_POMODORO: PomodoroOverride = PomodoroOverride {
+    break_every: 25,
+    break_length: 5,
+    long_break_length: 15,
+    long_break_every: 4,
+};
+
+/// Total session minutes needed for `rounds` focus intervals under `pomo`
+/// (including the `rounds - 1` short/long breaks between focus intervals).
+pub(super) fn pomodoro_rounds_minutes(pomo: PomodoroOverride, rounds: u32) -> u32 {
+    if rounds == 0 || pomo.break_every == 0 {
+        return 0;
+    }
+    let focus = rounds.saturating_mul(pomo.break_every);
+    let breaks_count = rounds - 1;
+    let breaks = if pomo.has_long_breaks() {
+        let long_breaks = breaks_count / pomo.long_break_every;
+        let short_breaks = breaks_count - long_breaks;
+        short_breaks
+            .saturating_mul(pomo.break_length)
+            .saturating_add(long_breaks.saturating_mul(pomo.long_break_length))
+    } else {
+        breaks_count.saturating_mul(pomo.break_length)
+    };
+    focus.saturating_add(breaks).min(MAX_SESSION_MINUTES)
+}
+
+pub(super) fn format_pomodoro_rhythm(pomo: PomodoroOverride) -> String {
+    if pomo.has_long_breaks() {
+        format!(
+            "{}m focus · {}m break · {}m long every {}",
+            pomo.break_every, pomo.break_length, pomo.long_break_length, pomo.long_break_every
+        )
+    } else {
+        format!("{}m focus · {}m break", pomo.break_every, pomo.break_length)
+    }
+}
+
+/// Compute the `Request::StartBlock` Pomodoro override for a session launch.
+pub(super) fn start_pomodoro_override(
+    current: &BlockStatus,
+    want_on: bool,
+    session_pomo: PomodoroOverride,
+) -> Option<PomodoroOverride> {
+    let config_on = current.config.pomodoro_config().is_enabled();
+    if want_on {
+        if config_on || current.pomodoro.is_some() {
+            None
+        } else {
+            Some(session_pomo)
+        }
+    } else if config_on || current.pomodoro.is_some() {
+        Some(PomodoroOverride::disabled())
+    } else {
+        None
+    }
+}
 
 fn active_min_end(block: &BlockStatus, now: f64) -> Option<f64> {
     block
@@ -291,6 +349,36 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     until_box.append(&until_group);
     until_box.append(until_error.widget());
     content.append(&until_box);
+
+    let saved_pomo = block.config.pomodoro_config();
+    let session_pomo = if saved_pomo.is_enabled() {
+        saved_pomo
+    } else {
+        DEFAULT_SESSION_POMODORO
+    };
+    let initial_pomo_on = if extending {
+        block.pomodoro.is_some()
+    } else {
+        saved_pomo.is_enabled()
+    };
+    let pomo_switch = adw::SwitchRow::builder()
+        .title("Pomodoro breaks")
+        .subtitle(format_pomodoro_rhythm(session_pomo))
+        .active(initial_pomo_on)
+        .build();
+    if extending && block.locked && !initial_pomo_on {
+        pomo_switch.set_sensitive(false);
+        pomo_switch.set_subtitle("Locked: Pomodoro breaks can't be added while running");
+    }
+    let rounds_row = adw::SpinRow::with_range(0.0, 24.0, 1.0);
+    rounds_row.set_title("Work rounds");
+    rounds_row.set_subtitle("0 to set duration manually");
+    rounds_row.set_value(0.0);
+    rounds_row.set_visible(initial_pomo_on);
+    let pomo_group = adw::PreferencesGroup::new();
+    pomo_group.add(&pomo_switch);
+    pomo_group.add(&rounds_row);
+    content.append(&pomo_group);
 
     let lock = block.config.lock;
     let lock_row = adw::ActionRow::builder()
@@ -620,13 +708,26 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         }
     };
     let sync_mode_visibility = {
-        let (mode, later_end_mode, toggles_w, group, until_box, later_start_box) = (
+        let (
+            mode,
+            later_end_mode,
+            toggles_w,
+            group,
+            until_box,
+            later_start_box,
+            pomo_group,
+            pomo_switch,
+            rounds_row,
+        ) = (
             mode.clone(),
             later_end_mode.clone(),
             toggles.widget.clone(),
             group.clone(),
             until_box.clone(),
             later_start_box.clone(),
+            pomo_group.clone(),
+            pomo_switch.clone(),
+            rounds_row.clone(),
         );
         move || {
             let m = mode.get();
@@ -639,6 +740,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             toggles_w.set_visible(show_duration);
             group.set_visible(show_duration);
             until_box.set_visible(show_until);
+            pomo_group.set_visible(!is_later);
+            rounds_row.set_visible(pomo_switch.is_active() && m == MODE_DURATION);
         }
     };
     {
@@ -748,27 +851,68 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         });
     }
     {
-        let (updating, set_total) = (updating.clone(), set_total.clone());
+        let (updating, rounds_row, set_total) =
+            (updating.clone(), rounds_row.clone(), set_total.clone());
         toggles.connect_changed(move |m| {
             if !updating.get() {
+                updating.set(true);
+                rounds_row.set_value(0.0);
+                updating.set(false);
                 set_total(m, true, true);
             }
         });
     }
     for row in [&hours, &minutes] {
-        let (hours, minutes, updating, set_total) = (
+        let (hours, minutes, updating, rounds_row, set_total) = (
             hours.clone(),
             minutes.clone(),
             updating.clone(),
+            rounds_row.clone(),
             set_total.clone(),
         );
         row.connect_value_notify(move |_| {
             if !updating.get() {
+                updating.set(true);
+                rounds_row.set_value(0.0);
+                updating.set(false);
                 set_total(
                     hours.value() as u32 * 60 + minutes.value() as u32,
                     false,
                     true,
                 );
+            }
+        });
+    }
+    {
+        let (mode, updating, rounds_row, set_total) = (
+            mode.clone(),
+            updating.clone(),
+            rounds_row.clone(),
+            set_total.clone(),
+        );
+        pomo_switch.connect_active_notify(move |sw| {
+            let active = sw.is_active();
+            rounds_row.set_visible(active && mode.get() == MODE_DURATION);
+            if !active {
+                updating.set(true);
+                rounds_row.set_value(0.0);
+                updating.set(false);
+            } else {
+                let r = rounds_row.value() as u32;
+                if r > 0 {
+                    set_total(pomodoro_rounds_minutes(session_pomo, r), false, true);
+                }
+            }
+        });
+    }
+    {
+        let (updating, set_total) = (updating.clone(), set_total.clone());
+        rounds_row.connect_value_notify(move |row| {
+            if !updating.get() {
+                let r = row.value() as u32;
+                if r > 0 {
+                    set_total(pomodoro_rounds_minutes(session_pomo, r), false, true);
+                }
             }
         });
     }
@@ -896,6 +1040,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             resolve_later_window,
             until_error,
             later_error,
+            pomo_switch,
             refresh,
         ) = (
             ctx.clone(),
@@ -910,6 +1055,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             resolve_later_window,
             until_error.clone(),
             later_error.clone(),
+            pomo_switch.clone(),
             refresh.clone(),
         );
         go.connect_clicked(move |btn| {
@@ -999,6 +1145,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 }
                 return;
             }
+            let pomo_override =
+                start_pomodoro_override(&current, pomo_switch.is_active(), session_pomo);
             let (minutes, pref_minutes) = if mode.get() == MODE_DURATION {
                 let chosen = total.get();
                 if chosen == 0 {
@@ -1051,7 +1199,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                         focus_guard.clone(),
                     );
                     ctx2.act(
-                        move |c| c.start_block(&id_rpc, minutes),
+                        move |c| c.start_block(&id_rpc, minutes, pomo_override),
                         move |res| {
                             in_flight.set(false);
                             if res.is_some() {

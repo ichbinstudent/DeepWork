@@ -386,6 +386,7 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
             Request::StartBlock {
                 id: focus_id,
                 minutes: 30,
+                pomodoro: None,
             },
             T
         )

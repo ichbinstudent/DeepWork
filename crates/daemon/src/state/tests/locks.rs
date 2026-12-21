@@ -14,6 +14,7 @@ fn random_lock_flow() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 60,
+            pomodoro: None,
         },
         T,
     );
@@ -119,6 +120,7 @@ fn password_lock_flow() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 60,
+            pomodoro: None,
         },
         T,
     );
@@ -177,6 +179,7 @@ fn strict_cannot_be_unlocked() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 60,
+            pomodoro: None,
         },
         T,
     );
@@ -218,6 +221,7 @@ fn restart_lock_survives_until_new_boot() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 60,
+            pomodoro: None,
         },
         T,
     );
@@ -255,6 +259,7 @@ fn restart_lock_persists_across_same_boot_restart_and_unlocks_on_new_boot() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -317,6 +322,7 @@ fn restart_lock_manual_start_during_rebooted_schedule_relocks() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T + 101.0,
         )
@@ -352,6 +358,7 @@ fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -375,6 +382,7 @@ fn restart_lock_manual_start_relocks_reboot_unlocked_session() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T + 101.0,
         )
@@ -409,6 +417,7 @@ fn guessing_passwords_gets_slow() {
     let start = Request::StartBlock {
         id: id.clone(),
         minutes: 600,
+        pomodoro: None,
     };
     assert!(d.handle(start, T).ok);
     let unlock = |d: &mut Daemon, response: &str, t: f64| {
@@ -465,6 +474,7 @@ fn stale_password_verification_is_rejected_if_hash_changed() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -497,6 +507,7 @@ fn random_unlock_rejects_instant_and_rotates_on_failure() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -591,6 +602,7 @@ fn random_unlock_expires_stale_challenge() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -669,6 +681,7 @@ fn random_unlock_enforces_exponential_backoff() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -825,6 +838,7 @@ fn random_unlock_challenge_requests_are_rate_limited() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -989,6 +1003,7 @@ fn session_unlock_does_not_allow_weakening_or_deleting_protected_block() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1075,6 +1090,7 @@ fn settings_unlock_does_not_allow_stopping_active_session() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1172,6 +1188,7 @@ fn unlock_grace_windows_are_capped_on_long_sessions_and_full_week_schedules() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: MAX_SESSION_MINUTES,
+                pomodoro: None,
             },
             T
         )
@@ -1296,6 +1313,7 @@ fn challenge_scope_isolation_and_cross_scope_password_backoff() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1362,6 +1380,7 @@ fn challenge_scope_isolation_and_cross_scope_password_backoff() {
             Request::StartBlock {
                 id: id2.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1434,6 +1453,7 @@ fn cooldown_unlock_persists_across_restart_and_requires_claim_window() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -1552,6 +1572,7 @@ fn cooldown_claim_window_expiration_cancellation_and_clock_jump() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -1637,6 +1658,7 @@ fn freeze_started_mid_password_verification_rejects_finish_password_unlock() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1682,6 +1704,7 @@ fn failed_password_guess_marks_dirty_and_survives_restart() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -1765,6 +1788,7 @@ fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             T
         )
@@ -1804,6 +1828,7 @@ fn password_guesses_cleared_on_password_change_lock_change_and_delete() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             after
         )
@@ -1878,6 +1903,7 @@ fn cooldown_ready_emits_once_and_cooldown_expired_resets_unlock_at() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -1966,6 +1992,7 @@ fn cooldown_expired_not_emitted_on_cancel_unlock_or_natural_block_end() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -2027,6 +2054,7 @@ fn cooldown_expired_not_emitted_on_cancel_unlock_or_natural_block_end() {
             Request::StartBlock {
                 id: id2.clone(),
                 minutes: 7,
+                pomodoro: None,
             },
             T,
         )
@@ -2068,6 +2096,7 @@ fn cooldown_ready_is_not_duplicated_across_clock_jump() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
