@@ -129,6 +129,7 @@ impl ImportAccumulator {
                 exported_at: None,
                 deepwork_version: None,
                 blocks: self.blocks,
+                custom_lists: Vec::new(),
                 settings: Settings::default(),
                 stats: None,
             },

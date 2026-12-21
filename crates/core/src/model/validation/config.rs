@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use super::super::block::{
     BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES, MAX_WINDOW_TITLES,
 };
+use super::super::custom_list::CustomList;
 use super::super::lock::{
     MAX_COOLDOWN_MINUTES, MAX_PROTECT_DAYS, MAX_PROTECT_SECONDS, MAX_RANDOM_LENGTH,
     MIN_COOLDOWN_MINUTES, MIN_RANDOM_LENGTH,
@@ -45,7 +46,17 @@ pub fn validate_config(c: BlockConfig) -> Result<BlockConfig, ValidationError> {
 }
 
 /// Validate and normalize a config relative to `now` (unix seconds).
-pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, ValidationError> {
+pub fn validate_config_at(c: BlockConfig, now: f64) -> Result<BlockConfig, ValidationError> {
+    validate_config_with_lists_at(c, &[], now)
+}
+
+/// Validate and normalize a config relative to `now` (unix seconds), accepting
+/// both built-in filter list IDs and known [`CustomList`] IDs.
+pub fn validate_config_with_lists_at(
+    mut c: BlockConfig,
+    custom_lists: &[CustomList],
+    now: f64,
+) -> Result<BlockConfig, ValidationError> {
     c.name = c.name.trim().chars().take(MAX_BLOCK_NAME_CHARS).collect();
     if c.name.is_empty() {
         c.name = "Untitled block".into();
@@ -84,7 +95,9 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
     )?;
     let mut seen = BTreeSet::new();
     for id in &c.lists {
-        if crate::lists::get(id).is_none() {
+        let known_builtin = crate::lists::get(id).is_some();
+        let known_custom = custom_lists.iter().any(|cl| cl.id == *id);
+        if !known_builtin && !known_custom {
             return invalid(format!("Unknown filter list “{id}”"));
         }
     }

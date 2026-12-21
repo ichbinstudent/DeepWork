@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use deepwork_core::model::{Block, BlockConfig, BlockRuntime, Settings, arc_serde};
+use deepwork_core::model::{Block, BlockConfig, BlockRuntime, CustomList, Settings, arc_serde};
 use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus, Stats};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ pub(crate) struct BlockDef {
 pub(crate) struct PersistedConfig {
     pub format: u32,
     pub blocks: Vec<BlockDef>,
+    #[serde(default)]
+    pub custom_lists: Vec<CustomList>,
     pub settings: Settings,
     #[serde(with = "arc_serde")]
     pub lock_order: Arc<BTreeMap<String, u64>>,
@@ -277,6 +279,7 @@ fn split_config_from_legacy(legacy: Persisted) -> PersistedConfig {
                 password_hash: b.password_hash,
             })
             .collect(),
+        custom_lists: legacy.custom_lists,
         settings: legacy.settings,
         lock_order: legacy.lock_order,
         next_lock_order: legacy.next_lock_order,
@@ -317,6 +320,7 @@ fn assemble(cfg: PersistedConfig, mut rt: PersistedRuntime) -> Persisted {
     Persisted {
         format: cfg.format.max(rt.format),
         blocks,
+        custom_lists: cfg.custom_lists,
         frozen_until: rt.frozen_until,
         freeze_skip_until: rt.freeze_skip_until,
         stats: rt.stats,
@@ -454,6 +458,7 @@ fn snapshot_config(d: &Daemon) -> PersistedConfig {
                 password_hash: b.password_hash.clone(),
             })
             .collect(),
+        custom_lists: d.p.custom_lists.clone(),
         settings: d.p.settings.clone(),
         lock_order: Arc::clone(&d.p.lock_order),
         next_lock_order: d.p.next_lock_order,

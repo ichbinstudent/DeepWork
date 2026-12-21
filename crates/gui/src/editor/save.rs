@@ -7,7 +7,7 @@ use std::sync::Arc;
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::format_time;
-use deepwork_core::model::{BlockConfig, LockKind, weakening_reasons};
+use deepwork_core::model::{BlockConfig, LockKind, weakening_reasons_with};
 use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
@@ -348,7 +348,14 @@ fn present_save_cooldown_dialog(req: SaveRequest) {
         req.focus_guard.restore();
         return;
     };
-    let reasons = weakening_reasons(&req.original, &req.cfg, req.password.is_some());
+    let custom_lists = req.ed.ctx.store.custom_lists();
+    let reasons = weakening_reasons_with(
+        &req.original,
+        &req.cfg,
+        &custom_lists,
+        &custom_lists,
+        req.password.is_some(),
+    );
     let description = if reasons.is_empty() {
         "Weakening an active block requires a short cooldown to help you stick with your focus \
          session. You can cancel at any time to keep it running."

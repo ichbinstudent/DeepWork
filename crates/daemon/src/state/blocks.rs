@@ -4,7 +4,7 @@ use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
     ExitCooldownAction, LockKind, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS,
     STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone, minute_of_week_in, schedule_window_in,
-    settings_weakening, validate_config_at, validate_settings, weakening_reasons,
+    settings_weakening, validate_config_with_lists_at, validate_settings, weakening_reasons_with,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -132,8 +132,8 @@ impl Daemon {
             && cfg.usage_limit_minutes > 0
             && old_usage_limit_enabled != Some(true)
         {
-            let has_websites =
-                !cfg.effective_websites().is_empty() || cfg.allowed_websites().is_some();
+            let has_websites = !cfg.effective_websites_with(&self.p.custom_lists).is_empty()
+                || cfg.allowed_websites().is_some();
             let has_apps = !cfg.effective_apps().is_empty() || cfg.allowed_apps().is_some();
             if !self.caps.apps && !self.caps.https_filter {
                 return Err(RequestError::new(
@@ -186,10 +186,13 @@ impl Daemon {
             .filter(|b| Some(b.id.as_str()) != id)
             .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
             .sum();
-        let total = other.saturating_add(new_count);
+        let custom_list_sites: usize = self.p.custom_lists.iter().map(|l| l.websites.len()).sum();
+        let total = other
+            .saturating_add(custom_list_sites)
+            .saturating_add(new_count);
         if total > MAX_TOTAL_WEBSITES {
             return Err(format!(
-                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                "All blocks and custom lists together can hold at most {MAX_TOTAL_WEBSITES} websites \
                  (this would bring the total to {total})"
             )
             .into());
@@ -206,7 +209,8 @@ impl Daemon {
         if self.p.blocks.len() >= MAX_BLOCKS {
             return Err(format!("There can be at most {MAX_BLOCKS} blocks").into());
         }
-        let config = validate_config_at(config, now).map_err(|e| e.0)?;
+        let config =
+            validate_config_with_lists_at(config, &self.p.custom_lists, now).map_err(|e| e.0)?;
         self.check_total_websites(
             None,
             config.websites.len() + config.website_exceptions.len(),
@@ -231,7 +235,7 @@ impl Daemon {
         }
         let id = b.id.clone();
         let counts = (
-            b.config.effective_websites().len(),
+            b.config.effective_websites_with(&self.p.custom_lists).len(),
             b.config.effective_apps().len(),
         );
         let compiled = CompiledSchedule::new(&b.config.schedule);
@@ -256,7 +260,8 @@ impl Daemon {
     ) -> R<()> {
         self.check_not_frozen(now)?;
         let boot = self.boot_id.clone();
-        let new = validate_config_at(config, now).map_err(|e| e.0)?;
+        let new =
+            validate_config_with_lists_at(config, &self.p.custom_lists, now).map_err(|e| e.0)?;
         self.check_total_websites(Some(id), new.websites.len() + new.website_exceptions.len())?;
         check_protection(&new, now)?;
         // Websites this adds to a locked block go behind the ones it has,
@@ -278,12 +283,21 @@ impl Daemon {
         )?;
         self.check_hardcore(Some(id), &new)?;
         self.check_hardcore_update_length(id, &new, now)?;
-        let b = self.block_mut(id)?;
+        let custom_lists = &self.p.custom_lists;
+        let b = self.p.blocks.iter().find(|b| b.id == id).ok_or_else(|| {
+            RequestError::new(ErrorCode::NotFound, format!("Block “{id}” not found"))
+        })?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
         let settings_locked = b.settings_locked(now, &boot);
         let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
         let reasons = if settings_locked || unlocked_active {
-            weakening_reasons(&b.config, &new, password_hash.is_some())
+            weakening_reasons_with(
+                &b.config,
+                &new,
+                custom_lists,
+                custom_lists,
+                password_hash.is_some(),
+            )
         } else {
             Vec::new()
         };
@@ -364,8 +378,12 @@ impl Daemon {
                 runtime_changed = true;
             }
         }
-        let counts = (new.effective_websites().len(), new.effective_apps().len());
+        let counts = (
+            new.effective_websites_with(&self.p.custom_lists).len(),
+            new.effective_apps().len(),
+        );
         let compiled = CompiledSchedule::new(&new.schedule);
+        let b = self.block_mut(id)?;
         let challenge_invalidated =
             new.lock != LockKind::Random || new.random_length != b.config.random_length;
         let left_random_lock = new.lock != LockKind::Random;

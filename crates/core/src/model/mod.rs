@@ -5,12 +5,14 @@
 //! of the state; the GUI only ever sees [`crate::protocol::BlockStatus`].
 
 mod block;
+mod custom_list;
 mod lock;
 mod schedule;
 mod settings;
 mod validation;
 
 pub use block::*;
+pub use custom_list::*;
 pub use lock::*;
 pub use schedule::*;
 pub use settings::*;

@@ -1,6 +1,7 @@
 //! Command-line control for DeepWork.
 
 mod commands;
+mod custom_lists;
 mod format;
 mod parse;
 mod tty;
@@ -13,6 +14,7 @@ use crate::commands::{
     cmd_end_break, cmd_export, cmd_freeze, cmd_import, cmd_lists, cmd_locked, cmd_pause_schedule,
     cmd_resume_schedule, cmd_skip_next, cmd_start, cmd_status, cmd_stop, cmd_unlock, cmd_usage,
 };
+use crate::custom_lists::cmd_list;
 
 pub(crate) const USAGE: &str = "usage: deepworkctl <command>
 
@@ -47,7 +49,15 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
   freeze clear           clear and disable the recurring freeze schedule
   freeze skip            skip the next upcoming scheduled freeze window
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
-  lists                  show the built-in filter lists
+  lists                  show built-in and custom filter lists
+  list create <name> [--url <https-url>] [--file <path>] [<domain>...]
+                         create a reusable custom website list
+  list edit <list> [--name <name>] [--url <https-url>|--clear-url] [--file <path>]
+                   [--add <domain>...] [--remove <domain>...] [--merge]
+                         edit a custom website list
+  list delete <list>     delete a custom website list
+  list refresh <list> [--url <https-url>] [--merge]
+                         fetch and update a custom list from its HTTPS URL
   add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:RULE>...
                          create a block (defaults to --lock random), e.g. add Social list:social
                          reddit.com app:steam; only:RULE blocks every app except the ones named
@@ -142,7 +152,8 @@ fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
         }
         ["unlock", key, "settings"] => cmd_unlock(client, key, UnlockScope::Settings),
         ["cancel-unlock", key] => cmd_cancel_unlock(client, key),
-        ["lists"] => cmd_lists(),
+        ["lists"] => cmd_lists(client),
+        ["list", rest @ ..] => cmd_list(client, rest),
         ["add", name, rest @ ..] => cmd_add(client, name, rest),
         ["clone", rest @ ..] => cmd_clone(client, rest),
         ["delete", key] => cmd_delete(client, key),

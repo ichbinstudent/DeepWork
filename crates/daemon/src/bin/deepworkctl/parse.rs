@@ -5,7 +5,7 @@ use std::io::{BufRead, Read, Write};
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES,
-    MIN_COOLDOWN_MINUTES, TimeZone, normalize_app_rule, normalize_website_rule,
+    MIN_COOLDOWN_MINUTES, TimeZone, is_custom_list_id, normalize_app_rule, normalize_website_rule,
     parse_schedule_pause_until, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{BlockStatus, ExportBundle, ImportMode, MAX_IPC_FRAME};
@@ -71,7 +71,7 @@ pub(crate) fn parse_add(name: &str, rest: &[&str]) -> Result<BlockConfig, String
             }
             cfg.cooldown_minutes = mins;
         } else if let Some(id) = a.strip_prefix("list:").or_else(|| a.strip_prefix('@')) {
-            if lists::get(id).is_none() {
+            if lists::get(id).is_none() && !is_custom_list_id(id) {
                 return Err(format!("no filter list “{id}” (see: deepworkctl lists)"));
             }
             cfg.lists.push(id.to_string());

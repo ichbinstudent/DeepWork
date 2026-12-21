@@ -273,7 +273,7 @@ pub(crate) fn cmd_cancel_unlock(client: &Client, key: &str) -> Result<(), CliExi
     Ok(())
 }
 
-pub(crate) fn cmd_lists() -> Result<(), CliExit> {
+pub(crate) fn cmd_lists(client: &Client) -> Result<(), CliExit> {
     for l in lists::LISTS {
         println!(
             "list:{:<12} {:<26} {} sites, {} apps",
@@ -282,6 +282,9 @@ pub(crate) fn cmd_lists() -> Result<(), CliExit> {
             l.websites.len(),
             l.apps.len()
         );
+    }
+    if let Ok(s) = client.status() {
+        crate::custom_lists::print_custom_lists(&s.custom_lists);
     }
     Ok(())
 }

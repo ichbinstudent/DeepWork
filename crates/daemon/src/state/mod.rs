@@ -6,6 +6,7 @@ mod blocks;
 mod breaks;
 mod clock;
 mod config_io;
+mod custom_lists;
 mod hardcore;
 mod locks;
 mod plan;
@@ -18,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings, TimeZone,
-    current_zone, fixed_zone, minute_of_week_in, today_key, utc_offset,
+    Block, CompiledSchedule, CustomList, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES, Settings,
+    TimeZone, current_zone, fixed_zone, minute_of_week_in, today_key, utc_offset,
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
@@ -87,6 +88,8 @@ pub struct Persisted {
     /// formats were numbered, same as 1).
     pub format: u32,
     pub blocks: Vec<Block>,
+    #[serde(default)]
+    pub custom_lists: Vec<CustomList>,
     pub frozen_until: f64,
     /// End of a skipped upcoming scheduled freeze window (`0.0` = none).
     #[serde(default)]
@@ -327,7 +330,7 @@ impl Daemon {
                 (
                     b.id.clone(),
                     (
-                        b.config.effective_websites().len(),
+                        b.config.effective_websites_with(&p.custom_lists).len(),
                         b.config.effective_apps().len(),
                     ),
                 )
@@ -401,7 +404,7 @@ impl Daemon {
     fn block_counts_for(&self, b: &Block) -> (usize, usize) {
         self.block_counts.get(&b.id).copied().unwrap_or_else(|| {
             (
-                b.config.effective_websites().len(),
+                b.config.effective_websites_with(&self.p.custom_lists).len(),
                 b.config.effective_apps().len(),
             )
         })
@@ -424,7 +427,7 @@ impl Daemon {
         }
         match self.block_counts.get(&b.id) {
             Some(&(websites, apps)) => websites == 0 && apps == 0,
-            None => b.config.blocks_nothing(),
+            None => b.config.blocks_nothing_with(&self.p.custom_lists),
         }
     }
 

@@ -164,7 +164,14 @@ fn format_target_counts(b: &BlockStatus) -> (String, String) {
     let sites = match b.config.allowed_websites() {
         Some([]) => "all sites".to_string(),
         Some(allowed) => format!("all sites but {}", allowed.len()),
-        None => format!("{} sites", b.config.effective_websites().len()),
+        None => {
+            let count = if b.effective_website_count > 0 {
+                b.effective_website_count
+            } else {
+                b.config.effective_websites().len()
+            };
+            format!("{count} sites")
+        }
     };
     let apps = match b.config.allowed_apps() {
         Some([]) => "all apps".to_string(),

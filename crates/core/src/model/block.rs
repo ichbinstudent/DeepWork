@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::custom_list::CustomList;
 use super::lock::{
     COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, ExitCooldownAction, HARDCORE_LIST, LockKind,
     UnlockScope, random_text,
@@ -128,15 +129,28 @@ impl Default for BlockConfig {
 
 impl BlockConfig {
     /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
-    /// those of every included filter list, minus non-hardcore
+    /// those of every included built-in filter list, minus non-hardcore
     /// [`BlockConfig::website_exceptions`] in [`WebsiteMode::Block`].
     pub fn effective_websites(&self) -> BTreeSet<String> {
+        self.effective_websites_with(&[])
+    }
+
+    /// Websites this block denies, resolving both built-in filter lists and
+    /// reusable [`CustomList`] entries.
+    pub fn effective_websites_with(&self, custom_lists: &[CustomList]) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = match self.website_mode {
             WebsiteMode::Block => self.websites.iter().cloned().collect(),
             WebsiteMode::Allow => BTreeSet::new(),
         };
         for l in self.effective_lists() {
             out.extend(l.websites.iter().map(|w| w.to_string()));
+        }
+        if !custom_lists.is_empty() {
+            for id in &self.lists {
+                if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
+                    out.extend(cl.websites.iter().cloned());
+                }
+            }
         }
         if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
             let bare_exceptions: HashSet<&str> = self
@@ -213,6 +227,10 @@ impl BlockConfig {
     }
 
     pub fn blocks_nothing(&self) -> bool {
+        self.blocks_nothing_with(&[])
+    }
+
+    pub fn blocks_nothing_with(&self, custom_lists: &[CustomList]) -> bool {
         if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
             return false;
         }
@@ -237,11 +255,20 @@ impl BlockConfig {
             if !self.websites.is_empty() {
                 return false;
             }
-            return !self
+            if self
                 .lists
                 .iter()
                 .filter_map(|id| crate::lists::get(id))
-                .any(|l| !l.websites.is_empty());
+                .any(|l| !l.websites.is_empty())
+            {
+                return false;
+            }
+            return !self.lists.iter().any(|id| {
+                custom_lists
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .is_some_and(|c| !c.websites.is_empty())
+            });
         }
         let excluded = |d: &str| {
             self.website_exceptions
@@ -253,6 +280,13 @@ impl BlockConfig {
         }
         for l in self.lists.iter().filter_map(|id| crate::lists::get(id)) {
             if l.websites.iter().any(|d| !excluded(d)) {
+                return false;
+            }
+        }
+        for id in &self.lists {
+            if let Some(cl) = custom_lists.iter().find(|c| c.id == *id)
+                && cl.websites.iter().any(|d| !excluded(d))
+            {
                 return false;
             }
         }

@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, LockKind, Settings, WEEK_MINUTES, schedule_minutes,
-    validate_config_at, validate_settings, weakening_reasons,
+    Block, CompiledSchedule, CustomList, LockKind, MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES,
+    custom_list_update_weakens_block, new_custom_list_id, schedule_minutes,
+    validate_config_with_lists_at, validate_custom_list, validate_settings, weakening_reasons_with,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
@@ -29,6 +30,7 @@ impl Daemon {
                     had_password: !b.password_hash.is_empty(),
                 })
                 .collect(),
+            custom_lists: self.p.custom_lists.clone(),
             settings: self.p.settings.clone(),
             stats: include_stats.then(|| self.p.stats.clone()),
         }
@@ -61,25 +63,110 @@ impl Daemon {
         let settings = validate_settings(bundle.settings).map_err(|e| e.0)?;
         self.check_settings_change(&settings, now)?;
 
+        let mut staged_custom_lists: Vec<CustomList> = match mode {
+            ImportMode::Merge => self.p.custom_lists.clone(),
+            ImportMode::Replace => Vec::new(),
+        };
         let mut staged_blocks: Vec<Block> = match mode {
             ImportMode::Merge => self.p.blocks.clone(),
             ImportMode::Replace => Vec::new(),
         };
         let mut report = ImportReport::default();
 
-        for entry in bundle.blocks {
-            self.stage_import_block(&mut staged_blocks, entry, mode, now, &mut report)?;
+        for list in bundle.custom_lists {
+            self.stage_import_custom_list(&mut staged_custom_lists, list, mode, now, &mut report)?;
         }
-        self.validate_staged_blocks(&staged_blocks, now)?;
+        for entry in bundle.blocks {
+            self.stage_import_block(
+                &mut staged_blocks,
+                &staged_custom_lists,
+                entry,
+                mode,
+                now,
+                &mut report,
+            )?;
+        }
+        self.validate_staged_blocks(&staged_blocks, &staged_custom_lists, now)?;
         let staged_stats = if import_stats {
             self.stage_import_stats(bundle.stats, mode, &mut report)?
         } else {
             None
         };
 
-        self.commit_import(staged_blocks, settings, staged_stats, mode, now);
+        self.commit_import(
+            staged_blocks,
+            staged_custom_lists,
+            settings,
+            staged_stats,
+            mode,
+            now,
+        );
         report.settings_applied = true;
         Ok(report)
+    }
+
+    fn stage_import_custom_list(
+        &self,
+        staged_lists: &mut Vec<CustomList>,
+        list: CustomList,
+        mode: ImportMode,
+        now: f64,
+        report: &mut ImportReport,
+    ) -> R<()> {
+        let mut validated = validate_custom_list(list).map_err(|e| e.0)?;
+        let match_idx = if mode == ImportMode::Merge {
+            (!validated.id.is_empty())
+                .then(|| staged_lists.iter().position(|l| l.id == validated.id))
+                .flatten()
+                .or_else(|| {
+                    staged_lists
+                        .iter()
+                        .position(|l| l.name.eq_ignore_ascii_case(&validated.name))
+                })
+        } else if !validated.id.is_empty() {
+            staged_lists.iter().position(|l| l.id == validated.id)
+        } else {
+            None
+        };
+
+        if let Some(idx) = match_idx {
+            validated.id = staged_lists[idx].id.clone();
+            if staged_lists[idx] == validated {
+                report.custom_lists_skipped += 1;
+                return Ok(());
+            }
+            let mut candidate = staged_lists.clone();
+            candidate[idx] = validated.clone();
+            for b in &self.p.blocks {
+                if b.config.lists.iter().any(|l| l == &validated.id)
+                    && b.settings_locked(now, &self.boot_id)
+                    && custom_list_update_weakens_block(&b.config, &self.p.custom_lists, &candidate)
+                {
+                    return Err(RequestError::new(
+                        ErrorCode::Locked,
+                        format!(
+                            "“{}” is locked, so you can't remove websites from “{}”.",
+                            b.config.name, staged_lists[idx].name
+                        ),
+                    ));
+                }
+            }
+            staged_lists[idx] = validated;
+            report.custom_lists_updated += 1;
+        } else {
+            if validated.id.is_empty() {
+                loop {
+                    let candidate = new_custom_list_id();
+                    if !staged_lists.iter().any(|l| l.id == candidate) {
+                        validated.id = candidate;
+                        break;
+                    }
+                }
+            }
+            staged_lists.push(validated);
+            report.custom_lists_added += 1;
+        }
+        Ok(())
     }
 
     fn validate_import_preconditions(
@@ -128,6 +215,7 @@ impl Daemon {
     fn stage_import_block(
         &self,
         staged_blocks: &mut Vec<Block>,
+        staged_custom_lists: &[CustomList],
         entry: ExportBlock,
         mode: ImportMode,
         now: f64,
@@ -171,7 +259,8 @@ impl Daemon {
             cfg.protect_until = 0.0;
         }
 
-        let new_cfg = validate_config_at(cfg, now).map_err(|e| e.0)?;
+        let new_cfg =
+            validate_config_with_lists_at(cfg, staged_custom_lists, now).map_err(|e| e.0)?;
         check_protection(&new_cfg, now)?;
 
         if let Some(idx) = match_idx {
@@ -195,7 +284,13 @@ impl Daemon {
             }
 
             if staged_blocks[idx].settings_locked(now, &self.boot_id) {
-                let reasons = weakening_reasons(&staged_blocks[idx].config, &new_cfg, false);
+                let reasons = weakening_reasons_with(
+                    &staged_blocks[idx].config,
+                    &new_cfg,
+                    &self.p.custom_lists,
+                    staged_custom_lists,
+                    false,
+                );
                 if !reasons.is_empty() {
                     return Err(locked_weakening_error(&staged_blocks[idx].config, &reasons));
                 }
@@ -233,7 +328,19 @@ impl Daemon {
         Ok(())
     }
 
-    fn validate_staged_blocks(&self, staged_blocks: &[Block], now: f64) -> R<()> {
+    fn validate_staged_blocks(
+        &self,
+        staged_blocks: &[Block],
+        staged_custom_lists: &[CustomList],
+        now: f64,
+    ) -> R<()> {
+        if staged_custom_lists.len() > MAX_CUSTOM_LISTS {
+            return Err(format!(
+                "There can be at most {MAX_CUSTOM_LISTS} custom lists (import would result in {})",
+                staged_custom_lists.len()
+            )
+            .into());
+        }
         if staged_blocks.len() > MAX_BLOCKS {
             return Err(format!(
                 "There can be at most {MAX_BLOCKS} blocks (import would result in {})",
@@ -242,13 +349,15 @@ impl Daemon {
             .into());
         }
 
-        let total_websites: usize = staged_blocks
+        let block_websites: usize = staged_blocks
             .iter()
             .map(|b| b.config.websites.len() + b.config.website_exceptions.len())
             .sum();
+        let list_websites: usize = staged_custom_lists.iter().map(|l| l.websites.len()).sum();
+        let total_websites = block_websites.saturating_add(list_websites);
         if total_websites > MAX_TOTAL_WEBSITES {
             return Err(format!(
-                "All blocks together can hold at most {MAX_TOTAL_WEBSITES} websites \
+                "All blocks and custom lists together can hold at most {MAX_TOTAL_WEBSITES} websites \
                  (import would bring the total to {total_websites})"
             )
             .into());
@@ -341,6 +450,7 @@ impl Daemon {
     fn commit_import(
         &mut self,
         staged_blocks: Vec<Block>,
+        staged_custom_lists: Vec<CustomList>,
         settings: Settings,
         staged_stats: Option<Stats>,
         mode: ImportMode,
@@ -348,6 +458,7 @@ impl Daemon {
     ) {
         // All validations succeeded — commit atomically.
         self.order_locked_sites(now);
+        self.p.custom_lists = staged_custom_lists;
         self.p.blocks = staged_blocks;
         self.p.settings = settings;
         if let Some(stats) = staged_stats {
@@ -361,7 +472,7 @@ impl Daemon {
                 (
                     b.id.clone(),
                     (
-                        b.config.effective_websites().len(),
+                        b.config.effective_websites_with(&self.p.custom_lists).len(),
                         b.config.effective_apps().len(),
                     ),
                 )

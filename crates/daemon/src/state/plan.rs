@@ -292,25 +292,29 @@ impl Daemon {
                 });
                 raw_allow_sets.push(allowed.iter().cloned().collect());
             }
-            visit_effective_websites_tagged(&b.config, |site, is_user_defined| {
-                if !all_denied.contains(site) {
-                    all_denied.insert(site.to_string());
-                }
-                if is_user_defined && !user_defined_rules.contains(site) {
-                    user_defined_rules.insert(site.to_string());
-                }
-                if is_bare_domain_rule(site) {
-                    if !plan.domains.contains(site) {
-                        plan.domains.insert(site.to_string());
+            visit_effective_websites_tagged(
+                &b.config,
+                &self.p.custom_lists,
+                |site, is_user_defined| {
+                    if !all_denied.contains(site) {
+                        all_denied.insert(site.to_string());
                     }
-                    match plan.domain_meta.get_mut(site) {
-                        Some(existing) => existing.merge(&meta),
-                        None => {
-                            plan.domain_meta.insert(site.to_string(), meta.clone());
+                    if is_user_defined && !user_defined_rules.contains(site) {
+                        user_defined_rules.insert(site.to_string());
+                    }
+                    if is_bare_domain_rule(site) {
+                        if !plan.domains.contains(site) {
+                            plan.domains.insert(site.to_string());
+                        }
+                        match plan.domain_meta.get_mut(site) {
+                            Some(existing) => existing.merge(&meta),
+                            None => {
+                                plan.domain_meta.insert(site.to_string(), meta.clone());
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
         }
         // Resolve active path/wildcard exceptions:
         // 1. Hardcore blocks' HARDCORE_LIST domains are immune to path exceptions.
@@ -328,7 +332,7 @@ impl Daemon {
                 if cfg.website_mode != WebsiteMode::Block {
                     continue;
                 }
-                let block_denies_ex = block_effective_denies_rule(cfg, &ex);
+                let block_denies_ex = block_effective_denies_rule(cfg, &self.p.custom_lists, &ex);
                 if !block_denies_ex {
                     continue;
                 }
@@ -400,7 +404,7 @@ impl Daemon {
             }
             if self.caps.https_filter {
                 let mut blocked = HashSet::new();
-                visit_effective_websites(&b.config, |site| {
+                visit_effective_websites_with(&b.config, &self.p.custom_lists, |site| {
                     if is_bare_domain_rule(site) {
                         blocked.insert(site.to_string());
                     }
@@ -534,14 +538,28 @@ impl Daemon {
 
 /// Iterate a block's effective denied websites without allocating an
 /// intermediate `BTreeSet<String>`.
-pub(super) fn visit_effective_websites(cfg: &BlockConfig, mut f: impl FnMut(&str)) {
-    visit_effective_websites_tagged(cfg, |site, _| f(site));
+#[cfg(test)]
+pub(super) fn visit_effective_websites(cfg: &BlockConfig, f: impl FnMut(&str)) {
+    visit_effective_websites_with(cfg, &[], f);
+}
+
+/// Iterate a block's effective denied websites, resolving custom lists.
+pub(super) fn visit_effective_websites_with(
+    cfg: &BlockConfig,
+    custom_lists: &[deepwork_core::model::CustomList],
+    mut f: impl FnMut(&str),
+) {
+    visit_effective_websites_tagged(cfg, custom_lists, |site, _| f(site));
 }
 
 /// Iterate a block's effective denied websites, tagging whether each entry came
 /// from the block's own user-defined `websites` list (`true`) vs a filter list
 /// (`false`).
-fn visit_effective_websites_tagged(cfg: &BlockConfig, mut f: impl FnMut(&str, bool)) {
+fn visit_effective_websites_tagged(
+    cfg: &BlockConfig,
+    custom_lists: &[deepwork_core::model::CustomList],
+    mut f: impl FnMut(&str, bool),
+) {
     let bare_exceptions: Option<HashSet<&str>> =
         (cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty()).then(|| {
             cfg.website_exceptions
@@ -591,12 +609,27 @@ fn visit_effective_websites_tagged(cfg: &BlockConfig, mut f: impl FnMut(&str, bo
             }
         }
     }
+    if !custom_lists.is_empty() {
+        for id in &cfg.lists {
+            if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
+                for w in &cl.websites {
+                    if !excluded(w.as_str()) {
+                        f(w.as_str(), false);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether `cfg`'s effective denied rules cover `target_rule`.
-fn block_effective_denies_rule(cfg: &BlockConfig, target_rule: &str) -> bool {
+fn block_effective_denies_rule(
+    cfg: &BlockConfig,
+    custom_lists: &[deepwork_core::model::CustomList],
+    target_rule: &str,
+) -> bool {
     let mut denied = false;
-    visit_effective_websites(cfg, |rule| {
+    visit_effective_websites_with(cfg, custom_lists, |rule| {
         if !denied && website_rule_covered_by(target_rule, rule) {
             denied = true;
         }
@@ -611,6 +644,7 @@ fn order_locked_sites_inner(
 ) {
     let Persisted {
         blocks,
+        custom_lists,
         lock_order,
         next_lock_order,
         ..
@@ -624,7 +658,7 @@ fn order_locked_sites_inner(
         }
         new_locked_user.clear();
         new_locked_list.clear();
-        visit_effective_websites_tagged(&b.config, |site, is_user| {
+        visit_effective_websites_tagged(&b.config, custom_lists, |site, is_user| {
             if !lock_order.contains_key(site) {
                 if is_user || is_path_or_wildcard_rule(site) {
                     new_locked_user.push(site.to_string());

@@ -231,6 +231,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: Some(BTreeMap::from([
             (
@@ -330,6 +331,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -352,6 +354,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: Settings {
             block_doh: false,
             https_filter: false,
@@ -387,6 +390,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -417,6 +421,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -472,6 +477,7 @@ fn import_downgrades_password_lock_and_warns() {
             },
             had_password: true,
         }],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -506,6 +512,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -547,6 +554,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings {
             block_doh: false,
             https_filter: true,
@@ -582,6 +590,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             })
             .collect(),
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -615,6 +624,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             })
             .collect(),
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -660,6 +670,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -692,6 +703,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
