@@ -1,6 +1,8 @@
 //! CLI subcommand handlers and cooldown/unlock helpers.
 
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use deepwork_core::client::{Client, ClientError};
 use deepwork_core::lists;
@@ -17,23 +19,114 @@ use crate::format::{
     UnlockPrompt, format_break_message, format_competitor_import_note, format_cooldown_pending,
     format_cooldown_requested, format_end_break_message, format_import_summary,
     format_schedule_message, format_start_message, format_unlock_success, unlock_prompt,
-    write_status,
+    write_event, write_status, write_status_json,
 };
 use crate::parse::{
-    DurationArg, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze,
+    DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze,
     confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start, find, parse_add,
-    parse_break, parse_cancel_scheduled, parse_clone, parse_export_args, parse_freeze_cmd,
-    parse_import_args, parse_pause_schedule, parse_start, read_bounded_bundle,
-    resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes, usage_exit,
+    parse_break, parse_cancel_scheduled, parse_clone, parse_events_args, parse_export_args,
+    parse_freeze_cmd, parse_import_args, parse_pause_schedule, parse_start, parse_status_args,
+    read_bounded_bundle, resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes,
+    usage_exit,
 };
 use crate::tty::{read_password_tty, read_random_tty};
 use crate::{CliExit, USAGE, locked_exit_code};
 
-pub(crate) fn cmd_status(client: &Client) -> Result<(), CliExit> {
+pub(crate) fn cmd_status(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let args = parse_status_args(rest).map_err(CliExit::fail)?;
+    if args.dismiss_recovery {
+        client.dismiss_state_recovery().map_err(CliExit::fail)?;
+        if !args.json {
+            println!("Dismissed state recovery warning.");
+        }
+    }
     let s = client.status().map_err(CliExit::fail)?;
     let t = now();
     let mut stdout = io::stdout().lock();
-    write_status(&s, t, &mut stdout).map_err(CliExit::fail)
+    if args.json {
+        write_status_json(&s, &mut stdout).map_err(CliExit::fail)
+    } else {
+        write_status(&s, t, &mut stdout).map_err(CliExit::fail)
+    }
+}
+
+pub(crate) fn cmd_events(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let args = parse_events_args(rest).map_err(CliExit::fail)?;
+    let mut stdout = io::stdout().lock();
+    run_events(client, args, &mut stdout, Duration::from_millis(500), None)
+}
+
+pub(crate) fn run_events(
+    client: &Client,
+    args: EventsArgs,
+    out: &mut impl Write,
+    poll_interval: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<(), CliExit> {
+    if !args.follow {
+        let events = client
+            .events(args.since.unwrap_or(0))
+            .map_err(CliExit::fail)?;
+        for ev in &events {
+            if let Err(e) = write_event(ev, args.json, out) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(CliExit::fail(e));
+            }
+        }
+        return Ok(());
+    }
+
+    let mut cursor: Option<u64> = args.since;
+
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+
+        match client.events(0) {
+            Ok(events) => {
+                let latest_seq = events.last().map(|e| e.seq).unwrap_or(0);
+                match cursor {
+                    None => {
+                        // Without --since, skip pre-existing events and start streaming from the tail.
+                        cursor = Some(latest_seq);
+                    }
+                    Some(prev_cursor) => {
+                        // `next_seq` is strictly monotonic within a daemon process, so a lower
+                        // tail sequence means the daemon restarted.
+                        let effective_since = if latest_seq < prev_cursor {
+                            0
+                        } else {
+                            prev_cursor
+                        };
+                        let mut next_cursor = effective_since;
+                        for ev in &events {
+                            if ev.seq <= effective_since {
+                                continue;
+                            }
+                            if let Err(e) = write_event(ev, args.json, out) {
+                                if e.kind() == io::ErrorKind::BrokenPipe {
+                                    return Ok(());
+                                }
+                                return Err(CliExit::fail(e));
+                            }
+                            next_cursor = ev.seq;
+                        }
+                        cursor = Some(next_cursor);
+                    }
+                }
+            }
+            Err(e) if e.is_connection_error() => {}
+            Err(e) => return Err(CliExit::fail(e)),
+        }
+
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
+        std::thread::sleep(poll_interval);
+    }
 }
 
 pub(crate) fn cmd_dismiss_recovery(client: &Client) -> Result<(), CliExit> {

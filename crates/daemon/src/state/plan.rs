@@ -14,11 +14,28 @@ use super::breaks::{MIN_BREAK_CHARGE, break_resume_time, effective_break_cooldow
 use super::{Daemon, Persisted, Plan, PlanAllowlist};
 
 enum Transition {
-    BlockStarted(String),
-    UsageLimitReached(String, Option<f64>),
-    BlockEnded(String),
-    BreakStarted(String, Option<f64>),
-    BreakEnded(String),
+    BlockStarted {
+        id: String,
+        name: String,
+    },
+    UsageLimitReached {
+        id: String,
+        name: String,
+        until: Option<f64>,
+    },
+    BlockEnded {
+        id: String,
+        name: String,
+    },
+    BreakStarted {
+        id: String,
+        name: String,
+        resume: Option<f64>,
+    },
+    BreakEnded {
+        id: String,
+        name: String,
+    },
 }
 
 struct PlanSnapshot {
@@ -148,10 +165,11 @@ impl Daemon {
                 if on_break {
                     snap.on_break_now.insert(b.id.clone());
                     if !was_active || !was_on_break {
-                        snap.transitions.push(Transition::BreakStarted(
-                            b.config.name.clone(),
-                            break_resume_time(b, now, window),
-                        ));
+                        snap.transitions.push(Transition::BreakStarted {
+                            id: b.id.clone(),
+                            name: b.config.name.clone(),
+                            resume: break_resume_time(b, now, window),
+                        });
                     }
                 } else {
                     snap.enforcing_now.insert(b.id.clone());
@@ -160,22 +178,29 @@ impl Daemon {
                             && !b.session_active(now)
                             && b.sched_window(now).is_none()
                         {
-                            snap.transitions.push(Transition::UsageLimitReached(
-                                b.config.name.clone(),
-                                window.map(|(_, end)| end),
-                            ));
+                            snap.transitions.push(Transition::UsageLimitReached {
+                                id: b.id.clone(),
+                                name: b.config.name.clone(),
+                                until: window.map(|(_, end)| end),
+                            });
                         } else {
-                            snap.transitions
-                                .push(Transition::BlockStarted(b.config.name.clone()));
+                            snap.transitions.push(Transition::BlockStarted {
+                                id: b.id.clone(),
+                                name: b.config.name.clone(),
+                            });
                         }
                     } else if was_on_break {
-                        snap.transitions
-                            .push(Transition::BreakEnded(b.config.name.clone()));
+                        snap.transitions.push(Transition::BreakEnded {
+                            id: b.id.clone(),
+                            name: b.config.name.clone(),
+                        });
                     }
                 }
             } else if was_active {
-                snap.transitions
-                    .push(Transition::BlockEnded(b.config.name.clone()));
+                snap.transitions.push(Transition::BlockEnded {
+                    id: b.id.clone(),
+                    name: b.config.name.clone(),
+                });
             }
         }
         snap
@@ -184,15 +209,17 @@ impl Daemon {
     fn emit_transitions(&mut self, now: f64, transitions: Vec<Transition>) {
         for t in transitions {
             match t {
-                Transition::BlockStarted(name) => {
-                    self.push_event(
+                Transition::BlockStarted { id, name } => {
+                    self.push_block_event(
                         now,
                         "block_started",
                         format!("{name} is on"),
                         "Time to focus.".into(),
+                        Some(id),
+                        Some(name),
                     );
                 }
-                Transition::UsageLimitReached(name, until) => {
+                Transition::UsageLimitReached { id, name, until } => {
                     let body = match until {
                         Some(end) => {
                             let at = format_time(end);
@@ -204,34 +231,47 @@ impl Daemon {
                         }
                         None => "Daily usage limit reached. Blocked until tomorrow.".into(),
                     };
-                    self.push_event(
+                    self.push_block_event(
                         now,
                         "usage_limit_reached",
                         format!("{name} daily limit reached"),
                         body,
+                        Some(id),
+                        Some(name),
                     );
                 }
-                Transition::BlockEnded(name) => {
-                    self.push_event(
+                Transition::BlockEnded { id, name } => {
+                    self.push_block_event(
                         now,
                         "block_ended",
                         format!("{name} is off"),
                         "Distractions are unblocked.".into(),
+                        Some(id),
+                        Some(name),
                     );
                 }
-                Transition::BreakStarted(name, resume) => {
+                Transition::BreakStarted { id, name, resume } => {
                     let body = match resume {
                         Some(until) => format!("Blocking resumes at {}.", format_time(until)),
                         None => "Blocking is paused for a break.".into(),
                     };
-                    self.push_event(now, "break_started", format!("{name} is on a break"), body);
+                    self.push_block_event(
+                        now,
+                        "break_started",
+                        format!("{name} is on a break"),
+                        body,
+                        Some(id),
+                        Some(name),
+                    );
                 }
-                Transition::BreakEnded(name) => {
-                    self.push_event(
+                Transition::BreakEnded { id, name } => {
+                    self.push_block_event(
                         now,
                         "break_ended",
                         format!("{name} resumed"),
                         "Break is over. Time to focus.".into(),
+                        Some(id),
+                        Some(name),
                     );
                 }
             }

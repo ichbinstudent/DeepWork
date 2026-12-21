@@ -18,6 +18,8 @@ fn event(seq: u64, kind: &str) -> Event {
         kind: kind.into(),
         title: "Title".into(),
         body: "Body".into(),
+        block_id: None,
+        block_name: None,
     }
 }
 

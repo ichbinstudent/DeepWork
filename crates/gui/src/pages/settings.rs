@@ -5,6 +5,7 @@ mod block_page;
 mod browser_protection;
 mod display;
 mod hardcore;
+mod hooks;
 mod notifications;
 mod save;
 mod sections;
@@ -25,6 +26,7 @@ use browser_protection::BrowserProtectionSection;
 #[cfg(test)]
 pub use display::LIMITS;
 use hardcore::HardcoreSection;
+use hooks::HooksSection;
 use notifications::NotificationsSection;
 pub use sections::limits_group;
 use website_blocking::WebsiteBlockingSection;
@@ -37,6 +39,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let browser_protection = BrowserProtectionSection::new();
     let block_page = BlockPageSection::new(ctx);
     let notifications = NotificationsSection::new(ctx);
+    let hooks = HooksSection::new(ctx);
     let activity = ActivitySection::new(ctx);
     let hardcore = HardcoreSection::new(website_blocking.focus_fallback());
 
@@ -44,6 +47,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(browser_protection.widget());
     content.append(block_page.widget());
     content.append(notifications.widget());
+    content.append(hooks.widget());
     content.append(activity.widget());
     content.append(hardcore.widget());
     content.append(&sections::backup_group(ctx));

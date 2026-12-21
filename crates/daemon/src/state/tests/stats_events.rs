@@ -297,3 +297,98 @@ fn record_site_blocks_includes_custom_message_in_notification_body() {
             .contains("\nShip the milestone before checking social!")
     );
 }
+
+#[test]
+fn transition_events_include_block_id_and_block_name() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Deep Work".into(),
+            lock: LockKind::Strict,
+            allowance_minutes: 30,
+            ..sites()
+        },
+        None,
+    );
+
+    // Start block -> block_started
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 20,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T + 1.0, 1.0, 1.0);
+
+    // Take manual break -> break_started
+    assert!(
+        d.handle(
+            Request::TakeBreak {
+                id: id.clone(),
+                minutes: 5,
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+    d.tick(T + 3.0, 1.0, 1.0);
+
+    // End break -> break_ended
+    assert!(d.handle(Request::EndBreak { id: id.clone() }, T + 4.0).ok);
+    d.tick(T + 5.0, 1.0, 1.0);
+
+    // Session expires -> block_ended
+    d.tick(T + 25.0 * 60.0, 1.0, 1.0);
+
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T + 25.0 * 60.0).data)
+            .unwrap();
+    let transitions: Vec<(&str, Option<&str>, Option<&str>)> = events
+        .iter()
+        .filter(|e| e.kind != "block_warning")
+        .map(|e| {
+            (
+                e.kind.as_str(),
+                e.block_id.as_deref(),
+                e.block_name.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        transitions,
+        vec![
+            ("block_started", Some(id.as_str()), Some("Deep Work")),
+            ("break_started", Some(id.as_str()), Some("Deep Work")),
+            ("break_ended", Some(id.as_str()), Some("Deep Work")),
+            ("block_ended", Some(id.as_str()), Some("Deep Work")),
+        ]
+    );
+
+    // Usage limit reached -> usage_limit_reached
+    let (mut d_usage, usage_id) = daemon_with(
+        BlockConfig {
+            name: "Social Quota".into(),
+            lock: LockKind::None,
+            usage_limit_enabled: true,
+            usage_limit_minutes: 1,
+            ..sites()
+        },
+        None,
+    );
+    // Exhaust daily quota directly on the block runtime state, then tick.
+    d_usage.p.blocks[0].rt.usage_used.insert(today_key(T), 60.0);
+    d_usage.tick(T + 1.0, 1.0, 1.0);
+
+    let usage_events: Vec<Event> =
+        serde_json::from_value(d_usage.handle(Request::Events { since: 0 }, T + 1.0).data).unwrap();
+    let reached = usage_events
+        .iter()
+        .find(|e| e.kind == "usage_limit_reached")
+        .expect("expected usage_limit_reached event");
+    assert_eq!(reached.block_id.as_deref(), Some(usage_id.as_str()));
+    assert_eq!(reached.block_name.as_deref(), Some("Social Quota"));
+}

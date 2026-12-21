@@ -551,12 +551,26 @@ impl Daemon {
     }
 
     pub fn push_event(&mut self, now: f64, kind: &str, title: String, body: String) {
+        self.push_block_event(now, kind, title, body, None, None);
+    }
+
+    pub(super) fn push_block_event(
+        &mut self,
+        now: f64,
+        kind: &str,
+        title: String,
+        body: String,
+        block_id: Option<String>,
+        block_name: Option<String>,
+    ) {
         self.events.push_back(Event {
             seq: self.next_seq,
             ts: now,
             kind: kind.into(),
             title,
             body,
+            block_id,
+            block_name,
         });
         self.next_seq += 1;
         while self.events.len() > MAX_EVENTS {

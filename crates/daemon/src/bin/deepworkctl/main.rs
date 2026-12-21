@@ -11,16 +11,18 @@ use deepwork_core::protocol::UnlockScope;
 
 use crate::commands::{
     cmd_add, cmd_break, cmd_cancel_scheduled, cmd_cancel_unlock, cmd_clone, cmd_delete,
-    cmd_dismiss_recovery, cmd_end_break, cmd_export, cmd_freeze, cmd_import, cmd_lists, cmd_locked,
-    cmd_pause_schedule, cmd_resume_schedule, cmd_skip_next, cmd_start, cmd_status, cmd_stop,
-    cmd_unlock, cmd_usage,
+    cmd_dismiss_recovery, cmd_end_break, cmd_events, cmd_export, cmd_freeze, cmd_import, cmd_lists,
+    cmd_locked, cmd_pause_schedule, cmd_resume_schedule, cmd_skip_next, cmd_start, cmd_status,
+    cmd_stop, cmd_unlock, cmd_usage,
 };
 use crate::custom_lists::cmd_list;
 
 pub(crate) const USAGE: &str = "usage: deepworkctl <command>
 
-  status [--dismiss-recovery]
-                         show blocks and what's running
+  status [--json] [--dismiss-recovery]
+                         show blocks and what's running (or machine-readable JSON)
+  events [--json] [--since <seq>] [--follow]
+                         print daemon lifecycle events (or stream NDJSON with --json --follow)
   dismiss-recovery       clear a startup state recovery warning
   start <block> <min> [--yes]
   start <block> --until <HH:MM|YYYY-MM-DDTHH:MM> [--yes]
@@ -139,11 +141,9 @@ fn main() {
 
 fn run(client: &Client, argv: &[&str]) -> Result<(), CliExit> {
     match argv {
-        ["status"] | [] => cmd_status(client),
-        ["status", "--dismiss-recovery"] => {
-            cmd_dismiss_recovery(client)?;
-            cmd_status(client)
-        }
+        [] => cmd_status(client, &[]),
+        ["status", rest @ ..] => cmd_status(client, rest),
+        ["events", rest @ ..] => cmd_events(client, rest),
         ["dismiss-recovery"] => cmd_dismiss_recovery(client),
         ["start", rest @ ..] => cmd_start(client, rest),
         ["cancel-scheduled", rest @ ..] => cmd_cancel_scheduled(client, rest),
