@@ -765,3 +765,145 @@ fn status_reports_skipped_non_admin_firefox_directory() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn policy_slices_inactive_mode_returns_empty_and_zero_truncations() {
+    let exceptions: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 10)
+        .map(|i| format!("ex{i:04}.example"))
+        .collect();
+
+    let chrome = PolicySlices::for_chromium(&[], None, &exceptions);
+    assert_eq!(
+        chrome,
+        PolicySlices {
+            domains: &[],
+            allowed: None,
+            exceptions: &[],
+            blocked_truncated: 0,
+            allowed_truncated: 0,
+        }
+    );
+
+    let firefox = PolicySlices::for_firefox(&[], None, &exceptions);
+    assert_eq!(
+        firefox,
+        PolicySlices {
+            domains: &[],
+            allowed: None,
+            exceptions: &[],
+            blocked_truncated: 0,
+            allowed_truncated: 0,
+        }
+    );
+}
+
+#[test]
+fn policy_slices_at_cap_and_over_cap_in_blocklist_mode() {
+    let at_cap_domains: Vec<String> = (0..CHROMIUM_MAX_ENTRIES)
+        .map(|i| format!("d{i:04}.example"))
+        .collect();
+    let at_cap_exceptions: Vec<String> = (0..CHROMIUM_MAX_ENTRIES)
+        .map(|i| format!("e{i:04}.example"))
+        .collect();
+
+    let chrome_at = PolicySlices::for_chromium(&at_cap_domains, None, &at_cap_exceptions);
+    assert_eq!(chrome_at.domains.len(), CHROMIUM_MAX_ENTRIES);
+    assert_eq!(chrome_at.allowed, None);
+    assert_eq!(chrome_at.exceptions.len(), CHROMIUM_MAX_ENTRIES);
+    assert_eq!(chrome_at.blocked_truncated, 0);
+    assert_eq!(chrome_at.allowed_truncated, 0);
+
+    let ff_at = PolicySlices::for_firefox(&at_cap_domains, None, &at_cap_exceptions);
+    assert_eq!(ff_at.domains.len(), FIREFOX_MAX_ENTRIES);
+    assert_eq!(ff_at.allowed, None);
+    assert_eq!(ff_at.exceptions.len(), FIREFOX_MAX_ENTRIES);
+    assert_eq!(ff_at.blocked_truncated, 0);
+    assert_eq!(ff_at.allowed_truncated, 0);
+
+    let over_domains: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 7)
+        .map(|i| format!("d{i:04}.example"))
+        .collect();
+    let over_exceptions: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 3)
+        .map(|i| format!("e{i:04}.example"))
+        .collect();
+
+    let chrome_over = PolicySlices::for_chromium(&over_domains, None, &over_exceptions);
+    assert_eq!(chrome_over.domains, &over_domains[..CHROMIUM_MAX_ENTRIES]);
+    assert_eq!(chrome_over.allowed, None);
+    assert_eq!(
+        chrome_over.exceptions,
+        &over_exceptions[..CHROMIUM_MAX_ENTRIES]
+    );
+    assert_eq!(chrome_over.blocked_truncated, 7);
+    assert_eq!(chrome_over.allowed_truncated, 3);
+
+    let ff_over = PolicySlices::for_firefox(&over_domains, None, &over_exceptions);
+    assert_eq!(ff_over.domains, &over_domains[..FIREFOX_MAX_ENTRIES]);
+    assert_eq!(ff_over.allowed, None);
+    assert_eq!(ff_over.exceptions, &over_exceptions[..FIREFOX_MAX_ENTRIES]);
+    assert_eq!(ff_over.blocked_truncated, 7);
+    assert_eq!(ff_over.allowed_truncated, 3);
+}
+
+#[test]
+fn policy_slices_allowlist_mode_caps_and_wildcard_reservation() {
+    let at_chromium_allow_cap: Vec<String> = (0..CHROMIUM_MAX_ENTRIES - 1)
+        .map(|i| format!("d{i:04}.example"))
+        .collect();
+    let allowed_at_cap: Vec<String> = (0..CHROMIUM_MAX_ENTRIES)
+        .map(|i| format!("a{i:04}.example"))
+        .collect();
+    let ignored_exceptions = vec!["ignored.example".to_string()];
+
+    // At cap in allowlist mode (999 blocked for Chromium due to "*" wildcard, 1000 allowed).
+    let chrome_at = PolicySlices::for_chromium(
+        &at_chromium_allow_cap,
+        Some(&allowed_at_cap),
+        &ignored_exceptions,
+    );
+    assert_eq!(chrome_at.domains, at_chromium_allow_cap.as_slice());
+    assert_eq!(chrome_at.allowed, Some(allowed_at_cap.as_slice()));
+    assert!(chrome_at.exceptions.is_empty());
+    assert_eq!(chrome_at.blocked_truncated, 0);
+    assert_eq!(chrome_at.allowed_truncated, 0);
+
+    // Over cap in allowlist mode.
+    let over_domains: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 4)
+        .map(|i| format!("d{i:04}.example"))
+        .collect();
+    let over_allowed: Vec<String> = (0..CHROMIUM_MAX_ENTRIES + 6)
+        .map(|i| format!("a{i:04}.example"))
+        .collect();
+
+    let chrome_over =
+        PolicySlices::for_chromium(&over_domains, Some(&over_allowed), &ignored_exceptions);
+    assert_eq!(
+        chrome_over.domains,
+        &over_domains[..CHROMIUM_MAX_ENTRIES - 1]
+    );
+    assert_eq!(
+        chrome_over.allowed,
+        Some(&over_allowed[..CHROMIUM_MAX_ENTRIES])
+    );
+    assert!(chrome_over.exceptions.is_empty());
+    assert_eq!(chrome_over.blocked_truncated, 5);
+    assert_eq!(chrome_over.allowed_truncated, 6);
+
+    // Firefox keeps all denied domains in its allowlist cache slice (for conflict
+    // filtering) while still reporting WebsiteFilter.Block truncation against FIREFOX_MAX_ENTRIES.
+    let ff_over =
+        PolicySlices::for_firefox(&over_domains, Some(&over_allowed), &ignored_exceptions);
+    assert_eq!(ff_over.domains, over_domains.as_slice());
+    assert_eq!(ff_over.allowed, Some(&over_allowed[..FIREFOX_MAX_ENTRIES]));
+    assert!(ff_over.exceptions.is_empty());
+    assert_eq!(ff_over.blocked_truncated, 4);
+    assert_eq!(ff_over.allowed_truncated, 6);
+
+    // Empty allowlist is still active mode (not inactive).
+    let chrome_empty_allow = PolicySlices::for_chromium(&[], Some(&[]), &ignored_exceptions);
+    assert!(chrome_empty_allow.domains.is_empty());
+    assert_eq!(chrome_empty_allow.allowed, Some(&[][..]));
+    assert!(chrome_empty_allow.exceptions.is_empty());
+    assert_eq!(chrome_empty_allow.blocked_truncated, 0);
+    assert_eq!(chrome_empty_allow.allowed_truncated, 0);
+}

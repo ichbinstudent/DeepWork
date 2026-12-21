@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use deepwork_core::model::{
@@ -354,6 +354,156 @@ struct PolicyCache {
     status: BrowserPolicyStatus,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PolicySlices<'a> {
+    domains: &'a [String],
+    allowed: Option<&'a [String]>,
+    exceptions: &'a [String],
+    blocked_truncated: usize,
+    allowed_truncated: usize,
+}
+
+impl<'a> PolicySlices<'a> {
+    fn for_chromium(
+        domains: &'a [String],
+        allowed: Option<&'a [String]>,
+        exceptions: &'a [String],
+    ) -> Self {
+        Self::capped(
+            domains,
+            allowed,
+            exceptions,
+            CHROMIUM_MAX_ENTRIES,
+            true,
+            false,
+        )
+    }
+
+    fn for_firefox(
+        domains: &'a [String],
+        allowed: Option<&'a [String]>,
+        exceptions: &'a [String],
+    ) -> Self {
+        Self::capped(
+            domains,
+            allowed,
+            exceptions,
+            FIREFOX_MAX_ENTRIES,
+            false,
+            true,
+        )
+    }
+
+    fn capped(
+        domains: &'a [String],
+        allowed: Option<&'a [String]>,
+        exceptions: &'a [String],
+        max_entries: usize,
+        reserve_allowlist_wildcard: bool,
+        keep_all_domains_in_allowlist: bool,
+    ) -> Self {
+        if domains.is_empty() && allowed.is_none() {
+            return Self {
+                domains: &[],
+                allowed: None,
+                exceptions: &[],
+                blocked_truncated: 0,
+                allowed_truncated: 0,
+            };
+        }
+        let domain_cap = if reserve_allowlist_wildcard && allowed.is_some() {
+            max_entries.saturating_sub(1)
+        } else {
+            max_entries
+        };
+        let top_domains = if keep_all_domains_in_allowlist && allowed.is_some() {
+            domains
+        } else {
+            &domains[..domains.len().min(domain_cap)]
+        };
+        let top_allowed = allowed.map(|a| &a[..a.len().min(max_entries)]);
+        let top_exceptions = if allowed.is_some() {
+            &[]
+        } else {
+            &exceptions[..exceptions.len().min(max_entries)]
+        };
+        let blocked_truncated = domains.len().saturating_sub(domain_cap);
+        let allowed_truncated = match allowed {
+            Some(a) => a.len().saturating_sub(max_entries),
+            None => exceptions.len().saturating_sub(max_entries),
+        };
+        Self {
+            domains: top_domains,
+            allowed: top_allowed,
+            exceptions: top_exceptions,
+            blocked_truncated,
+            allowed_truncated,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BackendOutcome {
+    browsers: Vec<BrowserEntry>,
+    errors: Vec<String>,
+    detected: bool,
+    firefox_skipped_non_admin: bool,
+    firefox_restart_required: bool,
+}
+
+fn build_status(
+    chromium_files: BackendOutcome,
+    chromium_store: BackendOutcome,
+    firefox: BackendOutcome,
+    chromium_slices: &PolicySlices<'_>,
+    firefox_slices: &PolicySlices<'_>,
+) -> BrowserPolicyStatus {
+    let chromium_detected = chromium_files.detected || chromium_store.detected;
+    let firefox_detected = firefox.detected;
+
+    let mut browsers = Vec::with_capacity(
+        chromium_files.browsers.len() + chromium_store.browsers.len() + firefox.browsers.len(),
+    );
+    browsers.extend(chromium_files.browsers);
+    browsers.extend(chromium_store.browsers);
+    browsers.extend(firefox.browsers);
+
+    let mut errors = Vec::with_capacity(
+        chromium_files.errors.len() + chromium_store.errors.len() + firefox.errors.len(),
+    );
+    errors.extend(chromium_files.errors);
+    errors.extend(chromium_store.errors);
+    errors.extend(firefox.errors);
+
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    BrowserPolicyStatus {
+        browsers,
+        firefox_skipped_non_admin: firefox.firefox_skipped_non_admin,
+        firefox_restart_required: firefox.firefox_restart_required,
+        chromium_blocked_truncated: if chromium_detected {
+            chromium_slices.blocked_truncated
+        } else {
+            0
+        },
+        chromium_allowed_truncated: if chromium_detected {
+            chromium_slices.allowed_truncated
+        } else {
+            0
+        },
+        firefox_blocked_truncated: if firefox_detected {
+            firefox_slices.blocked_truncated
+        } else {
+            0
+        },
+        firefox_allowed_truncated: if firefox_detected {
+            firefox_slices.allowed_truncated
+        } else {
+            0
+        },
+        error,
+    }
+}
+
 /// Writes policy files, under `root` in the sandbox.
 pub struct Policies {
     pub layout: Layout,
@@ -391,13 +541,13 @@ impl Policies {
         self.sandbox || markers.iter().any(|m| Path::new(m).exists())
     }
 
+    fn lock_cache(&self) -> MutexGuard<'_, PolicyCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Latest browser policy status captured during the most recent `apply` cycle.
     pub fn status(&self) -> BrowserPolicyStatus {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
-            .clone()
+        self.lock_cache().status.clone()
     }
 
     /// Apply website policies (`domains` blocked, optional `allowed` for
@@ -410,13 +560,40 @@ impl Policies {
         exceptions: &[String],
     ) -> std::io::Result<()> {
         let inactive = domains.is_empty() && allowed.is_none();
-        let mut errors = Vec::new();
-        let mut browsers = Vec::new();
-        let mut chromium_detected = false;
-        let mut firefox_detected = false;
-        let mut firefox_skipped_non_admin = false;
-        let mut firefox_restart_required = false;
+        let chromium_slices = PolicySlices::for_chromium(domains, allowed, exceptions);
+        let firefox_slices = PolicySlices::for_firefox(domains, allowed, exceptions);
 
+        let chromium_files =
+            self.reconcile_chromium_files(inactive, domains, allowed, exceptions, &chromium_slices);
+        let chromium_store = self.reconcile_chromium_store(inactive, domains, allowed, exceptions);
+        let firefox =
+            self.reconcile_firefox(inactive, domains, allowed, exceptions, &firefox_slices);
+        let status = build_status(
+            chromium_files,
+            chromium_store,
+            firefox,
+            &chromium_slices,
+            &firefox_slices,
+        );
+
+        let error = status.error.clone();
+        self.lock_cache().status = status;
+
+        match error {
+            None => Ok(()),
+            Some(msg) => Err(std::io::Error::other(msg)),
+        }
+    }
+
+    fn reconcile_chromium_files(
+        &self,
+        inactive: bool,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        slices: &PolicySlices<'_>,
+    ) -> BackendOutcome {
+        let mut outcome = BackendOutcome::default();
         if inactive {
             for flavor in self.layout.chromium {
                 let dir = self.path(flavor.dir);
@@ -426,12 +603,12 @@ impl Policies {
                 if file.exists()
                     && let Err(e) = fs::remove_file(&file)
                 {
-                    errors.push(format!("{}: {e}", file.display()));
+                    outcome.errors.push(format!("{}: {e}", file.display()));
                     failed = true;
                 }
                 if detected || failed {
-                    chromium_detected = true;
-                    browsers.push(BrowserEntry {
+                    outcome.detected = true;
+                    outcome.browsers.push(BrowserEntry {
                         name: flavor.name.to_string(),
                         state: if failed {
                             BrowserEnforcementState::Error
@@ -441,177 +618,128 @@ impl Policies {
                     });
                 }
             }
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .chromium = None;
+            self.lock_cache().chromium = None;
         } else if !self.layout.chromium.is_empty() {
-            self.apply_chromium(
-                domains,
-                allowed,
-                exceptions,
-                &mut browsers,
-                &mut chromium_detected,
-                &mut errors,
-            );
+            self.apply_chromium(domains, allowed, exceptions, slices, &mut outcome);
+        }
+        outcome
+    }
+
+    fn reconcile_chromium_store(
+        &self,
+        inactive: bool,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+    ) -> BackendOutcome {
+        let mut outcome = BackendOutcome::default();
+        let Some(store) = &self.layout.chromium_store else {
+            return outcome;
+        };
+        outcome.detected = true;
+        let names = store.browser_names();
+        let store_err = store.apply(domains, allowed, exceptions).err();
+        if let Some(e) = &store_err {
+            outcome.errors.push(format!("chromium policy store: {e}"));
+        }
+        for name in names {
+            let state = if store_err.is_some() {
+                BrowserEnforcementState::Error
+            } else if inactive {
+                BrowserEnforcementState::Idle
+            } else {
+                BrowserEnforcementState::Enforcing
+            };
+            outcome.browsers.push(BrowserEntry { name, state });
+        }
+        outcome
+    }
+
+    fn reconcile_firefox(
+        &self,
+        inactive: bool,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        slices: &PolicySlices<'_>,
+    ) -> BackendOutcome {
+        let mut outcome = BackendOutcome::default();
+        let Some((policy, markers)) = self.layout.firefox else {
+            return outcome;
+        };
+        let file = self.path(policy);
+        let dir = file.parent().unwrap_or(Path::new("/"));
+        let detected = self.installed(markers) || file.exists();
+        if inactive {
+            let restore_res = self.restore_firefox(policy);
+            if let Err(e) = &restore_res {
+                outcome.errors.push(format!("firefox: {e}"));
+            }
+            if detected || restore_res.is_err() {
+                outcome.detected = true;
+                let non_admin = !self.sandbox && !crate::admin_only(dir);
+                if non_admin {
+                    outcome.firefox_skipped_non_admin = true;
+                }
+                let state = if restore_res.is_err() {
+                    BrowserEnforcementState::Error
+                } else if non_admin {
+                    BrowserEnforcementState::SkippedNonAdmin
+                } else {
+                    BrowserEnforcementState::Idle
+                };
+                outcome.browsers.push(BrowserEntry {
+                    name: "Firefox".to_string(),
+                    state,
+                });
+            }
+            return outcome;
+        }
+        if !detected {
+            return outcome;
         }
 
-        if let Some(store) = &self.layout.chromium_store {
-            chromium_detected = true;
-            let names = store.browser_names();
-            let store_err = store.apply(domains, allowed, exceptions).err();
-            if let Some(e) = &store_err {
-                errors.push(format!("chromium policy store: {e}"));
-            }
-            for name in names {
-                let state = if store_err.is_some() {
-                    BrowserEnforcementState::Error
-                } else if inactive {
-                    BrowserEnforcementState::Idle
+        outcome.detected = true;
+        // Firefox can be installed where users may write (e.g. an app bundle
+        // a user copied). The service doesn't write there: a link could send
+        // the file anywhere.
+        if !self.sandbox && !crate::admin_only(dir) {
+            eprintln!(
+                "deepwork: not writing Firefox's policies: {} can be changed by \
+                 non-administrators",
+                dir.display()
+            );
+            outcome.firefox_skipped_non_admin = true;
+            self.lock_cache().firefox.restart_required = false;
+            outcome.browsers.push(BrowserEntry {
+                name: "Firefox".to_string(),
+                state: BrowserEnforcementState::SkippedNonAdmin,
+            });
+            return outcome;
+        }
+
+        match self.apply_firefox(policy, domains, allowed, exceptions, slices) {
+            Ok(restart_required) => {
+                outcome.firefox_restart_required = restart_required;
+                let state = if restart_required {
+                    BrowserEnforcementState::RestartRequired
                 } else {
                     BrowserEnforcementState::Enforcing
                 };
-                browsers.push(BrowserEntry { name, state });
+                outcome.browsers.push(BrowserEntry {
+                    name: "Firefox".to_string(),
+                    state,
+                });
+            }
+            Err(e) => {
+                outcome.errors.push(format!("firefox: {e}"));
+                outcome.browsers.push(BrowserEntry {
+                    name: "Firefox".to_string(),
+                    state: BrowserEnforcementState::Error,
+                });
             }
         }
-
-        if let Some((policy, markers)) = self.layout.firefox {
-            let file = self.path(policy);
-            let dir = file.parent().unwrap_or(Path::new("/"));
-            let detected = self.installed(markers) || file.exists();
-            if inactive {
-                let restore_res = self.restore_firefox(policy);
-                if let Err(e) = &restore_res {
-                    errors.push(format!("firefox: {e}"));
-                }
-                if detected || restore_res.is_err() {
-                    firefox_detected = true;
-                    let non_admin = !self.sandbox && !crate::admin_only(dir);
-                    if non_admin {
-                        firefox_skipped_non_admin = true;
-                    }
-                    let state = if restore_res.is_err() {
-                        BrowserEnforcementState::Error
-                    } else if non_admin {
-                        BrowserEnforcementState::SkippedNonAdmin
-                    } else {
-                        BrowserEnforcementState::Idle
-                    };
-                    browsers.push(BrowserEntry {
-                        name: "Firefox".to_string(),
-                        state,
-                    });
-                }
-            } else if detected {
-                firefox_detected = true;
-                // Firefox can be installed where users may write (e.g. an app bundle
-                // a user copied). The service doesn't write there: a link could send
-                // the file anywhere.
-                if !self.sandbox && !crate::admin_only(dir) {
-                    eprintln!(
-                        "deepwork: not writing Firefox's policies: {} can be changed by \
-                         non-administrators",
-                        dir.display()
-                    );
-                    firefox_skipped_non_admin = true;
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .firefox
-                        .restart_required = false;
-                    browsers.push(BrowserEntry {
-                        name: "Firefox".to_string(),
-                        state: BrowserEnforcementState::SkippedNonAdmin,
-                    });
-                } else {
-                    match self.apply_firefox(policy, domains, allowed, exceptions) {
-                        Ok(restart_required) => {
-                            firefox_restart_required = restart_required;
-                            let state = if restart_required {
-                                BrowserEnforcementState::RestartRequired
-                            } else {
-                                BrowserEnforcementState::Enforcing
-                            };
-                            browsers.push(BrowserEntry {
-                                name: "Firefox".to_string(),
-                                state,
-                            });
-                        }
-                        Err(e) => {
-                            errors.push(format!("firefox: {e}"));
-                            browsers.push(BrowserEntry {
-                                name: "Firefox".to_string(),
-                                state: BrowserEnforcementState::Error,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        let (
-            chromium_blocked_truncated,
-            chromium_allowed_truncated,
-            firefox_blocked_truncated,
-            firefox_allowed_truncated,
-        ) = if inactive {
-            (0, 0, 0, 0)
-        } else {
-            let chromium_block_cap = if allowed.is_some() {
-                CHROMIUM_MAX_ENTRIES.saturating_sub(1)
-            } else {
-                CHROMIUM_MAX_ENTRIES
-            };
-            let cb = if chromium_detected {
-                domains.len().saturating_sub(chromium_block_cap)
-            } else {
-                0
-            };
-            let ca = if chromium_detected {
-                match allowed {
-                    Some(a) => a.len().saturating_sub(CHROMIUM_MAX_ENTRIES),
-                    None => exceptions.len().saturating_sub(CHROMIUM_MAX_ENTRIES),
-                }
-            } else {
-                0
-            };
-            let fb = if firefox_detected {
-                domains.len().saturating_sub(FIREFOX_MAX_ENTRIES)
-            } else {
-                0
-            };
-            let fa = if firefox_detected {
-                match allowed {
-                    Some(a) => a.len().saturating_sub(FIREFOX_MAX_ENTRIES),
-                    None => exceptions.len().saturating_sub(FIREFOX_MAX_ENTRIES),
-                }
-            } else {
-                0
-            };
-            (cb, ca, fb, fa)
-        };
-
-        let error = if errors.is_empty() {
-            None
-        } else {
-            Some(errors.join("; "))
-        };
-        let status = BrowserPolicyStatus {
-            browsers,
-            firefox_skipped_non_admin,
-            firefox_restart_required,
-            chromium_blocked_truncated,
-            chromium_allowed_truncated,
-            firefox_blocked_truncated,
-            firefox_allowed_truncated,
-            error: error.clone(),
-        };
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).status = status;
-
-        match error {
-            None => Ok(()),
-            Some(msg) => Err(std::io::Error::other(msg)),
-        }
+        outcome
     }
 
     fn apply_chromium(
@@ -619,27 +747,14 @@ impl Policies {
         domains: &[String],
         allowed: Option<&[String]>,
         exceptions: &[String],
-        browsers: &mut Vec<BrowserEntry>,
-        chromium_detected: &mut bool,
-        errors: &mut Vec<String>,
+        slices: &PolicySlices<'_>,
+        outcome: &mut BackendOutcome,
     ) {
-        let domain_cap = if allowed.is_some() {
-            CHROMIUM_MAX_ENTRIES.saturating_sub(1)
-        } else {
-            CHROMIUM_MAX_ENTRIES
-        };
-        let top = &domains[..domains.len().min(domain_cap)];
-        let top_allowed = allowed.map(|a| &a[..a.len().min(CHROMIUM_MAX_ENTRIES)]);
-        let top_exceptions = if allowed.is_some() {
-            &[]
-        } else {
-            &exceptions[..exceptions.len().min(CHROMIUM_MAX_ENTRIES)]
-        };
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_cache();
         let same_top = guard.chromium.as_ref().is_some_and(|c| {
-            c.top_domains.as_slice() == top
-                && c.top_allowed.as_deref() == top_allowed
-                && c.top_exceptions.as_slice() == top_exceptions
+            c.top_domains.as_slice() == slices.domains
+                && c.top_allowed.as_deref() == slices.allowed
+                && c.top_exceptions.as_slice() == slices.exceptions
         });
 
         if !same_top {
@@ -648,12 +763,14 @@ impl Policies {
             )) {
                 Ok(s) => s.into_bytes(),
                 Err(e) => {
-                    errors.push(format!("chromium policy serialize: {e}"));
+                    outcome
+                        .errors
+                        .push(format!("chromium policy serialize: {e}"));
                     for flavor in self.layout.chromium {
                         let dir = self.path(flavor.dir);
                         if self.installed(flavor.markers) || dir.exists() {
-                            *chromium_detected = true;
-                            browsers.push(BrowserEntry {
+                            outcome.detected = true;
+                            outcome.browsers.push(BrowserEntry {
                                 name: flavor.name.to_string(),
                                 state: BrowserEnforcementState::Error,
                             });
@@ -663,9 +780,9 @@ impl Policies {
                 }
             };
             guard.chromium = Some(ChromiumCache {
-                top_domains: top.to_vec(),
-                top_allowed: top_allowed.map(<[String]>::to_vec),
-                top_exceptions: top_exceptions.to_vec(),
+                top_domains: slices.domains.to_vec(),
+                top_allowed: slices.allowed.map(<[String]>::to_vec),
+                top_exceptions: slices.exceptions.to_vec(),
                 serialized,
                 flavor_stamps: HashMap::new(),
             });
@@ -678,12 +795,12 @@ impl Policies {
             if !self.installed(flavor.markers) && !dir.exists() {
                 continue;
             }
-            *chromium_detected = true;
+            outcome.detected = true;
             if !is_untrusted_symlink(&file) {
                 if let Some(cached) = cache.flavor_stamps.get(&file)
                     && file_stamp(&file).as_ref() == Some(cached)
                 {
-                    browsers.push(BrowserEntry {
+                    outcome.browsers.push(BrowserEntry {
                         name: flavor.name.to_string(),
                         state: BrowserEnforcementState::Enforcing,
                     });
@@ -693,7 +810,7 @@ impl Policies {
                     if let Some(stamp) = file_stamp(&file) {
                         cache.flavor_stamps.insert(file, stamp);
                     }
-                    browsers.push(BrowserEntry {
+                    outcome.browsers.push(BrowserEntry {
                         name: flavor.name.to_string(),
                         state: BrowserEnforcementState::Enforcing,
                     });
@@ -709,15 +826,15 @@ impl Policies {
                     } else {
                         cache.flavor_stamps.remove(&file);
                     }
-                    browsers.push(BrowserEntry {
+                    outcome.browsers.push(BrowserEntry {
                         name: flavor.name.to_string(),
                         state: BrowserEnforcementState::Enforcing,
                     });
                 }
                 Err(e) => {
                     cache.flavor_stamps.remove(&file);
-                    errors.push(format!("{}: {e}", file.display()));
-                    browsers.push(BrowserEntry {
+                    outcome.errors.push(format!("{}: {e}", file.display()));
+                    outcome.browsers.push(BrowserEntry {
                         name: flavor.name.to_string(),
                         state: BrowserEnforcementState::Error,
                     });
@@ -736,27 +853,17 @@ impl Policies {
         domains: &[String],
         allowed: Option<&[String]>,
         exceptions: &[String],
+        slices: &PolicySlices<'_>,
     ) -> std::io::Result<bool> {
         let file = self.path(policy);
         let dir = file.parent().unwrap_or(Path::new("/"));
         let backup = self.firefox_backup();
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_cache();
         let ff = &mut guard.firefox;
 
-        let top = if allowed.is_some() {
-            domains
-        } else {
-            &domains[..domains.len().min(FIREFOX_MAX_ENTRIES)]
-        };
-        let top_allowed = allowed.map(|a| &a[..a.len().min(FIREFOX_MAX_ENTRIES)]);
-        let top_exceptions = if allowed.is_some() {
-            &[]
-        } else {
-            &exceptions[..exceptions.len().min(FIREFOX_MAX_ENTRIES)]
-        };
-        if ff.last_domains.as_deref() == Some(top)
-            && ff.last_allowed.as_ref().map(|o| o.as_deref()) == Some(top_allowed)
-            && ff.last_exceptions.as_deref() == Some(top_exceptions)
+        if ff.last_domains.as_deref() == Some(slices.domains)
+            && ff.last_allowed.as_ref().map(|o| o.as_deref()) == Some(slices.allowed)
+            && ff.last_exceptions.as_deref() == Some(slices.exceptions)
             && ff.last_policy_path.as_deref() == Some(file.as_path())
             && !is_untrusted_symlink(&file)
             && let Some(policy_stamp) = file_stamp(&file)
@@ -801,9 +908,9 @@ impl Policies {
             crate::write_atomic(&file, serde_json::to_string_pretty(&new)?.as_bytes(), 0o644)?;
             ff.restart_required = true;
         }
-        ff.last_domains = Some(top.to_vec());
-        ff.last_allowed = Some(top_allowed.map(<[String]>::to_vec));
-        ff.last_exceptions = Some(top_exceptions.to_vec());
+        ff.last_domains = Some(slices.domains.to_vec());
+        ff.last_allowed = Some(slices.allowed.map(<[String]>::to_vec));
+        ff.last_exceptions = Some(slices.exceptions.to_vec());
         ff.last_policy_path = Some(file.clone());
         ff.last_policy_stamp = file_stamp(&file);
         Ok(ff.restart_required)
@@ -814,7 +921,7 @@ impl Policies {
     /// blocked. What others changed in the meantime stays.
     fn restore_firefox(&self, policy: &str) -> std::io::Result<()> {
         let backup = self.firefox_backup();
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_cache();
         let ff = &mut guard.firefox;
         ff.last_domains = None;
         ff.last_allowed = None;
@@ -871,7 +978,7 @@ impl Policies {
             let _ = fs::remove_file(self.path(flavor.dir).join(POLICY_FILE));
         }
         {
-            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.lock_cache();
             guard.chromium = None;
             guard.firefox.restart_required = false;
             guard.status = BrowserPolicyStatus::default();
