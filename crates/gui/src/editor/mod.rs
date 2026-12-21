@@ -31,7 +31,7 @@ use blocking_rules::{
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
-use general::{BlockPageWidgets, build_block_page_group, build_general_group};
+use general::{build_block_page_group, build_general_group};
 use lock::build_lock_group;
 pub(crate) use lock::needs_hardcore_confirm;
 use save::{build_actions_group, build_editor_page};
