@@ -45,11 +45,12 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
   freeze [--yes] --until <HH:MM|YYYY-MM-DDTHH:MM>
                          lock the whole computer for <min> minutes or until a local time
   freeze show            show the recurring freeze schedule and next freeze time
-  freeze enable|disable  enable or disable the recurring freeze schedule
-  freeze set [--enable] <days>:<HH:MM>-<HH:MM>...
+  freeze enable          enable the recurring freeze schedule
+  freeze disable [--yes] disable the recurring freeze schedule
+  freeze set [--enable] [--yes] <days>:<HH:MM>-<HH:MM>...
                          set recurring freeze windows (e.g. mon-fri:23:00-07:00)
-  freeze clear           clear and disable the recurring freeze schedule
-  freeze skip            skip the next upcoming scheduled freeze window
+  freeze clear [--yes]   clear and disable the recurring freeze schedule
+  freeze skip [--yes]    skip the next upcoming scheduled freeze window
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show the built-in filter lists
   add <name> [--lock none|random|cooldown|strict] [--cooldown <min>] <site|list:ID|app:NAME|only:RULE>...

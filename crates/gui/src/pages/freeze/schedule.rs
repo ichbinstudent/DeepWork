@@ -1,19 +1,21 @@
 //! Recurring weekly freeze schedule UI, draft sync, and save/skip handlers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::model::Settings;
-use deepwork_core::protocol::Status;
+use deepwork_core::protocol::{ErrorCode, Status};
 
 use crate::util::{AsyncFocusGuard, FormError, log_and_format_client_error};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
 use super::state::{
-    RemoteSync, SaveStart, ScheduleDraftState, next_freeze_display, schedule_presets,
+    RemoteSync, SaveStart, ScheduleDraftState, WeakeningPromptCopy, freeze_cooldown_display,
+    next_freeze_display, schedule_presets, weakening_confirmation_copy,
 };
 
 #[derive(Clone)]
@@ -24,6 +26,10 @@ pub(super) struct ScheduleSection {
     next_row: adw::ActionRow,
     skip_btn: gtk::Button,
     grid: ScheduleGrid,
+    cooldown_box: gtk::Box,
+    cooldown_label: gtk::Label,
+    cooldown_until: Rc<Cell<f64>>,
+    cooldown_timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
     sched_error: FormError,
     save_btn: gtk::Button,
     reset_btn: gtk::Button,
@@ -72,6 +78,29 @@ impl ScheduleSection {
             .align(0.5)
             .build();
 
+        let cooldown_icon = gtk::Image::builder()
+            .icon_name("alarm-symbolic")
+            .valign(gtk::Align::Start)
+            .margin_top(2)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        let cooldown_label = gtk::Label::builder()
+            .wrap(true)
+            .xalign(0.0)
+            .hexpand(true)
+            .max_width_chars(48)
+            .css_classes(["caption"])
+            .build();
+        let cooldown_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_top(8)
+            .visible(false)
+            .css_classes(["form-status"])
+            .build();
+        cooldown_box.append(&cooldown_icon);
+        cooldown_box.append(&cooldown_label);
+
         let sched_error = FormError::unbound();
 
         let save_btn = gtk::Button::builder()
@@ -100,6 +129,10 @@ impl ScheduleSection {
             next_row,
             skip_btn,
             grid,
+            cooldown_box: cooldown_box.clone(),
+            cooldown_label,
+            cooldown_until: Rc::new(Cell::new(0.0)),
+            cooldown_timer: Rc::new(RefCell::new(None)),
             sched_error: sched_error.clone(),
             save_btn,
             reset_btn,
@@ -116,6 +149,7 @@ impl ScheduleSection {
         }
         grid_card.append(&preset_row);
         root.add(&grid_card);
+        root.add(&cooldown_box);
         root.add(sched_error.widget());
         root.add(&action_bar);
 
@@ -163,6 +197,84 @@ impl ScheduleSection {
         } else {
             self.next_row.set_visible(false);
         }
+
+        self.set_cooldown_until(status.freeze_exit_cooldown_until, now);
+    }
+
+    fn set_cooldown_until(&self, until: f64, now: f64) {
+        self.cooldown_until.set(until);
+        self.refresh_cooldown_ui(now);
+    }
+
+    fn refresh_cooldown_ui(&self, now: f64) {
+        let until = self.cooldown_until.get();
+        if let Some(display) = freeze_cooldown_display(until, now) {
+            self.cooldown_label.set_label(&display.message);
+            self.cooldown_box.set_visible(true);
+            self.ensure_cooldown_timer();
+        } else {
+            self.cooldown_until.set(0.0);
+            self.cooldown_box.set_visible(false);
+            if let Some(id) = self.cooldown_timer.borrow_mut().take() {
+                id.remove();
+            }
+        }
+    }
+
+    fn ensure_cooldown_timer(&self) {
+        if self.cooldown_timer.borrow().is_some() {
+            return;
+        }
+        let weak_box = self.cooldown_box.downgrade();
+        let weak_label = self.cooldown_label.downgrade();
+        let cooldown_until = self.cooldown_until.clone();
+        let cooldown_timer = self.cooldown_timer.clone();
+        let id = gtk::glib::timeout_add_local(Duration::from_secs(1), move || {
+            let (Some(cbox), Some(label)) = (weak_box.upgrade(), weak_label.upgrade()) else {
+                cooldown_timer.borrow_mut().take();
+                return gtk::glib::ControlFlow::Break;
+            };
+            let until = cooldown_until.get();
+            if let Some(display) = freeze_cooldown_display(until, deepwork_core::now()) {
+                label.set_label(&display.message);
+                cbox.set_visible(true);
+                gtk::glib::ControlFlow::Continue
+            } else {
+                cooldown_until.set(0.0);
+                cbox.set_visible(false);
+                cooldown_timer.borrow_mut().take();
+                gtk::glib::ControlFlow::Break
+            }
+        });
+        *self.cooldown_timer.borrow_mut() = Some(id);
+    }
+
+    fn show_cooldown_or_error(&self, ctx: &Rc<Ctx>, err: &ClientError) {
+        if matches!(
+            err,
+            ClientError::Refused {
+                code: Some(ErrorCode::Cooldown),
+                ..
+            }
+        ) {
+            let until = ctx
+                .store
+                .status()
+                .map_or(0.0, |s| s.freeze_exit_cooldown_until);
+            let now = deepwork_core::now();
+            if until > 0.0 {
+                self.sched_error.clear();
+                self.set_cooldown_until(until, now);
+                return;
+            }
+            if let ClientError::Refused { message, .. } = err {
+                self.sched_error.clear();
+                self.cooldown_label.set_label(message);
+                self.cooldown_box.set_visible(true);
+                return;
+            }
+        }
+        self.sched_error.set(&log_and_format_client_error(err));
     }
 
     fn refresh_draft_ui(&self) {
@@ -213,7 +325,7 @@ impl ScheduleSection {
     }
 
     fn on_save_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
-        let (validated, enabled) = match self.state.borrow_mut().begin_save() {
+        let (validated, enabled) = match self.state.borrow().validate_draft() {
             SaveStart::AlreadySaving => return,
             SaveStart::Invalid(msg) => {
                 self.sched_error.set(&msg);
@@ -231,9 +343,52 @@ impl ScheduleSection {
         let settings = Settings {
             freeze_schedule: validated,
             freeze_schedule_enabled: enabled,
-            ..current
+            ..current.clone()
         };
         let focus_guard = AsyncFocusGuard::capture(btn);
+
+        if let Some(prompt) = weakening_confirmation_copy(&current, &settings) {
+            self.present_weakening_confirm_dialog(ctx, settings, prompt, focus_guard);
+        } else {
+            self.commit_save(ctx, settings, focus_guard);
+        }
+    }
+
+    fn present_weakening_confirm_dialog(
+        &self,
+        ctx: &Rc<Ctx>,
+        settings: Settings,
+        prompt: WeakeningPromptCopy,
+        focus_guard: AsyncFocusGuard,
+    ) {
+        let d = adw::AlertDialog::new(Some(prompt.heading), Some(prompt.body));
+        d.add_response("cancel", "Keep Schedule");
+        d.add_response("confirm", prompt.confirm_label);
+        d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+
+        let (ctx2, section) = (ctx.clone(), self.clone());
+        d.connect_response(None, move |_, resp| {
+            if resp == "confirm" {
+                section.commit_save(&ctx2, settings.clone(), focus_guard.clone());
+            } else {
+                focus_guard.restore();
+            }
+        });
+        d.present(Some(&ctx.window));
+    }
+
+    fn commit_save(&self, ctx: &Rc<Ctx>, settings: Settings, focus_guard: AsyncFocusGuard) {
+        match self.state.borrow_mut().begin_save() {
+            SaveStart::Started { .. } => {}
+            SaveStart::AlreadySaving => return,
+            SaveStart::Invalid(msg) => {
+                self.sched_error.set(&msg);
+                focus_guard.restore();
+                return;
+            }
+        }
         self.refresh_draft_ui();
 
         let (ctx2, section) = (ctx.clone(), self.clone());
@@ -266,7 +421,7 @@ impl ScheduleSection {
             }
             Err(e) => {
                 self.state.borrow_mut().finish_save(None);
-                self.sched_error.set(&log_and_format_client_error(&e));
+                self.show_cooldown_or_error(ctx, &e);
             }
         }
         self.refresh_draft_ui();
@@ -276,18 +431,45 @@ impl ScheduleSection {
     fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
         let focus_guard = AsyncFocusGuard::capture(btn);
         self.sched_error.clear();
-        btn.set_sensitive(false);
-        let (btn, sched_error) = (btn.clone(), self.sched_error.clone());
-        ctx.store.run_and_refresh(
-            move |c| c.skip_next_freeze().map(|_| ()),
-            move |res| {
-                btn.set_sensitive(true);
-                if let Err(e) = res {
-                    sched_error.set(&log_and_format_client_error(&e));
-                }
-                focus_guard.restore();
-            },
+
+        let d = adw::AlertDialog::new(
+            Some("Skip the next scheduled freeze?"),
+            Some(
+                "Your computer won't lock during the next scheduled freeze window. Later windows \
+                 will still run.",
+            ),
         );
+        d.add_response("cancel", "Keep Schedule");
+        d.add_response("skip", "Skip Next Freeze");
+        d.set_response_appearance("skip", adw::ResponseAppearance::Destructive);
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+
+        let (ctx2, section, btn) = (ctx.clone(), self.clone(), btn.clone());
+        d.connect_response(None, move |_, resp| {
+            if resp != "skip" {
+                focus_guard.restore();
+                return;
+            }
+            btn.set_sensitive(false);
+            let (btn2, section2, ctx3, focus_guard) = (
+                btn.clone(),
+                section.clone(),
+                ctx2.clone(),
+                focus_guard.clone(),
+            );
+            ctx2.store.run_and_refresh(
+                move |c| c.skip_next_freeze().map(|_| ()),
+                move |res| {
+                    btn2.set_sensitive(true);
+                    if let Err(e) = res {
+                        section2.show_cooldown_or_error(&ctx3, &e);
+                    }
+                    focus_guard.restore();
+                },
+            );
+        });
+        d.present(Some(&ctx.window));
     }
 
     fn connect_signals(&self, ctx: &Rc<Ctx>) {

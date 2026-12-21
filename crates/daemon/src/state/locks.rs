@@ -82,7 +82,15 @@ impl Daemon {
 
     pub(super) fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
         self.check_not_frozen(now)?;
-        let (locked_for_scope, lock, random_len, protected_only, commitment_start, until) = {
+        let (
+            locked_for_scope,
+            lock,
+            random_len,
+            protected_only,
+            metering_only,
+            commitment_start,
+            until,
+        ) = {
             let b = self
                 .p
                 .blocks
@@ -107,11 +115,14 @@ impl Daemon {
             let protected_only = scope == UnlockScope::Settings
                 && !in_window
                 && b.protection_active(now, &self.boot_id);
+            let metering_only =
+                scope == UnlockScope::Settings && !in_window && b.usage_metering_protected(now);
             (
                 locked_for_scope,
                 b.config.lock,
                 b.config.random_length.max(1) as usize,
                 protected_only,
+                metering_only,
                 commitment_start,
                 deepwork_core::format_time(b.config.protect_until),
             )
@@ -193,6 +204,10 @@ impl Daemon {
             LockKind::Strict | LockKind::Hardcore if protected_only => Err(RequestError::new(
                 ErrorCode::Locked,
                 format!("This block is strict. Its settings stay protected until {until}."),
+            )),
+            LockKind::Strict | LockKind::Hardcore if metering_only => Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active.",
             )),
             LockKind::Strict | LockKind::Hardcore if commitment_start.is_some() => {
                 let start = deepwork_core::format_time(commitment_start.unwrap_or(now));
