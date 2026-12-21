@@ -7,6 +7,7 @@ use deepwork_core::lists;
 use gtk::glib;
 
 use super::Editor;
+use super::blocking_rules::update_exceptions_visibility;
 use crate::apps::{self, AppEntry};
 use crate::dialogs;
 use crate::util::{
@@ -77,6 +78,7 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
             lists_box.append(&row);
         }
     });
+    update_exceptions_visibility(ed);
 }
 
 pub(super) fn build_lists_group(ed: &Rc<Editor>) {
