@@ -320,9 +320,12 @@ fn shift_block_for_clock_jump(
     {
         b.rt.cooldown_unlock_at += jump.skew;
     }
-    for until in b.rt.exit_cooldowns.values_mut() {
-        if *until > 0.0 && *until + EXIT_COOLDOWN_GRACE > jump.real_now {
-            *until += jump.skew;
+    for cd in b.rt.exit_cooldowns.values_mut() {
+        if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > jump.real_now {
+            cd.until += jump.skew;
+            if cd.first_ready_at > 0.0 {
+                cd.first_ready_at += jump.skew;
+            }
         }
     }
     let mut config_changed = false;

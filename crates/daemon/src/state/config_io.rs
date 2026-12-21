@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, CompiledSchedule, CustomList, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
-    ExitCooldownAction, LockKind, MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES,
-    custom_list_update_weakens_block, new_custom_list_id, schedule_minutes,
-    validate_config_with_lists_at, validate_custom_list, validate_settings, weakening_reasons_with,
+    Block, CompiledSchedule, CustomList, EXIT_COOLDOWN_SECONDS, ExitCooldown, ExitCooldownAction,
+    LockKind, MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES, custom_list_update_weakens_block,
+    new_custom_list_id, schedule_minutes, validate_config_with_lists_at, validate_custom_list,
+    validate_settings, weakening_reasons_with,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
@@ -413,18 +413,28 @@ impl Daemon {
             if b.config.lock != LockKind::None || !b.in_window(now) {
                 continue;
             }
-            let until =
+            let entry =
                 b.rt.exit_cooldowns
                     .get(&ExitCooldownAction::Update)
-                    .copied()
-                    .unwrap_or(0.0);
-            if until > 0.0 && now >= until && now <= until + EXIT_COOLDOWN_GRACE {
+                    .copied();
+            if entry.is_some_and(|cd| cd.is_ready(now)) {
                 continue;
             }
             let name = b.config.name.clone();
-            let err = if until == 0.0 || now > until + EXIT_COOLDOWN_GRACE {
-                b.rt.exit_cooldowns
-                    .insert(ExitCooldownAction::Update, now + EXIT_COOLDOWN_SECONDS);
+            let err = if let Some(active) = entry.filter(|cd| cd.is_valid(now)) {
+                let remaining = active.until - now;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Cooldown active for “{name}”. Try again in {}.",
+                        seconds_text(remaining)
+                    ),
+                )
+            } else {
+                b.rt.exit_cooldowns.insert(
+                    ExitCooldownAction::Update,
+                    ExitCooldown::new(now + EXIT_COOLDOWN_SECONDS),
+                );
                 self.runtime_dirty = true;
                 RequestError::new(
                     ErrorCode::Cooldown,
@@ -432,15 +442,6 @@ impl Daemon {
                         "Weakening “{name}” requires a {}-second cooldown. Try again in {}.",
                         EXIT_COOLDOWN_SECONDS as u64,
                         seconds_text(EXIT_COOLDOWN_SECONDS)
-                    ),
-                )
-            } else {
-                let remaining = until - now;
-                RequestError::new(
-                    ErrorCode::Cooldown,
-                    format!(
-                        "Cooldown active for “{name}”. Try again in {}.",
-                        seconds_text(remaining)
                     ),
                 )
             };

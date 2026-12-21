@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::custom_list::CustomList;
 use super::lock::{
-    COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, ExitCooldownAction, HARDCORE_LIST, LockKind,
-    UnlockScope, random_text,
+    COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE,
+    EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST,
+    LockKind, UnlockScope, random_text,
 };
 use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
@@ -388,6 +389,87 @@ pub fn unique_copy_name<'a>(
     unreachable!("unbounded copy counter always finds an unused name")
 }
 
+/// State for an armed per-action exit cooldown on an active `LockKind::None` block.
+///
+/// Deserializes backward-compatibly from legacy runtime files that stored only a
+/// plain `f64` deadline per action.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct ExitCooldown {
+    /// Timestamp when the cooldown becomes (or last became) ready.
+    pub until: f64,
+    /// Initial ready timestamp when the cooldown was first armed, used to bound
+    /// total armed lifetime across extensions.
+    pub first_ready_at: f64,
+    /// Number of times this ready window has been extended.
+    pub extensions: u32,
+}
+
+impl ExitCooldown {
+    /// Creates a newly armed exit cooldown ready at `until`.
+    pub const fn new(until: f64) -> Self {
+        Self {
+            until,
+            first_ready_at: until,
+            extensions: 0,
+        }
+    }
+
+    /// Returns `true` if this cooldown has not yet expired past its grace window.
+    pub fn is_valid(self, now: f64) -> bool {
+        self.until > 0.0 && now <= self.until + EXIT_COOLDOWN_GRACE
+    }
+
+    /// Returns `true` if the countdown has finished and the grace window is open.
+    pub fn is_ready(self, now: f64) -> bool {
+        self.until > 0.0 && now >= self.until && now <= self.until + EXIT_COOLDOWN_GRACE
+    }
+
+    /// Returns `true` if this ready cooldown may still be extended within the
+    /// extension count and total lifetime bounds.
+    pub fn can_extend(self, now: f64) -> bool {
+        self.is_ready(now)
+            && self.extensions < EXIT_COOLDOWN_MAX_EXTENSIONS
+            && now < self.first_ready_at + EXIT_COOLDOWN_MAX_LIFETIME
+    }
+}
+
+impl<'de> Deserialize<'de> for ExitCooldown {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Legacy(f64),
+            Full {
+                until: f64,
+                #[serde(default)]
+                first_ready_at: f64,
+                #[serde(default)]
+                extensions: u32,
+            },
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Legacy(until) => Ok(Self::new(until)),
+            Repr::Full {
+                until,
+                first_ready_at,
+                extensions,
+            } => Ok(Self {
+                until,
+                first_ready_at: if first_ready_at > 0.0 {
+                    first_ready_at
+                } else {
+                    until
+                },
+                extensions,
+            }),
+        }
+    }
+}
+
 /// State that only the daemon writes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -427,9 +509,9 @@ pub struct BlockRuntime {
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
-    /// Per-action exit cooldown deadlines for an active `LockKind::None` block.
+    /// Per-action exit cooldown state for an active `LockKind::None` block.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub exit_cooldowns: BTreeMap<ExitCooldownAction, f64>,
+    pub exit_cooldowns: BTreeMap<ExitCooldownAction, ExitCooldown>,
     /// date (YYYY-MM-DD) -> seconds of allowance used.
     pub allowance_used: BTreeMap<String, f64>,
     /// date (YYYY-MM-DD) -> seconds of active usage metered toward the daily usage limit.

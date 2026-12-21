@@ -1,4 +1,5 @@
 use super::*;
+use deepwork_core::model::ExitCooldown;
 
 #[test]
 fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
@@ -981,7 +982,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
             .exit_cooldowns
             .get(&ExitCooldownAction::Update)
             .copied(),
-        Some(t_arm + EXIT_COOLDOWN_SECONDS)
+        Some(ExitCooldown::new(t_arm + EXIT_COOLDOWN_SECONDS))
     );
     assert_eq!(d.p.blocks[0].config.websites.len(), 3);
 
@@ -1175,7 +1176,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
             .exit_cooldowns
             .get(&ExitCooldownAction::Update)
             .copied(),
-        Some(t2),
+        Some(ExitCooldown::new(t2)),
         "First's ready window must not be burned when Second is unready"
     );
     assert_eq!(
@@ -1183,7 +1184,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
             .exit_cooldowns
             .get(&ExitCooldownAction::Update)
             .copied(),
-        Some(t2 + EXIT_COOLDOWN_SECONDS)
+        Some(ExitCooldown::new(t2 + EXIT_COOLDOWN_SECONDS))
     );
 
     // At t3 = t2 + 30s (still inside First's 60s grace window, and Second is now ready),
@@ -1360,7 +1361,10 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         .unwrap()
         .rt
         .exit_cooldowns
-        .insert(ExitCooldownAction::Stop, T + EXIT_COOLDOWN_SECONDS);
+        .insert(
+            ExitCooldownAction::Stop,
+            ExitCooldown::new(T + EXIT_COOLDOWN_SECONDS),
+        );
 
     let after_session = T + 700.0;
     let switch_locks_bundle = ExportBundle {
