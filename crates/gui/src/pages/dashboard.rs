@@ -245,6 +245,38 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
     if b.config.lock != LockKind::None {
         row.add_suffix(&decorative_lock_icon(b.config.lock));
     }
+    if let Some(&[start_ts, _]) = b.upcoming_sessions.first() {
+        row.add_suffix(&pill(&format!("Starts {}", format_time(start_ts)), "break"));
+        if !b.settings_locked {
+            let cancel = text_button_labeled(
+                "Cancel",
+                &["flat"],
+                &format!("Cancel scheduled session for {}", b.config.name),
+            );
+            set_control_name(&cancel, "cancel-scheduled");
+            {
+                let (ctx, id, name) = (ctx.clone(), b.id.clone(), b.config.name.clone());
+                cancel.connect_clicked(move |btn| {
+                    let focus_guard = AsyncFocusGuard::capture(btn);
+                    btn.set_sensitive(false);
+                    let (ctx2, btn, id, name) =
+                        (ctx.clone(), btn.clone(), id.clone(), name.clone());
+                    ctx.act(
+                        move |c| c.cancel_scheduled_session(&id, start_ts),
+                        move |res| {
+                            btn.set_sensitive(true);
+                            if res.is_some() {
+                                ctx2.toast(&format!("Cancelled scheduled session for “{name}”"));
+                            } else {
+                                focus_guard.restore();
+                            }
+                        },
+                    );
+                });
+            }
+            row.add_suffix(&cancel);
+        }
+    }
     if b.config.schedule_enabled && !b.config.schedule.is_empty() {
         if let Some(paused_text) = schedule_paused_pill_text(b, now) {
             row.add_suffix(&pill(&paused_text, "break"));

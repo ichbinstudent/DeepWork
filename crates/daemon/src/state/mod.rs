@@ -419,6 +419,20 @@ impl Daemon {
         }
     }
 
+    pub(super) fn block_in_undo_grace_at(
+        &self,
+        b: &Block,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        if let Some(compiled) = self.compiled_schedules.get(&b.id) {
+            b.in_undo_grace_at(now, compiled, mow, zone)
+        } else {
+            b.in_undo_grace_in(now, zone)
+        }
+    }
+
     pub(super) fn next_sched_start_for(
         &self,
         b: &Block,
@@ -451,11 +465,12 @@ impl Daemon {
         mow: f64,
         zone: &TimeZone,
         in_window: bool,
+        in_undo_grace: bool,
     ) -> Option<f64> {
         if b.config.lock == LockKind::None
             || !b.config.schedule_enabled
             || b.rt.settings_unlocked_until > now
-            || (in_window && !b.in_undo_grace(now))
+            || (in_window && !in_undo_grace)
             || self.in_sched_window_for(b, now, mow, zone)
         {
             return None;
@@ -470,7 +485,8 @@ impl Daemon {
         let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
         let in_window = self.block_window_at(b, now, mow).is_some();
-        self.commitment_locked_at(b, now, mow, &zone, in_window)
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
     }
 
     pub(super) fn block_settings_locked_at(
@@ -480,10 +496,11 @@ impl Daemon {
         mow: f64,
         zone: &TimeZone,
         in_window: bool,
+        in_undo_grace: bool,
     ) -> bool {
-        b.settings_locked_for_window(now, &self.boot_id, in_window)
+        b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
             || self
-                .commitment_locked_at(b, now, mow, zone, in_window)
+                .commitment_locked_at(b, now, mow, zone, in_window, in_undo_grace)
                 .is_some()
     }
 
@@ -491,9 +508,14 @@ impl Daemon {
         let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
         let in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
         match scope {
-            UnlockScope::Session => b.session_locked_for_window(now, &self.boot_id, in_window),
-            UnlockScope::Settings => self.block_settings_locked_at(b, now, mow, &zone, in_window),
+            UnlockScope::Session => {
+                b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+            }
+            UnlockScope::Settings => {
+                self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+            }
         }
     }
 
@@ -501,10 +523,10 @@ impl Daemon {
         let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
         let in_window = self.block_window_at(b, now, mow).is_some();
-        b.session_locked_for_window(now, &self.boot_id, in_window)
-            || self.block_settings_locked_at(b, now, mow, &zone, in_window)
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+            || self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
     }
-
     fn block_blocks_nothing(&self, b: &Block) -> bool {
         if b.config.allowed_websites().is_some()
             || b.config.allowed_apps().is_some()

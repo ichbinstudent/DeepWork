@@ -8,18 +8,21 @@ use deepwork_core::lists;
 use deepwork_core::model::AppMode;
 use deepwork_core::model::{CompiledSchedule, LockKind, Settings, current_zone};
 use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
+use deepwork_core::until::parse_until_spec_in;
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
 use crate::format::{
     UnlockPrompt, format_break_message, format_competitor_import_note, format_cooldown_pending,
     format_cooldown_requested, format_end_break_message, format_import_summary,
-    format_start_message, format_unlock_success, unlock_prompt, write_status,
+    format_schedule_message, format_start_message, format_unlock_success, unlock_prompt,
+    write_status,
 };
 use crate::parse::{
-    DurationArg, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze, confirm_strict_start,
-    find, parse_add, parse_break, parse_clone, parse_export_args, parse_freeze_cmd,
-    parse_import_args, parse_pause_schedule, parse_start, read_bounded_bundle,
-    resolve_freeze_minutes, resolve_start_minutes, usage_exit,
+    DurationArg, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze,
+    confirm_strict_schedule, confirm_strict_start, find, parse_add, parse_break,
+    parse_cancel_scheduled, parse_clone, parse_export_args, parse_freeze_cmd, parse_import_args,
+    parse_pause_schedule, parse_start, read_bounded_bundle, resolve_freeze_minutes,
+    resolve_scheduled_window, resolve_start_minutes, usage_exit,
 };
 use crate::tty::{read_password_tty, read_random_tty};
 use crate::{CliExit, USAGE, locked_exit_code};
@@ -38,12 +41,32 @@ pub(crate) fn cmd_dismiss_recovery(client: &Client) -> Result<(), CliExit> {
 }
 
 pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (key, target, yes) = parse_start(rest).map_err(CliExit::fail)?;
+    let args = parse_start(rest).map_err(CliExit::fail)?;
     let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    let b = find(&s.blocks, args.key).map_err(CliExit::fail)?;
     let now_ts = now();
-    let m = resolve_start_minutes(&target, b, now_ts, &current_zone()).map_err(CliExit::fail)?;
-    if b.config.lock.is_strict() && !yes {
+    let zone = current_zone();
+    if let Some(at_spec) = args.at {
+        let (start_ts, end_ts) = resolve_scheduled_window(&at_spec, &args.target, now_ts, &zone)
+            .map_err(CliExit::fail)?;
+        if b.config.lock.is_strict() && !args.yes {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut stdout = std::io::stdout();
+            let confirmed = confirm_strict_schedule(b, start_ts, end_ts, &mut reader, &mut stdout)
+                .map_err(CliExit::fail)?;
+            if !confirmed {
+                return Err(CliExit::raw(1, "Cancelled."));
+            }
+        }
+        client
+            .schedule_session(&b.id, start_ts, end_ts)
+            .map_err(CliExit::fail)?;
+        println!("{}", format_schedule_message(b, start_ts, end_ts));
+        return Ok(());
+    }
+    let m = resolve_start_minutes(&args.target, b, now_ts, &zone).map_err(CliExit::fail)?;
+    if b.config.lock.is_strict() && !args.yes {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         let mut stdout = std::io::stdout();
@@ -62,6 +85,37 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
         now()
     };
     println!("{}", format_start_message(b, after, m, t));
+    Ok(())
+}
+
+pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let (key, at_spec) = parse_cancel_scheduled(rest).map_err(CliExit::fail)?;
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    let now_ts = if s.now > 0.0 { s.now } else { now() };
+    let start_ts = match at_spec {
+        Some(spec) => parse_until_spec_in(&spec, now_ts, &current_zone())
+            .map(|(_, ts)| ts)
+            .map_err(CliExit::fail)?,
+        None => b
+            .upcoming_sessions
+            .first()
+            .map(|pair| pair[0])
+            .ok_or_else(|| {
+                CliExit::fail(format!(
+                    "“{}” has no upcoming scheduled sessions",
+                    b.config.name
+                ))
+            })?,
+    };
+    client
+        .cancel_scheduled_session(&b.id, start_ts)
+        .map_err(CliExit::fail)?;
+    println!(
+        "Cancelled scheduled session for “{}” at {}",
+        b.config.name,
+        format_time(start_ts)
+    );
     Ok(())
 }
 

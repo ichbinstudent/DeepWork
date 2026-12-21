@@ -237,6 +237,52 @@ fn path_pattern_covers(narrower_path: &str, broader_path: &str) -> bool {
     wildcard_matches(narrower_path.as_bytes(), pattern.as_bytes(), b'*')
 }
 
+/// Whether two normalized URL path patterns (each with implicit trailing `*`,
+/// matching Chromium URL filter and Firefox `WebsiteFilter` prefix semantics)
+/// can match at least one common URL path.
+fn path_patterns_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.contains('*') && !b.contains('*') {
+        return a.starts_with(b) || b.starts_with(a);
+    }
+    let a_owned;
+    let pa = if a.ends_with('*') {
+        a.as_bytes()
+    } else {
+        a_owned = format!("{a}*");
+        a_owned.as_bytes()
+    };
+    let b_owned;
+    let pb = if b.ends_with('*') {
+        b.as_bytes()
+    } else {
+        b_owned = format!("{b}*");
+        b_owned.as_bytes()
+    };
+    let m = pa.len();
+    let n = pb.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+    for j in 1..=n {
+        prev[j] = prev[j - 1] && pb[j - 1] == b'*';
+    }
+    for i in 1..=m {
+        curr[0] = prev[0] && pa[i - 1] == b'*';
+        for j in 1..=n {
+            curr[j] = if pa[i - 1] == b'*' || pb[j - 1] == b'*' {
+                prev[j] || curr[j - 1]
+            } else {
+                prev[j - 1] && pa[i - 1] == pb[j - 1]
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
 /// Whether `narrower` is completely covered by `broader` (both normalized
 /// website rules).
 ///
@@ -254,6 +300,50 @@ pub fn website_rule_covered_by(narrower: &str, broader: &str) -> bool {
         (_, None) => true,
         (None, Some(_)) => false,
         (Some(np), Some(bp)) => path_pattern_covers(np, bp),
+    }
+}
+
+/// Whether two normalized website rules can match at least one common URL
+/// (overlapping hosts and overlapping paths).
+pub fn website_rule_overlaps(a: &str, b: &str) -> bool {
+    let (a_host, a_path) = website_rule_parts(a);
+    let (b_host, b_path) = website_rule_parts(b);
+    if !(domain_matches(a_host, b_host) || domain_matches(b_host, a_host)) {
+        return false;
+    }
+    match (a_path, b_path) {
+        (None, _) | (_, None) => true,
+        (Some(ap), Some(bp)) => path_patterns_overlap(ap, bp),
+    }
+}
+
+/// Whether `denied` targets `candidate`'s host (or a parent/subdomain of it)
+/// with a narrower, equal, or cross-overlapping wildcard URL path than
+/// `candidate`.
+///
+/// Returns `false` when `denied` is a bare domain or a strictly broader path
+/// covering `candidate` (those are handled by [`website_rule_covered_by`], or
+/// are intentional parent blocks for block-mode path exceptions).
+pub fn website_rule_has_narrower_conflict(candidate: &str, denied: &str) -> bool {
+    let (c_host, c_path) = website_rule_parts(candidate);
+    let (d_host, d_path) = website_rule_parts(denied);
+    if !(domain_matches(c_host, d_host) || domain_matches(d_host, c_host)) {
+        return false;
+    }
+    match (c_path, d_path) {
+        // A bare-domain deny is never a narrower path rule.
+        (_, None) => false,
+        // Any path deny is strictly narrower than a bare-domain allow/exception.
+        (None, Some(_)) => true,
+        (Some(cp), Some(dp)) => {
+            if path_pattern_covers(dp, cp) {
+                true
+            } else if path_pattern_covers(cp, dp) {
+                false
+            } else {
+                path_patterns_overlap(cp, dp)
+            }
+        }
     }
 }
 

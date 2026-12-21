@@ -455,6 +455,11 @@ fn main() {
         platform::windows::procs::close_window_titles_command(std::env::args().nth(2));
         return;
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(platform::windows::LOCK_SCREEN) {
+        platform::windows::lock_screen_command();
+        return;
+    }
     run();
 }
 

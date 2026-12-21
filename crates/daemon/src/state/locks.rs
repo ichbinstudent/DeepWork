@@ -92,11 +92,15 @@ impl Daemon {
             let zone = self.effective_zone();
             let mow = deepwork_core::model::minute_of_week_in(now, &zone);
             let in_window = self.block_window_at(b, now, mow).is_some();
-            let commitment_start = self.commitment_locked_at(b, now, mow, &zone, in_window);
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            let commitment_start =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
             let locked_for_scope = match scope {
-                UnlockScope::Session => b.session_locked_for_window(now, &self.boot_id, in_window),
+                UnlockScope::Session => {
+                    b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+                }
                 UnlockScope::Settings => {
-                    b.settings_locked_for_window(now, &self.boot_id, in_window)
+                    b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
                         || commitment_start.is_some()
                 }
             };
