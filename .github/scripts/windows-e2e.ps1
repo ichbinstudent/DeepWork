@@ -481,6 +481,40 @@ Check (-not (Get-Service DeepWork -ErrorAction SilentlyContinue)) 'service remov
 Check (-not (Test-Path $uninstallKey)) 'Settings > Apps entry removed'
 Check (-not (Test-Path (Join-Path $programs 'DeepWork.lnk'))) 'Start menu shortcut removed'
 Check (-not (Test-Path (Join-Path $programs 'StartUp\DeepWork.lnk'))) 'sign-in shortcut removed'
+$hostsClean = Wait-Until {
+    try {
+        $content = Get-Content $hosts -Raw -ErrorAction Stop
+        if ($null -eq $content) { return $true }
+        -not ($content -match 'example\.(com|org)')
+    } catch {
+        $false
+    }
+} 15
+if (-not $hostsClean) {
+    Write-Host 'hosts file still contains blocked entries after uninstall:'
+    try {
+        $matchingLines = @(Get-Content $hosts -ErrorAction Stop | Select-String 'example\.(com|org)')
+        if ($matchingLines.Count -gt 0) {
+            $matchingLines | ForEach-Object { Write-Host "  $($_.LineNumber): $($_.Line)" }
+        } else {
+            Write-Host '  (no matching lines found)'
+        }
+    } catch {
+        Write-Host "  (could not read hosts file: $($_.Exception.Message))"
+    }
+    $uninstallLog = Join-Path $logs "uninstall-$script:uninstallCount.log"
+    if (-not (Test-Path $uninstallLog)) {
+        $uninstallLog = Get-ChildItem -Path $logs -Filter 'uninstall-*.log' -ErrorAction SilentlyContinue |
+            Sort-Object -Property LastWriteTimeUtc, FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    if ($uninstallLog -and (Test-Path $uninstallLog)) {
+        Write-Host "latest uninstall log ($uninstallLog):"
+        Get-Content $uninstallLog -ErrorAction SilentlyContinue | Write-Host
+    } else {
+        Write-Host "note: no uninstall log found in $logs"
+    }
+}
 Check (-not ((Get-Content $hosts -Raw) -match 'example\.(com|org)')) 'hosts file clean'
 Check (-not ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' -contains $dir)) 'PATH cleaned'
 Write-Host 'All Windows end-to-end checks passed.' -ForegroundColor Green
