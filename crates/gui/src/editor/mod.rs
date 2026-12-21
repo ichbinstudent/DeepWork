@@ -31,7 +31,7 @@ use blocking_rules::{
 use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
-use general::build_general_group;
+use general::{BlockPageWidgets, build_block_page_group, build_general_group};
 use lock::build_lock_group;
 pub(crate) use lock::needs_hardcore_confirm;
 use save::{build_actions_group, build_editor_page};
@@ -498,6 +498,9 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     let (general, name) = build_general_group(&ed, &cfg);
     prefs.add(&general);
 
+    let block_page = build_block_page_group(&ed, &cfg);
+    prefs.add(&block_page.group);
+
     build_lists_group(&ed);
     prefs.add(&ed.lists_group);
 
@@ -523,7 +526,15 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
 
     render_lists(&ed);
 
-    let page = build_editor_page(&ed, &page_box, &prefs, &name, password_error, has_password);
+    let page = build_editor_page(
+        &ed,
+        &page_box,
+        &prefs,
+        &name,
+        password_error,
+        has_password,
+        block_page,
+    );
 
     let focus_editor: Rc<dyn Fn()> = {
         let name = name.clone();

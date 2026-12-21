@@ -1192,3 +1192,127 @@ fn verify_flatpak_and_snap_trees_on_disk() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn legacy_block_config_and_settings_json_deserialize_without_block_page_fields() {
+    let legacy_block = r#"{"name":"Focus","color":"blue","websites":["reddit.com"]}"#;
+    let cfg: BlockConfig = serde_json::from_str(legacy_block).unwrap();
+    assert_eq!(cfg.name, "Focus");
+    assert!(cfg.block_message.is_empty());
+    assert!(cfg.redirect_url.is_empty());
+
+    let legacy_settings = r#"{"block_doh":true,"https_filter":false,"warning_minutes":[5,1]}"#;
+    let settings: Settings = serde_json::from_str(legacy_settings).unwrap();
+    assert!(settings.block_doh);
+    assert!(settings.block_message.is_empty());
+    assert!(settings.block_quotes.is_empty());
+    assert!(settings.redirect_url.is_empty());
+}
+
+#[test]
+fn validates_custom_block_messages_quotes_and_redirect_urls() {
+    // Valid block config fields normalize cleanly.
+    let cfg = validate_config_at(
+        BlockConfig {
+            block_message: "  Finish the report first!  ".into(),
+            redirect_url: "  HTTPS://tasks.example.com/today?view=focus#top  ".into(),
+            ..BlockConfig::default()
+        },
+        1_700_000_000.0,
+    )
+    .unwrap();
+    assert_eq!(cfg.block_message, "Finish the report first!");
+    assert_eq!(
+        cfg.redirect_url,
+        "https://tasks.example.com/today?view=focus#top"
+    );
+
+    // Valid global settings normalize, trim, drop blanks, and deduplicate quotes.
+    let settings = validate_settings(Settings {
+        block_message: "  Stay on track  ".into(),
+        block_quotes: vec![
+            "  Deep work compounds. ".into(),
+            "   ".into(),
+            "Deep work compounds.".into(),
+            "Protect your attention.".into(),
+        ],
+        redirect_url: "http://localhost:8080/tasks".into(),
+        ..Settings::default()
+    })
+    .unwrap();
+    assert_eq!(settings.block_message, "Stay on track");
+    assert_eq!(
+        settings.block_quotes,
+        vec![
+            "Deep work compounds.".to_string(),
+            "Protect your attention.".to_string()
+        ]
+    );
+    assert_eq!(settings.redirect_url, "http://localhost:8080/tasks");
+
+    // Host extraction normalizes case, ports, trailing dots, and IPv6.
+    assert_eq!(
+        redirect_url_host("HTTPS://Tasks.Example.COM.:8443/today").as_deref(),
+        Some("tasks.example.com")
+    );
+    assert_eq!(
+        redirect_url_host("http://[::1]:8080/board").as_deref(),
+        Some("::1")
+    );
+
+    // Invalid redirect URLs fail in both validate_config_at and validate_settings.
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,<h1>hi</h1>",
+        "ftp://example.com/file",
+        "example.com/tasks",
+        "https://",
+        "https://user:pass@example.com/tasks",
+        "https://example.com/has space",
+        "https://example.com/\r\nX-Injected: 1",
+        "https://example.com:0/tasks",
+        "https://example.com:99999/tasks",
+        "https://-bad.example.com",
+        &format!("https://example.com/{}", "a".repeat(MAX_REDIRECT_URL_CHARS)),
+    ] {
+        assert!(
+            validate_config_at(
+                BlockConfig {
+                    redirect_url: bad.into(),
+                    ..BlockConfig::default()
+                },
+                1_700_000_000.0,
+            )
+            .is_err(),
+            "validate_config_at should reject {bad:?}"
+        );
+        assert!(
+            validate_settings(Settings {
+                redirect_url: bad.into(),
+                ..Settings::default()
+            })
+            .is_err(),
+            "validate_settings should reject {bad:?}"
+        );
+    }
+
+    // Control characters and overly long messages/quotes fail validation.
+    assert!(validate_block_message("line1\nline2").is_err());
+    assert!(validate_block_message("line1\rline2").is_err());
+    assert!(validate_block_message(&"x".repeat(MAX_BLOCK_MESSAGE_CHARS + 1)).is_err());
+    assert!(validate_block_quotes(&["bad\tquote".into()]).is_err());
+    let too_many_quotes: Vec<String> = (0..=MAX_BLOCK_QUOTES)
+        .map(|i| format!("Quote {i}"))
+        .collect();
+    assert!(validate_block_quotes(&too_many_quotes).is_err());
+
+    // Global block-page edits are non-weakening.
+    let old = Settings::default();
+    let new = Settings {
+        block_message: "New message".into(),
+        block_quotes: vec!["Quote 1".into()],
+        redirect_url: "https://tasks.example.com".into(),
+        ..Settings::default()
+    };
+    assert!(settings_weakening(&old, &new).is_empty());
+}

@@ -2181,3 +2181,67 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
     assert!(!bad_edit.ok);
     assert_eq!(bad_edit.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn locked_block_prevents_block_page_edits_while_global_settings_remain_editable() {
+    let base = BlockConfig {
+        lock: LockKind::Random,
+        websites: vec!["reddit.com".into()],
+        block_message: "Initial message".into(),
+        redirect_url: "https://tasks.example.com".into(),
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(base.clone(), None);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Editing block_message on a locked block is refused.
+    let mut msg_edit = base.clone();
+    msg_edit.block_message = "Changed while locked".into();
+    let r_msg = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: msg_edit,
+            password: None,
+        },
+        T + 1.0,
+    );
+    assert!(!r_msg.ok);
+    assert_eq!(r_msg.error_code, Some(ErrorCode::Locked));
+
+    // Editing redirect_url on a locked block is refused.
+    let mut redir_edit = base.clone();
+    redir_edit.redirect_url = "https://other.example.com".into();
+    let r_redir = d.handle(
+        Request::UpdateBlock {
+            id,
+            config: redir_edit,
+            password: None,
+        },
+        T + 2.0,
+    );
+    assert!(!r_redir.ok);
+    assert_eq!(r_redir.error_code, Some(ErrorCode::Locked));
+
+    // Global settings block-page updates remain non-weakening and succeed while locked.
+    let r_global = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                block_message: "Global focus".into(),
+                block_quotes: vec!["One step at a time".into()],
+                redirect_url: "https://notes.example.com".into(),
+                ..Settings::default()
+            },
+        },
+        T + 3.0,
+    );
+    assert!(r_global.ok, "{:?}", r_global.error);
+}

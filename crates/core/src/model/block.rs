@@ -51,6 +51,10 @@ pub const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 pub const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 /// Maximum character length of a block name enforced by validation.
 pub const MAX_BLOCK_NAME_CHARS: usize = 80;
+/// Maximum character length of a custom block message or motivational quote.
+pub const MAX_BLOCK_MESSAGE_CHARS: usize = 300;
+/// Maximum character length of a redirect URL.
+pub const MAX_REDIRECT_URL_CHARS: usize = 2048;
 
 pub const COLORS: &[&str] = &[
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
@@ -97,6 +101,12 @@ pub struct BlockConfig {
     pub break_length: u32,
     /// Settings cannot be weakened before this timestamp.
     pub protect_until: f64,
+    /// Optional per-block custom message shown on HTTP block pages and HTTPS notifications.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub block_message: String,
+    /// Optional per-block HTTP/HTTPS redirect URL for blocked plain HTTP requests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirect_url: String,
 }
 
 impl Default for BlockConfig {
@@ -122,6 +132,8 @@ impl Default for BlockConfig {
             break_every: 0,
             break_length: 0,
             protect_until: 0.0,
+            block_message: String::new(),
+            redirect_url: String::new(),
         }
     }
 }

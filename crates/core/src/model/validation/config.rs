@@ -9,6 +9,7 @@ use super::super::lock::{
 };
 use super::super::schedule::normalize_schedule;
 use super::app_and_title::{normalize_app_rule, normalize_window_title};
+use super::block_page::{validate_block_message, validate_redirect_url};
 use super::website::normalize_website_rule;
 use super::{ValidationError, invalid};
 
@@ -109,5 +110,7 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
             "Protection date can be at most {MAX_PROTECT_DAYS} days from now"
         ));
     }
+    c.block_message = validate_block_message(&c.block_message)?;
+    c.redirect_url = validate_redirect_url(&c.redirect_url)?;
     Ok(c)
 }

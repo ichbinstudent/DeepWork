@@ -391,5 +391,14 @@ fn format_site_block_body(meta: Option<&BlockMeta>, now: f64) -> String {
     if m.break_available {
         parts.push("break available".into());
     }
-    parts.join(" · ")
+    let summary = parts.join(" · ");
+    match m
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(msg) => format!("{summary}\n{msg}"),
+        None => summary,
+    }
 }

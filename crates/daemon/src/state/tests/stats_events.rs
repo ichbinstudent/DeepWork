@@ -170,6 +170,7 @@ fn record_site_blocks_emits_events_and_respects_max_events() {
                     block_name: "Deep Focus".into(),
                     unblock_at: Some(T + 1800.0),
                     break_available: true,
+                    ..BlockMeta::default()
                 }),
             },
             SiteBlockEvent {
@@ -215,12 +216,14 @@ fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
         block_name: "Docs Only".into(),
         unblock_at: Some(T + 1800.0),
         break_available: true,
+        ..BlockMeta::default()
     };
     let mut merged_meta = single_meta.clone();
     merged_meta.merge(&BlockMeta {
         block_name: "Strict Study".into(),
         unblock_at: Some(T + 3600.0),
         break_available: false,
+        ..BlockMeta::default()
     });
 
     d.record_site_blocks(
@@ -252,4 +255,33 @@ fn record_site_blocks_formats_single_and_merged_allowlist_metadata() {
     assert!(events[1].body.contains("1 h 00 min"));
     assert!(!events[1].body.contains("break available"));
     assert_ne!(events[1].body, "Blocked by DeepWork.");
+}
+
+#[test]
+fn record_site_blocks_includes_custom_message_in_notification_body() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+    d.record_site_blocks(
+        T,
+        vec![SiteBlockEvent {
+            host: "reddit.com".into(),
+            meta: Some(BlockMeta {
+                block_name: "Deep Focus".into(),
+                unblock_at: Some(T + 1800.0),
+                break_available: false,
+                message: Some("Ship the milestone before checking social!".into()),
+                redirect_url: None,
+            }),
+        }],
+    );
+
+    let events: Vec<Event> =
+        serde_json::from_value(d.handle(Request::Events { since: 0 }, T).data).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "site_blocked");
+    assert!(events[0].body.contains("Blocked by “Deep Focus”"));
+    assert!(
+        events[0]
+            .body
+            .contains("\nShip the milestone before checking social!")
+    );
 }

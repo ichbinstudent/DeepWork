@@ -1,5 +1,6 @@
 //! "Settings" page: how deep website blocking goes.
 
+mod block_page;
 mod browser_protection;
 mod display;
 mod hardcore;
@@ -17,6 +18,7 @@ use adw::prelude::*;
 
 use crate::window::Ctx;
 
+use block_page::BlockPageSection;
 use browser_protection::BrowserProtectionSection;
 #[cfg(test)]
 pub use display::LIMITS;
@@ -31,11 +33,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     let website_blocking = WebsiteBlockingSection::new(ctx);
     let browser_protection = BrowserProtectionSection::new();
+    let block_page = BlockPageSection::new(ctx);
     let notifications = NotificationsSection::new(ctx);
     let hardcore = HardcoreSection::new(website_blocking.focus_fallback());
 
     content.append(website_blocking.widget());
     content.append(browser_protection.widget());
+    content.append(block_page.widget());
     content.append(notifications.widget());
     content.append(hardcore.widget());
     content.append(&sections::backup_group(ctx));
@@ -51,6 +55,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let caps = ctx.store.capabilities();
             website_blocking.update(&ctx, &status, &caps);
             browser_protection.update(&ctx, &status, &caps);
+            block_page.update(&ctx, &status);
             notifications.update(&status);
             hardcore.update(&ctx, &status);
         }

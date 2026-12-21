@@ -1914,6 +1914,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
             block_name: "Docs Focus".into(),
             unblock_at: Some(T + 30.0 * 60.0),
             break_available: true,
+            ..BlockMeta::default()
         }
     );
 
@@ -1942,6 +1943,129 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
             block_name: "Strict Research".into(),
             unblock_at: Some(T + 60.0 * 60.0),
             break_available: false,
+            ..BlockMeta::default()
         }
+    );
+}
+
+#[test]
+fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes() {
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+
+    // Configure global quotes + global redirect URL (no global block_message).
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    block_quotes: vec!["Quote One".into(), "Quote Two".into()],
+                    redirect_url: "https://tasks.example.com".into(),
+                    ..Settings::default()
+                },
+            },
+            T,
+        )
+        .ok
+    );
+
+    let create = |d: &mut Daemon, config: BlockConfig| -> String {
+        let r = d.handle(
+            Request::CreateBlock {
+                config,
+                password: None,
+            },
+            T,
+        );
+        assert!(r.ok, "{:?}", r.error);
+        r.data.as_str().unwrap().to_string()
+    };
+
+    // Block 0: no per-block message or redirect -> gets Quote One + global redirect.
+    let id0 = create(
+        &mut d,
+        BlockConfig {
+            name: "Block Zero".into(),
+            websites: vec!["a.example".into()],
+            ..BlockConfig::default()
+        },
+    );
+    // Block 1: no per-block message or redirect -> rotates to Quote Two + global redirect.
+    let id1 = create(
+        &mut d,
+        BlockConfig {
+            name: "Block One".into(),
+            websites: vec!["b.example".into()],
+            ..BlockConfig::default()
+        },
+    );
+    // Block 2: explicit per-block message + redirect -> overrides global defaults.
+    let id2 = create(
+        &mut d,
+        BlockConfig {
+            name: "Block Two".into(),
+            websites: vec!["c.example".into()],
+            block_message: "Finish the PR".into(),
+            redirect_url: "https://docs.example.com".into(),
+            ..BlockConfig::default()
+        },
+    );
+
+    for id in [&id0, &id1, &id2] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 30,
+                },
+                T,
+            )
+            .ok
+        );
+    }
+
+    let plan = d.tick(T + 1.0, 0.0, 0.0);
+    assert_eq!(
+        plan.domain_meta["a.example"].message.as_deref(),
+        Some("Quote One")
+    );
+    assert_eq!(
+        plan.domain_meta["a.example"].redirect_url.as_deref(),
+        Some("https://tasks.example.com")
+    );
+    assert_eq!(
+        plan.domain_meta["b.example"].message.as_deref(),
+        Some("Quote Two")
+    );
+    assert_eq!(
+        plan.domain_meta["c.example"].message.as_deref(),
+        Some("Finish the PR")
+    );
+    assert_eq!(
+        plan.domain_meta["c.example"].redirect_url.as_deref(),
+        Some("https://docs.example.com")
+    );
+
+    // Setting a global block_message takes precedence over quotes for blocks without per-block text.
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    block_message: "Global reminder".into(),
+                    block_quotes: vec!["Quote One".into(), "Quote Two".into()],
+                    redirect_url: "https://tasks.example.com".into(),
+                    ..Settings::default()
+                },
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+    let plan2 = d.tick(T + 3.0, 0.0, 0.0);
+    assert_eq!(
+        plan2.domain_meta["a.example"].message.as_deref(),
+        Some("Global reminder")
+    );
+    assert_eq!(
+        plan2.domain_meta["c.example"].message.as_deref(),
+        Some("Finish the PR")
     );
 }

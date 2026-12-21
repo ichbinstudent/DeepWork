@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use deepwork_core::format_time;
 use deepwork_core::model::{
-    Block, BlockConfig, HARDCORE_LIST, LockKind, WebsiteMode, current_zone, domain_matches,
-    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, minute_of_week_in,
-    website_rule_covered_by, website_rule_host,
+    Block, BlockConfig, HARDCORE_LIST, LockKind, Settings, WebsiteMode, current_zone,
+    domain_matches, domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule,
+    minute_of_week_in, website_rule_covered_by, website_rule_host,
 };
 
 use crate::webfilter::{AllowlistRule, BlockMeta, WebRules};
@@ -238,7 +238,7 @@ impl Daemon {
         let mut hardcore_domains: HashSet<&'static str> = HashSet::new();
         let mut candidate_path_exceptions: BTreeSet<String> = BTreeSet::new();
         let mut active_block_configs: Vec<&BlockConfig> = Vec::new();
-        for (b, &window) in self.p.blocks.iter().zip(windows) {
+        for ((block_idx, b), &window) in self.p.blocks.iter().enumerate().zip(windows) {
             if !self.was_enforcing.contains(&b.id) {
                 continue;
             }
@@ -272,12 +272,16 @@ impl Daemon {
                     .iter()
                     .map(|t| (t.clone(), b.config.name.clone())),
             );
+            let message = resolve_block_message(&b.config, &self.p.settings, block_idx);
+            let redirect_url = resolve_redirect_url(&b.config, &self.p.settings);
             let meta = BlockMeta {
                 block_name: b.config.name.clone(),
                 unblock_at: window.map(|(_, end)| end),
                 break_available: b.config.allowance_minutes > 0
                     && b.allowance_left(now) >= MIN_BREAK_CHARGE
                     && effective_break_cooldown_until(b, now) == 0.0,
+                message,
+                redirect_url,
             };
             if let Some(allowed) = b.config.allowed_websites() {
                 // Network-layer allowlists only match hostnames; browser policies
@@ -419,6 +423,8 @@ impl Daemon {
                                 block_name: b.config.name.clone(),
                                 unblock_at: None,
                                 break_available: false,
+                                message: None,
+                                redirect_url: None,
                             },
                         }]
                     })
@@ -671,4 +677,35 @@ fn order_locked_sites_inner(
         *next_lock_order = 0;
         *config_dirty = true;
     }
+}
+
+fn resolve_block_message(
+    cfg: &BlockConfig,
+    settings: &Settings,
+    block_idx: usize,
+) -> Option<String> {
+    if !cfg.block_message.trim().is_empty() {
+        return Some(cfg.block_message.trim().to_string());
+    }
+    if !settings.block_message.trim().is_empty() {
+        return Some(settings.block_message.trim().to_string());
+    }
+    if !settings.block_quotes.is_empty() {
+        let quote = &settings.block_quotes[block_idx % settings.block_quotes.len()];
+        let trimmed = quote.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_redirect_url(cfg: &BlockConfig, settings: &Settings) -> Option<String> {
+    if !cfg.redirect_url.trim().is_empty() {
+        return Some(cfg.redirect_url.trim().to_string());
+    }
+    if !settings.redirect_url.trim().is_empty() {
+        return Some(settings.redirect_url.trim().to_string());
+    }
+    None
 }

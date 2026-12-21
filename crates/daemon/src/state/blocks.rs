@@ -282,11 +282,19 @@ impl Daemon {
         let password_hash = password_hash.filter(|h| !h.is_empty());
         let settings_locked = b.settings_locked(now, &boot);
         let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
-        let reasons = if settings_locked || unlocked_active {
+        let mut reasons = if settings_locked || unlocked_active {
             weakening_reasons(&b.config, &new, password_hash.is_some())
         } else {
             Vec::new()
         };
+        if settings_locked {
+            if new.block_message != b.config.block_message {
+                reasons.push("change the block message");
+            }
+            if new.redirect_url != b.config.redirect_url {
+                reasons.push("change the redirect URL");
+            }
+        }
         if settings_locked && !reasons.is_empty() {
             return Err(locked_weakening_error(&b.config, &reasons));
         }

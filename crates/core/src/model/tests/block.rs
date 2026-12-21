@@ -390,11 +390,15 @@ fn duplicate_preserves_rules_and_resets_protect_until() {
         break_every: 25,
         break_length: 5,
         protect_until: 2_000_000_000.0,
+        block_message: "Ship the milestone".into(),
+        redirect_url: "https://tasks.example.com".into(),
     };
 
     let copy = source.duplicate(["Deep Work"]);
     assert_eq!(copy.name, "Deep Work (Copy)");
     assert_eq!(copy.protect_until, 0.0);
+    assert_eq!(copy.block_message, source.block_message);
+    assert_eq!(copy.redirect_url, source.redirect_url);
     assert_eq!(copy.color, source.color);
     assert_eq!(copy.websites, source.websites);
     assert_eq!(copy.website_mode, source.website_mode);
