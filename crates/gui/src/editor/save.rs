@@ -1,12 +1,13 @@
 //! Save, delete, and unsaved-changes discard flows for the block editor.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::format_time;
-use deepwork_core::model::{LockKind, weakening_reasons};
+use deepwork_core::model::{BlockConfig, LockKind, weakening_reasons};
 use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
@@ -277,6 +278,191 @@ fn wire_discard_guard(
     }
 }
 
+struct SaveRequest {
+    ed: Rc<Editor>,
+    btn: gtk::Button,
+    cfg: BlockConfig,
+    original: BlockConfig,
+    password: Option<String>,
+    id_opt: Option<String>,
+    focus_guard: AsyncFocusGuard,
+}
+
+fn wire_save_shortcut(page: &adw::NavigationPage, save: &gtk::Button) {
+    let shortcuts = gtk::ShortcutController::new();
+    shortcuts.set_scope(gtk::ShortcutScope::Managed);
+    let save_btn = save.clone();
+    let action = gtk::CallbackAction::new(move |_, _| {
+        if save_btn.is_sensitive() && save_btn.is_mapped() {
+            save_btn.emit_clicked();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    shortcuts.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>s"),
+        Some(action),
+    ));
+    page.add_controller(shortcuts);
+}
+
+fn commit_pending_entries(ed: &Rc<Editor>) -> bool {
+    if !commit_pending_site(ed) {
+        ed.add_site.grab_focus();
+        return false;
+    }
+    if !commit_pending_exception(ed) {
+        ed.add_exception.grab_focus();
+        return false;
+    }
+    if !commit_pending_app(ed) {
+        ed.add_app.grab_focus();
+        return false;
+    }
+    if !commit_pending_window_title(ed) {
+        ed.add_window_title.grab_focus();
+        return false;
+    }
+    true
+}
+
+fn validate_password(
+    ed: &Editor,
+    cfg: &BlockConfig,
+    password_error: &FormError,
+    has_password: bool,
+) -> bool {
+    if cfg.lock == LockKind::Password && ed.password.text().is_empty() && !has_password {
+        password_error.set("Enter a password for the password lock");
+        ed.password.grab_focus();
+        return false;
+    }
+    password_error.clear();
+    true
+}
+
+fn present_save_cooldown_dialog(req: SaveRequest) {
+    let Some(id) = req.id_opt else {
+        req.ed.ctx.toast("Cooldown active. Try again shortly.");
+        req.focus_guard.restore();
+        return;
+    };
+    let reasons = weakening_reasons(&req.original, &req.cfg, req.password.is_some());
+    let description = if reasons.is_empty() {
+        "Weakening an active block requires a short cooldown to help you stick with your focus \
+         session. You can cancel at any time to keep it running."
+            .to_string()
+    } else {
+        format!(
+            "Saving changes that weaken an active block ({}) requires a short cooldown to help \
+             you stick with your focus session. You can cancel at any time to keep it running.",
+            reasons.join(", ")
+        )
+    };
+    let id_op = id.clone();
+    let cfg_op = req.cfg;
+    let pw_op = req.password;
+    let ctx_done = req.ed.ctx.clone();
+    dialogs::confirm_action_with_cooldown(
+        &req.ed.ctx,
+        id,
+        dialogs::CooldownDialogSpec {
+            action: ExitCooldownAction::Update,
+            window_title: "Save weakening changes".into(),
+            heading: format!("Weaken “{}”?", req.original.name),
+            description,
+            confirm_label: "Save Changes".into(),
+            ready_detail: "You can now save your changes, or keep the block running as it is."
+                .into(),
+            destructive: true,
+            arm_on_open: false,
+        },
+        Arc::new(move |c| c.update_block(&id_op, cfg_op.clone(), pw_op.clone())),
+        move || {
+            ctx_done.blocks_nav.pop();
+            ctx_done.toast("Saved");
+        },
+    );
+}
+
+fn handle_save_result(req: SaveRequest, res: Result<Option<String>, ClientError>) {
+    req.btn.set_sensitive(true);
+    match res {
+        Ok(created_id) => {
+            let is_edit = req.id_opt.is_some();
+            if let Some(new_id) = created_id {
+                req.ed.ctx.set_editor_return_block_id(Some(new_id));
+            }
+            req.ed.ctx.blocks_nav.pop();
+            req.ed
+                .ctx
+                .toast(if is_edit { "Saved" } else { "Block created" });
+        }
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            ..
+        }) => present_save_cooldown_dialog(req),
+        Err(e) => {
+            req.ed
+                .ctx
+                .toast(&crate::util::log_and_format_client_error(&e));
+            req.focus_guard.restore();
+        }
+    }
+}
+
+fn execute_save(req: SaveRequest) {
+    req.btn.set_sensitive(false);
+    let id_rpc = req.id_opt.clone();
+    let cfg_rpc = req.cfg.clone();
+    let pw_rpc = req.password.clone();
+    let ctx = req.ed.ctx.clone();
+    ctx.store.run_and_refresh(
+        move |c| match &id_rpc {
+            Some(id) => c.update_block(id, cfg_rpc, pw_rpc).map(|()| None),
+            None => c.create_block(cfg_rpc, pw_rpc).map(Some),
+        },
+        move |res| handle_save_result(req, res),
+    );
+}
+
+fn confirm_protect_if_needed(req: SaveRequest) {
+    let is_edit = req.id_opt.is_some();
+    let needs_protect_confirm = req.cfg.lock.is_strict()
+        && req.cfg.protect_until > deepwork_core::now()
+        && (!is_edit || (req.cfg.protect_until - req.original.protect_until).abs() > 1.0);
+    if !needs_protect_confirm {
+        execute_save(req);
+        return;
+    }
+    let until = format_time(req.cfg.protect_until);
+    let d = adw::AlertDialog::new(
+        Some("Protect settings with strict lock?"),
+        Some(&format!(
+            "“{}” uses {} lock and its settings will stay protected until {until}.\n\n\
+             You will not be able to stop, delete, or weaken this block until then.",
+            req.cfg.name,
+            req.cfg.lock.label(),
+        )),
+    );
+    d.add_response("cancel", "Cancel");
+    d.add_response("confirm", "Protect Settings");
+    d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    let window = req.ed.ctx.window.clone();
+    let pending = Cell::new(Some(req));
+    d.connect_response(None, move |_, resp| {
+        if resp == "confirm"
+            && let Some(req) = pending.take()
+        {
+            execute_save(req);
+        }
+    });
+    d.present(Some(&window));
+}
+
 fn wire_save_button(
     ed: &Rc<Editor>,
     page: &adw::NavigationPage,
@@ -284,206 +470,33 @@ fn wire_save_button(
     password_error: FormError,
     has_password: bool,
 ) {
-    {
-        let shortcuts = gtk::ShortcutController::new();
-        shortcuts.set_scope(gtk::ShortcutScope::Managed);
-        let save_btn = save.clone();
-        let action = gtk::CallbackAction::new(move |_, _| {
-            if save_btn.is_sensitive() && save_btn.is_mapped() {
-                save_btn.emit_clicked();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        });
-        shortcuts.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("<Control>s"),
-            Some(action),
-        ));
-        page.add_controller(shortcuts);
-    }
+    wire_save_shortcut(page, save);
     let ed = ed.clone();
     save.connect_clicked(move |btn| {
-        if !commit_pending_site(&ed) {
-            ed.add_site.grab_focus();
-            return;
-        }
-        if !commit_pending_exception(&ed) {
-            ed.add_exception.grab_focus();
-            return;
-        }
-        if !commit_pending_app(&ed) {
-            ed.add_app.grab_focus();
-            return;
-        }
-        if !commit_pending_window_title(&ed) {
-            ed.add_window_title.grab_focus();
+        if !commit_pending_entries(&ed) {
             return;
         }
         let (cfg, original) = {
             let d = ed.draft.borrow();
             (d.config.clone(), d.original.clone())
         };
-        let original_lock = original.lock;
-        let original_protect = original.protect_until;
-        if cfg.lock == LockKind::Password && ed.password.text().is_empty() && !has_password {
-            password_error.set("Enter a password for the password lock");
-            ed.password.grab_focus();
+        if !validate_password(&ed, &cfg, &password_error, has_password) {
             return;
         }
-        password_error.clear();
-        let pw = Some(ed.password.text().to_string()).filter(|p| !p.is_empty());
-        let id_opt = ed.id.clone();
-        let is_edit = id_opt.is_some();
-        let focus_guard = AsyncFocusGuard::capture(btn);
-        let do_save = {
-            let (ed, btn, cfg, focus_guard) =
-                (ed.clone(), btn.clone(), cfg.clone(), focus_guard.clone());
-            move || {
-                btn.set_sensitive(false);
-                let (
-                    ed2,
-                    btn,
-                    cfg_rpc,
-                    cfg_cd,
-                    original_cd,
-                    pw_rpc,
-                    pw_cd,
-                    id_rpc,
-                    id_cd,
-                    focus_guard,
-                ) = (
-                    ed.clone(),
-                    btn.clone(),
-                    cfg.clone(),
-                    cfg.clone(),
-                    original.clone(),
-                    pw.clone(),
-                    pw.clone(),
-                    id_opt.clone(),
-                    id_opt.clone(),
-                    focus_guard.clone(),
-                );
-                ed.ctx.store.run_and_refresh(
-                    move |c| match &id_rpc {
-                        Some(id) => c.update_block(id, cfg_rpc, pw_rpc).map(|()| None),
-                        None => c.create_block(cfg_rpc, pw_rpc).map(Some),
-                    },
-                    move |res| {
-                        btn.set_sensitive(true);
-                        match res {
-                            Ok(created_id) => {
-                                if let Some(new_id) = created_id {
-                                    ed2.ctx.set_editor_return_block_id(Some(new_id));
-                                }
-                                ed2.ctx.blocks_nav.pop();
-                                ed2.ctx
-                                    .toast(if is_edit { "Saved" } else { "Block created" });
-                            }
-                            Err(ClientError::Refused {
-                                code: Some(ErrorCode::Cooldown),
-                                ..
-                            }) => {
-                                if let Some(id) = id_cd {
-                                    let reasons = weakening_reasons(
-                                        &original_cd,
-                                        &cfg_cd,
-                                        pw_cd.is_some(),
-                                    );
-                                    let description = if reasons.is_empty() {
-                                        "Weakening an active block requires a short cooldown \
-                                         to help you stick with your focus session. You can \
-                                         cancel at any time to keep it running."
-                                            .to_string()
-                                    } else {
-                                        format!(
-                                            "Saving changes that weaken an active block ({}) \
-                                             requires a short cooldown to help you stick with \
-                                             your focus session. You can cancel at any time \
-                                             to keep it running.",
-                                            reasons.join(", ")
-                                        )
-                                    };
-                                    let id_op = id.clone();
-                                    let ctx_done = ed2.ctx.clone();
-                                    dialogs::confirm_action_with_cooldown(
-                                        &ed2.ctx,
-                                        id,
-                                        dialogs::CooldownDialogSpec {
-                                            action: ExitCooldownAction::Update,
-                                            window_title: "Save weakening changes".into(),
-                                            heading: format!("Weaken “{}”?", original_cd.name),
-                                            description,
-                                            confirm_label: "Save Changes".into(),
-                                            ready_detail: "You can now save your changes, or \
-                                                           keep the block running as it is."
-                                                .into(),
-                                            destructive: true,
-                                            arm_on_open: false,
-                                        },
-                                        Arc::new(move |c| {
-                                            c.update_block(
-                                                &id_op,
-                                                cfg_cd.clone(),
-                                                pw_cd.clone(),
-                                            )
-                                        }),
-                                        move || {
-                                            ctx_done.blocks_nav.pop();
-                                            ctx_done.toast("Saved");
-                                        },
-                                    );
-                                } else {
-                                    ed2.ctx.toast("Cooldown active. Try again shortly.");
-                                    focus_guard.restore();
-                                }
-                            }
-                            Err(e) => {
-                                ed2.ctx.toast(&crate::util::log_and_format_client_error(&e));
-                                focus_guard.restore();
-                            }
-                        }
-                    },
-                );
-            }
+        let req = SaveRequest {
+            ed: ed.clone(),
+            btn: btn.clone(),
+            cfg,
+            original,
+            password: Some(ed.password.text().to_string()).filter(|p| !p.is_empty()),
+            id_opt: ed.id.clone(),
+            focus_guard: AsyncFocusGuard::capture(btn),
         };
-        let needs_protect_confirm = cfg.lock.is_strict()
-            && cfg.protect_until > deepwork_core::now()
-            && (!is_edit || (cfg.protect_until - original_protect).abs() > 1.0);
-        let proceed_with_protect_check = {
-            let (ed, cfg) = (ed.clone(), cfg.clone());
-            move || {
-                if needs_protect_confirm {
-                    let until = format_time(cfg.protect_until);
-                    let d = adw::AlertDialog::new(
-                        Some("Protect settings with strict lock?"),
-                        Some(&format!(
-                            "“{}” uses {} lock and its settings will stay protected until {until}.\n\n\
-                             You will not be able to stop, delete, or weaken this block until then.",
-                            cfg.name,
-                            cfg.lock.label(),
-                        )),
-                    );
-                    d.add_response("cancel", "Cancel");
-                    d.add_response("confirm", "Protect Settings");
-                    d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
-                    d.set_default_response(Some("cancel"));
-                    d.set_close_response("cancel");
-                    d.connect_response(None, move |_, resp| {
-                        if resp == "confirm" {
-                            do_save();
-                        }
-                    });
-                    d.present(Some(&ed.ctx.window));
-                } else {
-                    do_save();
-                }
-            }
-        };
-        if needs_hardcore_confirm(cfg.lock, original_lock) {
-            confirm_hardcore(&ed, proceed_with_protect_check);
+        if needs_hardcore_confirm(req.cfg.lock, req.original.lock) {
+            let ed_confirm = req.ed.clone();
+            confirm_hardcore(&ed_confirm, move || confirm_protect_if_needed(req));
         } else {
-            proceed_with_protect_check();
+            confirm_protect_if_needed(req);
         }
     });
 }
