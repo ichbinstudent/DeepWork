@@ -1,5 +1,6 @@
 use deepwork_core::model::LockKind;
 
+use super::confirm::DialogPhase;
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 
 #[test]
@@ -42,4 +43,68 @@ fn undo_grace_transitions_from_active_to_warning_to_expired() {
     assert_eq!(cleared.phase, UndoGracePhase::Expired);
     assert!(!cleared.can_undo);
     assert_eq!(cleared.countdown, "Locked");
+}
+
+#[test]
+fn dialog_phase_blocks_concurrent_confirm_and_extend() {
+    let mut phase = DialogPhase::Idle;
+    assert!(!phase.is_busy());
+    assert!(phase.should_cancel_on_close());
+
+    assert!(phase.begin_confirm());
+    assert_eq!(phase, DialogPhase::ConfirmInFlight);
+    assert!(phase.is_busy());
+    assert!(phase.should_cancel_on_close());
+    assert!(!phase.begin_confirm());
+    assert!(!phase.begin_extend());
+    assert_eq!(phase, DialogPhase::ConfirmInFlight);
+
+    phase.finish_idle();
+    assert_eq!(phase, DialogPhase::Idle);
+    assert!(!phase.is_busy());
+
+    assert!(phase.begin_extend());
+    assert_eq!(phase, DialogPhase::ExtendInFlight);
+    assert!(phase.is_busy());
+    assert!(phase.should_cancel_on_close());
+    assert!(!phase.begin_extend());
+    assert!(!phase.begin_confirm());
+    assert_eq!(phase, DialogPhase::ExtendInFlight);
+
+    phase.finish_idle();
+    assert_eq!(phase, DialogPhase::Idle);
+    assert!(!phase.is_busy());
+}
+
+#[test]
+fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
+    let mut completed = DialogPhase::Idle;
+    assert!(completed.begin_confirm());
+    completed.finish_success();
+    assert_eq!(completed, DialogPhase::Completed);
+    assert!(!completed.is_busy());
+    assert!(!completed.should_cancel_on_close());
+    assert!(!completed.begin_confirm());
+    assert!(!completed.begin_extend());
+    completed.finish_idle();
+    assert_eq!(completed, DialogPhase::Completed);
+    completed.mark_canceled();
+    assert_eq!(completed, DialogPhase::Completed);
+
+    for start in [
+        DialogPhase::Idle,
+        DialogPhase::ConfirmInFlight,
+        DialogPhase::ExtendInFlight,
+    ] {
+        let mut phase = start;
+        assert!(phase.should_cancel_on_close());
+        phase.mark_canceled();
+        assert_eq!(phase, DialogPhase::Canceled);
+        assert!(!phase.is_busy());
+        assert!(!phase.should_cancel_on_close());
+        assert!(!phase.begin_confirm());
+        assert!(!phase.begin_extend());
+        phase.finish_idle();
+        assert_eq!(phase, DialogPhase::Canceled);
+    }
 }
