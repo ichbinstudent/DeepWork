@@ -117,6 +117,15 @@ pub enum Request {
         ids: Vec<String>,
         minutes: u32,
     },
+    ScheduleSession {
+        id: String,
+        start_ts: f64,
+        end_ts: f64,
+    },
+    CancelScheduledSession {
+        id: String,
+        start_ts: f64,
+    },
     StopBlock {
         id: String,
     },
@@ -271,6 +280,9 @@ pub struct BlockStatus {
     /// respecting any active schedule pause or skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sched_start: Option<f64>,
+    /// Upcoming one-off scheduled sessions `[start_ts, end_ts]` (`start_ts > now`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming_sessions: Vec<[f64; 2]>,
     pub pause_until: f64,
     /// Cooldown deadline before another break may start (0 = none).
     #[serde(default)]
@@ -543,6 +555,11 @@ pub struct BrowserPolicyStatus {
     /// Number of allowed domains omitted because the list exceeded Firefox's
     /// 1,000-entry policy limit.
     pub firefox_allowed_truncated: usize,
+    /// Number of Firefox allowlist or path-exception rules suppressed (in whole
+    /// or for subdomains) because a conflicting narrower path or subdomain block
+    /// takes precedence.
+    #[serde(default)]
+    pub firefox_exceptions_suppressed: usize,
     /// Last browser policy write error from the enforcer, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -626,6 +643,7 @@ mod tests {
         assert_eq!(parsed.browser_policies.chromium_allowed_truncated, 0);
         assert_eq!(parsed.browser_policies.firefox_blocked_truncated, 0);
         assert_eq!(parsed.browser_policies.firefox_allowed_truncated, 0);
+        assert_eq!(parsed.browser_policies.firefox_exceptions_suppressed, 0);
         assert!(parsed.browser_policies.error.is_none());
     }
 
@@ -651,6 +669,7 @@ mod tests {
                 chromium_allowed_truncated: 3,
                 firefox_blocked_truncated: 24,
                 firefox_allowed_truncated: 3,
+                firefox_exceptions_suppressed: 2,
                 error: Some("permission denied".into()),
             },
             ..Default::default()

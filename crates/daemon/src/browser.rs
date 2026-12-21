@@ -15,7 +15,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use deepwork_core::model::{
-    domain_matches, website_rule_covered_by, website_rule_host, website_rule_parts,
+    domain_matches, website_rule_covered_by, website_rule_has_narrower_conflict, website_rule_host,
+    website_rule_overlaps, website_rule_parts,
 };
 use deepwork_core::protocol::{BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus};
 use serde_json::{Map, Value, json};
@@ -147,6 +148,11 @@ pub fn chromium_policy(
     }
 }
 
+struct FirefoxPolicyOutput {
+    value: Value,
+    exceptions_suppressed: usize,
+}
+
 /// Firefox's `policies.json` value with our settings merged into `current`,
 /// the file as it is now. Only `DNSOverHTTPS` and `WebsiteFilter` are ours,
 /// built on what `original` (the file before DeepWork touched it) had there.
@@ -161,12 +167,23 @@ pub fn firefox_policy(
     allowed: Option<&[String]>,
     exceptions: &[String],
 ) -> Value {
+    build_firefox_policy(current, original, domains, allowed, exceptions).value
+}
+
+fn build_firefox_policy(
+    current: &Value,
+    original: &Value,
+    domains: &[String],
+    allowed: Option<&[String]>,
+    exceptions: &[String],
+) -> FirefoxPolicyOutput {
     let mut root = current.as_object().cloned().unwrap_or_default();
     let mut policies = root
         .get("policies")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_else(Map::new);
+    let mut exceptions_suppressed = 0usize;
     if domains.is_empty() && allowed.is_none() {
         for name in ["DNSOverHTTPS", "WebsiteFilter"] {
             match original.pointer(&format!("/policies/{name}")) {
@@ -211,14 +228,27 @@ pub fn firefox_policy(
                         .take(FIREFOX_MAX_ENTRIES)
                         .collect::<BTreeSet<_>>()
                     {
+                        // Firefox evaluates Exceptions before Block without
+                        // path-specificity precedence: omit any exception that
+                        // conflicts with a narrower denied rule on the same (or
+                        // parent) host, and omit the wildcard subdomain pattern
+                        // when a strict subdomain has a conflicting denied rule.
+                        if has_apex_path_conflict(ex, domains) {
+                            exceptions_suppressed += 1;
+                            continue;
+                        }
                         let (apex, sub) = firefox_patterns(ex);
                         let apex_val = json!(apex);
                         if !ex_list.contains(&apex_val) {
                             ex_list.push(apex_val);
                         }
-                        let sub_val = json!(sub);
-                        if !ex_list.contains(&sub_val) {
-                            ex_list.push(sub_val);
+                        if has_subdomain_conflict(ex, domains) {
+                            exceptions_suppressed += 1;
+                        } else {
+                            let sub_val = json!(sub);
+                            if !ex_list.contains(&sub_val) {
+                                ex_list.push(sub_val);
+                            }
                         }
                     }
                     filter.insert("Exceptions".into(), Value::Array(ex_list));
@@ -255,17 +285,32 @@ pub fn firefox_policy(
                     .collect::<BTreeSet<_>>()
                 {
                     // Firefox evaluates Exceptions before Block without
-                    // host-specificity precedence: skip any allowed rule
-                    // that is itself denied (or under a denied parent), and
-                    // omit the wildcard subdomain exception when any subdomain
-                    // of `d` is denied so denied subdomains stay blocked.
+                    // host- or path-specificity precedence: skip any allowed
+                    // rule that is itself denied (or under a denied parent),
+                    // skip any allowed rule that conflicts with a narrower
+                    // denied path on the same (or parent) host, and omit the
+                    // wildcard subdomain exception when a strict subdomain has
+                    // a conflicting denied rule so denied subdomains/paths stay
+                    // blocked.
                     if is_denied_by_any(d, domains) {
                         continue;
                     }
+                    if has_apex_path_conflict(d, domains) {
+                        exceptions_suppressed += 1;
+                        continue;
+                    }
                     let (apex, sub) = firefox_patterns(d);
-                    ex_list.push(json!(apex));
-                    if !has_denied_subdomain(d, domains) {
-                        ex_list.push(json!(sub));
+                    let apex_val = json!(apex);
+                    if !ex_list.contains(&apex_val) {
+                        ex_list.push(apex_val);
+                    }
+                    if has_subdomain_conflict(d, domains) {
+                        exceptions_suppressed += 1;
+                    } else {
+                        let sub_val = json!(sub);
+                        if !ex_list.contains(&sub_val) {
+                            ex_list.push(sub_val);
+                        }
                     }
                 }
                 filter.insert("Exceptions".into(), Value::Array(ex_list));
@@ -275,7 +320,10 @@ pub fn firefox_policy(
         policies.insert("WebsiteFilter".into(), Value::Object(filter));
     }
     root.insert("policies".into(), Value::Object(policies));
-    Value::Object(root)
+    FirefoxPolicyOutput {
+        value: Value::Object(root),
+        exceptions_suppressed,
+    }
 }
 
 /// Whether `rule` is covered by any denied rule in `denied`.
@@ -285,12 +333,24 @@ fn is_denied_by_any(rule: &str, denied: &[String]) -> bool {
         .any(|blocked| website_rule_covered_by(rule, blocked))
 }
 
-/// Whether any strict subdomain of `rule`'s host is present in `denied`.
-fn has_denied_subdomain(rule: &str, denied: &[String]) -> bool {
+/// Whether any denied rule on `rule`'s host (or a parent host covering it) has
+/// a narrower, equal, or cross-overlapping path that `rule`'s apex pattern
+/// would bypass in Firefox `WebsiteFilter.Exceptions`.
+fn has_apex_path_conflict(rule: &str, denied: &[String]) -> bool {
     let host = website_rule_host(rule);
     denied.iter().any(|blocked| {
         let b_host = website_rule_host(blocked);
-        b_host != host && domain_matches(b_host, host)
+        domain_matches(host, b_host) && website_rule_has_narrower_conflict(rule, blocked)
+    })
+}
+
+/// Whether any denied rule on a strict subdomain of `rule`'s host overlaps
+/// `rule`'s wildcard subdomain pattern `*://*.<host><path>*`.
+fn has_subdomain_conflict(rule: &str, denied: &[String]) -> bool {
+    let host = website_rule_host(rule);
+    denied.iter().any(|blocked| {
+        let b_host = website_rule_host(blocked);
+        b_host != host && domain_matches(b_host, host) && website_rule_overlaps(rule, blocked)
     })
 }
 
@@ -345,6 +405,7 @@ struct FirefoxCache {
     last_policy_path: Option<PathBuf>,
     last_policy_stamp: Option<FileStamp>,
     restart_required: bool,
+    exceptions_suppressed: usize,
 }
 
 #[derive(Default)]
@@ -449,6 +510,7 @@ struct BackendOutcome {
     detected: bool,
     firefox_skipped_non_admin: bool,
     firefox_restart_required: bool,
+    firefox_exceptions_suppressed: usize,
 }
 
 fn build_status(
@@ -497,6 +559,11 @@ fn build_status(
         },
         firefox_allowed_truncated: if firefox_detected {
             firefox_slices.allowed_truncated
+        } else {
+            0
+        },
+        firefox_exceptions_suppressed: if firefox_detected {
+            firefox.firefox_exceptions_suppressed
         } else {
             0
         },
@@ -710,7 +777,11 @@ impl Policies {
                 dir.display()
             );
             outcome.firefox_skipped_non_admin = true;
-            self.lock_cache().firefox.restart_required = false;
+            {
+                let mut guard = self.lock_cache();
+                guard.firefox.restart_required = false;
+                guard.firefox.exceptions_suppressed = 0;
+            }
             outcome.browsers.push(BrowserEntry {
                 name: "Firefox".to_string(),
                 state: BrowserEnforcementState::SkippedNonAdmin,
@@ -719,8 +790,9 @@ impl Policies {
         }
 
         match self.apply_firefox(policy, domains, allowed, exceptions, slices) {
-            Ok(restart_required) => {
+            Ok((restart_required, exceptions_suppressed)) => {
                 outcome.firefox_restart_required = restart_required;
+                outcome.firefox_exceptions_suppressed = exceptions_suppressed;
                 let state = if restart_required {
                     BrowserEnforcementState::RestartRequired
                 } else {
@@ -854,7 +926,7 @@ impl Policies {
         allowed: Option<&[String]>,
         exceptions: &[String],
         slices: &PolicySlices<'_>,
-    ) -> std::io::Result<bool> {
+    ) -> std::io::Result<(bool, usize)> {
         let file = self.path(policy);
         let dir = file.parent().unwrap_or(Path::new("/"));
         let backup = self.firefox_backup();
@@ -871,7 +943,7 @@ impl Policies {
             && let Some(cached_backup) = ff.backup.as_ref()
             && file_stamp(&backup).as_ref() == Some(&cached_backup.stamp)
         {
-            return Ok(ff.restart_required);
+            return Ok((ff.restart_required, ff.exceptions_suppressed));
         }
 
         let current = read_policies(&file)?;
@@ -902,18 +974,23 @@ impl Policies {
             }
         };
         let current = current.map_or(Value::Null, |(_, v)| v);
-        let new = firefox_policy(&current, &original, domains, allowed, exceptions);
-        if new != current {
+        let out = build_firefox_policy(&current, &original, domains, allowed, exceptions);
+        if out.value != current {
             fs::create_dir_all(dir)?;
-            crate::write_atomic(&file, serde_json::to_string_pretty(&new)?.as_bytes(), 0o644)?;
+            crate::write_atomic(
+                &file,
+                serde_json::to_string_pretty(&out.value)?.as_bytes(),
+                0o644,
+            )?;
             ff.restart_required = true;
         }
+        ff.exceptions_suppressed = out.exceptions_suppressed;
         ff.last_domains = Some(slices.domains.to_vec());
         ff.last_allowed = Some(slices.allowed.map(<[String]>::to_vec));
         ff.last_exceptions = Some(slices.exceptions.to_vec());
         ff.last_policy_path = Some(file.clone());
         ff.last_policy_stamp = file_stamp(&file);
-        Ok(ff.restart_required)
+        Ok((ff.restart_required, ff.exceptions_suppressed))
     }
 
     /// Take our settings out of Firefox's `policies.json` again, so nothing
@@ -929,6 +1006,7 @@ impl Policies {
         ff.last_policy_path = None;
         ff.last_policy_stamp = None;
         ff.restart_required = false;
+        ff.exceptions_suppressed = 0;
 
         let (orig, original) = match ff.backup.as_ref() {
             Some(b) if file_stamp(&backup).as_ref() == Some(&b.stamp) => {
@@ -981,6 +1059,7 @@ impl Policies {
             let mut guard = self.lock_cache();
             guard.chromium = None;
             guard.firefox.restart_required = false;
+            guard.firefox.exceptions_suppressed = 0;
             guard.status = BrowserPolicyStatus::default();
         }
         if let Some(store) = &self.layout.chromium_store {

@@ -415,6 +415,14 @@ impl Daemon {
         }
     }
 
+    fn block_in_undo_grace_at(&self, b: &Block, now: f64, mow: f64, zone: &TimeZone) -> bool {
+        if let Some(compiled) = self.compiled_schedules.get(&b.id) {
+            b.in_undo_grace_at(now, compiled, mow, zone)
+        } else {
+            b.in_undo_grace_in(now, zone)
+        }
+    }
+
     fn block_blocks_nothing(&self, b: &Block) -> bool {
         if b.config.allowed_websites().is_some()
             || b.config.allowed_apps().is_some()

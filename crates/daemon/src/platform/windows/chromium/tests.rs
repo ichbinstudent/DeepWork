@@ -261,3 +261,132 @@ fn registry_policies_detect_and_heal_live_tampering() {
     unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn registry_policies_reconcile_stale_allowlist_after_daemon_restart() {
+    let root = format!(r"Software\DeepWorkRestartTest{}", std::process::id());
+    let dir = std::env::temp_dir().join(format!("deepwork-reg-restart-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let hkcu = Hive::User.hkey();
+    let chrome = format!(r"{root}\Google\Chrome");
+
+    // Case 1: No pre-DeepWork URLAllowlist.
+    // Daemon instance 1 applies allowlist mode, writing URLAllowlist.
+    {
+        let s1 = store(&root, &dir);
+        assert!(
+            s1.write(&domains(&["reddit.com"]), Some(&domains(&["docs.rs"])), &[])
+                .unwrap()
+        );
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(key.read_list("URLAllowlist").unwrap(), ["docs.rs"]);
+    }
+
+    // Daemon restarts (fresh RegistryPolicies with empty in-memory cache) and
+    // transitions to block-only mode while another block stays active.
+    {
+        let s2 = store(&root, &dir);
+        assert!(s2.write(&domains(&["reddit.com"]), None, &[]).unwrap());
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert_eq!(key.read_list("URLBlocklist").unwrap(), ["reddit.com"]);
+        assert!(
+            key.read_list("URLAllowlist").is_none(),
+            "stale URLAllowlist must be removed after daemon restart"
+        );
+        // Subsequent identical write hits the fast path.
+        assert!(!s2.write(&domains(&["reddit.com"]), None, &[]).unwrap());
+        assert!(s2.write(&[], None, &[]).unwrap());
+    }
+
+    // Case 2: Pre-DeepWork administrator URLAllowlist exists.
+    // It must be restored to its saved baseline after restart when transitioning
+    // from block-mode exceptions to block-only mode.
+    let root2 = format!("{root}-admin");
+    let dir2 = dir.join("admin");
+    fs::create_dir_all(&dir2).unwrap();
+    let chrome2 = format!(r"{root2}\Google\Chrome");
+    {
+        let key = Key::create(hkcu, &chrome2).unwrap();
+        key.write_list("URLAllowlist", &["corp.internal".into()])
+            .unwrap();
+    }
+    {
+        let s1 = store(&root2, &dir2);
+        assert!(
+            s1.write(
+                &domains(&["youtube.com"]),
+                None,
+                &domains(&["youtube.com/@mitocw"])
+            )
+            .unwrap()
+        );
+        let key = Key::open(hkcu, &chrome2, false).unwrap();
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            ["corp.internal", "youtube.com/@mitocw"]
+        );
+    }
+    {
+        let s2 = store(&root2, &dir2);
+        assert!(s2.write(&domains(&["youtube.com"]), None, &[]).unwrap());
+        let key = Key::open(hkcu, &chrome2, false).unwrap();
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap(),
+            ["corp.internal"],
+            "pre-DeepWork URLAllowlist baseline must be restored after daemon restart"
+        );
+        assert!(!s2.write(&domains(&["youtube.com"]), None, &[]).unwrap());
+        assert!(s2.write(&[], None, &[]).unwrap());
+    }
+
+    // SAFETY: valid paths under HKCU test root.
+    unsafe { RegDeleteTreeW(hkcu, wide(&root2).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root2).as_ptr(), KEY_WOW64_64KEY, 0) };
+    unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn registry_policies_fast_path_reconciles_stale_allowlist_in_block_only_mode() {
+    let root = format!(r"Software\DeepWorkFastPathTest{}", std::process::id());
+    let dir = std::env::temp_dir().join(format!("deepwork-reg-fastpath-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let hkcu = Hive::User.hkey();
+    let chrome = format!(r"{root}\Google\Chrome");
+
+    let s = store(&root, &dir);
+    let blocked = domains(&["reddit.com"]);
+
+    // Enter block-only mode and warm the in-memory cache.
+    assert!(s.write(&blocked, None, &[]).unwrap());
+    assert!(!s.write(&blocked, None, &[]).unwrap());
+
+    // Inject a stale URLAllowlist into the live registry while cache.written
+    // still matches `desired` for block-only mode.
+    {
+        let key = Key::open(hkcu, &chrome, true).unwrap();
+        key.write_list("URLAllowlist", &["reddit.com".into()])
+            .unwrap();
+    }
+
+    // Fast path must detect the stale absent backup-tracked key and remove it.
+    assert!(s.write(&blocked, None, &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &chrome, false).unwrap();
+        assert!(
+            key.read_list("URLAllowlist").is_none(),
+            "fast path must reconcile stale URLAllowlist"
+        );
+    }
+    // Next tick is clean and hits the fast path again.
+    assert!(!s.write(&blocked, None, &[]).unwrap());
+
+    assert!(s.write(&[], None, &[]).unwrap());
+    // SAFETY: valid path under HKCU test root.
+    unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
+    let _ = fs::remove_dir_all(dir);
+}

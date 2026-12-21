@@ -24,6 +24,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::client::ClientError;
+use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
 use crate::platform::tray::Tray;
@@ -158,6 +160,22 @@ fn tray_start_decision(
         TrayStartDecision::Execute(dialogs::effective_minutes(block, minutes))
     } else {
         TrayStartDecision::Execute(minutes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TraySkipScheduleDecision {
+    Dialog,
+    Execute,
+}
+
+fn tray_skip_schedule_decision(
+    block: &deepwork_core::protocol::BlockStatus,
+) -> TraySkipScheduleDecision {
+    if platform::tray_menu::schedule_skip_needs_dialog(block) {
+        TraySkipScheduleDecision::Dialog
+    } else {
+        TraySkipScheduleDecision::Execute
     }
 }
 
@@ -314,6 +332,57 @@ impl App {
             Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b, None)),
             Action::Unlock(id) => with_block(&id, &|ctx, b| dialogs::unlock(ctx, b)),
             Action::Break(id) => with_block(&id, &|ctx, b| dialogs::take_break(ctx, b)),
+            Action::Freeze(minutes) => {
+                dialogs::confirm_freeze(&self.show(Some("freeze")), minutes);
+            }
+            Action::SkipNextFreeze => self.report(|c| c.skip_next_freeze().map(|_| ())),
+            Action::PauseSchedule(id) => {
+                with_block(&id, &|ctx, b| dialogs::pause_schedule(ctx, b));
+            }
+            Action::SkipNextSchedule(id) => {
+                if let Some(b) = self.store.block(&id) {
+                    match tray_skip_schedule_decision(&b) {
+                        TraySkipScheduleDecision::Dialog => {
+                            dialogs::skip_next_schedule(&self.show(Some("focus")), &b);
+                        }
+                        TraySkipScheduleDecision::Execute => {
+                            let app = Rc::downgrade(self);
+                            let id_rpc = id.clone();
+                            self.store.run_and_refresh(
+                                move |c| c.skip_next_schedule(&id_rpc),
+                                move |r| match r {
+                                    Ok(()) => {}
+                                    Err(ClientError::Refused {
+                                        code: Some(ErrorCode::Cooldown),
+                                        ..
+                                    }) => {
+                                        if let Some(app) = app.upgrade()
+                                            && let Some(b) = app.store.block(&id)
+                                        {
+                                            dialogs::skip_next_schedule(
+                                                &app.show(Some("focus")),
+                                                &b,
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Some(app) = app.upgrade() {
+                                            app.send(
+                                                "deepwork-error",
+                                                "DeepWork",
+                                                &util::log_and_format_client_error(&e),
+                                                NotificationUrgency::Error,
+                                                "app.show",
+                                            );
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Action::ResumeSchedule(id) => self.report(move |c| c.resume_schedule(&id)),
             Action::ToggleTimer => self.store.refresh(),
             Action::Quit => self.request_quit(),
         }

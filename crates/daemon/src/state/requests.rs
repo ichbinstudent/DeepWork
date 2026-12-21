@@ -144,6 +144,14 @@ impl Daemon {
             Request::DeleteBlock { id } => wrap(self.delete(&id, now)),
             Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
             Request::StartBlocks { ids, minutes } => wrap(self.start_blocks(&ids, minutes, now)),
+            Request::ScheduleSession {
+                id,
+                start_ts,
+                end_ts,
+            } => wrap(self.schedule_session(&id, start_ts, end_ts, now)),
+            Request::CancelScheduledSession { id, start_ts } => {
+                wrap(self.cancel_scheduled_session(&id, start_ts, now))
+            }
             Request::StopBlock { id } => wrap(self.stop(&id, now)),
             Request::CancelExit { id } => wrap(self.cancel_exit(&id)),
             Request::ExtendExit { id } => wrap(self.extend_exit(&id, now)),
