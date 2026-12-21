@@ -289,3 +289,259 @@ fn rescue_cmdline_detection() {
     assert!(is_rescue_cmdline("root=/dev/sda1 1"));
     assert!(!is_rescue_cmdline("root=/dev/sda1 rescue_mode=0"));
 }
+
+fn test_defaults() -> platform::Paths {
+    platform::Paths {
+        state_dir: PathBuf::from("/var/lib/deepwork"),
+        config: PathBuf::from("/etc/deepwork/config.json"),
+    }
+}
+
+#[test]
+fn parse_cli_args_defaults_to_serve() {
+    let action = parse_cli_args(std::iter::empty::<&str>(), test_defaults()).unwrap();
+    let CliAction::Serve {
+        opts,
+        config_path,
+        socket,
+    } = action
+    else {
+        panic!("expected Serve action, got {action:?}");
+    };
+    assert_eq!(opts.root, PathBuf::from("/"));
+    assert_eq!(opts.state_dir, PathBuf::from("/var/lib/deepwork"));
+    assert!(!opts.sandbox);
+    assert!(!opts.force_net);
+    assert_eq!(opts.filter_uid_min, platform::DEFAULT_UID_MIN);
+    assert_eq!(opts.filter_ports, (0, 0));
+    assert_eq!(config_path, PathBuf::from("/etc/deepwork/config.json"));
+    assert_eq!(socket, PathBuf::from(DEFAULT_SOCKET));
+}
+
+#[test]
+fn parse_cli_args_ignores_service_flag_and_parses_serve_flags() {
+    let action = parse_cli_args(
+        [
+            "--service",
+            "--net",
+            "--filter-uid-min",
+            "2000",
+            "--proxy-ports",
+            "8443,8080",
+            "--socket",
+            "/run/custom.sock",
+        ],
+        test_defaults(),
+    )
+    .unwrap();
+    let CliAction::Serve {
+        opts,
+        config_path,
+        socket,
+    } = action
+    else {
+        panic!("expected Serve action, got {action:?}");
+    };
+    assert!(opts.force_net);
+    assert_eq!(opts.filter_uid_min, 2000);
+    assert_eq!(opts.filter_ports, (8443, 8080));
+    assert_eq!(config_path, PathBuf::from("/etc/deepwork/config.json"));
+    assert_eq!(socket, PathBuf::from("/run/custom.sock"));
+}
+
+#[test]
+fn parse_cli_args_sandbox_overrides_paths_and_respects_socket_order() {
+    // --sandbox alone sets root, state_dir, config_path, and default sandbox socket.
+    let action = parse_cli_args(["--sandbox", "/tmp/dw-sb"], test_defaults()).unwrap();
+    let CliAction::Serve {
+        opts,
+        config_path,
+        socket,
+    } = action
+    else {
+        panic!("expected Serve action, got {action:?}");
+    };
+    assert!(opts.sandbox);
+    assert_eq!(opts.root, PathBuf::from("/tmp/dw-sb"));
+    assert_eq!(opts.state_dir, PathBuf::from("/tmp/dw-sb/state"));
+    assert_eq!(config_path, PathBuf::from("/tmp/dw-sb/config.json"));
+    assert_eq!(socket, PathBuf::from("/tmp/dw-sb/deepwork.sock"));
+
+    // --socket before --sandbox keeps the explicit socket.
+    let action = parse_cli_args(
+        ["--socket", "/tmp/explicit.sock", "--sandbox", "/tmp/dw-sb"],
+        test_defaults(),
+    )
+    .unwrap();
+    let CliAction::Serve {
+        opts,
+        config_path,
+        socket,
+    } = action
+    else {
+        panic!("expected Serve action, got {action:?}");
+    };
+    assert!(opts.sandbox);
+    assert_eq!(opts.state_dir, PathBuf::from("/tmp/dw-sb/state"));
+    assert_eq!(config_path, PathBuf::from("/tmp/dw-sb/config.json"));
+    assert_eq!(socket, PathBuf::from("/tmp/explicit.sock"));
+
+    // --socket after --sandbox overrides the sandbox default socket.
+    let action = parse_cli_args(
+        ["--sandbox", "/tmp/dw-sb", "--socket", "/tmp/after.sock"],
+        test_defaults(),
+    )
+    .unwrap();
+    let CliAction::Serve { socket, .. } = action else {
+        panic!("expected Serve action, got {action:?}");
+    };
+    assert_eq!(socket, PathBuf::from("/tmp/after.sock"));
+}
+
+#[test]
+fn parse_cli_args_one_shot_commands_and_version_short_circuit() {
+    // --allow-user with --sandbox preserves sandbox state_dir and config_path.
+    let action = parse_cli_args(
+        ["--sandbox", "/tmp/dw-sb", "--allow-user", "1001"],
+        test_defaults(),
+    )
+    .unwrap();
+    let CliAction::AllowUser {
+        opts,
+        config_path,
+        id,
+    } = action
+    else {
+        panic!("expected AllowUser action, got {action:?}");
+    };
+    assert!(opts.sandbox);
+    assert_eq!(opts.state_dir, PathBuf::from("/tmp/dw-sb/state"));
+    assert_eq!(config_path, PathBuf::from("/tmp/dw-sb/config.json"));
+    assert_eq!(id, "1001");
+
+    // --cleanup with and without --force-recovery.
+    let action = parse_cli_args(["--cleanup"], test_defaults()).unwrap();
+    let CliAction::Cleanup {
+        opts,
+        force_recovery,
+    } = action
+    else {
+        panic!("expected Cleanup action, got {action:?}");
+    };
+    assert!(!opts.sandbox);
+    assert!(!force_recovery);
+
+    let action = parse_cli_args(["--cleanup", "--force-recovery"], test_defaults()).unwrap();
+    let CliAction::Cleanup { force_recovery, .. } = action else {
+        panic!("expected Cleanup action, got {action:?}");
+    };
+    assert!(force_recovery);
+
+    // --version short-circuits immediately before trailing arguments or validation.
+    assert!(matches!(
+        parse_cli_args(["--version"], test_defaults()),
+        Ok(CliAction::Version)
+    ));
+    assert!(matches!(
+        parse_cli_args(
+            ["--force-recovery", "--version", "--unknown-flag"],
+            test_defaults(),
+        ),
+        Ok(CliAction::Version)
+    ));
+}
+
+#[test]
+fn parse_cli_args_rejects_invalid_flags_and_values() {
+    // Unknown flag.
+    assert_eq!(
+        parse_cli_args(["--bogus"], test_defaults()).unwrap_err(),
+        CliError::Usage
+    );
+
+    // Missing required values.
+    for flag in [
+        "--allow-user",
+        "--sandbox",
+        "--socket",
+        "--filter-uid-min",
+        "--proxy-ports",
+    ] {
+        assert_eq!(
+            parse_cli_args([flag], test_defaults()).unwrap_err(),
+            CliError::Usage,
+            "expected usage error for missing value after {flag}"
+        );
+    }
+
+    // Invalid --filter-uid-min values.
+    for bad in ["-1", "abc", "99999999999999"] {
+        assert_eq!(
+            parse_cli_args(["--filter-uid-min", bad], test_defaults()).unwrap_err(),
+            CliError::Usage,
+            "expected usage error for --filter-uid-min {bad}"
+        );
+    }
+
+    // Invalid --proxy-ports values.
+    for bad in ["8443", "8443,", ",8080", "abc,8080", "8443,70000", "1,2,3"] {
+        assert_eq!(
+            parse_cli_args(["--proxy-ports", bad], test_defaults()).unwrap_err(),
+            CliError::Usage,
+            "expected usage error for --proxy-ports {bad}"
+        );
+    }
+
+    // --force-recovery without --cleanup returns a specific message error.
+    assert_eq!(
+        parse_cli_args(["--force-recovery"], test_defaults()).unwrap_err(),
+        CliError::Message("--force-recovery may only be used with --cleanup")
+    );
+}
+
+#[test]
+fn format_startup_banner_lists_only_unavailable_capabilities() {
+    use deepwork_core::protocol::Capabilities;
+
+    let all = Capabilities {
+        os: "linux".into(),
+        websites: true,
+        website_allowlist: true,
+        website_allowlist_network: true,
+        browser_policies: true,
+        chromium_policies: true,
+        firefox_policies: true,
+        apps: true,
+        app_allowlist: true,
+        window_titles: true,
+        encrypted_dns: true,
+        https_filter: true,
+        tunnels: true,
+        freeze: true,
+        restart_lock: true,
+        hardcore: true,
+        usage_limit_apps: true,
+        usage_limit_websites: true,
+    };
+    assert_eq!(
+        format_startup_banner(&all, Path::new("/run/deepwork.sock")),
+        format!(
+            "deepwork: daemon {} running on linux, socket /run/deepwork.sock",
+            deepwork_core::VERSION
+        )
+    );
+
+    let partial = Capabilities {
+        apps: false,
+        https_filter: false,
+        hardcore: false,
+        ..all
+    };
+    assert_eq!(
+        format_startup_banner(&partial, Path::new("/tmp/dw.sock")),
+        format!(
+            "deepwork: daemon {} running on linux, socket /tmp/dw.sock (not available here: apps, HTTPS filter, hardcore)",
+            deepwork_core::VERSION
+        )
+    );
+}
