@@ -65,6 +65,16 @@ check-ps1:
         echo "warning: 'pwsh' not installed; skipping PowerShell AST syntax check (ASCII check passed)." >&2
     fi
 
+# Run the Windows E2E Defender fallback unit test (ci.yml: portable; works on Windows, Linux, and macOS with pwsh)
+test-ps1:
+    #!/bin/sh
+    set -eu
+    if command -v pwsh >/dev/null 2>&1; then
+        pwsh -NoProfile -File .github/scripts/test-windows-e2e-defender.ps1
+    else
+        echo "warning: 'pwsh' not installed; skipping Windows E2E Defender fallback test." >&2
+    fi
+
 # Validate Linux desktop entry and AppStream metadata (ci.yml: linux-packages -> Lint)
 check-linux-meta:
     desktop-file-validate data/*.desktop
@@ -90,7 +100,7 @@ check-py:
 lint-scripts: shellcheck actionlint check-py
 
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
-check-portable: fmt clippy-portable test-portable check-ps1
+check-portable: fmt clippy-portable test-portable check-ps1 test-ps1
 
 # Run the full local CI suite
-check-all: fmt clippy test deny check-ps1 check-linux-meta lint-scripts
+check-all: fmt clippy test deny check-ps1 test-ps1 check-linux-meta lint-scripts
