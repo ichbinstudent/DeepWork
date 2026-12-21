@@ -934,3 +934,117 @@ fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
     );
     assert_eq!(d_skip.p.frozen_until, 0.0);
 }
+
+#[test]
+fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
+    let mut d = daemon_with_caps(Capabilities::all("Linux"));
+    let block_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Existing".into(),
+                    websites: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let m = minute_of_week_in(T, &system_zone()).floor() as u32;
+    assert!(m >= 120 && m + 120 <= WEEK_MINUTES);
+    let win_start = m + 10;
+    let win_end = m + 70;
+    let settings = Settings {
+        freeze_schedule: vec![[win_start, win_end]],
+        freeze_schedule_enabled: true,
+        ..Settings::default()
+    };
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: settings.clone()
+            },
+            T
+        )
+        .ok
+    );
+
+    let inside = T + 15.0 * 60.0;
+    assert!(d.tick(inside, 1.0, 1.0).frozen);
+    let snapshot_blocks = d.p.blocks.clone();
+
+    // Editing an existing block via ImportMode::Merge during a scheduled freeze is refused.
+    let edit_res = d.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                exported_at: None,
+                deepwork_version: None,
+                blocks: vec![ExportBlock {
+                    id: Some(block_id.clone()),
+                    config: BlockConfig {
+                        name: "Existing".into(),
+                        websites: vec!["reddit.com".into(), "x.com".into()],
+                        ..Default::default()
+                    },
+                    had_password: false,
+                }],
+                settings: settings.clone(),
+                stats: None,
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        inside,
+    );
+    assert!(!edit_res.ok);
+    assert_eq!(edit_res.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.blocks, snapshot_blocks);
+
+    // Skipping the unchanged block and adding a new block via Merge still succeeds.
+    let add_skip_res = d.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                exported_at: None,
+                deepwork_version: None,
+                blocks: vec![
+                    ExportBlock {
+                        id: Some(block_id),
+                        config: BlockConfig {
+                            name: "Existing".into(),
+                            websites: vec!["reddit.com".into()],
+                            ..Default::default()
+                        },
+                        had_password: false,
+                    },
+                    ExportBlock {
+                        id: None,
+                        config: BlockConfig {
+                            name: "Added".into(),
+                            websites: vec!["youtube.com".into()],
+                            ..Default::default()
+                        },
+                        had_password: false,
+                    },
+                ],
+                settings,
+                stats: None,
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        inside,
+    );
+    assert!(add_skip_res.ok, "{:?}", add_skip_res.error);
+    let report: ImportReport = serde_json::from_value(add_skip_res.data).unwrap();
+    assert_eq!(report.blocks_added, 1);
+    assert_eq!(report.blocks_skipped, 1);
+    assert_eq!(report.blocks_updated, 0);
+    assert_eq!(d.p.blocks.len(), 2);
+}

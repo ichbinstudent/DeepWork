@@ -522,6 +522,8 @@ fn format_startup_banner_lists_only_unavailable_capabilities() {
         hardcore: true,
         usage_limit_apps: true,
         usage_limit_websites: true,
+        idle_detection: true,
+        foreground_metering: true,
     };
     assert_eq!(
         format_startup_banner(&all, Path::new("/run/deepwork.sock")),

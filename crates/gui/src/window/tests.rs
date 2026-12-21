@@ -571,6 +571,8 @@ fn windows_caps() -> Capabilities {
         hardcore: false,
         usage_limit_apps: true,
         usage_limit_websites: false,
+        idle_detection: true,
+        foreground_metering: true,
     }
 }
 
@@ -594,6 +596,8 @@ fn macos_caps() -> Capabilities {
         hardcore: false,
         usage_limit_apps: false,
         usage_limit_websites: false,
+        idle_detection: false,
+        foreground_metering: false,
     }
 }
 

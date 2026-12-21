@@ -55,6 +55,31 @@ pub struct Paths {
     pub config: PathBuf,
 }
 
+/// Snapshot of OS user activity for idle and screen-lock gating.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserActivity {
+    /// Whether the active graphical session is currently locked.
+    pub locked: bool,
+    /// How long the user has been idle without input, if reported by the OS.
+    pub idle_for: Option<Duration>,
+}
+
+impl UserActivity {
+    /// Whether the user counts as active for focus statistics and usage
+    /// metering under `idle_timeout_minutes` (`0` disables the idle timeout,
+    /// while screen-lock still pauses accounting).
+    pub fn is_active(&self, idle_timeout_minutes: u32) -> bool {
+        if self.locked {
+            return false;
+        }
+        if idle_timeout_minutes == 0 {
+            return true;
+        }
+        let threshold = Duration::from_secs(u64::from(idle_timeout_minutes) * 60);
+        self.idle_for.is_none_or(|d| d < threshold)
+    }
+}
+
 /// Small, stateless OS services.
 pub trait System: Send {
     /// The hosts file, if websites can be blocked through it.
@@ -76,6 +101,15 @@ pub trait System: Send {
     }
     /// An id that changes with every boot (needed by the "Until restart" lock).
     fn boot_id(&self) -> Option<String> {
+        None
+    }
+    /// Whether [`System::user_activity`] can detect OS idle and screen-lock state.
+    fn supports_idle_detection(&self) -> bool {
+        false
+    }
+    /// Current user activity snapshot (session lock and idle duration), or
+    /// `None` if unavailable on this OS or session.
+    fn user_activity(&self) -> Option<UserActivity> {
         None
     }
 }
@@ -173,7 +207,8 @@ pub struct WindowClose {
 }
 
 /// Enumerating visible top-level windows and politely asking matching ones
-/// to close (never terminating the host process).
+/// to close (never terminating the host process), plus foreground-window and
+/// session-activity queries when supported by the desktop session.
 pub trait WindowGuard: Send {
     /// Whether window-title inspection is currently available on this session.
     fn available(&self) -> bool {
@@ -182,6 +217,29 @@ pub trait WindowGuard: Send {
     /// Inspect visible top-level windows and politely close those matching any
     /// `(pattern, block_name)` rule.
     fn close_matching(&mut self, rules: &[(String, String)]) -> Vec<WindowClose>;
+    /// Whether [`WindowGuard::foreground_pids`] can inspect the active
+    /// foreground window PID on this session.
+    fn supports_foreground_pids(&self) -> bool {
+        false
+    }
+    /// Return the PID(s) owning the currently focused foreground window(s), or
+    /// `None` if foreground inspection is unavailable (falling back to
+    /// process-table metering). An empty `Some` set means inspection succeeded
+    /// and no application window currently holds foreground focus.
+    fn foreground_pids(&mut self) -> Option<HashSet<u32>> {
+        None
+    }
+    /// Whether [`WindowGuard::user_activity`] can detect OS idle and
+    /// screen-lock state (used on platforms like Windows where input idle
+    /// queries run inside the interactive user session).
+    fn supports_idle_detection(&self) -> bool {
+        false
+    }
+    /// Current user activity snapshot from the interactive desktop session, or
+    /// `None` if not provided by the window guard.
+    fn user_activity(&mut self) -> Option<UserActivity> {
+        None
+    }
 }
 
 /// Everything the daemon needs from the OS. `None` = not supported.
@@ -202,6 +260,15 @@ impl Platform {
         let chromium_policies = self.browsers.as_ref().is_some_and(Layout::has_chromium);
         let firefox_policies = self.browsers.as_ref().is_some_and(Layout::has_firefox);
         let browser_policies = chromium_policies || firefox_policies;
+        let idle_detection = self.system.supports_idle_detection()
+            || self
+                .windows
+                .as_ref()
+                .is_some_and(|w| w.supports_idle_detection());
+        let foreground_metering = self
+            .windows
+            .as_ref()
+            .is_some_and(|w| w.supports_foreground_pids());
         Capabilities {
             os: self.os.into(),
             websites: self.system.hosts_file().is_some(),
@@ -221,6 +288,8 @@ impl Platform {
             hardcore: self.admin.is_some(),
             usage_limit_apps: self.processes.is_some(),
             usage_limit_websites: net.filter,
+            idle_detection,
+            foreground_metering,
         }
     }
 }
