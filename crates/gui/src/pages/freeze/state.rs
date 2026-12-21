@@ -1,0 +1,338 @@
+//! Pure state models and schedule helpers for the Freeze page.
+
+use deepwork_core::model::{
+    CompiledSchedule, Settings, current_zone, normalize_schedule, validate_freeze_schedule,
+};
+use deepwork_core::until::LocalDateTimeTarget;
+use deepwork_core::{describe_schedule, format_duration, format_time};
+
+pub(super) const MODE_DURATION: u32 = 0;
+pub(super) const MODE_UNTIL: u32 = 1;
+pub(super) const MODE_CHOICES: &[(u32, &str)] =
+    &[(MODE_DURATION, "Duration"), (MODE_UNTIL, "Until")];
+
+pub(super) const CHOICES: &[(u32, &str)] = &[
+    (15, "15 min"),
+    (30, "30 min"),
+    (60, "1 hour"),
+    (120, "2 hours"),
+    (240, "4 hours"),
+];
+
+pub(super) const DESCRIPTION: &str = "Lock your whole computer for a while. The screen locks right away and \
+     locks again every time it's unlocked, until the timer runs out. There's no way to end it early.";
+
+const IMMINENT_FREEZE_SECS: f64 = 60.0 * 60.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NextFreezeDisplay {
+    pub(super) title: String,
+    pub(super) subtitle: String,
+    pub(super) can_skip: bool,
+    pub(super) imminent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RemoteSync {
+    Unchanged,
+    UpdatedClean,
+    UpdatedWhileDirty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SaveStart {
+    AlreadySaving,
+    Invalid(String),
+    Started {
+        ranges: Vec<[u32; 2]>,
+        enabled: bool,
+    },
+}
+
+/// Pure UI state for the immediate-freeze controls (duration vs. until-time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ImmediateFreezeState {
+    pub(super) mode: u32,
+    pub(super) minutes: u32,
+    pub(super) until_date: (i16, i8, i8),
+    pub(super) date_pinned: bool,
+    pub(super) updating: bool,
+    pub(super) cal_syncing: bool,
+}
+
+impl ImmediateFreezeState {
+    pub(super) fn new(init_target: LocalDateTimeTarget) -> Self {
+        Self {
+            mode: MODE_DURATION,
+            minutes: 30,
+            until_date: (init_target.year, init_target.month, init_target.day),
+            date_pinned: false,
+            updating: false,
+            cal_syncing: false,
+        }
+    }
+
+    pub(super) fn until_target(&self, hour: u8, minute: u8) -> LocalDateTimeTarget {
+        let (year, month, day) = self.until_date;
+        LocalDateTimeTarget {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+        }
+    }
+
+    pub(super) fn set_until_date(&mut self, year: i16, month: i8, day: i8) {
+        self.until_date = (year, month, day);
+    }
+
+    pub(super) fn pin_date(&mut self, year: i16, month: i8, day: i8) {
+        self.until_date = (year, month, day);
+        self.date_pinned = true;
+    }
+}
+
+/// Pure draft/saved reconciliation state machine for the recurring freeze schedule.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ScheduleDraftState {
+    draft_ranges: Vec<[u32; 2]>,
+    draft_enabled: bool,
+    saved_ranges: Vec<[u32; 2]>,
+    saved_enabled: bool,
+    syncing: bool,
+    saving: bool,
+    dirty: bool,
+}
+
+impl ScheduleDraftState {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    pub(super) fn set_syncing(&mut self, syncing: bool) {
+        self.syncing = syncing;
+    }
+
+    pub(super) fn can_save_or_reset(&self) -> bool {
+        self.dirty && !self.saving
+    }
+
+    pub(super) fn subtitle(&self) -> String {
+        describe_schedule(&self.draft_ranges)
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft_ranges(&self) -> &[[u32; 2]] {
+        &self.draft_ranges
+    }
+
+    #[cfg(test)]
+    pub(super) fn draft_enabled(&self) -> bool {
+        self.draft_enabled
+    }
+
+    #[cfg(test)]
+    pub(super) fn saved_ranges(&self) -> &[[u32; 2]] {
+        &self.saved_ranges
+    }
+
+    #[cfg(test)]
+    pub(super) fn saved_enabled(&self) -> bool {
+        self.saved_enabled
+    }
+
+    fn recompute_dirty(&mut self) {
+        self.dirty =
+            self.draft_ranges != self.saved_ranges || self.draft_enabled != self.saved_enabled;
+    }
+
+    /// Applies a preset range list (normalized) to the draft and returns the normalized ranges.
+    pub(super) fn apply_preset(&mut self, ranges: &[[u32; 2]]) -> Vec<[u32; 2]> {
+        let next = normalize_schedule(ranges);
+        self.draft_ranges = next.clone();
+        self.recompute_dirty();
+        next
+    }
+
+    /// Updates the draft from a `ScheduleGrid` change. Returns `Some(normalized)` when the
+    /// grid should be re-synced with normalized ranges.
+    pub(super) fn apply_grid_change(&mut self, ranges: &[[u32; 2]]) -> Option<Vec<[u32; 2]>> {
+        let normalized = normalize_schedule(ranges);
+        let needs_grid_sync = normalized.as_slice() != ranges;
+        self.draft_ranges = normalized;
+        self.recompute_dirty();
+        needs_grid_sync.then(|| self.draft_ranges.clone())
+    }
+
+    /// Handles a switch toggle. Returns `false` when suppressed by an active widget sync.
+    pub(super) fn set_draft_enabled(&mut self, enabled: bool) -> bool {
+        if self.syncing {
+            return false;
+        }
+        self.draft_enabled = enabled;
+        self.recompute_dirty();
+        true
+    }
+
+    /// Discards local draft edits and returns `(saved_ranges, saved_enabled)`.
+    pub(super) fn reset(&mut self) -> (Vec<[u32; 2]>, bool) {
+        self.draft_ranges = self.saved_ranges.clone();
+        self.draft_enabled = self.saved_enabled;
+        self.recompute_dirty();
+        (self.draft_ranges.clone(), self.draft_enabled)
+    }
+
+    /// Validates the draft and enters the `saving` state if not already saving.
+    pub(super) fn begin_save(&mut self) -> SaveStart {
+        if self.saving {
+            return SaveStart::AlreadySaving;
+        }
+        match validate_freeze_schedule(&self.draft_ranges) {
+            Ok(ranges) => {
+                self.saving = true;
+                SaveStart::Started {
+                    ranges,
+                    enabled: self.draft_enabled,
+                }
+            }
+            Err(e) => SaveStart::Invalid(e.0),
+        }
+    }
+
+    /// Completes an in-flight save. Passing `Some((ranges, enabled))` commits the saved
+    /// daemon state to both `saved_*` and `draft_*`; passing `None` preserves the draft.
+    pub(super) fn finish_save(&mut self, synced: Option<(&[[u32; 2]], bool)>) {
+        self.saving = false;
+        if let Some((ranges, enabled)) = synced {
+            self.saved_ranges = ranges.to_vec();
+            self.saved_enabled = enabled;
+            self.draft_ranges = ranges.to_vec();
+            self.draft_enabled = enabled;
+        }
+        self.recompute_dirty();
+    }
+
+    /// Reconciles incoming daemon settings against local saved and draft state.
+    pub(super) fn reconcile_remote(
+        &mut self,
+        remote_ranges: &[[u32; 2]],
+        remote_enabled: bool,
+    ) -> RemoteSync {
+        let remote_changed =
+            self.saved_ranges.as_slice() != remote_ranges || self.saved_enabled != remote_enabled;
+        if !remote_changed {
+            return RemoteSync::Unchanged;
+        }
+        self.saved_ranges = remote_ranges.to_vec();
+        self.saved_enabled = remote_enabled;
+        if !self.dirty {
+            self.draft_ranges = self.saved_ranges.clone();
+            self.draft_enabled = self.saved_enabled;
+            self.recompute_dirty();
+            RemoteSync::UpdatedClean
+        } else {
+            self.recompute_dirty();
+            RemoteSync::UpdatedWhileDirty
+        }
+    }
+}
+
+pub(super) fn bedtime_daily_ranges() -> Vec<[u32; 2]> {
+    let mut ranges = Vec::new();
+    for d in 0..7u32 {
+        ranges.push([d * 1440 + 23 * 60, (d + 1) * 1440]);
+        ranges.push([d * 1440, d * 1440 + 7 * 60]);
+    }
+    normalize_schedule(&ranges)
+}
+
+pub(super) fn weeknights_ranges() -> Vec<[u32; 2]> {
+    let mut ranges = Vec::new();
+    // Sun..Thu 23:00-24:00 -> Mon..Fri 00:00-07:00
+    for d in [6u32, 0, 1, 2, 3] {
+        ranges.push([d * 1440 + 23 * 60, (d + 1) * 1440]);
+        let next_d = (d + 1) % 7;
+        ranges.push([next_d * 1440, next_d * 1440 + 7 * 60]);
+    }
+    normalize_schedule(&ranges)
+}
+
+pub(super) fn lunch_weekdays_ranges() -> Vec<[u32; 2]> {
+    normalize_schedule(
+        &(0..5u32)
+            .map(|d| [d * 1440 + 12 * 60, d * 1440 + 13 * 60])
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) fn schedule_presets() -> Vec<(&'static str, Vec<[u32; 2]>)> {
+    vec![
+        ("Bedtime 23–07", bedtime_daily_ranges()),
+        ("Weeknights 23–07", weeknights_ranges()),
+        ("Lunch 12–13", lunch_weekdays_ranges()),
+        ("Clear", vec![]),
+    ]
+}
+
+pub(super) fn next_freeze_display(
+    settings: &Settings,
+    freeze_skip_until: f64,
+    now: f64,
+    frozen: bool,
+    freeze_supported: bool,
+) -> Option<NextFreezeDisplay> {
+    if !freeze_supported
+        || frozen
+        || !settings.freeze_schedule_enabled
+        || settings.freeze_schedule.is_empty()
+    {
+        return None;
+    }
+    let compiled = CompiledSchedule::new(&settings.freeze_schedule);
+    let zone = current_zone();
+    if freeze_skip_until > now {
+        let next_at = compiled.next_start_from_in(freeze_skip_until, true, &zone);
+        let subtitle = match next_at {
+            Some(ts) => format!(
+                "Skipped until {} · resumes {}",
+                format_time(freeze_skip_until),
+                format_time(ts)
+            ),
+            None => format!("Skipped until {}", format_time(freeze_skip_until)),
+        };
+        return Some(NextFreezeDisplay {
+            title: "Next freeze skipped".into(),
+            subtitle,
+            can_skip: false,
+            imminent: false,
+        });
+    }
+    let next_at = compiled.next_start_from_in(now, false, &zone)?;
+    let remaining = (next_at - now).max(0.0);
+    let imminent = remaining <= IMMINENT_FREEZE_SECS;
+    Some(NextFreezeDisplay {
+        title: if imminent {
+            "Scheduled freeze starting soon".into()
+        } else {
+            "Next scheduled freeze".into()
+        },
+        subtitle: format!(
+            "Starts {} (in {})",
+            format_time(next_at),
+            format_duration(remaining)
+        ),
+        can_skip: true,
+        imminent,
+    })
+}
