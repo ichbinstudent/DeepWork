@@ -16,7 +16,10 @@ use super::timers::attach_periodic_timer;
 use super::undo_grace::confirm_undo_grace;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{
+    AsyncFocusGuard, present_alert_dialog_with_focus, present_dialog_with_focus,
+    set_sensitive_with_fallback, set_visible_with_fallback,
+};
 use crate::window::Ctx;
 
 /// Ask for explicit confirmation before stopping a running block.
@@ -64,13 +67,12 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let (ctx2, id) = (ctx.clone(), block.id.clone());
-    d.connect_response(None, move |_, resp| {
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
         if resp == "stop" {
             let id = id.clone();
             ctx2.act(move |c| c.stop_block(&id), |_| {});
         }
     });
-    d.present(Some(&ctx.window));
 }
 
 /// Ask for explicit confirmation before freezing the computer.
@@ -104,7 +106,7 @@ pub fn confirm_freeze_with_hooks(
 
     let ctx2 = ctx.clone();
     let on_done = Rc::new(on_done);
-    d.connect_response(None, move |_, r| {
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |r| {
         if r != "freeze" {
             return;
         }
@@ -117,7 +119,6 @@ pub fn confirm_freeze_with_hooks(
             },
         );
     });
-    d.present(Some(&ctx.window));
 }
 
 /// Ask for explicit confirmation before freezing the computer for `minutes`.
@@ -192,17 +193,6 @@ impl DialogPhase {
     }
 }
 
-fn restore_focus_chain(guard: &AsyncFocusGuard, fallbacks: &[&gtk::Widget]) {
-    if guard.restore() {
-        return;
-    }
-    for widget in fallbacks {
-        if guard.restore_to(*widget) {
-            return;
-        }
-    }
-}
-
 struct CooldownDialogController {
     ctx: Rc<Ctx>,
     id: String,
@@ -258,9 +248,16 @@ impl CooldownDialogController {
         self.countdown.set_label(&view.countdown);
         self.detail.set_label(&view.detail);
         let busy = self.phase.get().is_busy();
-        self.confirm.set_sensitive(view.can_stop && !busy);
-        self.extend.set_visible(view.show_extend);
-        self.extend.set_sensitive(view.show_extend && !busy);
+        let fallbacks: [&gtk::Widget; 1] = [self.keep.upcast_ref()];
+        if busy {
+            self.confirm.set_sensitive(false);
+            set_visible_with_fallback(&self.extend, view.show_extend, &fallbacks);
+            self.extend.set_sensitive(false);
+        } else {
+            set_sensitive_with_fallback(&self.confirm, view.can_stop, &fallbacks);
+            set_visible_with_fallback(&self.extend, view.show_extend, &fallbacks);
+            set_sensitive_with_fallback(&self.extend, view.show_extend, &fallbacks);
+        }
         self.ctx.announce_change(
             EXIT_COOLDOWN_ANNOUNCE_KEY,
             view.phase.state_key(),
@@ -288,7 +285,7 @@ impl CooldownDialogController {
                 self.update_phase(DialogPhase::finish_idle);
                 self.refresh_ui();
                 if let Some(guard) = focus_guard {
-                    restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
+                    guard.restore_or_fallback(&[self.keep.upcast_ref()]);
                 }
             }
             Err(e) => {
@@ -300,7 +297,7 @@ impl CooldownDialogController {
                 } else {
                     self.refresh_ui();
                     if let Some(guard) = focus_guard {
-                        restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
+                        guard.restore_or_fallback(&[self.keep.upcast_ref()]);
                     }
                 }
             }
@@ -347,10 +344,8 @@ impl CooldownDialogController {
                         ctrl.refresh_ui();
                     }
                 }
-                restore_focus_chain(
-                    &focus_guard,
-                    &[ctrl.confirm.upcast_ref(), ctrl.keep.upcast_ref()],
-                );
+                focus_guard
+                    .restore_or_fallback(&[ctrl.confirm.upcast_ref(), ctrl.keep.upcast_ref()]);
             },
         );
     }

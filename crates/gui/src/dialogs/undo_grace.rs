@@ -9,7 +9,7 @@ use deepwork_core::protocol::BlockStatus;
 use super::timers::attach_periodic_timer;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{AsyncFocusGuard, present_dialog_with_focus, set_sensitive_with_fallback};
 use crate::window::Ctx;
 
 const UNDO_GRACE_WARNING_SECONDS: f64 = 15.0;
@@ -150,13 +150,14 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let in_flight = Rc::new(Cell::new(false));
 
     let refresh_ui: Rc<dyn Fn()> = {
-        let (ctx, id, dialog, countdown, detail, undo, in_flight) = (
+        let (ctx, id, dialog, countdown, detail, undo, keep, in_flight) = (
             ctx.clone(),
             id.clone(),
             dialog.clone(),
             countdown.clone(),
             detail.clone(),
             undo.clone(),
+            keep.clone(),
             in_flight.clone(),
         );
         Rc::new(move || {
@@ -172,7 +173,11 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let view = describe_undo_grace(b.undo_grace_until, now, b.config.lock);
             countdown.set_label(&view.countdown);
             detail.set_label(&view.detail);
-            undo.set_sensitive(view.can_undo && !in_flight.get());
+            if in_flight.get() {
+                undo.set_sensitive(false);
+            } else {
+                set_sensitive_with_fallback(&undo, view.can_undo, &[keep.upcast_ref()]);
+            }
             ctx.announce_change(
                 UNDO_GRACE_ANNOUNCE_KEY,
                 view.phase.state_key(),
@@ -244,9 +249,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
                         Err(e) => {
                             ctx2.toast(&crate::util::log_and_format_client_error(&e));
                             refresh2();
-                            if !focus_guard.restore() {
-                                focus_guard.restore_to(&keep2);
-                            }
+                            focus_guard.restore_or_fallback(&[keep2.upcast_ref()]);
                         }
                     }
                 },

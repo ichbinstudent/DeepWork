@@ -181,6 +181,209 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             "closing dialog should restore focus to the trigger control"
         );
 
+        // 10. AsyncFocusGuard::restore_or_fallback falls back when target stays disabled or hidden.
+        fb_list.set_visible(true);
+        assert!(btn_a.grab_focus());
+        pump_events();
+        let guard = AsyncFocusGuard::capture(&btn_a);
+        btn_a.set_sensitive(false);
+        pump_events();
+        assert!(guard.restore_or_fallback(&[
+            invisible_fb.upcast_ref(),
+            insensitive_fb.upcast_ref(),
+            fb_list.upcast_ref(),
+            fb_btn.upcast_ref(),
+        ]));
+        pump_events();
+        assert!(
+            has_focus_within(&fb_row),
+            "restore_or_fallback should focus first focusable fallback when target stays disabled"
+        );
+
+        // 11. AsyncFocusGuard::restore_or_fallback restores target if re-enabled and visible.
+        btn_a.set_sensitive(true);
+        assert!(btn_a.grab_focus());
+        pump_events();
+        let guard = AsyncFocusGuard::capture(&btn_a);
+        btn_a.set_sensitive(false);
+        pump_events();
+        btn_a.set_sensitive(true);
+        assert!(guard.restore_or_fallback(&[fb_btn.upcast_ref()]));
+        pump_events();
+        assert!(has_focus_within(&btn_a));
+
+        // 12. AsyncFocusGuard::restore_or_fallback does NOT steal focus if user moved elsewhere.
+        let guard = AsyncFocusGuard::capture(&btn_a);
+        btn_a.set_sensitive(false);
+        pump_events();
+        assert!(btn_b.grab_focus());
+        pump_events();
+        assert!(!guard.restore_or_fallback(&[fb_btn.upcast_ref()]));
+        pump_events();
+        assert!(has_focus_within(&btn_b));
+        btn_a.set_sensitive(true);
+
+        // 13. AsyncFocusGuard::restore_or_fallback falls back when target is hidden or destroyed.
+        let transient_btn = gtk::Button::with_label("Transient");
+        root_box.append(&transient_btn);
+        pump_events();
+        assert!(transient_btn.grab_focus());
+        pump_events();
+        let guard = AsyncFocusGuard::capture(&transient_btn);
+        root_box.remove(&transient_btn);
+        drop(transient_btn);
+        pump_events();
+        assert!(guard.restore_or_fallback(&[fb_btn.upcast_ref()]));
+        pump_events();
+        assert!(has_focus_within(&fb_btn));
+
+        // 14. set_sensitive_with_fallback moves focus on disable and skips unfocused widgets.
+        assert!(btn_a.grab_focus());
+        pump_events();
+        assert!(set_sensitive_with_fallback(
+            &btn_a,
+            false,
+            &[
+                invisible_fb.upcast_ref(),
+                insensitive_fb.upcast_ref(),
+                fb_btn.upcast_ref(),
+            ],
+        ));
+        pump_events();
+        assert!(!btn_a.is_sensitive());
+        assert!(has_focus_within(&fb_btn));
+
+        assert!(!set_sensitive_with_fallback(
+            &btn_a,
+            true,
+            &[btn_b.upcast_ref()],
+        ));
+        assert!(btn_a.is_sensitive());
+        assert!(has_focus_within(&fb_btn));
+
+        assert!(!set_sensitive_with_fallback(
+            &btn_a,
+            false,
+            &[btn_b.upcast_ref()],
+        ));
+        pump_events();
+        assert!(
+            has_focus_within(&fb_btn),
+            "disabling an unfocused widget must not steal focus"
+        );
+        btn_a.set_sensitive(true);
+
+        // 15. set_banner_revealed_with_fallback moves focus when dismissing a focused banner.
+        let banner = adw::Banner::builder()
+            .title("State recovered")
+            .button_label("Dismiss")
+            .revealed(true)
+            .build();
+        root_box.prepend(&banner);
+        pump_events();
+        assert!(banner.child_focus(gtk::DirectionType::TabForward));
+        pump_events();
+        assert!(has_focus_within(&banner));
+        assert!(set_banner_revealed_with_fallback(
+            &banner,
+            false,
+            &[fb_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(!banner.is_revealed());
+        assert!(has_focus_within(&fb_btn));
+
+        assert!(!set_banner_revealed_with_fallback(
+            &banner,
+            true,
+            &[btn_a.upcast_ref()],
+        ));
+        pump_events();
+        assert!(banner.is_revealed());
+        assert!(btn_b.grab_focus());
+        pump_events();
+        assert!(!set_banner_revealed_with_fallback(
+            &banner,
+            false,
+            &[fb_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(
+            has_focus_within(&btn_b),
+            "dismissing an unfocused banner must not steal focus"
+        );
+
+        // 16. present_alert_dialog_with_focus restores trigger on cancel after modal teardown.
+        assert!(btn_a.grab_focus());
+        pump_events();
+        let alert = adw::AlertDialog::new(Some("Confirm action?"), Some("Body"));
+        alert.add_response("cancel", "Cancel");
+        alert.add_response("confirm", "Confirm");
+        alert.set_default_response(Some("cancel"));
+        alert.set_close_response("cancel");
+        let got_resp = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let got_resp_cb = got_resp.clone();
+        present_alert_dialog_with_focus(&alert, &win, &[fb_btn.upcast_ref()], move |resp| {
+            *got_resp_cb.borrow_mut() = resp.to_string();
+        });
+        pump_events();
+        alert.close();
+        pump_events();
+        assert_eq!(got_resp.borrow().as_str(), "cancel");
+        assert!(
+            has_focus_within(&btn_a),
+            "canceling AlertDialog should restore focus to trigger on idle"
+        );
+
+        // 17. present_alert_dialog_with_focus falls back when response hides trigger.
+        let alert2 = adw::AlertDialog::new(Some("Remove all?"), Some("Body"));
+        alert2.add_response("cancel", "Cancel");
+        alert2.add_response("remove", "Remove");
+        alert2.set_default_response(Some("cancel"));
+        alert2.set_close_response("remove");
+        let btn_a_hide = btn_a.clone();
+        present_alert_dialog_with_focus(&alert2, &win, &[fb_btn.upcast_ref()], move |resp| {
+            if resp == "remove" {
+                btn_a_hide.set_visible(false);
+            }
+        });
+        pump_events();
+        alert2.close();
+        pump_events();
+        assert!(!btn_a.is_visible());
+        assert!(
+            has_focus_within(&fb_btn),
+            "AlertDialog response hiding trigger should move focus to fallback on idle"
+        );
+        btn_a.set_visible(true);
+
+        // 18. present_alert_dialog_with_focus defers AsyncFocusGuard cancel restore past teardown.
+        assert!(btn_a.grab_focus());
+        pump_events();
+        let guard = AsyncFocusGuard::capture(&btn_a);
+        btn_a.set_sensitive(false);
+        pump_events();
+        let alert3 = adw::AlertDialog::new(Some("Start strict block?"), Some("Body"));
+        alert3.add_response("cancel", "Cancel");
+        alert3.add_response("confirm", "Start");
+        alert3.set_default_response(Some("cancel"));
+        alert3.set_close_response("cancel");
+        let btn_a_cancel = btn_a.clone();
+        present_alert_dialog_with_focus(&alert3, &win, &[], move |resp| {
+            if resp != "confirm" {
+                btn_a_cancel.set_sensitive(true);
+                guard.restore();
+            }
+        });
+        pump_events();
+        alert3.close();
+        pump_events();
+        assert!(btn_a.is_sensitive());
+        assert!(
+            has_focus_within(&btn_a),
+            "deferred AsyncFocusGuard::restore on AlertDialog cancel should restore trigger"
+        );
+
         win.destroy();
     });
 }

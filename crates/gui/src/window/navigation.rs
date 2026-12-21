@@ -100,13 +100,28 @@ pub(super) fn navigate_to(
         item = &NAV[0];
         target_row = find_row(list, item.name);
     }
+    let prev_page = stack.visible_child();
+    let focus_in_prev = prev_page
+        .as_ref()
+        .is_some_and(crate::util::has_focus_within);
     ctx.set_current_page(item.name);
-    if let Some(row) = target_row {
-        list.select_row(Some(&row));
+    if let Some(row) = &target_row {
+        list.select_row(Some(row));
     }
     stack.set_visible_child_name(item.name);
     content.set_title(item.title);
     split.set_show_content(true);
+    if focus_in_prev {
+        let next_page = stack.visible_child();
+        if next_page.as_ref() != prev_page.as_ref() {
+            let focused_page = next_page
+                .as_ref()
+                .is_some_and(|next| next.child_focus(gtk::DirectionType::TabForward));
+            if !focused_page && let Some(row) = target_row.or_else(|| list.selected_row()) {
+                let _ = row.grab_focus();
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -187,6 +202,18 @@ impl NavShell {
         {
             self.navigate(ctx, NAV[0].name);
         }
+    }
+
+    pub(super) fn focus_fallbacks(&self) -> Vec<gtk::Widget> {
+        let mut fallbacks = Vec::with_capacity(3);
+        if let Some(page) = self.stack.visible_child() {
+            fallbacks.push(page);
+        }
+        if let Some(row) = self.list.selected_row() {
+            fallbacks.push(row.upcast());
+        }
+        fallbacks.push(self.list.clone().upcast());
+        fallbacks
     }
 
     pub(super) fn set_service_connecting(&self) {
