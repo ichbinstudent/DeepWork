@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
-    TimeZone, current_zone, minute_of_week_in, system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, LockKind, MAX_WARNING_MINUTES, TimeZone, current_zone,
+    minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -74,7 +74,8 @@ impl Daemon {
             self.p.freeze_skip_until = 0.0;
             self.runtime_dirty = true;
         }
-        self.advance_blocks(now, mow, &zone, &windows);
+        let frozen = self.effective_frozen_until_at(now, mow) > now;
+        self.advance_blocks(now, mow, &zone, frozen, &windows);
         let plan = self.build_plan(now, mow, &zone, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
@@ -87,6 +88,7 @@ impl Daemon {
         now: f64,
         mow: f64,
         zone: &TimeZone,
+        frozen: bool,
         windows: &[Option<(f64, f64)>],
     ) {
         let boot = &self.boot_id;
@@ -102,6 +104,10 @@ impl Daemon {
                 config_changed = true;
             }
             if sync_block_window_state(b, window, now, boot) {
+                self.runtime_dirty = true;
+            }
+            if frozen && !b.rt.exit_cooldowns.is_empty() {
+                b.rt.exit_cooldowns.clear();
                 self.runtime_dirty = true;
             }
             let in_undo_grace = compiled_schedules.get(&b.id).map_or_else(
@@ -401,8 +407,7 @@ fn expire_block_timers(
     }
     if !b.rt.exit_cooldowns.is_empty() {
         let before = b.rt.exit_cooldowns.len();
-        b.rt.exit_cooldowns
-            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        b.rt.exit_cooldowns.retain(|_, cd| cd.is_valid(now));
         if b.rt.exit_cooldowns.len() != before {
             runtime_dirty = true;
         }
