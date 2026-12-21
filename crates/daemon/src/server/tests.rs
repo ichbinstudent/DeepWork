@@ -770,7 +770,20 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             let events_elapsed = t_events.elapsed();
 
             let t_stats = Instant::now();
-            assert!(send_req(&d3, Caller::Admin, &l3, &Request::Stats { days: 7 }).ok);
+            assert!(
+                send_req(
+                    &d3,
+                    Caller::Admin,
+                    &l3,
+                    &Request::Stats {
+                        days: 7,
+                        start_date: None,
+                        end_date: None,
+                        block_id: None,
+                    }
+                )
+                .ok
+            );
             let stats_elapsed = t_stats.elapsed();
 
             if started_in_flight {

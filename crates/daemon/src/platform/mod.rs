@@ -185,6 +185,13 @@ pub trait NetGuard: Send {
     fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {
         BTreeMap::new()
     }
+    /// Return and reset per-`(domain, block_id)` website block counts since the last drain.
+    fn drain_blocked_websites_attributed(&mut self) -> BTreeMap<(String, Option<String>), u32> {
+        self.drain_blocked_websites()
+            .into_iter()
+            .map(|(domain, count)| ((domain, None), count))
+            .collect()
+    }
     /// Remove every rule (service stopping or uninstalling).
     fn cleanup(&mut self);
 }

@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use crate::model::{BlockConfig, CustomList, PomodoroOverride};
 use crate::protocol::{
     ErrorCode, Event, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, Request, Response,
-    Stats, Status, socket_path,
+    SessionHistoryPage, SessionRecord, Stats, Status, socket_path,
 };
 
 #[cfg(unix)]
@@ -338,7 +338,45 @@ impl Client {
         self.call(&Request::Events { since })
     }
     pub fn stats(&self, days: u32) -> Result<Stats> {
-        self.call(&Request::Stats { days })
+        self.stats_filtered(days, None, None, None)
+    }
+    pub fn stats_filtered(
+        &self,
+        days: u32,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        block_id: Option<String>,
+    ) -> Result<Stats> {
+        self.call(&Request::Stats {
+            days,
+            start_date,
+            end_date,
+            block_id,
+        })
+    }
+    pub fn session_history(
+        &self,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        block_id: Option<String>,
+        query: Option<String>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SessionHistoryPage> {
+        self.call(&Request::SessionHistory {
+            start_date,
+            end_date,
+            block_id,
+            query,
+            offset,
+            limit,
+        })
+    }
+    pub fn update_session_note(&self, id: &str, note: &str) -> Result<SessionRecord> {
+        self.call(&Request::UpdateSessionNote {
+            id: id.into(),
+            note: note.into(),
+        })
     }
     pub fn create_block(&self, config: BlockConfig, password: Option<String>) -> Result<String> {
         self.call(&Request::CreateBlock { config, password })

@@ -145,6 +145,7 @@ pub fn stat_tile(label: &str) -> (gtk::Box, gtk::Label) {
 
 /// Build a statistics summary tile with a concise explanatory subtitle linked
 /// via `AccessibleRelation::DescribedBy`.
+#[cfg(test)]
 pub fn stat_tile_with_subtitle(label: &str, subtitle: &str) -> (gtk::Box, gtk::Label) {
     stat_tile_impl(label, Some(subtitle))
 }

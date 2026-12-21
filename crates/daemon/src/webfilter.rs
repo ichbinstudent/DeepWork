@@ -17,6 +17,7 @@ const MAX_HTTP_HEAD: usize = 16 * 1024;
 /// Active block metadata associated with a blocked domain or allowlist rule.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct BlockMeta {
+    pub block_id: String,
     pub block_name: String,
     pub unblock_at: Option<f64>,
     pub break_available: bool,
@@ -34,6 +35,7 @@ impl BlockMeta {
             _ => false,
         };
         if replace_owner {
+            self.block_id = other.block_id.clone();
             self.block_name = other.block_name.clone();
             self.unblock_at = other.unblock_at;
             self.message = other.message.clone();

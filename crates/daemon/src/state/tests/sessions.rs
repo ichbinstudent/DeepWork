@@ -1,0 +1,450 @@
+use super::*;
+use deepwork_core::protocol::{
+    FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
+    SessionTrigger,
+};
+use std::collections::BTreeMap;
+
+#[test]
+fn overlapping_blocks_do_not_double_count_union_focus_seconds() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let r1 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Deep Code".into(),
+                websites: vec!["reddit.com".into()],
+                apps: vec!["steam".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    let id1 = r1.data.as_str().unwrap().to_string();
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Writing".into(),
+                websites: vec!["news.ycombinator.com".into()],
+                apps: vec!["discord".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    let id2 = r2.data.as_str().unwrap().to_string();
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // First tick initializes enforcement; advance 60s in 5s ticks (under single-tick clamp).
+    d.tick(T, 0.0, 0.0);
+    for i in 1..=12 {
+        d.tick(T + i as f64 * 5.0, 5.0, 5.0);
+    }
+
+    let key = today_key(T + 60.0);
+    let day = d.p.stats.get(&key).expect("today stats should exist");
+    assert!((day.focus_seconds - 60.0).abs() < 0.01);
+    assert!((day.blocks[&id1].focus_seconds - 60.0).abs() < 0.01);
+    assert!((day.blocks[&id2].focus_seconds - 60.0).abs() < 0.01);
+
+    // Querying filtered stats for id1 projects id1's per-block data into DayStats.
+    let res = d.handle(
+        Request::Stats {
+            days: 7,
+            start_date: None,
+            end_date: None,
+            block_id: Some(id1.clone()),
+        },
+        T + 60.0,
+    );
+    assert!(res.ok);
+    let stats: BTreeMap<String, DayStats> = serde_json::from_value(res.data).unwrap();
+    assert!((stats[&key].focus_seconds - 60.0).abs() < 0.01);
+}
+
+#[test]
+fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let id1 = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Social".into(),
+                    websites: vec!["reddit.com".into()],
+                    apps: vec!["discord".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id2 = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Games".into(),
+                    websites: vec!["twitch.tv".into()],
+                    apps: vec!["steam".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 0.0, 0.0);
+
+    d.record_kills(
+        T + 5.0,
+        vec![
+            ("discord".into(), "Social".into()),
+            ("steam".into(), "Games".into()),
+            ("steam".into(), "Games".into()),
+        ],
+    );
+
+    let mut web_counts = BTreeMap::new();
+    web_counts.insert(("reddit.com".into(), Some(id1.clone())), 3);
+    for i in 0..(MAX_STATS_WEBSITES_PER_DAY + 20) {
+        web_counts.insert((format!("site{i}.example"), Some(id2.clone())), 1);
+    }
+    d.record_website_blocks_attributed(T + 6.0, web_counts);
+
+    let key = today_key(T + 6.0);
+    let day = &d.p.stats[&key];
+    assert_eq!(day.blocked_apps, 3);
+    assert_eq!(day.blocks[&id1].blocked_apps, 1);
+    assert_eq!(day.blocks[&id1].apps.get("discord"), Some(&1));
+    assert_eq!(day.blocks[&id2].blocked_apps, 2);
+    assert_eq!(day.blocks[&id2].apps.get("steam"), Some(&2));
+
+    assert_eq!(day.blocks[&id1].blocked_websites, 3);
+    assert_eq!(day.blocks[&id1].websites.get("reddit.com"), Some(&3));
+    assert_eq!(
+        day.blocks[&id2].blocked_websites,
+        (MAX_STATS_WEBSITES_PER_DAY + 20) as u32
+    );
+    assert_eq!(
+        day.blocks[&id2].websites.len(),
+        MAX_STATS_WEBSITES_PER_DAY,
+        "per-block website map must respect MAX_STATS_WEBSITES_PER_DAY"
+    );
+
+    // Open sessions also accumulate blocked counts.
+    let s1 = d.sessions.iter().find(|s| s.block_id == id1).unwrap();
+    assert_eq!(s1.blocked_count, 4); // 1 app kill + 3 website blocks
+}
+
+#[test]
+fn session_lifecycle_notes_search_pagination_and_delete_preservation() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Deep Focus".into(),
+                    websites: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Manual session start, focus, and natural completion after 1 minute.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 1,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 0.0, 0.0);
+    for i in 1..=6 {
+        d.tick(T + i as f64 * 5.0, 5.0, 5.0);
+    }
+    d.tick(T + 61.0, 1.0, 1.0);
+
+    // 2. Freeze session start & end.
+    assert!(d.handle(Request::Freeze { minutes: 5 }, T + 200.0).ok);
+    d.tick(T + 200.0, 1.0, 1.0);
+    d.tick(T + 260.0, 60.0, 60.0);
+    d.tick(T + 600.0, 340.0, 340.0);
+
+    let hist_res = d.handle(
+        Request::SessionHistory {
+            limit: 10,
+            offset: 0,
+            block_id: None,
+            start_date: None,
+            end_date: None,
+            query: None,
+        },
+        T + 600.0,
+    );
+    assert!(hist_res.ok);
+    let page: SessionHistoryPage = serde_json::from_value(hist_res.data).unwrap();
+    assert_eq!(page.total, 2);
+    assert!(!page.has_more);
+    // Newest first: freeze session first, then manual block session.
+    assert_eq!(page.sessions[0].block_id, FREEZE_SESSION_BLOCK_ID);
+    assert_eq!(page.sessions[0].trigger, SessionTrigger::Freeze);
+    assert!(page.sessions[0].end_ts.is_some());
+    assert_eq!(page.sessions[1].block_id, id);
+    assert_eq!(page.sessions[1].trigger, SessionTrigger::Manual);
+    assert!((page.sessions[1].focus_seconds - 30.0).abs() < 0.01);
+
+    // Update note on manual session and verify search matches it.
+    let manual_id = page.sessions[1].id.clone();
+    assert!(
+        d.handle(
+            Request::UpdateSessionNote {
+                id: manual_id.clone(),
+                note: "  Shipped RFC draft  ".into(),
+            },
+            T + 605.0,
+        )
+        .ok
+    );
+    // Overly long note is rejected.
+    assert!(
+        !d.handle(
+            Request::UpdateSessionNote {
+                id: manual_id.clone(),
+                note: "x".repeat(MAX_SESSION_NOTE_CHARS + 1),
+            },
+            T + 606.0,
+        )
+        .ok
+    );
+
+    let search_res = d.handle(
+        Request::SessionHistory {
+            limit: 10,
+            offset: 0,
+            block_id: None,
+            start_date: None,
+            end_date: None,
+            query: Some("rfc draft".into()),
+        },
+        T + 607.0,
+    );
+    let searched: SessionHistoryPage = serde_json::from_value(search_res.data).unwrap();
+    assert_eq!(searched.total, 1);
+    assert_eq!(searched.sessions[0].id, manual_id);
+    assert_eq!(searched.sessions[0].note, "Shipped RFC draft");
+
+    // Deleting the block preserves its historical stats and session records.
+    assert!(
+        d.handle(Request::DeleteBlock { id: id.clone() }, T + 610.0,)
+            .ok
+    );
+    let after_del: SessionHistoryPage = serde_json::from_value(
+        d.handle(
+            Request::SessionHistory {
+                limit: 10,
+                offset: 0,
+                block_id: Some(id.clone()),
+                start_date: None,
+                end_date: None,
+                query: None,
+            },
+            T + 611.0,
+        )
+        .data,
+    )
+    .unwrap();
+    assert_eq!(after_del.total, 1);
+    assert_eq!(after_del.sessions[0].block_name, "Deep Focus");
+}
+
+#[test]
+fn restart_recovery_and_shutdown_finalize_open_sessions() {
+    let open = SessionRecord {
+        id: "1".into(),
+        block_id: "b1".into(),
+        block_name: "Work".into(),
+        trigger: SessionTrigger::Manual,
+        start_ts: T - 300.0,
+        end_ts: None,
+        focus_seconds: 180.0,
+        blocked_count: 2,
+        note: String::new(),
+    };
+    let mut d = Daemon::new_at_with_sessions(
+        Persisted::default(),
+        vec![open],
+        "boot-2".into(),
+        Capabilities::all("test"),
+        T,
+    );
+    assert_eq!(d.sessions.len(), 1);
+    assert_eq!(d.sessions[0].end_ts, Some(T));
+    assert!(d.sessions_dirty);
+
+    // Opening a new session and finalizing on shutdown closes it cleanly.
+    d.open_session("b2".into(), "Study".into(), SessionTrigger::Scheduled, T);
+    assert!(d.sessions.last().unwrap().end_ts.is_none());
+    d.finalize_open_sessions(T + 45.0);
+    assert_eq!(d.sessions.last().unwrap().end_ts, Some(T + 45.0));
+}
+
+#[test]
+fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    for i in 0..1_050u32 {
+        d.sessions.push(SessionRecord {
+            id: format!("s-{i}"),
+            block_id: "b1".into(),
+            block_name: "Deep Work".into(),
+            trigger: SessionTrigger::Manual,
+            start_ts: T - (1_050 - i) as f64 * 10.0,
+            end_ts: Some(T - (1_050 - i) as f64 * 10.0 + 5.0),
+            focus_seconds: 5.0,
+            blocked_count: 0,
+            note: String::new(),
+        });
+    }
+    d.prune_sessions(T);
+    assert_eq!(d.sessions.len(), 1_000);
+    assert_eq!(d.sessions.first().unwrap().id, "s-50");
+    assert_eq!(d.sessions.last().unwrap().id, "s-1049");
+
+    // Round-trip per-block stats and sessions through ExportConfig / ImportConfig.
+    let key = today_key(T);
+    let mut blocks = BTreeMap::new();
+    blocks.insert(
+        "b1".into(),
+        deepwork_core::protocol::BlockDayStats {
+            focus_seconds: 900.0,
+            blocked_apps: 2,
+            apps: BTreeMap::from([("steam".into(), 2)]),
+            blocked_websites: 3,
+            websites: BTreeMap::from([("reddit.com".into(), 3)]),
+        },
+    );
+    d.p.stats.insert(
+        key.clone(),
+        DayStats {
+            focus_seconds: 900.0,
+            blocked_apps: 2,
+            apps: BTreeMap::from([("steam".into(), 2)]),
+            blocked_websites: 3,
+            websites: BTreeMap::from([("reddit.com".into(), 3)]),
+            blocks,
+        },
+    );
+
+    let exported: ExportBundle = serde_json::from_value(
+        d.handle(
+            Request::ExportConfig {
+                include_stats: true,
+            },
+            T,
+        )
+        .data,
+    )
+    .unwrap();
+    assert_eq!(exported.sessions.as_ref().map(Vec::len), Some(1_000));
+    assert!(
+        exported.stats.as_ref().unwrap()[&key]
+            .blocks
+            .contains_key("b1")
+    );
+
+    let mut d2 = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let imp = d2.handle(
+        Request::ImportConfig {
+            bundle: exported,
+            mode: ImportMode::Replace,
+            import_stats: true,
+        },
+        T,
+    );
+    assert!(imp.ok, "{:?}", imp.error);
+    let report: ImportReport = serde_json::from_value(imp.data).unwrap();
+    assert_eq!(report.sessions_merged, 1_000);
+    assert_eq!(d2.sessions.len(), 1_000);
+    assert_eq!(d2.p.stats[&key].blocks["b1"].blocked_websites, 3);
+}

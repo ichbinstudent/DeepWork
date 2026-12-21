@@ -2006,6 +2006,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     assert_eq!(
         plan.allow_domains[0].meta,
         BlockMeta {
+            block_id: id1.clone(),
             block_name: "Docs Focus".into(),
             unblock_at: Some(T + 30.0 * 60.0),
             break_available: true,
@@ -2036,6 +2037,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
     assert_eq!(
         plan.allow_domains[1].meta,
         BlockMeta {
+            block_id: id2,
             block_name: "Strict Research".into(),
             unblock_at: Some(T + 60.0 * 60.0),
             break_available: false,

@@ -28,6 +28,20 @@ pub const MAX_BLOCK_QUOTES: usize = 50;
 pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u32 = 3;
 /// Maximum configurable OS inactivity timeout in minutes (4 hours).
 pub const MAX_IDLE_TIMEOUT_MINUTES: u32 = 240;
+/// Default daily focus goal (in minutes) required to count toward a streak.
+pub const DEFAULT_STREAK_GOAL_MINUTES: u32 = 10;
+/// Minimum configurable daily streak goal in minutes.
+pub const MIN_STREAK_GOAL_MINUTES: u32 = 1;
+/// Maximum configurable daily streak goal in minutes (24 hours).
+pub const MAX_STREAK_GOAL_MINUTES: u32 = 1440;
+
+fn default_streak_goal_minutes() -> u32 {
+    DEFAULT_STREAK_GOAL_MINUTES
+}
+
+fn is_default_streak_goal(v: &u32) -> bool {
+    *v == DEFAULT_STREAK_GOAL_MINUTES
+}
 
 /// Global switches that make website blocking harder to get around, plus
 /// notification, block-page, activity gating, and recurring freeze preferences.
@@ -65,6 +79,13 @@ pub struct Settings {
     /// Whether daily app usage limits only meter processes matching the active
     /// foreground window when supported by the desktop session.
     pub foreground_app_metering: bool,
+    /// Daily focus goal (in minutes, 1..=1440) required to count a day toward
+    /// the focus streak on the Statistics page.
+    #[serde(
+        default = "default_streak_goal_minutes",
+        skip_serializing_if = "is_default_streak_goal"
+    )]
+    pub streak_goal_minutes: u32,
 }
 
 impl Settings {
@@ -100,6 +121,7 @@ impl Default for Settings {
             redirect_url: String::new(),
             idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
             foreground_app_metering: true,
+            streak_goal_minutes: DEFAULT_STREAK_GOAL_MINUTES,
         }
     }
 }
@@ -255,6 +277,16 @@ pub fn validate_idle_timeout_minutes(minutes: u32) -> Result<u32, ValidationErro
     Ok(minutes)
 }
 
+/// Validate daily streak goal in minutes (`MIN_STREAK_GOAL_MINUTES..=MAX_STREAK_GOAL_MINUTES`).
+pub fn validate_streak_goal_minutes(minutes: u32) -> Result<u32, ValidationError> {
+    if !(MIN_STREAK_GOAL_MINUTES..=MAX_STREAK_GOAL_MINUTES).contains(&minutes) {
+        return invalid(format!(
+            "Daily streak goal must be between {MIN_STREAK_GOAL_MINUTES} and {MAX_STREAK_GOAL_MINUTES} minutes"
+        ));
+    }
+    Ok(minutes)
+}
+
 /// Validate and normalize [`Settings`] coming from a client.
 pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationError> {
     settings.warning_minutes = validate_warning_minutes(&settings.warning_minutes)?;
@@ -263,6 +295,7 @@ pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationE
     settings.block_quotes = validate_block_quotes(&settings.block_quotes)?;
     settings.redirect_url = validate_redirect_url(&settings.redirect_url)?;
     settings.idle_timeout_minutes = validate_idle_timeout_minutes(settings.idle_timeout_minutes)?;
+    settings.streak_goal_minutes = validate_streak_goal_minutes(settings.streak_goal_minutes)?;
     Ok(settings)
 }
 

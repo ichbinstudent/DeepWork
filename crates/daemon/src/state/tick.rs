@@ -5,6 +5,7 @@ use deepwork_core::model::{
     Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
     TimeZone, current_zone, minute_of_week_in, system_zone, today_key,
 };
+use deepwork_core::protocol::FREEZE_SESSION_BLOCK_ID;
 use deepwork_core::{format_duration, format_time};
 
 use crate::platform::{UserActivity, WindowClose};
@@ -165,7 +166,20 @@ impl Daemon {
         if user_active && (!self.was_enforcing.is_empty() || frozen) {
             let dt = mono_dt.clamp(0.0, 5.0);
             if dt > 0.0 {
-                self.day(now).focus_seconds += dt;
+                let active_ids: Vec<String> = self.was_enforcing.iter().cloned().collect();
+                {
+                    let day = self.day(now);
+                    day.focus_seconds += dt;
+                    for id in &active_ids {
+                        day.blocks.entry(id.clone()).or_default().focus_seconds += dt;
+                    }
+                }
+                for id in &active_ids {
+                    self.add_session_focus(id, dt);
+                }
+                if frozen {
+                    self.add_session_focus(FREEZE_SESSION_BLOCK_ID, dt);
+                }
                 self.stats_dirty = true;
             }
         }
@@ -179,11 +193,32 @@ impl Daemon {
         }
     }
 
+    fn resolve_block_id_for_kill(&self, block_name: &str) -> Option<String> {
+        self.p
+            .blocks
+            .iter()
+            .find(|b| b.config.name == block_name && self.was_enforcing.contains(&b.id))
+            .or_else(|| self.p.blocks.iter().find(|b| b.config.name == block_name))
+            .or_else(|| self.p.blocks.iter().find(|b| b.id == block_name))
+            .map(|b| b.id.clone())
+    }
+
     pub fn record_kills(&mut self, now: f64, kills: Vec<(String, String)>) {
         for (app, block) in kills {
-            let day = self.day(now);
-            day.blocked_apps += 1;
-            *day.apps.entry(app.clone()).or_default() += 1;
+            let block_id = self.resolve_block_id_for_kill(&block);
+            {
+                let day = self.day(now);
+                day.blocked_apps += 1;
+                *day.apps.entry(app.clone()).or_default() += 1;
+                if let Some(ref bid) = block_id {
+                    let bday = day.blocks.entry(bid.clone()).or_default();
+                    bday.blocked_apps += 1;
+                    *bday.apps.entry(app.clone()).or_default() += 1;
+                }
+            }
+            if let Some(ref bid) = block_id {
+                self.add_session_blocked(bid, 1);
+            }
             self.push_event(
                 now,
                 "app_blocked",
@@ -213,9 +248,23 @@ impl Daemon {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn record_website_blocks(&mut self, now: f64, blocks: BTreeMap<String, u32>) {
+        let attributed = blocks
+            .into_iter()
+            .map(|(domain, count)| ((domain, None), count))
+            .collect();
+        self.record_website_blocks_attributed(now, attributed);
+    }
+
+    pub fn record_website_blocks_attributed(
+        &mut self,
+        now: f64,
+        blocks: BTreeMap<(String, Option<String>), u32>,
+    ) {
         let mut recorded = false;
-        for (domain, count) in blocks {
+        let mut session_increments: BTreeMap<String, u32> = BTreeMap::new();
+        for ((domain, block_id), count) in blocks {
             if count == 0 {
                 continue;
             }
@@ -224,9 +273,23 @@ impl Daemon {
             if let Some(existing) = day.websites.get_mut(&domain) {
                 *existing = existing.saturating_add(count);
             } else if day.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
-                day.websites.insert(domain, count);
+                day.websites.insert(domain.clone(), count);
+            }
+            if let Some(bid) = block_id.filter(|id| !id.is_empty()) {
+                let bday = day.blocks.entry(bid.clone()).or_default();
+                bday.blocked_websites = bday.blocked_websites.saturating_add(count);
+                if let Some(existing) = bday.websites.get_mut(&domain) {
+                    *existing = existing.saturating_add(count);
+                } else if bday.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
+                    bday.websites.insert(domain, count);
+                }
+                let entry = session_increments.entry(bid).or_default();
+                *entry = entry.saturating_add(count);
             }
             recorded = true;
+        }
+        for (bid, count) in session_increments {
+            self.add_session_blocked(&bid, count);
         }
         if recorded {
             self.stats_dirty = true;

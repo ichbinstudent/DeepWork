@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use deepwork_core::model::{Block, BlockConfig, BlockRuntime, CustomList, Settings, arc_serde};
-use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus, Stats};
+use deepwork_core::protocol::{SessionRecord, StateRecoveryOutcome, StateRecoveryStatus, Stats};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,15 @@ pub(crate) struct PersistedRuntime {
     pub guesses: BTreeMap<String, (u32, f64)>,
 }
 
+/// Bounded session history persisted separately in `sessions.json` so hot
+/// 30-second `runtime.json` writes stay compact.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PersistedSessions {
+    pub format: u32,
+    pub sessions: Vec<SessionRecord>,
+}
+
 /// Path to the cold catalog file (`config.json`) alongside `state_file`.
 pub(crate) fn config_path(state_file: &Path) -> PathBuf {
     state_file.with_file_name("config.json")
@@ -84,6 +93,11 @@ pub(crate) fn config_path(state_file: &Path) -> PathBuf {
 /// Path to the hot runtime/stats file (`runtime.json`) alongside `state_file`.
 pub(crate) fn runtime_path(state_file: &Path) -> PathBuf {
     state_file.with_file_name("runtime.json")
+}
+
+/// Path to the bounded session history file (`sessions.json`) alongside `state_file`.
+pub(crate) fn sessions_path(state_file: &Path) -> PathBuf {
+    state_file.with_file_name("sessions.json")
 }
 
 /// The rolling backup copy of the last committed file.
@@ -103,6 +117,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 #[derive(Debug, Clone)]
 pub struct LoadedState {
     pub persisted: Persisted,
+    pub sessions: Vec<SessionRecord>,
     pub recovery: Option<StateRecoveryStatus>,
 }
 
@@ -123,6 +138,11 @@ fn recovery_subject(path: &Path) -> (&'static str, &'static str, &'static str) {
             "Saved session state was",
             "Saved session state",
             "reset active timers and statistics",
+        ),
+        Some("sessions.json") => (
+            "Saved session history was",
+            "Saved session history",
+            "reset session history",
         ),
         _ => (
             "Saved state was",
@@ -363,6 +383,17 @@ fn load_inner(path: &Path, strict: bool) -> Result<LoadedState, String> {
         load_one_file::<PersistedConfig>(&config_path(path), strict, |c| c.format)?;
     let (rt_out, rt_recovery) =
         load_one_file::<PersistedRuntime>(&runtime_path(path), strict, |r| r.format)?;
+    let (sessions, sess_recovery) = if strict {
+        (Vec::new(), None)
+    } else {
+        let (sess_out, rec) =
+            load_one_file::<PersistedSessions>(&sessions_path(path), false, |s| s.format)?;
+        let list = match sess_out {
+            LoadOutcome::Loaded(s) => s.sessions,
+            LoadOutcome::Absent | LoadOutcome::CorruptNoBackup => Vec::new(),
+        };
+        (list, rec)
+    };
 
     match (cfg_out, rt_out) {
         (LoadOutcome::Absent, LoadOutcome::Absent) => {
@@ -374,7 +405,8 @@ fn load_inner(path: &Path, strict: bool) -> Result<LoadedState, String> {
             };
             Ok(LoadedState {
                 persisted,
-                recovery: legacy_recovery,
+                sessions,
+                recovery: merge_recovery(legacy_recovery, sess_recovery),
             })
         }
         (LoadOutcome::Absent, rt_res) => {
@@ -390,7 +422,11 @@ fn load_inner(path: &Path, strict: bool) -> Result<LoadedState, String> {
             };
             Ok(LoadedState {
                 persisted: assemble(cfg, rt),
-                recovery: merge_recovery(legacy_recovery, rt_recovery),
+                sessions,
+                recovery: merge_recovery(
+                    merge_recovery(legacy_recovery, rt_recovery),
+                    sess_recovery,
+                ),
             })
         }
         (cfg_res, LoadOutcome::Absent) => {
@@ -406,7 +442,11 @@ fn load_inner(path: &Path, strict: bool) -> Result<LoadedState, String> {
             };
             Ok(LoadedState {
                 persisted: assemble(cfg, rt),
-                recovery: merge_recovery(cfg_recovery, legacy_recovery),
+                sessions,
+                recovery: merge_recovery(
+                    merge_recovery(cfg_recovery, legacy_recovery),
+                    sess_recovery,
+                ),
             })
         }
         (cfg_res, rt_res) => {
@@ -420,7 +460,8 @@ fn load_inner(path: &Path, strict: bool) -> Result<LoadedState, String> {
             };
             Ok(LoadedState {
                 persisted: assemble(cfg, rt),
-                recovery: merge_recovery(cfg_recovery, rt_recovery),
+                sessions,
+                recovery: merge_recovery(merge_recovery(cfg_recovery, rt_recovery), sess_recovery),
             })
         }
     }
@@ -492,9 +533,17 @@ fn snapshot_runtime(d: &Daemon) -> PersistedRuntime {
     }
 }
 
+fn snapshot_sessions(d: &Daemon) -> PersistedSessions {
+    PersistedSessions {
+        format: d.p.format,
+        sessions: d.sessions.clone(),
+    }
+}
+
 struct Snapshot {
     config: Option<(u64, PersistedConfig)>,
     runtime: Option<(u64, PersistedRuntime)>,
+    sessions: Option<(u64, PersistedSessions)>,
     runtime_was_dirty: bool,
     stats_was_dirty: bool,
 }
@@ -511,6 +560,9 @@ impl Snapshot {
         if self.stats_was_dirty {
             d.stats_dirty = true;
         }
+        if self.sessions.is_some() {
+            d.sessions_dirty = true;
+        }
     }
 }
 
@@ -520,7 +572,8 @@ fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Op
         let want_config = d.config_dirty;
         let want_runtime = d.runtime_dirty
             || (d.stats_dirty && (force || last_save.elapsed() > STATS_SAVE_INTERVAL));
-        if !want_config && !want_runtime {
+        let want_sessions = d.sessions_dirty;
+        if !want_config && !want_runtime && !want_sessions {
             return None;
         }
     }
@@ -528,7 +581,8 @@ fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Op
     let want_config = d.config_dirty;
     let want_runtime =
         d.runtime_dirty || (d.stats_dirty && (force || last_save.elapsed() > STATS_SAVE_INTERVAL));
-    if !want_config && !want_runtime {
+    let want_sessions = d.sessions_dirty;
+    if !want_config && !want_runtime && !want_sessions {
         return None;
     }
 
@@ -555,9 +609,19 @@ fn take_snapshot(daemon: &RwLock<Daemon>, last_save: Instant, force: bool) -> Op
         None
     };
 
+    let sessions = if want_sessions {
+        let snap = snapshot_sessions(&d);
+        d.sessions_save_seq = d.sessions_save_seq.wrapping_add(1);
+        d.sessions_dirty = false;
+        Some((d.sessions_save_seq, snap))
+    } else {
+        None
+    };
+
     Some(Snapshot {
         config,
         runtime,
+        sessions,
         runtime_was_dirty,
         stats_was_dirty,
     })
@@ -581,6 +645,7 @@ pub fn save_if_needed(
     };
     let config_file = config_path(path);
     let runtime_file = runtime_path(path);
+    let sessions_file = sessions_path(path);
     if let Some((_, ref cfg)) = snapshot.config
         && let Err(e) = write_json_with_backup(&config_file, cfg)
     {
@@ -596,9 +661,21 @@ pub fn save_if_needed(
             if snapshot.stats_was_dirty {
                 d.stats_dirty = true;
             }
+            if snapshot.sessions.is_some() {
+                d.sessions_dirty = true;
+            }
             return Err(e);
         }
         *last_save = Instant::now();
+    }
+    if let Some((_, ref sess)) = snapshot.sessions
+        && let Err(e) = write_json_with_backup(&sessions_file, sess)
+    {
+        daemon
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions_dirty = true;
+        return Err(e);
     }
     Ok(())
 }
@@ -608,14 +685,15 @@ enum SaveMsg {
     Sync {
         target_config_seq: u64,
         target_runtime_seq: u64,
+        target_sessions_seq: u64,
         snapshot: Snapshot,
         reply: mpsc::SyncSender<io::Result<()>>,
     },
 }
 
-/// Persistence worker that serializes and atomically writes `config.json` and
-/// `runtime.json` snapshots (and refreshes their `.bak` copies) outside the
-/// daemon lock.
+/// Persistence worker that serializes and atomically writes `config.json`,
+/// `runtime.json`, and `sessions.json` snapshots (and refreshes their `.bak`
+/// copies) outside the daemon lock.
 ///
 /// Supports both non-blocking periodic saves from the enforcement loop
 /// ([`Saver::save_if_needed`]) and synchronous commits for critical IPC
@@ -626,6 +704,7 @@ pub struct Saver {
     last_save: Mutex<Instant>,
     written_config_seq: Arc<AtomicU64>,
     written_runtime_seq: Arc<AtomicU64>,
+    written_sessions_seq: Arc<AtomicU64>,
 }
 
 impl Saver {
@@ -633,24 +712,31 @@ impl Saver {
         let (tx, rx) = mpsc::sync_channel::<SaveMsg>(SAVE_CHANNEL_BOUND);
         let written_config_seq = Arc::new(AtomicU64::new(0));
         let written_runtime_seq = Arc::new(AtomicU64::new(0));
+        let written_sessions_seq = Arc::new(AtomicU64::new(0));
         let worker_written_config = written_config_seq.clone();
         let worker_written_runtime = written_runtime_seq.clone();
+        let worker_written_sessions = written_sessions_seq.clone();
         let config_file = config_path(&path);
         let runtime_file = runtime_path(&path);
+        let sessions_file = sessions_path(&path);
         let handle = thread::Builder::new()
             .name("deepwork-persist".into())
             .spawn(move || {
                 let mut last_written_config_seq: u64 = 0;
                 let mut last_written_runtime_seq: u64 = 0;
+                let mut last_written_sessions_seq: u64 = 0;
                 let mut last_config_error: Option<String> = None;
                 let mut last_runtime_error: Option<String> = None;
+                let mut last_sessions_error: Option<String> = None;
 
                 while let Ok(first) = rx.recv() {
                     let mut best_config: Option<(u64, PersistedConfig)> = None;
                     let mut best_runtime: Option<(u64, PersistedRuntime)> = None;
+                    let mut best_sessions: Option<(u64, PersistedSessions)> = None;
                     let mut any_runtime_dirty = false;
                     let mut any_stats_dirty = false;
-                    let mut waiters: Vec<(u64, u64, mpsc::SyncSender<io::Result<()>>)> = Vec::new();
+                    let mut waiters: Vec<(u64, u64, u64, mpsc::SyncSender<io::Result<()>>)> =
+                        Vec::new();
 
                     let mut absorb = |msg: SaveMsg| {
                         let snap = match msg {
@@ -658,10 +744,16 @@ impl Saver {
                             SaveMsg::Sync {
                                 target_config_seq,
                                 target_runtime_seq,
+                                target_sessions_seq,
                                 snapshot,
                                 reply,
                             } => {
-                                waiters.push((target_config_seq, target_runtime_seq, reply));
+                                waiters.push((
+                                    target_config_seq,
+                                    target_runtime_seq,
+                                    target_sessions_seq,
+                                    reply,
+                                ));
                                 snapshot
                             }
                         };
@@ -674,6 +766,11 @@ impl Saver {
                             && best_runtime.as_ref().is_none_or(|(s, _)| seq > *s)
                         {
                             best_runtime = Some((seq, rt));
+                        }
+                        if let Some((seq, sess)) = snap.sessions
+                            && best_sessions.as_ref().is_none_or(|(s, _)| seq > *s)
+                        {
+                            best_sessions = Some((seq, sess));
                         }
                         any_runtime_dirty |= snap.runtime_was_dirty;
                         any_stats_dirty |= snap.stats_was_dirty;
@@ -743,16 +840,39 @@ impl Saver {
                         }
                     }
 
-                    for (target_cfg, target_rt, reply) in waiters {
+                    if let Some((seq, sess)) = best_sessions
+                        && seq > last_written_sessions_seq
+                    {
+                        match write_json_with_backup(&sessions_file, &sess) {
+                            Ok(()) => {
+                                last_written_sessions_seq = seq;
+                                last_sessions_error = None;
+                                worker_written_sessions.store(seq, Ordering::Release);
+                            }
+                            Err(e) => {
+                                eprintln!("deepwork: cannot save session history: {e}");
+                                daemon
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .sessions_dirty = true;
+                                last_sessions_error = Some(e.to_string());
+                            }
+                        }
+                    }
+
+                    for (target_cfg, target_rt, target_sess, reply) in waiters {
                         let res = if last_written_config_seq >= target_cfg
                             && last_written_runtime_seq >= target_rt
+                            && last_written_sessions_seq >= target_sess
                         {
                             Ok(())
                         } else {
                             let msg = if last_written_config_seq < target_cfg {
                                 last_config_error.clone()
-                            } else {
+                            } else if last_written_runtime_seq < target_rt {
                                 last_runtime_error.clone()
+                            } else {
+                                last_sessions_error.clone()
                             }
                             .unwrap_or_else(|| "state write did not complete".into());
                             Err(io::Error::other(msg))
@@ -768,6 +888,7 @@ impl Saver {
             last_save: Mutex::new(Instant::now()),
             written_config_seq,
             written_runtime_seq,
+            written_sessions_seq,
         }
     }
 
@@ -809,11 +930,13 @@ impl Saver {
                 && self.written_config_seq.load(Ordering::Acquire) >= d.config_save_seq;
             let rt_done = !d.runtime_dirty
                 && self.written_runtime_seq.load(Ordering::Acquire) >= d.runtime_save_seq;
-            if cfg_done && rt_done {
+            let sess_done = !d.sessions_dirty
+                && self.written_sessions_seq.load(Ordering::Acquire) >= d.sessions_save_seq;
+            if cfg_done && rt_done && sess_done {
                 return Ok(());
             }
         }
-        let (target_config_seq, target_runtime_seq, snapshot) = {
+        let (target_config_seq, target_runtime_seq, target_sessions_seq, snapshot) = {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
             let config = if d.config_dirty {
                 let snap = snapshot_config(&d);
@@ -836,21 +959,34 @@ impl Saver {
             } else {
                 None
             };
+            let sessions = if d.sessions_dirty {
+                let snap = snapshot_sessions(&d);
+                d.sessions_save_seq = d.sessions_save_seq.wrapping_add(1);
+                d.sessions_dirty = false;
+                Some((d.sessions_save_seq, snap))
+            } else {
+                None
+            };
             let target_cfg = d.config_save_seq;
             let target_rt = d.runtime_save_seq;
+            let target_sess = d.sessions_save_seq;
             if config.is_none()
                 && runtime.is_none()
+                && sessions.is_none()
                 && self.written_config_seq.load(Ordering::Acquire) >= target_cfg
                 && self.written_runtime_seq.load(Ordering::Acquire) >= target_rt
+                && self.written_sessions_seq.load(Ordering::Acquire) >= target_sess
             {
                 return Ok(());
             }
             (
                 target_cfg,
                 target_rt,
+                target_sess,
                 Snapshot {
                     config,
                     runtime,
+                    sessions,
                     runtime_was_dirty,
                     stats_was_dirty,
                 },
@@ -868,6 +1004,7 @@ impl Saver {
         if let Err(mpsc::SendError(SaveMsg::Sync { snapshot, .. })) = tx.send(SaveMsg::Sync {
             target_config_seq,
             target_runtime_seq,
+            target_sessions_seq,
             snapshot,
             reply: reply_tx,
         }) {

@@ -693,6 +693,7 @@ fn http_proxy_redirects_to_unblocked_target_and_falls_back_on_blocked_target_and
     use crate::webfilter::tests::client_hello;
 
     let meta_redirect = BlockMeta {
+        block_id: "b1".into(),
         block_name: "Work".into(),
         unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: false,
@@ -700,6 +701,7 @@ fn http_proxy_redirects_to_unblocked_target_and_falls_back_on_blocked_target_and
         redirect_url: Some("https://tasks.example.com/today".into()),
     };
     let meta_loop = BlockMeta {
+        block_id: "b1".into(),
         block_name: "Work".into(),
         unblock_at: Some(deepwork_core::now() + 1800.0),
         break_available: false,
