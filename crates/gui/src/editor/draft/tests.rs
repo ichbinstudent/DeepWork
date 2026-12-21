@@ -9,7 +9,8 @@ fn app_modes_keep_separate_drafts() {
         },
         false,
     );
-    assert!(draft.set_app_mode(AppMode::Allow));
+    let mut pending_app = String::new();
+    assert!(draft.set_app_mode(AppMode::Allow, &mut pending_app));
     assert!(draft.config.apps.is_empty());
     const ALLOW_UPPER: &str = if cfg!(target_os = "linux") {
         "/usr/bin/Heptabase"
@@ -23,9 +24,9 @@ fn app_modes_keep_separate_drafts() {
     };
     draft.add_apps(&[ALLOW_UPPER.into()]).unwrap();
     draft.add_apps(&[ALLOW_LOWER.into()]).unwrap();
-    assert!(draft.set_app_mode(AppMode::Block));
+    assert!(draft.set_app_mode(AppMode::Block, &mut pending_app));
     assert_eq!(draft.config.apps, ["steam"]);
-    assert!(draft.set_app_mode(AppMode::Allow));
+    assert!(draft.set_app_mode(AppMode::Allow, &mut pending_app));
     assert_eq!(draft.config.apps, [ALLOW_UPPER]);
 }
 
@@ -45,7 +46,9 @@ fn locked_app_drafts_allow_only_edits_that_keep_the_lock() {
         } else {
             AppMode::Allow
         };
-        assert!(!draft.set_app_mode(other_mode));
+        let mut pending_app = "pending-app".to_string();
+        assert!(!draft.set_app_mode(other_mode, &mut pending_app));
+        assert_eq!(pending_app, "pending-app");
         assert_eq!(draft.config.app_mode, mode);
         if mode == AppMode::Allow {
             assert!(draft.add_apps(&["heptabase".into()]).is_err());
@@ -97,12 +100,13 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
         },
         false,
     );
-    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    let mut pending_site = String::new();
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
     assert!(draft.config.websites.is_empty());
     draft.add_sites("docs.rs").unwrap();
-    assert!(draft.set_website_mode(WebsiteMode::Block));
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending_site));
     assert_eq!(draft.config.websites, ["reddit.com"]);
-    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
     assert_eq!(draft.config.websites, ["docs.rs"]);
 
     // Locked Allow mode: cannot switch mode or add allowed websites, can remove them.
@@ -114,7 +118,9 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
         },
         true,
     );
-    assert!(!locked_allow.set_website_mode(WebsiteMode::Block));
+    let mut locked_allow_pending = "example.org".to_string();
+    assert!(!locked_allow.set_website_mode(WebsiteMode::Block, &mut locked_allow_pending));
+    assert_eq!(locked_allow_pending, "example.org");
     assert!(!locked_allow.can_add_sites());
     assert!(locked_allow.add_sites("example.org").is_err());
     assert_eq!(
@@ -133,7 +139,9 @@ fn website_modes_and_exceptions_enforce_lock_rules() {
         },
         true,
     );
-    assert!(!locked_block.set_website_mode(WebsiteMode::Allow));
+    let mut locked_block_pending = "reddit.com".to_string();
+    assert!(!locked_block.set_website_mode(WebsiteMode::Allow, &mut locked_block_pending));
+    assert_eq!(locked_block_pending, "reddit.com");
     assert!(!locked_block.can_add_exceptions());
     assert!(locked_block.add_exceptions("youtube.com").is_err());
     assert_eq!(
@@ -513,9 +521,10 @@ fn dirty_state_tracks_website_app_and_schedule_mutations() {
     assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Website mode switch & switch back restores original sites.
-    assert!(draft.set_website_mode(WebsiteMode::Allow));
+    let mut pending_site = String::new();
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
     assert!(draft.is_dirty("", "", "", "", ""));
-    assert!(draft.set_website_mode(WebsiteMode::Block));
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending_site));
     assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Website exception add & remove back to original.
@@ -531,9 +540,10 @@ fn dirty_state_tracks_website_app_and_schedule_mutations() {
     assert!(!draft.is_dirty("", "", "", "", ""));
 
     // App mode switch & switch back restores original apps.
-    assert!(draft.set_app_mode(AppMode::Allow));
+    let mut pending_app = String::new();
+    assert!(draft.set_app_mode(AppMode::Allow, &mut pending_app));
     assert!(draft.is_dirty("", "", "", "", ""));
-    assert!(draft.set_app_mode(AppMode::Block));
+    assert!(draft.set_app_mode(AppMode::Block, &mut pending_app));
     assert!(!draft.is_dirty("", "", "", "", ""));
 
     // Schedule add & remove back to original.
@@ -714,6 +724,153 @@ fn window_title_draft_validation_dedup_and_lock_rules() {
     locked.remove_window_title("*YouTube*");
     assert_eq!(locked.config.window_titles, ["*sports*"]);
     assert!(!locked.is_dirty("", "", "", "", ""));
+}
+
+#[test]
+fn website_mode_switch_stashes_and_restores_pending_input() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["x.com".into()],
+            ..Default::default()
+        },
+        false,
+    );
+    let mut pending = "reddit.com".to_string();
+
+    // Toggling to Allow stashes Block-mode pending text and clears active buffer.
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending));
+    assert_eq!(pending, "");
+    assert!(draft.config.websites.is_empty());
+
+    // No-op switch to same mode leaves pending untouched.
+    pending = "docs.rs".to_string();
+    assert!(!draft.set_website_mode(WebsiteMode::Allow, &mut pending));
+    assert_eq!(pending, "docs.rs");
+
+    // Switching back to Block restores the stashed Block-mode text and stashes Allow-mode text.
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending));
+    assert_eq!(pending, "reddit.com");
+    assert_eq!(draft.config.websites, ["x.com"]);
+
+    // Switching back to Allow restores the Allow-mode pending text.
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending));
+    assert_eq!(pending, "docs.rs");
+}
+
+#[test]
+fn app_mode_switch_stashes_and_restores_pending_input() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            apps: vec!["discord".into()],
+            ..Default::default()
+        },
+        false,
+    );
+    let mut pending = "steam".to_string();
+
+    // Toggling to Allow stashes Block-mode pending text and clears active buffer.
+    assert!(draft.set_app_mode(AppMode::Allow, &mut pending));
+    assert_eq!(pending, "");
+    assert!(draft.config.apps.is_empty());
+
+    // No-op switch to same mode leaves pending untouched.
+    pending = "firefox".to_string();
+    assert!(!draft.set_app_mode(AppMode::Allow, &mut pending));
+    assert_eq!(pending, "firefox");
+
+    // Switching back to Block restores Block-mode pending text and stashes Allow-mode text.
+    assert!(draft.set_app_mode(AppMode::Block, &mut pending));
+    assert_eq!(pending, "steam");
+    assert_eq!(draft.config.apps, ["discord"]);
+
+    // Switching back to Allow restores Allow-mode pending text.
+    assert!(draft.set_app_mode(AppMode::Allow, &mut pending));
+    assert_eq!(pending, "firefox");
+}
+
+#[test]
+fn is_dirty_ignores_stashed_inactive_pending_input() {
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
+    let mut pending_site = String::new();
+    let mut pending_app = String::new();
+
+    // Switch to Allow, type pending site and app, then switch back to original Block mode.
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
+    pending_site = "docs.rs".to_string();
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending_site));
+    assert_eq!(pending_site, "");
+
+    assert!(draft.set_app_mode(AppMode::Allow, &mut pending_app));
+    pending_app = "firefox".to_string();
+    assert!(draft.set_app_mode(AppMode::Block, &mut pending_app));
+    assert_eq!(pending_app, "");
+
+    // Config matches original and active pending fields are empty: stashed text is not dirty.
+    assert!(!draft.is_config_dirty());
+    assert!(!draft.is_dirty(&pending_site, "", &pending_app, "", ""));
+
+    // Typing in the active field still marks the draft dirty.
+    assert!(draft.is_dirty("reddit.com", "", "", "", ""));
+    assert!(draft.is_dirty("", "", "steam", "", ""));
+}
+
+#[test]
+fn locked_draft_rejects_mode_switch_without_mutating_pending_buffers() {
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            website_mode: WebsiteMode::Block,
+            app_mode: AppMode::Block,
+            ..Default::default()
+        },
+        true,
+    );
+    let mut pending_site = "reddit.com".to_string();
+    let mut pending_app = "steam".to_string();
+
+    assert!(!draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
+    assert_eq!(pending_site, "reddit.com");
+    assert_eq!(draft.config.website_mode, WebsiteMode::Block);
+
+    assert!(!draft.set_app_mode(AppMode::Allow, &mut pending_app));
+    assert_eq!(pending_app, "steam");
+    assert_eq!(draft.config.app_mode, AppMode::Block);
+}
+
+#[test]
+fn should_show_exceptions_gates_on_block_mode_website_lists_or_saved_exceptions() {
+    // Manual-only block with no lists and no exceptions hides exceptions.
+    let mut draft = BlockDraft::new(BlockConfig::default(), false);
+    assert!(!draft.should_show_exceptions());
+
+    // App-only filter list ("browsers") has no websites, so exceptions remain hidden.
+    draft.config.lists = vec!["browsers".into()];
+    assert!(!draft.should_show_exceptions());
+
+    // Unknown filter list id does not reveal exceptions.
+    draft.config.lists = vec!["nonexistent-list".into()];
+    assert!(!draft.should_show_exceptions());
+
+    // Filter list with websites ("social") reveals exceptions in Block mode.
+    draft.config.lists = vec!["social".into()];
+    assert!(draft.should_show_exceptions());
+
+    // Allow-only mode hides exceptions even with a website filter list and saved exceptions.
+    draft.add_exceptions("linkedin.com").unwrap();
+    let mut pending_site = String::new();
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending_site));
+    assert!(!draft.should_show_exceptions());
+
+    // Switching back to Block mode reveals exceptions again.
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending_site));
+    assert!(draft.should_show_exceptions());
+
+    // Removing all filter lists keeps exceptions visible while saved exceptions remain.
+    draft.config.lists.clear();
+    assert!(draft.should_show_exceptions());
+
+    // Removing the last saved exception hides exceptions again.
+    draft.remove_exception("linkedin.com");
+    assert!(!draft.should_show_exceptions());
 }
 
 #[test]
