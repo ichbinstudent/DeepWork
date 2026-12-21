@@ -281,7 +281,8 @@ impl Daemon {
         let b = self.block_mut(id)?;
         let password_hash = password_hash.filter(|h| !h.is_empty());
         let settings_locked = b.settings_locked(now, &boot);
-        let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+        let unlocked_active = b.config.lock == LockKind::None
+            && (b.in_window(now) || b.usage_metering_protected(now));
         let reasons = if settings_locked || unlocked_active {
             weakening_reasons(&b.config, &new, password_hash.is_some())
         } else {
@@ -403,7 +404,12 @@ impl Daemon {
         now: f64,
     ) -> R<()> {
         let b = self.block_mut(id)?;
-        if b.config.lock != LockKind::None || !b.in_window(now) {
+        let metering_protected = b.usage_metering_protected(now)
+            && matches!(
+                action,
+                ExitCooldownAction::Update | ExitCooldownAction::Delete
+            );
+        if b.config.lock != LockKind::None || (!b.in_window(now) && !metering_protected) {
             return Ok(());
         }
         let until = b.rt.exit_cooldowns.get(&action).copied().unwrap_or(0.0);
@@ -446,7 +452,8 @@ impl Daemon {
     pub(super) fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
         let b = self.block_mut(id)?;
         let name = b.config.name.clone();
-        if b.config.lock == LockKind::None && b.in_window(now) {
+        if b.config.lock == LockKind::None && (b.in_window(now) || b.usage_metering_protected(now))
+        {
             let mut extended = false;
             for until in b.rt.exit_cooldowns.values_mut() {
                 if *until > 0.0 && now >= *until && now <= *until + EXIT_COOLDOWN_GRACE {

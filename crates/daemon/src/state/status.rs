@@ -147,7 +147,7 @@ fn active_exit_cooldown_for_window(
     now: f64,
     in_window: bool,
 ) -> Option<(ExitCooldownAction, f64)> {
-    if !in_window {
+    if !in_window && !b.usage_metering_protected(now) {
         return None;
     }
     b.rt.exit_cooldowns

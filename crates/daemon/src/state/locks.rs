@@ -88,6 +88,7 @@ impl Daemon {
             return Err("This block isn't locked".into());
         }
         let protected_only = scope == UnlockScope::Settings && !b.in_window(now);
+        let protection_active = b.protection_active(now, &boot);
         let until = deepwork_core::format_time(b.config.protect_until);
         let random_len = b.config.random_length.max(1) as usize;
         match b.config.lock {
@@ -161,10 +162,15 @@ impl Daemon {
                 ErrorCode::Locked,
                 "This block unlocks after you restart your computer",
             )),
-            LockKind::Strict | LockKind::Hardcore if protected_only => Err(RequestError::new(
-                ErrorCode::Locked,
-                format!("This block is strict. Its settings stay protected until {until}."),
-            )),
+            LockKind::Strict | LockKind::Hardcore if protected_only => {
+                let msg = if protection_active {
+                    format!("This block is strict. Its settings stay protected until {until}.")
+                } else {
+                    "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active."
+                        .into()
+                };
+                Err(RequestError::new(ErrorCode::Locked, msg))
+            }
             LockKind::Strict | LockKind::Hardcore => Err(RequestError::new(
                 ErrorCode::Locked,
                 "This block is strict. It ends when the time is up.",

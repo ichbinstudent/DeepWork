@@ -221,3 +221,98 @@ fn unlock_scope_presentation_and_grace_durations() {
     assert_eq!(UnlockScope::Settings.target_phrase(), "settings");
     assert_eq!(UnlockScope::Settings.cli_arg(), "settings");
 }
+
+#[test]
+fn usage_metering_protects_settings_across_locks_without_starting_enforcement() {
+    let now = 1_799_970_000.0;
+    let today = today_key(now);
+    let tomorrow = now + DAY;
+
+    for lock in [
+        LockKind::Random,
+        LockKind::Password,
+        LockKind::Cooldown,
+        LockKind::Restart,
+        LockKind::Strict,
+        LockKind::Hardcore,
+    ] {
+        let mut b = block(BlockConfig {
+            websites: vec!["reddit.com".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            lock,
+            protect_until: 0.0,
+            ..Default::default()
+        });
+
+        // Before any metered usage today, settings are unlocked.
+        assert!(!b.usage_metering_protected(now), "{lock:?}");
+        assert!(!b.settings_locked(now, "boot-a"), "{lock:?}");
+        assert!(
+            !b.settings_locked_for_window(now, "boot-a", false),
+            "{lock:?}"
+        );
+
+        // Partial usage today locks settings without activating window/enforcement/hardcore.
+        b.rt.usage_used.insert(today.clone(), 60.0);
+        assert!(b.usage_metering_protected(now), "{lock:?}");
+        assert!(!b.in_window(now), "{lock:?}");
+        assert!(!b.enforcing(now), "{lock:?}");
+        assert!(!b.session_locked(now, "boot-a"), "{lock:?}");
+        assert!(b.hardcore_until(now).is_none(), "{lock:?}");
+        assert!(b.settings_locked(now, "boot-a"), "{lock:?}");
+        assert!(
+            b.settings_locked_for_window(now, "boot-a", false),
+            "{lock:?}"
+        );
+        assert!(b.locked(now, "boot-a"), "{lock:?}");
+
+        // settings_unlocked_until temporarily lifts metering protection.
+        b.rt.settings_unlocked_until = now + 300.0;
+        assert!(!b.settings_locked(now, "boot-a"), "{lock:?}");
+        assert!(
+            !b.settings_locked_for_window(now, "boot-a", false),
+            "{lock:?}"
+        );
+        b.rt.settings_unlocked_until = 0.0;
+
+        // skip_until suppresses metering protection.
+        b.rt.skip_until = now + 60.0;
+        assert!(!b.usage_metering_protected(now), "{lock:?}");
+        assert!(!b.settings_locked(now, "boot-a"), "{lock:?}");
+        b.rt.skip_until = 0.0;
+
+        // Next day resets usage_used_today to 0 and unlocks settings.
+        assert!(!b.usage_metering_protected(tomorrow), "{lock:?}");
+        assert!(!b.settings_locked(tomorrow, "boot-a"), "{lock:?}");
+    }
+
+    // LockKind::None is metering-protected (for exit cooldown) but not settings_locked.
+    let mut unlocked = block(BlockConfig {
+        websites: vec!["reddit.com".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
+        lock: LockKind::None,
+        protect_until: 0.0,
+        ..Default::default()
+    });
+    unlocked.rt.usage_used.insert(today.clone(), 60.0);
+    assert!(unlocked.usage_metering_protected(now));
+    assert!(!unlocked.settings_locked(now, "boot-a"));
+    assert!(!unlocked.settings_locked_for_window(now, "boot-a", false));
+
+    // LockKind::Restart respects lock_boot_id across reboot.
+    let mut restart = block(BlockConfig {
+        websites: vec!["reddit.com".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
+        lock: LockKind::Restart,
+        protect_until: 0.0,
+        ..Default::default()
+    });
+    restart.rt.usage_used.insert(today, 60.0);
+    restart.rt.lock_boot_id = "boot-a".into();
+    assert!(restart.settings_locked(now, "boot-a"));
+    assert!(!restart.settings_locked(now, "boot-b"));
+    assert!(!restart.settings_locked_for_window(now, "boot-b", false));
+}
