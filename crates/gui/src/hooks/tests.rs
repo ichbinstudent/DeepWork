@@ -68,7 +68,7 @@ fn run_hook_command_injects_all_five_env_vars_and_captures_stderr() {
     #[cfg(unix)]
     let cmd = r#"printf '%s|%s|%s|%s|%s' "$DEEPWORK_EVENT" "$DEEPWORK_EVENT_SEQ" "$DEEPWORK_EVENT_TS" "$DEEPWORK_BLOCK_ID" "$DEEPWORK_BLOCK_NAME" >&2"#;
     #[cfg(windows)]
-    let cmd = r#"echo %DEEPWORK_EVENT%|%DEEPWORK_EVENT_SEQ%|%DEEPWORK_EVENT_TS%|%DEEPWORK_BLOCK_ID%|%DEEPWORK_BLOCK_NAME% 1>&2"#;
+    let cmd = r#"echo %DEEPWORK_EVENT%^|%DEEPWORK_EVENT_SEQ%^|%DEEPWORK_EVENT_TS%^|%DEEPWORK_BLOCK_ID%^|%DEEPWORK_BLOCK_NAME% 1>&2"#;
 
     let res = run_hook_command(cmd, &env, Duration::from_secs(5));
     assert!(res.is_success(), "expected success, got: {res:?}");
