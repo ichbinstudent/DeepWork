@@ -302,6 +302,79 @@ fn clock_jump_shifts_freeze_skip_until_and_preserves_active_scheduled_freeze() {
 }
 
 #[test]
+fn backward_clock_jump_preserves_active_scheduled_freeze_and_respects_skip() {
+    let zone = system_zone();
+    let base = (T / 60.0).floor() * 60.0;
+    let m = minute_of_week_in(base, &zone).floor() as u32;
+    assert!(m + 180 <= WEEK_MINUTES);
+
+    // 1. Active scheduled freeze stays frozen for its remaining duration after a backward jump.
+    let mut d = daemon_with_caps(Capabilities::all("Linux"));
+    assert!(
+        d.handle(
+            Request::SetSettings {
+                settings: Settings {
+                    freeze_schedule: vec![[m + 10, m + 70]],
+                    freeze_schedule_enabled: true,
+                    ..Settings::default()
+                },
+            },
+            base,
+        )
+        .ok
+    );
+
+    // Enter scheduled freeze at base + 20 min (50 min remaining).
+    let active_t = base + 20.0 * 60.0;
+    assert!(d.tick(active_t, 1.0, 1.0).frozen);
+
+    // Jump wall clock backward by 2 hours while only 1 second of monotonic time passed.
+    let jumped_t = active_t - 7200.0 + 1.0;
+    let plan = d.tick(jumped_t, -7200.0 + 1.0, 1.0);
+    assert!(
+        plan.frozen,
+        "backward clock jump must not escape an active scheduled freeze"
+    );
+    assert!(
+        d.p.frozen_until >= jumped_t + 49.0 * 60.0,
+        "frozen_until should preserve remaining duration, got {}",
+        d.p.frozen_until - jumped_t
+    );
+    assert!(d.status(jumped_t).frozen_until >= jumped_t + 49.0 * 60.0);
+
+    // Thaws after the remaining 50 minutes elapse.
+    let after_t = jumped_t + 51.0 * 60.0;
+    assert!(!d.tick(after_t, 51.0 * 60.0, 51.0 * 60.0).frozen);
+    assert_eq!(d.status(after_t).frozen_until, 0.0);
+
+    // 2. Skipped scheduled freeze stays unfrozen on a backward jump.
+    let mut d_skip = daemon_with_caps(Capabilities::all("Linux"));
+    assert!(
+        d_skip
+            .handle(
+                Request::SetSettings {
+                    settings: Settings {
+                        freeze_schedule: vec![[m + 10, m + 70]],
+                        freeze_schedule_enabled: true,
+                        ..Settings::default()
+                    },
+                },
+                base,
+            )
+            .ok
+    );
+    assert!(d_skip.handle(Request::SkipNextFreeze, base + 5.0 * 60.0).ok);
+    assert!(!d_skip.tick(active_t, 1.0, 1.0).frozen);
+
+    let plan_skip = d_skip.tick(jumped_t, -7200.0 + 1.0, 1.0);
+    assert!(
+        !plan_skip.frozen,
+        "skipped scheduled freeze must stay unfrozen on backward jump"
+    );
+    assert_eq!(d_skip.p.frozen_until, 0.0);
+}
+
+#[test]
 fn scheduled_freeze_blocks_merge_edits_but_allows_add_and_skip() {
     let mut d = daemon_with_caps(Capabilities::all("Linux"));
     let block_id = d
