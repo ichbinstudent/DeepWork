@@ -97,12 +97,25 @@ impl Daemon {
         frozen: bool,
         windows: &[Option<(f64, f64)>],
     ) {
+        let committed: Vec<bool> = self
+            .p
+            .blocks
+            .iter()
+            .zip(windows)
+            .map(|(b, &window)| {
+                let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+                self.commitment_locked_at(b, now, mow, zone, window.is_some(), in_undo_grace)
+                    .is_some()
+            })
+            .collect();
         let boot = &self.boot_id;
         let compiled_schedules = &self.compiled_schedules;
         let cutoff = today_key(now - 8.0 * DAY);
         let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
         let mut config_changed = false;
-        for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
+        for ((b, &window), commitment_locked) in
+            self.p.blocks.iter_mut().zip(windows).zip(committed)
+        {
             if b.config.one_off_sessions.iter().any(|s| s[1] <= now) {
                 Arc::make_mut(&mut b.config)
                     .one_off_sessions
@@ -123,6 +136,7 @@ impl Daemon {
             let (rt_dirty, plan_dirty) = expire_block_timers(
                 b,
                 window.is_some(),
+                commitment_locked,
                 in_undo_grace,
                 now,
                 boot,
@@ -351,6 +365,7 @@ fn sync_block_window_state(
 fn expire_block_timers(
     b: &mut Block,
     in_window: bool,
+    commitment_locked: bool,
     in_undo_grace: bool,
     now: f64,
     boot: &str,
@@ -365,7 +380,8 @@ fn expire_block_timers(
         runtime_dirty = true;
     }
     if b.rt.cooldown_unlock_at != 0.0 {
-        let still_locked = b.locked_for_window(now, boot, in_window, in_undo_grace);
+        let still_locked =
+            b.locked_for_window(now, boot, in_window, in_undo_grace) || commitment_locked;
         if !still_locked || b.config.lock != LockKind::Cooldown {
             b.rt.cooldown_unlock_at = 0.0;
             announced_cooldowns.remove(&b.id);
