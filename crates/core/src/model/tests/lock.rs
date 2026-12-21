@@ -249,7 +249,7 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
         assert!(!b.usage_metering_protected(now), "{lock:?}");
         assert!(!b.settings_locked(now, "boot-a"), "{lock:?}");
         assert!(
-            !b.settings_locked_for_window(now, "boot-a", false),
+            !b.settings_locked_for_window(now, "boot-a", false, false),
             "{lock:?}"
         );
 
@@ -262,7 +262,7 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
         assert!(b.hardcore_until(now).is_none(), "{lock:?}");
         assert!(b.settings_locked(now, "boot-a"), "{lock:?}");
         assert!(
-            b.settings_locked_for_window(now, "boot-a", false),
+            b.settings_locked_for_window(now, "boot-a", false, false),
             "{lock:?}"
         );
         assert!(b.locked(now, "boot-a"), "{lock:?}");
@@ -271,7 +271,7 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
         b.rt.settings_unlocked_until = now + 300.0;
         assert!(!b.settings_locked(now, "boot-a"), "{lock:?}");
         assert!(
-            !b.settings_locked_for_window(now, "boot-a", false),
+            !b.settings_locked_for_window(now, "boot-a", false, false),
             "{lock:?}"
         );
         b.rt.settings_unlocked_until = 0.0;
@@ -299,7 +299,7 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
     unlocked.rt.usage_used.insert(today.clone(), 60.0);
     assert!(unlocked.usage_metering_protected(now));
     assert!(!unlocked.settings_locked(now, "boot-a"));
-    assert!(!unlocked.settings_locked_for_window(now, "boot-a", false));
+    assert!(!unlocked.settings_locked_for_window(now, "boot-a", false, false));
 
     // LockKind::Restart respects lock_boot_id across reboot.
     let mut restart = block(BlockConfig {
@@ -314,5 +314,71 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
     restart.rt.lock_boot_id = "boot-a".into();
     assert!(restart.settings_locked(now, "boot-a"));
     assert!(!restart.settings_locked(now, "boot-b"));
-    assert!(!restart.settings_locked_for_window(now, "boot-b", false));
+    assert!(!restart.settings_locked_for_window(now, "boot-b", false, false));
+}
+
+#[test]
+fn undo_grace_ends_on_scheduled_and_usage_windows() {
+    use super::{MON, ts, ts_in};
+
+    let utc = fixed_zone(0);
+    let sched_start_utc = ts_in(2026, 11, MON, 9, 0, &utc);
+    let before_utc = sched_start_utc - 10.0;
+
+    let mut b = block(BlockConfig {
+        lock: LockKind::Hardcore,
+        schedule_enabled: true,
+        schedule: vec![[9 * 60, 10 * 60]],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
+        ..Default::default()
+    });
+    let compiled = CompiledSchedule::new(&b.config.schedule);
+    b.rt.session_start = before_utc;
+    b.rt.session_until = before_utc + 1800.0;
+    // Intentionally leave undo_grace_until past sched_start_utc to verify
+    // evaluation-time gating even if the stored timer was not capped.
+    b.rt.undo_grace_until = before_utc + STRICT_UNDO_GRACE;
+
+    // Before the scheduled window starts: undo grace is active.
+    let mow_before = minute_of_week_in(before_utc, &utc);
+    assert!(b.in_undo_grace_in(before_utc, &utc));
+    assert!(b.in_undo_grace_at(before_utc, &compiled, mow_before, &utc));
+
+    // At schedule start: undo grace ends immediately.
+    let mow_sched = minute_of_week_in(sched_start_utc, &utc);
+    assert!(!b.in_undo_grace_in(sched_start_utc, &utc));
+    assert!(!b.in_undo_grace_at(sched_start_utc, &compiled, mow_sched, &utc));
+
+    // Same check in the system time zone through Block::in_undo_grace,
+    // session_locked, settings_locked, and hardcore_until.
+    let sched_start_local = ts(2026, 11, MON, 9, 0);
+    let before_local = sched_start_local - 10.0;
+    b.rt.session_start = before_local;
+    b.rt.session_until = before_local + 1800.0;
+    b.rt.undo_grace_until = before_local + STRICT_UNDO_GRACE;
+
+    assert!(b.in_undo_grace(before_local));
+    assert!(!b.session_locked(before_local, "boot"));
+    assert!(!b.settings_locked(before_local, "boot"));
+    assert_eq!(b.hardcore_until(before_local), None);
+
+    assert!(!b.in_undo_grace(sched_start_local));
+    assert!(b.session_locked(sched_start_local, "boot"));
+    assert!(b.settings_locked(sched_start_local, "boot"));
+    assert!(b.hardcore_until(sched_start_local).is_some());
+
+    // Outside any scheduled window, an active daily usage window also ends undo grace.
+    let noon_local = ts(2026, 11, MON, 12, 0);
+    b.rt.session_start = noon_local;
+    b.rt.session_until = noon_local + 1800.0;
+    b.rt.undo_grace_until = noon_local + STRICT_UNDO_GRACE;
+    assert!(b.in_undo_grace(noon_local));
+
+    b.rt.usage_used.insert(today_key(noon_local), 30.0 * 60.0);
+    assert!(b.usage_window(noon_local).is_some());
+    assert!(!b.in_undo_grace(noon_local));
+    assert!(b.session_locked(noon_local, "boot"));
+    assert!(b.settings_locked(noon_local, "boot"));
+    assert!(b.hardcore_until(noon_local).is_some());
 }

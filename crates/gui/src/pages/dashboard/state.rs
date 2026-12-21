@@ -111,6 +111,7 @@ pub(crate) struct DashboardBlockKey {
     pub protected: bool,
     pub schedule_paused_until_sec: i64,
     pub next_sched_start_sec: Option<i64>,
+    pub upcoming_sessions_sec: Vec<(i64, i64)>,
     pub usage_metering: bool,
     pub usage_exhausted: bool,
     pub usage_label: Option<String>,
@@ -122,6 +123,13 @@ fn active_deadline_sec(deadline: f64, now: f64) -> i64 {
     } else {
         0
     }
+}
+
+fn upcoming_sessions_key(b: &BlockStatus) -> Vec<(i64, i64)> {
+    b.upcoming_sessions
+        .iter()
+        .map(|&[s, e]| (s.round() as i64, e.round() as i64))
+        .collect()
 }
 
 impl DashboardBlockKey {
@@ -140,6 +148,7 @@ impl DashboardBlockKey {
             protected: b.protected,
             schedule_paused_until_sec: active_deadline_sec(b.schedule_paused_until, now),
             next_sched_start_sec: b.next_sched_start.map(|t| t.round() as i64),
+            upcoming_sessions_sec: upcoming_sessions_key(b),
             usage_metering: b.usage_metering,
             usage_exhausted: b.usage_exhausted,
             usage_label: usage_quota_label(b),
@@ -160,6 +169,7 @@ impl DashboardBlockKey {
             && self.protected == b.protected
             && self.schedule_paused_until_sec == active_deadline_sec(b.schedule_paused_until, now)
             && self.next_sched_start_sec == b.next_sched_start.map(|t| t.round() as i64)
+            && self.upcoming_sessions_sec == upcoming_sessions_key(b)
             && self.usage_metering == b.usage_metering
             && self.usage_exhausted == b.usage_exhausted
             && self.usage_label == usage_quota_label(b)

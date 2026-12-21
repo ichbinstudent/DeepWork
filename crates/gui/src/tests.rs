@@ -6,8 +6,9 @@ use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    TrayStartDecision, build_notification, event_urgency, notification_default_action,
-    notification_id, notification_priority, toast_message, tray_start_decision,
+    TraySkipScheduleDecision, TrayStartDecision, build_notification, event_urgency,
+    notification_default_action, notification_id, notification_priority, toast_message,
+    tray_skip_schedule_decision, tray_start_decision,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -211,5 +212,45 @@ fn locked_blocks_require_confirmation_for_tray_start_and_add_time() {
     assert_eq!(
         tray_start_decision(&locked_none, 15, true),
         TrayStartDecision::Confirm(15)
+    );
+}
+
+#[test]
+fn tray_skip_schedule_decision_opens_dialog_for_active_or_locked_blocks() {
+    let mut idle_unlocked = block(false, false);
+    idle_unlocked.config.lock = LockKind::None;
+    assert_eq!(
+        tray_skip_schedule_decision(&idle_unlocked),
+        TraySkipScheduleDecision::Execute
+    );
+
+    // Idle block with a configured lock that is not currently locked executes directly.
+    let mut idle_configured_lock = block(false, false);
+    idle_configured_lock.config.lock = LockKind::Random;
+    assert_eq!(
+        tray_skip_schedule_decision(&idle_configured_lock),
+        TraySkipScheduleDecision::Execute
+    );
+
+    // Idle block with locked settings opens the unlock dialog.
+    let idle_settings_locked = block(false, true);
+    assert_eq!(
+        tray_skip_schedule_decision(&idle_settings_locked),
+        TraySkipScheduleDecision::Dialog
+    );
+
+    // Active unlocked block opens the exit-cooldown dialog.
+    let mut active_unlocked = block(true, false);
+    active_unlocked.config.lock = LockKind::None;
+    assert_eq!(
+        tray_skip_schedule_decision(&active_unlocked),
+        TraySkipScheduleDecision::Dialog
+    );
+
+    // Active locked block opens the unlock dialog.
+    let active_locked = block(true, true);
+    assert_eq!(
+        tray_skip_schedule_decision(&active_locked),
+        TraySkipScheduleDecision::Dialog
     );
 }

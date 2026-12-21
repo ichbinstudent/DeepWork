@@ -907,3 +907,168 @@ fn policy_slices_allowlist_mode_caps_and_wildcard_reservation() {
     assert_eq!(chrome_empty_allow.blocked_truncated, 0);
     assert_eq!(chrome_empty_allow.allowed_truncated, 0);
 }
+
+#[test]
+fn firefox_omits_broader_allow_and_exception_when_narrower_path_block_active() {
+    let orig = json!({"policies": {}});
+
+    // 1. Allow mode: allowed bare domain `youtube.com` is omitted when `youtube.com/shorts` is denied.
+    let denied_allow = vec!["youtube.com/shorts".to_string()];
+    let allowed = vec!["youtube.com".to_string(), "docs.rs".to_string()];
+    let ff_allow = firefox_policy(&orig, &orig, &denied_allow, Some(&allowed), &[]);
+    let allow_ex = ff_allow
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(!allow_ex.contains(&json!("*://youtube.com/*")));
+    assert!(!allow_ex.contains(&json!("*://*.youtube.com/*")));
+    assert!(allow_ex.contains(&json!("*://docs.rs/*")));
+    assert!(allow_ex.contains(&json!("*://*.docs.rs/*")));
+
+    // 2. Block mode: broader path exception `youtube.com/watch` is omitted when
+    //    `youtube.com/watch/bad` is denied, while disjoint `youtube.com/@mitocw` stays.
+    let denied_block = vec![
+        "youtube.com".to_string(),
+        "youtube.com/watch/bad".to_string(),
+    ];
+    let exceptions = vec![
+        "youtube.com/watch".to_string(),
+        "youtube.com/@mitocw".to_string(),
+    ];
+    let ff_block = firefox_policy(&orig, &orig, &denied_block, None, &exceptions);
+    let block_ex = ff_block
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(!block_ex.contains(&json!("*://youtube.com/watch*")));
+    assert!(!block_ex.contains(&json!("*://*.youtube.com/watch*")));
+    assert!(block_ex.contains(&json!("*://youtube.com/@mitocw*")));
+    assert!(block_ex.contains(&json!("*://*.youtube.com/@mitocw*")));
+
+    // 3. Cross-overlapping wildcard path block `reddit.com/r/*/top` suppresses `reddit.com/r/all`.
+    let denied_wc = vec!["reddit.com".to_string(), "reddit.com/r/*/top".to_string()];
+    let ex_wc = vec!["reddit.com/r/all".to_string()];
+    let ff_wc = firefox_policy(&orig, &orig, &denied_wc, None, &ex_wc);
+    let wc_ex = ff_wc
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(!wc_ex.contains(&json!("*://reddit.com/r/all*")));
+    assert!(!wc_ex.contains(&json!("*://*.reddit.com/r/all*")));
+}
+
+#[test]
+fn firefox_subdomain_narrower_path_block_suppresses_only_wildcard_exception() {
+    let orig = json!({"policies": {}});
+
+    // Allow mode: `m.youtube.com/shorts` suppresses `*://*.youtube.com/*` but keeps `*://youtube.com/*`.
+    let denied = vec!["m.youtube.com/shorts".to_string()];
+    let allowed = vec!["youtube.com".to_string()];
+    let ff_allow = firefox_policy(&orig, &orig, &denied, Some(&allowed), &[]);
+    let allow_ex = ff_allow
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(allow_ex.contains(&json!("*://youtube.com/*")));
+    assert!(!allow_ex.contains(&json!("*://*.youtube.com/*")));
+
+    // Block mode: `m.youtube.com/watch/bad` suppresses `*://*.youtube.com/watch*`
+    // while keeping `*://youtube.com/watch*`, and leaves disjoint `youtube.com/@mitocw` intact.
+    let denied_block = vec![
+        "youtube.com".to_string(),
+        "m.youtube.com/watch/bad".to_string(),
+    ];
+    let exceptions = vec![
+        "youtube.com/watch".to_string(),
+        "youtube.com/@mitocw".to_string(),
+    ];
+    let ff_block = firefox_policy(&orig, &orig, &denied_block, None, &exceptions);
+    let block_ex = ff_block
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block_ex.contains(&json!("*://youtube.com/watch*")));
+    assert!(!block_ex.contains(&json!("*://*.youtube.com/watch*")));
+    assert!(block_ex.contains(&json!("*://youtube.com/@mitocw*")));
+    assert!(block_ex.contains(&json!("*://*.youtube.com/@mitocw*")));
+}
+
+#[test]
+fn chromium_retains_broader_exceptions_alongside_narrower_path_blocks() {
+    // Allow mode: Chromium emits both the narrower denied path and the broader allowed domain.
+    let chrome_allow = chromium_policy(
+        &["youtube.com/shorts".to_string()],
+        Some(&["youtube.com".to_string()]),
+        &[],
+    );
+    assert_eq!(
+        chrome_allow["URLBlocklist"],
+        json!(["*", "youtube.com/shorts"])
+    );
+    assert_eq!(chrome_allow["URLAllowlist"], json!(["youtube.com"]));
+
+    // Block mode: Chromium emits the broader path exception alongside the narrower path block.
+    let chrome_block = chromium_policy(
+        &[
+            "youtube.com".to_string(),
+            "youtube.com/watch/bad".to_string(),
+        ],
+        None,
+        &["youtube.com/watch".to_string()],
+    );
+    assert_eq!(
+        chrome_block["URLBlocklist"],
+        json!(["youtube.com", "youtube.com/watch/bad"])
+    );
+    assert_eq!(chrome_block["URLAllowlist"], json!(["youtube.com/watch"]));
+}
+
+#[test]
+fn status_reports_firefox_exceptions_suppressed_lifecycle() {
+    let root = std::env::temp_dir().join(format!("dw-browser-ff-sup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let p = Policies::new(
+        Layout {
+            chromium: &[],
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir,
+        true,
+    );
+
+    let denied = vec![
+        "youtube.com/shorts".to_string(),
+        "m.example.com/feed".to_string(),
+    ];
+    let allowed = vec![
+        "youtube.com".to_string(),
+        "example.com".to_string(),
+        "docs.rs".to_string(),
+    ];
+
+    p.apply(&denied, Some(&allowed), &[]).unwrap();
+    let active = p.status();
+    assert_eq!(active.firefox_exceptions_suppressed, 2);
+
+    // Cached no-op apply preserves the suppressed count.
+    p.apply(&denied, Some(&allowed), &[]).unwrap();
+    let cached = p.status();
+    assert_eq!(cached.firefox_exceptions_suppressed, 2);
+
+    // Returning to idle clears the suppressed count.
+    p.apply(&[], None, &[]).unwrap();
+    let idle = p.status();
+    assert_eq!(idle.firefox_exceptions_suppressed, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
