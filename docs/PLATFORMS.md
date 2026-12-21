@@ -27,9 +27,9 @@ and the service refuses it.
 | App blocking | ✅ | ✅ |
 | Blocking all apps except some | ✅ | — |
 | Encrypted DNS blocking, HTTPS filter, VPN blocking | ✅ | — |
-| Freeze (lock the screen) | ✅ | — |
+| Freeze (lock the screen) | ✅ | ✅ |
 | Locks: random text, password, strict, protected settings | ✅ | ✅ |
-| *Until restart* lock | ✅ | — |
+| *Until restart* lock | ✅ | ✅ |
 | Hardcore lock | ✅ | — |
 | Tray icon | ✅ | ✅ |
 | Running-app picker | ✅ | ✅ |
@@ -51,8 +51,10 @@ and the service refuses it.
   doesn't end a scheduled block that is running, but later scheduled times move with it.
 
 **Windows:**
-- Freeze, the network protections, the *Until restart* lock and hardcore mode aren't
-  available yet.
+- The network protections and hardcore mode aren't available yet.
+- Windows Fast Startup (hybrid shutdown) preserves kernel session state across a normal *Shut down*,
+  so unlocking an *Until restart* lock requires a full **Restart** (not *Shut down* followed by
+  turning the PC back on).
 - The installer isn't code-signed yet, so Windows SmartScreen warns about it.
 - Locks only stop standard users: an administrator can stop the DeepWork service.
 - Programs that were open when a block starts are asked to close, and closed after 10 seconds if

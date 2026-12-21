@@ -272,23 +272,48 @@ fn cooldown_add_and_start_flags() {
 
     assert_eq!(
         parse_start(&["Focus", "60"]).unwrap(),
-        ("Focus", DurationArg::Minutes(60), false)
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Minutes(60),
+            yes: false,
+        }
     );
     assert_eq!(
         parse_start(&["Focus", "60", "--yes"]).unwrap(),
-        ("Focus", DurationArg::Minutes(60), true)
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Minutes(60),
+            yes: true,
+        }
     );
     assert_eq!(
         parse_start(&["-y", "Focus", "45"]).unwrap(),
-        ("Focus", DurationArg::Minutes(45), true)
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Minutes(45),
+            yes: true,
+        }
     );
     assert_eq!(
         parse_start(&["Focus", "--until", "17:00"]).unwrap(),
-        ("Focus", DurationArg::Until("17:00".into()), false)
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Until("17:00".into()),
+            yes: false,
+        }
     );
     assert_eq!(
         parse_start(&["Focus", "--until=2026-06-16T09:00", "--yes"]).unwrap(),
-        ("Focus", DurationArg::Until("2026-06-16T09:00".into()), true)
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Until("2026-06-16T09:00".into()),
+            yes: true,
+        }
     );
     assert!(parse_start(&["Focus"]).is_err());
     assert!(parse_start(&["Focus", "abc"]).is_err());
@@ -1807,4 +1832,89 @@ fn run_dismiss_recovery_and_status_dismiss_flag() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
+    use deepwork_core::model::fixed_zone;
+
+    assert_eq!(
+        parse_start(&["Focus", "--at", "2026-12-22T09:00", "120"]).unwrap(),
+        StartArgs {
+            key: "Focus",
+            at: Some("2026-12-22T09:00".into()),
+            target: DurationArg::Minutes(120),
+            yes: false,
+        }
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--at=14:00", "--until", "15:30", "--yes"]).unwrap(),
+        StartArgs {
+            key: "Focus",
+            at: Some("14:00".into()),
+            target: DurationArg::Until("15:30".into()),
+            yes: true,
+        }
+    );
+    assert!(parse_start(&["Focus", "--at"]).is_err());
+    assert!(parse_start(&["Focus", "--at="]).is_err());
+
+    let zone = fixed_zone(0);
+    // 2026-06-15 14:00:00 UTC
+    let now_ts = 1_781_532_000.0;
+    let (s, e) =
+        resolve_scheduled_window("15:00", &DurationArg::Minutes(90), now_ts, &zone).unwrap();
+    assert_eq!(s, now_ts + 3600.0);
+    assert_eq!(e, s + 5400.0);
+
+    // --at with ISO date + --until HH:MM resolves --until relative to start_ts.
+    let (s2, e2) = resolve_scheduled_window(
+        "2026-06-16T09:00",
+        &DurationArg::Until("11:00".into()),
+        now_ts,
+        &zone,
+    )
+    .unwrap();
+    assert_eq!(e2 - s2, 7200.0);
+
+    // Past explicit --at is rejected.
+    assert!(
+        resolve_scheduled_window("2026-06-15T13:00", &DurationArg::Minutes(30), now_ts, &zone)
+            .is_err()
+    );
+
+    // cancel-scheduled parsing.
+    assert_eq!(parse_cancel_scheduled(&["Focus"]).unwrap(), ("Focus", None));
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at", "14:00"]).unwrap(),
+        ("Focus", Some("14:00".into()))
+    );
+    assert!(parse_cancel_scheduled(&["Focus", "--at"]).is_err());
+    assert!(parse_cancel_scheduled(&[]).is_err());
+
+    // Strict schedule confirmation prompt.
+    let strict_block = BlockStatus {
+        id: "b1".into(),
+        config: BlockConfig {
+            name: "StrictWork".into(),
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut yes = std::io::Cursor::new(b"y\n");
+    assert!(confirm_strict_schedule(&strict_block, s, e, &mut yes, &mut out).unwrap());
+    let prompt = String::from_utf8(out).unwrap();
+    assert!(prompt.contains("Scheduling"));
+    assert!(prompt.contains("StrictWork"));
+
+    // Status formatting displays upcoming one-off sessions.
+    let mut b = sample_block("b1", "Work");
+    b.upcoming_sessions = vec![[s, e]];
+    let line = format_status_line(&b, now_ts);
+    assert!(
+        line.contains("scheduled:"),
+        "expected upcoming session in status line: {line}"
+    );
 }

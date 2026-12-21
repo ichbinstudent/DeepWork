@@ -364,6 +364,19 @@ impl Client {
             minutes,
         })
     }
+    pub fn schedule_session(&self, id: &str, start_ts: f64, end_ts: f64) -> Result<()> {
+        self.call_unit(&Request::ScheduleSession {
+            id: id.into(),
+            start_ts,
+            end_ts,
+        })
+    }
+    pub fn cancel_scheduled_session(&self, id: &str, start_ts: f64) -> Result<()> {
+        self.call_unit(&Request::CancelScheduledSession {
+            id: id.into(),
+            start_ts,
+        })
+    }
     pub fn stop_block(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::StopBlock { id: id.into() })
     }

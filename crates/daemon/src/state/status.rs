@@ -23,8 +23,11 @@ impl Daemon {
     ) -> BlockStatusWire<'a> {
         let window = self.block_window_at(b, now, mow);
         let in_window = window.is_some();
-        let session_locked = b.session_locked_for_window(now, &self.boot_id, in_window);
-        let settings_locked = b.settings_locked_for_window(now, &self.boot_id, in_window);
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+        let session_locked =
+            b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
+        let settings_locked =
+            b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
@@ -43,6 +46,7 @@ impl Daemon {
             Some(compiled) => b.next_sched_start_at(now, compiled, mow, zone),
             None => b.next_sched_start_in(now, zone),
         };
+        let upcoming_sessions = b.upcoming_one_off_sessions(now);
         BlockStatusWire {
             id: &b.id,
             config: (!omit_config).then_some(b.config.as_ref()),
@@ -63,6 +67,7 @@ impl Daemon {
             window_end: window.map(|w| w.1),
             schedule_paused_until,
             next_sched_start,
+            upcoming_sessions,
             pause_until: if paused { b.rt.pause_until } else { 0.0 },
             break_cooldown_until: effective_break_cooldown_until(b, now),
             pomodoro,
@@ -85,7 +90,7 @@ impl Daemon {
                 0.0
             },
             cooldown_claim_until: b.cooldown_claim_until(now).unwrap_or(0.0),
-            undo_grace_until: if b.in_undo_grace(now) {
+            undo_grace_until: if in_undo_grace {
                 b.rt.undo_grace_until
             } else {
                 0.0
@@ -190,6 +195,8 @@ pub(super) struct BlockStatusWire<'a> {
     schedule_paused_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_sched_start: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    upcoming_sessions: Vec<[f64; 2]>,
     pause_until: f64,
     break_cooldown_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,6 +262,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             window_end,
             schedule_paused_until,
             next_sched_start,
+            upcoming_sessions,
             pause_until,
             break_cooldown_until,
             pomodoro,
@@ -288,6 +296,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             window_end,
             schedule_paused_until,
             next_sched_start,
+            upcoming_sessions,
             pause_until,
             break_cooldown_until,
             pomodoro,
