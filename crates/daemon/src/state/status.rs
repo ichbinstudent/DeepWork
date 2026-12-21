@@ -1,6 +1,6 @@
 use deepwork_core::model::{
-    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, PomodoroDetail,
-    Settings, TimeZone, current_zone, minute_of_week_in,
+    Block, BlockConfig, CustomList, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind,
+    PomodoroDetail, Settings, TimeZone, current_zone, minute_of_week_in,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -149,6 +149,7 @@ impl Daemon {
                 .iter()
                 .map(|b| self.block_status_wire(b, now, mow, &zone, omit_configs))
                 .collect(),
+            custom_lists: (!omit_configs).then_some(self.p.custom_lists.as_slice()),
             settings: &self.p.settings,
             net: &self.net,
             browser_policies: &self.browser_policies,
@@ -242,6 +243,8 @@ pub(super) struct StatusWire<'a> {
     #[serde(skip_serializing_if = "is_zero_f64")]
     freeze_exit_cooldown_until: f64,
     blocks: Vec<BlockStatusWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_lists: Option<&'a [CustomList]>,
     settings: &'a Settings,
     net: &'a NetStatus,
     browser_policies: &'a BrowserPolicyStatus,
@@ -342,6 +345,7 @@ impl From<StatusWire<'_>> for Status {
             freeze_skip_until,
             freeze_exit_cooldown_until,
             blocks,
+            custom_lists,
             settings,
             net,
             browser_policies,
@@ -358,6 +362,7 @@ impl From<StatusWire<'_>> for Status {
             freeze_skip_until,
             freeze_exit_cooldown_until,
             blocks: blocks.into_iter().map(BlockStatus::from).collect(),
+            custom_lists: custom_lists.map(<[CustomList]>::to_vec).unwrap_or_default(),
             settings: settings.clone(),
             net: net.clone(),
             browser_policies: browser_policies.clone(),

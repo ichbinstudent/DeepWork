@@ -1835,6 +1835,194 @@ fn run_dismiss_recovery_and_status_dismiss_flag() {
 }
 
 #[test]
+fn add_accepts_custom_list_reference() {
+    let cfg = parse_add("Focus", &["list:custom:abc123"]).unwrap();
+    assert_eq!(cfg.lists, ["custom:abc123"]);
+    let cfg2 = parse_add("Focus2", &["@custom:abc123"]).unwrap();
+    assert_eq!(cfg2.lists, ["custom:abc123"]);
+    assert!(parse_add("Bad", &["list:custom:"]).is_err());
+}
+
+#[test]
+fn parse_list_subcommands_cover_create_edit_delete_refresh() {
+    use crate::custom_lists::{ListCmd, parse_list_cmd};
+
+    assert!(matches!(
+        parse_list_cmd(&[
+            "create",
+            "Distractions",
+            "reddit.com",
+            "--url",
+            "https://example.com/list.txt",
+        ]),
+        Ok(ListCmd::Create {
+            name,
+            domains,
+            file: None,
+            url: Some(url),
+        }) if name == "Distractions"
+            && domains == vec!["reddit.com"]
+            && url == "https://example.com/list.txt"
+    ));
+
+    assert!(matches!(
+        parse_list_cmd(&[
+            "edit",
+            "Distractions",
+            "--name",
+            "News",
+            "--add",
+            "lobste.rs",
+            "--remove",
+            "reddit.com",
+            "--clear-url",
+        ]),
+        Ok(ListCmd::Edit {
+            key,
+            name: Some(name),
+            add,
+            remove,
+            clear_url: true,
+            url: None,
+            file: None,
+            merge_only: false,
+        }) if key == "Distractions"
+            && name == "News"
+            && add == vec!["lobste.rs"]
+            && remove == vec!["reddit.com"]
+    ));
+
+    assert!(matches!(
+        parse_list_cmd(&["delete", "custom:abc123"]),
+        Ok(ListCmd::Delete { key }) if key == "custom:abc123"
+    ));
+
+    assert!(matches!(
+        parse_list_cmd(&["refresh", "Distractions", "--merge"]),
+        Ok(ListCmd::Refresh {
+            key,
+            merge_only: true,
+            url: None,
+        }) if key == "Distractions"
+    ));
+
+    assert!(matches!(parse_list_cmd(&[]), Ok(ListCmd::Show)));
+    assert!(parse_list_cmd(&["create"]).is_err());
+    assert!(parse_list_cmd(&["edit", "x", "--url", "https://a.com", "--clear-url"]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_list_cli_round_trip_with_mock_daemon() {
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use deepwork_core::model::CustomList;
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-custom-list-{}-{:?}-{}.sock",
+        std::process::id(),
+        thread::current().id(),
+        now().to_bits(),
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+
+    let lists: Arc<Mutex<Vec<CustomList>>> = Arc::new(Mutex::new(Vec::new()));
+    let lists_bg = lists.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => Response::ok(Status {
+                                version: "test".into(),
+                                now: 1_000.0,
+                                custom_lists: lists_bg.lock().unwrap().clone(),
+                                ..Default::default()
+                            }),
+                            Request::CreateCustomList { mut list } => {
+                                if list.id.is_empty() {
+                                    list.id = "custom:test1".into();
+                                }
+                                let id = list.id.clone();
+                                lists_bg.lock().unwrap().push(list);
+                                Response::ok(id)
+                            }
+                            Request::UpdateCustomList { id, list, .. } => {
+                                let mut guard = lists_bg.lock().unwrap();
+                                if let Some(slot) = guard.iter_mut().find(|l| l.id == id) {
+                                    *slot = list;
+                                    Response::ok(())
+                                } else {
+                                    Response::err("not found")
+                                }
+                            }
+                            Request::DeleteCustomList { id } => {
+                                lists_bg.lock().unwrap().retain(|l| l.id != id);
+                                Response::ok(())
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    assert_eq!(
+        run(&client, &["list", "create", "News", "news.ycombinator.com"]),
+        Ok(())
+    );
+    assert_eq!(lists.lock().unwrap().len(), 1);
+    assert_eq!(
+        lists.lock().unwrap()[0].websites,
+        vec!["news.ycombinator.com"]
+    );
+
+    assert_eq!(
+        run(&client, &["list", "edit", "News", "--add", "lobste.rs"]),
+        Ok(())
+    );
+    assert_eq!(
+        lists.lock().unwrap()[0].websites,
+        vec!["news.ycombinator.com", "lobste.rs"]
+    );
+
+    assert_eq!(run(&client, &["lists"]), Ok(()));
+    assert_eq!(run(&client, &["list", "delete", "News"]), Ok(()));
+    assert!(lists.lock().unwrap().is_empty());
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
 fn commitment_locked_status_formatting_and_locked_exit() {
     let now = 1_700_000_000.0;
     let mut b = sample_block("b1", "Deep");

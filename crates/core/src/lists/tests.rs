@@ -349,3 +349,87 @@ fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
     );
     assert_eq!(parsed.skipped, 0);
 }
+
+#[test]
+fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
+    assert_eq!(
+        validate_remote_list_url("  https://example.com/hosts.txt  ")
+            .unwrap()
+            .normalized,
+        "https://example.com/hosts.txt"
+    );
+    assert_eq!(
+        validate_remote_list_url("https://blocklist.example.org:8443/list.txt?v=1")
+            .unwrap()
+            .normalized,
+        "https://blocklist.example.org:8443/list.txt?v=1"
+    );
+
+    for bad in [
+        "",
+        "http://example.com/hosts.txt",
+        "file:///etc/hosts",
+        "ftp://example.com/hosts.txt",
+        "https://user:pass@example.com/hosts.txt",
+        "https://example.com/has space.txt",
+        "https://localhost/hosts.txt",
+        "https://sub.localhost/hosts.txt",
+        "https://printer.local/hosts.txt",
+        "https://127.0.0.1/hosts.txt",
+        "https://169.254.169.254/latest/meta-data",
+        "https://0.0.0.0/hosts.txt",
+        "https://[::1]/hosts.txt",
+        "https://[fe80::1]/hosts.txt",
+        "https://[::ffff:127.0.0.1]/hosts.txt",
+        "https://example.com:99999/hosts.txt",
+        "https:///no-host.txt",
+    ] {
+        assert!(
+            validate_remote_list_url(bad).is_err(),
+            "expected URL to be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
+    use std::net::IpAddr;
+
+    for ip in [
+        "127.0.0.1",
+        "127.255.0.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "fe80::1",
+        "febf::1234",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.1.1",
+    ] {
+        let addr: IpAddr = ip.parse().unwrap();
+        assert!(is_forbidden_ip(addr), "expected forbidden IP: {ip}");
+    }
+
+    for ip in [
+        "93.184.216.34",
+        "1.1.1.1",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ] {
+        let addr: IpAddr = ip.parse().unwrap();
+        assert!(!is_forbidden_ip(addr), "expected allowed IP: {ip}");
+    }
+}
+
+#[test]
+fn read_bounded_enforces_byte_limit() {
+    let exact = vec![b'a'; 16];
+    assert_eq!(read_bounded(&exact[..], 16).unwrap(), exact);
+
+    let under = b"example.com\n";
+    assert_eq!(read_bounded(&under[..], 16).unwrap(), under);
+
+    let over = [b'a'; 17];
+    let err = read_bounded(&over[..], 16).unwrap_err();
+    assert!(err.contains("size limit"), "unexpected error: {err}");
+}

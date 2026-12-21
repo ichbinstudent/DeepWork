@@ -142,6 +142,13 @@ impl Daemon {
                 wrap(self.update(&id, config, password_hash, now))
             }
             Request::DeleteBlock { id } => wrap(self.delete(&id, now)),
+            Request::CreateCustomList { list } => wrap(self.create_custom_list(list)),
+            Request::UpdateCustomList {
+                id,
+                list,
+                merge_only,
+            } => wrap(self.update_custom_list(&id, list, merge_only, now)),
+            Request::DeleteCustomList { id } => wrap(self.delete_custom_list(&id, now)),
             Request::StartBlock {
                 id,
                 minutes,

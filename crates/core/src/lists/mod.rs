@@ -9,12 +9,18 @@
 mod catalog;
 mod competitor;
 mod domain_list;
+mod remote;
 
 pub use catalog::{AppRule, FilterList, LISTS, Platforms, TargetOs, get};
 pub use competitor::{
     CompetitorFormat, CompetitorImport, parse_competitor_import, parse_website_import_bytes,
 };
 pub use domain_list::{ParsedDomainList, parse_domain_list, parse_domain_list_with_exceptions};
+pub use remote::{
+    MAX_REMOTE_LIST_BYTES, MAX_REMOTE_URL_CHARS, ParsedRemoteUrl, RemoteListFetch,
+    fetch_remote_bytes, fetch_remote_domain_list, is_forbidden_ip, read_bounded,
+    validate_remote_list_url,
+};
 
 #[cfg(test)]
 use crate::model::WebsiteMode;

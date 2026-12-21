@@ -338,12 +338,10 @@ impl BlockDraft {
     pub(super) fn should_show_exceptions(&self) -> bool {
         self.config.website_mode == WebsiteMode::Block
             && (!self.config.website_exceptions.is_empty()
-                || self
-                    .config
-                    .lists
-                    .iter()
-                    .filter_map(|id| lists::get(id))
-                    .any(|list| !list.websites.is_empty()))
+                || self.config.lists.iter().any(|id| {
+                    deepwork_core::model::is_custom_list_id(id)
+                        || lists::get(id).is_some_and(|list| !list.websites.is_empty())
+                }))
     }
 
     pub(super) fn can_add_exceptions(&self) -> bool {

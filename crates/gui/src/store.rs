@@ -10,7 +10,7 @@ use std::time::Duration;
 use gtk::glib;
 
 use deepwork_core::client::{self, Client, ClientError};
-use deepwork_core::model::BlockConfig;
+use deepwork_core::model::{BlockConfig, CustomList};
 use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
 
 type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
@@ -127,6 +127,14 @@ impl Store {
             .iter()
             .find(|b| b.id == id)
             .cloned()
+    }
+
+    pub fn custom_lists(&self) -> Vec<CustomList> {
+        self.status
+            .borrow()
+            .as_ref()
+            .map(|s| s.custom_lists.clone())
+            .unwrap_or_default()
     }
 
     /// Register a callback run after every refresh (even when the window is hidden).
@@ -358,6 +366,7 @@ impl Store {
                     };
                     b.config = cfg;
                 }
+                slim.custom_lists = prev.custom_lists;
                 true
             }
             Err(prev_rc) => {
@@ -372,6 +381,7 @@ impl Store {
                     };
                     b.config = (*cfg).clone();
                 }
+                slim.custom_lists = prev_rc.custom_lists.clone();
                 true
             }
         }

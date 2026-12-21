@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 
-use crate::model::{BlockConfig, PomodoroOverride};
+use crate::model::{BlockConfig, CustomList, PomodoroOverride};
 use crate::protocol::{
     ErrorCode, Event, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, Request, Response,
     Stats, Status, socket_path,
@@ -357,6 +357,19 @@ impl Client {
     }
     pub fn delete_block(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::DeleteBlock { id: id.into() })
+    }
+    pub fn create_custom_list(&self, list: CustomList) -> Result<String> {
+        self.call(&Request::CreateCustomList { list })
+    }
+    pub fn update_custom_list(&self, id: &str, list: CustomList, merge_only: bool) -> Result<()> {
+        self.call_unit(&Request::UpdateCustomList {
+            id: id.into(),
+            list,
+            merge_only,
+        })
+    }
+    pub fn delete_custom_list(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::DeleteCustomList { id: id.into() })
     }
     pub fn start_block(
         &self,

@@ -33,7 +33,7 @@ pub(crate) use exit_cooldown::{
     exit_cooldown_status_box, format_grace_remaining,
 };
 pub use limits::blocking_limits;
-pub use lists::choose_lists;
+pub use lists::{choose_lists, edit_custom_list, refresh_custom_list};
 pub use schedule_pause::{pause_schedule, resume_schedule, skip_next_schedule};
 // Preserved as a public `crate::dialogs` export for the shared dialog API contract.
 #[allow(unused_imports)]

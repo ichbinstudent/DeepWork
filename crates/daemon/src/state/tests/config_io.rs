@@ -233,6 +233,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: Some(BTreeMap::from([
             (
@@ -333,6 +334,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -355,6 +357,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: Settings {
             block_doh: false,
             https_filter: false,
@@ -390,6 +393,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -420,6 +424,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -475,6 +480,7 @@ fn import_downgrades_password_lock_and_warns() {
             },
             had_password: true,
         }],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -509,6 +515,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -550,6 +557,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings {
             block_doh: false,
             https_filter: true,
@@ -585,6 +593,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             })
             .collect(),
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -618,6 +627,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             })
             .collect(),
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -663,6 +673,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -695,6 +706,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
     };
@@ -741,6 +753,7 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -782,6 +795,7 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: Settings {
             https_filter: true,
             ..d.p.settings.clone()
@@ -835,6 +849,7 @@ fn import_replace_refuses_active_unlocked_block() {
         exported_at: None,
         deepwork_version: None,
         blocks: vec![],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -890,6 +905,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -920,6 +936,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: Some(BTreeMap::from([(
             "2026-03-01".into(),
@@ -957,6 +974,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -1028,6 +1046,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -1111,6 +1130,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
                     },
                     had_password: false,
                 }],
+                custom_lists: vec![],
                 settings: d.p.settings.clone(),
                 stats: None,
             },
@@ -1150,6 +1170,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -1254,6 +1275,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
             },
             had_password: false,
         }],
+        custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
     };
@@ -1398,6 +1420,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
                 had_password: false,
             },
         ],
+        custom_lists: vec![],
         settings: d2.p.settings.clone(),
         stats: None,
     };

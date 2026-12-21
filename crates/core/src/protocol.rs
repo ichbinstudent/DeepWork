@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{BlockConfig, LockKind, PomodoroDetail, PomodoroOverride, Settings};
+use crate::model::{BlockConfig, CustomList, LockKind, PomodoroDetail, PomodoroOverride, Settings};
 pub use crate::model::{ExitCooldownAction, PomodoroPhase, UnlockScope};
 
 #[cfg(target_os = "linux")]
@@ -53,6 +53,8 @@ pub struct ExportBundle {
     pub deepwork_version: Option<String>,
     #[serde(default)]
     pub blocks: Vec<ExportBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_lists: Vec<CustomList>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +79,12 @@ pub struct ImportReport {
     pub blocks_added: usize,
     pub blocks_updated: usize,
     pub blocks_skipped: usize,
+    #[serde(default)]
+    pub custom_lists_added: usize,
+    #[serde(default)]
+    pub custom_lists_updated: usize,
+    #[serde(default)]
+    pub custom_lists_skipped: usize,
     pub settings_applied: bool,
     pub stats_days_merged: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -107,6 +115,18 @@ pub enum Request {
         password: Option<String>,
     },
     DeleteBlock {
+        id: String,
+    },
+    CreateCustomList {
+        list: CustomList,
+    },
+    UpdateCustomList {
+        id: String,
+        list: CustomList,
+        #[serde(default)]
+        merge_only: bool,
+    },
+    DeleteCustomList {
         id: String,
     },
     StartBlock {
@@ -336,6 +356,8 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub freeze_exit_cooldown_until: f64,
     pub blocks: Vec<BlockStatus>,
+    #[serde(default)]
+    pub custom_lists: Vec<CustomList>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default)]

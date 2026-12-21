@@ -1,6 +1,7 @@
 use super::*;
 
 mod block;
+mod custom_lists;
 mod lock;
 mod schedule;
 mod settings;

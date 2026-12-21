@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::super::block::{BlockConfig, PomodoroOverride};
+use super::super::custom_list::CustomList;
 use super::super::lock::LockKind;
 use super::super::schedule::schedule_minutes;
 use super::website::{
@@ -8,14 +9,17 @@ use super::website::{
     website_rule_host,
 };
 
-fn effective_websites_weakened(old: &BlockConfig, new: &BlockConfig) -> bool {
+/// Returns `true` if replacing `old_effective` with `new_effective` drops any
+/// previously blocked website rule without covering it via a broader rule.
+pub fn effective_websites_weakened_sets(
+    old_effective: &BTreeSet<String>,
+    new_effective: &BTreeSet<String>,
+) -> bool {
     // Compare what actually gets blocked, so moving a site from the block's
     // own list into a filter list (or widening a path rule to a bare domain)
     // is fine, while removing path rules or narrowing a bare domain to a path
     // rule is rejected.
-    let old_effective = old.effective_websites();
-    let new_effective = new.effective_websites();
-    if old_effective.is_subset(&new_effective) {
+    if old_effective.is_subset(new_effective) {
         return false;
     }
     let new_bare: HashSet<&str> = new_effective
@@ -46,8 +50,28 @@ fn effective_websites_weakened(old: &BlockConfig, new: &BlockConfig) -> bool {
     })
 }
 
-fn check_website_weakening(old: &BlockConfig, new: &BlockConfig, reasons: &mut Vec<&'static str>) {
-    if effective_websites_weakened(old, new) {
+/// Returns `true` if updating custom lists from `old_custom_lists` to
+/// `new_custom_lists` weakens `cfg`'s effective denied website set.
+pub fn custom_list_update_weakens_block(
+    cfg: &BlockConfig,
+    old_custom_lists: &[CustomList],
+    new_custom_lists: &[CustomList],
+) -> bool {
+    let old_effective = cfg.effective_websites_with(old_custom_lists);
+    let new_effective = cfg.effective_websites_with(new_custom_lists);
+    effective_websites_weakened_sets(&old_effective, &new_effective)
+}
+
+fn check_website_weakening(
+    old: &BlockConfig,
+    new: &BlockConfig,
+    old_custom_lists: &[CustomList],
+    new_custom_lists: &[CustomList],
+    reasons: &mut Vec<&'static str>,
+) {
+    let old_effective = old.effective_websites_with(old_custom_lists);
+    let new_effective = new.effective_websites_with(new_custom_lists);
+    if effective_websites_weakened_sets(&old_effective, &new_effective) {
         reasons.push("remove websites");
     }
     match (old.allowed_websites(), new.allowed_websites()) {
@@ -207,8 +231,20 @@ pub fn weakening_reasons(
     new: &BlockConfig,
     password_change: bool,
 ) -> Vec<&'static str> {
+    weakening_reasons_with(old, new, &[], &[], password_change)
+}
+
+/// Like [`weakening_reasons`], resolving reusable custom lists against
+/// `old_custom_lists` and `new_custom_lists`.
+pub fn weakening_reasons_with(
+    old: &BlockConfig,
+    new: &BlockConfig,
+    old_custom_lists: &[CustomList],
+    new_custom_lists: &[CustomList],
+    password_change: bool,
+) -> Vec<&'static str> {
     let mut reasons = Vec::new();
-    check_website_weakening(old, new, &mut reasons);
+    check_website_weakening(old, new, old_custom_lists, new_custom_lists, &mut reasons);
     check_app_and_title_weakening(old, new, &mut reasons);
     check_schedule_and_lock_weakening(old, new, &mut reasons);
     check_limits_and_protection_weakening(old, new, password_change, &mut reasons);

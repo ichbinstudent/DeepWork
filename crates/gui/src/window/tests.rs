@@ -50,6 +50,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         config_version,
         configs_omitted: false,
         state_recovery: None,
+        custom_lists: vec![],
     }
 }
 
