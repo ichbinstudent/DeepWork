@@ -158,6 +158,73 @@ pub fn needs_confirmation(block: &BlockStatus) -> bool {
     block.config.lock != LockKind::None || block.locked
 }
 
+/// Whether skipping the next scheduled window for `block` from the tray menu
+/// must open a dialog (unlock or exit cooldown) instead of running directly.
+pub fn schedule_skip_needs_dialog(block: &BlockStatus) -> bool {
+    block.active || block.locked || block.settings_locked || block.session_locked
+}
+
+fn append_schedule_items(items: &mut Vec<Item>, b: &BlockStatus, now: f64) {
+    if !b.config.schedule_enabled || b.config.schedule.is_empty() {
+        return;
+    }
+    items.push(Item::separator());
+    if b.schedule_paused_until > now {
+        items.push(Item::info(format!(
+            "Schedule paused until {}",
+            format_time(b.schedule_paused_until)
+        )));
+        items.push(Item::new(
+            "Resume schedule",
+            Action::ResumeSchedule(b.id.clone()),
+        ));
+    } else {
+        let skip_suffix = if schedule_skip_needs_dialog(b) {
+            "…"
+        } else {
+            ""
+        };
+        items.push(Item::new(
+            format!("Skip next scheduled window{skip_suffix}"),
+            Action::SkipNextSchedule(b.id.clone()),
+        ));
+        items.push(Item::new(
+            "Pause schedule…",
+            Action::PauseSchedule(b.id.clone()),
+        ));
+    }
+}
+
+fn freeze_submenu(s: &Status, now: f64) -> Item {
+    let mut children: Vec<Item> = [
+        (15, "15 minutes…"),
+        (30, "30 minutes…"),
+        (60, "1 hour…"),
+        (120, "2 hours…"),
+        (240, "4 hours…"),
+    ]
+    .iter()
+    .map(|(m, label)| Item::new(*label, Action::Freeze(*m)))
+    .collect();
+    children.push(Item::new("Other duration…", Action::Open(Some("freeze"))));
+
+    if s.settings.freeze_schedule_enabled && !s.settings.freeze_schedule.is_empty() {
+        children.push(Item::separator());
+        if s.freeze_skip_until > now {
+            children.push(Item::info(format!(
+                "Next freeze skipped until {}",
+                format_time(s.freeze_skip_until)
+            )));
+        } else {
+            children.push(Item::new(
+                "Skip next scheduled freeze",
+                Action::SkipNextFreeze,
+            ));
+        }
+    }
+    Item::submenu("Freeze computer", children)
+}
+
 fn format_locked_block_label(base: String, lock_suffix: Option<String>) -> String {
     match lock_suffix {
         Some(suffix) => format!("{base} ({suffix})"),
@@ -328,6 +395,7 @@ fn active_block_submenu(b: &BlockStatus, now: f64) -> Item {
             }));
         }
     }
+    append_schedule_items(&mut sub, b, now);
     let state = if b.on_break {
         "on a break".to_string()
     } else {
@@ -340,7 +408,7 @@ fn active_block_submenu(b: &BlockStatus, now: f64) -> Item {
     Item::submenu(label, sub).with_icon(b.session_locked.then_some(LOCK_ICON))
 }
 
-fn idle_preset_menu(idle: &[&BlockStatus]) -> Item {
+fn idle_preset_menu(idle: &[&BlockStatus], now: f64) -> Item {
     let blocks = idle
         .iter()
         .map(|b| {
@@ -358,6 +426,7 @@ fn idle_preset_menu(idle: &[&BlockStatus]) -> Item {
                 "Other duration…",
                 Action::StartCustom(b.id.clone()),
             ));
+            append_schedule_items(&mut durations, b, now);
             let label = format_locked_block_label(
                 b.config.name.clone(),
                 (b.config.lock != LockKind::None)
@@ -397,13 +466,13 @@ pub fn compute(
 
     let mut actions = vec![];
     if !idle.is_empty() {
-        actions.push(idle_preset_menu(&idle));
+        actions.push(idle_preset_menu(&idle, now));
     } else if s.blocks.is_empty() {
         actions.push(Item::new("Create a block…", Action::Open(Some("focus"))));
     }
     let can_freeze = s.capabilities.os.is_empty() || s.capabilities.freeze;
     if !frozen && can_freeze {
-        actions.push(Item::new("Freeze computer…", Action::Open(Some("freeze"))));
+        actions.push(freeze_submenu(s, now));
     }
     if !actions.is_empty() {
         items.push(Item::separator());
