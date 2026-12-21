@@ -340,6 +340,14 @@ fn sync_block_window_state(
             b.rt.lock_boot_id = boot.to_string();
             dirty = true;
         }
+        if !b.session_active(now)
+            && let Some(ov) = b.rt.pomodoro_override.take()
+        {
+            if ov != b.config.pomodoro_config() {
+                b.rt.cycle_start = now;
+            }
+            dirty = true;
+        }
         if !(start..=now).contains(&b.rt.cycle_start) {
             b.rt.cycle_start = start;
             dirty = true;
@@ -347,6 +355,7 @@ fn sync_block_window_state(
     } else if !b.rt.lock_boot_id.is_empty()
         || b.rt.session_until != 0.0
         || b.rt.cycle_start != 0.0
+        || b.rt.pomodoro_override.is_some()
         || b.rt.undo_grace_until != 0.0
         || !b.rt.exit_cooldowns.is_empty()
     {
@@ -354,6 +363,7 @@ fn sync_block_window_state(
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;
         b.rt.cycle_start = 0.0;
+        b.rt.pomodoro_override = None;
         b.rt.undo_grace_until = 0.0;
         b.rt.exit_cooldowns.clear();
         dirty = true;

@@ -435,7 +435,8 @@ fn freeze_schedule_weakening_refused_when_block_locked_or_active_and_allows_stre
         d2.handle(
             Request::StartBlock {
                 id: id2,
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             base
         )
@@ -541,7 +542,8 @@ fn skip_next_freeze_refused_when_block_locked_or_active() {
         d2.handle(
             Request::StartBlock {
                 id: id2,
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             base
         )
@@ -579,7 +581,8 @@ fn skip_next_freeze_refused_when_block_locked_or_active() {
         d3.handle(
             Request::StartBlock {
                 id: id3,
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             base
         )
