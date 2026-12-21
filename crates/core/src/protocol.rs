@@ -264,6 +264,10 @@ pub struct BlockStatus {
     pub locked: bool,
     pub session_locked: bool,
     pub settings_locked: bool,
+    /// Upcoming scheduled window is within the pre-window commitment horizon
+    /// and currently locking schedule/settings changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commitment_locked: bool,
     pub on_break: bool,
     pub paused: bool,
     pub session_until: f64,

@@ -55,17 +55,41 @@ pub fn unlock(ctx: &Rc<Ctx>, block: &BlockStatus) {
 pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
     let name = block.config.name.clone();
     let protected_only = scope == UnlockScope::Settings && block.protected && !block.active;
+    let commitment_only = scope == UnlockScope::Settings
+        && block.commitment_locked
+        && !block.active
+        && !block.protected;
     let until = format_time(block.config.protect_until);
+    let start_at = block
+        .next_sched_start
+        .map(format_time)
+        .filter(|s| !s.is_empty());
     match block.config.lock {
         LockKind::Strict | LockKind::Hardcore => explain(
             ctx,
-            if block.config.lock == LockKind::Hardcore {
+            if commitment_only {
+                "Scheduled window committed"
+            } else if block.config.lock == LockKind::Hardcore {
                 "Hardcore lock"
             } else {
                 "Strict lock"
             },
             &if protected_only {
                 format!("“{name}” is strict, so its settings stay protected until {until}.")
+            } else if commitment_only {
+                let kind = if block.config.lock == LockKind::Hardcore {
+                    "Hardcore"
+                } else {
+                    "Strict"
+                };
+                match &start_at {
+                    Some(start) => format!(
+                        "“{name}” starts soon ({start}) and is locked in. {kind} blocks can't be skipped, paused, or weakened once committed."
+                    ),
+                    None => format!(
+                        "“{name}” starts soon and is locked in. {kind} blocks can't be skipped, paused, or weakened once committed."
+                    ),
+                }
             } else {
                 format!("“{name}” can't be unlocked. It ends on its own when the time is up.")
             },
@@ -77,6 +101,15 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
                 format!(
                     "“{name}” stays protected until you restart your computer (or until {until})."
                 )
+            } else if commitment_only {
+                match &start_at {
+                    Some(start) => format!(
+                        "“{name}” starts soon ({start}) and is committed until you restart your computer."
+                    ),
+                    None => format!(
+                        "“{name}” starts soon and is committed until you restart your computer."
+                    ),
+                }
             } else {
                 format!(
                     "“{name}” unlocks after you restart your computer. Blocking stays on until then."
