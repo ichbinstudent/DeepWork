@@ -49,15 +49,105 @@ fn parses_loginctl_session_listing_and_properties() {
             session_type: "wayland".into(),
             state: "active".into(),
             locked_hint: true,
+            idle_hint: false,
+            idle_since_hint_monotonic: 0,
         }
     );
     assert!(wayland.is_active_graphical());
+
+    let idle_session = SessionInfo::parse(
+        "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=500000000\n",
+    );
+    assert_eq!(
+        idle_session,
+        SessionInfo {
+            session_type: "wayland".into(),
+            state: "active".into(),
+            locked_hint: false,
+            idle_hint: true,
+            idle_since_hint_monotonic: 500_000_000,
+        }
+    );
 
     let x11_inactive = SessionInfo::parse("Type=x11\nState=online\nLockedHint=no\n");
     assert!(!x11_inactive.is_active_graphical());
 
     let ssh = SessionInfo::parse("Type=tty\nState=active\nLockedHint=no\n");
     assert!(!ssh.is_active_graphical());
+}
+
+#[test]
+fn summarizes_logind_sessions_for_idle_and_lock_state() {
+    let now_usec = 700_000_000; // 700s
+
+    // Non-graphical sessions only -> None (cannot determine desktop activity).
+    let tty_only = vec![SessionInfo::parse(
+        "Type=tty\nState=active\nLockedHint=no\nIdleHint=no\n",
+    )];
+    assert_eq!(summarize_sessions_activity(&tty_only, now_usec), None);
+
+    // Active unlocked Wayland session, not idle -> active with 0s idle.
+    let active = vec![SessionInfo::parse(
+        "Type=wayland\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
+    )];
+    assert_eq!(
+        summarize_sessions_activity(&active, now_usec),
+        Some(UserActivity {
+            locked: false,
+            idle_for: Some(Duration::ZERO),
+        })
+    );
+
+    // Active unlocked X11 session idle for 200 seconds.
+    let idle = vec![SessionInfo::parse(
+        "Type=x11\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=500000000\n",
+    )];
+    assert_eq!(
+        summarize_sessions_activity(&idle, now_usec),
+        Some(UserActivity {
+            locked: false,
+            idle_for: Some(Duration::from_secs(200)),
+        })
+    );
+
+    // Active graphical session with LockedHint=yes -> locked.
+    let locked = vec![SessionInfo::parse(
+        "Type=wayland\nState=active\nLockedHint=yes\nIdleHint=no\n",
+    )];
+    assert_eq!(
+        summarize_sessions_activity(&locked, now_usec),
+        Some(UserActivity {
+            locked: true,
+            idle_for: None,
+        })
+    );
+
+    // Graphical session in online (background VT) state -> treated as locked.
+    let vt_away = vec![SessionInfo::parse(
+        "Type=x11\nState=online\nLockedHint=no\nIdleHint=no\n",
+    )];
+    assert_eq!(
+        summarize_sessions_activity(&vt_away, now_usec),
+        Some(UserActivity {
+            locked: true,
+            idle_for: None,
+        })
+    );
+
+    // Multiple active graphical sessions: unlocked active session wins.
+    let mixed = vec![
+        SessionInfo::parse("Type=x11\nState=active\nLockedHint=yes\nIdleHint=yes\n"),
+        SessionInfo::parse(
+            "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=650000000\n",
+        ),
+    ];
+    assert_eq!(
+        summarize_sessions_activity(&mixed, now_usec),
+        Some(UserActivity {
+            locked: false,
+            idle_for: Some(Duration::from_secs(50)),
+        })
+    );
 }
 
 #[test]

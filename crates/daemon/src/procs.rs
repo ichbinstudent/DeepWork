@@ -596,7 +596,8 @@ impl Killer {
     /// Returns newly blocked `(app, block)` pairs worth reporting.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn enforce(&mut self, rules: &AppRules) -> Vec<(String, String)> {
-        self.enforce_and_meter(rules, &MeterAppRules::default()).0
+        self.enforce_and_meter(rules, &MeterAppRules::default(), None)
+            .0
     }
 
     fn sync_rule_caches(&mut self, rules: &AppRules, meter: &MeterAppRules) -> bool {
@@ -624,10 +625,16 @@ impl Killer {
     /// Polls the process table once to terminate apps matching `rules` and
     /// report which usage-limited blocks in `meter` have running target apps
     /// (without terminating metered processes).
+    ///
+    /// When `foreground_pids` is `Some`, only processes whose PID is in
+    /// `foreground_pids` or whose `app_unit` matches a foreground process's
+    /// `app_unit` are metered. Process blocking (`rules`) always applies to all
+    /// non-exempt processes regardless of foreground state.
     pub fn enforce_and_meter(
         &mut self,
         rules: &AppRules,
         meter: &MeterAppRules,
+        foreground_pids: Option<&HashSet<u32>>,
     ) -> (Vec<(String, String)>, HashSet<String>) {
         if !self.sync_rule_caches(rules, meter) {
             return (vec![], HashSet::new());
@@ -637,6 +644,14 @@ impl Killer {
 
         let all = self.table.list();
         let mut ctx = build_scan_context(&all, rules, compiled, compiled_meter);
+        let fg_app_units: HashSet<&str> = match foreground_pids {
+            Some(fg) if !fg.is_empty() => all
+                .iter()
+                .filter(|p| fg.contains(&p.pid))
+                .filter_map(|p| p.app_unit.as_deref())
+                .collect(),
+            _ => HashSet::new(),
+        };
         let mut metered_active = HashSet::new();
         let mut batch = TerminationBatch::default();
 
@@ -649,7 +664,16 @@ impl Killer {
                 ctx.needs_ci_paths,
                 ctx.needs_cmdline,
             );
-            if let Some(cm) = compiled_meter {
+            let foreground_eligible = match foreground_pids {
+                None => true,
+                Some(fg) => {
+                    fg.contains(&p.pid)
+                        || p.app_unit
+                            .as_deref()
+                            .is_some_and(|u| fg_app_units.contains(u))
+                }
+            };
+            if foreground_eligible && let Some(cm) = compiled_meter {
                 record_meter_matches(
                     p,
                     &mut norm,

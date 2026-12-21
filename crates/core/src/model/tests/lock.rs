@@ -223,6 +223,62 @@ fn unlock_scope_presentation_and_grace_durations() {
 }
 
 #[test]
+fn exit_cooldown_deserializes_legacy_f64_and_structured_json() {
+    let legacy_json = r#"{
+        "session_until": 1700001000.0,
+        "exit_cooldowns": {
+            "stop": 1700000030.0,
+            "update": 1700000045
+        }
+    }"#;
+    let legacy: BlockRuntime = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(
+        legacy.exit_cooldowns.get(&ExitCooldownAction::Stop),
+        Some(&ExitCooldown {
+            until: 1700000030.0,
+            first_ready_at: 1700000030.0,
+            extensions: 0,
+        })
+    );
+    assert_eq!(
+        legacy.exit_cooldowns.get(&ExitCooldownAction::Update),
+        Some(&ExitCooldown {
+            until: 1700000045.0,
+            first_ready_at: 1700000045.0,
+            extensions: 0,
+        })
+    );
+
+    let structured_json = r#"{
+        "exit_cooldowns": {
+            "stop": { "until": 1700000090.0, "first_ready_at": 1700000030.0, "extensions": 2 },
+            "break": { "until": 1700000050.0 }
+        }
+    }"#;
+    let structured: BlockRuntime = serde_json::from_str(structured_json).unwrap();
+    assert_eq!(
+        structured.exit_cooldowns.get(&ExitCooldownAction::Stop),
+        Some(&ExitCooldown {
+            until: 1700000090.0,
+            first_ready_at: 1700000030.0,
+            extensions: 2,
+        })
+    );
+    assert_eq!(
+        structured.exit_cooldowns.get(&ExitCooldownAction::Break),
+        Some(&ExitCooldown {
+            until: 1700000050.0,
+            first_ready_at: 1700000050.0,
+            extensions: 0,
+        })
+    );
+
+    let encoded = serde_json::to_string(&structured).unwrap();
+    let roundtrip: BlockRuntime = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(roundtrip, structured);
+}
+
+#[test]
 fn undo_grace_ends_on_scheduled_and_usage_windows() {
     use super::{MON, ts, ts_in};
 
