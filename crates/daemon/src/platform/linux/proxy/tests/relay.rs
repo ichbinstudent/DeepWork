@@ -196,6 +196,7 @@ fn relays_end_when_allowlist_excludes_their_site() {
                     block_name: "Docs Only".into(),
                     unblock_at: None,
                     break_available: false,
+                    ..BlockMeta::default()
                 },
             }],
         },

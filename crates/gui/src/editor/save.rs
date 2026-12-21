@@ -7,13 +7,16 @@ use std::sync::Arc;
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
 use deepwork_core::format_time;
-use deepwork_core::model::{BlockConfig, LockKind, weakening_reasons_with};
+use deepwork_core::model::{
+    BlockConfig, LockKind, validate_block_message, validate_redirect_url, weakening_reasons_with,
+};
 use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
 use super::blocking_rules::{
     commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_window_title,
 };
+use super::general::BlockPageWidgets;
 use super::lock::confirm_hardcore;
 use super::{Editor, group, needs_hardcore_confirm, open_duplicate_with_return};
 use crate::dialogs;
@@ -136,6 +139,7 @@ pub(super) fn build_editor_page(
     name: &adw::EntryRow,
     password_error: FormError,
     has_password: bool,
+    block_page: BlockPageWidgets,
 ) -> adw::NavigationPage {
     let is_edit = ed.id.is_some();
     let save = gtk::Button::builder()
@@ -180,7 +184,7 @@ pub(super) fn build_editor_page(
     }
 
     wire_discard_guard(ed, &page, &back_btn, prefs, name);
-    wire_save_button(ed, &page, &save, password_error, has_password);
+    wire_save_button(ed, &page, &save, password_error, has_password, block_page);
     page
 }
 
@@ -470,12 +474,29 @@ fn confirm_protect_if_needed(req: SaveRequest) {
     d.present(Some(&window));
 }
 
+fn validate_block_page(cfg: &BlockConfig, block_page: &BlockPageWidgets) -> bool {
+    if let Err(e) = validate_block_message(&cfg.block_message) {
+        block_page.message_error.set(&e.0);
+        block_page.message_row.grab_focus();
+        return false;
+    }
+    block_page.message_error.clear();
+    if let Err(e) = validate_redirect_url(&cfg.redirect_url) {
+        block_page.redirect_error.set(&e.0);
+        block_page.redirect_row.grab_focus();
+        return false;
+    }
+    block_page.redirect_error.clear();
+    true
+}
+
 fn wire_save_button(
     ed: &Rc<Editor>,
     page: &adw::NavigationPage,
     save: &gtk::Button,
     password_error: FormError,
     has_password: bool,
+    block_page: BlockPageWidgets,
 ) {
     wire_save_shortcut(page, save);
     let ed = ed.clone();
@@ -487,6 +508,9 @@ fn wire_save_button(
             let d = ed.draft.borrow();
             (d.config.clone(), d.original.clone())
         };
+        if !validate_block_page(&cfg, &block_page) {
+            return;
+        }
         if !validate_password(&ed, &cfg, &password_error, has_password) {
             return;
         }

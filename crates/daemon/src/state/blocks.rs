@@ -373,7 +373,7 @@ impl Daemon {
             let settings_locked = base_settings_locked || commitment_start.is_some();
             let unlocked_active =
                 b.config.lock == LockKind::None && (in_window || b.usage_metering_protected(now));
-            let reasons = if settings_locked || unlocked_active {
+            let mut reasons = if settings_locked || unlocked_active {
                 weakening_reasons_with(
                     &b.config,
                     &new,
@@ -384,6 +384,14 @@ impl Daemon {
             } else {
                 Vec::new()
             };
+            if settings_locked {
+                if new.block_message != b.config.block_message {
+                    reasons.push("change the block message");
+                }
+                if new.redirect_url != b.config.redirect_url {
+                    reasons.push("change the redirect URL");
+                }
+            }
             let needs_pw = new.lock == LockKind::Password
                 && password_hash.is_none()
                 && b.password_hash.is_empty();

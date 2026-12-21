@@ -76,6 +76,7 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
         block_name: "Docs Focus".into(),
         unblock_at: Some(1_700_003_600.0),
         break_available: true,
+        ..BlockMeta::default()
     };
     let mut plan = Plan {
         allow_domains: vec![PlanAllowlist {
@@ -113,6 +114,7 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
         block_name: "Docs Focus".into(),
         unblock_at: Some(1_700_005_400.0),
         break_available: false,
+        ..BlockMeta::default()
     };
     plan.allow_domains[0].meta = meta_updated.clone();
     enforcer.apply(&plan);
