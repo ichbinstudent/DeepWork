@@ -331,6 +331,19 @@ fn shift_block_for_clock_jump(
         Arc::make_mut(&mut b.config).protect_until += jump.skew;
         config_changed = true;
     }
+    if b.config
+        .one_off_sessions
+        .iter()
+        .any(|s| s[1] > jump.real_now)
+    {
+        for s in &mut Arc::make_mut(&mut b.config).one_off_sessions {
+            if s[1] > jump.real_now {
+                s[0] += jump.skew;
+                s[1] += jump.skew;
+            }
+        }
+        config_changed = true;
+    }
     if let Some((start, end)) = window {
         let remaining = end - jump.real_now;
         if remaining > 0.0 {
