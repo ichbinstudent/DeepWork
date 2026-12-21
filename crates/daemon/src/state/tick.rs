@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    Block, COOLDOWN_CLAIM_WINDOW, DAY, EXIT_COOLDOWN_GRACE, LockKind, MAX_WARNING_MINUTES,
-    current_zone, minute_of_week_in, system_zone, today_key,
+    Block, COOLDOWN_CLAIM_WINDOW, DAY, LockKind, MAX_WARNING_MINUTES, current_zone,
+    minute_of_week_in, system_zone, today_key,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -48,7 +48,8 @@ impl Daemon {
             self.p.freeze_skip_until = 0.0;
             self.runtime_dirty = true;
         }
-        self.advance_blocks(now, &windows);
+        let frozen = self.effective_frozen_until_at(now, mow) > now;
+        self.advance_blocks(now, frozen, &windows);
         let plan = self.build_plan(now, mow, &windows);
         self.emit_warnings(now, clock_jumped, &zone, mow, &windows);
         self.tick_windows = windows;
@@ -56,12 +57,16 @@ impl Daemon {
         plan
     }
 
-    fn advance_blocks(&mut self, now: f64, windows: &[Option<(f64, f64)>]) {
+    fn advance_blocks(&mut self, now: f64, frozen: bool, windows: &[Option<(f64, f64)>]) {
         let boot = &self.boot_id;
         let cutoff = today_key(now - 8.0 * DAY);
         let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
         for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
             if sync_block_window_state(b, window, now, boot) {
+                self.runtime_dirty = true;
+            }
+            if frozen && !b.rt.exit_cooldowns.is_empty() {
+                b.rt.exit_cooldowns.clear();
                 self.runtime_dirty = true;
             }
             let (rt_dirty, plan_dirty) = expire_block_timers(
@@ -332,8 +337,7 @@ fn expire_block_timers(
     }
     if !b.rt.exit_cooldowns.is_empty() {
         let before = b.rt.exit_cooldowns.len();
-        b.rt.exit_cooldowns
-            .retain(|_, until| *until > 0.0 && now <= *until + EXIT_COOLDOWN_GRACE);
+        b.rt.exit_cooldowns.retain(|_, cd| cd.is_valid(now));
         if b.rt.exit_cooldowns.len() != before {
             runtime_dirty = true;
         }

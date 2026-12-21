@@ -2181,3 +2181,255 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
     assert!(!bad_edit.ok);
     assert_eq!(bad_edit.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn extend_exit_caps_at_ten_extensions_and_enforces_lifetime_limit() {
+    use deepwork_core::model::{
+        EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldown,
+    };
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm and wait until the cooldown is ready.
+    let arm = d.handle(Request::StopBlock { id: id.clone() }, T + 5.0);
+    assert_eq!(arm.error_code, Some(ErrorCode::Cooldown));
+    let first_ready = T + 5.0 + EXIT_COOLDOWN_SECONDS;
+
+    // 10 extensions succeed.
+    let mut now = first_ready;
+    for i in 0..EXIT_COOLDOWN_MAX_EXTENSIONS {
+        now += EXIT_COOLDOWN_GRACE - 20.0;
+        let ext = d.handle(Request::ExtendExit { id: id.clone() }, now);
+        assert!(ext.ok, "extension {i} should succeed: {:?}", ext.error);
+        assert_eq!(d.status(now).blocks[0].exit_cooldown_until, now);
+    }
+
+    // The 11th extension is refused with Cooldown, and does not advance or clear
+    // the still-ready grace window from the 10th extension.
+    let eleventh_at = now + 10.0;
+    let eleventh = d.handle(Request::ExtendExit { id: id.clone() }, eleventh_at);
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.status(eleventh_at).blocks[0].exit_cooldown_until, now);
+
+    // Completing the action within the 10th extension's grace window still succeeds.
+    assert!(
+        d.handle(Request::StopBlock { id: id.clone() }, eleventh_at + 5.0)
+            .ok
+    );
+    assert!(d.p.blocks[0].rt.exit_cooldowns.is_empty());
+
+    // Restart the block and verify the lifetime cap also blocks extensions even if
+    // the extension count is below EXIT_COOLDOWN_MAX_EXTENSIONS.
+    let t2 = eleventh_at + 10.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            t2,
+        )
+        .ok
+    );
+    let ready2 = t2 + EXIT_COOLDOWN_SECONDS;
+    d.p.blocks[0].rt.exit_cooldowns.insert(
+        ExitCooldownAction::Stop,
+        ExitCooldown {
+            until: ready2 + EXIT_COOLDOWN_MAX_LIFETIME - 10.0,
+            first_ready_at: ready2,
+            extensions: 2,
+        },
+    );
+    let at_lifetime_cap = ready2 + EXIT_COOLDOWN_MAX_LIFETIME;
+    let capped = d.handle(Request::ExtendExit { id: id.clone() }, at_lifetime_cap);
+    assert!(!capped.ok);
+    assert_eq!(capped.error_code, Some(ErrorCode::Cooldown));
+}
+
+#[test]
+fn extend_exit_is_refused_during_freeze_and_freeze_clears_armed_cooldowns() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("Linux"),
+    );
+    let mut cfg1 = BlockConfig {
+        name: "One".into(),
+        lock: LockKind::None,
+        ..sites()
+    };
+    let mut cfg2 = BlockConfig {
+        name: "Two".into(),
+        lock: LockKind::None,
+        ..sites()
+    };
+    cfg1.websites = vec!["reddit.com".into()];
+    cfg2.websites = vec!["youtube.com".into()];
+    assert!(
+        d.handle(
+            Request::CreateBlock {
+                config: cfg1,
+                password: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::CreateBlock {
+                config: cfg2,
+                password: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let b1 = d.p.blocks[0].id.clone();
+    let b2 = d.p.blocks[1].id.clone();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: b1.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: b2.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm ready exit cooldowns on both blocks.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: b1.clone() }, T + 1.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    assert_eq!(
+        d.handle(Request::StopBlock { id: b2.clone() }, T + 1.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let ready = T + 1.0 + EXIT_COOLDOWN_SECONDS;
+    assert!(
+        d.handle(Request::ExtendExit { id: b1.clone() }, ready + 5.0)
+            .ok
+    );
+
+    // Manual freeze clears armed exit cooldowns on every block immediately.
+    let freeze_at = ready + 10.0;
+    assert!(d.handle(Request::Freeze { minutes: 2 }, freeze_at).ok);
+    assert!(d.p.blocks.iter().all(|b| b.rt.exit_cooldowns.is_empty()));
+
+    // ExtendExit is refused with Locked while frozen.
+    let during_freeze = d.handle(Request::ExtendExit { id: b1.clone() }, freeze_at + 10.0);
+    assert!(!during_freeze.ok);
+    assert_eq!(during_freeze.error_code, Some(ErrorCode::Locked));
+
+    // After the manual freeze ends, previously armed cooldowns are gone so StopBlock
+    // requires a fresh 30-second cooldown.
+    let after_manual = freeze_at + 121.0;
+    let stop_after = d.handle(Request::StopBlock { id: b1.clone() }, after_manual);
+    assert!(!stop_after.ok);
+    assert_eq!(stop_after.error_code, Some(ErrorCode::Cooldown));
+
+    // Scheduled freeze: schedule a 10-minute freeze starting 2 minutes from now.
+    let sched_start = after_manual + 120.0;
+    let m_start = deepwork_core::model::minute_of_week(sched_start) as u32;
+    let mut settings = d.p.settings.clone();
+    settings.freeze_schedule = vec![[m_start, (m_start + 10) % WEEK_MINUTES]];
+    settings.freeze_schedule_enabled = true;
+    assert!(
+        d.handle(Request::SetSettings { settings }, after_manual + 1.0)
+            .ok
+    );
+
+    // Let the freshly armed Stop cooldown on b1 become ready before the scheduled freeze.
+    let ready_before_sched = after_manual + EXIT_COOLDOWN_SECONDS + 1.0;
+    assert!(
+        d.handle(
+            Request::ExtendExit { id: b1.clone() },
+            ready_before_sched + 5.0
+        )
+        .ok
+    );
+    assert!(!d.p.blocks[0].rt.exit_cooldowns.is_empty());
+
+    // Enter the scheduled freeze: ExtendExit is refused with Locked and tick clears cooldowns.
+    let in_sched_freeze = sched_start + 60.0;
+    let during_sched = d.handle(Request::ExtendExit { id: b1.clone() }, in_sched_freeze);
+    assert!(!during_sched.ok);
+    assert_eq!(during_sched.error_code, Some(ErrorCode::Locked));
+    d.tick(in_sched_freeze, 1.0, 1.0);
+    assert!(d.p.blocks.iter().all(|b| b.rt.exit_cooldowns.is_empty()));
+
+    // After the scheduled freeze ends, StopBlock again requires a fresh cooldown.
+    let after_sched = sched_start + 11.0 * 60.0;
+    let stop_after_sched = d.handle(Request::StopBlock { id: b1 }, after_sched);
+    assert!(!stop_after_sched.ok);
+    assert_eq!(stop_after_sched.error_code, Some(ErrorCode::Cooldown));
+}
+
+#[test]
+fn legacy_persisted_exit_cooldown_json_loads_and_respects_extension_cap() {
+    use deepwork_core::model::{BlockRuntime, EXIT_COOLDOWN_MAX_EXTENSIONS};
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    let ready_at = T + EXIT_COOLDOWN_SECONDS;
+    let legacy_rt: BlockRuntime = serde_json::from_str(&format!(
+        r#"{{
+            "session_start": {T},
+            "session_until": {},
+            "exit_cooldowns": {{ "stop": {ready_at} }}
+        }}"#,
+        T + 7200.0
+    ))
+    .unwrap();
+    d.p.blocks[0].rt = legacy_rt;
+
+    let mut now = ready_at;
+    for i in 0..EXIT_COOLDOWN_MAX_EXTENSIONS {
+        now += 30.0;
+        let ext = d.handle(Request::ExtendExit { id: id.clone() }, now);
+        assert!(
+            ext.ok,
+            "legacy extension {i} should succeed: {:?}",
+            ext.error
+        );
+    }
+    let eleventh = d.handle(Request::ExtendExit { id }, now + 10.0);
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Cooldown));
+}

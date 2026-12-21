@@ -670,3 +670,74 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
     );
     assert!(d.handle(Request::StopBlock { id }, shifted_update_until).ok);
 }
+
+#[test]
+fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
+    use deepwork_core::model::{EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME};
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm Stop cooldown, wait until ready, and perform 1 extension.
+    assert_eq!(
+        d.handle(Request::StopBlock { id: id.clone() }, T + 1.0)
+            .error_code,
+        Some(ErrorCode::Cooldown)
+    );
+    let first_ready = T + 1.0 + EXIT_COOLDOWN_SECONDS;
+    let first_ext = first_ready + 20.0;
+    assert!(
+        d.handle(Request::ExtendExit { id: id.clone() }, first_ext)
+            .ok
+    );
+
+    // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
+    let fwd_skew = 7200.0;
+    let after_fwd = first_ext + 1.0 + fwd_skew;
+    d.tick(after_fwd, fwd_skew + 1.0, 1.0);
+    let cd = d.p.blocks[0].rt.exit_cooldowns[&ExitCooldownAction::Stop];
+    assert!((cd.until - (first_ext + fwd_skew)).abs() < 1e-6);
+    assert!((cd.first_ready_at - (first_ready + fwd_skew)).abs() < 1e-6);
+    assert_eq!(cd.extensions, 1);
+
+    // Backward wall-clock jump of -1 hour while 1 monotonic second passes.
+    let bwd_skew = -3600.0;
+    let after_bwd = after_fwd + 1.0 + bwd_skew;
+    d.tick(after_bwd, bwd_skew + 1.0, 1.0);
+    let cd = d.p.blocks[0].rt.exit_cooldowns[&ExitCooldownAction::Stop];
+    let expected_first_ready = first_ready + fwd_skew + bwd_skew;
+    assert!((cd.until - (first_ext + fwd_skew + bwd_skew)).abs() < 1e-6);
+    assert!((cd.first_ready_at - expected_first_ready).abs() < 1e-6);
+    assert_eq!(cd.extensions, 1);
+
+    // Remaining 9 extensions succeed, and the 11th is refused.
+    let mut now = after_bwd;
+    for i in 1..EXIT_COOLDOWN_MAX_EXTENSIONS {
+        now += 30.0;
+        let ext = d.handle(Request::ExtendExit { id: id.clone() }, now);
+        assert!(
+            ext.ok,
+            "extension {i} after clock jumps should succeed: {:?}",
+            ext.error
+        );
+    }
+    let eleventh = d.handle(Request::ExtendExit { id: id.clone() }, now + 10.0);
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Cooldown));
+    assert!(now + 10.0 < expected_first_ready + EXIT_COOLDOWN_MAX_LIFETIME);
+}
