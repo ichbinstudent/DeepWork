@@ -973,3 +973,142 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
     assert_eq!(closed, vec![300, 301, 302]);
 }
+
+#[test]
+fn is_exempt_process_covers_safety_rules() {
+    const OWN_PID: u32 = 4242;
+    const SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "bash" };
+
+    // PID 0 and PID 1 are always exempt.
+    assert!(is_exempt_process(
+        &Proc {
+            pid: 0,
+            exe: "/usr/bin/game".into(),
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+    assert!(is_exempt_process(
+        &Proc {
+            pid: 1,
+            exe: "/usr/bin/game".into(),
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+
+    // Own daemon PID and privileged processes are always exempt.
+    assert!(is_exempt_process(
+        &Proc {
+            pid: OWN_PID,
+            exe: "/usr/bin/game".into(),
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+    assert!(is_exempt_process(
+        &Proc {
+            pid: 100,
+            privileged: true,
+            exe: "/usr/bin/game".into(),
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+
+    // Protected executable is exempt only when system_exe is true.
+    assert!(is_exempt_process(
+        &Proc {
+            pid: 101,
+            exe: format!("/usr/bin/{SHELL}"),
+            system_exe: true,
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+    assert!(!is_exempt_process(
+        &Proc {
+            pid: 102,
+            exe: format!("/home/user/{SHELL}"),
+            system_exe: false,
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+
+    // Protected app_id spares a system_exe process only on Windows.
+    let app_id_proc = Proc {
+        pid: 103,
+        exe: "/usr/bin/game".into(),
+        system_exe: true,
+        app_id: Some(SHELL.into()),
+        ..Default::default()
+    };
+    assert_eq!(is_exempt_process(&app_id_proc, OWN_PID), cfg!(windows));
+
+    // Regular unprivileged user process is not exempt.
+    assert!(!is_exempt_process(
+        &Proc {
+            pid: 104,
+            comm: SHELL.into(),
+            exe: "/usr/bin/game".into(),
+            system_exe: true,
+            ..Default::default()
+        },
+        OWN_PID
+    ));
+}
+
+#[test]
+fn lazy_normalized_reuses_precomputed_and_caches_owned() {
+    let p = Proc {
+        pid: 50,
+        comm: "Discord.EXE".into(),
+        exe: r"C:\Apps\Discord\Discord.exe".into(),
+        argv0: r"C:\Apps\Discord\Launcher.EXE".into(),
+        cmdline: "Discord.exe --Start-Minimized".into(),
+        app_id: Some("com.discordapp.Discord".into()),
+        ..Default::default()
+    };
+
+    // Precomputed reference is returned directly without allocating owned.
+    let pre = NormalizedProc::new(&p, true, true);
+    let mut from_pre = LazyNormalized::new(Some(&pre), false, false);
+    assert!(std::ptr::eq(from_pre.get(&p), &pre));
+    assert!(from_pre.owned.is_none());
+
+    // Without precomputed, owned starts None, initializes lazily once, and reuses the same value.
+    let mut lazy = LazyNormalized::new(None, true, true);
+    assert!(lazy.owned.is_none());
+    let first_ptr = std::ptr::from_ref(lazy.get(&p));
+    assert!(lazy.owned.is_some());
+    let second = lazy.get(&p);
+    assert_eq!(first_ptr, std::ptr::from_ref(second));
+    assert_eq!(second.comm_lower, "discord.exe");
+    assert_eq!(second.comm_name(), "discord");
+    assert_eq!(second.exe_name, "discord");
+    assert_eq!(second.argv0_name, "launcher");
+    assert_eq!(
+        second.app_id_lower.as_deref(),
+        Some("com.discordapp.discord")
+    );
+    assert_eq!(
+        second.exe_lower.as_deref(),
+        Some(r"c:\apps\discord\discord.exe")
+    );
+    assert_eq!(
+        second.argv0_lower.as_deref(),
+        Some(r"c:\apps\discord\launcher.exe")
+    );
+    assert_eq!(
+        second.cmdline_lower.as_deref(),
+        Some("discord.exe --start-minimized")
+    );
+
+    // Optional fields stay None when needs_ci_paths and needs_cmdline are false.
+    let mut minimal = LazyNormalized::new(None, false, false);
+    let norm = minimal.get(&p);
+    assert!(norm.exe_lower.is_none());
+    assert!(norm.argv0_lower.is_none());
+    assert!(norm.cmdline_lower.is_none());
+}
