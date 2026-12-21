@@ -360,7 +360,8 @@ impl Daemon {
             let commitment_start =
                 self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
             let settings_locked = base_settings_locked || commitment_start.is_some();
-            let unlocked_active = b.config.lock == LockKind::None && in_window;
+            let unlocked_active =
+                b.config.lock == LockKind::None && (in_window || b.usage_metering_protected(now));
             let reasons = if settings_locked || unlocked_active {
                 weakening_reasons(&b.config, &new, password_hash.is_some())
             } else {
@@ -499,7 +500,12 @@ impl Daemon {
         now: f64,
     ) -> R<()> {
         let b = self.block_mut(id)?;
-        if b.config.lock != LockKind::None || !b.in_window(now) {
+        let metering_protected = b.usage_metering_protected(now)
+            && matches!(
+                action,
+                ExitCooldownAction::Update | ExitCooldownAction::Delete
+            );
+        if b.config.lock != LockKind::None || (!b.in_window(now) && !metering_protected) {
             return Ok(());
         }
         let entry = b.rt.exit_cooldowns.get(&action).copied();
@@ -544,7 +550,8 @@ impl Daemon {
         let b = self.block_mut(id)?;
         let name = b.config.name.clone();
         let mut cap_reached = false;
-        if b.config.lock == LockKind::None && b.in_window(now) {
+        if b.config.lock == LockKind::None && (b.in_window(now) || b.usage_metering_protected(now))
+        {
             let mut extended = false;
             for cd in b.rt.exit_cooldowns.values_mut() {
                 if cd.can_extend(now) {
