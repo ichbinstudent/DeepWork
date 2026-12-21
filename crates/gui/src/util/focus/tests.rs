@@ -181,6 +181,71 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             "closing dialog should restore focus to the trigger control"
         );
 
+        // 10. set_sensitive_with_fallback moves focus when disabling a focused timed button (confirm/undo).
+        assert!(btn_b.grab_focus());
+        pump_events();
+        assert!(set_sensitive_with_fallback(
+            &btn_b,
+            false,
+            &[invisible_fb.upcast_ref(), fb_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(!btn_b.is_sensitive());
+        assert!(has_focus_within(&fb_btn));
+
+        // 11. set_sensitive_with_fallback does not steal focus when disabling an unfocused button.
+        btn_b.set_sensitive(true);
+        assert!(btn_a.grab_focus());
+        pump_events();
+        assert!(!set_sensitive_with_fallback(
+            &btn_b,
+            false,
+            &[fb_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(has_focus_within(&btn_a));
+
+        // 12. Hiding focused primary_btn, cancel_btn, or extend button moves focus to a visible, sensitive fallback.
+        btn_b.set_sensitive(true);
+        let primary_btn = gtk::Button::with_label("Start Cooldown");
+        let extend_btn = gtk::Button::with_label("Extend 5 min");
+        let cancel_btn = gtk::Button::with_label("Cancel Cooldown");
+        root_box.append(&primary_btn);
+        root_box.append(&extend_btn);
+        root_box.append(&cancel_btn);
+        pump_events();
+
+        assert!(primary_btn.grab_focus());
+        pump_events();
+        assert!(set_visible_with_fallback(
+            &primary_btn,
+            false,
+            &[cancel_btn.upcast_ref(), extend_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(has_focus_within(&cancel_btn));
+
+        primary_btn.set_visible(true);
+        assert!(extend_btn.grab_focus());
+        pump_events();
+        assert!(set_visible_with_fallback(
+            &extend_btn,
+            false,
+            &[primary_btn.upcast_ref(), cancel_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(has_focus_within(&primary_btn));
+
+        assert!(cancel_btn.grab_focus());
+        pump_events();
+        assert!(set_visible_with_fallback(
+            &cancel_btn,
+            false,
+            &[primary_btn.upcast_ref(), extend_btn.upcast_ref()],
+        ));
+        pump_events();
+        assert!(has_focus_within(&primary_btn));
+
         win.destroy();
     });
 }

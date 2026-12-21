@@ -186,6 +186,7 @@ impl Daemon {
             },
             Request::RequestCooldownUnlock { id } => wrap(self.request_cooldown_unlock(&id, now)),
             Request::CancelCooldownUnlock { id } => wrap(self.cancel_cooldown_unlock(&id, now)),
+            Request::ExtendCooldownUnlock { id } => wrap(self.extend_cooldown_unlock(&id, now)),
             Request::TakeBreak { id, minutes } => wrap(self.take_break(&id, minutes, now)),
             Request::EndBreak { id } => wrap(self.end_break(&id, now)),
             Request::PauseSchedule { id, until } => wrap(self.pause_schedule(&id, until, now)),

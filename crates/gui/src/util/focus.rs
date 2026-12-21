@@ -117,6 +117,31 @@ pub fn set_visible_with_fallback(
     false
 }
 
+/// Set `widget`'s sensitivity, moving focus to the first visible, sensitive fallback
+/// when disabling a widget that currently contains keyboard focus.
+pub fn set_sensitive_with_fallback(
+    widget: &impl IsA<gtk::Widget>,
+    sensitive: bool,
+    fallbacks: &[&gtk::Widget],
+) -> bool {
+    let target = widget.upcast_ref::<gtk::Widget>();
+    if sensitive {
+        target.set_sensitive(true);
+        return false;
+    }
+    let had_focus = has_focus_within(target);
+    target.set_sensitive(false);
+    if !had_focus {
+        return false;
+    }
+    for fb in fallbacks {
+        if focus_fallback(fb) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Present an `adw::Dialog` with explicit initial focus on `initial`, and restore
 /// focus to whichever widget was focused in `parent` when the dialog closes (if it
 /// remains visible and sensitive).
