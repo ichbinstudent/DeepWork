@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deepwork_core::model::{is_protected_process, window_title_matches};
 
@@ -20,6 +20,8 @@ use super::procs::is_user_account;
 use crate::platform::{WindowClose, WindowGuard};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
+/// Cache discovered `/proc` X11 targets briefly to avoid scanning `/proc` every tick.
+const TARGET_CACHE_TTL: Duration = Duration::from_secs(5);
 
 const OPCODE_INTERN_ATOM: u8 = 16;
 const OPCODE_GET_PROPERTY: u8 = 20;
@@ -41,10 +43,11 @@ pub(super) struct X11Target {
     pub xauthority: Option<PathBuf>,
 }
 
-/// Linux X11 window-title enforcer.
+/// Linux X11 window-title enforcer and foreground-window inspector.
 pub struct X11WindowGuard {
     uid_min: u32,
     own_pid: u32,
+    cached_targets: Option<(Instant, Vec<X11Target>)>,
 }
 
 impl X11WindowGuard {
@@ -52,7 +55,20 @@ impl X11WindowGuard {
         Self {
             uid_min,
             own_pid: std::process::id(),
+            cached_targets: None,
         }
+    }
+
+    fn cached_or_discover_targets(&mut self) -> Vec<X11Target> {
+        let now = Instant::now();
+        if let Some((ts, targets)) = &self.cached_targets
+            && now.saturating_duration_since(*ts) < TARGET_CACHE_TTL
+        {
+            return targets.clone();
+        }
+        let targets = self.discover_targets();
+        self.cached_targets = Some((now, targets.clone()));
+        targets
     }
 
     fn discover_targets(&self) -> Vec<X11Target> {
@@ -109,7 +125,7 @@ impl WindowGuard for X11WindowGuard {
             return Vec::new();
         }
         let mut closed = Vec::new();
-        for target in self.discover_targets() {
+        for target in self.cached_or_discover_targets() {
             let Some(socket_path) = display_socket_path(&target.display) else {
                 continue;
             };
@@ -127,6 +143,38 @@ impl WindowGuard for X11WindowGuard {
             }
         }
         closed
+    }
+
+    fn supports_foreground_pids(&self) -> bool {
+        self.available()
+    }
+
+    fn foreground_pids(&mut self) -> Option<HashSet<u32>> {
+        let targets = self.cached_or_discover_targets();
+        if targets.is_empty() {
+            return None;
+        }
+        let mut connected_any = false;
+        let mut pids = HashSet::new();
+        for target in targets {
+            let Some(socket_path) = display_socket_path(&target.display) else {
+                continue;
+            };
+            let auth = target
+                .xauthority
+                .as_deref()
+                .and_then(|p| read_xauthority_cookie(p, &target.display));
+            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref()) else {
+                continue;
+            };
+            if let Ok(active_pid) = conn.active_window_pid() {
+                connected_any = true;
+                if let Some(pid) = active_pid {
+                    pids.insert(pid);
+                }
+            }
+        }
+        connected_any.then_some(pids)
     }
 }
 
@@ -533,6 +581,30 @@ impl X11Connection {
             io::ErrorKind::TimedOut,
             "too many X11 events before reply",
         ))
+    }
+
+    /// Resolve the PID of the active EWMH foreground window via
+    /// `_NET_ACTIVE_WINDOW` on the root window and `_NET_WM_PID` on that window.
+    pub(super) fn active_window_pid(&mut self) -> io::Result<Option<u32>> {
+        let net_active_window = self.intern_atom("_NET_ACTIVE_WINDOW", true)?;
+        let net_wm_pid = self.intern_atom("_NET_WM_PID", true)?;
+        if net_active_window == 0 || net_wm_pid == 0 {
+            return Ok(None);
+        }
+        let (fmt, raw_win) = self.get_property(self.root, net_active_window, ATOM_WINDOW, 1)?;
+        if fmt != 32 || raw_win.len() < 4 {
+            return Ok(None);
+        }
+        let win = u32::from_le_bytes(raw_win[..4].try_into().unwrap());
+        if win == 0 {
+            return Ok(None);
+        }
+        let (pfmt, raw_pid) = self.get_property(win, net_wm_pid, ATOM_CARDINAL, 1)?;
+        if pfmt != 32 || raw_pid.len() < 4 {
+            return Ok(None);
+        }
+        let pid = u32::from_le_bytes(raw_pid[..4].try_into().unwrap());
+        Ok((pid != 0).then_some(pid))
     }
 
     pub(super) fn close_matching_windows(

@@ -657,3 +657,139 @@ fn unlocked_metering_block_enforces_exit_cooldown_for_weakening_and_delete() {
     let del2 = d.handle(Request::DeleteBlock { id }, del_t + EXIT_COOLDOWN_SECONDS);
     assert!(del2.ok, "{:?}", del2.error);
 }
+
+#[test]
+fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
+    use std::time::Duration;
+
+    use crate::platform::UserActivity;
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("Linux"),
+    );
+
+    // Default idle_timeout_minutes is 3 (180s).
+    assert!(d.is_user_active(None));
+    assert!(d.is_user_active(Some(UserActivity {
+        locked: false,
+        idle_for: Some(Duration::from_secs(179)),
+    })));
+    assert!(!d.is_user_active(Some(UserActivity {
+        locked: false,
+        idle_for: Some(Duration::from_secs(180)),
+    })));
+    assert!(!d.is_user_active(Some(UserActivity {
+        locked: true,
+        idle_for: Some(Duration::ZERO),
+    })));
+
+    // Setting idle_timeout_minutes = 0 disables idle pause, but screen lock still pauses.
+    d.p.settings.idle_timeout_minutes = 0;
+    assert!(d.is_user_active(Some(UserActivity {
+        locked: false,
+        idle_for: Some(Duration::from_secs(600)),
+    })));
+    assert!(!d.is_user_active(Some(UserActivity {
+        locked: true,
+        idle_for: Some(Duration::ZERO),
+    })));
+    d.p.settings.idle_timeout_minutes = 3;
+
+    // Create one enforcing focus block and two usage-limited blocks (app + website).
+    let focus_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Focus".into(),
+                    websites: vec!["news.example".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: focus_id,
+                minutes: 30,
+            },
+            T
+        )
+        .ok
+    );
+
+    let app_limit_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Chat".into(),
+                    apps: vec!["discord".into()],
+                    usage_limit_enabled: true,
+                    usage_limit_minutes: 10,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let web_limit_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "SocialWeb".into(),
+                    websites: vec!["reddit.com".into()],
+                    usage_limit_enabled: true,
+                    usage_limit_minutes: 10,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let metered = HashSet::from([app_limit_id.clone(), web_limit_id.clone()]);
+
+    // Active tick: focus_seconds and both app/website usage_used advance.
+    d.tick_with_activity(T + 5.0, 5.0, 5.0, true);
+    d.record_metered_usage_with_activity(T + 5.0, 5.0, metered.clone(), true);
+    let focus_after_active = d.p.stats[&today_key(T + 5.0)].focus_seconds;
+    assert!((focus_after_active - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[1].usage_used_today(T + 5.0) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[2].usage_used_today(T + 5.0) - 5.0).abs() < 0.01);
+    assert!(d.block_status(&d.p.blocks[1], T + 5.0).usage_metering);
+
+    // Idle/locked tick: neither focus_seconds nor app/website usage_used advances,
+    // and active metering status clears.
+    d.tick_with_activity(T + 10.0, 5.0, 5.0, false);
+    d.record_metered_usage_with_activity(T + 10.0, 5.0, metered.clone(), false);
+    let focus_after_idle = d.p.stats[&today_key(T + 10.0)].focus_seconds;
+    assert!((focus_after_idle - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[1].usage_used_today(T + 10.0) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[2].usage_used_today(T + 10.0) - 5.0).abs() < 0.01);
+    assert!(!d.block_status(&d.p.blocks[1], T + 10.0).usage_metering);
+    assert!(!d.block_status(&d.p.blocks[2], T + 10.0).usage_metering);
+
+    // Resuming activity continues accounting cleanly.
+    d.tick_with_activity(T + 15.0, 5.0, 5.0, true);
+    d.record_metered_usage_with_activity(T + 15.0, 5.0, metered, true);
+    let focus_after_resume = d.p.stats[&today_key(T + 15.0)].focus_seconds;
+    assert!((focus_after_resume - 10.0).abs() < 0.01);
+    assert!((d.p.blocks[1].usage_used_today(T + 15.0) - 10.0).abs() < 0.01);
+    assert!((d.p.blocks[2].usage_used_today(T + 15.0) - 10.0).abs() < 0.01);
+}
