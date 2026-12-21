@@ -258,6 +258,7 @@ fn restart_on_same_boot_reconciles_clock_and_timezone_changes() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             t0,
         )
@@ -493,6 +494,7 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
                 Request::StartBlock {
                     id: id.clone(),
                     minutes: 30,
+                    pomodoro: None,
                 },
                 now,
             )
@@ -611,7 +613,14 @@ fn split_files_recover_from_corrupt_or_missing_primary_and_refuse_newer_format()
         daemon
             .write()
             .unwrap()
-            .handle(Request::StartBlock { id, minutes: 20 }, now)
+            .handle(
+                Request::StartBlock {
+                    id,
+                    minutes: 20,
+                    pomodoro: None
+                },
+                now
+            )
             .ok
     );
     saver.save_sync(&daemon).unwrap();
@@ -884,6 +893,7 @@ fn large_blocklist_50k_domains_runtime_and_stats_saves_stay_compact_and_share_ar
                 Request::StartBlock {
                     id: first_id.clone(),
                     minutes: 90,
+                    pomodoro: None,
                 },
                 now + 3.0,
             )

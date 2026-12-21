@@ -1,6 +1,6 @@
 use deepwork_core::model::{
-    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, Settings, TimeZone,
-    current_zone, minute_of_week_in,
+    Block, BlockConfig, EXIT_COOLDOWN_GRACE, ExitCooldownAction, LockKind, PomodoroDetail,
+    Settings, TimeZone, current_zone, minute_of_week_in,
 };
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
@@ -28,7 +28,8 @@ impl Daemon {
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
-        let pomodoro = b.pomodoro_for_window(now, window);
+        let pomodoro_detail = b.pomodoro_detail_for_window(now, window);
+        let pomodoro = pomodoro_detail.map(|d| (d.phase.is_break(), d.seconds_until_switch));
         let on_break = paused || pomodoro.is_some_and(|p| p.0);
         let enforcing = in_window && !on_break;
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
@@ -66,6 +67,7 @@ impl Daemon {
             pause_until: if paused { b.rt.pause_until } else { 0.0 },
             break_cooldown_until: effective_break_cooldown_until(b, now),
             pomodoro,
+            pomodoro_detail,
             allowance_left: b.allowance_left(now),
             usage_left: b.usage_left(now),
             usage_metering: self.active_metered_blocks.contains(&b.id)
@@ -187,6 +189,8 @@ pub(super) struct BlockStatusWire<'a> {
     break_cooldown_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pomodoro: Option<(bool, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pomodoro_detail: Option<PomodoroDetail>,
     allowance_left: f64,
     #[serde(skip_serializing_if = "is_zero_f64")]
     usage_left: f64,
@@ -249,6 +253,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             pause_until,
             break_cooldown_until,
             pomodoro,
+            pomodoro_detail,
             allowance_left,
             usage_left,
             usage_metering,
@@ -282,6 +287,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             pause_until,
             break_cooldown_until,
             pomodoro,
+            pomodoro_detail,
             allowance_left,
             usage_left,
             usage_metering,

@@ -86,7 +86,14 @@ fn time_zone_change_does_not_end_a_scheduled_window() {
 #[test]
 fn clock_jump_preserves_remaining_time() {
     let (mut d, id) = daemon_with(sites(), None);
-    d.handle(Request::StartBlock { id, minutes: 60 }, T);
+    d.handle(
+        Request::StartBlock {
+            id,
+            minutes: 60,
+            pomodoro: None,
+        },
+        T,
+    );
     d.tick(T + 1.0, 1.0, 1.0);
     // wall clock jumps two hours ahead within one tick
     let jumped = T + 2.0 + 7200.0;
@@ -310,6 +317,7 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
             Request::StartBlock {
                 id: session_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -320,6 +328,7 @@ fn repeated_small_clock_steps_preserve_session_freeze_and_hardcore() {
             Request::StartBlock {
                 id: hardcore_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -379,7 +388,17 @@ fn cumulative_sub_threshold_skew_compensates_and_ntp_slew_is_ignored() {
         },
         None,
     );
-    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
     d.tick(T, 1.0, 1.0);
 
     // 100 ticks of normal 400 ppm NTP slew should never emit a clock event.
@@ -434,6 +453,7 @@ fn clock_jump_shifts_password_backoff_and_carries_over_allowance_across_midnight
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             late
         )
@@ -513,6 +533,7 @@ fn clock_jump_preserves_break_cooldown() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -561,7 +582,8 @@ fn clock_jump_shifts_pending_exit_cooldown() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -605,6 +627,7 @@ fn clock_jump_shifts_all_per_action_exit_cooldowns() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )

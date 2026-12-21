@@ -3,8 +3,9 @@ use std::sync::Arc;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, DAY, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_SECONDS,
     ExitCooldownAction, LockKind, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS,
-    STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone, minute_of_week_in, schedule_window_in,
-    settings_weakening, validate_config_at, validate_settings, weakening_reasons,
+    PomodoroOverride, STRICT_UNDO_GRACE, Settings, WebsiteMode, current_zone, minute_of_week_in,
+    pomodoro_weakened, schedule_window_in, settings_weakening, validate_config_at,
+    validate_settings, weakening_reasons,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -350,8 +351,8 @@ impl Daemon {
         // earlier. A new rhythm starts now, with focus: picked up halfway, it
         // could land straight in a break.
         if let Some((start, _)) = b.window(now) {
-            let same = (b.config.break_every, b.config.break_length)
-                == (new.break_every, new.break_length);
+            let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
+                || b.config.pomodoro_config() == new.pomodoro_config();
             let next_cycle_start = if !same {
                 now
             } else if (start..=now).contains(&b.rt.cycle_start) {
@@ -520,10 +521,17 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn start(&mut self, id: &str, minutes: u32, now: f64) -> R<()> {
+    pub(super) fn start(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+    ) -> R<()> {
         if minutes == 0 || minutes > MAX_SESSION_MINUTES {
             return Err("Pick a duration between 1 minute and 30 days".into());
         }
+        let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
         let boot = self.boot_id.clone();
         let b = self
             .p
@@ -545,11 +553,34 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         let was_in_window = b.in_window(now);
+        let prev_effective_pomo = b.effective_pomodoro(now);
+        if was_in_window
+            && b.locked(now, &boot)
+            && let Some(ov) = pomodoro
+            && pomodoro_weakened(prev_effective_pomo, ov)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked and can't add or lengthen breaks while running",
+                    b.config.name
+                ),
+            ));
+        }
+        let was_session_active = b.session_active(now);
         if !was_in_window {
             b.rt.cycle_start = now;
         }
-        if !b.session_active(now) {
+        if !was_session_active {
             b.rt.session_start = now;
+        }
+        if let Some(ov) = pomodoro {
+            if was_in_window && ov != prev_effective_pomo {
+                b.rt.cycle_start = now;
+            }
+            b.rt.pomodoro_override = Some(ov);
+        } else if !was_session_active {
+            b.rt.pomodoro_override = None;
         }
         b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
         if !was_in_window && b.config.lock.is_strict() {
@@ -586,6 +617,7 @@ impl Daemon {
         }
         b.rt.session_until = 0.0;
         b.rt.session_start = 0.0;
+        b.rt.pomodoro_override = None;
         b.rt.undo_grace_until = 0.0;
         b.rt.cooldown_unlock_at = 0.0;
         b.rt.session_unlocked_until = 0.0;

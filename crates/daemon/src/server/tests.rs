@@ -671,6 +671,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
             &Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
         )
         .ok
@@ -810,6 +811,7 @@ fn parallel_wrong_unlocks_enforce_backoff_without_bypass() {
             &Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
         )
         .ok
@@ -955,6 +957,7 @@ fn password_create_update_and_unlock_over_ipc() {
             &Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
         )
         .ok
@@ -1041,6 +1044,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             t0,
             mono0,
@@ -1071,6 +1075,7 @@ fn ipc_dispatch_compensates_clock_jump_before_next_tick() {
             Request::StartBlock {
                 id: pw_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             t0,
             mono0,
@@ -1259,6 +1264,7 @@ fn critical_ipc_mutations_commit_synchronously_before_reply() {
         send_sync(&Request::StartBlock {
             id: id.clone(),
             minutes: 30,
+            pomodoro: None,
         })
         .ok
     );

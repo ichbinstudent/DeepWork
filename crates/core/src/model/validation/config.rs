@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use super::super::block::{
-    BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES, MAX_WINDOW_TITLES,
+    BlockConfig, COLORS, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_LONG_BREAK_EVERY,
+    MAX_POMODORO_MINUTES, MAX_WEBSITES, MAX_WINDOW_TITLES,
 };
 use super::super::lock::{
     MAX_COOLDOWN_MINUTES, MAX_PROTECT_DAYS, MAX_PROTECT_SECONDS, MAX_RANDOM_LENGTH,
@@ -99,8 +100,10 @@ pub fn validate_config_at(mut c: BlockConfig, now: f64) -> Result<BlockConfig, V
     if c.usage_limit_minutes == 0 {
         c.usage_limit_enabled = false;
     }
-    c.break_every = c.break_every.min(24 * 60);
-    c.break_length = c.break_length.min(24 * 60);
+    c.break_every = c.break_every.min(MAX_POMODORO_MINUTES);
+    c.break_length = c.break_length.min(MAX_POMODORO_MINUTES);
+    c.long_break_length = c.long_break_length.min(MAX_POMODORO_MINUTES);
+    c.long_break_every = c.long_break_every.min(MAX_LONG_BREAK_EVERY);
     if !c.protect_until.is_finite() || c.protect_until < 0.0 {
         c.protect_until = 0.0;
     }

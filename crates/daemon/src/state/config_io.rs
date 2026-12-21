@@ -209,8 +209,8 @@ impl Daemon {
                 b.rt.protect_boot_id = self.boot_id.clone();
             }
             if let Some((start, _)) = b.window(now) {
-                let same = (b.config.break_every, b.config.break_length)
-                    == (new_cfg.break_every, new_cfg.break_length);
+                let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
+                    || b.config.pomodoro_config() == new_cfg.pomodoro_config();
                 b.rt.cycle_start = if !same {
                     now
                 } else if (start..=now).contains(&b.rt.cycle_start) {

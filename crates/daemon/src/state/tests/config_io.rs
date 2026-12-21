@@ -17,6 +17,7 @@ fn export_redacts_password_hash_and_runtime_and_serves_under_read_lock() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -313,6 +314,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )

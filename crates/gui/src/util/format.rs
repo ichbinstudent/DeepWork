@@ -2,7 +2,7 @@
 
 use deepwork_core::client::ClientError;
 use deepwork_core::lists::{FilterList, TargetOs};
-use deepwork_core::model::{BlockConfig, LockKind};
+use deepwork_core::model::{BlockConfig, LockKind, PomodoroDetail, PomodoroPhase};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::{describe_schedule, format_clock, format_time};
 
@@ -208,10 +208,32 @@ pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
     s
 }
 
+fn format_pomodoro_cycle(detail: PomodoroDetail) -> String {
+    if detail.cycles_per_long_break > 0 {
+        format!("Cycle {}/{}", detail.cycle, detail.cycles_per_long_break)
+    } else {
+        format!("Cycle {}", detail.cycle)
+    }
+}
+
 /// One-line live state for an active block.
 pub fn live_line(b: &BlockStatus, now: f64) -> String {
     if b.paused {
         return format!("On a break · back in {}", format_clock(b.pause_until - now));
+    }
+    if let Some(detail) = b.pomodoro_detail
+        && detail.phase.is_break()
+    {
+        let kind = match detail.phase {
+            PomodoroPhase::LongBreak => "Long break",
+            PomodoroPhase::ShortBreak => "Pomodoro break",
+            PomodoroPhase::Focus => unreachable!(),
+        };
+        return format!(
+            "{kind} · {} · back in {}",
+            format_pomodoro_cycle(detail),
+            format_clock(detail.seconds_until_switch)
+        );
     }
     if let Some((true, left)) = b.pomodoro {
         return format!("Pomodoro break · back in {}", format_clock(left));
@@ -224,7 +246,15 @@ pub fn live_line(b: &BlockStatus, now: f64) -> String {
         ),
         None => "Off".into(),
     };
-    if let Some((false, left)) = b.pomodoro {
+    if let Some(detail) = b.pomodoro_detail
+        && detail.phase == PomodoroPhase::Focus
+    {
+        s.push_str(&format!(
+            " · {} · break in {}",
+            format_pomodoro_cycle(detail),
+            format_clock(detail.seconds_until_switch)
+        ));
+    } else if let Some((false, left)) = b.pomodoro {
         s.push_str(&format!(" · break in {}", format_clock(left)));
     }
     if b.undo_grace_until > now {

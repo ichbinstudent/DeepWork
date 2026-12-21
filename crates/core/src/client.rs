@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 
-use crate::model::BlockConfig;
+use crate::model::{BlockConfig, PomodoroOverride};
 use crate::protocol::{
     ErrorCode, Event, ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME, Request, Response,
     Stats, Status, socket_path,
@@ -358,10 +358,16 @@ impl Client {
     pub fn delete_block(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::DeleteBlock { id: id.into() })
     }
-    pub fn start_block(&self, id: &str, minutes: u32) -> Result<()> {
+    pub fn start_block(
+        &self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+    ) -> Result<()> {
         self.call_unit(&Request::StartBlock {
             id: id.into(),
             minutes,
+            pomodoro,
         })
     }
     pub fn stop_block(&self, id: &str) -> Result<()> {

@@ -51,6 +51,83 @@ pub const MAX_SESSION_MINUTES: u32 = 60 * 24 * 30;
 pub const MAX_FREEZE_MINUTES: u32 = 60 * 12;
 /// Maximum character length of a block name enforced by validation.
 pub const MAX_BLOCK_NAME_CHARS: usize = 80;
+/// Maximum Pomodoro interval or break duration (24 hours in minutes).
+pub const MAX_POMODORO_MINUTES: u32 = 24 * 60;
+/// Maximum focus cycles before a long break.
+pub const MAX_LONG_BREAK_EVERY: u32 = 100;
+
+/// Current phase of a Pomodoro cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PomodoroPhase {
+    Focus,
+    ShortBreak,
+    LongBreak,
+}
+
+impl PomodoroPhase {
+    pub fn is_break(self) -> bool {
+        !matches!(self, Self::Focus)
+    }
+}
+
+/// Detailed live state of a Pomodoro schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PomodoroDetail {
+    pub phase: PomodoroPhase,
+    pub seconds_until_switch: f64,
+    /// Total duration in seconds of the active break (`0.0` during focus).
+    pub break_total_seconds: f64,
+    /// 1-based cycle index (`1..=cycles_per_long_break` when long breaks are
+    /// enabled, or unbounded 1-based cycle count when long breaks are off).
+    pub cycle: u32,
+    /// Configured focus cycles before a long break (`0` when long breaks are off).
+    pub cycles_per_long_break: u32,
+}
+
+/// Pomodoro rhythm parameters for a block or an ad-hoc manual session override.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PomodoroOverride {
+    /// Focus minutes before a break (`0` = Pomodoro disabled).
+    pub break_every: u32,
+    /// Short break minutes (`0` = Pomodoro disabled).
+    pub break_length: u32,
+    /// Long break minutes after `long_break_every` focus cycles (`0` = long breaks off).
+    pub long_break_length: u32,
+    /// Focus cycles before a long break (`0` = long breaks off).
+    pub long_break_every: u32,
+}
+
+impl PomodoroOverride {
+    /// Disabled Pomodoro rhythm (no automatic breaks).
+    pub const fn disabled() -> Self {
+        Self {
+            break_every: 0,
+            break_length: 0,
+            long_break_length: 0,
+            long_break_every: 0,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self.break_every > 0 && self.break_length > 0
+    }
+
+    pub fn has_long_breaks(self) -> bool {
+        self.is_enabled() && self.long_break_length > 0 && self.long_break_every > 0
+    }
+
+    /// Clamp fields to the same safe bounds enforced by [`validate_config_at`].
+    pub fn sanitized(self) -> Self {
+        Self {
+            break_every: self.break_every.min(MAX_POMODORO_MINUTES),
+            break_length: self.break_length.min(MAX_POMODORO_MINUTES),
+            long_break_length: self.long_break_length.min(MAX_POMODORO_MINUTES),
+            long_break_every: self.long_break_every.min(MAX_LONG_BREAK_EVERY),
+        }
+    }
+}
 
 pub const COLORS: &[&str] = &[
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
@@ -95,6 +172,12 @@ pub struct BlockConfig {
     pub break_every: u32,
     /// Pomodoro: break minutes.
     pub break_length: u32,
+    /// Pomodoro: long break minutes after `long_break_every` focus cycles (0 = off).
+    #[serde(default)]
+    pub long_break_length: u32,
+    /// Pomodoro: focus cycles before a long break (0 = off).
+    #[serde(default)]
+    pub long_break_every: u32,
     /// Settings cannot be weakened before this timestamp.
     pub protect_until: f64,
 }
@@ -121,12 +204,23 @@ impl Default for BlockConfig {
             usage_limit_minutes: 0,
             break_every: 0,
             break_length: 0,
+            long_break_length: 0,
+            long_break_every: 0,
             protect_until: 0.0,
         }
     }
 }
 
 impl BlockConfig {
+    /// Pomodoro rhythm configured on this block.
+    pub fn pomodoro_config(&self) -> PomodoroOverride {
+        PomodoroOverride {
+            break_every: self.break_every,
+            break_length: self.break_length,
+            long_break_length: self.long_break_length,
+            long_break_every: self.long_break_every,
+        }
+    }
     /// Websites this block denies: its own (unless [`WebsiteMode::Allow`]) plus
     /// those of every included filter list, minus non-hardcore
     /// [`BlockConfig::website_exceptions`] in [`WebsiteMode::Block`].
@@ -351,6 +445,10 @@ pub struct BlockRuntime {
     /// schedule time, a time zone change) doesn't move the rhythm, so it
     /// can't jump into a break. Ignored when it's before the window.
     pub cycle_start: f64,
+    /// Ad-hoc Pomodoro rhythm override active only while the current manual
+    /// session (`session_until > now`) is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pomodoro_override: Option<PomodoroOverride>,
     /// Boot in which the current window was locked (restart lock).
     pub lock_boot_id: String,
     /// Boot in which the "protect until" date was set (restart lock).
@@ -548,23 +646,38 @@ impl Block {
         self.window(now).is_some()
     }
 
-    /// `(on_break, seconds_until_switch)` when pomodoro breaks are configured.
-    pub fn pomodoro(&self, now: f64) -> Option<(bool, f64)> {
-        if self.config.break_every == 0 || self.config.break_length == 0 {
-            return None;
+    /// Active Pomodoro rhythm at `now`: the manual-session override while a
+    /// manual session is active, otherwise the saved [`BlockConfig`] rhythm.
+    pub fn effective_pomodoro(&self, now: f64) -> PomodoroOverride {
+        if self.session_active(now)
+            && let Some(ov) = self.rt.pomodoro_override
+        {
+            ov
+        } else {
+            self.config.pomodoro_config()
         }
-        self.pomodoro_for_window(now, self.window(now))
     }
 
-    /// [`Block::pomodoro`] computed from an already-resolved active `window`.
-    pub fn pomodoro_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<(bool, f64)> {
-        let (every, length) = (
-            self.config.break_every as f64 * 60.0,
-            self.config.break_length as f64 * 60.0,
-        );
-        if every <= 0.0 || length <= 0.0 {
+    /// Detailed Pomodoro state when Pomodoro breaks are active at `now`.
+    pub fn pomodoro_detail(&self, now: f64) -> Option<PomodoroDetail> {
+        if !self.effective_pomodoro(now).is_enabled() {
             return None;
         }
+        self.pomodoro_detail_for_window(now, self.window(now))
+    }
+
+    /// [`Block::pomodoro_detail`] computed from an already-resolved active `window`.
+    pub fn pomodoro_detail_for_window(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+    ) -> Option<PomodoroDetail> {
+        let cfg = self.effective_pomodoro(now);
+        if !cfg.is_enabled() {
+            return None;
+        }
+        let focus = cfg.break_every as f64 * 60.0;
+        let short_break = cfg.break_length as f64 * 60.0;
         let (start, _) = window?;
         // A rhythm pinned earlier in this window wins over the window's start.
         let start = if (start..=now).contains(&self.rt.cycle_start) {
@@ -572,12 +685,89 @@ impl Block {
         } else {
             start
         };
-        let pos = (now - start).rem_euclid(every + length);
-        Some(if pos < every {
-            (false, every - pos)
+        let elapsed = now - start;
+        if cfg.has_long_breaks() {
+            let n = cfg.long_break_every;
+            let long_break = cfg.long_break_length as f64 * 60.0;
+            let short_slot = focus + short_break;
+            let short_slots_total = (n - 1) as f64 * short_slot;
+            let super_cycle = short_slots_total + focus + long_break;
+            let pos = elapsed.rem_euclid(super_cycle);
+            if pos < short_slots_total {
+                let idx = ((pos / short_slot).floor() as u32).min(n - 2);
+                let within = pos - idx as f64 * short_slot;
+                let cycle = idx + 1;
+                if within < focus {
+                    Some(PomodoroDetail {
+                        phase: PomodoroPhase::Focus,
+                        seconds_until_switch: focus - within,
+                        break_total_seconds: 0.0,
+                        cycle,
+                        cycles_per_long_break: n,
+                    })
+                } else {
+                    Some(PomodoroDetail {
+                        phase: PomodoroPhase::ShortBreak,
+                        seconds_until_switch: (short_slot - within).max(0.0),
+                        break_total_seconds: short_break,
+                        cycle,
+                        cycles_per_long_break: n,
+                    })
+                }
+            } else {
+                let within = pos - short_slots_total;
+                if within < focus {
+                    Some(PomodoroDetail {
+                        phase: PomodoroPhase::Focus,
+                        seconds_until_switch: focus - within,
+                        break_total_seconds: 0.0,
+                        cycle: n,
+                        cycles_per_long_break: n,
+                    })
+                } else {
+                    Some(PomodoroDetail {
+                        phase: PomodoroPhase::LongBreak,
+                        seconds_until_switch: (focus + long_break - within).max(0.0),
+                        break_total_seconds: long_break,
+                        cycle: n,
+                        cycles_per_long_break: n,
+                    })
+                }
+            }
         } else {
-            (true, every + length - pos)
-        })
+            let slot = focus + short_break;
+            let cycle = (elapsed.max(0.0) / slot).floor() as u32 + 1;
+            let pos = elapsed.rem_euclid(slot);
+            if pos < focus {
+                Some(PomodoroDetail {
+                    phase: PomodoroPhase::Focus,
+                    seconds_until_switch: focus - pos,
+                    break_total_seconds: 0.0,
+                    cycle,
+                    cycles_per_long_break: 0,
+                })
+            } else {
+                Some(PomodoroDetail {
+                    phase: PomodoroPhase::ShortBreak,
+                    seconds_until_switch: (slot - pos).max(0.0),
+                    break_total_seconds: short_break,
+                    cycle,
+                    cycles_per_long_break: 0,
+                })
+            }
+        }
+    }
+
+    /// `(on_break, seconds_until_switch)` when pomodoro breaks are configured.
+    pub fn pomodoro(&self, now: f64) -> Option<(bool, f64)> {
+        self.pomodoro_detail(now)
+            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
+    }
+
+    /// [`Block::pomodoro`] computed from an already-resolved active `window`.
+    pub fn pomodoro_for_window(&self, now: f64, window: Option<(f64, f64)>) -> Option<(bool, f64)> {
+        self.pomodoro_detail_for_window(now, window)
+            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
     }
 
     pub fn paused(&self, now: f64) -> bool {

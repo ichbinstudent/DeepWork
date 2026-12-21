@@ -25,6 +25,7 @@ fn allowance_breaks() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 120,
+            pomodoro: None,
         },
         T,
     );
@@ -68,6 +69,7 @@ fn end_break_refunds() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 120,
+            pomodoro: None,
         },
         T,
     );
@@ -92,7 +94,8 @@ fn a_new_break_rhythm_starts_with_focus() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 120
+                minutes: 120,
+                pomodoro: None,
             },
             T
         )
@@ -173,6 +176,7 @@ fn early_break_end_charges_minimum_minute_and_requires_full_minute_to_start() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -255,6 +259,7 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
                 Request::StartBlock {
                     id: id.clone(),
                     minutes: 120,
+                    pomodoro: None,
                 },
                 T,
             )
@@ -347,6 +352,7 @@ fn break_cooldown_enforced_for_strict_and_hardcore_blocks() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 120,
+                pomodoro: None,
             },
             T,
         )
@@ -421,6 +427,7 @@ fn manual_break_emits_break_events_without_block_ended_or_duplicate_start() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -547,7 +554,17 @@ fn pomodoro_break_emits_break_events_and_window_expiry_emits_block_ended() {
     );
     // Advance break-end warnings are tested separately; keep this test focused on lifecycle events.
     d.p.settings.warning_minutes.clear();
-    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
     d.tick(T, 1.0, 1.0);
     assert_eq!(
         d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
@@ -604,6 +621,7 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             T,
         )
@@ -659,6 +677,7 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 3,
+                pomodoro: None,
             },
             t2,
         )
@@ -688,4 +707,250 @@ fn stopping_or_expiring_during_break_emits_block_ended() {
         d.events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
         vec!["block_ended"]
     );
+}
+
+#[test]
+fn pomodoro_long_break_enforcement_and_status_detail() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Deep".into(),
+            websites: vec!["reddit.com".into()],
+            break_every: 25,
+            break_length: 5,
+            long_break_length: 15,
+            long_break_every: 2,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Cycle 1 focus (at +10m): enforcing.
+    let s1 = d.status(T + 10.0 * 60.0);
+    assert!(s1.blocks[0].enforcing);
+    assert!(!s1.blocks[0].on_break);
+    let d1 = s1.blocks[0].pomodoro_detail.unwrap();
+    assert_eq!(d1.phase, deepwork_core::model::PomodoroPhase::Focus);
+    assert_eq!(d1.cycle, 1);
+    assert_eq!(d1.cycles_per_long_break, 2);
+
+    // Cycle 1 short break (at +26m): not enforcing, 5m total.
+    let s2 = d.status(T + 26.0 * 60.0);
+    assert!(!s2.blocks[0].enforcing);
+    assert!(s2.blocks[0].on_break);
+    let d2 = s2.blocks[0].pomodoro_detail.unwrap();
+    assert_eq!(d2.phase, deepwork_core::model::PomodoroPhase::ShortBreak);
+    assert_eq!(d2.cycle, 1);
+    assert_eq!(d2.break_total_seconds, 5.0 * 60.0);
+
+    // Cycle 2 long break (at +56m = 25 + 5 + 25 + 1): not enforcing, 15m total.
+    let s3 = d.status(T + 56.0 * 60.0);
+    assert!(!s3.blocks[0].enforcing);
+    assert!(s3.blocks[0].on_break);
+    let d3 = s3.blocks[0].pomodoro_detail.unwrap();
+    assert_eq!(d3.phase, deepwork_core::model::PomodoroPhase::LongBreak);
+    assert_eq!(d3.cycle, 2);
+    assert_eq!(d3.break_total_seconds, 15.0 * 60.0);
+    assert!((d3.seconds_until_switch - 14.0 * 60.0).abs() < 1e-6);
+
+    // Back to Cycle 1 focus at +70m (25 + 5 + 25 + 15).
+    let s4 = d.status(T + 70.0 * 60.0);
+    assert!(s4.blocks[0].enforcing);
+    let d4 = s4.blocks[0].pomodoro_detail.unwrap();
+    assert_eq!(d4.phase, deepwork_core::model::PomodoroPhase::Focus);
+    assert_eq!(d4.cycle, 1);
+}
+
+#[test]
+fn start_block_pomodoro_override_is_temporary_and_cleaned_up() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "NoPomo".into(),
+            lock: LockKind::None,
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    let ov = deepwork_core::model::PomodoroOverride {
+        break_every: 25,
+        break_length: 5,
+        long_break_length: 15,
+        long_break_every: 4,
+    };
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 40,
+                pomodoro: Some(ov),
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Saved config is unchanged.
+    assert_eq!(d.p.blocks[0].config.break_every, 0);
+    assert_eq!(d.p.blocks[0].config.break_length, 0);
+    assert_eq!(d.p.blocks[0].rt.pomodoro_override, Some(ov));
+
+    // Break happens at +26m under the override.
+    let s = d.status(T + 26.0 * 60.0);
+    assert!(s.blocks[0].on_break);
+    assert_eq!(
+        s.blocks[0].pomodoro_detail.unwrap().phase,
+        deepwork_core::model::PomodoroPhase::ShortBreak
+    );
+
+    // After the 40m session ends, tick cleans up pomodoro_override.
+    d.tick(T + 41.0 * 60.0, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.pomodoro_override, None);
+    assert!(
+        d.status(T + 41.0 * 60.0).blocks[0]
+            .pomodoro_detail
+            .is_none()
+    );
+}
+
+#[test]
+fn start_block_rejects_weakening_pomodoro_override_on_active_locked_block() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "StrictWork".into(),
+            lock: LockKind::Strict,
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Attempting to inject a Pomodoro override while extending an active locked block is refused.
+    let resp = d.handle(
+        Request::StartBlock {
+            id: id.clone(),
+            minutes: 90,
+            pomodoro: Some(deepwork_core::model::PomodoroOverride {
+                break_every: 25,
+                break_length: 5,
+                long_break_length: 15,
+                long_break_every: 4,
+            }),
+        },
+        T + 120.0,
+    );
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.blocks[0].rt.pomodoro_override, None);
+}
+
+#[test]
+fn start_block_override_overlapping_schedule_falls_back_to_block_config() {
+    let local_mow = deepwork_core::model::minute_of_week(T) as u32;
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Scheduled".into(),
+            lock: LockKind::None,
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[local_mow, local_mow + 180]],
+            schedule_enabled: true,
+            ..Default::default()
+        },
+        None,
+    );
+    let ov = deepwork_core::model::PomodoroOverride {
+        break_every: 25,
+        break_length: 5,
+        long_break_length: 0,
+        long_break_every: 0,
+    };
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 40,
+                pomodoro: Some(ov),
+            },
+            T,
+        )
+        .ok
+    );
+    // During the 40m manual session, override is active.
+    assert!(d.status(T + 26.0 * 60.0).blocks[0].on_break);
+
+    // At +45m the manual session has ended while the scheduled window continues:
+    // override is cleared and BlockConfig (no Pomodoro) applies.
+    d.tick(T + 45.0 * 60.0, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.pomodoro_override, None);
+    let after = d.status(T + 45.0 * 60.0);
+    assert!(after.blocks[0].active);
+    assert!(after.blocks[0].enforcing);
+    assert!(after.blocks[0].pomodoro_detail.is_none());
+}
+
+#[test]
+fn updating_long_break_fields_resets_cycle_start_on_running_block() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Rhythm".into(),
+            lock: LockKind::None,
+            websites: vec!["reddit.com".into()],
+            break_every: 25,
+            break_length: 5,
+            long_break_length: 15,
+            long_break_every: 4,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.cycle_start, T);
+
+    // Changing only long_break_length (stricter: 15 -> 10) must reset cycle_start.
+    let t_update = T + 600.0;
+    let mut cfg = (*d.p.blocks[0].config).clone();
+    cfg.long_break_length = 10;
+    assert!(
+        d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: cfg,
+                password: None,
+            },
+            t_update,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.cycle_start, t_update);
 }
