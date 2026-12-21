@@ -67,7 +67,14 @@ impl Daemon {
         let compiled_schedules = &self.compiled_schedules;
         let cutoff = today_key(now - 8.0 * DAY);
         let mut cooldown_events: Vec<(&'static str, String, String)> = Vec::new();
+        let mut config_changed = false;
         for (b, &window) in self.p.blocks.iter_mut().zip(windows) {
+            if b.config.one_off_sessions.iter().any(|s| s[1] <= now) {
+                Arc::make_mut(&mut b.config)
+                    .one_off_sessions
+                    .retain(|s| s[1] > now);
+                config_changed = true;
+            }
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
@@ -91,6 +98,11 @@ impl Daemon {
             if plan_dirty {
                 self.plan_dirty = true;
             }
+        }
+        if config_changed {
+            self.bump_config_version();
+            self.config_dirty = true;
+            self.plan_dirty = true;
         }
         for (kind, title, body) in cooldown_events {
             self.push_event(now, kind, title, body);

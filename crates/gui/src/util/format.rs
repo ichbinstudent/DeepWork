@@ -196,9 +196,21 @@ pub fn schedule_paused_pill_text(b: &BlockStatus, now: f64) -> Option<String> {
 }
 
 /// Subtitle for an idle block row, appending the next scheduled start time
-/// when the schedule is paused or skipped.
+/// when the schedule is paused or skipped, or any upcoming one-off session.
 pub fn idle_block_summary(b: &BlockStatus, now: f64) -> String {
     let mut s = block_summary(&b.config);
+    if let Some(&[start, end]) = b.upcoming_sessions.first() {
+        let extra = if b.upcoming_sessions.len() > 1 {
+            format!(" (+{} more)", b.upcoming_sessions.len() - 1)
+        } else {
+            String::new()
+        };
+        s.push_str(&format!(
+            " · Scheduled: {} ({}{extra})",
+            format_time(start),
+            short_duration((end - start).max(0.0))
+        ));
+    }
     if b.config.schedule_enabled
         && b.schedule_paused_until > now
         && let Some(next) = b.next_sched_start

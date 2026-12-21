@@ -2387,3 +2387,242 @@ fn window_titles_plan_propagation_capability_gating_and_lock_protection() {
     assert!(!bad_edit.ok);
     assert_eq!(bad_edit.error_code, Some(ErrorCode::Unsupported));
 }
+
+#[test]
+fn one_off_session_validation_merging_enforcement_and_pruning() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Focus".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    let now = 1_800_000_000.0;
+
+    // Rejects past start, <1 minute duration, and >30 days duration.
+    assert!(
+        !d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts: now - 60.0,
+                end_ts: now + 3600.0,
+            },
+            now
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts: now + 600.0,
+                end_ts: now + 630.0,
+            },
+            now
+        )
+        .ok
+    );
+    assert!(
+        !d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts: now + 600.0,
+                end_ts: now + 600.0 + (MAX_SESSION_MINUTES as f64 + 1.0) * 60.0,
+            },
+            now
+        )
+        .ok
+    );
+
+    // Rejects empty block.
+    let (mut d_empty, empty_id) = daemon_with(
+        BlockConfig {
+            name: "Empty".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        !d_empty
+            .handle(
+                Request::ScheduleSession {
+                    id: empty_id,
+                    start_ts: now + 600.0,
+                    end_ts: now + 4200.0,
+                },
+                now
+            )
+            .ok
+    );
+
+    // Rejects hardcore one-off session longer than 7 days.
+    let (mut d_hc, hc_id) = daemon_with(
+        BlockConfig {
+            name: "Hardcore".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Hardcore,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        !d_hc
+            .handle(
+                Request::ScheduleSession {
+                    id: hc_id,
+                    start_ts: now + 3600.0,
+                    end_ts: now + 3600.0 + 8.0 * DAY,
+                },
+                now
+            )
+            .ok
+    );
+
+    // Schedule two overlapping sessions -> merged into a single [now+600, now+5400] window.
+    let s1 = now + 600.0;
+    let e1 = now + 3600.0;
+    let s2 = now + 2400.0;
+    let e2 = now + 5400.0;
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts: s1,
+                end_ts: e1,
+            },
+            now
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts: s2,
+                end_ts: e2,
+            },
+            now
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].config.one_off_sessions, vec![[s1, e2]]);
+    assert_eq!(d.status(now).blocks[0].upcoming_sessions, vec![[s1, e2]]);
+
+    // Enforces once now enters [s1, e2).
+    let plan_before = d.tick(s1 - 10.0, 1.0, 1.0);
+    assert!(plan_before.domains.is_empty());
+    let plan_during = d.tick(s1 + 10.0, 20.0, 20.0);
+    assert!(plan_during.domains.contains("reddit.com"));
+    assert!(d.status(s1 + 10.0).blocks[0].active);
+
+    // ExportConfig excludes expired one-off sessions even before the next tick.
+    let export_resp = d.handle(
+        Request::ExportConfig {
+            include_stats: false,
+        },
+        e2 + 5.0,
+    );
+    assert!(export_resp.ok);
+    let bundle: deepwork_core::protocol::ExportBundle =
+        serde_json::from_value(export_resp.data).unwrap();
+    assert!(bundle.blocks[0].config.one_off_sessions.is_empty());
+
+    // Tick after e2 automatically prunes the expired one-off session.
+    let plan_after = d.tick(e2 + 5.0, (e2 + 5.0) - (s1 + 10.0), (e2 + 5.0) - (s1 + 10.0));
+    assert!(plan_after.domains.is_empty());
+    assert!(d.p.blocks[0].config.one_off_sessions.is_empty());
+}
+
+#[test]
+fn one_off_session_lock_protection_warnings_and_clock_jump() {
+    let now = 1_800_000_000.0;
+    let start_ts = now + 600.0; // 10 minutes from now
+    let end_ts = start_ts + 3600.0;
+
+    // 1. Protected block refuses CancelScheduledSession with Locked.
+    let (mut d_prot, prot_id) = daemon_with(
+        BlockConfig {
+            name: "Protected".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Strict,
+            protect_until: now + DAY,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d_prot
+            .handle(
+                Request::ScheduleSession {
+                    id: prot_id.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                now
+            )
+            .ok
+    );
+    let cancel_locked = d_prot.handle(
+        Request::CancelScheduledSession {
+            id: prot_id,
+            start_ts,
+        },
+        now + 1.0,
+    );
+    assert!(!cancel_locked.ok);
+    assert_eq!(cancel_locked.error_code, Some(ErrorCode::Locked));
+
+    // 2. Unlocked block receives advance warnings, shifts on clock jump, and can cancel.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Planned".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.settings.warning_minutes = vec![5];
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts,
+                end_ts,
+            },
+            now
+        )
+        .ok
+    );
+
+    // At 5 minutes before start_ts, advance warning fires.
+    d.tick(start_ts - 300.0, 1.0, 1.0);
+    assert_eq!(
+        d.events
+            .iter()
+            .filter(|e| e.kind == "block_warning")
+            .count(),
+        1
+    );
+
+    // Forward clock jump (+3600s wall, 1s mono) shifts the pending one-off session
+    // so clock tampering cannot skip it.
+    let jump_base = start_ts - 300.0;
+    d.tick(jump_base + 3601.0, 3601.0, 1.0);
+    let shifted = d.p.blocks[0].config.one_off_sessions[0];
+    assert!((shifted[0] - (start_ts + 3600.0)).abs() < 1.0);
+    assert!((shifted[1] - (end_ts + 3600.0)).abs() < 1.0);
+
+    // Cancelling the shifted upcoming session succeeds when unlocked.
+    let cancel_ok = d.handle(
+        Request::CancelScheduledSession {
+            id: id.clone(),
+            start_ts: shifted[0],
+        },
+        jump_base + 3602.0,
+    );
+    assert!(cancel_ok.ok, "{:?}", cancel_ok.error);
+    assert!(d.p.blocks[0].config.one_off_sessions.is_empty());
+}

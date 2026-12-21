@@ -113,6 +113,15 @@ pub enum Request {
         id: String,
         minutes: u32,
     },
+    ScheduleSession {
+        id: String,
+        start_ts: f64,
+        end_ts: f64,
+    },
+    CancelScheduledSession {
+        id: String,
+        start_ts: f64,
+    },
     StopBlock {
         id: String,
     },
@@ -267,6 +276,9 @@ pub struct BlockStatus {
     /// respecting any active schedule pause or skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sched_start: Option<f64>,
+    /// Upcoming one-off scheduled sessions `[start_ts, end_ts]` (`start_ts > now`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming_sessions: Vec<[f64; 2]>,
     pub pause_until: f64,
     /// Cooldown deadline before another break may start (0 = none).
     #[serde(default)]
