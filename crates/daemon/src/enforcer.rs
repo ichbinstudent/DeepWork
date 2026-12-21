@@ -14,7 +14,7 @@ use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus,
 
 use crate::browser::Policies;
 use crate::hosts;
-use crate::platform::{NetWant, Options, Platform, WindowClose};
+use crate::platform::{NetWant, Options, Platform, UserActivity, WindowClose};
 use crate::procs::Killer;
 use crate::state::{Plan, PlanAllowlist};
 use crate::webfilter::{AllowlistRule, BlockMeta, SiteBlockEvent, WebRules};
@@ -332,6 +332,16 @@ impl Enforcer {
         self.platform.system.boot_id().unwrap_or_default()
     }
 
+    /// Current OS user activity (session lock and idle duration), if available.
+    pub fn user_activity(&mut self) -> Option<UserActivity> {
+        self.platform.system.user_activity().or_else(|| {
+            self.platform
+                .windows
+                .as_mut()
+                .and_then(|w| w.user_activity())
+        })
+    }
+
     /// Apply `plan` and return any newly closed apps and blocked-site refusals.
     pub fn apply(&mut self, plan: &Plan) -> ApplyOutcome {
         let diff = self.diff_plan(plan);
@@ -600,8 +610,16 @@ impl Enforcer {
             self.last_lock_error = None;
         }
 
+        let foreground_pids = if !plan.meter_apps.is_empty() && plan.foreground_app_metering {
+            self.platform
+                .windows
+                .as_mut()
+                .and_then(|w| w.foreground_pids())
+        } else {
+            None
+        };
         let (kills, active_app_blocks) = match self.killer.as_mut() {
-            Some(k) => k.enforce_and_meter(&plan.apps, &plan.meter_apps),
+            Some(k) => k.enforce_and_meter(&plan.apps, &plan.meter_apps, foreground_pids.as_ref()),
             None => (vec![], HashSet::new()),
         };
         active_metered_blocks.extend(active_app_blocks);

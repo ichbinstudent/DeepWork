@@ -456,6 +456,12 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(platform::windows::procs::QUERY_SESSION_ACTIVITY)
+    {
+        platform::windows::procs::query_session_activity_command();
+        return;
+    }
+    #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(platform::windows::LOCK_SCREEN) {
         platform::windows::lock_screen_command();
         return;
@@ -800,10 +806,13 @@ fn run_enforcement_loop(
         let mono = steady_seconds();
         let mono_dt = prev_mono.map(|p| (mono - p).max(0.0)).unwrap_or(0.0);
         prev_mono = Some(mono);
-        let plan = daemon
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .tick_clock(wall, mono);
+        let activity = enforcer.user_activity();
+        let (plan, user_active) = {
+            let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+            let active = d.is_user_active(activity);
+            let plan = d.tick_clock(wall, mono, active);
+            (plan, active)
+        };
 
         let outcome = enforcer.apply(&plan);
         let website_blocks = enforcer.drain_blocked_websites();
@@ -822,7 +831,12 @@ fn run_enforcement_loop(
             if !website_blocks.is_empty() {
                 d.record_website_blocks(wall, website_blocks);
             }
-            d.record_metered_usage(wall, mono_dt, outcome.active_metered_blocks);
+            d.record_metered_usage_with_activity(
+                wall,
+                mono_dt,
+                outcome.active_metered_blocks,
+                user_active,
+            );
             d.net = enforcer.net_status();
             d.browser_policies = enforcer.browser_policy_status();
             d.hardcore = enforcer.hardcore_status();
