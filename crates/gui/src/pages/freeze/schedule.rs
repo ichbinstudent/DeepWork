@@ -141,9 +141,9 @@ impl ScheduleSection {
         for (label, ranges) in schedule_presets() {
             let btn = gtk::Button::builder().label(label).build();
             btn.add_css_class("flat");
-            let s = section.clone();
+            let (s, ctx) = (section.clone(), ctx.clone());
             btn.connect_clicked(move |_| {
-                s.apply_preset(&ranges);
+                s.apply_preset(&ctx, label, &ranges);
             });
             preset_row.append(&btn);
         }
@@ -294,11 +294,18 @@ impl ScheduleSection {
         self.state.borrow_mut().set_syncing(false);
     }
 
-    fn apply_preset(&self, ranges: &[[u32; 2]]) {
+    fn apply_preset(&self, ctx: &Ctx, label: &str, ranges: &[[u32; 2]]) {
         self.sched_error.clear();
         let next = self.state.borrow_mut().apply_preset(ranges);
         self.grid.set_ranges(&next);
         self.refresh_draft_ui();
+        let msg = if ranges.is_empty() {
+            "Cleared freeze schedule. Save to apply.".to_string()
+        } else {
+            let subtitle = self.state.borrow().subtitle();
+            format!("Applied {label} preset. {subtitle}")
+        };
+        ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
     }
 
     fn on_grid_changed(&self, ranges: &[[u32; 2]]) {
@@ -317,11 +324,15 @@ impl ScheduleSection {
         self.refresh_draft_ui();
     }
 
-    fn on_reset_clicked(&self) {
+    fn on_reset_clicked(&self, ctx: &Ctx) {
         self.sched_error.clear();
         let (saved_ranges, saved_enabled) = self.state.borrow_mut().reset();
         self.sync_widgets(&saved_ranges, saved_enabled);
         self.refresh_draft_ui();
+        ctx.announce(
+            "Freeze schedule changes reset.",
+            gtk::AccessibleAnnouncementPriority::Medium,
+        );
     }
 
     fn on_save_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
@@ -418,6 +429,10 @@ impl ScheduleSection {
                     .as_ref()
                     .map(|(ranges, enabled)| (ranges.as_slice(), *enabled));
                 self.state.borrow_mut().finish_save(synced_ref);
+                ctx.announce(
+                    "Freeze schedule saved.",
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
             }
             Err(e) => {
                 self.state.borrow_mut().finish_save(None);
@@ -462,8 +477,16 @@ impl ScheduleSection {
                 move |c| c.skip_next_freeze().map(|_| ()),
                 move |res| {
                     btn2.set_sensitive(true);
-                    if let Err(e) = res {
-                        section2.show_cooldown_or_error(&ctx3, &e);
+                    match res {
+                        Ok(()) => {
+                            ctx3.announce(
+                                "Next scheduled freeze skipped.",
+                                gtk::AccessibleAnnouncementPriority::Medium,
+                            );
+                        }
+                        Err(e) => {
+                            section2.show_cooldown_or_error(&ctx3, &e);
+                        }
                     }
                     focus_guard.restore();
                 },
@@ -483,9 +506,9 @@ impl ScheduleSection {
             s.on_switch_toggled(sw.is_active());
         });
 
-        let s = self.clone();
+        let (s, ctx_reset) = (self.clone(), ctx.clone());
         self.reset_btn.connect_clicked(move |_| {
-            s.on_reset_clicked();
+            s.on_reset_clicked(&ctx_reset);
         });
 
         let (s, ctx1) = (self.clone(), ctx.clone());

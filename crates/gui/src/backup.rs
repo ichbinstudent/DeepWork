@@ -96,7 +96,7 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
                             b
                         }
                         Err(e) => {
-                            ctx2.toast(&format!("Couldn't format backup JSON: {e}"));
+                            ctx2.toast_error(&format!("Couldn't format backup JSON: {e}"));
                             return;
                         }
                     };
@@ -107,7 +107,7 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
                         gio::FileCreateFlags::REPLACE_DESTINATION,
                         gio::Cancellable::NONE,
                     ) {
-                        ctx2.toast(&format!("Couldn't save backup: {e}"));
+                        ctx2.toast_error(&format!("Couldn't save backup: {e}"));
                         return;
                     }
                     let name = file
@@ -148,12 +148,12 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
             let bytes = match file.load_contents(gio::Cancellable::NONE) {
                 Ok((bytes, _)) => bytes,
                 Err(e) => {
-                    ctx.toast(&format!("Couldn't read backup file: {e}"));
+                    ctx.toast_error(&format!("Couldn't read backup file: {e}"));
                     return;
                 }
             };
             if bytes.len() > MAX_IPC_FRAME {
-                ctx.toast(&format!(
+                ctx.toast_error(&format!(
                     "Backup file exceeds the {} MiB transfer limit",
                     MAX_IPC_FRAME >> 20
                 ));
@@ -175,9 +175,9 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
                         if std::str::from_utf8(&bytes)
                             .is_ok_and(|s| s.contains("\"format_version\""))
                         {
-                            ctx.toast(&format!("Invalid backup JSON: {json_err}"));
+                            ctx.toast_error(&format!("Invalid backup JSON: {json_err}"));
                         } else {
-                            ctx.toast(&comp_err);
+                            ctx.toast_error(&comp_err);
                         }
                         return;
                     }

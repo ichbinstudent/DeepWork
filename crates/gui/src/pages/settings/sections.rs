@@ -109,10 +109,6 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
                 .clipboard()
                 .set_text(&report);
             ctx.toast("Diagnostics copied to clipboard");
-            ctx.announce(
-                "Diagnostics copied to clipboard.",
-                gtk::AccessibleAnnouncementPriority::Medium,
-            );
         });
         let on_btn = copy_action.clone();
         copy_diag_btn.connect_clicked(move |_| on_btn());

@@ -242,8 +242,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                     return;
                 }
                 let msg = crate::util::log_and_format_export_dialog_error(&e);
-                ctx.toast(&msg);
-                ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                ctx.toast_error(&msg);
                 return;
             }
         };
@@ -258,8 +257,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                         "Couldn't load statistics for export. {}",
                         crate::util::log_and_format_client_error(&e)
                     );
-                    ctx.toast(&msg);
-                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    ctx.toast_error(&msg);
                     return;
                 }
             };
@@ -267,8 +265,7 @@ fn export_stats(ctx: &Rc<Ctx>) {
                 Ok(json) => json,
                 Err(e) => {
                     let msg = crate::util::log_and_format_json_serialize_error(&e);
-                    ctx.toast(&msg);
-                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    ctx.toast_error(&msg);
                     return;
                 }
             };
@@ -286,12 +283,10 @@ fn export_stats(ctx: &Rc<Ctx>) {
                         .unwrap_or_else(|| default_name.clone());
                     let msg = format!("Exported statistics to {name}");
                     ctx.toast(&msg);
-                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                 }
                 Err(e) => {
                     let msg = crate::util::log_and_format_file_save_error(&e);
-                    ctx.toast(&msg);
-                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                    ctx.toast_error(&msg);
                 }
             }
         });
@@ -664,8 +659,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             "Couldn't refresh statistics. {}",
                             crate::util::log_and_format_client_error(&e)
                         );
-                        ctx2.toast(&msg);
-                        ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                        ctx2.toast_error(&msg);
                     }
                 }
             });

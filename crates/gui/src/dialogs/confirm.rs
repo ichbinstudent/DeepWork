@@ -16,7 +16,7 @@ use super::timers::attach_periodic_timer;
 use super::undo_grace::confirm_undo_grace;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
 /// Ask for explicit confirmation before stopping a running block.
@@ -213,6 +213,7 @@ struct CooldownDialogController {
     confirm: gtk::Button,
     extend: gtk::Button,
     keep: gtk::Button,
+    error: FormError,
     confirm_label: String,
     ready_detail: String,
     op: CooldownOp,
@@ -277,6 +278,7 @@ impl CooldownDialogController {
     ) {
         match res {
             Ok(()) => {
+                self.error.clear();
                 self.update_phase(DialogPhase::finish_success);
                 self.dialog.close();
                 (self.on_success)();
@@ -285,6 +287,7 @@ impl CooldownDialogController {
                 code: Some(ErrorCode::Cooldown),
                 ..
             }) => {
+                self.error.clear();
                 self.update_phase(DialogPhase::finish_idle);
                 self.refresh_ui();
                 if let Some(guard) = focus_guard {
@@ -293,11 +296,12 @@ impl CooldownDialogController {
             }
             Err(e) => {
                 self.update_phase(DialogPhase::finish_idle);
-                self.ctx
-                    .toast(&crate::util::log_and_format_client_error(&e));
+                let msg = crate::util::log_and_format_client_error(&e);
                 if close_on_error {
                     self.dialog.close();
+                    self.ctx.toast_error(&msg);
                 } else {
+                    self.error.set(&msg);
                     self.refresh_ui();
                     if let Some(guard) = focus_guard {
                         restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
@@ -320,6 +324,7 @@ impl CooldownDialogController {
         if !self.update_phase(DialogPhase::begin_extend) {
             return;
         }
+        self.error.clear();
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         self.confirm.set_sensitive(false);
@@ -331,6 +336,7 @@ impl CooldownDialogController {
                 ctrl.update_phase(DialogPhase::finish_idle);
                 match res {
                     Ok(()) => {
+                        ctrl.error.clear();
                         ctrl.ctx.record_announcement_state(
                             EXIT_COOLDOWN_ANNOUNCE_KEY,
                             ExitCooldownPhase::Ready.state_key(),
@@ -342,8 +348,8 @@ impl CooldownDialogController {
                         ctrl.refresh_ui();
                     }
                     Err(e) => {
-                        ctrl.ctx
-                            .toast(&crate::util::log_and_format_client_error(&e));
+                        ctrl.error
+                            .set(&crate::util::log_and_format_client_error(&e));
                         ctrl.refresh_ui();
                     }
                 }
@@ -370,6 +376,7 @@ impl CooldownDialogController {
         if !self.update_phase(DialogPhase::begin_confirm) {
             return;
         }
+        self.error.clear();
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         self.extend.set_sensitive(false);
@@ -466,6 +473,9 @@ pub fn confirm_action_with_cooldown(
     extend.add_css_class("pill");
     content.append(&extend);
 
+    let error = FormError::unbound();
+    content.append(error.widget());
+
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(12)
@@ -501,6 +511,7 @@ pub fn confirm_action_with_cooldown(
         confirm,
         extend,
         keep,
+        error,
         confirm_label: spec.confirm_label,
         ready_detail: spec.ready_detail,
         op,

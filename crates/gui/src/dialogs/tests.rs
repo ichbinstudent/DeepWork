@@ -1,6 +1,7 @@
 use deepwork_core::model::{BlockConfig, LockKind, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
 
+use super::apps::format_apps_loaded_announcement;
 use super::confirm::DialogPhase;
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
@@ -217,5 +218,21 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
     assert_eq!(
         start_pomodoro_override(&with_pomo, false, pomo),
         Some(PomodoroOverride::disabled())
+    );
+}
+
+#[test]
+fn format_apps_loaded_announcement_handles_zero_one_and_many() {
+    assert_eq!(
+        format_apps_loaded_announcement(0, "installed"),
+        "No installed apps found"
+    );
+    assert_eq!(
+        format_apps_loaded_announcement(1, "running"),
+        "Loaded 1 running app"
+    );
+    assert_eq!(
+        format_apps_loaded_announcement(12, "installed"),
+        "Loaded 12 installed apps"
     );
 }
