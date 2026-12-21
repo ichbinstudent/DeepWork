@@ -15,6 +15,7 @@ fn refusals_report_machine_readable_codes() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 0,
+            pomodoro: None,
         },
         T,
     );
@@ -24,6 +25,7 @@ fn refusals_report_machine_readable_codes() {
         Request::StartBlock {
             id: id.clone(),
             minutes: 10,
+            pomodoro: None,
         },
         T,
     );
@@ -76,7 +78,8 @@ fn config_version_increments_on_config_and_settings_mutations() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 10
+                minutes: 10,
+                pomodoro: None,
             },
             T
         )
@@ -167,7 +170,8 @@ fn status_omits_configs_only_when_known_version_matches() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -258,6 +262,7 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
             Request::StartBlock {
                 id: strict_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -307,6 +312,7 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
             Request::StartBlock {
                 id: cooldown_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
@@ -344,6 +350,7 @@ fn status_wire_matches_status_across_lock_cooldown_grace_and_count_fields() {
             Request::StartBlock {
                 id: exit_id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )

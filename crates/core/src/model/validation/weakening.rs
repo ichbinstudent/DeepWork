@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::super::block::BlockConfig;
+use super::super::block::{BlockConfig, PomodoroOverride};
 use super::super::custom_list::CustomList;
 use super::super::lock::LockKind;
 use super::super::schedule::schedule_minutes;
@@ -169,6 +169,29 @@ fn check_schedule_and_lock_weakening(
     }
 }
 
+/// Whether replacing `old` Pomodoro settings with `new` adds or lengthens breaks
+/// (including enabling long breaks, lengthening them, or triggering them more often).
+pub fn pomodoro_weakened(old: PomodoroOverride, new: PomodoroOverride) -> bool {
+    if !new.is_enabled() {
+        return false;
+    }
+    if !old.is_enabled() || new.break_every < old.break_every || new.break_length > old.break_length
+    {
+        return true;
+    }
+    if new.has_long_breaks() {
+        if !old.has_long_breaks() {
+            return true;
+        }
+        if new.long_break_length > old.long_break_length
+            || new.long_break_every < old.long_break_every
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_limits_and_protection_weakening(
     old: &BlockConfig,
     new: &BlockConfig,
@@ -187,11 +210,7 @@ fn check_limits_and_protection_weakening(
             reasons.push("increase the daily usage limit");
         }
     }
-    let old_breaks = old.break_every > 0 && old.break_length > 0;
-    let new_breaks = new.break_every > 0 && new.break_length > 0;
-    if new_breaks
-        && (!old_breaks || new.break_every < old.break_every || new.break_length > old.break_length)
-    {
+    if pomodoro_weakened(old.pomodoro_config(), new.pomodoro_config()) {
         reasons.push("add or lengthen breaks");
     }
     if new.protect_until < old.protect_until {

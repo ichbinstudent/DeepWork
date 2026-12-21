@@ -36,7 +36,17 @@ fn update_stats_tracks_stats_dirty() {
     assert!(!d.stats_dirty);
 
     // Active enforcing tick increments focus_seconds and marks stats_dirty.
-    assert!(d.handle(Request::StartBlock { id, minutes: 10 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 10,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
     d.config_dirty = false;
     d.runtime_dirty = false;
     d.stats_dirty = false;
@@ -136,6 +146,7 @@ fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
             Request::StartBlock {
                 id: id1,
                 minutes: 10,
+                pomodoro: None,
             },
             T,
         )
@@ -146,6 +157,7 @@ fn concurrent_block_transitions_emit_distinct_sequence_numbers() {
             Request::StartBlock {
                 id: id2,
                 minutes: 10,
+                pomodoro: None,
             },
             T,
         )

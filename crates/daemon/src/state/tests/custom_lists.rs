@@ -80,6 +80,7 @@ fn custom_list_shared_by_two_blocks_propagates_updates_to_plan() {
             Request::StartBlock {
                 id: b1.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -181,6 +182,7 @@ fn locked_block_prevents_custom_list_delete_and_domain_removal_but_allows_merge(
             Request::StartBlock {
                 id: b1,
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )

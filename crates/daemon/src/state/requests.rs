@@ -149,7 +149,11 @@ impl Daemon {
                 merge_only,
             } => wrap(self.update_custom_list(&id, list, merge_only, now)),
             Request::DeleteCustomList { id } => wrap(self.delete_custom_list(&id, now)),
-            Request::StartBlock { id, minutes } => wrap(self.start(&id, minutes, now)),
+            Request::StartBlock {
+                id,
+                minutes,
+                pomodoro,
+            } => wrap(self.start(&id, minutes, pomodoro, now)),
             Request::ScheduleSession {
                 id,
                 start_ts,

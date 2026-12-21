@@ -197,3 +197,96 @@ fn usage_limit_summary_quota_label_and_badge() {
     );
     assert_eq!(badge(&st).0, "Limit reached");
 }
+
+#[test]
+fn live_line_formats_pomodoro_cycles_long_breaks_and_legacy_fallback() {
+    let now = 1_800_000_000.0;
+
+    // Focus with long breaks configured shows Cycle X/Y and break countdown.
+    let focus_block = BlockStatus {
+        active: true,
+        enforcing: true,
+        window_end: Some(now + 3600.0),
+        pomodoro: Some((false, 900.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::Focus,
+            seconds_until_switch: 900.0,
+            break_total_seconds: 0.0,
+            cycle: 2,
+            cycles_per_long_break: 4,
+        }),
+        ..Default::default()
+    };
+    let focus_line = live_line(&focus_block, now);
+    assert!(
+        focus_line.contains("Cycle 2/4 · break in 15:00"),
+        "unexpected focus line: {focus_line}"
+    );
+
+    // Short break shows Pomodoro break and Cycle X/Y.
+    let short_break = BlockStatus {
+        active: true,
+        on_break: true,
+        pomodoro: Some((true, 240.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::ShortBreak,
+            seconds_until_switch: 240.0,
+            break_total_seconds: 300.0,
+            cycle: 2,
+            cycles_per_long_break: 4,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        live_line(&short_break, now),
+        "Pomodoro break · Cycle 2/4 · back in 04:00"
+    );
+
+    // Long break shows Long break label and Cycle 4/4.
+    let long_break = BlockStatus {
+        active: true,
+        on_break: true,
+        pomodoro: Some((true, 840.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::LongBreak,
+            seconds_until_switch: 840.0,
+            break_total_seconds: 900.0,
+            cycle: 4,
+            cycles_per_long_break: 4,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        live_line(&long_break, now),
+        "Long break · Cycle 4/4 · back in 14:00"
+    );
+
+    // Two-parameter Pomodoro (no long breaks) shows Cycle X without denominator.
+    let no_long = BlockStatus {
+        active: true,
+        on_break: true,
+        pomodoro: Some((true, 180.0)),
+        pomodoro_detail: Some(PomodoroDetail {
+            phase: PomodoroPhase::ShortBreak,
+            seconds_until_switch: 180.0,
+            break_total_seconds: 300.0,
+            cycle: 3,
+            cycles_per_long_break: 0,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        live_line(&no_long, now),
+        "Pomodoro break · Cycle 3 · back in 03:00"
+    );
+
+    // Legacy daemon without pomodoro_detail falls back cleanly.
+    let legacy = BlockStatus {
+        active: true,
+        on_break: true,
+        pomodoro: Some((true, 120.0)),
+        pomodoro_detail: None,
+        ..Default::default()
+    };
+    assert_eq!(live_line(&legacy, now), "Pomodoro break · back in 02:00");
+}

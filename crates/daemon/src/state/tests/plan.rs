@@ -14,7 +14,8 @@ fn start_tick_and_plan() {
         d.handle(
             Request::StartBlock {
                 id: id.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -39,7 +40,15 @@ fn filter_lists_are_enforced() {
     };
     let (mut d, id) = daemon_with(cfg, None);
     assert!(
-        d.handle(Request::StartBlock { id, minutes: 10 }, T).ok,
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 10,
+                pomodoro: None
+            },
+            T
+        )
+        .ok,
         "a list alone is enough to start"
     );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
@@ -69,7 +78,14 @@ fn network_settings() {
         ..Settings::default()
     };
     assert!(d.handle(Request::SetSettings { settings: on }, T).ok);
-    d.handle(Request::StartBlock { id, minutes: 30 }, T);
+    d.handle(
+        Request::StartBlock {
+            id,
+            minutes: 30,
+            pomodoro: None,
+        },
+        T,
+    );
     let plan = d.tick(T + STRICT_UNDO_GRACE + 1.0, 1.0, 1.0);
     assert!(plan.block_doh && plan.https_filter);
     // locked: can't relax
@@ -123,6 +139,7 @@ fn websites_of_locked_blocks_come_first() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         );
@@ -191,7 +208,11 @@ fn websites_of_protected_blocks_keep_their_place() {
     d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.p.lock_order.contains_key("reddit.com"));
 
-    let start = Request::StartBlock { id, minutes: 60 };
+    let start = Request::StartBlock {
+        id,
+        minutes: 60,
+        pomodoro: None,
+    };
     assert!(d.handle(start, T + DAY).ok);
     let plan = d.tick(T + DAY, 1.0, 1.0);
     assert_eq!(plan.priority[0], "reddit.com");
@@ -281,7 +302,17 @@ fn steady_state_tick_reuses_cached_plan() {
         },
         None,
     );
-    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
 
     let first = d.tick(T, 1.0, 1.0);
     let gen_after_first = d.plan_generation;
@@ -321,6 +352,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T + 1.0
         )
@@ -522,6 +554,7 @@ fn plan_rebuilds_on_requests_and_time_transitions() {
                 Request::StartBlock {
                     id: pomo_id,
                     minutes: 60,
+                    pomodoro: None,
                 },
                 T
             )
@@ -563,6 +596,7 @@ fn locked_update_places_new_websites_after_existing_in_priority() {
             Request::StartBlock {
                 id: id.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T
         )
@@ -638,7 +672,8 @@ fn build_plan_attaches_block_metadata_per_domain() {
         d.handle(
             Request::StartBlock {
                 id: id1.clone(),
-                minutes: 30
+                minutes: 30,
+                pomodoro: None,
             },
             T
         )
@@ -659,7 +694,8 @@ fn build_plan_attaches_block_metadata_per_domain() {
         d.handle(
             Request::StartBlock {
                 id: id2,
-                minutes: 90
+                minutes: 90,
+                pomodoro: None,
             },
             T + 1.0
         )
@@ -758,6 +794,7 @@ fn website_allowlist_plan_intersection_and_network_protections() {
                 Request::StartBlock {
                     id: id.clone(),
                     minutes: 60,
+                    pomodoro: None,
                 },
                 T,
             )
@@ -1147,7 +1184,17 @@ fn plan_priority_unlocked_empty_lock_order_is_alphabetical() {
         },
         None,
     );
-    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.p.lock_order.is_empty());
     assert_eq!(
@@ -1202,6 +1249,7 @@ fn plan_priority_mixed_locked_unlocked_and_boundary_lock_order() {
                 Request::StartBlock {
                     id: id.clone(),
                     minutes: 60,
+                    pomodoro: None,
                 },
                 T,
             )
@@ -1251,7 +1299,17 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
         },
         None,
     );
-    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
     let plan = d.tick(T + 1.0, 1.0, 1.0);
     assert!(d.p.lock_order.is_empty());
     assert_eq!(
@@ -1316,6 +1374,7 @@ fn allowed_priority_empty_mixed_and_boundary_lock_order() {
                 Request::StartBlock {
                     id: id.clone(),
                     minutes: 60,
+                    pomodoro: None,
                 },
                 T,
             )
@@ -1413,6 +1472,7 @@ fn website_allowlist_parent_with_denied_subdomain_enforces_deny_precedence() {
                 Request::StartBlock {
                     id: id.clone(),
                     minutes: 60,
+                    pomodoro: None,
                 },
                 T,
             )
@@ -1599,6 +1659,7 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
             Request::StartBlock {
                 id: web_allow_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             start - 250.0,
         )
@@ -1609,6 +1670,7 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
             Request::StartBlock {
                 id: app_allow_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             start - 250.0,
         )
@@ -1619,6 +1681,7 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
             Request::StartBlock {
                 id: hardcore_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             start - 250.0,
         )
@@ -1629,6 +1692,7 @@ fn block_blocks_nothing_handles_empty_allowlists_exceptions_and_cache_fallback()
             Request::StartBlock {
                 id: excepted_id.clone(),
                 minutes: 10,
+                pomodoro: None,
             },
             start - 250.0,
         )
@@ -1670,7 +1734,17 @@ fn steady_state_tick_stays_fast_with_large_website_lists() {
         );
         assert!(r.ok);
         let id: String = serde_json::from_value(r.data).unwrap();
-        assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id,
+                    minutes: 60,
+                    pomodoro: None
+                },
+                T
+            )
+            .ok
+        );
     }
 
     let idle_websites: Vec<String> = (0..2_000)
@@ -1735,7 +1809,17 @@ fn plan_partitions_path_rules_and_path_exceptions_from_network_domains() {
     );
     assert!(r.ok, "create failed: {:?}", r.error);
     let id: String = serde_json::from_value(r.data).unwrap();
-    assert!(d.handle(Request::StartBlock { id, minutes: 60 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
 
@@ -1833,7 +1917,17 @@ fn hardcore_list_is_immune_to_path_exceptions_and_user_paths_stay_in_browser_bud
     );
     assert!(r.ok, "create failed: {:?}", r.error);
     let id: String = serde_json::from_value(r.data).unwrap();
-    assert!(d.handle(Request::StartBlock { id, minutes: 30 }, T).ok);
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 30,
+                pomodoro: None
+            },
+            T
+        )
+        .ok
+    );
 
     let plan = d.tick(T + 1.0, 1.0, 1.0);
 
@@ -1896,6 +1990,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
             Request::StartBlock {
                 id: id1.clone(),
                 minutes: 30,
+                pomodoro: None,
             },
             T,
         )
@@ -1923,6 +2018,7 @@ fn build_plan_attaches_block_id_and_metadata_to_single_and_overlapping_allowlist
             Request::StartBlock {
                 id: id2.clone(),
                 minutes: 60,
+                pomodoro: None,
             },
             T,
         )
