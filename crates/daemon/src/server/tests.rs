@@ -697,6 +697,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     let id1 = id.clone();
     let unlock_thread = std::thread::spawn(move || {
         b1.wait();
+        let t0 = Instant::now();
         let resp = send_req(
             &d1,
             Caller::Uid(1000),
@@ -707,7 +708,9 @@ fn concurrent_reads_stay_fast_during_password_operations() {
                 scope: deepwork_core::protocol::UnlockScope::Session,
             },
         );
+        let elapsed = t0.elapsed();
         assert!(!resp.ok);
+        elapsed
     });
 
     let d2 = daemon.clone();
@@ -715,6 +718,7 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     let b2 = start_barrier.clone();
     let create_thread = std::thread::spawn(move || {
         b2.wait();
+        let t0 = Instant::now();
         let resp = send_req(
             &d2,
             Caller::Uid(1001),
@@ -729,7 +733,9 @@ fn concurrent_reads_stay_fast_during_password_operations() {
                 password: Some("another-pass".into()),
             },
         );
+        let elapsed = t0.elapsed();
         assert!(resp.ok, "{:?}", resp.error);
+        elapsed
     });
 
     let d3 = daemon.clone();
@@ -738,7 +744,11 @@ fn concurrent_reads_stay_fast_during_password_operations() {
     let poll_thread = std::thread::spawn(move || {
         start_barrier.wait();
         let mut status_latencies = Vec::new();
+        let mut worst_in_flight_read = Duration::ZERO;
+        let mut in_flight_cycles = 0usize;
         while !done3.load(Ordering::Acquire) || status_latencies.len() < 20 {
+            let started_in_flight = !done3.load(Ordering::Acquire);
+
             let t0 = Instant::now();
             let resp = send_req(
                 &d3,
@@ -748,27 +758,67 @@ fn concurrent_reads_stay_fast_during_password_operations() {
                     known_config_version: None,
                 },
             );
-            let elapsed = t0.elapsed();
+            let status_elapsed = t0.elapsed();
             assert!(resp.ok);
-            status_latencies.push(elapsed);
+            status_latencies.push(status_elapsed);
 
             assert!(send_req(&d3, Caller::Admin, &l3, &Request::Ping).ok);
+
+            let t_events = Instant::now();
             assert!(send_req(&d3, Caller::Admin, &l3, &Request::Events { since: 0 }).ok);
+            let events_elapsed = t_events.elapsed();
+
+            let t_stats = Instant::now();
             assert!(send_req(&d3, Caller::Admin, &l3, &Request::Stats { days: 7 }).ok);
+            let stats_elapsed = t_stats.elapsed();
+
+            if started_in_flight {
+                worst_in_flight_read = worst_in_flight_read
+                    .max(status_elapsed)
+                    .max(events_elapsed)
+                    .max(stats_elapsed);
+            }
+            if !done3.load(Ordering::Acquire) {
+                in_flight_cycles += 1;
+            }
         }
-        status_latencies
+        (status_latencies, worst_in_flight_read, in_flight_cycles)
     });
 
-    unlock_thread.join().unwrap();
-    create_thread.join().unwrap();
+    let unlock_dur = unlock_thread.join().unwrap();
+    let create_dur = create_thread.join().unwrap();
     done.store(true, Ordering::Release);
-    let mut latencies = poll_thread.join().unwrap();
-    latencies.sort();
-    let p99_idx = ((latencies.len() * 99) / 100).min(latencies.len() - 1);
-    let p99 = latencies[p99_idx];
+    let (mut latencies, worst_in_flight_read, in_flight_cycles) = poll_thread.join().unwrap();
+    let min_pw_dur = unlock_dur.min(create_dur);
+
+    // 1. Structural concurrency: multiple full read cycles must complete while
+    //    password hashing/verification is still in flight.
     assert!(
-        p99 < Duration::from_millis(5),
-        "Status p99 latency {p99:?} exceeded 5 ms across {} samples",
+        in_flight_cycles >= 10,
+        "expected >= 10 read cycles to complete while password ops were in flight, got {in_flight_cycles} \
+         (unlock={unlock_dur:?}, create={create_dur:?})"
+    );
+
+    // 2. Non-blocking guarantee: no in-flight read may stall for a significant
+    //    fraction of a password operation. Comparing against `min_pw_dur / 2`
+    //    self-calibrates across debug/release builds and loaded CI runners while
+    //    still catching any regression that holds the write lock across PBKDF2.
+    let stall_limit = min_pw_dur / 2;
+    assert!(
+        worst_in_flight_read < stall_limit,
+        "in-flight read stalled for {worst_in_flight_read:?} (limit {stall_limit:?}, \
+         unlock={unlock_dur:?}, create={create_dur:?})"
+    );
+
+    // 3. Steady-state speed: median Status latency stays low without being
+    //    tripped by occasional OS scheduler preemptions under parallel `cargo test`.
+    latencies.sort();
+    let median = latencies[latencies.len() / 2];
+    let median_limit = Duration::from_millis(50).min(min_pw_dur / 10);
+    assert!(
+        median < median_limit,
+        "Status median latency {median:?} exceeded {median_limit:?} across {} samples \
+         (unlock={unlock_dur:?}, create={create_dur:?})",
         latencies.len()
     );
 }

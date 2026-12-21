@@ -266,6 +266,24 @@ fn browser_protection_display_formats_states_and_hides_raw_error_jargon() {
     assert!(d.alert);
     assert!(d.warnings.iter().any(|(t, _)| t == "Firefox skipped"));
 
+    // Firefox suppressed conflicting exception notice.
+    let suppressed = BrowserPolicyStatus {
+        browsers: vec![BrowserEntry {
+            name: "Firefox".into(),
+            state: BrowserEnforcementState::Enforcing,
+        }],
+        firefox_exceptions_suppressed: 1,
+        ..Default::default()
+    };
+    let d = browser_protection_display(&suppressed, &caps);
+    assert!(d.summary.contains("stricter blocks"));
+    assert!(!d.alert);
+    assert!(d.warnings.iter().any(|(t, s)| {
+        t == "Stricter Firefox rules active"
+            && s.contains("1 exception was suppressed")
+            && s.contains("allow-parent-minus-child-path")
+    }));
+
     // Write error hides raw OS paths and errno jargon in primary status.
     let errored = BrowserPolicyStatus {
         browsers: vec![BrowserEntry {
@@ -333,6 +351,7 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
             chromium_allowed_truncated: 0,
             firefox_blocked_truncated: 42,
             firefox_allowed_truncated: 0,
+            firefox_exceptions_suppressed: 1,
             error: Some("registry write failed".into()),
         },
         capabilities: caps.clone(),
@@ -348,6 +367,7 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
     assert!(report.contains("Chrome (enforcing)"));
     assert!(report.contains("Firefox (restart_required)"));
     assert!(report.contains("firefox_restart_required=true"));
+    assert!(report.contains("firefox_exceptions_suppressed=1"));
     assert!(report.contains("chromium_blocked=42"));
     assert!(report.contains("Browser policy error: registry write failed"));
 

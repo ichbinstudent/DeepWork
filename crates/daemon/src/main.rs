@@ -461,6 +461,11 @@ fn main() {
         platform::windows::procs::query_session_activity_command();
         return;
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(platform::windows::LOCK_SCREEN) {
+        platform::windows::lock_screen_command();
+        return;
+    }
     run();
 }
 

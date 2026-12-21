@@ -415,23 +415,45 @@ fn freeze_item_omitted_when_unsupported_on_windows() {
         foreground_metering: true,
     };
     let (_, items) = compute(Some(&s), None, 0.0, None);
-    assert!(
-        !items.iter().any(
-            |i| i.label == "Freeze computer…" || i.action == Some(Action::Open(Some("freeze")))
-        )
-    );
+    assert!(!items.iter().any(|i| {
+        i.label == "Freeze computer"
+            || i.label == "Freeze computer…"
+            || i.action == Some(Action::Open(Some("freeze")))
+            || matches!(i.action, Some(Action::Freeze(_) | Action::SkipNextFreeze))
+    }));
 }
 
 #[test]
 fn freeze_item_included_when_supported_or_legacy_daemon() {
+    let expected_children = [
+        ("15 minutes…", Action::Freeze(15)),
+        ("30 minutes…", Action::Freeze(30)),
+        ("1 hour…", Action::Freeze(60)),
+        ("2 hours…", Action::Freeze(120)),
+        ("4 hours…", Action::Freeze(240)),
+        ("Other duration…", Action::Open(Some("freeze"))),
+    ];
+
     // Explicit Linux capabilities with freeze supported.
     let mut linux = status(vec![block(false, false)]);
     linux.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
     let (_, items) = compute(Some(&linux), None, 0.0, Some(true));
-    assert!(
-        items.iter().any(
-            |i| i.label == "Freeze computer…" && i.action == Some(Action::Open(Some("freeze")))
-        )
+    let sub = items
+        .iter()
+        .find(|i| i.label == "Freeze computer")
+        .expect("freeze submenu on Linux");
+    assert_eq!(sub.action, None);
+    let actual: Vec<(&str, Option<Action>)> = sub
+        .children
+        .iter()
+        .map(|c| (c.label.as_str(), c.action.clone()))
+        .collect();
+    assert_eq!(
+        actual,
+        expected_children
+            .iter()
+            .map(|(l, a)| (*l, Some(a.clone())))
+            .collect::<Vec<_>>()
     );
 
     // Legacy daemon leaves capabilities.os empty (even with freeze == false).
@@ -440,11 +462,11 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     assert!(legacy.capabilities.os.is_empty());
     assert!(!legacy.capabilities.freeze);
     let (_, items) = compute(Some(&legacy), None, 0.0, Some(true));
-    assert!(
-        items.iter().any(
-            |i| i.label == "Freeze computer…" && i.action == Some(Action::Open(Some("freeze")))
-        )
-    );
+    let sub = items
+        .iter()
+        .find(|i| i.label == "Freeze computer")
+        .expect("freeze submenu on legacy daemon");
+    assert_eq!(sub.children.len(), expected_children.len());
 }
 
 #[test]
@@ -601,5 +623,244 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
             || i.label
                 .chars()
                 .all(|c| (c as u32) < 0x2000 || "—…".contains(c))
+    }));
+}
+
+fn assert_clean_separators(items: &[Item]) {
+    assert!(
+        !items.first().is_some_and(|i| i.separator),
+        "leading separator in {items:?}"
+    );
+    assert!(
+        !items.last().is_some_and(|i| i.separator),
+        "trailing separator in {items:?}"
+    );
+    assert!(
+        !items.windows(2).any(|w| w[0].separator && w[1].separator),
+        "consecutive separators in {items:?}"
+    );
+    for item in items {
+        if !item.children.is_empty() {
+            assert_clean_separators(&item.children);
+        }
+    }
+}
+
+fn assert_ascii_safe_labels(items: &[Item]) {
+    for item in items {
+        assert!(
+            item.label.is_ascii()
+                || item
+                    .label
+                    .chars()
+                    .all(|c| (c as u32) < 0x2000 || "—…".contains(c)),
+            "non-ASCII-safe label: {}",
+            item.label
+        );
+        assert_ascii_safe_labels(&item.children);
+    }
+}
+
+#[test]
+fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
+    let now = 1_700_000_000.0;
+
+    // Scheduled freeze active (not yet skipped): shows separator + skip action.
+    let mut s = status(vec![block(false, false)]);
+    s.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
+    s.settings.freeze_schedule_enabled = true;
+    s.settings.freeze_schedule = vec![[1380, 1440]];
+    s.freeze_skip_until = 0.0;
+    let (_, items) = compute(Some(&s), None, now, Some(true));
+    assert_clean_separators(&items);
+    assert_ascii_safe_labels(&items);
+    let sub = items
+        .iter()
+        .find(|i| i.label == "Freeze computer")
+        .expect("freeze submenu");
+    assert!(sub.children[6].separator);
+    assert_eq!(sub.children[7].label, "Skip next scheduled freeze");
+    assert_eq!(sub.children[7].action, Some(Action::SkipNextFreeze));
+
+    // Scheduled freeze already skipped: shows disabled info item instead of action.
+    s.freeze_skip_until = now + 3600.0;
+    let (_, items) = compute(Some(&s), None, now, Some(true));
+    assert_clean_separators(&items);
+    assert_ascii_safe_labels(&items);
+    let sub = items
+        .iter()
+        .find(|i| i.label == "Freeze computer")
+        .expect("freeze submenu");
+    assert!(sub.children[6].separator);
+    assert!(!sub.children[7].enabled);
+    assert_eq!(sub.children[7].action, None);
+    assert!(
+        sub.children[7]
+            .label
+            .starts_with("Next freeze skipped until ")
+    );
+    assert!(
+        !sub.children
+            .iter()
+            .any(|c| c.action == Some(Action::SkipNextFreeze))
+    );
+
+    // Freeze schedule disabled: no skip item or extra separator.
+    s.settings.freeze_schedule_enabled = false;
+    s.freeze_skip_until = 0.0;
+    let (_, items) = compute(Some(&s), None, now, Some(true));
+    let sub = items
+        .iter()
+        .find(|i| i.label == "Freeze computer")
+        .expect("freeze submenu");
+    assert_eq!(sub.children.len(), 6);
+
+    // Already frozen: Freeze computer submenu is hidden altogether.
+    s.settings.freeze_schedule_enabled = true;
+    s.frozen_until = now + 900.0;
+    let (_, items) = compute(Some(&s), None, now, Some(true));
+    assert_clean_separators(&items);
+    assert!(!items.iter().any(|i| i.label == "Freeze computer"));
+}
+
+#[test]
+fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
+    let now = 1_700_000_000.0;
+
+    let make_scheduled = |id: &str, name: &str, active: bool, locked: bool| {
+        let mut b = block(active, locked);
+        b.id = id.into();
+        b.config.name = name.into();
+        b.config.lock = if locked {
+            LockKind::Random
+        } else {
+            LockKind::None
+        };
+        b.config.schedule_enabled = true;
+        b.config.schedule = vec![[540, 1020]];
+        b
+    };
+
+    let idle_unlocked = make_scheduled("iu", "IdleUnlocked", false, false);
+    let idle_locked = make_scheduled("il", "IdleLocked", false, true);
+    let mut idle_paused = make_scheduled("ip", "IdlePaused", false, false);
+    idle_paused.schedule_paused_until = now + 7200.0;
+
+    let active_unlocked = make_scheduled("au", "ActiveUnlocked", true, false);
+    let active_locked = make_scheduled("al", "ActiveLocked", true, true);
+    let mut active_paused = make_scheduled("ap", "ActivePaused", true, false);
+    active_paused.schedule_paused_until = now + 7200.0;
+
+    let mut idle_disabled = make_scheduled("id", "IdleDisabled", false, false);
+    idle_disabled.config.schedule_enabled = false;
+
+    let (_, items) = compute(
+        Some(&status(vec![
+            idle_unlocked,
+            idle_locked,
+            idle_paused,
+            active_unlocked,
+            active_locked,
+            active_paused,
+            idle_disabled,
+        ])),
+        None,
+        now,
+        Some(true),
+    );
+    assert_clean_separators(&items);
+    assert_ascii_safe_labels(&items);
+
+    let start_menu = items.iter().find(|i| i.label == "Start a block").unwrap();
+
+    // Idle unlocked: no ellipsis on skip, ellipsis on pause.
+    let iu = start_menu
+        .children
+        .iter()
+        .find(|i| i.label == "IdleUnlocked")
+        .unwrap();
+    assert!(iu.children.iter().any(|c| {
+        c.label == "Skip next scheduled window"
+            && c.action == Some(Action::SkipNextSchedule("iu".into()))
+    }));
+    assert!(iu.children.iter().any(|c| {
+        c.label == "Pause schedule…" && c.action == Some(Action::PauseSchedule("iu".into()))
+    }));
+
+    // Idle locked: ellipsis on skip and pause.
+    let il = start_menu
+        .children
+        .iter()
+        .find(|i| i.label.starts_with("IdleLocked"))
+        .unwrap();
+    assert!(il.children.iter().any(|c| {
+        c.label == "Skip next scheduled window…"
+            && c.action == Some(Action::SkipNextSchedule("il".into()))
+    }));
+    assert!(il.children.iter().any(|c| {
+        c.label == "Pause schedule…" && c.action == Some(Action::PauseSchedule("il".into()))
+    }));
+
+    // Idle paused: info item + Resume schedule, no skip/pause.
+    let ip = start_menu
+        .children
+        .iter()
+        .find(|i| i.label == "IdlePaused")
+        .unwrap();
+    assert!(ip.children.iter().any(|c| {
+        !c.enabled && c.action.is_none() && c.label.starts_with("Schedule paused until ")
+    }));
+    assert!(ip.children.iter().any(|c| {
+        c.label == "Resume schedule" && c.action == Some(Action::ResumeSchedule("ip".into()))
+    }));
+    assert!(!ip.children.iter().any(|c| matches!(
+        c.action,
+        Some(Action::SkipNextSchedule(_) | Action::PauseSchedule(_))
+    )));
+
+    // Idle with disabled schedule: no schedule controls.
+    let id = start_menu
+        .children
+        .iter()
+        .find(|i| i.label == "IdleDisabled")
+        .unwrap();
+    assert!(!id.children.iter().any(|c| matches!(
+        c.action,
+        Some(Action::SkipNextSchedule(_) | Action::PauseSchedule(_) | Action::ResumeSchedule(_))
+    )));
+
+    // Active unlocked: ellipsis on skip (cooldown) and pause.
+    let au = items
+        .iter()
+        .find(|i| i.label.starts_with("ActiveUnlocked —"))
+        .unwrap();
+    assert!(au.children.iter().any(|c| {
+        c.label == "Skip next scheduled window…"
+            && c.action == Some(Action::SkipNextSchedule("au".into()))
+    }));
+    assert!(au.children.iter().any(|c| {
+        c.label == "Pause schedule…" && c.action == Some(Action::PauseSchedule("au".into()))
+    }));
+
+    // Active locked: ellipsis on skip (unlock) and pause.
+    let al = items
+        .iter()
+        .find(|i| i.label.starts_with("ActiveLocked —"))
+        .unwrap();
+    assert!(al.children.iter().any(|c| {
+        c.label == "Skip next scheduled window…"
+            && c.action == Some(Action::SkipNextSchedule("al".into()))
+    }));
+
+    // Active paused: info item + Resume schedule.
+    let ap = items
+        .iter()
+        .find(|i| i.label.starts_with("ActivePaused —"))
+        .unwrap();
+    assert!(ap.children.iter().any(|c| {
+        !c.enabled && c.action.is_none() && c.label.starts_with("Schedule paused until ")
+    }));
+    assert!(ap.children.iter().any(|c| {
+        c.label == "Resume schedule" && c.action == Some(Action::ResumeSchedule("ap".into()))
     }));
 }
