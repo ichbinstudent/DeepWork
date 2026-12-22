@@ -1536,3 +1536,423 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
     assert!(d3.challenge_requests.is_empty());
     assert!(d3.announced_cooldowns.is_empty());
 }
+
+#[test]
+fn import_password_preserve_on_merge_and_downgrade_on_replace_and_expired_protect_until() {
+    let (password, _) = test_password();
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Vault".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Password,
+            ..Default::default()
+        },
+        Some(&password),
+    );
+    let original_hash = d.p.blocks[0].password_hash.clone();
+    assert!(!original_hash.is_empty());
+
+    // 1. Merge matching by case-insensitive name keeps existing password hash without warning.
+    let merge_keep_pw = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: None,
+            config: BlockConfig {
+                name: "vault".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::Password,
+                ..Default::default()
+            },
+            had_password: true,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: merge_keep_pw,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 1.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    assert_eq!(report.blocks_updated, 1);
+    assert!(report.warnings.is_empty());
+    assert_eq!(d.p.blocks[0].id, id);
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::Password);
+    assert_eq!(d.p.blocks[0].password_hash, original_hash);
+    assert_eq!(d.p.blocks[0].config.websites, vec!["reddit.com", "x.com"]);
+
+    // 2. Merge changing lock away from Password clears password_hash and stale guesses,
+    // and expired protect_until is normalized to 0.0.
+    d.p.guesses.insert(id.clone(), (3, T + 60.0));
+    let merge_leave_pw = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(id.clone()),
+            config: BlockConfig {
+                name: "Vault".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::Strict,
+                protect_until: T - 10.0,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: merge_leave_pw,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 2.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::Strict);
+    assert_eq!(d.p.blocks[0].config.protect_until, 0.0);
+    assert!(d.p.blocks[0].password_hash.is_empty());
+    assert!(!d.p.guesses.contains_key(&id));
+
+    // 3. Replace with a Password block downgrades to None, clears protect_until, and warns.
+    let replace_pw = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(id),
+            config: BlockConfig {
+                name: "Vault".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Password,
+                protect_until: T + DAY,
+                ..Default::default()
+            },
+            had_password: true,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: replace_pw,
+            mode: ImportMode::Replace,
+            import_stats: false,
+        },
+        T + 3.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    assert_eq!(report.blocks_added, 1);
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("Vault"));
+    assert_eq!(d.p.blocks[0].config.lock, LockKind::None);
+    assert_eq!(d.p.blocks[0].config.protect_until, 0.0);
+    assert!(d.p.blocks[0].password_hash.is_empty());
+}
+
+#[test]
+fn import_updates_protect_boot_id_and_pomodoro_cycle_start_parity() {
+    // 1. Merge: protect_boot_id refreshes only when protect_until changes to a future timestamp.
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-new".into(),
+        Capabilities::all("test"),
+    );
+    let prot_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Protected".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Restart,
+                    protect_until: T + DAY,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    d.p.blocks[0].rt.protect_boot_id = "boot-old".into();
+
+    let same_protect = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(prot_id.clone()),
+            config: BlockConfig {
+                name: "Protected".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::Restart,
+                protect_until: T + DAY,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: same_protect,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 5.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].rt.protect_boot_id, "boot-old");
+
+    let extended_protect = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(prot_id),
+            config: BlockConfig {
+                name: "Protected".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::Restart,
+                protect_until: T + 2.0 * DAY,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: extended_protect,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 10.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.p.blocks[0].rt.protect_boot_id, "boot-new");
+
+    // 2. Merge: Pomodoro cycle_start is preserved when config is unchanged and reset when changed.
+    let (mut dp, pomo_id) = daemon_with(
+        BlockConfig {
+            name: "Focus".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            break_every: 25,
+            break_length: 5,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        dp.handle(
+            Request::StartBlock {
+                id: pomo_id.clone(),
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let initial_cycle_start = dp.p.blocks[0].rt.cycle_start;
+    assert_eq!(initial_cycle_start, T);
+
+    let same_pomo = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(pomo_id.clone()),
+            config: BlockConfig {
+                name: "Focus".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::None,
+                break_every: 25,
+                break_length: 5,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: dp.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = dp.handle(
+        Request::ImportConfig {
+            bundle: same_pomo,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 120.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(dp.p.blocks[0].rt.cycle_start, initial_cycle_start);
+
+    let changed_pomo = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(pomo_id),
+            config: BlockConfig {
+                name: "Focus".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                lock: LockKind::None,
+                break_every: 30,
+                break_length: 5,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: dp.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = dp.handle(
+        Request::ImportConfig {
+            bundle: changed_pomo,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 180.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(dp.p.blocks[0].rt.cycle_start, T + 180.0);
+
+    // 3. Replace sets protect_boot_id for newly added protected blocks.
+    let mut dr = Daemon::new(
+        Persisted::default(),
+        "boot-replace".into(),
+        Capabilities::all("test"),
+    );
+    let r = dr.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                blocks: vec![ExportBlock {
+                    id: None,
+                    config: BlockConfig {
+                        name: "Replaced".into(),
+                        websites: vec!["reddit.com".into()],
+                        lock: LockKind::Restart,
+                        protect_until: T + DAY,
+                        ..Default::default()
+                    },
+                    had_password: false,
+                }],
+                ..Default::default()
+            },
+            mode: ImportMode::Replace,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(dr.p.blocks[0].rt.protect_boot_id, "boot-replace");
+}
+
+#[test]
+fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_commitment_weakening()
+ {
+    // 1. Newly staged active unlocked block updated again in the same Merge bundle skips cooldown.
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let dup_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![
+            ExportBlock {
+                id: None,
+                config: BlockConfig {
+                    name: "Fresh".into(),
+                    websites: vec!["a.com".into(), "b.com".into()],
+                    lock: LockKind::None,
+                    schedule_enabled: true,
+                    schedule: vec![[0, WEEK_MINUTES]],
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+            ExportBlock {
+                id: None,
+                config: BlockConfig {
+                    name: "fresh".into(),
+                    websites: vec!["a.com".into()],
+                    lock: LockKind::None,
+                    schedule_enabled: true,
+                    schedule: vec![[0, WEEK_MINUTES]],
+                    ..Default::default()
+                },
+                had_password: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: dup_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let report: ImportReport = serde_json::from_value(r.data).unwrap();
+    assert_eq!(report.blocks_added, 1);
+    assert_eq!(report.blocks_updated, 1);
+    assert_eq!(d.p.blocks.len(), 1);
+    assert_eq!(d.p.blocks[0].config.websites, vec!["a.com"]);
+
+    // 2. Commitment-locked block refuses weakening during Merge import.
+    let now_mow = deepwork_core::model::minute_of_week(T) as u32;
+    let start_mow = (now_mow + 5) % WEEK_MINUTES;
+    let end_mow = (start_mow + 60) % WEEK_MINUTES;
+    let committed_schedule = if start_mow < end_mow {
+        vec![[start_mow, end_mow]]
+    } else {
+        vec![[start_mow, WEEK_MINUTES], [0, end_mow]]
+    };
+    let (mut dc, cid) = daemon_with(
+        BlockConfig {
+            name: "Committed".into(),
+            websites: vec!["reddit.com".into(), "x.com".into()],
+            lock: LockKind::Strict,
+            schedule_enabled: true,
+            schedule: committed_schedule.clone(),
+            ..Default::default()
+        },
+        None,
+    );
+    let weak_committed = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(cid),
+            config: BlockConfig {
+                name: "Committed".into(),
+                websites: vec!["reddit.com".into()],
+                lock: LockKind::Strict,
+                schedule_enabled: true,
+                schedule: committed_schedule,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: dc.p.settings.clone(),
+        ..Default::default()
+    };
+    let r = dc.handle(
+        Request::ImportConfig {
+            bundle: weak_committed,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::Locked));
+    assert!(
+        r.error.as_deref().unwrap_or("").contains("committed"),
+        "{:?}",
+        r.error
+    );
+}

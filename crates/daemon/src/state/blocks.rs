@@ -22,6 +22,67 @@ use super::{
 /// weakening or skipping the freeze schedule requires an exit cooldown.
 const MIN_FREEZE_GUARD_MINUTES: u32 = 15;
 
+pub(super) struct BlockConfigTransition {
+    pub(super) runtime_changed: bool,
+    pub(super) challenge_invalidated: bool,
+    pub(super) left_random_lock: bool,
+    pub(super) left_cooldown_lock: bool,
+}
+
+pub(super) fn apply_block_config_transition(
+    b: &mut Block,
+    new: BlockConfig,
+    boot: String,
+    now: f64,
+) -> BlockConfigTransition {
+    if new.lock != LockKind::Password {
+        b.password_hash.clear();
+    }
+    let mut runtime_changed = false;
+    if new.lock != LockKind::None && !b.rt.exit_cooldowns.is_empty() {
+        b.rt.exit_cooldowns.clear();
+        runtime_changed = true;
+    }
+    if new.lock != LockKind::Cooldown && b.rt.cooldown_unlock_at != 0.0 {
+        b.rt.cooldown_unlock_at = 0.0;
+        runtime_changed = true;
+    }
+    // (Re)starting or extending a protection ties a restart lock to this boot.
+    if new.protect_until > now && new.protect_until != b.config.protect_until {
+        b.rt.protect_boot_id = boot;
+        runtime_changed = true;
+    }
+    // Breaks keep the rhythm they had, even if the window now starts
+    // earlier. A new rhythm starts now, with focus: picked up halfway, it
+    // could land straight in a break.
+    if let Some((start, _)) = b.window(now) {
+        let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
+            || b.config.pomodoro_config() == new.pomodoro_config();
+        let next_cycle_start = if !same {
+            now
+        } else if (start..=now).contains(&b.rt.cycle_start) {
+            b.rt.cycle_start
+        } else {
+            start
+        };
+        if b.rt.cycle_start != next_cycle_start {
+            b.rt.cycle_start = next_cycle_start;
+            runtime_changed = true;
+        }
+    }
+    let challenge_invalidated =
+        new.lock != LockKind::Random || new.random_length != b.config.random_length;
+    let left_random_lock = new.lock != LockKind::Random;
+    let left_cooldown_lock = new.lock != LockKind::Cooldown;
+    b.config = Arc::new(new);
+    BlockConfigTransition {
+        runtime_changed,
+        challenge_invalidated,
+        left_random_lock,
+        left_cooldown_lock,
+    }
+}
+
 pub(super) fn check_protection(cfg: &BlockConfig, now: f64) -> R<()> {
     if cfg.protect_until > now && cfg.lock == LockKind::None {
         return Err("Choose a lock type to protect the settings until a date".into());
@@ -446,65 +507,26 @@ impl Daemon {
         boot: String,
         now: f64,
     ) -> R<()> {
-        let b = self.block_mut(id)?;
-        let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
-        if let Some(hash) = password_hash {
-            b.password_hash = hash;
-        }
-        if new.lock != LockKind::Password {
-            b.password_hash.clear();
-        }
-        let mut runtime_changed = false;
-        if new.lock != LockKind::None && !b.rt.exit_cooldowns.is_empty() {
-            b.rt.exit_cooldowns.clear();
-            runtime_changed = true;
-        }
-        if new.lock != LockKind::Cooldown && b.rt.cooldown_unlock_at != 0.0 {
-            b.rt.cooldown_unlock_at = 0.0;
-            runtime_changed = true;
-        }
-        // (Re)starting or extending a protection ties a restart lock to this boot.
-        if new.protect_until > now && new.protect_until != b.config.protect_until {
-            b.rt.protect_boot_id = boot;
-            runtime_changed = true;
-        }
-        // Breaks keep the rhythm they had, even if the window now starts
-        // earlier. A new rhythm starts now, with focus: picked up halfway, it
-        // could land straight in a break.
-        if let Some((start, _)) = b.window(now) {
-            let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
-                || b.config.pomodoro_config() == new.pomodoro_config();
-            let next_cycle_start = if !same {
-                now
-            } else if (start..=now).contains(&b.rt.cycle_start) {
-                b.rt.cycle_start
-            } else {
-                start
-            };
-            if b.rt.cycle_start != next_cycle_start {
-                b.rt.cycle_start = next_cycle_start;
-                runtime_changed = true;
-            }
-        }
         let counts = (
             new.effective_websites_with(&self.p.custom_lists).len(),
             new.effective_apps().len(),
         );
         let compiled = CompiledSchedule::new(&new.schedule);
+        let clear_guesses = password_hash.is_some() || new.lock != LockKind::Password;
         let b = self.block_mut(id)?;
-        let challenge_invalidated =
-            new.lock != LockKind::Random || new.random_length != b.config.random_length;
-        let left_random_lock = new.lock != LockKind::Random;
-        let left_cooldown_lock = new.lock != LockKind::Cooldown;
-        b.config = Arc::new(new);
-        if challenge_invalidated {
+        if let Some(hash) = password_hash {
+            b.password_hash = hash;
+        }
+        let transition = apply_block_config_transition(b, new, boot, now);
+        let mut runtime_changed = transition.runtime_changed;
+        if transition.challenge_invalidated {
             self.challenges.remove(id);
         }
-        if left_random_lock {
+        if transition.left_random_lock {
             self.random_backoff.remove(id);
             self.challenge_requests.remove(id);
         }
-        if left_cooldown_lock {
+        if transition.left_cooldown_lock {
             self.announced_cooldowns.remove(id);
         }
         if clear_guesses && self.p.guesses.remove(id).is_some() {
