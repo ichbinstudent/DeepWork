@@ -917,6 +917,103 @@ fn editor_schedule_labels_and_inline_validation_error() {
 }
 
 #[test]
+fn editor_schedule_spinbutton_a11y_and_pause_label() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-sched", "Focus Block", false, false);
+        block.config.schedule_enabled = true;
+        block.config.schedule = vec![[540, 1020]];
+        let (_app, store, ctx) = build_test_ctx(vec![block.clone()]);
+        crate::editor::open(&ctx, Some(&block));
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+
+        let mut range_builder = None;
+        walk_widgets(page.upcast_ref(), &mut |w| {
+            if range_builder.is_none() && w.has_css_class("schedule-range-builder") {
+                range_builder = Some(w.clone());
+            }
+        });
+        let range_builder = range_builder.expect("schedule-range-builder box");
+        let pause_btn =
+            find_button_with_label(page.upcast_ref(), "Pause schedule").expect("pause button");
+
+        // Unpaused state: visible "Pause schedule" and accessible "Pause schedule for Focus Block".
+        assert_eq!(pause_btn.label().as_deref(), Some("Pause schedule"));
+        crate::util::tests::assert_accessible_label(&pause_btn, "Pause schedule for Focus Block");
+
+        // Transition block to paused -> visible "Change…" and accessible "Change pause for Focus Block".
+        let mut paused_block = block.clone();
+        paused_block.schedule_paused_until = deepwork_core::now() + 3600.0;
+        store.set_status(Ok(make_status(2, vec![paused_block])), false);
+        assert_eq!(pause_btn.label().as_deref(), Some("Change…"));
+        crate::util::tests::assert_accessible_label(&pause_btn, "Change pause for Focus Block");
+
+        // Transition back to unpaused -> accessible label syncs back.
+        store.set_status(Ok(make_status(3, vec![block])), false);
+        assert_eq!(pause_btn.label().as_deref(), Some("Pause schedule"));
+        crate::util::tests::assert_accessible_label(&pause_btn, "Pause schedule for Focus Block");
+
+        // Verify SpinButton ValueText, DescribedBy format hint, and focus-out invalid text handling.
+        let mut spins = Vec::new();
+        let mut format_hint = None;
+        let mut form_error_box = None;
+        walk_widgets(&range_builder, &mut |w| {
+            if let Some(spin) = w.downcast_ref::<gtk::SpinButton>() {
+                spins.push(spin.clone());
+            }
+            if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                && lbl.label().contains("24-hour HH:MM")
+            {
+                format_hint = Some(lbl.clone());
+            }
+            if form_error_box.is_none() && w.has_css_class("form-error") {
+                form_error_box = Some(w.clone());
+            }
+        });
+        assert_eq!(spins.len(), 2);
+        let start_spin = &spins[0];
+        let end_spin = &spins[1];
+        let format_hint = format_hint.expect("visible 24-hour HH:MM format hint label");
+        assert!(format_hint.get_visible());
+
+        crate::util::tests::assert_accessible_value_text(start_spin, "09:00");
+        crate::util::tests::assert_accessible_value_text(end_spin, "17:00");
+        for spin in [start_spin, end_spin] {
+            let accessible = spin
+                .upcast_ref::<gtk::Widget>()
+                .upcast_ref::<gtk::Accessible>();
+            assert!(gtk::test_accessible_has_relation(
+                accessible,
+                gtk::AccessibleRelation::DescribedBy
+            ));
+        }
+
+        let err_box = form_error_box.expect("inline schedule FormError");
+        let add_range_btn =
+            find_button_with_label(&range_builder, "Add range").expect("Add range button");
+
+        // Invalid text + focus-out update() + Add range -> preserves text and reports error.
+        start_spin.set_text("9am");
+        start_spin.update();
+        assert_eq!(start_spin.text().as_str(), "9am");
+        add_range_btn.emit_clicked();
+        assert!(err_box.get_visible());
+        assert!(start_spin.has_css_class("error"));
+        assert_eq!(start_spin.text().as_str(), "9am");
+        let start_a11y = start_spin
+            .upcast_ref::<gtk::Widget>()
+            .upcast_ref::<gtk::Accessible>();
+        assert!(gtk::test_accessible_has_state(
+            start_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(gtk::test_accessible_has_relation(
+            start_a11y,
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+    });
+}
+
+#[test]
 fn editor_password_error_order_and_hardcore_save_confirmation() {
     run_on_gtk_thread(|| {
         let (_app, _store, ctx) = build_test_ctx(vec![]);

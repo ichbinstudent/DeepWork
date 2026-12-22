@@ -139,6 +139,10 @@ fn consolidated_a11y_wrappers_apply_roles_properties_relations_and_states() {
         assert_eq!(ring.accessible_role(), gtk::AccessibleRole::ProgressBar);
         set_progress_range(&ring, 0.0, 100.0);
         set_progress_value(&ring, "Focus progress", 50.0, "25m remaining");
+        crate::util::tests::assert_accessible_value_text(&ring, "25m remaining");
+
+        set_value_text(&ring, "10m remaining");
+        crate::util::tests::assert_accessible_value_text(&ring, "10m remaining");
 
         let decorative = gtk::Label::new(Some("25:00"));
         hide_from_screen_reader(&decorative);

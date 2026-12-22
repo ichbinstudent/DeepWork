@@ -78,6 +78,11 @@ pub fn set_description(widget: &impl IsA<gtk::Accessible>, description: &str) {
     widget.update_property(&[Property::Description(description)]);
 }
 
+/// Set `AccessibleProperty::ValueText` on an accessible widget.
+pub fn set_value_text(widget: &impl IsA<gtk::Accessible>, value_text: &str) {
+    widget.update_property(&[Property::ValueText(value_text)]);
+}
+
 /// Link `widget` to one or more labelling widgets via
 /// `AccessibleRelation::LabelledBy`.
 pub fn set_labelled_by(widget: &impl IsA<gtk::Accessible>, labels: &[&gtk::Accessible]) {

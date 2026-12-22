@@ -1,5 +1,6 @@
 //! Schedule grid and time-range controls for the block editor.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -62,40 +63,170 @@ pub(super) fn parse_hm(text: &str, allow_24: bool) -> Result<u32, &'static str> 
     Ok(hours * 60 + mins)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimeSpinState {
+    raw_text: String,
+    invalid_text: bool,
+    formatting: bool,
+}
+
+impl TimeSpinState {
+    fn new(initial: u32) -> Self {
+        Self {
+            raw_text: format_hm(initial),
+            invalid_text: false,
+            formatting: false,
+        }
+    }
+
+    fn on_user_changed(&mut self, text: &str, allow_24: bool) -> bool {
+        if self.formatting {
+            return false;
+        }
+        self.raw_text = text.to_string();
+        self.invalid_text = parse_hm(text, allow_24).is_err();
+        true
+    }
+
+    fn commit_value(&mut self, mins: u32) -> String {
+        let formatted = format_hm(mins);
+        self.raw_text = formatted.clone();
+        self.invalid_text = false;
+        formatted
+    }
+
+    fn clear_invalid(&mut self) {
+        self.invalid_text = false;
+    }
+}
+
+#[derive(Clone)]
+struct TimeSpin {
+    spin: gtk::SpinButton,
+    state: Rc<RefCell<TimeSpinState>>,
+    allow_24: bool,
+}
+
+impl TimeSpin {
+    fn widget(&self) -> &gtk::SpinButton {
+        &self.spin
+    }
+
+    fn raw_text(&self) -> String {
+        self.state.borrow().raw_text.clone()
+    }
+
+    fn parse(&self) -> Result<u32, &'static str> {
+        parse_hm(&self.raw_text(), self.allow_24)
+    }
+
+    fn commit_value(&self, mins: u32) {
+        let formatted = self.state.borrow_mut().commit_value(mins);
+        self.spin.set_value(mins as f64);
+        set_spin_text_programmatic(&self.spin, &self.state, &formatted);
+        a11y::set_value_text(&self.spin, &formatted);
+    }
+}
+
+fn set_spin_text_programmatic(
+    spin: &gtk::SpinButton,
+    state: &Rc<RefCell<TimeSpinState>>,
+    formatted: &str,
+) {
+    if spin.text().as_str() != formatted {
+        state.borrow_mut().formatting = true;
+        spin.set_text(formatted);
+        state.borrow_mut().formatting = false;
+    }
+}
+
 fn make_time_spin(
     initial: u32,
     min: u32,
     max: u32,
     allow_24: bool,
     schedule_error: &FormError,
-) -> gtk::SpinButton {
+) -> TimeSpin {
     let adj = gtk::Adjustment::new(initial as f64, min as f64, max as f64, 5.0, 30.0, 0.0);
     let spin = gtk::SpinButton::builder()
         .adjustment(&adj)
         .climb_rate(1.0)
         .digits(0)
         .numeric(false)
+        .update_policy(gtk::SpinButtonUpdatePolicy::IfValid)
         .width_chars(5)
         .build();
-    spin.connect_output(|s| {
-        let mins = s.value().round().clamp(0.0, 1440.0) as u32;
-        let formatted = format_hm(mins);
-        if s.text().as_str() != formatted {
-            s.set_text(&formatted);
-        }
-        glib::Propagation::Stop
-    });
+    let state = Rc::new(RefCell::new(TimeSpinState::new(initial)));
+    {
+        let state = state.clone();
+        spin.connect_output(move |s| {
+            if state.borrow().invalid_text {
+                return glib::Propagation::Stop;
+            }
+            let mins = s.value().round().clamp(0.0, 1440.0) as u32;
+            let formatted = state.borrow_mut().commit_value(mins);
+            a11y::set_value_text(s, &formatted);
+            set_spin_text_programmatic(s, &state, &formatted);
+            glib::Propagation::Stop
+        });
+    }
     spin.connect_input(move |s| match parse_hm(&s.text(), allow_24) {
         Ok(mins) => Some(Ok(mins as f64)),
         Err(_) => Some(Err(())),
     });
-    spin.set_text(&format_hm(initial));
     {
+        let state = state.clone();
         let err = schedule_error.clone();
-        spin.connect_value_changed(move |_| err.clear());
+        spin.connect_changed(move |s| {
+            let text = s.text();
+            let user_edit = state.borrow_mut().on_user_changed(&text, allow_24);
+            if user_edit {
+                err.clear();
+            }
+        });
     }
-    schedule_error.clear_on_changed(&spin);
-    spin
+    {
+        let spin_weak = spin.downgrade();
+        let state = state.clone();
+        let err = schedule_error.clone();
+        adj.connect_value_changed(move |a| {
+            let Some(s) = spin_weak.upgrade() else {
+                return;
+            };
+            let mins = a.value().round().clamp(0.0, 1440.0) as u32;
+            let formatted = state.borrow_mut().commit_value(mins);
+            a11y::set_value_text(&s, &formatted);
+            set_spin_text_programmatic(&s, &state, &formatted);
+            err.clear();
+        });
+    }
+    {
+        let state = state.clone();
+        let err = schedule_error.clone();
+        spin.connect_change_value(move |s, _| {
+            state.borrow_mut().clear_invalid();
+            let mins = s.value().round().clamp(0.0, 1440.0) as u32;
+            let formatted = format_hm(mins);
+            a11y::set_value_text(s, &formatted);
+            err.clear();
+        });
+    }
+    let initial_text = format_hm(initial);
+    set_spin_text_programmatic(&spin, &state, &initial_text);
+    a11y::set_value_text(&spin, &initial_text);
+    TimeSpin {
+        spin,
+        state,
+        allow_24,
+    }
+}
+
+fn pause_button_labels(block_name: &str, is_paused: bool) -> (&'static str, String) {
+    if is_paused {
+        ("Change…", format!("Change pause for {block_name}"))
+    } else {
+        ("Pause schedule", format!("Pause schedule for {block_name}"))
+    }
 }
 
 fn schedule_subtitle(ranges: &[[u32; 2]], schedule_locked: bool) -> String {
@@ -335,17 +466,14 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
         let (start_spin, end_spin, overnight_hint) =
             (start_spin.clone(), end_spin.clone(), overnight_hint.clone());
         move || {
-            let overnight = match (
-                parse_hm(&start_spin.text(), false),
-                parse_hm(&end_spin.text(), true),
-            ) {
+            let overnight = match (start_spin.parse(), end_spin.parse()) {
                 (Ok(start_min), Ok(end_min)) => end_min > 0 && end_min < start_min,
                 _ => false,
             };
             overnight_hint.set_visible(overnight);
         }
     };
-    for spin in [&start_spin, &end_spin] {
+    for spin in [start_spin.widget(), end_spin.widget()] {
         let sync_val = sync_overnight_hint.clone();
         spin.connect_value_changed(move |_| sync_val());
         let sync_txt = sync_overnight_hint.clone();
@@ -368,17 +496,17 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
                 schedule_error.set_for(&day_box, "Select at least one day");
                 return;
             }
-            let start_min = match parse_hm(&start_spin.text(), false) {
+            let start_min = match start_spin.parse() {
                 Ok(m) => m,
                 Err(msg) => {
-                    schedule_error.set_for(&start_spin, msg);
+                    schedule_error.set_for(start_spin.widget(), msg);
                     return;
                 }
             };
-            let end_min = match parse_hm(&end_spin.text(), true) {
+            let end_min = match end_spin.parse() {
                 Ok(m) => m,
                 Err(msg) => {
-                    schedule_error.set_for(&end_spin, msg);
+                    schedule_error.set_for(end_spin.widget(), msg);
                     return;
                 }
             };
@@ -390,13 +518,13 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
             };
             match res {
                 Ok((merged, sched_locked)) => {
-                    start_spin.set_value(start_min as f64);
-                    end_spin.set_value(end_min as f64);
+                    start_spin.commit_value(start_min);
+                    end_spin.commit_value(end_min);
                     schedule_error.clear();
                     view_add.sync_schedule(&merged, sched_locked, true);
                 }
                 Err(msg) => {
-                    schedule_error.set_for(&end_spin, &msg);
+                    schedule_error.set_for(end_spin.widget(), &msg);
                 }
             }
         });
@@ -414,18 +542,27 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
         .label("End time")
         .valign(gtk::Align::Center)
         .build();
-    a11y::set_labelled_by(&start_spin, &[from_lbl.upcast_ref()]);
-    a11y::set_labelled_by(&end_spin, &[to_lbl.upcast_ref()]);
+    let format_hint = gtk::Label::builder()
+        .label("Use 24-hour HH:MM format (00:00 to 23:59 start, 00:01 to 24:00 end)")
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["caption", "muted-text"])
+        .build();
+    a11y::set_labelled_by(start_spin.widget(), &[from_lbl.upcast_ref()]);
+    a11y::set_labelled_by(end_spin.widget(), &[to_lbl.upcast_ref()]);
+    a11y::set_described_by(start_spin.widget(), &[format_hint.upcast_ref()]);
+    a11y::set_described_by(end_spin.widget(), &[format_hint.upcast_ref()]);
     let start_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     start_pair.append(&from_lbl);
-    start_pair.append(&start_spin);
+    start_pair.append(start_spin.widget());
     let end_pair = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     end_pair.append(&to_lbl);
-    end_pair.append(&end_spin);
+    end_pair.append(end_spin.widget());
     time_row.append(&start_pair);
     time_row.append(&end_pair);
     time_row.append(&view.add_range_btn);
     range_builder.append(&time_row);
+    range_builder.append(&format_hint);
     range_builder.append(&overnight_hint);
     range_builder.append(schedule_error.widget());
     range_builder
@@ -641,7 +778,6 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 &skip_btn,
                 &format!("Skip next scheduled window for {}", b.config.name),
             );
-            a11y::set_label(&pause_btn, &format!("Pause schedule for {}", b.config.name));
             a11y::set_label(
                 &resume_btn,
                 &format!("Resume schedule for {}", b.config.name),
@@ -657,7 +793,9 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 paused_pill.set_visible(true);
                 committed_pill.set_visible(false);
                 skip_btn.set_visible(false);
-                pause_btn.set_label("Change…");
+                let (pause_visible, pause_a11y) = pause_button_labels(&b.config.name, true);
+                pause_btn.set_label(pause_visible);
+                a11y::set_label(&pause_btn, &pause_a11y);
                 pause_btn.set_visible(true);
                 resume_btn.set_visible(true);
             } else if b.commitment_locked {
@@ -675,7 +813,9 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 paused_pill.set_visible(false);
                 committed_pill.set_visible(true);
                 skip_btn.set_visible(true);
-                pause_btn.set_label("Pause schedule");
+                let (pause_visible, pause_a11y) = pause_button_labels(&b.config.name, false);
+                pause_btn.set_label(pause_visible);
+                a11y::set_label(&pause_btn, &pause_a11y);
                 pause_btn.set_visible(true);
                 resume_btn.set_visible(false);
             } else {
@@ -691,7 +831,9 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 paused_pill.set_visible(false);
                 committed_pill.set_visible(false);
                 skip_btn.set_visible(true);
-                pause_btn.set_label("Pause schedule");
+                let (pause_visible, pause_a11y) = pause_button_labels(&b.config.name, false);
+                pause_btn.set_label(pause_visible);
+                a11y::set_label(&pause_btn, &pause_a11y);
                 pause_btn.set_visible(true);
                 resume_btn.set_visible(false);
             }
