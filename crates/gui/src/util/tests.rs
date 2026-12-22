@@ -92,6 +92,32 @@ pub(crate) fn assert_accessible_label(widget: &impl IsA<gtk::Widget>, expected: 
     );
 }
 
+/// Assert that `widget`'s `Level` property equals `expected`.
+pub(crate) fn assert_accessible_level(widget: &impl IsA<gtk::Widget>, expected: i32) {
+    use gtk::glib::translate::{FromGlibPtrFull, IntoGlib, ToGlibPtr};
+
+    let accessible = widget
+        .upcast_ref::<gtk::Widget>()
+        .upcast_ref::<gtk::Accessible>();
+    assert!(
+        gtk::test_accessible_has_property(accessible, gtk::AccessibleProperty::Level),
+        "expected AccessibleProperty::Level to be set"
+    );
+    let err: Option<gtk::glib::GString> = unsafe {
+        let ptr = gtk::ffi::gtk_test_accessible_check_property(
+            accessible.to_glib_none().0,
+            gtk::AccessibleProperty::Level.into_glib(),
+            expected,
+        );
+        Option::from_glib_full(ptr)
+    };
+    assert!(
+        err.is_none(),
+        "unexpected accessible level: {}",
+        err.unwrap_or_default()
+    );
+}
+
 pub(super) fn pump_events() {
     let ctx = gtk::glib::MainContext::default();
     while ctx.iteration(false) {}
