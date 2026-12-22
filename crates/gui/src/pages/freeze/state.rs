@@ -97,7 +97,6 @@ impl ScheduleDraftState {
         self.dirty
     }
 
-    #[cfg(test)]
     pub(super) fn is_saving(&self) -> bool {
         self.saving
     }

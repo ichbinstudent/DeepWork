@@ -51,7 +51,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let frozen = s.frozen_until > now;
             let caps = ctx.store.capabilities();
 
-            immediate.update(caps.freeze, frozen);
+            let schedule_fb = schedule.focus_fallback();
+            immediate.update(caps.freeze, frozen, &[&schedule_fb]);
             hero.update(&ctx, &caps, s.frozen_until, now);
             schedule.update(&s, caps.freeze, frozen, now);
         }

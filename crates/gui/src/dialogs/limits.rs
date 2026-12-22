@@ -1,6 +1,7 @@
 use adw::prelude::*;
 
 use super::{dialog_shell, vbox};
+use crate::util::present_dialog_with_focus;
 
 /// Show what DeepWork can't stop on this operating system.
 pub fn blocking_limits(parent: Option<&impl IsA<gtk::Widget>>) {
@@ -14,5 +15,9 @@ pub fn blocking_limits(parent: Option<&impl IsA<gtk::Widget>>) {
         .propagate_natural_height(true)
         .build();
     let dialog = dialog_shell("Blocking limits", 480, &scroller);
-    dialog.present(parent);
+    if let Some(parent) = parent {
+        present_dialog_with_focus(&dialog, parent, None::<&gtk::Widget>);
+    } else {
+        dialog.present(None::<&gtk::Widget>);
+    }
 }

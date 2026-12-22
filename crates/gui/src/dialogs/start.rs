@@ -16,7 +16,8 @@ use crate::pages::dashboard::block_matches_search;
 use crate::util::{
     AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig,
     WrapToggleGroup, decorative_icon, decorative_lock_icon, dot, glib_escape, idle_block_summary,
-    plural, present_dialog_with_focus, row_key, set_row_key, text_button,
+    plural, present_alert_dialog_with_focus, present_dialog_with_focus, row_key, set_row_key,
+    text_button,
 };
 use crate::window::Ctx;
 
@@ -245,14 +246,13 @@ pub fn confirm_strict_start_blocks(
     d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
-    d.connect_response(None, move |_, resp| {
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
         if resp == "confirm" {
             on_confirm();
         } else {
             on_cancel();
         }
     });
-    d.present(Some(&ctx.window));
 }
 
 /// Ask for explicit confirmation showing the exact unlock timestamp and
@@ -300,14 +300,13 @@ pub fn confirm_strict_schedule(
     d.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
-    d.connect_response(None, move |_, resp| {
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
         if resp == "confirm" {
             on_confirm();
         } else {
             on_cancel();
         }
     });
-    d.present(Some(&ctx.window));
 }
 
 #[derive(Clone)]

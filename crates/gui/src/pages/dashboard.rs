@@ -745,6 +745,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     others.add(&others_body);
     content.append(&others);
 
+    starters.set_focus_fallbacks(vec![
+        running_list.clone().upcast(),
+        others_list.clone().upcast(),
+        create_btn.clone().upcast(),
+        new_btn.clone().upcast(),
+    ]);
+
     // ---------------------------------------------------------------- updates
     let quick_start_target: Rc<RefCell<Option<QuickStartTarget>>> = Rc::default();
     let quick_start_in_flight = Rc::new(Cell::new(false));
@@ -752,6 +759,10 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         let ctx = ctx.clone();
         let quick_start_target = quick_start_target.clone();
         let in_flight = quick_start_in_flight.clone();
+        let running_list_qs = running_list.clone();
+        let others_list_qs = others_list.clone();
+        let create_btn_qs = create_btn.clone();
+        let new_btn_qs = new_btn.clone();
         quick_start_btn.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
@@ -773,7 +784,15 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             let id_done = block.id.clone();
             let name = block.config.name.clone();
             let minutes = target.duration_minutes;
-            let (ctx2, btn, in_flight) = (ctx.clone(), btn.clone(), in_flight.clone());
+            let (ctx2, btn, in_flight, running_list, others_list, create_btn, new_btn) = (
+                ctx.clone(),
+                btn.clone(),
+                in_flight.clone(),
+                running_list_qs.clone(),
+                others_list_qs.clone(),
+                create_btn_qs.clone(),
+                new_btn_qs.clone(),
+            );
             ctx.act(
                 move |c| c.start_block(&id_rpc, minutes, None),
                 move |res| {
@@ -788,9 +807,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             .map(format_time)
                             .unwrap_or_default();
                         ctx2.toast(&format!("“{name}” is on until {until}"));
-                    } else {
-                        focus_guard.restore();
                     }
+                    let fallbacks: [&gtk::Widget; 4] = [
+                        running_list.upcast_ref(),
+                        others_list.upcast_ref(),
+                        create_btn.upcast_ref(),
+                        new_btn.upcast_ref(),
+                    ];
+                    focus_guard.restore_or_fallback(&fallbacks);
                 },
             );
         });
