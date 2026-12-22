@@ -536,7 +536,13 @@ fn create_and_update_write_config_while_runtime_and_stats_write_only_runtime() {
     let now = 1_700_000_000.0;
 
     let daemon = Arc::new(RwLock::new(Daemon::new_at(
-        Persisted::default(),
+        Persisted {
+            last_zone: Some(PersistedZone::from_zone(
+                &deepwork_core::model::system_zone(),
+                now,
+            )),
+            ..Persisted::default()
+        },
         "boot-1".into(),
         Capabilities::all("test"),
         now,
