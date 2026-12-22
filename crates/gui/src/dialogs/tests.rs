@@ -1,7 +1,9 @@
+use adw::prelude::*;
 use deepwork_core::model::{BlockConfig, LockKind, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
 
 use super::confirm::DialogPhase;
+use super::lists::build_website_editor;
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
     pomodoro_rounds_minutes, start_pomodoro_override,
@@ -232,4 +234,57 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
         start_pomodoro_override(&with_pomo, false, pomo),
         Some(PomodoroOverride::disabled())
     );
+}
+
+#[test]
+fn custom_list_website_editor_disables_tab_capture_and_links_heading() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        let initial = "example.com\n0.0.0.0\tads.example.com";
+        let (sites_heading, text_view, text_scroller) = build_website_editor(initial);
+
+        assert!(!text_view.accepts_tab());
+        assert_eq!(
+            sites_heading.accessible_role(),
+            gtk::AccessibleRole::Heading
+        );
+        assert_eq!(
+            sites_heading.label().as_str(),
+            "Websites (one per line, or paste hosts / adblock rules)"
+        );
+        assert!(sites_heading.has_css_class("heading"));
+        assert_eq!(sites_heading.xalign(), 0.0);
+
+        let text_view_a11y = text_view
+            .upcast_ref::<gtk::Widget>()
+            .upcast_ref::<gtk::Accessible>();
+        assert!(
+            gtk::test_accessible_has_relation(text_view_a11y, gtk::AccessibleRelation::LabelledBy),
+            "expected text_view to have AccessibleRelation::LabelledBy"
+        );
+        assert!(
+            gtk::test_accessible_has_property(
+                sites_heading
+                    .upcast_ref::<gtk::Widget>()
+                    .upcast_ref::<gtk::Accessible>(),
+                gtk::AccessibleProperty::Level,
+            ),
+            "expected sites_heading to expose AccessibleProperty::Level"
+        );
+
+        assert_eq!(
+            text_scroller.child().as_ref(),
+            Some(text_view.upcast_ref::<gtk::Widget>())
+        );
+        let buffer = text_view.buffer();
+        let (start, end) = buffer.bounds();
+        assert_eq!(buffer.text(&start, &end, false).as_str(), initial);
+
+        // Pasting tab-delimited hosts/adblock text into the buffer still preserves tabs.
+        buffer.set_text("127.0.0.1\ttracker.example.com");
+        let (start, end) = buffer.bounds();
+        assert_eq!(
+            buffer.text(&start, &end, false).as_str(),
+            "127.0.0.1\ttracker.example.com"
+        );
+    });
 }
