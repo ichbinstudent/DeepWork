@@ -12,27 +12,28 @@ use crate::a11y;
 use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
+pub(crate) fn format_after_unlock_toast(scope: UnlockScope, name: &str) -> String {
+    format!(
+        "{} unlocked for “{name}” ({})",
+        scope.label(),
+        scope.grace_label()
+    )
+}
+
 pub(super) fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
-    let heading = format!("{} unlocked for {}", scope.label(), scope.grace_label());
-    let grace = scope.grace_label();
-    match scope {
-        UnlockScope::Settings => explain(
-            ctx,
-            &heading,
-            &format!(
-                "You can change or delete “{name}” for the next {grace}. \
-                 If you leave it as it is, the lock comes back on its own."
-            ),
-        ),
-        UnlockScope::Session => explain(
-            ctx,
-            &heading,
-            &format!(
-                "“{name}” stays unlocked for {grace}. You can stop it from Focus or the tray; \
-                 otherwise the lock comes back on its own."
-            ),
-        ),
-    }
+    ctx.toast(&format_after_unlock_toast(scope, name));
+}
+
+pub(super) fn complete_unlock(
+    ctx: &Rc<Ctx>,
+    dialog: &adw::Dialog,
+    scope: UnlockScope,
+    name: &str,
+    then: &dyn Fn(),
+) {
+    dialog.close();
+    after_unlock(ctx, scope, name);
+    then();
 }
 
 /// Find the `GtkText` inside an entry so we can intercept pastes.
@@ -169,9 +170,7 @@ impl UnlockSubmit {
                 Ok(_) => {
                     in_flight.set(false);
                     error.clear();
-                    dialog.close();
-                    then();
-                    after_unlock(&ctx, scope, &name);
+                    complete_unlock(&ctx, &dialog, scope, &name, then.as_ref());
                 }
                 Err(e) => {
                     let err_msg = crate::util::log_and_format_client_error(&e);
