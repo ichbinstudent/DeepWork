@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 25
     # Debian 13 has the oldest glibc, GTK and libadwaita that DeepWork
     # supports, so the binaries also run on every newer distribution.
-    container: debian:trixie
+    container: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
     steps:
       - name: Install dependencies
         run: |
@@ -186,6 +186,7 @@ jobs:
 
   # The exact files to be published, tested end to end on clean systems.
   test-linux:
+    name: test-linux (${{ matrix.image }}, ${{ matrix.package }})
     needs: linux
     timeout-minutes: 15
     strategy:
@@ -193,11 +194,13 @@ jobs:
       matrix:
         include:
           - image: debian:trixie
+            digest: sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
             package: "*.deb"
           - image: fedora:42
+            digest: sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
             package: "*.rpm"
     runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
+    container: ${{ matrix.image }}@${{ matrix.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

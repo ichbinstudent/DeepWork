@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Arch ships current GTK 4 and libadwaita (>= 1.7), which Ubuntu runners don't yet.
-    container: archlinux:latest
+    container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - name: Install dependencies
         run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python
@@ -29,7 +29,9 @@ jobs:
       - name: Lint workflows
         run: actionlint .github/workflows/*.yml
       - name: Check Python scripts
-        run: python3 -m py_compile .github/scripts/third_party_notices.py
+        run: python3 -m py_compile .github/scripts/*.py
+      - name: Check workflow container pins
+        run: python3 .github/scripts/check_workflow_containers.py
       - name: Install Rust
         # The version in rust-toolchain.toml.
         run: rustup toolchain install
@@ -48,7 +50,7 @@ jobs:
   linux-packages:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: debian:trixie
+    container: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
     steps:
       - name: Install dependencies
         run: |
@@ -98,6 +100,7 @@ jobs:
 
   # Install, use, update and remove each package on a clean system.
   linux-package-test:
+    name: linux-package-test (${{ matrix.image }}, ${{ matrix.package }})
     needs: linux-packages
     timeout-minutes: 15
     strategy:
@@ -105,13 +108,16 @@ jobs:
       matrix:
         include:
           - image: debian:trixie
+            digest: sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
             package: "*.deb"
           - image: fedora:42
+            digest: sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
             package: "*.rpm"
           - image: archlinux:latest
+            digest: sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
             package: "*.pkg.tar.zst"
     runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
+    container: ${{ matrix.image }}@${{ matrix.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,7 +147,7 @@ jobs:
     needs: linux-packages
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    container: archlinux:latest
+    container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

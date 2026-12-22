@@ -96,8 +96,12 @@ check-py:
     trap 'rm -rf "$tmp_cache"' EXIT HUP INT TERM
     PYTHONPYCACHEPREFIX="$tmp_cache" python3 -m py_compile .github/scripts/*.py
 
+# Verify all workflow container images are pinned by @sha256 digest (ci.yml: check -> Check workflow container pins)
+check-containers:
+    python3 .github/scripts/check_workflow_containers.py
+
 # Run all shell, workflow, and Python script lints (ci.yml: check)
-lint-scripts: shellcheck actionlint check-py
+lint-scripts: shellcheck actionlint check-py check-containers
 
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
 check-portable: fmt clippy-portable test-portable check-ps1 test-ps1
