@@ -338,6 +338,13 @@ impl NetGuard for LinuxNet {
             .unwrap_or_default()
     }
 
+    fn drain_blocked_websites_attributed(&mut self) -> BTreeMap<(String, Option<String>), u32> {
+        self.proxy
+            .as_ref()
+            .map(Proxy::drain_blocked_counts_attributed)
+            .unwrap_or_default()
+    }
+
     fn cleanup(&mut self) {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());

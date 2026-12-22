@@ -1174,3 +1174,46 @@ fn load_reports_recovery_metadata_for_all_four_fallback_branches_and_none_when_c
     );
     assert!(!r4.reason.contains("serde"));
 }
+
+#[test]
+fn sessions_persist_in_dedicated_file_without_bloating_runtime_json() {
+    use deepwork_core::protocol::{SessionRecord, SessionTrigger};
+
+    let path = temp("sessions-separate");
+    let mut daemon = Daemon::new(
+        Persisted::default(),
+        String::new(),
+        Capabilities::all("test"),
+    );
+    for i in 0..1_000u32 {
+        daemon.sessions.push(SessionRecord {
+            id: format!("sess-{i}"),
+            block_id: "blk-1".into(),
+            block_name: "Deep Work".into(),
+            trigger: SessionTrigger::Manual,
+            start_ts: 1_800_000_000.0 + i as f64 * 60.0,
+            end_ts: Some(1_800_000_000.0 + i as f64 * 60.0 + 30.0),
+            focus_seconds: 30.0,
+            blocked_count: 1,
+            note: "Focused session note".into(),
+        });
+    }
+    daemon.sessions_dirty = true;
+    daemon.runtime_dirty = true;
+
+    let daemon = Arc::new(RwLock::new(daemon));
+    Saver::new(path.clone(), Arc::clone(&daemon)).flush(&daemon);
+
+    let sess_file = sessions_path(&path);
+    assert!(sess_file.exists(), "sessions.json should be created");
+    let runtime_bytes = fs::metadata(runtime_path(&path)).unwrap().len();
+    assert!(
+        runtime_bytes < 64 * 1024,
+        "runtime.json ({runtime_bytes} bytes) must stay well under 64 KiB budget"
+    );
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.sessions.len(), 1_000);
+    assert_eq!(loaded.sessions[0].id, "sess-0");
+    assert_eq!(loaded.sessions[999].note, "Focused session note");
+}

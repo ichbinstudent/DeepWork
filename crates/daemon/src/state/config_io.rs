@@ -9,11 +9,15 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
-    MAX_IPC_FRAME, Response, Stats,
+    MAX_IPC_FRAME, MAX_SESSION_NOTE_CHARS, Response, SessionRecord, Stats,
 };
 
 use super::blocks::{check_protection, commitment_weakening_error, locked_weakening_error};
-use super::{Daemon, MAX_BLOCKS, MAX_TOTAL_WEBSITES, R, RequestError, seconds_text};
+use super::sessions::{merge_block_day_stats, prune_sessions_vec};
+use super::{
+    Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, MAX_TOTAL_WEBSITES, R, RequestError,
+    seconds_text,
+};
 
 #[derive(Default)]
 struct ImportStaging {
@@ -50,6 +54,7 @@ impl Daemon {
             custom_lists: self.p.custom_lists.clone(),
             settings: self.p.settings.clone(),
             stats: include_stats.then(|| self.p.stats.clone()),
+            sessions: include_stats.then(|| self.sessions.clone()),
         }
     }
 
@@ -107,10 +112,15 @@ impl Daemon {
         } else {
             None
         };
+        let staged_sessions = if import_stats {
+            self.stage_import_sessions(bundle.sessions, mode, now, &mut staging.report)?
+        } else {
+            None
+        };
         self.enforce_import_exit_cooldowns(&staging.weakened_unlocked, &mut staging.blocks, now)?;
 
         let mut report = std::mem::take(&mut staging.report);
-        self.commit_import(staging, settings, staged_stats, mode, now);
+        self.commit_import(staging, settings, staged_stats, staged_sessions, mode, now);
         report.settings_applied = true;
         Ok(report)
     }
@@ -558,6 +568,14 @@ impl Daemon {
                     format!("Invalid focus_seconds for stats date “{date}”"),
                 ));
             }
+            for (bid, bday) in &day.blocks {
+                if !bday.focus_seconds.is_finite() || bday.focus_seconds < 0.0 {
+                    return Err(RequestError::new(
+                        ErrorCode::InvalidInput,
+                        format!("Invalid block focus_seconds for “{bid}” on “{date}”"),
+                    ));
+                }
+            }
         }
         let staged = match mode {
             ImportMode::Replace => {
@@ -578,8 +596,15 @@ impl Daemon {
                             }
                             cur.blocked_websites = cur.blocked_websites.max(imp.blocked_websites);
                             for (site, count) in &imp.websites {
-                                let entry = cur.websites.entry(site.clone()).or_default();
-                                *entry = (*entry).max(*count);
+                                if let Some(existing) = cur.websites.get_mut(site) {
+                                    *existing = (*existing).max(*count);
+                                } else if cur.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
+                                    cur.websites.insert(site.clone(), *count);
+                                }
+                            }
+                            for (bid, bimp) in &imp.blocks {
+                                let bcur = cur.blocks.entry(bid.clone()).or_default();
+                                merge_block_day_stats(bcur, bimp, MAX_STATS_WEBSITES_PER_DAY);
                             }
                         })
                         .or_insert(imp);
@@ -591,11 +616,70 @@ impl Daemon {
         Ok(Some(staged))
     }
 
+    fn stage_import_sessions(
+        &self,
+        imported: Option<Vec<SessionRecord>>,
+        mode: ImportMode,
+        now: f64,
+        report: &mut ImportReport,
+    ) -> R<Option<Vec<SessionRecord>>> {
+        let Some(imported) = imported else {
+            return Ok(None);
+        };
+        let mut sanitized = Vec::with_capacity(imported.len());
+        for mut rec in imported {
+            if rec.id.trim().is_empty()
+                || !rec.start_ts.is_finite()
+                || rec.start_ts < 0.0
+                || !rec.focus_seconds.is_finite()
+                || rec.focus_seconds < 0.0
+                || rec.end_ts.is_some_and(|e| !e.is_finite() || e < 0.0)
+            {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    "Backup contains an invalid session history record.",
+                ));
+            }
+            if rec.note.chars().count() > MAX_SESSION_NOTE_CHARS {
+                rec.note = rec.note.chars().take(MAX_SESSION_NOTE_CHARS).collect();
+            }
+            sanitized.push(rec);
+        }
+        let mut staged = match mode {
+            ImportMode::Replace => {
+                report.sessions_merged = sanitized.len();
+                sanitized
+            }
+            ImportMode::Merge => {
+                let mut merged = self.sessions.clone();
+                for rec in sanitized {
+                    if let Some(existing) = merged.iter_mut().find(|s| s.id == rec.id) {
+                        existing.focus_seconds = existing.focus_seconds.max(rec.focus_seconds);
+                        existing.blocked_count = existing.blocked_count.max(rec.blocked_count);
+                        if existing.end_ts.is_none() {
+                            existing.end_ts = rec.end_ts;
+                        }
+                        if existing.note.is_empty() && !rec.note.is_empty() {
+                            existing.note = rec.note;
+                        }
+                    } else {
+                        merged.push(rec);
+                    }
+                    report.sessions_merged += 1;
+                }
+                merged
+            }
+        };
+        prune_sessions_vec(&mut staged, now);
+        Ok(Some(staged))
+    }
+
     fn commit_import(
         &mut self,
         staging: ImportStaging,
         settings: Settings,
         staged_stats: Option<Stats>,
+        staged_sessions: Option<Vec<SessionRecord>>,
         mode: ImportMode,
         now: f64,
     ) {
@@ -606,6 +690,10 @@ impl Daemon {
         self.p.settings = settings;
         if let Some(stats) = staged_stats {
             self.p.stats = stats;
+        }
+        if let Some(sessions) = staged_sessions {
+            self.sessions = sessions;
+            self.sessions_dirty = true;
         }
         self.block_counts = self
             .p

@@ -723,7 +723,12 @@ fn run_daemon(opts: &Options, config_path: &Path, socket: PathBuf) -> Result<(),
     };
 
     let caps = enforcer.capabilities();
-    let mut daemon_state = Daemon::new(loaded.persisted, enforcer.boot_id(), caps.clone());
+    let mut daemon_state = Daemon::new_with_sessions(
+        loaded.persisted,
+        loaded.sessions,
+        enforcer.boot_id(),
+        caps.clone(),
+    );
     daemon_state.state_recovery = loaded.recovery;
     daemon_state.sync_clock_and_zone(
         deepwork_core::now(),
@@ -815,7 +820,7 @@ fn run_enforcement_loop(
         };
 
         let outcome = enforcer.apply(&plan);
-        let website_blocks = enforcer.drain_blocked_websites();
+        let website_blocks = enforcer.drain_blocked_websites_attributed();
 
         {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
@@ -829,7 +834,7 @@ fn run_enforcement_loop(
                 d.record_window_closes(wall, outcome.window_closes);
             }
             if !website_blocks.is_empty() {
-                d.record_website_blocks(wall, website_blocks);
+                d.record_website_blocks_attributed(wall, website_blocks);
             }
             d.record_metered_usage_with_activity(
                 wall,
@@ -849,6 +854,10 @@ fn run_enforcement_loop(
             }
             std::thread::sleep(sleep_step);
         }
+    }
+    {
+        let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
+        d.finalize_open_sessions(deepwork_core::now());
     }
     saver.flush(daemon);
 }

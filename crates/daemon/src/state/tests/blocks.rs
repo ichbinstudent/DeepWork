@@ -834,7 +834,18 @@ fn freeze_blocks_mutations_and_allows_safe_requests() {
         .ok
     );
     assert!(d.handle(Request::Events { since: 0 }, now).ok);
-    assert!(d.handle(Request::Stats { days: 7 }, now).ok);
+    assert!(
+        d.handle(
+            Request::Stats {
+                days: 7,
+                start_date: None,
+                end_date: None,
+                block_id: None,
+            },
+            now
+        )
+        .ok
+    );
     assert!(d.handle(Request::EndBreak { id: id.clone() }, now).ok);
 
     // TakeBreak must still be rejected while frozen (now that the block is no longer paused).

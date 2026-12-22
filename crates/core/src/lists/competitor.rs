@@ -132,6 +132,7 @@ impl ImportAccumulator {
                 custom_lists: Vec::new(),
                 settings: Settings::default(),
                 stats: None,
+                sessions: None,
             },
             imported_domains: self.imported_domains,
             imported_exceptions: self.imported_exceptions,

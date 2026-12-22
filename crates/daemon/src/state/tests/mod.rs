@@ -27,6 +27,7 @@ mod freeze_schedule;
 mod hardcore;
 mod locks;
 mod plan;
+mod sessions;
 mod stats_events;
 mod status;
 mod usage_limits;
