@@ -73,11 +73,23 @@ impl Daemon {
         if jumped {
             self.clock_jumped_since_tick = true;
         }
+        let next_mono = crate::STEADY_IS_BOOT_TIME.then_some(mono);
+        let next_boot_id = (!self.boot_id.is_empty()).then(|| self.boot_id.clone());
+        let baseline_init =
+            self.p.last_wall.is_none() || self.p.last_mono.is_some() != next_mono.is_some();
+        let boot_changed = self.p.last_boot_id != next_boot_id;
+        let periodic_drift = self.last_baseline_mark_mono.is_none_or(|prev| {
+            mono < prev || (mono - prev) >= crate::persist::STATS_SAVE_INTERVAL.as_secs_f64()
+        });
+        if jumped || baseline_init || boot_changed || periodic_drift {
+            self.runtime_dirty = true;
+            self.last_baseline_mark_mono = Some(mono);
+        }
         self.last_wall = Some(wall);
         self.last_mono = Some(mono);
         self.p.last_wall = Some(wall);
-        self.p.last_mono = crate::STEADY_IS_BOOT_TIME.then_some(mono);
-        self.p.last_boot_id = (!self.boot_id.is_empty()).then(|| self.boot_id.clone());
+        self.p.last_mono = next_mono;
+        self.p.last_boot_id = next_boot_id;
         self.follow_zone_with(zone, wall);
     }
 
@@ -205,6 +217,7 @@ impl Daemon {
         let persisted = PersistedZone::from_zone(&zone, now);
         if self.p.last_zone.as_ref() != Some(&persisted) {
             self.p.last_zone = Some(persisted);
+            self.runtime_dirty = true;
         }
         if let Some(old) = self.zone.replace(zone.clone())
             && zones_differ(&old, &zone, now)

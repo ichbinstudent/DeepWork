@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{Daemon, Persisted, PersistedZone, STATE_FORMAT};
 
-/// Minimum interval between periodic saves when only `stats_dirty` is set.
-const STATS_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Minimum interval between periodic saves when only `stats_dirty` is set
+/// (also used for periodic clock baseline persistence).
+pub(crate) const STATS_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Bounded capacity for snapshots queued to the background persistence thread.
 const SAVE_CHANNEL_BOUND: usize = 64;
 
