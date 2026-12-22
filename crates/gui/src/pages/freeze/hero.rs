@@ -6,6 +6,8 @@ use adw::prelude::*;
 use deepwork_core::protocol::Capabilities;
 use deepwork_core::{format_clock, format_time};
 
+use crate::a11y;
+use crate::util::decorative_icon;
 use crate::window::Ctx;
 
 use super::state::DESCRIPTION;
@@ -19,16 +21,11 @@ pub(super) struct HeroSection {
 
 impl HeroSection {
     pub(super) fn new() -> Self {
-        let icon = gtk::Image::builder()
-            .icon_name("weather-snow-symbolic")
-            .pixel_size(64)
-            .halign(gtk::Align::Center)
-            .build();
-        let title = gtk::Label::builder()
-            .label("Freeze")
-            .css_classes(["title-1"])
-            .halign(gtk::Align::Center)
-            .build();
+        let icon = decorative_icon("weather-snow-symbolic");
+        icon.set_pixel_size(64);
+        icon.set_halign(gtk::Align::Center);
+        let title = a11y::heading_label("Freeze", 1, "title-1");
+        title.set_halign(gtk::Align::Center);
         let desc = gtk::Label::builder()
             .label(DESCRIPTION)
             .wrap(true)
