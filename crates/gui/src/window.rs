@@ -19,6 +19,8 @@ use gtk::gio;
 use crate::pages;
 use crate::store::Store;
 
+#[cfg(test)]
+pub(crate) use ctx::CustomListRefreshGuard;
 pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
 
 #[cfg(test)]
