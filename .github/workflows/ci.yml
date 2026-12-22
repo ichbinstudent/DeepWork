@@ -20,7 +20,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python
+        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python namcap
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -30,6 +30,8 @@ jobs:
         run: actionlint .github/workflows/*.yml
       - name: Check Python scripts
         run: python3 -m py_compile .github/scripts/third_party_notices.py
+      - name: Lint Arch PKGBUILD
+        run: .github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD
       - name: Install Rust
         # The version in rust-toolchain.toml.
         run: rustup toolchain install
@@ -131,7 +133,7 @@ jobs:
       - name: Build the Arch package
         if: matrix.image == 'archlinux:latest'
         run: |
-          pacman -Syu --noconfirm --needed base-devel
+          pacman -Syu --noconfirm --needed base-devel namcap
           useradd --create-home builder
           mkdir dist/arch
           chown builder dist/arch
@@ -139,6 +141,9 @@ jobs:
           mv dist/arch/*.pkg.tar.zst dist/
       - name: Test the package
         run: .github/scripts/linux-package-test.sh dist/${{ matrix.package }}
+      - name: namcap
+        if: matrix.image == 'archlinux:latest'
+        run: .github/scripts/lint-arch-package.sh dist/*.pkg.tar.zst
       - name: rpmlint
         if: matrix.image == 'fedora:42'
         run: dnf install -y -q rpmlint && rpmlint dist/*.rpm
