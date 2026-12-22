@@ -28,7 +28,7 @@ On every commit, `.githooks/pre-commit` runs:
 1. `cargo fmt --all --check`
 2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`) with a warning when GTK4/libadwaita dev libraries are absent.
 3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing, and `.github/scripts/test-windows-e2e-defender.ps1` when `.github/scripts/windows-e2e.ps1` or `.github/scripts/test-windows-e2e-defender.ps1` is staged, when `pwsh` is installed).
-4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, and `python3 -m py_compile` for `.github/scripts/*.py`), printing a clear warning if a tool is absent.
+4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, `python3 .github/scripts/check_workflow_containers.py` for `.github/workflows/*.yml`, and `python3 -m py_compile` for `.github/scripts/*.py`), printing a clear warning if a tool is absent.
 
 ## Local CI Checks (Raw Commands)
 
@@ -119,7 +119,8 @@ Run the script and workflow checks enforced by the `check` job in `.github/workf
 ```sh
 shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
 actionlint .github/workflows/*.yml
-python3 -m py_compile .github/scripts/third_party_notices.py
+python3 -m py_compile .github/scripts/*.py
+python3 .github/scripts/check_workflow_containers.py
 ```
 
 ## Optional `justfile` Wrapper
@@ -136,8 +137,9 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
 - `just actionlint` — `actionlint` across `.github/workflows/*.yml`
 - `just check-py` — `python3 -m py_compile` across `.github/scripts/*.py` (using a temporary `PYTHONPYCACHEPREFIX`)
+- `just check-containers` — verify all `.github/workflows/*.yml` `container:` images are pinned to `@sha256:` digests
 - `just namcap` — optional `namcap` lint of `packaging/arch/PKGBUILD` when `namcap` is installed
-- `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`
+- `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`, `check-containers`
 - `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`, `test-ps1`
 - `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `test-ps1`, `check-linux-meta`, `lint-scripts`)
 
@@ -181,6 +183,7 @@ Build and validate the Arch Linux package (requires an unprivileged user on Arch
 ## Workflow Guardrails
 
 - Keep all third-party GitHub Actions pinned to full commit SHAs.
+- Pin every `container:` image across `.github/workflows/*.yml` to an immutable `@sha256:` digest (`<image>:<tag>@sha256:<digest>` for standalone jobs, or separate `image` and `digest` matrix keys with `container: ${{ matrix.image }}@${{ matrix.digest }}` and an explicit job `name:` when required status check names must stay stable). Verify locally with `python3 .github/scripts/check_workflow_containers.py` (or `just check-containers`); digests are refreshed weekly and on demand by `.github/workflows/refresh-containers.yml` (`.github/scripts/refresh_workflow_containers.py`).
 - Keep `.github/workflows/release.yml` concurrency set to `cancel-in-progress: false` so an in-flight tag release is never cancelled mid-publish.
 - Keep full release optimization settings in `.github/workflows/release.yml` (do not copy CI's `CARGO_PROFILE_RELEASE_LTO: "off"` / `CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"` overrides).
 - Keep workflow-level `permissions: { contents: read }` and scope write permissions only to the specific job that requires them.
