@@ -14,10 +14,10 @@ use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::pages::dashboard::block_matches_search;
 use crate::util::{
-    AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig,
-    WrapToggleGroup, decorative_icon, decorative_lock_icon, dot, glib_escape, idle_block_summary,
-    plural, present_alert_dialog_with_focus, present_dialog_with_focus, row_key, set_row_key,
-    text_button,
+    AsyncFocusGuard, FormError, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker,
+    UntilPickerConfig, WrapToggleGroup, decorative_icon, decorative_lock_icon, dot, glib_escape,
+    idle_block_summary, plural, present_alert_dialog_with_focus, present_dialog_with_focus,
+    row_key, set_row_key, text_button,
 };
 use crate::window::Ctx;
 
@@ -309,6 +309,8 @@ pub fn confirm_strict_schedule(
     });
 }
 
+const ZERO_DURATION_ERROR: &str = "Pick a duration of at least 1 minute";
+
 #[derive(Clone)]
 struct TimerControls {
     mode_toggles: WrapToggleGroup,
@@ -318,7 +320,8 @@ struct TimerControls {
     toggles: WrapToggleGroup,
     hours: adw::SpinRow,
     minutes: adw::SpinRow,
-    group: adw::PreferencesGroup,
+    duration_error: FormError,
+    duration_box: gtk::Box,
     until: UntilPicker,
     mode: Rc<Cell<u32>>,
     total: Rc<Cell<u32>>,
@@ -355,6 +358,13 @@ impl TimerControls {
         let group = adw::PreferencesGroup::new();
         group.add(&hours);
         group.add(&minutes);
+        let duration_error = FormError::new(&group);
+        let duration_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .build();
+        duration_box.append(&group);
+        duration_box.append(duration_error.widget());
 
         let init_target = default_until_target(init_now, initial, min_end);
         let until = UntilPicker::new("Target date", None, init_now, init_target);
@@ -367,7 +377,8 @@ impl TimerControls {
             toggles,
             hours,
             minutes,
-            group,
+            duration_error,
+            duration_box,
             until,
             mode: Rc::new(Cell::new(MODE_DURATION)),
             total: Rc::new(Cell::new(initial)),
@@ -379,7 +390,7 @@ impl TimerControls {
         content.append(&self.mode_toggles.widget);
         content.append(&self.big_box);
         content.append(&self.toggles.widget);
-        content.append(&self.group);
+        content.append(&self.duration_box);
         content.append(self.until.widget());
     }
 
@@ -414,7 +425,7 @@ impl TimerControls {
                 timer.mode.set(next_mode);
                 let is_until = next_mode == MODE_UNTIL;
                 timer.toggles.widget.set_visible(!is_until);
-                timer.group.set_visible(!is_until);
+                timer.duration_box.set_visible(!is_until);
                 timer.until.set_visible(is_until);
                 if is_until {
                     let now = deepwork_core::now();
@@ -473,15 +484,24 @@ impl TimerControls {
             let end = duration_end(m);
             let ends_text = format!("until {}", format_time(end));
             self.ends.set_label(&ends_text);
-            if announce {
-                let msg = format_duration_announcement(&duration, &ends_text);
-                let ctx = ctx.clone();
-                debounce.schedule(move || {
-                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                });
+            if m == 0 {
+                if !self.duration_error.is_showing(ZERO_DURATION_ERROR) {
+                    self.duration_error.set(ZERO_DURATION_ERROR);
+                }
+                false
+            } else {
+                self.duration_error.clear();
+                if announce {
+                    let msg = format_duration_announcement(&duration, &ends_text);
+                    let ctx = ctx.clone();
+                    debounce.schedule(move || {
+                        ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                    });
+                }
+                true
             }
-            m > 0
         } else {
+            self.duration_error.clear();
             let target = self.until.target();
             self.until.sync_date_label(now);
             let resolved = target.resolve().and_then(|ts| {
@@ -625,7 +645,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let group = adw::PreferencesGroup::new();
     group.add(&hours);
     group.add(&minutes);
-    content.append(&group);
+    let duration_error = FormError::new(&group);
+    let duration_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    duration_box.append(&group);
+    duration_box.append(duration_error.widget());
+    content.append(&duration_box);
 
     let until_picker = UntilPicker::new("Target date", None, init_now, init_target);
     content.append(until_picker.widget());
@@ -743,6 +770,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             block,
             debounce,
             in_flight,
+            duration_error,
             until_picker,
             later_picker,
             resolve_later_window,
@@ -757,6 +785,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             block.clone(),
             debounce,
             in_flight.clone(),
+            duration_error.clone(),
             until_picker.clone(),
             later_picker.clone(),
             resolve_later_window.clone(),
@@ -784,14 +813,22 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 let ends_text = format!("until {}", format_time(end));
                 ends.set_label(&ends_text);
                 go.set_sensitive(!in_flight.get() && m > 0);
-                if announce {
-                    let msg = format_duration_announcement(&duration, &ends_text);
-                    let ctx = ctx.clone();
-                    debounce.schedule(move || {
-                        ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                    });
+                if m == 0 {
+                    if !duration_error.is_showing(ZERO_DURATION_ERROR) {
+                        duration_error.set(ZERO_DURATION_ERROR);
+                    }
+                } else {
+                    duration_error.clear();
+                    if announce {
+                        let msg = format_duration_announcement(&duration, &ends_text);
+                        let ctx = ctx.clone();
+                        debounce.schedule(move || {
+                            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                        });
+                    }
                 }
             } else if active_mode == MODE_UNTIL {
+                duration_error.clear();
                 later_picker.clear_error();
                 let target = until_picker.target();
                 until_picker.sync_date_label(now);
@@ -833,6 +870,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                     }
                 }
             } else {
+                duration_error.clear();
                 let start_target = later_picker.target();
                 later_picker.sync_date_label(now);
                 if later_end_mode.get() == LATER_END_UNTIL {
@@ -912,7 +950,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             mode,
             later_end_mode,
             toggles_w,
-            group,
+            duration_box,
             until_picker,
             later_picker,
             pomo_group,
@@ -922,7 +960,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             mode.clone(),
             later_end_mode.clone(),
             toggles.widget.clone(),
-            group.clone(),
+            duration_box.clone(),
             until_picker.clone(),
             later_picker.clone(),
             pomo_group.clone(),
@@ -938,7 +976,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 m == MODE_UNTIL || (is_later && later_end_mode.get() == LATER_END_UNTIL);
             later_picker.set_visible(is_later);
             toggles_w.set_visible(show_duration);
-            group.set_visible(show_duration);
+            duration_box.set_visible(show_duration);
             until_picker.set_visible(show_until);
             pomo_group.set_visible(!is_later);
             rounds_row.set_visible(pomo_switch.is_active() && m == MODE_DURATION);

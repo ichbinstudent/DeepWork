@@ -658,3 +658,130 @@ fn registry_policies_bench_unchanged_tick_1000_entries_four_keys() {
     unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn desired_values_for_path_translates_supported_types_and_merges_lists() {
+    let policy = serde_json::json!({
+        "DnsOverHttpsMode": "off",
+        "BuiltInDnsClientEnabled": false,
+        "StrictFlag": true,
+        "URLBlocklist": ["reddit.com", "example.net", 123, "youtube.com"],
+        "URLAllowlist": ["docs.rs"],
+        "UnsupportedNumber": 42,
+        "UnsupportedObject": { "nested": true },
+        "UnsupportedNull": null
+    });
+    let policy = policy.as_object().unwrap();
+
+    let backup = BTreeMap::from([
+        (
+            "URLBlocklist".to_string(),
+            Saved::List(domains(&["example.net", "corp.internal"])),
+        ),
+        (
+            "URLAllowlist".to_string(),
+            Saved::Sz("ignored-non-list".to_string()),
+        ),
+    ]);
+
+    let desired = desired_values_for_path(policy, Some(&backup));
+    assert_eq!(
+        desired,
+        BTreeMap::from([
+            (
+                "DnsOverHttpsMode".to_string(),
+                WrittenValue::Sz("off".to_string()),
+            ),
+            (
+                "BuiltInDnsClientEnabled".to_string(),
+                WrittenValue::Dword(0)
+            ),
+            ("StrictFlag".to_string(), WrittenValue::Dword(1)),
+            (
+                "URLBlocklist".to_string(),
+                WrittenValue::List(domains(&[
+                    "example.net",
+                    "corp.internal",
+                    "reddit.com",
+                    "youtube.com",
+                ])),
+            ),
+            (
+                "URLAllowlist".to_string(),
+                WrittenValue::List(domains(&["docs.rs"])),
+            ),
+        ])
+    );
+
+    // Without a backup map, list policies use only the policy entries.
+    let without_backup = desired_values_for_path(policy, None);
+    assert_eq!(
+        without_backup.get("URLBlocklist"),
+        Some(&WrittenValue::List(domains(&[
+            "reddit.com",
+            "example.net",
+            "youtube.com",
+        ])))
+    );
+    assert!(!without_backup.contains_key("UnsupportedNumber"));
+    assert!(!without_backup.contains_key("UnsupportedObject"));
+    assert!(!without_backup.contains_key("UnsupportedNull"));
+}
+
+#[test]
+fn removed_policy_names_collects_stale_cached_and_backup_keys() {
+    let prev = BTreeMap::from([
+        (
+            "DnsOverHttpsMode".to_string(),
+            WrittenValue::Sz("off".to_string()),
+        ),
+        (
+            "URLBlocklist".to_string(),
+            WrittenValue::List(domains(&["reddit.com"])),
+        ),
+        ("StaleCachedOnly".to_string(), WrittenValue::Dword(1)),
+    ]);
+    let backup = BTreeMap::from([
+        (
+            "URLBlocklist".to_string(),
+            Saved::List(domains(&["corp.internal"])),
+        ),
+        ("URLAllowlist".to_string(), Saved::Missing),
+        (
+            "StaleBackupOnly".to_string(),
+            Saved::Sz("previous".to_string()),
+        ),
+    ]);
+    let desired = BTreeMap::from([
+        (
+            "DnsOverHttpsMode".to_string(),
+            WrittenValue::Sz("off".to_string()),
+        ),
+        (
+            "URLBlocklist".to_string(),
+            WrittenValue::List(domains(&["corp.internal", "reddit.com"])),
+        ),
+    ]);
+
+    assert_eq!(
+        removed_policy_names(&prev, Some(&backup), &desired),
+        BTreeSet::from([
+            "StaleBackupOnly".to_string(),
+            "StaleCachedOnly".to_string(),
+            "URLAllowlist".to_string(),
+        ])
+    );
+
+    // After a daemon restart (`prev` is empty), backup-tracked keys absent
+    // from `desired` are still scheduled for restoration.
+    assert_eq!(
+        removed_policy_names(&BTreeMap::new(), Some(&backup), &desired),
+        BTreeSet::from(["StaleBackupOnly".to_string(), "URLAllowlist".to_string(),])
+    );
+
+    // Without backup values, only stale keys from `prev` are returned.
+    assert_eq!(
+        removed_policy_names(&prev, None, &desired),
+        BTreeSet::from(["StaleCachedOnly".to_string()])
+    );
+}

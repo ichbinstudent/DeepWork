@@ -240,8 +240,7 @@ fn handle_retry_result(
         let msg = offline_presentation(err.as_ref()).retry_failed_toast;
         retry_status.set_label(msg);
         retry_status.set_visible(true);
-        ctx.toast(msg);
-        ctx.announce(msg, gtk::AccessibleAnnouncementPriority::High);
+        ctx.toast_error(msg);
         focus_guard.restore();
     } else {
         retry_status.set_visible(false);

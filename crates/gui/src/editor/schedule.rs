@@ -332,8 +332,12 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
     let end_spin = make_time_spin(1020, 1, 1440, true, schedule_error);
 
     let sync_overnight_hint = {
-        let (start_spin, end_spin, overnight_hint) =
-            (start_spin.clone(), end_spin.clone(), overnight_hint.clone());
+        let (ctx, start_spin, end_spin, overnight_hint) = (
+            view.ed.ctx.clone(),
+            start_spin.clone(),
+            end_spin.clone(),
+            overnight_hint.clone(),
+        );
         move || {
             let overnight = match (
                 parse_hm(&start_spin.text(), false),
@@ -342,7 +346,16 @@ fn build_range_builder(view: &ScheduleView, schedule_error: &FormError) -> gtk::
                 (Ok(start_min), Ok(end_min)) => end_min > 0 && end_min < start_min,
                 _ => false,
             };
+            let was_overnight = overnight_hint.is_visible();
             overnight_hint.set_visible(overnight);
+            if overnight != was_overnight {
+                let msg = if overnight {
+                    "Overnight: continues into the next day"
+                } else {
+                    "Same-day time range"
+                };
+                ctx.announce(msg, gtk::AccessibleAnnouncementPriority::Medium);
+            }
         }
     };
     for spin in [&start_spin, &end_spin] {
