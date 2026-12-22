@@ -73,6 +73,7 @@ fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
         "hardcore_break" => Some(NotificationUrgency::Warning),
         "app_blocked"
         | "site_blocked"
+        | "window_blocked"
         | "block_started"
         | "block_ended"
         | "block_warning"
@@ -91,9 +92,10 @@ fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
 
 fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
     match ev.kind.as_str() {
-        // Shared id per kind so repeated "app blocked" / "site blocked" messages replace each other.
+        // Shared id per kind so repeated "app blocked" / "site blocked" / "window blocked" messages replace each other.
         "app_blocked" => "deepwork-app_blocked".to_string(),
         "site_blocked" => "deepwork-site_blocked".to_string(),
+        "window_blocked" => "deepwork-window_blocked".to_string(),
         // Distinct id per warning event so simultaneous warnings for different
         // blocks do not overwrite each other.
         "block_warning" => format!("deepwork-block-warning-{}", ev.seq),
@@ -105,7 +107,14 @@ fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
 
 fn notification_default_action(kind: &str) -> &'static str {
     match kind {
-        "site_blocked" | "cooldown_ready" | "cooldown_expired" => "app.open-focus",
+        "app_blocked"
+        | "site_blocked"
+        | "window_blocked"
+        | "block_warning"
+        | "usage_warning"
+        | "usage_limit_reached"
+        | "cooldown_ready"
+        | "cooldown_expired" => "app.open-focus",
         _ => "app.show",
     }
 }
