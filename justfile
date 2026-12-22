@@ -100,6 +100,16 @@ check-py:
 check-containers:
     python3 .github/scripts/check_workflow_containers.py
 
+# Lint Arch Linux PKGBUILD template with namcap when installed (ci.yml: check -> Lint Arch PKGBUILD)
+namcap:
+    #!/bin/sh
+    set -eu
+    if command -v namcap >/dev/null 2>&1; then
+        .github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD
+    else
+        echo "warning: 'namcap' not installed; skipping Arch PKGBUILD lint." >&2
+    fi
+
 # Run all shell, workflow, and Python script lints (ci.yml: check)
 lint-scripts: shellcheck actionlint check-py check-containers
 

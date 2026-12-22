@@ -11,6 +11,7 @@ use deepwork_core::{format_duration, format_time};
 use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, WrapToggleGroup,
+    set_visible_with_fallback,
 };
 use crate::window::Ctx;
 
@@ -95,9 +96,9 @@ impl ImmediateSection {
         section
     }
 
-    pub(super) fn update(&self, freeze_supported: bool, frozen: bool) {
+    pub(super) fn update(&self, freeze_supported: bool, frozen: bool, fallbacks: &[&gtk::Widget]) {
         self.root.set_sensitive(freeze_supported);
-        self.root.set_visible(!frozen);
+        set_visible_with_fallback(&self.root, !frozen, fallbacks);
     }
 
     fn refresh(&self) {

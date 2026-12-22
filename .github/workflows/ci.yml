@@ -20,7 +20,7 @@ jobs:
     container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python
+        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python namcap
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -32,6 +32,8 @@ jobs:
         run: python3 -m py_compile .github/scripts/*.py
       - name: Check workflow container pins
         run: python3 .github/scripts/check_workflow_containers.py
+      - name: Lint Arch PKGBUILD
+        run: .github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD
       - name: Install Rust
         # The version in rust-toolchain.toml.
         run: rustup toolchain install
@@ -63,6 +65,8 @@ jobs:
           rustup_tmp=$(mktemp -d)
           trap 'rm -rf "$rustup_tmp"' EXIT
           curl --proto '=https' --tlsv1.2 -sSf \
+            --retry 3 --retry-delay 2 --retry-all-errors \
+            --connect-timeout 15 --max-time 120 \
             -o "$rustup_tmp/rustup-init" \
             "https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-unknown-linux-gnu/rustup-init"
           echo "$rustup_sha256  $rustup_tmp/rustup-init" | sha256sum --strict --check -
@@ -83,9 +87,15 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
         run: cargo build --release --locked
+      - name: Cache Linux packaging tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/package-cache
+          key: linux-packaging-tools-v1-${{ runner.arch }}-${{ hashFiles('.github/scripts/package-linux.sh') }}
       - name: Package
         env:
           PACKAGE_MAINTAINER: ${{ vars.PACKAGE_MAINTAINER }}
+          PACKAGE_CACHE_DIR: ${{ runner.temp }}/package-cache
         run: .github/scripts/package-linux.sh target/release dist
       - name: Lint
         run: |
@@ -129,7 +139,7 @@ jobs:
       - name: Build the Arch package
         if: matrix.image == 'archlinux:latest'
         run: |
-          pacman -Syu --noconfirm --needed base-devel
+          pacman -Syu --noconfirm --needed base-devel namcap
           useradd --create-home builder
           mkdir dist/arch
           chown builder dist/arch
@@ -137,6 +147,9 @@ jobs:
           mv dist/arch/*.pkg.tar.zst dist/
       - name: Test the package
         run: .github/scripts/linux-package-test.sh dist/${{ matrix.package }}
+      - name: namcap
+        if: matrix.image == 'archlinux:latest'
+        run: .github/scripts/lint-arch-package.sh dist/*.pkg.tar.zst
       - name: rpmlint
         if: matrix.image == 'fedora:42'
         run: dnf install -y -q rpmlint && rpmlint dist/*.rpm
@@ -387,7 +400,20 @@ jobs:
             $url = "https://static.rust-lang.org/rustup/archive/$rustupVersion/$arch-pc-windows-msvc/rustup-init.exe"
             $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
             try {
-              Invoke-WebRequest $url -OutFile $installer
+              $maxAttempts = 3
+              $delaySeconds = 2
+              for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                try {
+                  Invoke-WebRequest -Uri $url -OutFile $installer -TimeoutSec 120
+                  break
+                } catch {
+                  Remove-Item -Force $installer -ErrorAction SilentlyContinue
+                  if ($attempt -eq $maxAttempts) { throw }
+                  Write-Warning "Download attempt $attempt/$maxAttempts failed for ${url}: $($_.Exception.Message). Retrying in ${delaySeconds}s..."
+                  Start-Sleep -Seconds $delaySeconds
+                  $delaySeconds *= 2
+                }
+              }
               $hash = (Get-FileHash $installer -Algorithm SHA256).Hash
               if ($hash -ne $rustupChecksums[$arch]) {
                 throw "$url has the wrong checksum: $hash"
@@ -417,8 +443,15 @@ jobs:
           Export-PfxCertificate -Cert $cert -FilePath $file -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
           "WINDOWS_SIGN_PFX=$([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)))" >> $env:GITHUB_ENV
           "WINDOWS_SIGN_PASSWORD=$pw" >> $env:GITHUB_ENV
+      - name: Cache Windows packaging tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/package-cache
+          key: windows-packaging-tools-v1-${{ matrix.arch }}-${{ hashFiles('.github/scripts/package-windows.ps1') }}
       - name: Build the installer
         shell: pwsh
+        env:
+          PACKAGE_CACHE_DIR: ${{ runner.temp }}/package-cache
         run: ./.github/scripts/package-windows.ps1 -Arch ${{ matrix.arch }} -Bin target/release -App app-bundle -Out dist -Fast
       - name: End-to-end test
         shell: pwsh
