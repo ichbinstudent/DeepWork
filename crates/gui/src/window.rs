@@ -190,12 +190,15 @@ impl ShellUpdater {
         let caps = self.ctx.store.capabilities();
         let status = self.ctx.store.status().unwrap();
         self.nav.sync_visibility(&self.ctx, &caps, &status);
-        self.banners.update_online(&self.ctx, &status);
+        let banner_fallbacks = self.nav.focus_fallbacks();
+        let banner_refs: Vec<&gtk::Widget> = banner_fallbacks.iter().collect();
+        self.banners.update_online(&self.ctx, &status, &banner_refs);
         self.nav.set_service_online(&status);
     }
 
     fn update_offline(&self) {
-        self.banners.hide_recovery();
+        self.banners
+            .hide_recovery(&[self.offline.retry_btn.upcast_ref()]);
         let err = self.ctx.store.error();
         log_offline_error(err.as_ref(), &self.last_offline_error);
         let presentation = offline::offline_presentation(err.as_ref());

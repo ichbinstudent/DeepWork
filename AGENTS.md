@@ -136,13 +136,14 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
 - `just actionlint` — `actionlint` across `.github/workflows/*.yml`
 - `just check-py` — `python3 -m py_compile` across `.github/scripts/*.py` (using a temporary `PYTHONPYCACHEPREFIX`)
+- `just namcap` — optional `namcap` lint of `packaging/arch/PKGBUILD` when `namcap` is installed
 - `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`
 - `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`, `test-ps1`
 - `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `test-ps1`, `check-linux-meta`, `lint-scripts`)
 
 ## Linux Packaging and Package Lints
 
-Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` validate generated Linux packages before publishing.
+`.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `.github/workflows/pacman.yml` validate generated Linux packages before publishing.
 
 Build the Linux packages locally (produces `.tar.gz`, `.deb`, `.rpm`, and debug symbols in `dist/`):
 
@@ -162,6 +163,19 @@ Validate the Fedora RPM package (requires `rpmlint`, e.g., on Fedora):
 
 ```bash
 rpmlint dist/*.rpm
+```
+
+Validate the Arch Linux `PKGBUILD` template (requires `namcap`):
+
+```bash
+.github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD
+```
+
+Build and validate the Arch Linux package (requires an unprivileged user on Arch Linux with `base-devel` and `namcap`):
+
+```bash
+.github/scripts/package-arch.sh dist/deepwork-*-linux-x86_64.tar.gz dist/arch
+.github/scripts/lint-arch-package.sh dist/arch/*.pkg.tar.zst
 ```
 
 ## Workflow Guardrails

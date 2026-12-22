@@ -17,7 +17,7 @@ use super::timers::attach_periodic_timer;
 use super::undo_grace::confirm_undo_grace;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{AsyncFocusGuard, present_alert_dialog_with_focus, present_dialog_with_focus};
 use crate::window::Ctx;
 
 /// Ask for explicit confirmation before stopping a running block.
@@ -65,13 +65,12 @@ pub fn confirm_stop(ctx: &Rc<Ctx>, block: &BlockStatus) {
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let (ctx2, id) = (ctx.clone(), block.id.clone());
-    d.connect_response(None, move |_, resp| {
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
         if resp == "stop" {
             let id = id.clone();
             ctx2.act(move |c| c.stop_block(&id), |_| {});
         }
     });
-    d.present(Some(&ctx.window));
 }
 
 /// Ask for explicit confirmation before freezing the computer.
@@ -105,7 +104,7 @@ pub fn confirm_freeze_with_hooks(
 
     let ctx2 = ctx.clone();
     let on_done = Rc::new(on_done);
-    d.connect_response(None, move |_, r| {
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |r| {
         if r != "freeze" {
             return;
         }
@@ -118,7 +117,6 @@ pub fn confirm_freeze_with_hooks(
             },
         );
     });
-    d.present(Some(&ctx.window));
 }
 
 /// Ask for explicit confirmation before freezing the computer for `minutes`.
@@ -189,17 +187,6 @@ impl DialogPhase {
     pub(super) fn mark_canceled(&mut self) {
         if *self != Self::Completed {
             *self = Self::Canceled;
-        }
-    }
-}
-
-fn restore_focus_chain(guard: &AsyncFocusGuard, fallbacks: &[&gtk::Widget]) {
-    if guard.restore() {
-        return;
-    }
-    for widget in fallbacks {
-        if guard.restore_to(*widget) {
-            return;
         }
     }
 }
@@ -301,7 +288,7 @@ impl CooldownDialogController {
                 self.update_phase(DialogPhase::finish_idle);
                 self.refresh_ui();
                 if let Some(guard) = focus_guard {
-                    restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
+                    guard.restore_or_fallback(&[self.keep.upcast_ref()]);
                 }
             }
             Err(e) => {
@@ -313,7 +300,7 @@ impl CooldownDialogController {
                 } else {
                     self.refresh_ui();
                     if let Some(guard) = focus_guard {
-                        restore_focus_chain(&guard, &[self.keep.upcast_ref()]);
+                        guard.restore_or_fallback(&[self.keep.upcast_ref()]);
                     }
                 }
             }
@@ -360,10 +347,8 @@ impl CooldownDialogController {
                         ctrl.refresh_ui();
                     }
                 }
-                restore_focus_chain(
-                    &focus_guard,
-                    &[ctrl.confirm.upcast_ref(), ctrl.keep.upcast_ref()],
-                );
+                focus_guard
+                    .restore_or_fallback(&[ctrl.confirm.upcast_ref(), ctrl.keep.upcast_ref()]);
             },
         );
     }

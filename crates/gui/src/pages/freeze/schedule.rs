@@ -9,7 +9,10 @@ use deepwork_core::client::ClientError;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{ErrorCode, Status};
 
-use crate::util::{AsyncFocusGuard, FormError, log_and_format_client_error};
+use crate::util::{
+    AsyncFocusGuard, FormError, log_and_format_client_error, present_alert_dialog_with_focus,
+    set_sensitive_with_fallback, set_visible_with_fallback,
+};
 use crate::widgets::schedule::ScheduleGrid;
 use crate::window::Ctx;
 
@@ -157,6 +160,10 @@ impl ScheduleSection {
         section
     }
 
+    pub(super) fn focus_fallback(&self) -> gtk::Widget {
+        self.sched_switch.clone().upcast()
+    }
+
     pub(super) fn update(&self, status: &Status, freeze_supported: bool, frozen: bool, now: f64) {
         self.root.set_sensitive(freeze_supported && !frozen);
 
@@ -188,14 +195,18 @@ impl ScheduleSection {
             self.next_row.set_visible(true);
             self.next_row.set_title(&display.title);
             self.next_row.set_subtitle(&display.subtitle);
-            self.skip_btn.set_visible(display.can_skip);
+            set_visible_with_fallback(
+                &self.skip_btn,
+                display.can_skip,
+                &[self.sched_switch.upcast_ref()],
+            );
             if display.imminent {
                 self.skip_btn.add_css_class("suggested-action");
             } else {
                 self.skip_btn.remove_css_class("suggested-action");
             }
         } else {
-            self.next_row.set_visible(false);
+            set_visible_with_fallback(&self.next_row, false, &[self.sched_switch.upcast_ref()]);
         }
 
         self.set_cooldown_until(status.freeze_exit_cooldown_until, now);
@@ -278,13 +289,19 @@ impl ScheduleSection {
     }
 
     fn refresh_draft_ui(&self) {
-        let (subtitle, can_act) = {
+        let (subtitle, can_act, saving) = {
             let st = self.state.borrow();
-            (st.subtitle(), st.can_save_or_reset())
+            (st.subtitle(), st.can_save_or_reset(), st.is_saving())
         };
         self.sched_switch.set_subtitle(&subtitle);
-        self.save_btn.set_sensitive(can_act);
-        self.reset_btn.set_sensitive(can_act);
+        if saving {
+            self.save_btn.set_sensitive(false);
+            self.reset_btn.set_sensitive(false);
+        } else {
+            let fallbacks: [&gtk::Widget; 1] = [self.sched_switch.upcast_ref()];
+            set_sensitive_with_fallback(&self.save_btn, can_act, &fallbacks);
+            set_sensitive_with_fallback(&self.reset_btn, can_act, &fallbacks);
+        }
     }
 
     fn sync_widgets(&self, ranges: &[[u32; 2]], enabled: bool) {
@@ -369,14 +386,18 @@ impl ScheduleSection {
         d.set_close_response("cancel");
 
         let (ctx2, section) = (ctx.clone(), self.clone());
-        d.connect_response(None, move |_, resp| {
-            if resp == "confirm" {
-                section.commit_save(&ctx2, settings.clone(), focus_guard.clone());
-            } else {
-                focus_guard.restore();
-            }
-        });
-        d.present(Some(&ctx.window));
+        present_alert_dialog_with_focus(
+            &d,
+            &ctx.window,
+            &[self.sched_switch.upcast_ref()],
+            move |resp| {
+                if resp == "confirm" {
+                    section.commit_save(&ctx2, settings.clone(), focus_guard.clone());
+                } else {
+                    focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
+                }
+            },
+        );
     }
 
     fn commit_save(&self, ctx: &Rc<Ctx>, settings: Settings, focus_guard: AsyncFocusGuard) {
@@ -425,7 +446,7 @@ impl ScheduleSection {
             }
         }
         self.refresh_draft_ui();
-        focus_guard.restore();
+        focus_guard.restore_or_fallback(&[self.sched_switch.upcast_ref()]);
     }
 
     fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
@@ -446,30 +467,34 @@ impl ScheduleSection {
         d.set_close_response("cancel");
 
         let (ctx2, section, btn) = (ctx.clone(), self.clone(), btn.clone());
-        d.connect_response(None, move |_, resp| {
-            if resp != "skip" {
-                focus_guard.restore();
-                return;
-            }
-            btn.set_sensitive(false);
-            let (btn2, section2, ctx3, focus_guard) = (
-                btn.clone(),
-                section.clone(),
-                ctx2.clone(),
-                focus_guard.clone(),
-            );
-            ctx2.store.run_and_refresh(
-                move |c| c.skip_next_freeze().map(|_| ()),
-                move |res| {
-                    btn2.set_sensitive(true);
-                    if let Err(e) = res {
-                        section2.show_cooldown_or_error(&ctx3, &e);
-                    }
-                    focus_guard.restore();
-                },
-            );
-        });
-        d.present(Some(&ctx.window));
+        present_alert_dialog_with_focus(
+            &d,
+            &ctx.window,
+            &[self.sched_switch.upcast_ref()],
+            move |resp| {
+                if resp != "skip" {
+                    focus_guard.restore_or_fallback(&[section.sched_switch.upcast_ref()]);
+                    return;
+                }
+                btn.set_sensitive(false);
+                let (btn2, section2, ctx3, focus_guard) = (
+                    btn.clone(),
+                    section.clone(),
+                    ctx2.clone(),
+                    focus_guard.clone(),
+                );
+                ctx2.store.run_and_refresh(
+                    move |c| c.skip_next_freeze().map(|_| ()),
+                    move |res| {
+                        btn2.set_sensitive(true);
+                        if let Err(e) = res {
+                            section2.show_cooldown_or_error(&ctx3, &e);
+                        }
+                        focus_guard.restore_or_fallback(&[section2.sched_switch.upcast_ref()]);
+                    },
+                );
+            },
+        );
     }
 
     fn connect_signals(&self, ctx: &Rc<Ctx>) {
