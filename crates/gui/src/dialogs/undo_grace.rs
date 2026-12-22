@@ -6,13 +6,14 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 
+use super::timed::{MIN_EXPIRY_WARNING_SECONDS, set_timed_control_sensitive, timed_status_region};
 use super::timers::attach_periodic_timer;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus, set_sensitive_with_fallback};
+use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
 use crate::window::Ctx;
 
-const UNDO_GRACE_WARNING_SECONDS: f64 = 15.0;
+const UNDO_GRACE_WARNING_SECONDS: f64 = MIN_EXPIRY_WARNING_SECONDS;
 pub(crate) const UNDO_GRACE_ANNOUNCE_KEY: &str = "undo_grace";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +124,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
         .wrap(true)
         .css_classes(["muted-text"])
         .build();
-    let timer_box = a11y::status_region(4, "Undo grace status");
-    timer_box.set_orientation(gtk::Orientation::Vertical);
-    timer_box.set_halign(gtk::Align::Center);
+    let timer_box = timed_status_region(4, "Undo grace status");
     timer_box.append(&countdown);
     timer_box.append(&detail);
     content.append(&timer_box);
@@ -173,11 +172,11 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let view = describe_undo_grace(b.undo_grace_until, now, b.config.lock);
             countdown.set_label(&view.countdown);
             detail.set_label(&view.detail);
-            if in_flight.get() {
-                undo.set_sensitive(false);
-            } else {
-                set_sensitive_with_fallback(&undo, view.can_undo, &[keep.upcast_ref()]);
-            }
+            set_timed_control_sensitive(
+                &undo,
+                view.can_undo && !in_flight.get(),
+                &[keep.upcast_ref()],
+            );
             ctx.announce_change(
                 UNDO_GRACE_ANNOUNCE_KEY,
                 view.phase.state_key(),

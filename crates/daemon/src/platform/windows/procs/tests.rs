@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,40 @@ fn first_arguments() {
     assert_eq!(first_argument(r#""C:\a b\x.exe" -v"#), r"C:\a b\x.exe");
     assert_eq!(first_argument(r"C:\x.exe  -v"), r"C:\x.exe");
     assert_eq!(first_argument(""), "");
+}
+
+#[test]
+fn encodes_wide_strings() {
+    assert_eq!(encode_wide(""), vec![0]);
+    assert_eq!(encode_wide("ab"), vec![b'a' as u16, b'b' as u16, 0]);
+    let desktop = encode_wide(r"winsta0\default");
+    assert_eq!(desktop.last(), Some(&0));
+    assert_eq!(text(&desktop), r"winsta0\default");
+    // Surrogate pair (U+1F680) round-trips with trailing NUL.
+    let emoji = encode_wide("🚀");
+    assert_eq!(emoji, vec![0xD83D, 0xDE80, 0]);
+    assert_eq!(text(&emoji), "🚀");
+}
+
+#[test]
+fn formats_helper_command_lines() {
+    let exe = Path::new(r"C:\Program Files\DeepWork\deepwork-daemon.exe");
+    assert_eq!(
+        format_helper_command_line(exe, &[CLOSE_WINDOWS, "10,20"]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-windows 10,20"#
+    );
+    assert_eq!(
+        format_helper_command_line(exe, &[CLOSE_WINDOW_TITLES, "deadbeef"]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-window-titles deadbeef"#
+    );
+    assert_eq!(
+        format_helper_command_line(exe, &[QUERY_SESSION_ACTIVITY]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --query-session-activity"#
+    );
+    assert_eq!(
+        format_helper_command_line(exe, &[]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe""#
+    );
 }
 
 #[test]

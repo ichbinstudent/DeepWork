@@ -8,6 +8,7 @@ mod lists;
 mod schedule_pause;
 mod start;
 mod take_break;
+mod timed;
 mod timers;
 mod undo_grace;
 mod unlock;
@@ -35,6 +36,13 @@ pub(crate) use exit_cooldown::{
 pub use limits::blocking_limits;
 pub use lists::{choose_lists, edit_custom_list, refresh_custom_list};
 pub use schedule_pause::{pause_schedule, resume_schedule, skip_next_schedule};
+#[cfg(test)]
+pub(crate) use undo_grace::{UNDO_GRACE_ANNOUNCE_KEY, UndoGracePhase, describe_undo_grace};
+#[cfg(test)]
+pub(crate) use unlock_cooldown::{
+    UNLOCK_COOLDOWN_ANNOUNCE_KEY, UNLOCK_COOLDOWN_WARNING_SECONDS, UnlockCooldownPhase,
+    describe_unlock_cooldown, unlock_cooldown_status_box,
+};
 // Preserved as a public `crate::dialogs` export for the shared dialog API contract.
 #[allow(unused_imports)]
 pub use start::{confirm_strict_start, confirm_strict_start_blocks};

@@ -5,29 +5,17 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::model::MAX_FREEZE_MINUTES;
-use deepwork_core::until::{
-    LocalDateTimeTarget, default_until_target, next_local_occurrence, target_to_minutes,
-};
+use deepwork_core::until::{default_until_target, target_to_minutes};
 use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, FormError, WrapToggleGroup, set_visible_with_fallback};
+use crate::util::{
+    AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, WrapToggleGroup,
+    set_visible_with_fallback,
+};
 use crate::window::Ctx;
 
-use super::state::{CHOICES, ImmediateFreezeState, MODE_CHOICES, MODE_DURATION, MODE_UNTIL};
-
-fn select_calendar_date(cal: &gtk::Calendar, date: (i16, i8, i8)) {
-    if let Ok(dt) = gtk::glib::DateTime::from_local(
-        i32::from(date.0),
-        i32::from(date.1),
-        i32::from(date.2),
-        12,
-        0,
-        0.0,
-    ) {
-        cal.select_day(&dt);
-    }
-}
+use super::state::{CHOICES, ImmediateFreezeState};
 
 #[derive(Clone)]
 pub(super) struct ImmediateSection {
@@ -37,14 +25,8 @@ pub(super) struct ImmediateSection {
     toggles: WrapToggleGroup,
     custom: adw::SpinRow,
     immediate_group: adw::PreferencesGroup,
-    until_box: gtk::Box,
     until_preview: gtk::Label,
-    until_hour: adw::SpinRow,
-    until_minute: adw::SpinRow,
-    date_row: adw::ActionRow,
-    cal: gtk::Calendar,
-    pop: gtk::Popover,
-    until_error: FormError,
+    until: UntilPicker,
     go: gtk::Button,
 }
 
@@ -52,7 +34,7 @@ impl ImmediateSection {
     pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
         let init_now = deepwork_core::now();
         let init_target = default_until_target(init_now, 30, None);
-        let state = Rc::new(RefCell::new(ImmediateFreezeState::new(init_target)));
+        let state = Rc::new(RefCell::new(ImmediateFreezeState::new()));
 
         let mode_toggles = WrapToggleGroup::new(MODE_CHOICES);
         a11y::set_label(
@@ -75,44 +57,12 @@ impl ImmediateSection {
         immediate_group.add(&custom);
 
         let until_preview = gtk::Label::builder().css_classes(["muted-text"]).build();
-        let until_hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
-        until_hour.set_title("Hour");
-        let until_minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
-        until_minute.set_title("Minute");
-        let date_row = adw::ActionRow::builder().title("Date").build();
-        let cal = gtk::Calendar::new();
-        a11y::set_label(&cal, "Freeze until date");
-        let pop = gtk::Popover::builder().child(&cal).build();
-        let date_btn = gtk::MenuButton::builder()
-            .icon_name("x-office-calendar-symbolic")
-            .tooltip_text("Choose date")
-            .popover(&pop)
-            .valign(gtk::Align::Center)
-            .build();
-        a11y::set_label(&date_btn, "Choose date");
-        date_btn.add_css_class("flat");
-        date_row.add_suffix(&date_btn);
-
-        let until_group = adw::PreferencesGroup::new();
-        until_group.add(&until_hour);
-        until_group.add(&until_minute);
-        until_group.add(&date_row);
-        let until_error = FormError::new(&until_group);
-
-        let until_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .visible(false)
-            .build();
-        until_box.append(&until_preview);
-        until_box.append(&until_group);
-        until_box.append(until_error.widget());
-
-        state.borrow_mut().updating = true;
-        until_hour.set_value(f64::from(init_target.hour));
-        until_minute.set_value(f64::from(init_target.minute));
-        date_row.set_subtitle(&init_target.format_date_label(init_now));
-        state.borrow_mut().updating = false;
+        let until = UntilPicker::new(
+            "Freeze until date",
+            Some(until_preview.upcast_ref()),
+            init_now,
+            init_target,
+        );
 
         let go = gtk::Button::builder()
             .label("Freeze for 30 min")
@@ -128,7 +78,7 @@ impl ImmediateSection {
         root.append(&mode_toggles.widget);
         root.append(&toggles.widget);
         root.append(&immediate_group);
-        root.append(&until_box);
+        root.append(until.widget());
         root.append(&go);
 
         let section = Self {
@@ -138,14 +88,8 @@ impl ImmediateSection {
             toggles,
             custom,
             immediate_group,
-            until_box,
             until_preview,
-            until_hour,
-            until_minute,
-            date_row,
-            cal,
-            pop,
-            until_error,
+            until,
             go,
         };
         section.connect_signals(ctx);
@@ -157,20 +101,13 @@ impl ImmediateSection {
         set_visible_with_fallback(&self.root, !frozen, fallbacks);
     }
 
-    fn current_until_target(&self) -> LocalDateTimeTarget {
-        self.state.borrow().until_target(
-            self.until_hour.value() as u8,
-            self.until_minute.value() as u8,
-        )
-    }
-
     fn refresh(&self) {
         let (mode, minutes) = {
             let st = self.state.borrow();
             (st.mode, st.minutes)
         };
         if mode == MODE_DURATION {
-            self.until_error.clear();
+            self.until.clear_error();
             self.go.set_label(&format!(
                 "Freeze for {}",
                 format_duration(minutes as f64 * 60.0)
@@ -180,14 +117,14 @@ impl ImmediateSection {
             return;
         }
         let now = deepwork_core::now();
-        let target = self.current_until_target();
-        self.date_row.set_subtitle(&target.format_date_label(now));
+        let target = self.until.target();
+        self.until.sync_date_label(now);
         let resolved = target
             .resolve()
             .and_then(|ts| target_to_minutes(ts, now, MAX_FREEZE_MINUTES, None, "12 hours"));
         match resolved {
             Ok(m) => {
-                self.until_error.clear();
+                self.until.clear_error();
                 let until = format_time(now + m as f64 * 60.0);
                 let dur = format_duration(m as f64 * 60.0);
                 self.until_preview
@@ -196,9 +133,7 @@ impl ImmediateSection {
                 self.go.set_sensitive(true);
             }
             Err(msg) => {
-                if !self.until_error.is_showing(&msg) {
-                    self.until_error.set(&msg);
-                }
+                self.until.set_error(&msg);
                 self.until_preview.set_label("");
                 self.go.set_label("Freeze");
                 self.go.set_sensitive(false);
@@ -212,72 +147,19 @@ impl ImmediateSection {
     }
 
     fn on_mode_changed(&self, next_mode: u32) {
-        let default_target = {
+        let minutes = {
             let mut st = self.state.borrow_mut();
             st.mode = next_mode;
-            if next_mode == MODE_UNTIL && !st.date_pinned {
-                let def = default_until_target(deepwork_core::now(), st.minutes, None);
-                st.set_until_date(def.year, def.month, def.day);
-                st.updating = true;
-                Some(def)
-            } else {
-                None
-            }
+            st.minutes
         };
         let is_until = next_mode == MODE_UNTIL;
         self.toggles.widget.set_visible(!is_until);
         self.immediate_group.set_visible(!is_until);
-        self.until_box.set_visible(is_until);
-        if let Some(def) = default_target {
-            self.until_hour.set_value(f64::from(def.hour));
-            self.until_minute.set_value(f64::from(def.minute));
-            self.state.borrow_mut().updating = false;
+        self.until.set_visible(is_until);
+        if is_until {
+            self.until
+                .reset_if_unpinned(deepwork_core::now(), minutes, None);
         }
-        self.refresh();
-    }
-
-    fn on_until_time_changed(&self) {
-        let (updating, date_pinned) = {
-            let st = self.state.borrow();
-            (st.updating, st.date_pinned)
-        };
-        if updating {
-            return;
-        }
-        if !date_pinned
-            && let Ok((next, _)) = next_local_occurrence(
-                deepwork_core::now(),
-                self.until_hour.value() as u8,
-                self.until_minute.value() as u8,
-            )
-        {
-            self.state
-                .borrow_mut()
-                .set_until_date(next.year, next.month, next.day);
-        }
-        self.refresh();
-    }
-
-    fn on_calendar_show(&self) {
-        let date = {
-            let mut st = self.state.borrow_mut();
-            st.cal_syncing = true;
-            st.until_date
-        };
-        select_calendar_date(&self.cal, date);
-        self.state.borrow_mut().cal_syncing = false;
-        self.cal.grab_focus();
-    }
-
-    fn on_calendar_day_selected(&self) {
-        if self.state.borrow().cal_syncing {
-            return;
-        }
-        let d = self.cal.date();
-        self.state
-            .borrow_mut()
-            .pin_date(d.year() as i16, d.month() as i8, d.day_of_month() as i8);
-        self.pop.popdown();
         self.refresh();
     }
 
@@ -285,7 +167,8 @@ impl ImmediateSection {
         if mode == MODE_DURATION {
             return Ok(minutes);
         }
-        self.current_until_target()
+        self.until
+            .target()
             .resolve()
             .and_then(|ts| target_to_minutes(ts, now, MAX_FREEZE_MINUTES, None, "12 hours"))
     }
@@ -300,9 +183,7 @@ impl ImmediateSection {
         let resolved_minutes = match self.resolve_freeze_minutes(mode, minutes, now) {
             Ok(m) => m,
             Err(msg) => {
-                if !self.until_error.is_showing(&msg) {
-                    self.until_error.set(&msg);
-                }
+                self.until.set_error(&msg);
                 self.refresh();
                 focus_guard.restore();
                 return;
@@ -356,21 +237,9 @@ impl ImmediateSection {
             s.toggles.set_active(matched);
         });
 
-        for row in [&self.until_hour, &self.until_minute] {
-            let s = self.clone();
-            row.connect_value_notify(move |_| {
-                s.on_until_time_changed();
-            });
-        }
-
         let s = self.clone();
-        self.pop.connect_show(move |_| {
-            s.on_calendar_show();
-        });
-
-        let s = self.clone();
-        self.cal.connect_day_selected(move |_| {
-            s.on_calendar_day_selected();
+        self.until.connect_changed(move || {
+            s.refresh();
         });
 
         let (s, ctx) = (self.clone(), ctx.clone());
