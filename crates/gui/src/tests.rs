@@ -34,9 +34,12 @@ fn event_urgency_allowlist_and_levels() {
     for kind in [
         "app_blocked",
         "site_blocked",
+        "window_blocked",
         "block_started",
         "block_ended",
         "block_warning",
+        "usage_warning",
+        "usage_limit_reached",
         "break_started",
         "break_ended",
         "cooldown_ready",
@@ -102,6 +105,14 @@ fn notification_id_is_unique_for_lifecycle_and_shared_for_blocked_events() {
         notification_id(&event(13, "site_blocked")),
         "deepwork-site_blocked"
     );
+    assert_eq!(
+        notification_id(&event(14, "window_blocked")),
+        "deepwork-window_blocked"
+    );
+    assert_eq!(
+        notification_id(&event(15, "window_blocked")),
+        "deepwork-window_blocked"
+    );
 }
 
 #[test]
@@ -110,7 +121,7 @@ fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
     assert_eq!(event_urgency(&ev.kind), Some(NotificationUrgency::Info));
     assert_eq!(notification_id(&ev), "deepwork-site_blocked");
     assert_eq!(notification_default_action(&ev.kind), "app.open-focus");
-    assert_eq!(notification_default_action("app_blocked"), "app.show");
+    assert_eq!(notification_default_action("app_blocked"), "app.open-focus");
     assert_eq!(notification_default_action("block_started"), "app.show");
 
     // Constructing the gio::Notification with the default action succeeds headlessly.
@@ -120,6 +131,37 @@ fn site_blocked_event_uses_single_replacement_id_and_focus_action() {
         NotificationUrgency::Info,
         notification_default_action(&ev.kind),
     );
+}
+
+#[test]
+fn window_blocked_and_enforcement_events_open_focus() {
+    let first = event(20, "window_blocked");
+    let second = event(21, "window_blocked");
+    assert_eq!(event_urgency(&first.kind), Some(NotificationUrgency::Info));
+    assert_eq!(notification_id(&first), "deepwork-window_blocked");
+    assert_eq!(notification_id(&second), "deepwork-window_blocked");
+    assert_eq!(notification_default_action(&first.kind), "app.open-focus");
+
+    let _notification = build_notification(
+        &first.title,
+        &first.body,
+        NotificationUrgency::Info,
+        notification_default_action(&first.kind),
+    );
+
+    for kind in [
+        "app_blocked",
+        "window_blocked",
+        "block_warning",
+        "usage_warning",
+        "usage_limit_reached",
+    ] {
+        assert_eq!(
+            notification_default_action(kind),
+            "app.open-focus",
+            "expected app.open-focus for {kind}"
+        );
+    }
 }
 
 #[test]

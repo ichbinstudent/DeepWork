@@ -177,8 +177,8 @@ struct Shared {
     metered_activity: Mutex<HashMap<String, Instant>>,
     refused: AtomicU64,
     refusals: Mutex<RefusalTracker>,
-    /// Per-domain counts of matched blocklist refusals since the last drain.
-    blocked_counts: Mutex<BTreeMap<String, u32>>,
+    /// Per-`(domain, block_id)` counts of matched blocklist refusals since the last drain.
+    blocked_counts: Mutex<BTreeMap<(String, Option<String>), u32>>,
     /// Our own listening ports (connections to them aren't relayed).
     ports: Vec<u16>,
     /// Connections being handled, and how many may be: in all, and per user
@@ -331,36 +331,49 @@ impl Shared {
             .drain()
     }
 
-    fn record_blocked(&self, domain: &str) {
+    fn record_blocked(&self, domain: &str, block_id: Option<&str>) {
         if DOH_HOSTS.contains(&domain) {
             return;
         }
+        let key = (
+            domain.to_string(),
+            block_id.filter(|id| !id.is_empty()).map(str::to_string),
+        );
         let mut counts = self
             .blocked_counts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = counts.entry(domain.to_string()).or_default();
+        let entry = counts.entry(key).or_default();
         *entry = entry.saturating_add(1);
     }
 
-    fn record_blocked_host(&self, host: &str, rules: &WebRules) {
+    fn record_blocked_host(&self, host: &str, rules: &WebRules, block_id: Option<&str>) {
         if let Some(domain) = matched_domain(host, &rules.blocked) {
-            self.record_blocked(domain);
+            self.record_blocked(domain, block_id);
         } else {
             let normalized = host.trim_end_matches('.').to_ascii_lowercase();
             if is_name(&normalized) {
-                self.record_blocked(&normalized);
+                self.record_blocked(&normalized, block_id);
             }
         }
     }
 
-    fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
+    fn drain_blocked_counts_attributed(&self) -> BTreeMap<(String, Option<String>), u32> {
         std::mem::take(
             &mut *self
                 .blocked_counts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+    }
+
+    fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
+        let mut totals: BTreeMap<String, u32> = BTreeMap::new();
+        for ((domain, _), count) in self.drain_blocked_counts_attributed() {
+            let entry = totals.entry(domain).or_default();
+            *entry = entry.saturating_add(count);
+        }
+        totals
     }
 
     /// Connections one user may have: most, but never all, so others can
@@ -539,6 +552,10 @@ impl Proxy {
         self.shared.drain_blocked_counts()
     }
 
+    pub fn drain_blocked_counts_attributed(&self) -> BTreeMap<(String, Option<String>), u32> {
+        self.shared.drain_blocked_counts_attributed()
+    }
+
     pub fn set_metered(&self, rules: HashMap<String, WebRules>) {
         self.shared.set_metered(rules);
     }
@@ -706,11 +723,12 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) 
                 return Ok(());
             };
             if blocked.rules.is_blocked(&host) {
-                shared.record_blocked_host(&host, &blocked.rules);
                 let (rule, meta) = match blocked.match_host(&host) {
                     Some(m) => (m.rule, m.meta),
                     None => (host.clone(), None),
                 };
+                let block_id = meta.as_ref().map(|m| m.block_id.as_str());
+                shared.record_blocked_host(&host, &blocked.rules, block_id);
                 shared.record_refusal(&host, &rule, meta);
                 refuse(&client, shared, None);
                 return Ok(());
@@ -739,11 +757,12 @@ fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) 
                 match gate.feed(&buf[..n], &route, &mut out) {
                     Ok(()) => {}
                     Err(Stop::Blocked(host)) => {
-                        shared.record_blocked_host(&host, &route.blocked.rules);
                         let (rule, meta) = match route.blocked.match_host(&host) {
                             Some(m) => (m.rule, m.meta),
                             None => (host.clone(), None),
                         };
+                        let block_id = meta.as_ref().map(|m| m.block_id.as_str());
+                        shared.record_blocked_host(&host, &route.blocked.rules, block_id);
                         shared.record_refusal(&host, &rule, meta.clone());
                         refuse(
                             &client,
@@ -886,12 +905,13 @@ fn pump_http(
             // The client retries on a new connection, where it gets the
             // block page.
             if let Stop::Blocked(host) = stop {
-                shared.record_blocked_host(&host, &blocked.rules);
                 shared.refused.fetch_add(1, Ordering::Relaxed);
                 let (rule, meta) = match blocked.match_host(&host) {
                     Some(m) => (m.rule, m.meta),
                     None => (host.clone(), None),
                 };
+                let block_id = meta.as_ref().map(|m| m.block_id.as_str());
+                shared.record_blocked_host(&host, &blocked.rules, block_id);
                 shared.record_refusal(&host, &rule, meta);
             }
             return Err(io::ErrorKind::PermissionDenied.into());

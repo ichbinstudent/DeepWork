@@ -1,6 +1,4 @@
-use std::collections::BTreeMap;
-
-use deepwork_core::model::{DAY, hash_password, today_key, verify_password};
+use deepwork_core::model::{hash_password, verify_password};
 use deepwork_core::protocol::{Request, Response};
 use serde::Serialize;
 
@@ -19,16 +17,33 @@ impl Daemon {
                     .filter(|e| e.seq > *since)
                     .collect::<Vec<_>>(),
             )),
-            Request::Stats { days } => {
-                let cutoff = today_key(now - (*days).min(400) as f64 * DAY);
-                Some(encode_ok(
-                    self.p
-                        .stats
-                        .iter()
-                        .filter(|(k, _)| **k > cutoff)
-                        .collect::<BTreeMap<_, _>>(),
-                ))
-            }
+            Request::Stats {
+                days,
+                start_date,
+                end_date,
+                block_id,
+            } => Some(encode_ok(self.query_stats(
+                *days,
+                start_date.as_deref(),
+                end_date.as_deref(),
+                block_id.as_deref(),
+                now,
+            ))),
+            Request::SessionHistory {
+                start_date,
+                end_date,
+                block_id,
+                query,
+                offset,
+                limit,
+            } => Some(encode_ok(self.query_session_history(
+                start_date.as_deref(),
+                end_date.as_deref(),
+                block_id.as_deref(),
+                query.as_deref(),
+                *offset,
+                *limit,
+            ))),
             Request::ExportConfig { include_stats } => {
                 Some(self.export_config_wire(*include_stats, now))
             }
@@ -136,7 +151,9 @@ impl Daemon {
             | Request::Status { .. }
             | Request::Events { .. }
             | Request::Stats { .. }
+            | Request::SessionHistory { .. }
             | Request::ExportConfig { .. } => unreachable!("handled by dispatch_read_wire"),
+            Request::UpdateSessionNote { id, note } => wrap(self.update_session_note(&id, note)),
             Request::CreateBlock { config, .. } => wrap(self.create(config, password_hash, now)),
             Request::UpdateBlock { id, config, .. } => {
                 wrap(self.update(&id, config, password_hash, now))

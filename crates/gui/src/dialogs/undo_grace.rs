@@ -254,9 +254,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
                         Err(e) => {
                             error2.set(&crate::util::log_and_format_client_error(&e));
                             refresh2();
-                            if !focus_guard.restore() {
-                                focus_guard.restore_to(&keep2);
-                            }
+                            focus_guard.restore_or_fallback(&[keep2.upcast_ref()]);
                         }
                     }
                 },

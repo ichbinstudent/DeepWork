@@ -258,7 +258,7 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     stack.set_visible_child_name("loading");
 
     let dialog = dialog_shell(scope.dialog_title(), 520, &stack);
-    dialog.present(Some(&ctx.window));
+    present_dialog_with_focus(&dialog, &ctx.window, None::<&gtk::Widget>);
 
     let id_rpc = block.id.clone();
     let id = block.id.clone();

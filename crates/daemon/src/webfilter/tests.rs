@@ -688,6 +688,7 @@ fn webfilter_allowlist_and_intersection_rules() {
 fn block_page_renders_escaped_custom_message_and_falls_back_to_default() {
     let now = 1_700_000_000.0;
     let custom = BlockMeta {
+        block_id: "b1".into(),
         block_name: "Milestone".into(),
         unblock_at: Some(now + 600.0),
         break_available: false,
@@ -711,6 +712,7 @@ fn block_page_renders_escaped_custom_message_and_falls_back_to_default() {
 #[test]
 fn block_meta_merge_preserves_winning_owner_message_and_redirect() {
     let mut short = BlockMeta {
+        block_id: "short-id".into(),
         block_name: "Short".into(),
         unblock_at: Some(1_700_001_000.0),
         break_available: true,
@@ -718,6 +720,7 @@ fn block_meta_merge_preserves_winning_owner_message_and_redirect() {
         redirect_url: Some("https://short.example".into()),
     };
     let long = BlockMeta {
+        block_id: "long-id".into(),
         block_name: "Long".into(),
         unblock_at: Some(1_700_003_600.0),
         break_available: false,
@@ -725,6 +728,7 @@ fn block_meta_merge_preserves_winning_owner_message_and_redirect() {
         redirect_url: Some("https://long.example".into()),
     };
     short.merge(&long);
+    assert_eq!(short.block_id, "long-id");
     assert_eq!(short.block_name, "Long");
     assert_eq!(short.message.as_deref(), Some("Long msg"));
     assert_eq!(short.redirect_url.as_deref(), Some("https://long.example"));

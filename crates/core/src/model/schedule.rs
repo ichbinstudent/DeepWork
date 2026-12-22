@@ -120,6 +120,55 @@ pub fn zones_differ(a: &TimeZone, b: &TimeZone, ts: f64) -> bool {
     utc_offset(a, ts) != utc_offset(b, ts)
 }
 
+/// Enumerate inclusive `"YYYY-MM-DD"` dates from `start` through `end`,
+/// rejecting invalid dates, inverted ranges, or spans exceeding `max_days`.
+pub fn enumerate_date_range(
+    start: &str,
+    end: &str,
+    max_days: i32,
+) -> Result<Vec<String>, &'static str> {
+    let start: jiff::civil::Date = start
+        .trim()
+        .parse()
+        .map_err(|_| "Start date must use YYYY-MM-DD format")?;
+    let end: jiff::civil::Date = end
+        .trim()
+        .parse()
+        .map_err(|_| "End date must use YYYY-MM-DD format")?;
+    if start > end {
+        return Err("Start date must be on or before end date");
+    }
+    let span = start
+        .until(end)
+        .map_err(|_| "Invalid date range")?
+        .get_days();
+    if span >= max_days {
+        return Err("Date range cannot exceed 400 days");
+    }
+    let mut dates = Vec::with_capacity((span + 1) as usize);
+    let mut cur = start;
+    while cur <= end {
+        dates.push(cur.to_string());
+        let Ok(next) = cur.tomorrow() else { break };
+        cur = next;
+    }
+    Ok(dates)
+}
+
+/// Return Monday-zero weekday index (`0..=6`) for a `"YYYY-MM-DD"` key.
+pub fn weekday_index_for_date_key(date_key: &str) -> Option<usize> {
+    let date: jiff::civil::Date = date_key.parse().ok()?;
+    Some(date.weekday().to_monday_zero_offset() as usize)
+}
+
+/// Format a unix timestamp (seconds) in the local system timezone using a
+/// `strftime` format string.
+pub fn format_local_timestamp(ts: f64, fmt: &str) -> String {
+    local_time_in(ts, &system_zone())
+        .map(|z| z.strftime(fmt).to_string())
+        .unwrap_or_default()
+}
+
 /// A Unix timestamp in the time zone schedules follow.
 pub fn local_time(ts: f64) -> Option<jiff::ZonedDateTime> {
     local_time_in(ts, &current_zone())

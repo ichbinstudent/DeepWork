@@ -59,6 +59,8 @@ pub struct ExportBundle {
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<Stats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<SessionRecord>>,
 }
 
 /// How [`Request::ImportConfig`] reconciles imported blocks with existing ones.
@@ -87,8 +89,18 @@ pub struct ImportReport {
     pub custom_lists_skipped: usize,
     pub settings_applied: bool,
     pub stats_days_merged: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sessions_merged: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn default_session_limit() -> usize {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +115,32 @@ pub enum Request {
         since: u64,
     },
     Stats {
+        #[serde(default)]
         days: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+    },
+    SessionHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_date: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_session_limit")]
+        limit: usize,
+    },
+    UpdateSessionNote {
+        id: String,
+        note: String,
     },
     CreateBlock {
         config: BlockConfig,
@@ -617,6 +654,19 @@ pub struct Event {
     pub body: String,
 }
 
+/// Per-block daily statistics breakdown stored inside [`DayStats::blocks`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockDayStats {
+    pub focus_seconds: f64,
+    pub blocked_apps: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, u32>,
+    pub blocked_websites: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub websites: BTreeMap<String, u32>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DayStats {
@@ -625,10 +675,57 @@ pub struct DayStats {
     pub apps: BTreeMap<String, u32>,
     pub blocked_websites: u32,
     pub websites: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, BlockDayStats>,
 }
 
 /// date (YYYY-MM-DD) -> stats
 pub type Stats = BTreeMap<String, DayStats>;
+
+/// What triggered a focus session in [`SessionRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTrigger {
+    #[default]
+    Manual,
+    Scheduled,
+    UsageLimit,
+    Freeze,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Well-known [`SessionRecord::block_id`] used for computer freeze sessions.
+pub const FREEZE_SESSION_BLOCK_ID: &str = "freeze";
+
+/// Maximum length in characters for [`SessionRecord::note`].
+pub const MAX_SESSION_NOTE_CHARS: usize = 500;
+
+/// A single recorded focus session persisted in the daemon's session history.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionRecord {
+    pub id: String,
+    pub block_id: String,
+    pub block_name: String,
+    pub trigger: SessionTrigger,
+    pub start_ts: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ts: Option<f64>,
+    pub focus_seconds: f64,
+    pub blocked_count: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+/// Paginated response for [`Request::SessionHistory`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionHistoryPage {
+    pub sessions: Vec<SessionRecord>,
+    pub total: usize,
+    pub has_more: bool,
+}
 
 #[cfg(test)]
 mod tests {
@@ -656,6 +753,7 @@ mod tests {
             apps: BTreeMap::from([("discord".into(), 1)]),
             blocked_websites: 9,
             websites,
+            ..Default::default()
         };
         let json = serde_json::to_string(&original).unwrap();
         let parsed: DayStats = serde_json::from_str(&json).unwrap();
@@ -771,5 +869,66 @@ mod tests {
         assert_eq!(json, r#"{"cmd":"dismiss_state_recovery"}"#);
         let parsed: Request = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed, Request::DismissStateRecovery));
+    }
+
+    #[test]
+    fn legacy_day_stats_and_settings_deserialize_with_defaults() {
+        let legacy_day = r#"{"focus_seconds": 900.0, "blocked_apps": 1, "apps": {"steam": 1}}"#;
+        let day: DayStats = serde_json::from_str(legacy_day).unwrap();
+        assert!(day.blocks.is_empty());
+
+        let legacy_settings = r#"{"block_doh": true, "https_filter": false}"#;
+        let settings: Settings = serde_json::from_str(legacy_settings).unwrap();
+        assert_eq!(
+            settings.streak_goal_minutes,
+            crate::model::DEFAULT_STREAK_GOAL_MINUTES
+        );
+        // Default streak_goal_minutes is omitted on the wire to stay within Status wire budget.
+        let serialized = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!serialized.contains("streak_goal_minutes"));
+
+        let custom = Settings {
+            streak_goal_minutes: 30,
+            ..Default::default()
+        };
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert!(custom_json.contains("\"streak_goal_minutes\":30"));
+        let parsed: Settings = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(parsed.streak_goal_minutes, 30);
+
+        assert!(crate::model::validate_streak_goal_minutes(0).is_err());
+        assert!(crate::model::validate_streak_goal_minutes(1).is_ok());
+        assert!(crate::model::validate_streak_goal_minutes(1440).is_ok());
+        assert!(crate::model::validate_streak_goal_minutes(1441).is_err());
+    }
+
+    #[test]
+    fn legacy_stats_request_and_session_record_round_trip() {
+        let legacy_req = r#"{"cmd":"stats","days":60}"#;
+        let req: Request = serde_json::from_str(legacy_req).unwrap();
+        assert!(matches!(
+            req,
+            Request::Stats {
+                days: 60,
+                start_date: None,
+                end_date: None,
+                block_id: None
+            }
+        ));
+
+        let rec = SessionRecord {
+            id: "sess-1".into(),
+            block_id: "b1".into(),
+            block_name: "Deep Work".into(),
+            trigger: SessionTrigger::Manual,
+            start_ts: 1_700_000_000.0,
+            end_ts: Some(1_700_001_800.0),
+            focus_seconds: 1800.0,
+            blocked_count: 3,
+            note: "Finished draft".into(),
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        let parsed: SessionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, rec);
     }
 }

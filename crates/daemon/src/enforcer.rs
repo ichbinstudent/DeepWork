@@ -692,11 +692,13 @@ impl Enforcer {
             .unwrap_or_default()
     }
 
-    pub fn drain_blocked_websites(&mut self) -> std::collections::BTreeMap<String, u32> {
+    pub fn drain_blocked_websites_attributed(
+        &mut self,
+    ) -> std::collections::BTreeMap<(String, Option<String>), u32> {
         self.platform
             .net
             .as_mut()
-            .map(|n| n.drain_blocked_websites())
+            .map(|n| n.drain_blocked_websites_attributed())
             .unwrap_or_default()
     }
 

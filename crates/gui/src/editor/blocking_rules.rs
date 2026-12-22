@@ -14,7 +14,8 @@ use crate::a11y;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    decorative_gicon, decorative_icon, icon_button_labeled, pill, plural, rebuild_listbox,
+    AsyncFocusGuard, decorative_gicon, decorative_icon, focus_listbox, has_focus_within,
+    icon_button_labeled, pill, plural, present_alert_dialog_with_focus, rebuild_listbox,
     set_control_name, set_row_key,
 };
 
@@ -513,7 +514,9 @@ fn render_sites(ed: &Rc<Editor>) {
                     .build();
                 set_row_key(&more, "__more__");
                 let ed2 = ed.clone();
-                more.connect_activated(move |_| {
+                more.connect_activated(move |row| {
+                    let had_focus = has_focus_within(row);
+                    let first_new_index = row.index();
                     let next_limit = ed2.sites_limit.get().saturating_add(PAGE_SIZE);
                     ed2.sites_limit.set(next_limit);
                     render_sites(&ed2);
@@ -522,6 +525,14 @@ fn render_sites(ed: &Rc<Editor>) {
                         &format_show_more_announcement(shown, matched, "website", "websites"),
                         gtk::AccessibleAnnouncementPriority::Medium,
                     );
+                    if had_focus {
+                        focus_listbox(
+                            &ed2.sites,
+                            None,
+                            first_new_index,
+                            &[ed2.add_site.upcast_ref(), ed2.sites_search.upcast_ref()],
+                        );
+                    }
                 });
                 sites_box.append(&more);
             }
@@ -549,14 +560,15 @@ fn render_sites(ed: &Rc<Editor>) {
                     d.set_default_response(Some("cancel"));
                     d.set_close_response("cancel");
                     let ed3 = ed2.clone();
-                    d.connect_response(None, move |_, r| {
+                    let fallbacks: [&gtk::Widget; 2] =
+                        [ed2.add_site.upcast_ref(), ed2.sites_search.upcast_ref()];
+                    present_alert_dialog_with_focus(&d, &ed2.ctx.window, &fallbacks, move |r| {
                         if r == "remove" {
                             ed3.draft.borrow_mut().clear_sites();
                             ed3.sites_limit.set(PAGE_SIZE);
                             render_sites(&ed3);
                         }
                     });
-                    d.present(Some(&ed2.ctx.window));
                 });
                 sites_box.append(&clear);
             }
@@ -776,7 +788,7 @@ async fn import_file_async(
     Ok(parsed)
 }
 
-fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable) {
+fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable, focus_guard: &AsyncFocusGuard) {
     let mut slot = ed.import_cancellable.borrow_mut();
     if slot.as_ref() == Some(cancellable) {
         *slot = None;
@@ -784,6 +796,7 @@ fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable) {
     ed.importing.set(false);
     ed.import_sites
         .set_sensitive(ed.draft.borrow().can_add_sites());
+    focus_guard.restore_or_fallback(&[ed.add_site.upcast_ref(), ed.sites_search.upcast_ref()]);
 }
 
 #[cfg(test)]
@@ -842,6 +855,7 @@ fn import_sites(ed: &Rc<Editor>) {
         .filters(&filters)
         .build();
 
+    let focus_guard = AsyncFocusGuard::capture(&ed.import_sites);
     let cancellable = gio::Cancellable::new();
     ed.importing.set(true);
     ed.import_sites.set_sensitive(false);
@@ -858,13 +872,14 @@ fn import_sites(ed: &Rc<Editor>) {
                 if !cancellable_cb.is_cancelled()
                     && let Some(ed) = ed_weak.upgrade()
                 {
-                    finish_import_guard(&ed, &cancellable_cb);
+                    finish_import_guard(&ed, &cancellable_cb, &focus_guard);
                 }
                 return;
             };
             let ed_weak = ed_weak.clone();
             let sites_weak = sites_weak.clone();
             let cancellable = cancellable_cb.clone();
+            let focus_guard = focus_guard.clone();
             glib::spawn_future_local(async move {
                 let result = import_file_async(file, MAX_IMPORT_BYTES, cancellable.clone()).await;
                 if cancellable.is_cancelled() {
@@ -875,7 +890,6 @@ fn import_sites(ed: &Rc<Editor>) {
                 };
                 match result {
                     Ok(parsed) => {
-                        finish_import_guard(&ed, &cancellable);
                         let (added_sites, sites_over, added_exc, exc_over, skipped) = {
                             let mut draft = ed.draft.borrow_mut();
                             let (added_sites, sites_over) =
@@ -903,10 +917,11 @@ fn import_sites(ed: &Rc<Editor>) {
                             skipped,
                         );
                         ed.site_status.set(&msg);
+                        finish_import_guard(&ed, &cancellable, &focus_guard);
                     }
                     Err(ReadImportError::Cancelled) => {}
                     Err(ReadImportError::TooLarge(limit)) => {
-                        finish_import_guard(&ed, &cancellable);
+                        finish_import_guard(&ed, &cancellable, &focus_guard);
                         ed.site_status.clear();
                         ed.site_error.set_for(
                             &ed.import_sites,
@@ -917,7 +932,7 @@ fn import_sites(ed: &Rc<Editor>) {
                         );
                     }
                     Err(ReadImportError::Io(e)) => {
-                        finish_import_guard(&ed, &cancellable);
+                        finish_import_guard(&ed, &cancellable, &focus_guard);
                         ed.site_status.clear();
                         ed.site_error.set_for(
                             &ed.import_sites,

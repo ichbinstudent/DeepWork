@@ -121,16 +121,21 @@ impl ShellBanners {
         Self { mismatch, recovery }
     }
 
-    pub(super) fn update_online(&self, ctx: &Ctx, status: &Status) {
-        self.update_version_mismatch(ctx, &status.version);
-        self.update_state_recovery(ctx, status.state_recovery.as_ref());
+    pub(super) fn update_online(&self, ctx: &Ctx, status: &Status, fallbacks: &[&gtk::Widget]) {
+        self.update_version_mismatch(ctx, &status.version, fallbacks);
+        self.update_state_recovery(ctx, status.state_recovery.as_ref(), fallbacks);
     }
 
-    pub(super) fn hide_recovery(&self) {
-        self.recovery.set_revealed(false);
+    pub(super) fn hide_recovery(&self, fallbacks: &[&gtk::Widget]) {
+        crate::util::set_banner_revealed_with_fallback(&self.recovery, false, fallbacks);
     }
 
-    fn update_version_mismatch(&self, ctx: &Ctx, service_version: &str) {
+    fn update_version_mismatch(
+        &self,
+        ctx: &Ctx,
+        service_version: &str,
+        fallbacks: &[&gtk::Widget],
+    ) {
         let banner = version_mismatch_banner(deepwork_core::VERSION, service_version);
         if let Some(banner) = &banner {
             self.mismatch.set_title(&banner.title);
@@ -145,10 +150,15 @@ impl ShellBanners {
         } else {
             ctx.record_announcement_state("mismatch", "ok");
         }
-        self.mismatch.set_revealed(banner.is_some());
+        crate::util::set_banner_revealed_with_fallback(&self.mismatch, banner.is_some(), fallbacks);
     }
 
-    fn update_state_recovery(&self, ctx: &Ctx, recovery: Option<&StateRecoveryStatus>) {
+    fn update_state_recovery(
+        &self,
+        ctx: &Ctx,
+        recovery: Option<&StateRecoveryStatus>,
+        fallbacks: &[&gtk::Widget],
+    ) {
         let banner = state_recovery_banner(recovery);
         if let Some(banner) = &banner {
             self.recovery.set_title(&banner.title);
@@ -161,6 +171,6 @@ impl ShellBanners {
         } else {
             ctx.record_announcement_state("state_recovery", "ok");
         }
-        self.recovery.set_revealed(banner.is_some());
+        crate::util::set_banner_revealed_with_fallback(&self.recovery, banner.is_some(), fallbacks);
     }
 }

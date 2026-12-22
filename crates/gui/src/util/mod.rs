@@ -4,11 +4,12 @@ mod focus;
 mod format;
 mod forms;
 mod lists;
+mod until;
 mod widgets;
 
 pub use focus::{
-    AsyncFocusGuard, has_focus_within, present_dialog_with_focus, set_sensitive_with_fallback,
-    set_visible_with_fallback,
+    AsyncFocusGuard, has_focus_within, present_alert_dialog_with_focus, present_dialog_with_focus,
+    set_banner_revealed_with_fallback, set_sensitive_with_fallback, set_visible_with_fallback,
 };
 pub use format::{
     all_apps_but, all_websites_but, badge, glib_escape, idle_block_summary, list_summary,
@@ -24,6 +25,7 @@ pub use forms::{FormError, FormStatus};
 pub use lists::{
     focus_listbox, rebuild_listbox, row_key, set_control_name, set_row_key, signature,
 };
+pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig};
 #[allow(unused_imports)]
 pub use widgets::color_rgba_for_theme;
 pub use widgets::{
