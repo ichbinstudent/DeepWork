@@ -12,6 +12,7 @@ use super::exit_cooldown::{
     EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown_for,
     exit_cooldown_status_box,
 };
+use super::timed::{set_timed_control_sensitive, set_timed_control_visible};
 use super::timers::attach_periodic_timer;
 use super::undo_grace::confirm_undo_grace;
 use super::{dialog_shell, vbox};
@@ -259,9 +260,21 @@ impl CooldownDialogController {
         self.countdown.set_label(&view.countdown);
         self.detail.set_label(&view.detail);
         let busy = self.phase.get().is_busy();
-        self.confirm.set_sensitive(view.can_stop && !busy);
-        self.extend.set_visible(view.show_extend);
-        self.extend.set_sensitive(view.show_extend && !busy);
+        set_timed_control_sensitive(
+            &self.confirm,
+            view.can_stop && !busy,
+            &[self.keep.upcast_ref()],
+        );
+        set_timed_control_visible(
+            &self.extend,
+            view.show_extend,
+            &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
+        );
+        set_timed_control_sensitive(
+            &self.extend,
+            view.show_extend && !busy,
+            &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
+        );
         self.ctx.announce_change(
             EXIT_COOLDOWN_ANNOUNCE_KEY,
             view.phase.state_key(),

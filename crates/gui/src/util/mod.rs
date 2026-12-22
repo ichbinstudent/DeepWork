@@ -7,7 +7,8 @@ mod lists;
 mod widgets;
 
 pub use focus::{
-    AsyncFocusGuard, has_focus_within, present_dialog_with_focus, set_visible_with_fallback,
+    AsyncFocusGuard, has_focus_within, present_dialog_with_focus, set_sensitive_with_fallback,
+    set_visible_with_fallback,
 };
 pub use format::{
     all_apps_but, all_websites_but, badge, glib_escape, idle_block_summary, list_summary,

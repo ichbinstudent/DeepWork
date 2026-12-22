@@ -3,20 +3,15 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::lists::{self, CompetitorFormat};
-use deepwork_core::protocol::{ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME};
+use deepwork_core::import::{
+    CompetitorSummary, ImportDecodeError, competitor_summary_clauses, decode_import_bytes,
+    import_report_clauses,
+};
+use deepwork_core::protocol::{ExportBundle, ImportMode, ImportReport};
 use gtk::gio;
 
 use crate::util::plural;
 use crate::window::Ctx;
-
-#[derive(Debug, Clone, Copy)]
-struct CompetitorSummary {
-    format: CompetitorFormat,
-    imported_domains: usize,
-    imported_exceptions: usize,
-    skipped_rules: usize,
-}
 
 fn json_filters() -> gio::ListStore {
     let json = gtk::FileFilter::new();
@@ -50,23 +45,25 @@ fn import_filters() -> gio::ListStore {
 }
 
 fn format_report_toast(report: &ImportReport) -> String {
-    let mut parts = Vec::new();
-    if report.blocks_added > 0 {
-        parts.push(format!("{} added", report.blocks_added));
-    }
-    if report.blocks_updated > 0 {
-        parts.push(format!("{} updated", report.blocks_updated));
-    }
-    if report.blocks_skipped > 0 {
-        parts.push(format!("{} unchanged", report.blocks_skipped));
-    }
-    if report.stats_days_merged > 0 {
-        parts.push(plural(report.stats_days_merged, "stats day", "stats days"));
-    }
+    let parts = import_report_clauses(report);
     if parts.is_empty() {
         "Configuration imported".into()
     } else {
         format!("Imported: {}", parts.join(", "))
+    }
+}
+
+fn format_decode_error(err: &ImportDecodeError) -> String {
+    match err {
+        ImportDecodeError::TooLarge { max_bytes } => {
+            format!(
+                "Backup file exceeds the {} MiB transfer limit",
+                max_bytes >> 20
+            )
+        }
+        ImportDecodeError::InvalidBackupJson(e) => format!("Invalid backup JSON: {e}"),
+        ImportDecodeError::UnrecognizedFormat(msg) => msg.clone(),
+        ImportDecodeError::Io(e) => format!("Couldn't read backup file: {e}"),
     }
 }
 
@@ -152,62 +149,21 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
                     return;
                 }
             };
-            if bytes.len() > MAX_IPC_FRAME {
-                ctx.toast_error(&format!(
-                    "Backup file exceeds the {} MiB transfer limit",
-                    MAX_IPC_FRAME >> 20
-                ));
-                return;
-            }
-            let (bundle, competitor) = match serde_json::from_slice::<ExportBundle>(&bytes) {
-                Ok(b) => (b, None),
-                Err(json_err) => match lists::parse_competitor_import(&bytes) {
-                    Ok(comp) => (
-                        comp.bundle,
-                        Some(CompetitorSummary {
-                            format: comp.format,
-                            imported_domains: comp.imported_domains,
-                            imported_exceptions: comp.imported_exceptions,
-                            skipped_rules: comp.skipped_rules,
-                        }),
-                    ),
-                    Err(comp_err) => {
-                        if std::str::from_utf8(&bytes)
-                            .is_ok_and(|s| s.contains("\"format_version\""))
-                        {
-                            ctx.toast_error(&format!("Invalid backup JSON: {json_err}"));
-                        } else {
-                            ctx.toast_error(&comp_err);
-                        }
-                        return;
-                    }
-                },
+            let loaded = match decode_import_bytes(&bytes) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    ctx.toast_error(&format_decode_error(&err));
+                    return;
+                }
             };
-            confirm_import(&ctx, bundle, competitor);
+            confirm_import(&ctx, loaded.bundle, loaded.competitor);
         },
     );
 }
 
 fn format_competitor_confirm_body(blocks_len: usize, summary: &CompetitorSummary) -> String {
     let blocks_str = plural(blocks_len, "block", "blocks");
-    let mut details = vec![plural(summary.imported_domains, "website", "websites")];
-    if summary.imported_exceptions > 0 {
-        details.push(plural(
-            summary.imported_exceptions,
-            "exception",
-            "exceptions",
-        ));
-    }
-    if summary.skipped_rules > 0 {
-        details.push(format!(
-            "{} skipped",
-            plural(
-                summary.skipped_rules,
-                "unsupported rule",
-                "unsupported rules"
-            )
-        ));
-    }
+    let details = competitor_summary_clauses(summary, "website", "websites");
     format!(
         "Detected {} export: {blocks_str} ({}).\n\n\
          Merge adds new blocks and updates matching ones while keeping existing blocks. \
@@ -296,3 +252,6 @@ fn confirm_import(ctx: &Rc<Ctx>, bundle: ExportBundle, competitor: Option<Compet
     });
     dialog.present(Some(&ctx.window));
 }
+
+#[cfg(test)]
+mod tests;

@@ -109,6 +109,12 @@ fn semantic_widget_helpers_expose_expected_roles() {
         assert_eq!(cooldown_box.accessible_role(), gtk::AccessibleRole::Status);
         assert_eq!(cooldown_box.orientation(), gtk::Orientation::Vertical);
         assert_eq!(cooldown_box.halign(), gtk::Align::Center);
+
+        // unlock cooldown status region
+        let unlock_box = crate::dialogs::unlock_cooldown_status_box();
+        assert_eq!(unlock_box.accessible_role(), gtk::AccessibleRole::Status);
+        assert_eq!(unlock_box.orientation(), gtk::Orientation::Vertical);
+        assert_eq!(unlock_box.halign(), gtk::Align::Center);
     });
 }
 
@@ -239,13 +245,22 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
         false
     ));
 
-    // Warning state (<= 15s remaining): announces once at High priority.
-    let v_warn = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 10.0, true);
+    // Still Ready just above the 20s WCAG 2.2 SC 2.2.1 warning threshold.
+    let v_ready_above = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 20.1, true);
+    assert_eq!(v_ready_above.phase, ExitCooldownPhase::Ready);
+    assert!(!announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_ready_above.phase.state_key(),
+        false
+    ));
+
+    // Warning state (<= 20s remaining): announces once at High priority.
+    let v_warn = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 20.0, true);
     assert_eq!(v_warn.phase, ExitCooldownPhase::Warning);
     assert_eq!(v_warn.priority, gtk::AccessibleAnnouncementPriority::High);
     assert!(v_warn.can_stop);
     assert!(v_warn.show_extend);
-    assert!(v_warn.detail.contains("10s"));
+    assert!(v_warn.detail.contains("20s"));
     assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
     assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
 
@@ -257,4 +272,205 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     assert!(!v_exp.show_extend);
     assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
     assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+}
+
+#[test]
+fn undo_grace_phase_transitions_announce_once_per_state() {
+    use crate::announce::Announcer;
+    use crate::dialogs::{UNDO_GRACE_ANNOUNCE_KEY, UndoGracePhase, describe_undo_grace};
+    use deepwork_core::model::LockKind;
+
+    let mut announcer = Announcer::new();
+    let until = 1_800_000_060.0;
+
+    // Active (> 20s remaining): initial observation records state without a startup burst.
+    let v_active1 = describe_undo_grace(until, until - 45.0, LockKind::Strict);
+    assert_eq!(v_active1.phase, UndoGracePhase::Active);
+    assert_eq!(
+        v_active1.priority,
+        gtk::AccessibleAnnouncementPriority::Medium
+    );
+    assert!(v_active1.can_undo);
+    assert!(!announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_active1.phase.state_key(), false));
+
+    // Still Active at 20.1s remaining; repeated ticks stay silent.
+    let v_active2 = describe_undo_grace(until, until - 20.1, LockKind::Strict);
+    assert_eq!(v_active2.phase, UndoGracePhase::Active);
+    assert!(!announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_active2.phase.state_key(), false));
+
+    // Warning at exactly 20.0s remaining: announces once at High priority.
+    let v_warn1 = describe_undo_grace(until, until - 20.0, LockKind::Strict);
+    assert_eq!(v_warn1.phase, UndoGracePhase::Warning);
+    assert_eq!(v_warn1.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert!(v_warn1.can_undo);
+    assert!(announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_warn1.phase.state_key(), false));
+
+    let v_warn2 = describe_undo_grace(until, until - 10.0, LockKind::Strict);
+    assert_eq!(v_warn2.phase, UndoGracePhase::Warning);
+    assert!(!announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_warn2.phase.state_key(), false));
+
+    // Expired: announces once at High priority and disables Undo.
+    let v_exp = describe_undo_grace(until, until, LockKind::Strict);
+    assert_eq!(v_exp.phase, UndoGracePhase::Expired);
+    assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert!(!v_exp.can_undo);
+    assert!(announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+    assert!(!announcer.check_change(UNDO_GRACE_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+}
+
+#[test]
+fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
+    use crate::announce::Announcer;
+    use crate::dialogs::{
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY, UNLOCK_COOLDOWN_WARNING_SECONDS, UnlockCooldownPhase,
+        describe_unlock_cooldown,
+    };
+    use deepwork_core::model::{BlockConfig, COOLDOWN_CLAIM_WINDOW, LockKind};
+    use deepwork_core::protocol::{BlockStatus, UnlockScope};
+
+    let mut block = BlockStatus {
+        id: "b1".into(),
+        config: BlockConfig {
+            name: "Social Media".into(),
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..Default::default()
+        },
+        active: true,
+        session_locked: true,
+        ..Default::default()
+    };
+
+    let mut announcer = Announcer::new();
+    announcer.record(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        UnlockCooldownPhase::Idle.state_key(),
+    );
+
+    // Idle stays silent.
+    let t0 = 1_800_000_000.0;
+    let v_idle = describe_unlock_cooldown(&block, UnlockScope::Session, t0, false);
+    assert_eq!(v_idle.phase, UnlockCooldownPhase::Idle);
+    assert!(v_idle.announcement.is_none());
+    assert_eq!(v_idle.primary_label, Some("Start Cooldown"));
+    assert!(!v_idle.show_extend);
+    assert!(!v_idle.show_cancel);
+    assert!(!announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_idle.phase.state_key(),
+        false
+    ));
+
+    // Counting: Medium priority, announced once across repeated 1-second ticks.
+    block.cooldown_unlock_at = t0 + 300.0;
+    let v_count1 = describe_unlock_cooldown(&block, UnlockScope::Session, t0 + 1.0, false);
+    assert_eq!(v_count1.phase, UnlockCooldownPhase::Counting);
+    assert_eq!(
+        v_count1.priority,
+        gtk::AccessibleAnnouncementPriority::Medium
+    );
+    assert!(v_count1.primary_label.is_none());
+    assert!(!v_count1.show_extend);
+    assert!(v_count1.show_cancel);
+    assert!(v_count1.announcement.is_some());
+    assert!(announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_count1.phase.state_key(),
+        false
+    ));
+    let v_count2 = describe_unlock_cooldown(&block, UnlockScope::Session, t0 + 2.0, false);
+    assert_eq!(v_count2.phase, UnlockCooldownPhase::Counting);
+    assert!(!announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_count2.phase.state_key(),
+        false
+    ));
+
+    // ClaimReady: Medium priority, shows Unlock + Extend 5 min + Cancel.
+    let unlock_at = block.cooldown_unlock_at;
+    block.cooldown_claim_until = unlock_at + COOLDOWN_CLAIM_WINDOW;
+    let v_ready1 = describe_unlock_cooldown(&block, UnlockScope::Session, unlock_at + 1.0, true);
+    assert_eq!(v_ready1.phase, UnlockCooldownPhase::ClaimReady);
+    assert_eq!(
+        v_ready1.priority,
+        gtk::AccessibleAnnouncementPriority::Medium
+    );
+    assert!(v_ready1.primary_label.is_some());
+    assert!(v_ready1.show_extend);
+    assert!(v_ready1.show_cancel);
+    assert!(v_ready1.announcement.is_some());
+    assert!(announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_ready1.phase.state_key(),
+        false
+    ));
+    let v_ready_above = describe_unlock_cooldown(
+        &block,
+        UnlockScope::Session,
+        block.cooldown_claim_until - UNLOCK_COOLDOWN_WARNING_SECONDS - 0.5,
+        true,
+    );
+    assert_eq!(v_ready_above.phase, UnlockCooldownPhase::ClaimReady);
+    assert!(!announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_ready_above.phase.state_key(),
+        false
+    ));
+
+    // ClaimWarning: High priority at <= UNLOCK_COOLDOWN_WARNING_SECONDS, announced once.
+    let v_warn1 = describe_unlock_cooldown(
+        &block,
+        UnlockScope::Session,
+        block.cooldown_claim_until - UNLOCK_COOLDOWN_WARNING_SECONDS,
+        true,
+    );
+    assert_eq!(v_warn1.phase, UnlockCooldownPhase::ClaimWarning);
+    assert_eq!(v_warn1.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert!(v_warn1.show_extend);
+    assert!(v_warn1.announcement.is_some());
+    assert!(announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_warn1.phase.state_key(),
+        false
+    ));
+    let v_warn2 = describe_unlock_cooldown(
+        &block,
+        UnlockScope::Session,
+        block.cooldown_claim_until - 10.0,
+        true,
+    );
+    assert_eq!(v_warn2.phase, UnlockCooldownPhase::ClaimWarning);
+    assert!(!announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        v_warn2.phase.state_key(),
+        false
+    ));
+
+    // Expired: High priority, hides Extend and Cancel, restores Start Cooldown.
+    let after_exp = block.cooldown_claim_until + 1.0;
+    block.cooldown_unlock_at = 0.0;
+    block.cooldown_claim_until = 0.0;
+    let v_exp = describe_unlock_cooldown(&block, UnlockScope::Session, after_exp, true);
+    assert_eq!(v_exp.phase, UnlockCooldownPhase::Expired);
+    assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);
+    assert_eq!(v_exp.primary_label, Some("Start Cooldown"));
+    assert!(!v_exp.show_extend);
+    assert!(!v_exp.show_cancel);
+    assert!(v_exp.announcement.is_some());
+    assert!(announcer.check_change(UNLOCK_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+    assert!(!announcer.check_change(UNLOCK_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+
+    // Closing the dialog clears announcement state so reopening can announce fresh transitions.
+    assert!(announcer.has_key(UNLOCK_COOLDOWN_ANNOUNCE_KEY));
+    announcer.clear(UNLOCK_COOLDOWN_ANNOUNCE_KEY);
+    assert!(!announcer.has_key(UNLOCK_COOLDOWN_ANNOUNCE_KEY));
+    announcer.record(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        UnlockCooldownPhase::Idle.state_key(),
+    );
+    assert!(announcer.check_change(
+        UNLOCK_COOLDOWN_ANNOUNCE_KEY,
+        UnlockCooldownPhase::Counting.state_key(),
+        false
+    ));
 }

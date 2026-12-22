@@ -2127,3 +2127,177 @@ fn cooldown_ready_is_not_duplicated_across_clock_jump() {
         1
     );
 }
+
+#[test]
+fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_events() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+
+    let req_t = T + 10.0;
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, req_t)
+        .data
+        .as_f64()
+        .unwrap();
+    assert_eq!(unlock_at, req_t + 5.0 * 60.0);
+
+    // Enter the claim window: emits exactly one cooldown_ready event.
+    d.tick(unlock_at, 1.0, 1.0);
+    assert_eq!(
+        d.events
+            .iter()
+            .filter(|e| e.kind == "cooldown_ready")
+            .count(),
+        1
+    );
+
+    // Extend at least 10 consecutive times (12 here) without duplicating cooldown_ready
+    // or unlocking the block automatically.
+    let mut now = unlock_at;
+    for _ in 0..12 {
+        now += 240.0;
+        d.runtime_dirty = false;
+        let resp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
+        assert!(resp.ok, "extension failed at {now}: {:?}", resp.error);
+        assert!(d.runtime_dirty);
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, now);
+        assert_eq!(d.announced_cooldowns.get(&id), Some(&(now.round() as i64)));
+
+        let st = d.status(now);
+        assert!(st.blocks[0].session_locked);
+        assert_eq!(
+            st.blocks[0].cooldown_claim_until,
+            now + COOLDOWN_CLAIM_WINDOW
+        );
+
+        // Ticking after extension must not emit a duplicate cooldown_ready event.
+        d.tick(now + 1.0, 1.0, 1.0);
+        assert_eq!(
+            d.events
+                .iter()
+                .filter(|e| e.kind == "cooldown_ready")
+                .count(),
+            1
+        );
+    }
+
+    // Explicit unlock still succeeds within the extended claim window.
+    let claim_t = now + COOLDOWN_CLAIM_WINDOW - 5.0;
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            claim_t,
+        )
+        .ok
+    );
+    assert!(!d.status(claim_t).blocks[0].session_locked);
+}
+
+#[test]
+fn extend_cooldown_unlock_rejects_early_expired_non_cooldown_and_frozen() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+
+    // 1. Before any cooldown is requested -> ErrorCode::Locked.
+    let before_req = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, T + 5.0);
+    assert!(!before_req.ok);
+    assert_eq!(before_req.error_code, Some(ErrorCode::Locked));
+
+    // 2. While cooldown is still counting down -> ErrorCode::Locked.
+    let req_t = T + 10.0;
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, req_t)
+        .data
+        .as_f64()
+        .unwrap();
+    let during_count = d.handle(
+        Request::ExtendCooldownUnlock { id: id.clone() },
+        unlock_at - 10.0,
+    );
+    assert!(!during_count.ok);
+    assert_eq!(during_count.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, unlock_at);
+
+    // 3. After the claim window expires -> ErrorCode::Locked and resets runtime state.
+    d.tick(unlock_at, 1.0, 1.0);
+    assert!(d.announced_cooldowns.contains_key(&id));
+    let expired_t = unlock_at + COOLDOWN_CLAIM_WINDOW;
+    let after_exp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, expired_t);
+    assert!(!after_exp.ok);
+    assert_eq!(after_exp.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert!(!d.announced_cooldowns.contains_key(&id));
+
+    // 4. Non-Cooldown lock kinds -> ErrorCode::Locked.
+    for kind in [LockKind::None, LockKind::Strict, LockKind::Random] {
+        let (mut d2, id2) = daemon_with(
+            BlockConfig {
+                lock: kind,
+                ..sites()
+            },
+            None,
+        );
+        let resp = d2.handle(Request::ExtendCooldownUnlock { id: id2 }, T + 1.0);
+        assert!(!resp.ok);
+        assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+    }
+
+    // 5. During an active freeze -> ErrorCode::Locked.
+    let req2 = expired_t + 10.0;
+    let unlock_at2 = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, req2)
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(unlock_at2, 1.0, 1.0);
+    assert!(
+        d.handle(Request::Freeze { minutes: 5 }, unlock_at2 + 5.0)
+            .ok
+    );
+    let frozen_resp = d.handle(
+        Request::ExtendCooldownUnlock { id: id.clone() },
+        unlock_at2 + 10.0,
+    );
+    assert!(!frozen_resp.ok);
+    assert_eq!(frozen_resp.error_code, Some(ErrorCode::Locked));
+}

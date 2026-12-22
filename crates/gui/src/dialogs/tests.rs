@@ -21,6 +21,20 @@ fn undo_grace_transitions_from_active_to_warning_to_expired() {
     assert!(active.detail.contains("strict lock"));
     assert_eq!(active.priority, gtk::AccessibleAnnouncementPriority::Medium);
 
+    let active_above_threshold = describe_undo_grace(until, until - 20.1, LockKind::Strict);
+    assert_eq!(active_above_threshold.phase, UndoGracePhase::Active);
+    assert_eq!(
+        active_above_threshold.priority,
+        gtk::AccessibleAnnouncementPriority::Medium
+    );
+
+    let warning_at_threshold = describe_undo_grace(until, until - 20.0, LockKind::Strict);
+    assert_eq!(warning_at_threshold.phase, UndoGracePhase::Warning);
+    assert_eq!(
+        warning_at_threshold.priority,
+        gtk::AccessibleAnnouncementPriority::High
+    );
+
     let warning = describe_undo_grace(until, until - 10.2, LockKind::Hardcore);
     assert_eq!(warning.phase, UndoGracePhase::Warning);
     assert_eq!(warning.countdown, "11s");
