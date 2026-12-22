@@ -153,3 +153,47 @@ fn form_status_lifecycle_and_dismiss() {
         assert!(!status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
     });
 }
+
+#[test]
+fn unbound_form_error_announces_high_priority_on_mapped_container() {
+    run_on_gtk_thread(|| {
+        let err = FormError::unbound();
+
+        // Unmapped container emits no announcement.
+        let unmapped = crate::announce::capture_announcements(|| {
+            err.set("Schedule invalid");
+        });
+        assert!(
+            unmapped.is_empty(),
+            "unmapped FormError should not emit an announcement"
+        );
+        err.clear();
+
+        // Mapped container emits a High priority announcement on its container widget.
+        let win = gtk::Window::builder().child(err.widget()).build();
+        win.present();
+        let ctx = gtk::glib::MainContext::default();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+
+        let mapped = crate::announce::capture_announcements(|| {
+            err.set("Couldn't reach the DeepWork service");
+        });
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(
+            mapped[0].widget,
+            err.widget().clone().upcast::<gtk::Widget>()
+        );
+        assert_eq!(mapped[0].message, "Couldn't reach the DeepWork service");
+        assert_eq!(
+            mapped[0].priority,
+            gtk::AccessibleAnnouncementPriority::High
+        );
+
+        win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+    });
+}

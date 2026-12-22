@@ -1,12 +1,18 @@
-use deepwork_core::model::{BlockConfig, LockKind, PomodoroOverride};
+use deepwork_core::model::{BlockConfig, LockKind, MAX_WEBSITES, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
 
+use super::apps::format_apps_loaded_announcement;
 use super::confirm::DialogPhase;
+use super::lists::{
+    TruncatedDomains, count_referencing_blocks, delete_custom_list_confirmation,
+    format_refresh_toast, format_save_custom_list_toast, truncate_fetched_domains,
+};
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
     pomodoro_rounds_minutes, start_pomodoro_override,
 };
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
+use crate::window::CustomListRefreshGuard;
 
 #[test]
 fn undo_grace_transitions_from_active_to_warning_to_expired() {
@@ -232,4 +238,157 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
         start_pomodoro_override(&with_pomo, false, pomo),
         Some(PomodoroOverride::disabled())
     );
+}
+
+#[test]
+fn format_apps_loaded_announcement_handles_zero_one_and_many() {
+    assert_eq!(
+        format_apps_loaded_announcement(0, "installed"),
+        "No installed apps found"
+    );
+    assert_eq!(
+        format_apps_loaded_announcement(1, "running"),
+        "Loaded 1 running app"
+    );
+    assert_eq!(
+        format_apps_loaded_announcement(12, "installed"),
+        "Loaded 12 installed apps"
+    );
+}
+
+#[test]
+fn truncate_fetched_domains_caps_at_max_websites() {
+    let small: Vec<String> = (0..3).map(|i| format!("site{i}.example")).collect();
+    let TruncatedDomains { domains, truncated } = truncate_fetched_domains(small.clone());
+    assert_eq!(domains, small);
+    assert_eq!(truncated, 0);
+
+    let exact: Vec<String> = (0..MAX_WEBSITES).map(|i| format!("s{i}.example")).collect();
+    let TruncatedDomains { domains, truncated } = truncate_fetched_domains(exact);
+    assert_eq!(domains.len(), MAX_WEBSITES);
+    assert_eq!(truncated, 0);
+
+    let oversized: Vec<String> = (0..MAX_WEBSITES + 7)
+        .map(|i| format!("s{i}.example"))
+        .collect();
+    let TruncatedDomains { domains, truncated } = truncate_fetched_domains(oversized);
+    assert_eq!(domains.len(), MAX_WEBSITES);
+    assert_eq!(domains[0], "s0.example");
+    assert_eq!(
+        domains[MAX_WEBSITES - 1],
+        format!("s{}.example", MAX_WEBSITES - 1)
+    );
+    assert_eq!(truncated, 7);
+}
+
+#[test]
+fn format_refresh_toast_includes_truncation_and_skipped_counts() {
+    assert_eq!(
+        format_refresh_toast("Ads", 1, 0, 0),
+        "Refreshed “Ads” (1 website)"
+    );
+    assert_eq!(
+        format_refresh_toast("Ads", 42, 0, 0),
+        "Refreshed “Ads” (42 websites)"
+    );
+    assert_eq!(
+        format_refresh_toast("Ads", MAX_WEBSITES, 15, 0),
+        format!("Refreshed “Ads” ({MAX_WEBSITES} websites, 15 over limit of {MAX_WEBSITES})")
+    );
+    assert_eq!(
+        format_refresh_toast("Ads", 10, 0, 1),
+        "Refreshed “Ads” (10 websites, 1 line skipped)"
+    );
+    assert_eq!(
+        format_refresh_toast("Ads", MAX_WEBSITES, 5, 3),
+        format!(
+            "Refreshed “Ads” ({MAX_WEBSITES} websites, 5 over limit of {MAX_WEBSITES}, 3 lines skipped)"
+        )
+    );
+}
+
+#[test]
+fn delete_custom_list_confirmation_reflects_affected_block_count() {
+    let make_block = |id: &str, lists: &[&str]| BlockStatus {
+        id: id.into(),
+        config: BlockConfig {
+            lists: lists.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let blocks = vec![
+        make_block("b1", &["social", "custom-1"]),
+        make_block("b2", &["custom-2"]),
+        make_block("b3", &["custom-1", "custom-2"]),
+    ];
+    assert_eq!(count_referencing_blocks(&blocks, "custom-0"), 0);
+    assert_eq!(count_referencing_blocks(&blocks, "custom-1"), 2);
+    assert_eq!(count_referencing_blocks(&blocks, "custom-2"), 2);
+
+    let (heading0, body0) = delete_custom_list_confirmation("My List", 0);
+    assert_eq!(heading0, "Delete “My List”?");
+    assert!(body0.contains("permanently deletes"));
+    assert!(!body0.contains("removes it from"));
+
+    let (heading1, body1) = delete_custom_list_confirmation("My List", 1);
+    assert_eq!(heading1, "Delete “My List”?");
+    assert!(body1.contains("removes it from 1 block."));
+
+    let (heading3, body3) = delete_custom_list_confirmation("My List", 3);
+    assert_eq!(heading3, "Delete “My List”?");
+    assert!(body3.contains("removes it from 3 blocks."));
+}
+
+#[test]
+fn format_save_custom_list_toast_reports_skipped_lines_when_nonzero() {
+    assert_eq!(
+        format_save_custom_list_toast(false, "News", 0),
+        "Saved “News”"
+    );
+    assert_eq!(
+        format_save_custom_list_toast(false, "News", 1),
+        "Saved “News” (1 line skipped)"
+    );
+    assert_eq!(
+        format_save_custom_list_toast(false, "News", 4),
+        "Saved “News” (4 lines skipped)"
+    );
+    assert_eq!(
+        format_save_custom_list_toast(true, "News", 0),
+        "Created “News”"
+    );
+    assert_eq!(
+        format_save_custom_list_toast(true, "News", 2),
+        "Created “News” (2 lines skipped)"
+    );
+}
+
+#[test]
+fn custom_list_refresh_guard_tracks_per_list_transitions() {
+    let guard = CustomListRefreshGuard::default();
+    assert!(!guard.is_refreshing("list-a"));
+    assert!(!guard.is_refreshing("list-b"));
+
+    // First begin succeeds; duplicate begin for the same list is rejected.
+    assert!(guard.begin("list-a"));
+    assert!(guard.is_refreshing("list-a"));
+    assert!(!guard.begin("list-a"));
+
+    // A different list can refresh independently at the same time.
+    assert!(guard.begin("list-b"));
+    assert!(guard.is_refreshing("list-b"));
+
+    // Finishing list-a clears only list-a and allows it to start again.
+    assert!(guard.finish("list-a"));
+    assert!(!guard.is_refreshing("list-a"));
+    assert!(guard.is_refreshing("list-b"));
+    assert!(!guard.finish("list-a"));
+    assert!(guard.begin("list-a"));
+
+    // Finishing both leaves guard empty.
+    assert!(guard.finish("list-a"));
+    assert!(guard.finish("list-b"));
+    assert!(!guard.is_refreshing("list-a"));
+    assert!(!guard.is_refreshing("list-b"));
 }

@@ -237,7 +237,7 @@ impl SessionHistorySection {
                                 "Couldn't load session history. {}",
                                 crate::util::log_and_format_client_error(&e)
                             );
-                            sec.ctx.toast(&msg);
+                            sec.ctx.toast_error(&msg);
                         }
                     }
                 }
@@ -496,8 +496,7 @@ impl SessionHistorySection {
                                     "Couldn't save session note. {}",
                                     crate::util::log_and_format_client_error(&e)
                                 );
-                                ctx2.toast(&msg);
-                                ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                                ctx2.toast_error(&msg);
                             }
                         }
                     });

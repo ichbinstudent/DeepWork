@@ -251,3 +251,30 @@ if [ -n "$staged_ruleset" ]; then
         fi
     fi
 fi
+
+# 10. Workflow container digest pin check when workflows or the checker script are staged
+staged_container_check=$(git diff --cached --name-only --diff-filter=ACMR -- '.github/workflows/*.yml' '.github/scripts/check_workflow_containers.py')
+if [ -n "$staged_container_check" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        tmp_cc=$(mktemp -d)
+        trap 'rm -rf "$tmp_cc"' EXIT HUP INT TERM
+        mkdir -p "$tmp_cc/.github/workflows" "$tmp_cc/.github/scripts"
+        git show ":.github/scripts/check_workflow_containers.py" > "$tmp_cc/.github/scripts/check_workflow_containers.py"
+        for wf in .github/workflows/*.yml; do
+            [ -e "$wf" ] || continue
+            if git cat-file -e ":$wf" 2>/dev/null; then
+                git show ":$wf" > "$tmp_cc/$wf"
+            fi
+        done
+        if ! (cd "$tmp_cc" && python3 .github/scripts/check_workflow_containers.py); then
+            rm -rf "$tmp_cc"
+            trap - EXIT HUP INT TERM
+            echo "pre-commit: workflow container pin check failed. Pin all container images to @sha256 digests and rerun 'python3 .github/scripts/check_workflow_containers.py'." >&2
+            exit 1
+        fi
+        rm -rf "$tmp_cc"
+        trap - EXIT HUP INT TERM
+    else
+        echo "pre-commit: warning: 'python3' not installed; skipping workflow container pin check." >&2
+    fi
+fi

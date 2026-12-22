@@ -7,7 +7,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub(super) struct Output {
@@ -28,151 +28,154 @@ pub(super) fn run_with_timeout(
     capture_stderr: bool,
     timeout: Duration,
 ) -> Result<Output, String> {
-    let mut child = Command::new(cmd)
-        .args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(if capture_stdout {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(if capture_stderr {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .spawn()
-        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
-
-    let mut child_stdin = child.stdin.take();
-    let mut child_stdout = child.stdout.take();
-    let mut child_stderr = child.stderr.take();
-
-    let stdin_data = stdin.unwrap_or(&[]);
-    let mut stdin_pos = 0usize;
-    if stdin_data.is_empty() {
-        child_stdin = None;
-    }
-
-    if let Some(ref f) = child_stdin
-        && let Err(e) = set_nonblocking(f.as_raw_fd())
-    {
-        kill_and_reap(
-            &mut child,
-            &mut child_stdin,
-            &mut child_stdout,
-            &mut child_stderr,
-        );
-        return Err(format!("cannot configure {cmd} stdin: {e}"));
-    }
-    if let Some(ref f) = child_stdout
-        && let Err(e) = set_nonblocking(f.as_raw_fd())
-    {
-        kill_and_reap(
-            &mut child,
-            &mut child_stdin,
-            &mut child_stdout,
-            &mut child_stderr,
-        );
-        return Err(format!("cannot configure {cmd} stdout: {e}"));
-    }
-    if let Some(ref f) = child_stderr
-        && let Err(e) = set_nonblocking(f.as_raw_fd())
-    {
-        kill_and_reap(
-            &mut child,
-            &mut child_stdin,
-            &mut child_stdout,
-            &mut child_stderr,
-        );
-        return Err(format!("cannot configure {cmd} stderr: {e}"));
-    }
-
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
+    let mut guard = ChildGuard::spawn(cmd, args, stdin, capture_stdout, capture_stderr)?;
+    let mut io = IoBuffers::new(stdin.unwrap_or(&[]));
     let deadline = Instant::now() + timeout;
 
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| {
-            kill_and_reap(
-                &mut child,
-                &mut child_stdin,
-                &mut child_stdout,
-                &mut child_stderr,
-            );
-            format!("cannot wait for {cmd}: {e}")
-        })? {
+        if let Some(status) = guard.try_wait(cmd)? {
             // Child has exited; drain any bytes already buffered in the pipes
             // without blocking (safe even if a grandchild inherited the fds).
-            if let Some(ref mut out) = child_stdout {
-                let _ = drain_nonblocking(out, &mut stdout_buf);
-            }
-            if let Some(ref mut err) = child_stderr {
-                let _ = drain_nonblocking(err, &mut stderr_buf);
-            }
+            guard.drain_remaining_outputs(&mut io);
             return Ok(Output {
                 status,
-                stdout: stdout_buf,
-                stderr: stderr_buf,
+                stdout: io.stdout,
+                stderr: io.stderr,
             });
         }
 
         let now = Instant::now();
         if now >= deadline {
-            kill_and_reap(
-                &mut child,
-                &mut child_stdin,
-                &mut child_stdout,
-                &mut child_stderr,
-            );
             return Err(format_timeout(cmd, timeout));
         }
 
         let remaining = deadline.saturating_duration_since(now);
-        let mut poll_fds: [libc::pollfd; 3] = [libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        }; 3];
-        let mut fd_kinds: [u8; 3] = [0; 3];
-        let mut nfds = 0usize;
+        guard.poll_once(cmd, remaining, &mut io)?;
+    }
+}
 
-        if let Some(ref f) = child_stdin {
-            poll_fds[nfds] = libc::pollfd {
-                fd: f.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            fd_kinds[nfds] = 1;
-            nfds += 1;
+struct IoBuffers<'a> {
+    stdin_data: &'a [u8],
+    stdin_pos: usize,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl<'a> IoBuffers<'a> {
+    fn new(stdin_data: &'a [u8]) -> Self {
+        Self {
+            stdin_data,
+            stdin_pos: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
         }
-        if let Some(ref f) = child_stdout {
-            poll_fds[nfds] = libc::pollfd {
-                fd: f.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            fd_kinds[nfds] = 2;
-            nfds += 1;
-        }
-        if let Some(ref f) = child_stderr {
-            poll_fds[nfds] = libc::pollfd {
-                fd: f.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            fd_kinds[nfds] = 3;
-            nfds += 1;
+    }
+}
+
+/// RAII guard for a spawned child process and its stdio pipes.
+///
+/// If dropped before the child has been observed as exited via `try_wait`,
+/// kills the child, closes all pipes, and reaps it with `wait()`.
+struct ChildGuard {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    exited: bool,
+}
+
+impl ChildGuard {
+    fn spawn(
+        cmd: &str,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        capture_stdout: bool,
+        capture_stderr: bool,
+    ) -> Result<Self, String> {
+        let mut child = Command::new(cmd)
+            .args(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(if capture_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+
+        let mut child_stdin = child.stdin.take();
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+
+        if stdin.unwrap_or(&[]).is_empty() {
+            child_stdin = None;
         }
 
-        if nfds == 0 {
+        let guard = Self {
+            child,
+            stdin: child_stdin,
+            stdout: child_stdout,
+            stderr: child_stderr,
+            exited: false,
+        };
+
+        configure_nonblocking(guard.stdin.as_ref(), cmd, "stdin")?;
+        configure_nonblocking(guard.stdout.as_ref(), cmd, "stdout")?;
+        configure_nonblocking(guard.stderr.as_ref(), cmd, "stderr")?;
+
+        Ok(guard)
+    }
+
+    fn try_wait(&mut self, cmd: &str) -> Result<Option<ExitStatus>, String> {
+        let status = self
+            .child
+            .try_wait()
+            .map_err(|e| format!("cannot wait for {cmd}: {e}"))?;
+        if status.is_some() {
+            self.exited = true;
+        }
+        Ok(status)
+    }
+
+    fn drain_remaining_outputs(&mut self, io: &mut IoBuffers<'_>) {
+        if let Some(ref mut out) = self.stdout {
+            let _ = drain_nonblocking(out, &mut io.stdout);
+        }
+        if let Some(ref mut err) = self.stderr {
+            let _ = drain_nonblocking(err, &mut io.stderr);
+        }
+    }
+
+    fn poll_once(
+        &mut self,
+        cmd: &str,
+        remaining: Duration,
+        io: &mut IoBuffers<'_>,
+    ) -> Result<(), String> {
+        let mut poll_set = PollSet::new();
+        if let Some(ref f) = self.stdin {
+            poll_set.push(f.as_raw_fd(), libc::POLLOUT, PipeKind::Stdin);
+        }
+        if let Some(ref f) = self.stdout {
+            poll_set.push(f.as_raw_fd(), libc::POLLIN, PipeKind::Stdout);
+        }
+        if let Some(ref f) = self.stderr {
+            poll_set.push(f.as_raw_fd(), libc::POLLIN, PipeKind::Stderr);
+        }
+
+        if poll_set.is_empty() {
             let sleep_for = remaining.min(Duration::from_millis(5));
             std::thread::sleep(sleep_for);
-            continue;
+            return Ok(());
         }
 
         let poll_ms = remaining
@@ -180,55 +183,130 @@ pub(super) fn run_with_timeout(
             .as_millis()
             .clamp(1, i32::MAX as u128) as libc::c_int;
 
-        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), nfds as libc::nfds_t, poll_ms) };
+        if !poll_set
+            .poll(poll_ms)
+            .map_err(|err| format!("poll failed for {cmd}: {err}"))?
+        {
+            return Ok(());
+        }
+
+        for kind in poll_set.ready() {
+            match kind {
+                PipeKind::Stdin => {
+                    if let Some(ref mut input) = self.stdin
+                        && !write_nonblocking(input, io.stdin_data, &mut io.stdin_pos)
+                    {
+                        self.stdin = None;
+                    }
+                }
+                PipeKind::Stdout => {
+                    if let Some(ref mut out) = self.stdout
+                        && drain_nonblocking(out, &mut io.stdout)
+                    {
+                        self.stdout = None;
+                    }
+                }
+                PipeKind::Stderr => {
+                    if let Some(ref mut err) = self.stderr
+                        && drain_nonblocking(err, &mut io.stderr)
+                    {
+                        self.stderr = None;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.exited {
+            return;
+        }
+        let _ = self.child.kill();
+        self.stdin = None;
+        self.stdout = None;
+        self.stderr = None;
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PipeKind {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+struct PollSet {
+    fds: [libc::pollfd; 3],
+    kinds: [PipeKind; 3],
+    len: usize,
+}
+
+impl PollSet {
+    fn new() -> Self {
+        Self {
+            fds: [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 3],
+            kinds: [PipeKind::Stdin; 3],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, fd: libc::c_int, events: libc::c_short, kind: PipeKind) {
+        debug_assert!(self.len < self.fds.len());
+        self.fds[self.len] = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        self.kinds[self.len] = kind;
+        self.len += 1;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Poll registered descriptors. Returns `Ok(true)` if at least one descriptor
+    /// has events, `Ok(false)` on timeout or `EINTR`, and `Err` on fatal error.
+    fn poll(&mut self, timeout_ms: libc::c_int) -> io::Result<bool> {
+        let rc = unsafe { libc::poll(self.fds.as_mut_ptr(), self.len as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+                return Ok(false);
             }
-            kill_and_reap(
-                &mut child,
-                &mut child_stdin,
-                &mut child_stdout,
-                &mut child_stderr,
-            );
-            return Err(format!("poll failed for {cmd}: {err}"));
+            return Err(err);
         }
-        if rc == 0 {
-            continue;
-        }
-
-        for i in 0..nfds {
-            let revents = poll_fds[i].revents;
-            if revents == 0 {
-                continue;
-            }
-            match fd_kinds[i] {
-                1 => {
-                    if let Some(ref mut input) = child_stdin
-                        && !write_nonblocking(input, stdin_data, &mut stdin_pos)
-                    {
-                        child_stdin = None;
-                    }
-                }
-                2 => {
-                    if let Some(ref mut out) = child_stdout
-                        && drain_nonblocking(out, &mut stdout_buf)
-                    {
-                        child_stdout = None;
-                    }
-                }
-                3 => {
-                    if let Some(ref mut err) = child_stderr
-                        && drain_nonblocking(err, &mut stderr_buf)
-                    {
-                        child_stderr = None;
-                    }
-                }
-                _ => {}
-            }
-        }
+        Ok(rc > 0)
     }
+
+    fn ready(&self) -> impl Iterator<Item = PipeKind> + '_ {
+        self.fds[..self.len]
+            .iter()
+            .zip(&self.kinds[..self.len])
+            .filter(|(pfd, _)| pfd.revents != 0)
+            .map(|(_, &kind)| kind)
+    }
+}
+
+fn configure_nonblocking<T: AsRawFd>(
+    pipe: Option<&T>,
+    cmd: &str,
+    stream: &str,
+) -> Result<(), String> {
+    if let Some(f) = pipe {
+        set_nonblocking(f.as_raw_fd())
+            .map_err(|e| format!("cannot configure {cmd} {stream}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
@@ -273,19 +351,6 @@ fn drain_nonblocking(reader: &mut impl Read, buf: &mut Vec<u8>) -> bool {
             Err(_) => return true,
         }
     }
-}
-
-fn kill_and_reap(
-    child: &mut std::process::Child,
-    stdin: &mut Option<std::process::ChildStdin>,
-    stdout: &mut Option<std::process::ChildStdout>,
-    stderr: &mut Option<std::process::ChildStderr>,
-) {
-    let _ = child.kill();
-    *stdin = None;
-    *stdout = None;
-    *stderr = None;
-    let _ = child.wait();
 }
 
 fn format_timeout(cmd: &str, timeout: Duration) -> String {

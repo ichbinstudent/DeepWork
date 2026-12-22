@@ -19,12 +19,17 @@ use gtk::gio;
 use crate::pages;
 use crate::store::Store;
 
+#[cfg(test)]
+pub(crate) use ctx::CustomListRefreshGuard;
 pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
 
 #[cfg(test)]
 use banners::{state_recovery_banner, version_mismatch_banner};
 #[cfg(test)]
-use debug::{DEBUG_SHOT_DEADLINE, DebugShotAction, DebugShotProbe, decide_debug_shot};
+use debug::{
+    DEBUG_SHOT_DEADLINE, DebugShotAction, DebugShotProbe, DebugShotTarget, decide_debug_shot,
+    parse_debug_pages, resolve_debug_shot_plan,
+};
 #[cfg(test)]
 use navigation::{page_visible, resolve_page};
 #[cfg(test)]

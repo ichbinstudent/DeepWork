@@ -10,10 +10,18 @@ use super::{DEBOUNCE, loading_view};
 use crate::a11y;
 use crate::announce::{count_search_matches, format_search_announcement};
 use crate::apps::{self, AppEntry};
-use crate::util::{decorative_gicon, glib_escape, present_dialog_with_focus};
+use crate::util::{FormError, decorative_gicon, glib_escape, present_dialog_with_focus};
 use crate::window::Ctx;
 
 type OnAppToggle = Rc<dyn Fn(&AppEntry, bool) -> Result<Vec<String>, String>>;
+
+pub(crate) fn format_apps_loaded_announcement(count: usize, tab_label: &str) -> String {
+    match count {
+        0 => format!("No {tab_label} apps found"),
+        1 => format!("Loaded 1 {tab_label} app"),
+        n => format!("Loaded {n} {tab_label} apps"),
+    }
+}
 
 struct PickerState {
     selected: Vec<String>,
@@ -24,10 +32,11 @@ struct PickerState {
 struct PickerController {
     syncing: Cell<bool>,
     state: RefCell<PickerState>,
+    error: FormError,
 }
 
 impl PickerController {
-    fn new(selected: Vec<String>, fixed: Vec<String>) -> Self {
+    fn new(selected: Vec<String>, fixed: Vec<String>, error: FormError) -> Self {
         Self {
             syncing: Cell::new(false),
             state: RefCell::new(PickerState {
@@ -35,6 +44,7 @@ impl PickerController {
                 fixed,
                 checks: Vec::new(),
             }),
+            error,
         }
     }
 
@@ -189,13 +199,15 @@ fn app_list(
                 let active = c.is_active();
                 match on_toggle(&e, active) {
                     Ok(updated) => {
+                        controller.error.clear();
                         controller.state.borrow_mut().selected = updated;
                         controller.sync_checks();
                     }
-                    Err(_) => {
+                    Err(msg) => {
                         if c.is_active() == active {
                             c.set_active(!active);
                         }
+                        controller.error.set(&msg);
                     }
                 }
                 controller.syncing.set(false);
@@ -288,7 +300,8 @@ fn build_choose_app_dialog(
         .content_width(520)
         .content_height(640)
         .build();
-    let state = Rc::new(PickerController::new(selected, fixed));
+    let error = FormError::unbound();
+    let state = Rc::new(PickerController::new(selected, fixed, error.clone()));
     let installed_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
     let running_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
@@ -387,6 +400,7 @@ fn build_choose_app_dialog(
         let installed_names = installed_names.clone();
         let running_names = running_names.clone();
         let schedule_announce = schedule_announce.clone();
+        let ctx_load = ctx.clone();
         glib::spawn_future_local(async move {
             let Ok((scanned_installed, scanned_running)) = rx.recv().await else {
                 return;
@@ -429,15 +443,21 @@ fn build_choose_app_dialog(
                 on_toggle,
                 &search,
             );
-            if !search.text().is_empty()
-                && (!installed_cached
-                    || stack_weak
-                        .upgrade()
-                        .and_then(|s| s.visible_child_name())
-                        .as_deref()
-                        == Some("running"))
-            {
-                schedule_announce();
+            let visible_tab = stack_weak.upgrade().and_then(|s| s.visible_child_name());
+            let is_running_tab = visible_tab.as_deref() == Some("running");
+            let visible_just_loaded = is_running_tab || !installed_cached;
+            if visible_just_loaded {
+                if !search.text().is_empty() {
+                    schedule_announce();
+                } else {
+                    let (count, tab_label) = if is_running_tab {
+                        (resolved_running.len(), "running")
+                    } else {
+                        (resolved_installed.len(), "installed")
+                    };
+                    let msg = format_apps_loaded_announcement(count, tab_label);
+                    ctx_load.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                }
             }
         });
     }
@@ -460,11 +480,14 @@ fn build_choose_app_dialog(
         .build();
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
     let search_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
         .margin_start(12)
         .margin_end(12)
         .margin_top(6)
         .build();
     search_box.append(&search);
+    search_box.append(error.widget());
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
     tv.add_top_bar(&search_box);

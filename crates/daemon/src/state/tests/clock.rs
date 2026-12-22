@@ -970,3 +970,108 @@ fn backward_clock_jump_keeps_suppressed_schedule_inactive_and_small_jump_keeps_w
         "small backward jump inside window should keep original schedule end: got {active_end}, expected {orig_end}"
     );
 }
+
+#[test]
+fn sync_clock_and_zone_and_follow_zone_mark_runtime_dirty() {
+    use deepwork_core::model::{fixed_zone, pin_zone};
+
+    let utc = fixed_zone(0);
+    let east = fixed_zone(5 * 3600);
+    let mono0 = 1_000.0;
+
+    // 1. Baseline initialization marks runtime_dirty.
+    let mut d = Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        T,
+    );
+    assert!(!d.runtime_dirty);
+    d.sync_clock_and_zone(T, mono0, utc.clone());
+    assert!(
+        d.runtime_dirty,
+        "baseline initialization must mark runtime_dirty"
+    );
+    assert_eq!(d.p.last_wall, Some(T));
+    assert_eq!(d.p.last_boot_id.as_deref(), Some("boot-1"));
+    assert!(d.p.last_zone.is_some());
+
+    // 2. Routine ticks within STATS_SAVE_INTERVAL do not mark runtime_dirty or stats_dirty.
+    d.runtime_dirty = false;
+    d.stats_dirty = false;
+    d.sync_clock_and_zone(T + 1.0, mono0 + 1.0, utc.clone());
+    assert!(!d.runtime_dirty);
+    assert!(!d.stats_dirty);
+    d.sync_clock_and_zone(T + 29.0, mono0 + 29.0, utc.clone());
+    assert!(!d.runtime_dirty);
+    assert!(!d.stats_dirty);
+
+    // 3. Periodic baseline drift (>= 30s monotonic advance) marks runtime_dirty.
+    d.sync_clock_and_zone(T + 30.0, mono0 + 30.0, utc.clone());
+    assert!(
+        d.runtime_dirty,
+        "30s baseline drift must mark runtime_dirty"
+    );
+    d.runtime_dirty = false;
+    d.sync_clock_and_zone(T + 31.0, mono0 + 31.0, utc.clone());
+    assert!(
+        !d.runtime_dirty,
+        "subsequent tick right after periodic mark must stay clean"
+    );
+
+    // 4. follow_zone_with marks runtime_dirty on zone initialization and zone change only.
+    let mut d_zone = Daemon::new_at(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        T,
+    );
+    assert!(!d_zone.runtime_dirty);
+    d_zone.follow_zone_with(utc.clone(), T);
+    assert!(
+        d_zone.runtime_dirty,
+        "initial zone persistence must mark runtime_dirty"
+    );
+    d_zone.runtime_dirty = false;
+    d_zone.follow_zone_with(utc.clone(), T + 1.0);
+    assert!(
+        !d_zone.runtime_dirty,
+        "unchanged zone must not mark runtime_dirty"
+    );
+    d_zone.follow_zone_with(east.clone(), T + 2.0);
+    assert!(
+        d_zone.runtime_dirty,
+        "changing zone must mark runtime_dirty even without active blocks"
+    );
+
+    // 5. Boot ID change marks runtime_dirty immediately even with <30s monotonic delta.
+    let persisted = d.p.clone();
+    let mut restarted_same_boot = Daemon::new_at(
+        persisted.clone(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        T + 35.0,
+    );
+    restarted_same_boot.sync_clock_and_zone(T + 35.0, mono0 + 35.0, utc.clone());
+    if crate::STEADY_IS_BOOT_TIME {
+        assert!(
+            !restarted_same_boot.runtime_dirty,
+            "same-boot restart within 30s with unchanged zone stays clean"
+        );
+    }
+
+    let mut restarted_new_boot = Daemon::new_at(
+        persisted,
+        "boot-2".into(),
+        Capabilities::all("test"),
+        T + 35.0,
+    );
+    restarted_new_boot.sync_clock_and_zone(T + 35.0, 10.0, utc);
+    assert!(
+        restarted_new_boot.runtime_dirty,
+        "boot ID change must mark runtime_dirty"
+    );
+    assert_eq!(restarted_new_boot.p.last_boot_id.as_deref(), Some("boot-2"));
+
+    pin_zone(system_zone());
+}
