@@ -13,7 +13,7 @@ use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::dialogs::bind_spin_activate;
 use crate::dialogs::timers::DebounceTimer;
-use crate::util::{MODE_DURATION, MODE_UNTIL, UntilPicker, WrapToggleGroup};
+use crate::util::{FormError, MODE_DURATION, MODE_UNTIL, UntilPicker, WrapToggleGroup};
 use crate::window::Ctx;
 
 pub(super) const PRESETS: &[(u32, &str)] = &[
@@ -25,6 +25,8 @@ pub(super) const PRESETS: &[(u32, &str)] = &[
     (240, "4h"),
     (480, "8h"),
 ];
+
+const ZERO_DURATION_ERROR: &str = "Pick a duration of at least 1 minute";
 
 pub(super) struct PreviewOptions {
     pub now: f64,
@@ -42,7 +44,8 @@ pub(super) struct TimerControls {
     toggles: WrapToggleGroup,
     hours: adw::SpinRow,
     minutes: adw::SpinRow,
-    group: adw::PreferencesGroup,
+    duration_error: FormError,
+    duration_box: gtk::Box,
     until: UntilPicker,
     mode: Rc<Cell<u32>>,
     total: Rc<Cell<u32>>,
@@ -84,6 +87,13 @@ impl TimerControls {
         let group = adw::PreferencesGroup::new();
         group.add(&hours);
         group.add(&minutes);
+        let duration_error = FormError::new(&group);
+        let duration_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .build();
+        duration_box.append(&group);
+        duration_box.append(duration_error.widget());
 
         let init_target = default_until_target(init_now, initial, min_end);
         let until = UntilPicker::new("Target date", None, init_now, init_target);
@@ -96,7 +106,8 @@ impl TimerControls {
             toggles,
             hours,
             minutes,
-            group,
+            duration_error,
+            duration_box,
             until,
             mode: Rc::new(Cell::new(MODE_DURATION)),
             total: Rc::new(Cell::new(initial)),
@@ -111,7 +122,7 @@ impl TimerControls {
             content.append(extra);
         }
         content.append(&self.toggles.widget);
-        content.append(&self.group);
+        content.append(&self.duration_box);
         content.append(self.until.widget());
     }
 
@@ -154,7 +165,11 @@ impl TimerControls {
 
     pub(super) fn set_duration_visible(&self, visible: bool) {
         self.toggles.widget.set_visible(visible);
-        self.group.set_visible(visible);
+        self.duration_box.set_visible(visible);
+    }
+
+    pub(super) fn clear_duration_error(&self) {
+        self.duration_error.clear();
     }
 
     pub(super) fn set_until_visible(&self, visible: bool) {
@@ -263,15 +278,24 @@ impl TimerControls {
             let end = duration_end(m);
             let ends_text = format!("until {}", format_time(end));
             self.set_preview(&duration, &ends_text);
-            if opts.announce {
-                let msg = format_duration_announcement(&duration, &ends_text);
-                let ctx = ctx.clone();
-                debounce.schedule(move || {
-                    ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-                });
+            if m == 0 {
+                if !self.duration_error.is_showing(ZERO_DURATION_ERROR) {
+                    self.duration_error.set(ZERO_DURATION_ERROR);
+                }
+                false
+            } else {
+                self.duration_error.clear();
+                if opts.announce {
+                    let msg = format_duration_announcement(&duration, &ends_text);
+                    let ctx = ctx.clone();
+                    debounce.schedule(move || {
+                        ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
+                    });
+                }
+                true
             }
-            m > 0
         } else {
+            self.duration_error.clear();
             let target = self.until.target();
             self.until.sync_date_label(opts.now);
             let resolved = target.resolve().and_then(|ts| {

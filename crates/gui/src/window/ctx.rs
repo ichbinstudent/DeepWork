@@ -129,10 +129,21 @@ impl Ctx {
         *self.nav.current_page.borrow_mut() = page.to_string();
     }
 
-    pub fn toast(&self, msg: &str) {
+    fn show_toast(&self, msg: &str, priority: gtk::AccessibleAnnouncementPriority) {
         let t = adw::Toast::new(msg);
         t.set_timeout(4);
         self.toasts.add_toast(t);
+        self.announce(msg, priority);
+    }
+
+    pub fn toast(&self, msg: &str) {
+        self.show_toast(msg, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
+    /// Show an error toast and announce it at high priority to assistive
+    /// technologies without moving keyboard focus.
+    pub fn toast_error(&self, msg: &str) {
+        self.show_toast(msg, gtk::AccessibleAnnouncementPriority::High);
     }
 
     /// Announce a status message immediately to assistive technologies without
@@ -209,7 +220,7 @@ impl Ctx {
         self.store.run_and_refresh(op, move |r| match r {
             Ok(v) => on_done(Some(v)),
             Err(e) => {
-                ctx.toast(&crate::util::log_and_format_client_error(&e));
+                ctx.toast_error(&crate::util::log_and_format_client_error(&e));
                 on_done(None);
             }
         });

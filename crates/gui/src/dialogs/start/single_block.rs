@@ -228,6 +228,7 @@ impl SingleBlockDialog {
     }
 
     fn refresh_later(&self, now: f64, announce: bool) {
+        self.timer.clear_duration_error();
         let start_target = self.later_picker.target();
         self.later_picker.sync_date_label(now);
         if self.later_end_mode.get() == LATER_END_UNTIL {

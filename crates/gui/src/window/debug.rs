@@ -3,6 +3,7 @@
 //! Kept compiled and active in release builds so CI can take screenshots of the real program.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,54 @@ use gtk::glib;
 use super::ctx::Ctx;
 
 const DEBUG_SHOT_INITIAL_DELAY: Duration = Duration::from_millis(2500);
+const DEBUG_SHOT_PAGE_DELAY: Duration = Duration::from_millis(250);
 const DEBUG_SHOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) const DEBUG_SHOT_DEADLINE: Duration = Duration::from_secs(15);
 
-/// Development aid: `DEEPWORK_DEBUG_PAGE=stats`, `DEEPWORK_DEBUG_OPEN=edit|start|unlock|apps|new`
-/// and `DEEPWORK_DEBUG_SHOT=/path.png` render the window to a PNG and quit.
-/// `DEEPWORK_DEBUG_FPS=1` redraws the window every frame for 3 seconds (about
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DebugShotTarget {
+    pub(super) page: Option<String>,
+    pub(super) path: PathBuf,
+}
+
+pub(super) fn parse_debug_pages(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub(super) fn resolve_debug_shot_plan(
+    pages_env: Option<&str>,
+    shot_env: Option<&str>,
+) -> Vec<DebugShotTarget> {
+    let Some(shot) = shot_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if let Some(pages) = pages_env.map(parse_debug_pages).filter(|p| !p.is_empty()) {
+        let dir = Path::new(shot);
+        return pages
+            .into_iter()
+            .map(|page| {
+                let path = dir.join(format!("{page}.png"));
+                DebugShotTarget {
+                    page: Some(page),
+                    path,
+                }
+            })
+            .collect();
+    }
+    vec![DebugShotTarget {
+        page: None,
+        path: PathBuf::from(shot),
+    }]
+}
+
+/// Development aid: `DEEPWORK_DEBUG_PAGE=stats`, `DEEPWORK_DEBUG_PAGES=focus,blocks,settings`,
+/// `DEEPWORK_DEBUG_OPEN=edit|start|unlock|apps|new`, and `DEEPWORK_DEBUG_SHOT=/path.png`
+/// (or an output directory when `DEEPWORK_DEBUG_PAGES` is set) render the window to PNG(s)
+/// and quit. `DEEPWORK_DEBUG_FPS=1` redraws the window every frame for 3 seconds (about
 /// what scrolling costs), prints the frame rate and quits.
 /// Kept in release builds so CI can take screenshots of the real program.
 pub(super) fn debug_hooks(ctx: &Rc<Ctx>) {
@@ -27,12 +70,19 @@ pub(super) fn debug_hooks(ctx: &Rc<Ctx>) {
     if let Some((w, h)) = parse_debug_size() {
         ctx.window.set_default_size(w, h);
     }
-    if let Ok(page) = std::env::var("DEEPWORK_DEBUG_PAGE") {
+    let pages_env = std::env::var("DEEPWORK_DEBUG_PAGES").ok();
+    let shot_env = std::env::var("DEEPWORK_DEBUG_SHOT").ok();
+    let plan = resolve_debug_shot_plan(pages_env.as_deref(), shot_env.as_deref());
+    if let Some(first_page) = plan.first().and_then(|t| t.page.as_deref()) {
+        ctx.go(first_page);
+    } else if let Ok(page) = std::env::var("DEEPWORK_DEBUG_PAGE") {
         ctx.go(&page);
     }
     schedule_debug_open(ctx);
     schedule_debug_scroll(&ctx.window);
-    schedule_debug_shot(&ctx.window);
+    if !plan.is_empty() {
+        schedule_debug_shot(ctx, plan);
+    }
 }
 
 fn parse_debug_size() -> Option<(i32, i32)> {
@@ -147,26 +197,36 @@ fn scroll_mapped_windows(widget: &gtk::Widget, frac: f64) {
     }
 }
 
-fn schedule_debug_shot(window: &adw::ApplicationWindow) {
-    let Ok(path) = std::env::var("DEEPWORK_DEBUG_SHOT") else {
-        return;
-    };
+fn schedule_debug_shot(ctx: &Rc<Ctx>, plan: Vec<DebugShotTarget>) {
     // Headless backends don't tick the frame clock, so animations would never finish.
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_enable_animations(false);
     }
-    let win = window.clone();
+    schedule_debug_shot_step(ctx.clone(), Rc::new(plan), 0, DEBUG_SHOT_INITIAL_DELAY);
+}
+
+fn schedule_debug_shot_step(
+    ctx: Rc<Ctx>,
+    plan: Rc<Vec<DebugShotTarget>>,
+    index: usize,
+    delay: Duration,
+) {
     let started = Instant::now();
-    glib::timeout_add_local_once(DEBUG_SHOT_INITIAL_DELAY, move || {
-        if try_debug_shot(&win, &path, started) == glib::ControlFlow::Continue {
-            start_debug_shot_poll(win, path, started);
+    glib::timeout_add_local_once(delay, move || {
+        if try_debug_shot(&ctx, &plan, index, started) == glib::ControlFlow::Continue {
+            start_debug_shot_poll(ctx, plan, index, started);
         }
     });
 }
 
-fn start_debug_shot_poll(win: adw::ApplicationWindow, path: String, started: Instant) {
+fn start_debug_shot_poll(
+    ctx: Rc<Ctx>,
+    plan: Rc<Vec<DebugShotTarget>>,
+    index: usize,
+    started: Instant,
+) {
     glib::timeout_add_local(DEBUG_SHOT_POLL_INTERVAL, move || {
-        try_debug_shot(&win, &path, started)
+        try_debug_shot(&ctx, &plan, index, started)
     });
 }
 
@@ -205,7 +265,13 @@ pub(super) fn decide_debug_shot(
     }
 }
 
-fn try_debug_shot(win: &adw::ApplicationWindow, path: &str, started: Instant) -> glib::ControlFlow {
+fn try_debug_shot(
+    ctx: &Rc<Ctx>,
+    plan: &Rc<Vec<DebugShotTarget>>,
+    index: usize,
+    started: Instant,
+) -> glib::ControlFlow {
+    let win = &ctx.window;
     let target: gtk::Widget = win.clone().upcast();
     let (w, h) = (target.width(), target.height());
     let node = snapshot_widget(&target, w, h);
@@ -220,11 +286,23 @@ fn try_debug_shot(win: &adw::ApplicationWindow, path: &str, started: Instant) ->
 
     match decide_debug_shot(probe, elapsed, DEBUG_SHOT_DEADLINE) {
         DebugShotAction::Capture => {
-            eprintln!("debug shot: {} {w}x{h}", target.type_().name());
+            let shot = &plan[index];
+            eprintln!(
+                "debug shot: {} {w}x{h} -> {}",
+                target.type_().name(),
+                shot.path.display()
+            );
             if let (Some(node), Some(renderer)) = (node, renderer) {
-                save_debug_shot(&renderer, &node, path);
+                save_debug_shot(&renderer, &node, &shot.path);
             }
-            if let Some(app) = win.application() {
+            let next = index + 1;
+            if let Some(next_target) = plan.get(next) {
+                if let Some(page) = next_target.page.as_deref() {
+                    ctx.go(page);
+                }
+                win.queue_draw();
+                schedule_debug_shot_step(ctx.clone(), plan.clone(), next, DEBUG_SHOT_PAGE_DELAY);
+            } else if let Some(app) = win.application() {
                 app.quit();
             }
             glib::ControlFlow::Break
@@ -255,7 +333,12 @@ fn snapshot_widget(target: &gtk::Widget, width: i32, height: i32) -> Option<gtk:
     snap.to_node()
 }
 
-fn save_debug_shot(renderer: &gtk::gsk::Renderer, node: &gtk::gsk::RenderNode, path: &str) {
+fn save_debug_shot(renderer: &gtk::gsk::Renderer, node: &gtk::gsk::RenderNode, path: &Path) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let tex = renderer.render_texture(node, None);
     if let Err(e) = tex.save_to_png(path) {
         eprintln!("debug shot: save failed: {e}");
