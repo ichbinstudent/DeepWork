@@ -407,12 +407,26 @@ fn active_lock_reason(persisted: &state::Persisted, now: f64, boot_id: &str) -> 
 fn check_cleanup_allowed(
     state_file: &Path,
     now: f64,
+    mono: f64,
+    zone: deepwork_core::model::TimeZone,
     boot_id: &str,
     force_recovery: bool,
     in_rescue: bool,
 ) -> Result<(), String> {
     let blocked_reason = match persist::load_for_cleanup(state_file) {
-        Ok(persisted) => active_lock_reason(&persisted, now, boot_id),
+        Ok(persisted) => {
+            let mut daemon = Daemon::new_at(
+                persisted,
+                boot_id.to_string(),
+                deepwork_core::protocol::Capabilities {
+                    freeze: true,
+                    ..deepwork_core::protocol::Capabilities::default()
+                },
+                now,
+            );
+            daemon.sync_clock_and_zone(now, mono, zone);
+            active_lock_reason(&daemon.p, now, boot_id)
+        }
         Err(e) => Some(format!("cannot read state safely ({e})")),
     };
     let Some(reason) = blocked_reason else {
@@ -674,6 +688,8 @@ fn run_cleanup(opts: &Options, force_recovery: bool) -> Result<(), String> {
     check_cleanup_allowed(
         &state_file,
         deepwork_core::now(),
+        steady_seconds(),
+        deepwork_core::model::system_zone(),
         &boot_id,
         force_recovery,
         is_rescue_environment(),

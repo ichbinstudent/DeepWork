@@ -120,3 +120,77 @@ fn kills_and_reaps_timed_out_child_without_zombie() {
     }
     let _ = std::fs::remove_file(&pid_file);
 }
+
+#[test]
+fn empty_stdin_closes_pipe_immediately() {
+    let out = run_with_timeout(
+        "/bin/cat",
+        &[],
+        Some(&[]),
+        true,
+        true,
+        Duration::from_secs(2),
+    )
+    .expect("cat with empty stdin should exit immediately");
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn disabled_stdout_and_stderr_capture_discards_output() {
+    let out = run_with_timeout(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf 'ignored out'; printf 'ignored err' >&2; sleep 0.02",
+        ],
+        None,
+        false,
+        false,
+        Duration::from_secs(2),
+    )
+    .expect("command with disabled capture should succeed");
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn dropping_child_guard_early_kills_and_reaps_child() {
+    let pid_file = std::env::temp_dir().join(format!(
+        "dw-cmd-guard-drop-pid-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+    let guard = ChildGuard::spawn("/bin/sh", &["-c", &script], None, true, true)
+        .expect("guard should spawn sleeping child");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let pid = loop {
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for child to write pid file"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    drop(guard);
+
+    let rc = unsafe { libc::kill(pid, 0) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    let _ = std::fs::remove_file(&pid_file);
+
+    assert_eq!(rc, -1, "child pid {pid} should be terminated and reaped");
+    assert_eq!(
+        errno,
+        Some(libc::ESRCH),
+        "expected ESRCH for reaped child pid {pid}, got errno {errno:?}"
+    );
+}

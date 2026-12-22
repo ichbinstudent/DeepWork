@@ -298,8 +298,7 @@ fn open_save_dialog(
                     return;
                 }
                 let msg = crate::util::log_and_format_export_dialog_error(&e);
-                ctx.toast(&msg);
-                ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                ctx.toast_error(&msg);
                 return;
             }
         };
@@ -331,8 +330,7 @@ fn open_save_dialog(
                                     "Couldn't load statistics for export. {}",
                                     crate::util::log_and_format_client_error(&e)
                                 );
-                                ctx2.toast(&msg);
-                                ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                                ctx2.toast_error(&msg);
                                 return;
                             }
                         };
@@ -418,8 +416,7 @@ fn fetch_all_sessions_and_write(
                     "Couldn't load session history for export. {}",
                     crate::util::log_and_format_client_error(&e)
                 );
-                ctx2.toast(&msg);
-                ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                ctx2.toast_error(&msg);
             }
         },
     );
@@ -435,8 +432,7 @@ fn write_export_payload(
         Ok(text) => text,
         Err(e) => {
             let msg = crate::util::log_and_format_json_serialize_error(&e);
-            ctx.toast(&msg);
-            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+            ctx.toast_error(&msg);
             return;
         }
     };
@@ -454,12 +450,10 @@ fn write_export_payload(
                 .unwrap_or_else(|| default_name.to_string());
             let msg = format!("Exported statistics to {name}");
             ctx.toast(&msg);
-            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
         }
         Err(e) => {
             let msg = crate::util::log_and_format_file_save_error(&e);
-            ctx.toast(&msg);
-            ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+            ctx.toast_error(&msg);
         }
     }
 }

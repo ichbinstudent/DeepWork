@@ -10,8 +10,8 @@ use gtk::{gio, glib};
 use super::{
     PAGE_SIZE, ReadImportError, allow_only_subtitle, filter_and_paginate, format_count,
     format_domain_search_announcement, format_group_title, format_import_summary_with_exceptions,
-    format_show_more_label, import_file_async, website_group_description,
-    website_group_description_for_rules,
+    format_show_more_announcement, format_show_more_label, import_file_async,
+    website_group_description, website_group_description_for_rules,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -85,6 +85,22 @@ fn format_import_summary_with_exceptions_includes_exception_and_skipped_counts()
     assert_eq!(
         format_import_summary_with_exceptions(1, 0, 1, 0, 0),
         "Imported 1 website and 1 exception. Save to apply."
+    );
+}
+
+#[test]
+fn format_show_more_announcement_handles_partial_and_complete_pages() {
+    assert_eq!(
+        format_show_more_announcement(200, 350, "website", "websites"),
+        "Showing 200 of 350 websites"
+    );
+    assert_eq!(
+        format_show_more_announcement(350, 350, "website", "websites"),
+        "Showing all 350 websites"
+    );
+    assert_eq!(
+        format_show_more_announcement(1, 1, "website exception", "website exceptions"),
+        "Showing all 1 website exception"
     );
 }
 

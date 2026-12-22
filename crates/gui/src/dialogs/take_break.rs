@@ -9,7 +9,7 @@ use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction};
 
 use super::confirm::{CooldownDialogSpec, confirm_action_with_cooldown};
 use super::{big_button, bind_spin_activate, dialog_shell, explain, vbox};
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
 pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
@@ -56,19 +56,27 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let group = adw::PreferencesGroup::new();
     group.add(&mins);
     content.append(&group);
+    let error = FormError::unbound();
+    content.append(error.widget());
+    {
+        let error = error.clone();
+        mins.connect_value_notify(move |_| error.clear());
+    }
     let go = big_button("Start Break", "suggested-action");
     content.append(&go);
     let dialog = dialog_shell("Take a break", 420, &content);
     bind_spin_activate(&mins, &go);
     dialog.set_default_widget(Some(&go));
-    let (ctx2, d2, id, name, mins2) = (
+    let (ctx2, d2, id, name, mins2, error) = (
         ctx.clone(),
         dialog.clone(),
         block.id.clone(),
         block.config.name.clone(),
         mins.clone(),
+        error,
     );
     go.connect_clicked(move |btn| {
+        error.clear();
         let focus_guard = if crate::util::has_focus_within(&mins2) {
             AsyncFocusGuard::capture(&mins2)
         } else {
@@ -77,7 +85,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
         btn.set_sensitive(false);
         mins2.set_sensitive(false);
         let m = mins2.value() as u32;
-        let (ctx3, btn, mins2, d2, id_rpc, id_cd, name_cd) = (
+        let (ctx3, btn, mins2, d2, id_rpc, id_cd, name_cd, error2) = (
             ctx2.clone(),
             btn.clone(),
             mins2.clone(),
@@ -85,6 +93,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
             id.clone(),
             id.clone(),
             name.clone(),
+            error.clone(),
         );
         ctx2.store.run_and_refresh(
             move |c| c.take_break(&id_rpc, m),
@@ -122,7 +131,7 @@ pub fn take_break(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     );
                 }
                 Err(e) => {
-                    ctx3.toast(&crate::util::log_and_format_client_error(&e));
+                    error2.set(&crate::util::log_and_format_client_error(&e));
                     btn.set_sensitive(true);
                     mins2.set_sensitive(true);
                     focus_guard.restore();

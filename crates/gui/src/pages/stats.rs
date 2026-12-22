@@ -532,6 +532,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
 
+    let heading = a11y::heading_label("Statistics", 1, "title-1");
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    content.append(&heading);
+
     // Filter controls: block selector + date range preset + optional custom dates.
     let filter_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let filter_row = gtk::Box::builder()
@@ -1164,8 +1170,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             "Couldn't refresh statistics. {}",
                             crate::util::log_and_format_client_error(&e)
                         );
-                        ctx2.toast(&msg);
-                        ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                        ctx2.toast_error(&msg);
                     }
                 }
             });

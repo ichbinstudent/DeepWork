@@ -55,6 +55,24 @@ pub(crate) fn format_show_more_label(remaining: usize) -> String {
     )
 }
 
+pub(crate) fn format_show_more_announcement(
+    shown: usize,
+    total: usize,
+    singular: &str,
+    plural_noun: &str,
+) -> String {
+    let noun = if total == 1 { singular } else { plural_noun };
+    if shown >= total {
+        format!("Showing all {} {noun}", format_count(total))
+    } else {
+        format!(
+            "Showing {} of {} {noun}",
+            format_count(shown),
+            format_count(total)
+        )
+    }
+}
+
 pub(crate) fn format_group_title(
     base: &str,
     matched: usize,
@@ -499,9 +517,14 @@ fn render_sites(ed: &Rc<Editor>) {
                 more.connect_activated(move |row| {
                     let had_focus = has_focus_within(row);
                     let first_new_index = row.index();
-                    ed2.sites_limit
-                        .set(ed2.sites_limit.get().saturating_add(PAGE_SIZE));
+                    let next_limit = ed2.sites_limit.get().saturating_add(PAGE_SIZE);
+                    ed2.sites_limit.set(next_limit);
                     render_sites(&ed2);
+                    let shown = next_limit.min(matched);
+                    ed2.ctx.announce(
+                        &format_show_more_announcement(shown, matched, "website", "websites"),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
                     if had_focus {
                         focus_listbox(
                             &ed2.sites,
@@ -643,9 +666,19 @@ fn render_exceptions(ed: &Rc<Editor>) {
                 set_row_key(&more, "__more__");
                 let ed2 = ed.clone();
                 more.connect_activated(move |_| {
-                    ed2.exceptions_limit
-                        .set(ed2.exceptions_limit.get().saturating_add(PAGE_SIZE));
+                    let next_limit = ed2.exceptions_limit.get().saturating_add(PAGE_SIZE);
+                    ed2.exceptions_limit.set(next_limit);
                     render_exceptions(&ed2);
+                    let shown = next_limit.min(matched);
+                    ed2.ctx.announce(
+                        &format_show_more_announcement(
+                            shown,
+                            matched,
+                            "website exception",
+                            "website exceptions",
+                        ),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
                 });
                 exceptions_box.append(&more);
             }
@@ -1286,10 +1319,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                             render_apps(&ed2);
                             Ok(ed2.draft.borrow().config.apps.clone())
                         }
-                        Err(e) => {
-                            ed2.app_error.set(&e);
-                            Err(e)
-                        }
+                        Err(e) => Err(e),
                     }
                 },
             );

@@ -146,8 +146,10 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
         .css_classes(["caption", "muted-text"])
         .build();
     let error = FormError::new(&cal);
+    let rpc_error = FormError::unbound();
     content.append(&preview);
     content.append(error.widget());
+    content.append(rpc_error.widget());
 
     let go = big_button("Pause Schedule", "suggested-action");
     content.append(&go);
@@ -156,15 +158,17 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     dialog.set_default_widget(Some(&go));
 
     let sync_preview: Rc<dyn Fn()> = {
-        let (cal, hour_row, min_row, preview, error, go) = (
+        let (cal, hour_row, min_row, preview, error, rpc_error, go) = (
             cal.clone(),
             hour_row.clone(),
             min_row.clone(),
             preview.clone(),
             error.clone(),
+            rpc_error.clone(),
             go.clone(),
         );
         Rc::new(move || {
+            rpc_error.clear();
             let ts = combine_local_date_time(
                 &cal.date(),
                 hour_row.value() as i32,
@@ -193,10 +197,12 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     sync_preview();
 
     let bind_preset = |btn: &gtk::Button, days: i32| {
-        let (cal, hour_row, min_row, sync) = (
+        let (ctx, cal, hour_row, min_row, preview, sync) = (
+            ctx.clone(),
             cal.clone(),
             hour_row.clone(),
             min_row.clone(),
+            preview.clone(),
             sync_preview.clone(),
         );
         btn.connect_clicked(move |_| {
@@ -205,6 +211,12 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 hour_row.set_value(9.0);
                 min_row.set_value(0.0);
                 sync();
+                if preview.is_visible() {
+                    ctx.announce(
+                        preview.label().as_str(),
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                }
             }
         });
     };
@@ -241,7 +253,7 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
         min_row.connect_value_notify(move |_| s());
     }
 
-    let (ctx2, d2, id, name, cal2, hour2, min2, sync2) = (
+    let (ctx2, d2, id, name, cal2, hour2, min2, sync2, rpc_error) = (
         ctx.clone(),
         dialog.clone(),
         block.id.clone(),
@@ -250,8 +262,10 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
         hour_row.clone(),
         min_row.clone(),
         sync_preview.clone(),
+        rpc_error,
     );
     go.connect_clicked(move |btn| {
+        rpc_error.clear();
         let ts = combine_local_date_time(&cal2.date(), hour2.value() as i32, min2.value() as i32);
         if validate_pause_until(ts, deepwork_core::now()).is_err() {
             sync2();
@@ -259,13 +273,14 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
         }
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
-        let (ctx3, btn, d2, id_rpc, id_cd, name_cd) = (
+        let (ctx3, btn, d2, id_rpc, id_cd, name_cd, rpc_error2) = (
             ctx2.clone(),
             btn.clone(),
             d2.clone(),
             id.clone(),
             id.clone(),
             name.clone(),
+            rpc_error.clone(),
         );
         ctx2.store.run_and_refresh(
             move |c| c.pause_schedule(&id_rpc, ts),
@@ -312,7 +327,7 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
                     );
                 }
                 Err(e) => {
-                    ctx3.toast(&log_and_format_client_error(&e));
+                    rpc_error2.set(&log_and_format_client_error(&e));
                     btn.set_sensitive(true);
                     focus_guard.restore();
                 }
@@ -405,7 +420,7 @@ fn run_skip_next(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 );
             }
             Err(e) => {
-                ctx2.toast(&log_and_format_client_error(&e));
+                ctx2.toast_error(&log_and_format_client_error(&e));
             }
         },
     );

@@ -274,3 +274,31 @@ fn freeze_cooldown_display_tracks_countdown_ready_grace_and_expiry() {
     // Expired after grace window.
     assert!(freeze_cooldown_display(now - EXIT_COOLDOWN_GRACE - 1.0, now).is_none());
 }
+
+#[test]
+fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
+    use adw::prelude::*;
+
+    crate::util::tests::run_on_gtk_thread(|| {
+        let hero = super::hero::HeroSection::new();
+        let icon = hero
+            .root
+            .first_child()
+            .and_downcast::<gtk::Image>()
+            .expect("hero icon child");
+        assert_eq!(icon.icon_name().as_deref(), Some("weather-snow-symbolic"));
+        assert_eq!(icon.pixel_size(), 64);
+        assert_eq!(icon.halign(), gtk::Align::Center);
+        assert_eq!(icon.accessible_role(), gtk::AccessibleRole::Presentation);
+
+        let title = icon
+            .next_sibling()
+            .and_downcast::<gtk::Label>()
+            .expect("hero title child");
+        assert_eq!(title.label().as_str(), "Freeze");
+        assert!(title.has_css_class("title-1"));
+        assert_eq!(title.halign(), gtk::Align::Center);
+        assert_eq!(title.accessible_role(), gtk::AccessibleRole::Heading);
+        crate::util::tests::assert_accessible_level(&title, 1);
+    });
+}
