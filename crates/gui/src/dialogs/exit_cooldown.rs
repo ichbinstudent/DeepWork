@@ -1,9 +1,8 @@
-use adw::prelude::*;
 use deepwork_core::model::EXIT_COOLDOWN_GRACE;
 
-use crate::a11y;
+use super::timed::{MIN_EXPIRY_WARNING_SECONDS, timed_status_region};
 
-const EXIT_COOLDOWN_WARNING_SECONDS: f64 = 15.0;
+const EXIT_COOLDOWN_WARNING_SECONDS: f64 = MIN_EXPIRY_WARNING_SECONDS;
 pub(crate) const EXIT_COOLDOWN_ANNOUNCE_KEY: &str = "exit_cooldown";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +49,7 @@ pub(crate) fn format_grace_remaining(secs: u64) -> String {
 }
 
 pub(crate) fn exit_cooldown_status_box() -> gtk::Box {
-    let timer_box = a11y::status_region(4, "Exit cooldown status");
-    timer_box.set_orientation(gtk::Orientation::Vertical);
-    timer_box.set_halign(gtk::Align::Center);
-    timer_box
+    timed_status_region(4, "Exit cooldown status")
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

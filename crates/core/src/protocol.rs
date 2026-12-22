@@ -174,6 +174,9 @@ pub enum Request {
     CancelCooldownUnlock {
         id: String,
     },
+    ExtendCooldownUnlock {
+        id: String,
+    },
     TakeBreak {
         id: String,
         minutes: u32,
