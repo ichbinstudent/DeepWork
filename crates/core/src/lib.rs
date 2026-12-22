@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod doh;
+pub mod import;
 pub mod lists;
 pub mod model;
 pub mod procinfo;

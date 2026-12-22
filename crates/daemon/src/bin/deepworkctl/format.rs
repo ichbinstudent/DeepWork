@@ -2,41 +2,15 @@
 
 use std::io::{self, Write};
 
+use deepwork_core::import::{CompetitorSummary, competitor_summary_clauses, import_report_clauses};
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{
     BlockStatus, ImportReport, StateRecoveryOutcome, StateRecoveryStatus, Status, UnlockScope,
 };
 use deepwork_core::{format_duration, format_time};
 
-use crate::parse::CompetitorSummary;
-
-fn plural_word(n: usize, singular: &str, plural: &str) -> String {
-    if n == 1 {
-        format!("1 {singular}")
-    } else {
-        format!("{n} {plural}")
-    }
-}
-
 pub(crate) fn format_competitor_import_note(summary: &CompetitorSummary) -> String {
-    let mut parts = vec![plural_word(summary.imported_domains, "domain", "domains")];
-    if summary.imported_exceptions > 0 {
-        parts.push(plural_word(
-            summary.imported_exceptions,
-            "exception",
-            "exceptions",
-        ));
-    }
-    if summary.skipped_rules > 0 {
-        parts.push(format!(
-            "{} skipped",
-            plural_word(
-                summary.skipped_rules,
-                "unsupported rule",
-                "unsupported rules"
-            )
-        ));
-    }
+    let parts = competitor_summary_clauses(summary, "domain", "domains");
     format!(
         "Converted from {}: {}",
         summary.format.label(),
@@ -45,22 +19,7 @@ pub(crate) fn format_competitor_import_note(summary: &CompetitorSummary) -> Stri
 }
 
 pub(crate) fn format_import_summary(report: &ImportReport) -> String {
-    let mut parts = Vec::new();
-    if report.blocks_added > 0 {
-        parts.push(format!("{} added", report.blocks_added));
-    }
-    if report.blocks_updated > 0 {
-        parts.push(format!("{} updated", report.blocks_updated));
-    }
-    if report.blocks_skipped > 0 {
-        parts.push(format!("{} unchanged", report.blocks_skipped));
-    }
-    if report.settings_applied {
-        parts.push("settings applied".into());
-    }
-    if report.stats_days_merged > 0 {
-        parts.push(format!("{} stats days merged", report.stats_days_merged));
-    }
+    let parts = import_report_clauses(report);
     if parts.is_empty() {
         "Nothing to import.".into()
     } else {
