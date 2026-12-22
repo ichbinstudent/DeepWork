@@ -200,16 +200,20 @@ fn startup_enforcement_runs_immediately_without_waiting() {
 
 #[test]
 fn cleanup_enforces_locks_and_recovery_policy() {
-    use deepwork_core::model::{Block, BlockConfig, LockKind};
+    use deepwork_core::model::{Block, BlockConfig, LockKind, system_zone};
 
     let dir = std::env::temp_dir().join(format!("dw-cleanup-policy-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let state_file = dir.join("state.json");
     let now = 1_000.0;
+    let mono = 100.0;
+    let zone = system_zone();
 
     // Missing state file: allowed.
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_ok());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false).is_ok()
+    );
 
     // Unlocked block: allowed.
     let mut unlocked = Block::new(BlockConfig {
@@ -222,7 +226,9 @@ fn cleanup_enforces_locks_and_recovery_policy() {
         ..state::Persisted::default()
     };
     fs::write(&state_file, serde_json::to_vec(&p_unlocked).unwrap()).unwrap();
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_ok());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false).is_ok()
+    );
 
     // Active locked block: refused normally and refused with --force-recovery outside rescue.
     let mut locked = Block::new(BlockConfig {
@@ -236,11 +242,29 @@ fn cleanup_enforces_locks_and_recovery_policy() {
         ..state::Persisted::default()
     };
     fs::write(&state_file, serde_json::to_vec(&p_locked).unwrap()).unwrap();
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
+            .is_err()
+    );
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", true, false).is_err()
+    );
     // Allowed with --force-recovery in rescue environment, or after expiry.
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, true).is_ok());
-    assert!(check_cleanup_allowed(&state_file, now + 700.0, "boot-1", false, false).is_ok());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", true, true).is_ok()
+    );
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            now + 700.0,
+            mono + 700.0,
+            zone.clone(),
+            "boot-1",
+            false,
+            false
+        )
+        .is_ok()
+    );
 
     // Active freeze: refused normally and with --force-recovery outside rescue; allowed in rescue.
     let p_frozen = state::Persisted {
@@ -248,15 +272,29 @@ fn cleanup_enforces_locks_and_recovery_policy() {
         ..state::Persisted::default()
     };
     fs::write(&state_file, serde_json::to_vec(&p_frozen).unwrap()).unwrap();
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, true).is_ok());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
+            .is_err()
+    );
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", true, false).is_err()
+    );
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", true, true).is_ok()
+    );
 
     // Corrupt state.json without usable backup: fails closed unless --force-recovery in rescue.
     fs::write(&state_file, "{ corrupt").unwrap();
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, true).is_ok());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
+            .is_err()
+    );
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", true, false).is_err()
+    );
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", true, true).is_ok()
+    );
 
     // Corrupt state.json with a locked backup: still fails closed.
     fs::write(
@@ -264,9 +302,238 @@ fn cleanup_enforces_locks_and_recovery_policy() {
         serde_json::to_vec(&p_locked).unwrap(),
     )
     .unwrap();
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", false, false).is_err());
-    assert!(check_cleanup_allowed(&state_file, now, "boot-1", true, false).is_err());
+    assert!(
+        check_cleanup_allowed(&state_file, now, mono, zone.clone(), "boot-1", false, false)
+            .is_err()
+    );
+    assert!(check_cleanup_allowed(&state_file, now, mono, zone, "boot-1", true, false).is_err());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cleanup_reconciles_clock_jumps_time_zones_and_cross_boot_fallback() {
+    use deepwork_core::model::{
+        Block, BlockConfig, LockKind, Settings, WEEK_MINUTES, fixed_zone, minute_of_week_in,
+        pin_zone, system_zone,
+    };
+
+    let dir = std::env::temp_dir().join(format!("dw-cleanup-clock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("state.json");
+
+    // Wednesday 12:00:00 UTC in 2026.
+    let t0 = 1_767_787_200.0;
+    let mono0 = 5_000.0;
+    let utc = fixed_zone(0);
+    let east = fixed_zone(5 * 3600);
+    let mow_utc = minute_of_week_in(t0, &utc).floor() as u32;
+    assert!(mow_utc >= 120 && mow_utc + 120 <= WEEK_MINUTES);
+    let window = vec![[mow_utc - 60, mow_utc + 60]];
+
+    // 1. Forward wall-clock jump on the same boot does not bypass an active locked session
+    //    and leaves state.json untouched on disk.
+    let mut session_block = Block::new(BlockConfig {
+        name: "Session".into(),
+        lock: LockKind::Strict,
+        ..BlockConfig::default()
+    });
+    session_block.rt.session_start = t0 - 120.0;
+    session_block.rt.session_until = t0 + 1_800.0;
+    let p_session = state::Persisted {
+        blocks: vec![session_block],
+        last_wall: Some(t0),
+        last_mono: Some(mono0),
+        last_boot_id: Some("boot-1".into()),
+        last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
+        ..state::Persisted::default()
+    };
+    let raw_bytes = serde_json::to_vec(&p_session).unwrap();
+    fs::write(&state_file, &raw_bytes).unwrap();
+    let jumped_forward = t0 + 7_205.0;
+    let mono_after_5s = mono0 + 5.0;
+    if STEADY_IS_BOOT_TIME {
+        assert!(
+            check_cleanup_allowed(
+                &state_file,
+                jumped_forward,
+                mono_after_5s,
+                utc.clone(),
+                "boot-1",
+                false,
+                false,
+            )
+            .is_err(),
+            "forward clock jump on same boot must not bypass locked session"
+        );
+        // Refused cleanup must remain read-only on disk.
+        assert_eq!(fs::read(&state_file).unwrap(), raw_bytes);
+    }
+
+    // Cross-boot fallback: on a different boot, elapsed forward wall time past session
+    // expiry is not treated as a forward clock jump.
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            jumped_forward,
+            10.0,
+            utc.clone(),
+            "boot-2",
+            false,
+            false,
+        )
+        .is_ok(),
+        "elapsed time across a different boot should allow cleanup after expiry"
+    );
+
+    // 2. Forward and backward clock jumps during an active scheduled block.
+    let sched_block = Block::new(BlockConfig {
+        name: "Scheduled".into(),
+        lock: LockKind::Strict,
+        schedule: window.clone(),
+        schedule_enabled: true,
+        ..BlockConfig::default()
+    });
+    let p_sched = state::Persisted {
+        blocks: vec![sched_block],
+        last_wall: Some(t0),
+        last_mono: Some(mono0),
+        last_boot_id: Some("boot-1".into()),
+        last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
+        ..state::Persisted::default()
+    };
+    fs::write(&state_file, serde_json::to_vec(&p_sched).unwrap()).unwrap();
+    if STEADY_IS_BOOT_TIME {
+        assert!(
+            check_cleanup_allowed(
+                &state_file,
+                jumped_forward,
+                mono_after_5s,
+                utc.clone(),
+                "boot-1",
+                false,
+                false,
+            )
+            .is_err(),
+            "forward clock jump must not bypass active scheduled block"
+        );
+    }
+    let jumped_backward = t0 - 7_200.0;
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            jumped_backward,
+            mono_after_5s,
+            utc.clone(),
+            "boot-1",
+            false,
+            false,
+        )
+        .is_err(),
+        "backward clock jump on same boot must not bypass active scheduled block"
+    );
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            jumped_backward,
+            10.0,
+            utc.clone(),
+            "boot-2",
+            false,
+            false,
+        )
+        .is_err(),
+        "backward clock jump across boots must not bypass active scheduled block"
+    );
+
+    // 3. Time zone change during an active scheduled locked block.
+    //    Window is active at t0 in UTC, inactive at t0 in UTC+5.
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            t0 + 5.0,
+            mono_after_5s,
+            east.clone(),
+            "boot-1",
+            false,
+            false,
+        )
+        .is_err(),
+        "time zone change must not bypass active scheduled block"
+    );
+    // Also holds across a different boot.
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            t0 + 5.0,
+            10.0,
+            east.clone(),
+            "boot-2",
+            false,
+            false,
+        )
+        .is_err(),
+        "time zone change across boots must not bypass active scheduled block"
+    );
+
+    // 4. Time zone change and clock jumps during an active scheduled freeze.
+    let p_freeze_sched = state::Persisted {
+        settings: Settings {
+            freeze_schedule: window,
+            freeze_schedule_enabled: true,
+            ..Settings::default()
+        },
+        last_wall: Some(t0),
+        last_mono: Some(mono0),
+        last_boot_id: Some("boot-1".into()),
+        last_zone: Some(state::PersistedZone::from_zone(&utc, t0)),
+        ..state::Persisted::default()
+    };
+    fs::write(&state_file, serde_json::to_vec(&p_freeze_sched).unwrap()).unwrap();
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            t0 + 5.0,
+            mono_after_5s,
+            east.clone(),
+            "boot-1",
+            false,
+            false,
+        )
+        .is_err(),
+        "time zone change must not bypass active scheduled freeze"
+    );
+    assert!(
+        check_cleanup_allowed(
+            &state_file,
+            jumped_backward,
+            10.0,
+            utc.clone(),
+            "boot-2",
+            false,
+            false,
+        )
+        .is_err(),
+        "backward clock jump must not bypass active scheduled freeze"
+    );
+    if STEADY_IS_BOOT_TIME {
+        assert!(
+            check_cleanup_allowed(
+                &state_file,
+                jumped_forward,
+                mono_after_5s,
+                utc,
+                "boot-1",
+                false,
+                false,
+            )
+            .is_err(),
+            "forward clock jump must not bypass active scheduled freeze"
+        );
+    }
+
+    pin_zone(system_zone());
     let _ = fs::remove_dir_all(&dir);
 }
 
