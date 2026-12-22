@@ -1,11 +1,41 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::*;
+
+/// Runs `f` directly when already non-root, or re-execs this exact test as
+/// UID/GID 1000 when running as root (e.g. in CI containers). This ensures
+/// user-account discovery, non-root `.Xauthority` UID checks, and `SO_PEERCRED`
+/// mismatch checks are exercised under a non-root UID rather than skipped or
+/// bypassed by root exceptions.
+fn run_as_user(test_name: &str, f: impl FnOnce()) {
+    if current_euid() != 0 {
+        f();
+        return;
+    }
+    let prefix = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+    let full_name = format!("{prefix}::{test_name}");
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .uid(1000)
+        .gid(1000)
+        .args(["--exact", &full_name, "--nocapture", "--test-threads=1"])
+        .output()
+        .expect("re-exec test as uid 1000");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child test {full_name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
+}
 
 #[test]
 fn env_session_classification_distinguishes_x11_from_wayland() {
@@ -373,41 +403,46 @@ fn parse_xauthority_cookie_rejects_empty_display_fallback() {
 
 #[test]
 fn discover_proc_x11_targets_records_uid_and_filters_wayland() {
-    let uid = current_euid();
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-proc-test-{}-{}",
-        std::process::id(),
-        uid
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("100")).unwrap();
-    fs::create_dir_all(dir.join("101")).unwrap();
-    fs::create_dir_all(dir.join("102")).unwrap();
+    run_as_user(
+        "discover_proc_x11_targets_records_uid_and_filters_wayland",
+        || {
+            let uid = current_euid();
+            let dir = std::env::temp_dir().join(format!(
+                "deepwork-x11-proc-test-{}-{}",
+                std::process::id(),
+                uid
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("100")).unwrap();
+            fs::create_dir_all(dir.join("101")).unwrap();
+            fs::create_dir_all(dir.join("102")).unwrap();
 
-    fs::write(
-        dir.join("100/environ"),
-        b"DISPLAY=:10\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/tmp/xauth10\0",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("101/environ"),
-        b"DISPLAY=:20\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0",
-    )
-    .unwrap();
-    // Same user also has a process without WAYLAND_DISPLAY on :20; must be filtered out.
-    fs::write(dir.join("102/environ"), b"DISPLAY=:20\0").unwrap();
+            fs::write(
+                dir.join("100/environ"),
+                b"DISPLAY=:10\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/tmp/xauth10\0",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("101/environ"),
+                b"DISPLAY=:20\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0",
+            )
+            .unwrap();
+            // Same user also has a process without WAYLAND_DISPLAY on :20; must be filtered out.
+            fs::write(dir.join("102/environ"), b"DISPLAY=:20\0").unwrap();
 
-    let targets = discover_proc_x11_targets(&dir, 0);
-    assert_eq!(
-        targets,
-        vec![X11Target {
-            display: ":10".into(),
-            xauthority: Some(PathBuf::from("/tmp/xauth10")),
-            uid: Some(uid),
-        }]
+            let targets = discover_proc_x11_targets(&dir, 0);
+            assert_eq!(
+                targets,
+                vec![X11Target {
+                    display: ":10".into(),
+                    xauthority: Some(PathBuf::from("/tmp/xauth10")),
+                    uid: Some(uid),
+                }]
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        },
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -432,83 +467,90 @@ fn read_xauthority_cookie_rejects_fifo_without_blocking() {
 
 #[test]
 fn read_xauthority_cookie_rejects_symlinks_oversized_and_uid_mismatch() {
-    let uid = current_euid();
-    let dir = std::env::temp_dir().join(format!(
-        "deepwork-x11-xauth-hardening-test-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    run_as_user(
+        "read_xauthority_cookie_rejects_symlinks_oversized_and_uid_mismatch",
+        || {
+            let uid = current_euid();
+            let dir = std::env::temp_dir().join(format!(
+                "deepwork-x11-xauth-hardening-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
 
-    let valid_path = dir.join("valid.xauth");
-    let valid_bytes = build_xauth_entry(b"190", b"MIT-MAGIC-COOKIE-1", b"canarycookie1234");
-    fs::write(&valid_path, &valid_bytes).unwrap();
+            let valid_path = dir.join("valid.xauth");
+            let valid_bytes = build_xauth_entry(b"190", b"MIT-MAGIC-COOKIE-1", b"canarycookie1234");
+            fs::write(&valid_path, &valid_bytes).unwrap();
 
-    // Owner-matched regular file succeeds.
-    let auth = read_xauthority_cookie(&valid_path, ":190", Some(uid)).unwrap();
-    assert_eq!(auth.data, b"canarycookie1234");
+            // Owner-matched regular file succeeds.
+            let auth = read_xauthority_cookie(&valid_path, ":190", Some(uid)).unwrap();
+            assert_eq!(auth.data, b"canarycookie1234");
 
-    // Symlink to a valid file must be rejected via O_NOFOLLOW.
-    let link_path = dir.join("link.xauth");
-    std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
-    assert!(read_xauthority_cookie(&link_path, ":190", Some(uid)).is_none());
-    assert!(read_xauthority_cookie(&link_path, ":190", None).is_none());
+            // Symlink to a valid file must be rejected via O_NOFOLLOW.
+            let link_path = dir.join("link.xauth");
+            std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+            assert!(read_xauthority_cookie(&link_path, ":190", Some(uid)).is_none());
+            assert!(read_xauthority_cookie(&link_path, ":190", None).is_none());
 
-    // Oversized file (> MAX_XAUTH_BYTES) must be rejected.
-    let big_path = dir.join("big.xauth");
-    let mut big_bytes = valid_bytes.clone();
-    big_bytes.resize((MAX_XAUTH_BYTES as usize) + 1, 0);
-    fs::write(&big_path, &big_bytes).unwrap();
-    assert!(read_xauthority_cookie(&big_path, ":190", Some(uid)).is_none());
-    assert!(read_xauthority_cookie(&big_path, ":190", None).is_none());
+            // Oversized file (> MAX_XAUTH_BYTES) must be rejected.
+            let big_path = dir.join("big.xauth");
+            let mut big_bytes = valid_bytes.clone();
+            big_bytes.resize((MAX_XAUTH_BYTES as usize) + 1, 0);
+            fs::write(&big_path, &big_bytes).unwrap();
+            assert!(read_xauthority_cookie(&big_path, ":190", Some(uid)).is_none());
+            assert!(read_xauthority_cookie(&big_path, ":190", None).is_none());
 
-    // Mismatched UID must be rejected (when the file is not root-owned in a safe dir).
-    let other_uid = if uid == u32::MAX { 1 } else { uid + 1 };
-    assert!(read_xauthority_cookie(&valid_path, ":190", Some(other_uid)).is_none());
+            // Mismatched UID must be rejected (when the file is not root-owned in a safe dir).
+            let other_uid = if uid == u32::MAX { 1 } else { uid + 1 };
+            assert!(read_xauthority_cookie(&valid_path, ":190", Some(other_uid)).is_none());
 
-    let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        },
+    );
 }
 
 #[test]
 fn x11_connect_refuses_to_send_cookie_on_peer_uid_mismatch() {
-    let uid = current_euid();
-    if uid == 0 {
-        // Root peer UID (0) is always permitted as rootful Xorg.
-        return;
-    }
-    let dir =
-        std::env::temp_dir().join(format!("deepwork-x11-peercred-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let sock_path = dir.join("X190");
-    let listener = UnixListener::bind(&sock_path).unwrap();
+    run_as_user(
+        "x11_connect_refuses_to_send_cookie_on_peer_uid_mismatch",
+        || {
+            let uid = current_euid();
+            let dir = std::env::temp_dir()
+                .join(format!("deepwork-x11-peercred-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let sock_path = dir.join("X190");
+            let listener = UnixListener::bind(&sock_path).unwrap();
 
-    let received = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let received_server = Arc::clone(&received);
-    let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut buf = Vec::new();
-        let _ = s.read_to_end(&mut buf);
-        *received_server.lock().unwrap() = buf;
-    });
+            let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let received_server = Arc::clone(&received);
+            let server = thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf);
+                *received_server.lock().unwrap() = buf;
+            });
 
-    let canary = X11Auth {
-        name: b"MIT-MAGIC-COOKIE-1".to_vec(),
-        data: b"canarycookie1234".to_vec(),
-    };
-    let mismatched_uid = if uid == u32::MAX { 1 } else { uid + 1 };
-    let err = match X11Connection::connect(&sock_path, Some(&canary), Some(mismatched_uid)) {
-        Ok(_) => panic!("expected peer UID mismatch error"),
-        Err(e) => e,
-    };
-    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            let canary = X11Auth {
+                name: b"MIT-MAGIC-COOKIE-1".to_vec(),
+                data: b"canarycookie1234".to_vec(),
+            };
+            let mismatched_uid = if uid == u32::MAX { 1 } else { uid + 1 };
+            let err = match X11Connection::connect(&sock_path, Some(&canary), Some(mismatched_uid))
+            {
+                Ok(_) => panic!("expected peer UID mismatch error"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-    server.join().unwrap();
-    assert!(
-        received.lock().unwrap().is_empty(),
-        "auth cookie must never be sent to an unverified peer"
+            server.join().unwrap();
+            assert!(
+                received.lock().unwrap().is_empty(),
+                "auth cookie must never be sent to an unverified peer"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        },
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
