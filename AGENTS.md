@@ -196,6 +196,17 @@ Runs the full suite including the Microsoft Defender custom scan (falling back t
 
 If you have a pre-built Win32 window helper (`windowed.exe` compiled from `.github/scripts/windowed.c`), pass `-WindowedExe <path>` to skip compiling the temporary `.NET` helper.
 
+### Local GUI screenshot capture
+
+To capture multiple pages from a single `deepwork` launch (matching `windows-e2e.ps1`), set `DEEPWORK_DEBUG_PAGES` to a comma-separated list of page names and `DEEPWORK_DEBUG_SHOT` to the output directory (`DEEPWORK_DEBUG_PAGE` with a file path in `DEEPWORK_DEBUG_SHOT` remains supported for single-page captures):
+
+```powershell
+$env:DEEPWORK_DEBUG_PAGES = 'focus,blocks,settings'
+$env:DEEPWORK_DEBUG_SHOT = "$env:TEMP\deepwork-shots"
+$env:DEEPWORK_DEBUG_SIZE = '1000x760'
+& "$env:ProgramFiles\DeepWork\deepwork.exe"
+```
+
 ### Defender fallback unit test (matches `portable` CI job)
 
 Verifies `Wait-DefenderReady`, `Start-MpScan` fallback, transient RPC retries, and immediate threat failure handling without requiring Administrator elevation:

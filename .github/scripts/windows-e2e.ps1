@@ -79,8 +79,9 @@ function Uninstall([string[]]$extra) {
         if (-not $p.HasExited) { try { $p.Kill() } catch {} }
         Check $false "$name finished in time"
     }
-    # The uninstaller hands over to a copy of itself; wait for that too.
-    Start-Sleep -Seconds 2
+    # The uninstaller hands over to a copy of itself; give the helper a brief
+    # moment to appear if it has not already, then wait for it to exit.
+    Wait-Until { [bool](Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) } 1 | Out-Null
     if (-not (Wait-Until { -not (Get-Process -Name '_iu*' -ErrorAction SilentlyContinue) } 60)) {
         try { Save-Screen (Join-Path $logs "desktop-$name-iu.png") } catch { Write-Host "note: Save-Screen failed: $($_.Exception.Message)" }
         $lingering = @(Get-Process -Name '_iu*' -ErrorAction SilentlyContinue)
@@ -249,23 +250,8 @@ if ((Get-AuthenticodeSignature $Setup).SignerCertificate) {
 Check (Test-Path (Join-Path $programs 'DeepWork.lnk')) 'Start menu shortcut'
 Check ((New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs 'StartUp\DeepWork.lnk')).Arguments -eq '--background') 'starts in the tray at sign-in'
 
-$out = Ctl status
-Check ($out -match 'No blocks yet') 'status answers'
-$out = Ctl add Test --lock none list:gambling example.com
-Check ($out -match 'deepworkctl start Test') 'add suggests the name'
-Ctl start Test 5 | Out-Null
-Wait-Until {
-    ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') -and ((Blocklist) -contains 'example.com')
-} 15 | Out-Null
-Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'hosts file blocks example.com'
-Check ((Blocklist) -contains 'example.com') 'Chrome blocklist has example.com'
-Check ((Get-ItemProperty $chrome).DnsOverHttpsMode -eq 'off') "Chrome's secure DNS is off"
-Check ((Get-Acl $data).Owner -match 'Administrators|S-1-5-32-544') 'data folder belongs to administrators'
-Check ((Get-Content "$data\deepwork.log" -Raw) -match 'service started') 'the service writes a readable log'
-Check ((Get-Content "$data\state\config.json" -Raw) -match 'example.com') 'administrators can read the state'
-
-# Apps: closed while a block is on, asked to close first if they were open
-# for a while, and other programs left alone.
+# Prepare and start the app-blocking test processes before the website-block
+# assertions so their aging past the 10-second YOUNG threshold overlaps.
 Write-Host "test runs in session $((Get-Process -Id $PID).SessionId)"
 $apps = Join-Path $env:RUNNER_TEMP 'apps'
 New-Item -ItemType Directory -Force $apps | Out-Null
@@ -303,27 +289,50 @@ static class Program {
     }
 }
 Check (Test-Path "$apps\windowed.exe") 'the window program is built'
-function Start-Window {
-    Remove-Item $shown, $asked -ErrorAction SilentlyContinue
-    $p = Start-Process "$apps\windowed.exe" -ArgumentList "`"$shown`"", "`"$asked`"" -PassThru
-    for ($i = 0; $i -lt 300 -and -not (Test-Path $shown); $i++) { Start-Sleep -Milliseconds 200 }
-    Write-Host "window shown: $(Test-Path $shown), after $([math]::Round($i * 0.2, 1)) s"
+function Start-Window([string]$shownFile = $shown, [string]$askedFile = $asked) {
+    Remove-Item $shownFile, $askedFile -ErrorAction SilentlyContinue
+    $p = Start-Process "$apps\windowed.exe" -ArgumentList "`"$shownFile`"", "`"$askedFile`"" -PassThru
+    for ($i = 0; $i -lt 300 -and -not (Test-Path $shownFile); $i++) { Start-Sleep -Milliseconds 200 }
+    Write-Host "window shown: $(Test-Path $shownFile), after $([math]::Round($i * 0.2, 1)) s"
     $p
 }
-# The service's helper for asking, by itself.
-$open = Start-Window
-$took = Measure-Command { & "$dir\deepwork-daemon.exe" --close-windows $open.Id | Out-Host }
+$open = Start-Window $shown $asked
+$running = Start-Pinger 'blockme'
+$keep = Start-Pinger 'keepme'
+$agedStart = Get-Date
+
+$out = Ctl status
+Check ($out -match 'No blocks yet') 'status answers'
+$out = Ctl add Test --lock none list:gambling example.com
+Check ($out -match 'deepworkctl start Test') 'add suggests the name'
+Ctl start Test 5 | Out-Null
+Wait-Until {
+    ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') -and ((Blocklist) -contains 'example.com')
+} 15 | Out-Null
+Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'hosts file blocks example.com'
+Check ((Blocklist) -contains 'example.com') 'Chrome blocklist has example.com'
+Check ((Get-ItemProperty $chrome).DnsOverHttpsMode -eq 'off') "Chrome's secure DNS is off"
+Check ((Get-Acl $data).Owner -match 'Administrators|S-1-5-32-544') 'data folder belongs to administrators'
+Check ((Get-Content "$data\deepwork.log" -Raw) -match 'service started') 'the service writes a readable log'
+Check ((Get-Content "$data\state\config.json" -Raw) -match 'example.com') 'administrators can read the state'
+
+# Apps: closed while a block is on, asked to close first if they were open
+# for a while, and other programs left alone.
+# The service's helper for asking, by itself (uses separate marker files so
+# the aged $open window keeps its own shown/asked state).
+$helperShown = Join-Path $apps 'helper-shown.txt'
+$helperAsked = Join-Path $apps 'helper-asked.txt'
+$helperWin = Start-Window $helperShown $helperAsked
+$took = Measure-Command { & "$dir\deepwork-daemon.exe" --close-windows $helperWin.Id | Out-Host }
 Write-Host "the helper took $([int]$took.TotalMilliseconds) ms"
-Check ($open.WaitForExit(10000)) 'the helper closes a window'
-Check (Test-Path $asked) 'it asks'
-$open = Start-Window
+Check ($helperWin.WaitForExit(10000)) 'the helper closes a window'
+Check (Test-Path $helperAsked) 'it asks'
 $uac = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
 Write-Host "UAC: $uac, administrator: $admin"
-$running = Start-Pinger 'blockme'
-$keep = Start-Pinger 'keepme'
 try { query session } catch { Write-Host 'query session is not available' }
-Start-Sleep -Seconds 12
+# Wait only until the aged processes pass the 10-second YOUNG threshold.
+Wait-Until { ((Get-Date) - $agedStart).TotalSeconds -ge 10.5 } 15 | Out-Null
 Check (-not $open.HasExited -and -not $running.HasExited) 'the test programs run'
 $out = Ctl add Apps --lock none app:blockme app:windowed.exe
 Ctl start Apps 5 | Out-Null
@@ -335,7 +344,7 @@ Check ($again.WaitForExit(5000)) 'a blocked program is closed when it starts'
 Check (-not $keep.HasExited) 'another program keeps running'
 Stop-Block 'Apps'
 $after = Start-Pinger 'blockme'
-Start-Sleep -Seconds 3
+Wait-Until { $after.HasExited } 2 | Out-Null
 Check (-not $after.HasExited) 'the program runs after the block'
 Stop-Process -Id $after.Id, $keep.Id -Force
 
@@ -353,7 +362,7 @@ if ($Fast) {
         $found = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)
         $found | Format-List | Out-String | Write-Host
         Check ($found.Count -eq 0) 'Microsoft Defender finds nothing in DeepWork'
-        Start-Sleep -Seconds 5
+        Wait-Until { -not ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') } 2 | Out-Null
         Check ((Get-Content $hosts -Raw) -match '0\.0\.0\.0\s+example\.com') 'the hosts file still blocks after the scan'
     } else {
         Write-Host "note: Microsoft Defender isn't running on this runner"
@@ -361,35 +370,39 @@ if ($Fast) {
 }
 
 # The app, from the installed copy (MSYS2 isn't on the PATH here, so the
-# bundle must be complete).
+# bundle must be complete). Render all three pages in one launch.
 $shots = Join-Path $env:RUNNER_TEMP 'shots'
 New-Item -ItemType Directory -Force $shots | Out-Null
-foreach ($page in 'focus', 'blocks', 'settings') {
-    $env:DEEPWORK_DEBUG_PAGE = $page
-    $env:DEEPWORK_DEBUG_SHOT = Join-Path $shots "$page.png"
-    $env:DEEPWORK_DEBUG_SIZE = '1000x760'
-    # Run the installed copy, with MSYS2 off the PATH: the bundle must be complete.
-    $log = Join-Path $shots "$page.log"
-    $p = Start-Process (Join-Path $dir 'deepwork.exe') -PassThru `
-        -RedirectStandardError $log -RedirectStandardOutput "$log.out"
-    if (-not $p.WaitForExit(60000)) {
-        Save-Screen (Join-Path $shots "desktop-$page.png")
-        $p.Kill()
-        Get-Content $log, "$log.out" -ErrorAction SilentlyContinue
-        Check $false "the app rendered $page in time"
-    }
-    Get-Content $log -ErrorAction SilentlyContinue
-    Check (Test-Path $env:DEEPWORK_DEBUG_SHOT) "screenshot of $page"
-    # The ARM runner's session sits on Windows' first sign-in (privacy) screen,
-    # where the notification area refuses icons; check it on x64 only.
-    $added = (Get-Content $log -Raw) -match 'tray icon added'
-    if ($env:RUNNER_ARCH -eq 'ARM64') {
-        Write-Host "tray icon ($page): $(if ($added) { 'added' } else { 'not checked on this runner' })"
-    } else {
-        Check $added "tray icon ($page)"
-    }
+$pages = @('focus', 'blocks', 'settings')
+foreach ($page in $pages) {
+    Remove-Item (Join-Path $shots "$page.png") -Force -ErrorAction SilentlyContinue
 }
-Remove-Item Env:DEEPWORK_DEBUG_PAGE, Env:DEEPWORK_DEBUG_SHOT, Env:DEEPWORK_DEBUG_SIZE
+$env:DEEPWORK_DEBUG_PAGES = $pages -join ','
+$env:DEEPWORK_DEBUG_SHOT = $shots
+$env:DEEPWORK_DEBUG_SIZE = '1000x760'
+$log = Join-Path $shots 'pages.log'
+$p = Start-Process (Join-Path $dir 'deepwork.exe') -PassThru `
+    -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+if (-not $p.WaitForExit(60000)) {
+    Save-Screen (Join-Path $shots 'desktop-pages.png')
+    $p.Kill()
+    Get-Content $log, "$log.out" -ErrorAction SilentlyContinue
+    Check $false "the app rendered $($pages -join ', ') in time"
+}
+Get-Content $log -ErrorAction SilentlyContinue
+Check ($p.ExitCode -eq 0) "the app exited cleanly after rendering $($pages -join ', ')"
+foreach ($page in $pages) {
+    Check (Test-Path (Join-Path $shots "$page.png")) "screenshot of $page"
+}
+# The ARM runner's session sits on Windows' first sign-in (privacy) screen,
+# where the notification area refuses icons; check it on x64 only.
+$added = (Get-Content $log -Raw) -match 'tray icon added'
+if ($env:RUNNER_ARCH -eq 'ARM64') {
+    Write-Host "tray icon: $(if ($added) { 'added' } else { 'not checked on this runner' })"
+} else {
+    Check $added 'tray icon'
+}
+Remove-Item Env:DEEPWORK_DEBUG_PAGES, Env:DEEPWORK_DEBUG_SHOT, Env:DEEPWORK_DEBUG_SIZE
 
 # The app picker.
 $env:DEEPWORK_DEBUG_OPEN = 'apps'
@@ -423,8 +436,11 @@ if (-not $Fast) {
 }
 
 # A crashed (or killed) service comes back by itself.
-Stop-Process -Name deepwork-daemon -Force
-Start-Sleep -Milliseconds 1200
+$daemonPids = @(Get-Process -Name deepwork-daemon | ForEach-Object Id)
+Stop-Process -Id $daemonPids -Force
+Wait-Until {
+    @(Get-Process -Name deepwork-daemon -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $daemonPids }).Count -eq 0
+} 5 | Out-Null
 Check (ServiceUp) 'the service restarts after being killed'
 Check (@(Get-Process deepwork-daemon).Count -eq 1) 'only one service process'
 

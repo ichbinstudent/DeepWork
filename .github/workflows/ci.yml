@@ -271,6 +271,8 @@ jobs:
             ${{ runner.temp }}/msys64
             ${{ runner.temp }}/setup-msys2
           key: msys2-env-v4-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
+          restore-keys: |
+            msys2-env-v4-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         if: steps.msys-cache.outputs.cache-hit != 'true'
         with:
@@ -291,6 +293,7 @@ jobs:
             throw "Expected 1 setup-msys2-* directory containing msys2.cmd under $env:RUNNER_TEMP, found $($wrapperSrc.Count)"
           }
           $wrapperDest = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          Remove-Item -Path $wrapperDest -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $wrapperDest -Force | Out-Null
           Copy-Item -Path (Join-Path $wrapperSrc[0].FullName '*') -Destination $wrapperDest -Recurse -Force
           $wrapperCmd = Join-Path $wrapperDest 'msys2.cmd'
@@ -411,6 +414,13 @@ jobs:
           Export-PfxCertificate -Cert $cert -FilePath $file -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
           "WINDOWS_SIGN_PFX=$([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)))" >> $env:GITHUB_ENV
           "WINDOWS_SIGN_PASSWORD=$pw" >> $env:GITHUB_ENV
+      - name: Cache Windows packaging tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/inno
+            ${{ runner.temp }}/rcedit-x64.exe
+          key: windows-packaging-v1-${{ matrix.arch }}-${{ hashFiles('.github/scripts/package-windows.ps1') }}
       - name: Build the installer
         shell: pwsh
         run: ./.github/scripts/package-windows.ps1 -Arch ${{ matrix.arch }} -Bin target/release -App app-bundle -Out dist -Fast

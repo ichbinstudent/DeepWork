@@ -24,7 +24,10 @@ pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTa
 #[cfg(test)]
 use banners::{state_recovery_banner, version_mismatch_banner};
 #[cfg(test)]
-use debug::{DEBUG_SHOT_DEADLINE, DebugShotAction, DebugShotProbe, decide_debug_shot};
+use debug::{
+    DEBUG_SHOT_DEADLINE, DebugShotAction, DebugShotProbe, DebugShotTarget, decide_debug_shot,
+    parse_debug_pages, resolve_debug_shot_plan,
+};
 #[cfg(test)]
 use navigation::{page_visible, resolve_page};
 #[cfg(test)]
