@@ -95,6 +95,168 @@ fn xauthority_cookie_parser_matches_display_number() {
     assert!(parse_xauthority_cookie(&raw, "2").is_none());
 }
 
+#[derive(Clone)]
+struct MockXResConfig {
+    present: bool,
+    major_opcode: u8,
+    version: (u16, u16),
+    /// Map from window XID -> optional list of `(mask, value_bytes)` entries returned by `XResQueryClientIds`.
+    client_ids: HashMap<u32, Vec<(u32, Vec<u8>)>>,
+}
+
+impl Default for MockXResConfig {
+    fn default() -> Self {
+        Self {
+            present: true,
+            major_opcode: 148,
+            version: (1, 2),
+            client_ids: HashMap::new(),
+        }
+    }
+}
+
+fn xres_pid_entries(pid: u32) -> Vec<(u32, Vec<u8>)> {
+    vec![(
+        XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID,
+        pid.to_le_bytes().to_vec(),
+    )]
+}
+
+fn handle_mock_xres_request(
+    s: &mut std::os::unix::net::UnixStream,
+    xres: &MockXResConfig,
+    minor_opcode: u8,
+    rest: &[u8],
+) {
+    match minor_opcode {
+        XRES_OP_QUERY_VERSION => {
+            let mut reply = [0u8; 32];
+            reply[0] = 1;
+            reply[8..10].copy_from_slice(&xres.version.0.to_le_bytes());
+            reply[10..12].copy_from_slice(&xres.version.1.to_le_bytes());
+            s.write_all(&reply).unwrap();
+        }
+        XRES_OP_QUERY_CLIENT_IDS => {
+            let num_specs = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+            assert_eq!(num_specs, 1);
+            let xid = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+            let mask = u32::from_le_bytes(rest[8..12].try_into().unwrap());
+            assert_eq!(mask, XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID);
+
+            let entries = xres.client_ids.get(&xid).cloned().unwrap_or_default();
+            let mut payload = Vec::new();
+            for (entry_mask, val) in &entries {
+                payload.extend_from_slice(&xid.to_le_bytes());
+                payload.extend_from_slice(&entry_mask.to_le_bytes());
+                payload.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                payload.extend_from_slice(val);
+                payload.resize(payload.len() + pad4_delta(val.len()), 0);
+            }
+            let mut reply = vec![0u8; 32 + payload.len()];
+            reply[0] = 1;
+            reply[4..8].copy_from_slice(&((payload.len() / 4) as u32).to_le_bytes());
+            reply[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+            reply[32..].copy_from_slice(&payload);
+            s.write_all(&reply).unwrap();
+        }
+        other => panic!("unexpected XRes minor opcode {other}"),
+    }
+}
+
+fn spawn_mock_active_window_server(
+    sock_path: &Path,
+    active_window: Option<u32>,
+    spoofed_wm_pid: Option<u32>,
+    xres: MockXResConfig,
+) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock_path).unwrap();
+    thread::spawn(move || {
+        const ROOT: u32 = 0x100;
+        const ATOM_ACTIVE_WINDOW: u32 = 200;
+        const ATOM_NET_WM_PID: u32 = 201;
+
+        let (mut s, _) = listener.accept().unwrap();
+        let mut init = [0u8; 12];
+        s.read_exact(&mut init).unwrap();
+        assert_eq!(init[0], b'l');
+
+        let mut setup = vec![0u8; 8 + 32 + 4];
+        setup[0] = 1;
+        let words = ((setup.len() - 8) / 4) as u16;
+        setup[6..8].copy_from_slice(&words.to_le_bytes());
+        setup[8 + 20] = 1; // 1 screen
+        setup[8 + 32..8 + 36].copy_from_slice(&ROOT.to_le_bytes());
+        s.write_all(&setup).unwrap();
+
+        let mut atoms = HashMap::new();
+        if active_window.is_some() {
+            atoms.insert("_NET_ACTIVE_WINDOW", ATOM_ACTIVE_WINDOW);
+        }
+        atoms.insert("_NET_WM_PID", ATOM_NET_WM_PID);
+
+        loop {
+            let mut head = [0u8; 4];
+            if s.read_exact(&mut head).is_err() {
+                break;
+            }
+            let opcode = head[0];
+            let minor = head[1];
+            let req_words = u16::from_le_bytes([head[2], head[3]]) as usize;
+            let mut rest = vec![0u8; req_words * 4 - 4];
+            s.read_exact(&mut rest).unwrap();
+            match opcode {
+                OPCODE_INTERN_ATOM => {
+                    let name_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                    let name = std::str::from_utf8(&rest[4..4 + name_len]).unwrap();
+                    let atom = *atoms.get(name).unwrap_or(&0);
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    reply[8..12].copy_from_slice(&atom.to_le_bytes());
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_QUERY_EXTENSION => {
+                    let name_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                    let name = std::str::from_utf8(&rest[4..4 + name_len]).unwrap();
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    if name == XRES_EXTENSION_NAME && xres.present {
+                        reply[8] = 1;
+                        reply[9] = xres.major_opcode;
+                    }
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_GET_PROPERTY => {
+                    let win = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                    let prop = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                    let (fmt, val_len, data): (u8, u32, Vec<u8>) = match (win, prop) {
+                        (ROOT, ATOM_ACTIVE_WINDOW) => match active_window {
+                            Some(w) => (32, 1, w.to_le_bytes().to_vec()),
+                            None => (0, 0, Vec::new()),
+                        },
+                        (_, ATOM_NET_WM_PID) => match spoofed_wm_pid {
+                            Some(p) => (32, 1, p.to_le_bytes().to_vec()),
+                            None => (0, 0, Vec::new()),
+                        },
+                        _ => (0, 0, Vec::new()),
+                    };
+                    let padded = pad4(data.len());
+                    let mut reply = vec![0u8; 32 + padded];
+                    reply[0] = 1;
+                    reply[1] = fmt;
+                    reply[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+                    reply[16..20].copy_from_slice(&val_len.to_le_bytes());
+                    reply[32..32 + data.len()].copy_from_slice(&data);
+                    s.write_all(&reply).unwrap();
+                }
+                op if xres.present && op == xres.major_opcode => {
+                    handle_mock_xres_request(&mut s, &xres, minor, &rest);
+                }
+                other => panic!("unexpected X11 opcode {other}"),
+            }
+        }
+    })
+}
+
 #[test]
 fn mock_x11_server_closes_only_matching_non_protected_windows() {
     let dir = std::env::temp_dir().join(format!("deepwork-x11-test-{}", std::process::id()));
@@ -104,9 +266,9 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
     let listener = UnixListener::bind(&sock_path).unwrap();
 
     const ROOT: u32 = 0x100;
-    const WIN_SPORTS: u32 = 0x201; // UTF-8 _NET_WM_NAME match
+    const WIN_SPORTS: u32 = 0x201; // UTF-8 _NET_WM_NAME match (spoofs _NET_WM_PID = 9999)
     const WIN_DOCS: u32 = 0x202; // non-matching window of same browser
-    const WIN_PROTECTED: u32 = 0x203; // protected PID even though title matches
+    const WIN_PROTECTED: u32 = 0x203; // protected PID via XRes even though title matches
     const WIN_LEGACY: u32 = 0x204; // WM_NAME fallback match
 
     const ATOM_CLIENT_LIST: u32 = 100;
@@ -115,6 +277,16 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
     const ATOM_UTF8_STRING: u32 = 103;
     const ATOM_WM_NAME: u32 = 104;
     const ATOM_NET_WM_PID: u32 = 105;
+
+    let xres = MockXResConfig {
+        client_ids: HashMap::from([
+            (WIN_SPORTS, xres_pid_entries(2001)),
+            (WIN_DOCS, xres_pid_entries(2001)),
+            (WIN_PROTECTED, xres_pid_entries(9999)),
+            (WIN_LEGACY, xres_pid_entries(2002)),
+        ]),
+        ..MockXResConfig::default()
+    };
 
     let closed_windows: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let closed_server = Arc::clone(&closed_windows);
@@ -153,6 +325,7 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
         let mut req_head = [0u8; 4];
         while s.read_exact(&mut req_head).is_ok() {
             let opcode = req_head[0];
+            let minor = req_head[1];
             let words = usize::from(u16::from_le_bytes([req_head[2], req_head[3]]));
             let mut rest = vec![0u8; words * 4 - 4];
             s.read_exact(&mut rest).unwrap();
@@ -160,10 +333,25 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
                 OPCODE_INTERN_ATOM => {
                     let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
                     let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                    assert_ne!(
+                        name, "_NET_WM_PID",
+                        "close_matching_windows must not trust _NET_WM_PID"
+                    );
                     let atom = atoms.get(name).copied().unwrap_or(0);
                     let mut reply = [0u8; 32];
                     reply[0] = 1;
                     reply[8..12].copy_from_slice(&atom.to_le_bytes());
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_QUERY_EXTENSION => {
+                    let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                    let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    if name == XRES_EXTENSION_NAME && xres.present {
+                        reply[8] = 1;
+                        reply[9] = xres.major_opcode;
+                    }
                     s.write_all(&reply).unwrap();
                 }
                 OPCODE_GET_PROPERTY => {
@@ -178,10 +366,9 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
                             }
                             (32, wins.len() as u32, bytes)
                         }
-                        (WIN_SPORTS, ATOM_NET_WM_PID) => (32, 1, 2001u32.to_le_bytes().to_vec()),
-                        (WIN_DOCS, ATOM_NET_WM_PID) => (32, 1, 2001u32.to_le_bytes().to_vec()),
-                        (WIN_PROTECTED, ATOM_NET_WM_PID) => (32, 1, 9999u32.to_le_bytes().to_vec()),
-                        (WIN_LEGACY, ATOM_NET_WM_PID) => (32, 1, 2002u32.to_le_bytes().to_vec()),
+                        // Even if WIN_SPORTS spoofs _NET_WM_PID to the protected PID,
+                        // close_matching_windows must use XRes instead.
+                        (WIN_SPORTS, ATOM_NET_WM_PID) => (32, 1, 9999u32.to_le_bytes().to_vec()),
                         (WIN_SPORTS, ATOM_NET_WM_NAME) => {
                             let t = b"ESPN Sports Live - Firefox";
                             (8, t.len() as u32, t.to_vec())
@@ -218,6 +405,9 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
                     let msg_type = u32::from_le_bytes(ev[8..12].try_into().unwrap());
                     assert_eq!(msg_type, ATOM_CLOSE_WINDOW);
                     closed_server.lock().unwrap().push(target_win);
+                }
+                op if xres.present && op == xres.major_opcode => {
+                    handle_mock_xres_request(&mut s, &xres, minor, &rest);
                 }
                 other => panic!("unexpected X11 opcode {other}"),
             }
@@ -256,7 +446,7 @@ fn mock_x11_server_closes_only_matching_non_protected_windows() {
 }
 
 #[test]
-fn mock_x11_server_resolves_active_window_pid() {
+fn mock_x11_server_resolves_active_window_pid_via_xres_and_ignores_spoofed_wm_pid() {
     let dir = std::env::temp_dir().join(format!(
         "deepwork-x11-active-pid-test-{}",
         std::process::id()
@@ -264,75 +454,30 @@ fn mock_x11_server_resolves_active_window_pid() {
     let _ = fs::create_dir_all(&dir);
     let sock_path = dir.join("X98");
     let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).unwrap();
 
-    const ROOT: u32 = 0x100;
     const WIN_ACTIVE: u32 = 0x301;
-    const ATOM_ACTIVE_WINDOW: u32 = 200;
-    const ATOM_NET_WM_PID: u32 = 201;
-
-    let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let mut init = [0u8; 12];
-        s.read_exact(&mut init).unwrap();
-        assert_eq!(init[0], b'l');
-
-        // Minimal successful Setup reply with 1 screen whose root is ROOT.
-        let mut setup = vec![0u8; 8 + 32 + 4];
-        setup[0] = 1;
-        let words = ((setup.len() - 8) / 4) as u16;
-        setup[6..8].copy_from_slice(&words.to_le_bytes());
-        setup[8 + 20] = 1; // 1 screen
-        setup[8 + 32..8 + 36].copy_from_slice(&ROOT.to_le_bytes());
-        s.write_all(&setup).unwrap();
-
-        let mut atoms = HashMap::new();
-        atoms.insert("_NET_ACTIVE_WINDOW", ATOM_ACTIVE_WINDOW);
-        atoms.insert("_NET_WM_PID", ATOM_NET_WM_PID);
-
-        loop {
-            let mut head = [0u8; 4];
-            if s.read_exact(&mut head).is_err() {
-                break;
-            }
-            let opcode = head[0];
-            let req_words = u16::from_le_bytes([head[2], head[3]]) as usize;
-            let mut rest = vec![0u8; req_words * 4 - 4];
-            s.read_exact(&mut rest).unwrap();
-            match opcode {
-                OPCODE_INTERN_ATOM => {
-                    let name_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
-                    let name = std::str::from_utf8(&rest[4..4 + name_len]).unwrap();
-                    let atom = *atoms.get(name).unwrap_or(&0);
-                    let mut reply = [0u8; 32];
-                    reply[0] = 1;
-                    reply[8..12].copy_from_slice(&atom.to_le_bytes());
-                    s.write_all(&reply).unwrap();
-                }
-                OPCODE_GET_PROPERTY => {
-                    let win = u32::from_le_bytes(rest[0..4].try_into().unwrap());
-                    let prop = u32::from_le_bytes(rest[4..8].try_into().unwrap());
-                    let (fmt, val_len, data): (u8, u32, Vec<u8>) = match (win, prop) {
-                        (ROOT, ATOM_ACTIVE_WINDOW) => (32, 1, WIN_ACTIVE.to_le_bytes().to_vec()),
-                        (WIN_ACTIVE, ATOM_NET_WM_PID) => (32, 1, 4242u32.to_le_bytes().to_vec()),
-                        _ => (0, 0, Vec::new()),
-                    };
-                    let padded = pad4(data.len());
-                    let mut reply = vec![0u8; 32 + padded];
-                    reply[0] = 1;
-                    reply[1] = fmt;
-                    reply[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
-                    reply[16..20].copy_from_slice(&val_len.to_le_bytes());
-                    reply[32..32 + data.len()].copy_from_slice(&data);
-                    s.write_all(&reply).unwrap();
-                }
-                other => panic!("unexpected X11 opcode {other}"),
-            }
-        }
-    });
+    let xres = MockXResConfig {
+        client_ids: HashMap::from([(
+            WIN_ACTIVE,
+            vec![
+                // Unrelated entry with non-4-byte length to verify padding/skipping.
+                (0x1, vec![0xaa, 0xbb, 0xcc]),
+                (
+                    XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID,
+                    4242u32.to_le_bytes().to_vec(),
+                ),
+            ],
+        )]),
+        ..MockXResConfig::default()
+    };
+    // Even with _NET_WM_PID spoofed to 1, active_window_pid must return the XRes PID (4242).
+    let server = spawn_mock_active_window_server(&sock_path, Some(WIN_ACTIVE), Some(1), xres);
 
     let mut conn = X11Connection::connect(&sock_path, None).unwrap();
-    assert_eq!(conn.active_window_pid().unwrap(), Some(4242));
+    assert_eq!(
+        conn.active_window_pid().unwrap(),
+        ActiveWindowPid::Pid(4242)
+    );
     drop(conn);
     server.join().unwrap();
 
@@ -344,6 +489,113 @@ fn mock_x11_server_resolves_active_window_pid() {
         cached_targets: Some((Instant::now(), Vec::new())),
     };
     assert_eq!(guard.foreground_pids(), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn foreground_pids_fails_closed_when_active_window_pid_cannot_be_authenticated() {
+    let dir = std::env::temp_dir().join(format!(
+        "deepwork-x11-fail-closed-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+
+    const WIN_ACTIVE: u32 = 0x401;
+
+    // 1. Active window exists and XRes returns a valid local PID -> Some({4242}).
+    let sock_ok = dir.join("X1");
+    let _ = fs::remove_file(&sock_ok);
+    let srv_ok = spawn_mock_active_window_server(
+        &sock_ok,
+        Some(WIN_ACTIVE),
+        Some(1),
+        MockXResConfig {
+            client_ids: HashMap::from([(WIN_ACTIVE, xres_pid_entries(4242))]),
+            ..MockXResConfig::default()
+        },
+    );
+    assert_eq!(
+        collect_foreground_pids([(sock_ok, None)]),
+        Some(HashSet::from([4242]))
+    );
+    srv_ok.join().unwrap();
+
+    // 2. No active window (_NET_ACTIVE_WINDOW == 0) -> Some(empty).
+    let sock_none = dir.join("X2");
+    let _ = fs::remove_file(&sock_none);
+    let srv_none =
+        spawn_mock_active_window_server(&sock_none, Some(0), None, MockXResConfig::default());
+    assert_eq!(
+        collect_foreground_pids([(sock_none, None)]),
+        Some(HashSet::new())
+    );
+    srv_none.join().unwrap();
+
+    // 3. Active window exists, X-Resource extension absent -> None (fail closed).
+    let sock_no_xres = dir.join("X3");
+    let _ = fs::remove_file(&sock_no_xres);
+    let srv_no_xres = spawn_mock_active_window_server(
+        &sock_no_xres,
+        Some(WIN_ACTIVE),
+        Some(4242),
+        MockXResConfig {
+            present: false,
+            ..MockXResConfig::default()
+        },
+    );
+    assert_eq!(collect_foreground_pids([(sock_no_xres, None)]), None);
+    srv_no_xres.join().unwrap();
+
+    // 4. Active window exists, X-Resource version < 1.2 -> None (fail closed).
+    let sock_old_xres = dir.join("X4");
+    let _ = fs::remove_file(&sock_old_xres);
+    let srv_old_xres = spawn_mock_active_window_server(
+        &sock_old_xres,
+        Some(WIN_ACTIVE),
+        Some(4242),
+        MockXResConfig {
+            version: (1, 1),
+            ..MockXResConfig::default()
+        },
+    );
+    assert_eq!(collect_foreground_pids([(sock_old_xres, None)]), None);
+    srv_old_xres.join().unwrap();
+
+    // 5. Active window exists, XRes returns no LOCAL_CLIENT_PID (e.g. remote client) -> None.
+    let sock_remote = dir.join("X5");
+    let _ = fs::remove_file(&sock_remote);
+    let srv_remote = spawn_mock_active_window_server(
+        &sock_remote,
+        Some(WIN_ACTIVE),
+        Some(4242),
+        MockXResConfig::default(),
+    );
+    assert_eq!(collect_foreground_pids([(sock_remote, None)]), None);
+    srv_remote.join().unwrap();
+
+    // 6. Active window exists, XRes returns invalid PID (u32::MAX / -1) -> None.
+    let sock_invalid_pid = dir.join("X6");
+    let _ = fs::remove_file(&sock_invalid_pid);
+    let srv_invalid_pid = spawn_mock_active_window_server(
+        &sock_invalid_pid,
+        Some(WIN_ACTIVE),
+        Some(4242),
+        MockXResConfig {
+            client_ids: HashMap::from([(WIN_ACTIVE, xres_pid_entries(u32::MAX))]),
+            ..MockXResConfig::default()
+        },
+    );
+    assert_eq!(collect_foreground_pids([(sock_invalid_pid, None)]), None);
+    srv_invalid_pid.join().unwrap();
+
+    // 7. _NET_ACTIVE_WINDOW atom unsupported -> None (fail closed).
+    let sock_no_ewmh = dir.join("X7");
+    let _ = fs::remove_file(&sock_no_ewmh);
+    let srv_no_ewmh =
+        spawn_mock_active_window_server(&sock_no_ewmh, None, None, MockXResConfig::default());
+    assert_eq!(collect_foreground_pids([(sock_no_ewmh, None)]), None);
+    srv_no_ewmh.join().unwrap();
 
     let _ = fs::remove_dir_all(&dir);
 }
