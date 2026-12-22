@@ -471,6 +471,66 @@ impl Daemon {
         Ok(())
     }
 
+    pub(super) fn extend_cooldown_unlock(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        let (is_locked, lock_kind) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            (self.block_locked(b, now), b.config.lock)
+        };
+        if lock_kind != LockKind::Cooldown {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block doesn't use a cooldown lock",
+            ));
+        }
+        let b = self.block_mut(id)?;
+        if !is_locked {
+            if b.rt.cooldown_unlock_at != 0.0 {
+                b.rt.cooldown_unlock_at = 0.0;
+                self.announced_cooldowns.remove(id);
+                self.runtime_dirty = true;
+            }
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "This block isn't locked",
+            ));
+        }
+        if b.rt.cooldown_unlock_at <= 0.0 {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "Request a cooldown unlock first and wait for the timer to finish.",
+            ));
+        }
+        if now < b.rt.cooldown_unlock_at {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "Cooldown unlock is still counting down. Try again in {}.",
+                    seconds_text(b.rt.cooldown_unlock_at - now)
+                ),
+            ));
+        }
+        if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
+            b.rt.cooldown_unlock_at = 0.0;
+            self.announced_cooldowns.remove(id);
+            self.runtime_dirty = true;
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "The unlock claim window expired. Request a new cooldown to unlock.",
+            ));
+        }
+        b.rt.cooldown_unlock_at = now;
+        self.announced_cooldowns
+            .insert(id.to_string(), now.round() as i64);
+        self.runtime_dirty = true;
+        Ok(())
+    }
+
     /// Phase 3 of [`Request::Unlock`]: re-check block state and `password_hash`
     /// after off-lock verification, then update backoff state or unlock.
     pub fn finish_password_unlock(

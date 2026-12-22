@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deepwork_core::client::{Client, ClientError};
+use deepwork_core::import::read_bounded_import;
 use deepwork_core::lists;
 #[cfg(target_os = "linux")]
 use deepwork_core::model::AppMode;
@@ -26,8 +27,7 @@ use crate::parse::{
     confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start, find, parse_add,
     parse_break, parse_cancel_scheduled, parse_clone, parse_events_args, parse_export_args,
     parse_freeze_cmd, parse_import_args, parse_pause_schedule, parse_start, parse_status_args,
-    read_bounded_bundle, resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes,
-    usage_exit,
+    resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes, usage_exit,
 };
 use crate::tty::{read_password_tty, read_random_tty};
 use crate::{CliExit, USAGE, locked_exit_code};
@@ -767,11 +767,11 @@ pub(crate) fn cmd_export(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
 pub(crate) fn cmd_import(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     let parsed = parse_import_args(rest).map_err(CliExit::fail)?;
     let loaded = if parsed.input == "-" {
-        read_bounded_bundle(std::io::stdin().lock())
+        read_bounded_import(std::io::stdin().lock())
     } else {
         let file = std::fs::File::open(&parsed.input)
             .map_err(|e| CliExit::fail(format!("cannot open {}: {e}", parsed.input)))?;
-        read_bounded_bundle(file)
+        read_bounded_import(file)
     }
     .map_err(CliExit::fail)?;
     let report = client

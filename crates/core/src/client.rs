@@ -439,6 +439,9 @@ impl Client {
     pub fn cancel_cooldown_unlock(&self, id: &str) -> Result<()> {
         self.call_unit(&Request::CancelCooldownUnlock { id: id.into() })
     }
+    pub fn extend_cooldown_unlock(&self, id: &str) -> Result<()> {
+        self.call_unit(&Request::ExtendCooldownUnlock { id: id.into() })
+    }
     pub fn take_break(&self, id: &str, minutes: u32) -> Result<()> {
         self.call_unit(&Request::TakeBreak {
             id: id.into(),
