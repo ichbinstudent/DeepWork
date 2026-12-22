@@ -1130,6 +1130,53 @@ fn debug_shot_captures_when_ready_and_times_out_at_deadline() {
     );
 }
 
+#[test]
+fn debug_shot_plan_parses_batch_pages_and_preserves_single_page_mode() {
+    use std::path::PathBuf;
+
+    assert_eq!(
+        parse_debug_pages(" focus , blocks, , settings "),
+        vec!["focus", "blocks", "settings"]
+    );
+    assert!(parse_debug_pages(" , , ").is_empty());
+
+    // Missing or blank DEEPWORK_DEBUG_SHOT produces an empty plan.
+    assert!(resolve_debug_shot_plan(Some("focus,settings"), None).is_empty());
+    assert!(resolve_debug_shot_plan(Some("focus,settings"), Some("   ")).is_empty());
+
+    // Batch mode maps each page to <dir>/<page>.png.
+    let batch = resolve_debug_shot_plan(Some("focus, blocks, settings"), Some("/tmp/shots"));
+    assert_eq!(
+        batch,
+        vec![
+            DebugShotTarget {
+                page: Some("focus".into()),
+                path: PathBuf::from("/tmp/shots").join("focus.png"),
+            },
+            DebugShotTarget {
+                page: Some("blocks".into()),
+                path: PathBuf::from("/tmp/shots").join("blocks.png"),
+            },
+            DebugShotTarget {
+                page: Some("settings".into()),
+                path: PathBuf::from("/tmp/shots").join("settings.png"),
+            },
+        ]
+    );
+
+    // Unset or empty DEEPWORK_DEBUG_PAGES falls back to single-page file output.
+    let single = resolve_debug_shot_plan(None, Some("/tmp/focus.png"));
+    assert_eq!(
+        single,
+        vec![DebugShotTarget {
+            page: None,
+            path: PathBuf::from("/tmp/focus.png"),
+        }]
+    );
+    let empty_pages = resolve_debug_shot_plan(Some(" , "), Some("/tmp/focus.png"));
+    assert_eq!(empty_pages, single);
+}
+
 fn find_search_entry(root: &gtk::Widget, control_name: &str) -> Option<gtk::SearchEntry> {
     let target = format!("dw-ctrl:{control_name}");
     let mut found = None;
