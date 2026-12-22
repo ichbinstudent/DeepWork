@@ -468,6 +468,8 @@ fn state_recovery_is_exposed_in_status_and_cleared_by_dismiss_request() {
     assert_eq!(slim_resp.data.state_recovery.as_ref(), Some(&notice));
 
     // Dismissing clears the active notice without dirtying persisted files.
+    d.config_dirty = false;
+    d.runtime_dirty = false;
     let dismiss = d.handle(Request::DismissStateRecovery, T);
     assert!(dismiss.ok);
     assert!(!d.config_dirty);

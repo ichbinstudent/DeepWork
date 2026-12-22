@@ -1,4 +1,4 @@
-use super::super::tests::{assert_accessible_label, run_on_gtk_thread};
+use super::super::tests::{assert_accessible_label, pump_events, run_on_gtk_thread};
 use super::*;
 
 #[test]
@@ -74,5 +74,69 @@ fn accessibility_helpers_expose_roles_icons_and_labels() {
         let start = text_button_labeled("Start", &[], "Start Work");
         assert_eq!(start.label().as_deref(), Some("Start"));
         assert_accessible_label(&start, "Start Work");
+    });
+}
+
+#[test]
+fn action_button_row_avoids_duplicate_tab_stops_and_wires_single_activation() {
+    run_on_gtk_thread(|| {
+        let (row, button) = action_button_row(
+            "Export configuration",
+            "Save blocks, schedules, and settings to a JSON file",
+            "Export…",
+            &["flat"],
+            "Export configuration",
+        );
+
+        // Outer row is excluded from keyboard Tab focus while the suffix button stays focusable.
+        assert!(!row.is_focusable());
+        assert!(button.is_focusable());
+        assert!(row.is_activatable());
+        assert_eq!(
+            row.activatable_widget(),
+            Some(button.clone().upcast::<gtk::Widget>())
+        );
+
+        // Visible label and CSS classes are preserved and accessible name starts with visible label.
+        assert_eq!(row.title().as_str(), "Export configuration");
+        assert_eq!(
+            row.subtitle().as_deref(),
+            Some("Save blocks, schedules, and settings to a JSON file")
+        );
+        assert_eq!(button.label().as_deref(), Some("Export…"));
+        assert!(button.has_css_class("flat"));
+        assert_accessible_label(&button, "Export configuration");
+
+        // Both clicking the button and activating the row invoke the single callback once each.
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        {
+            let calls = calls.clone();
+            button.connect_clicked(move |_| calls.set(calls.get() + 1));
+        }
+
+        let group = adw::PreferencesGroup::new();
+        group.add(&row);
+        let win = adw::Window::builder().content(&group).build();
+        win.present();
+        pump_events();
+
+        // Non-focusable row refuses keyboard focus while the suffix button accepts it.
+        assert!(!row.grab_focus());
+        assert!(button.grab_focus());
+
+        button.emit_clicked();
+        pump_events();
+        assert_eq!(calls.get(), 1);
+
+        adw::prelude::ActionRowExt::activate(&row);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while calls.get() < 2 && std::time::Instant::now() < deadline {
+            pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(calls.get(), 2);
+
+        win.close();
+        pump_events();
     });
 }

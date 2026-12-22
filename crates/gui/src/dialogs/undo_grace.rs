@@ -10,7 +10,7 @@ use super::timed::{MIN_EXPIRY_WARNING_SECONDS, set_timed_control_sensitive, time
 use super::timers::attach_periodic_timer;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, present_dialog_with_focus};
+use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
 const UNDO_GRACE_WARNING_SECONDS: f64 = MIN_EXPIRY_WARNING_SECONDS;
@@ -129,6 +129,9 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     timer_box.append(&detail);
     content.append(&timer_box);
 
+    let error = FormError::unbound();
+    content.append(error.widget());
+
     let buttons = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(12)
@@ -201,7 +204,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     }
 
     {
-        let (ctx, id, name, dialog, in_flight, refresh_ui, keep) = (
+        let (ctx, id, name, dialog, in_flight, refresh_ui, keep, error) = (
             ctx.clone(),
             id.clone(),
             name.clone(),
@@ -209,11 +212,13 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
             in_flight.clone(),
             refresh_ui.clone(),
             keep.clone(),
+            error.clone(),
         );
         undo.connect_clicked(move |btn| {
             if in_flight.get() {
                 return;
             }
+            error.clear();
             let now = deepwork_core::now();
             let still_in_grace = ctx
                 .store
@@ -227,7 +232,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let focus_guard = AsyncFocusGuard::capture(btn);
             in_flight.set(true);
             btn.set_sensitive(false);
-            let (ctx2, id_rpc, name_done, dialog2, in_flight2, refresh2, keep2) = (
+            let (ctx2, id_rpc, name_done, dialog2, in_flight2, refresh2, keep2, error2) = (
                 ctx.clone(),
                 id.clone(),
                 name.clone(),
@@ -235,6 +240,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
                 in_flight.clone(),
                 refresh_ui.clone(),
                 keep.clone(),
+                error.clone(),
             );
             ctx.store.run_and_refresh(
                 move |c| c.stop_block(&id_rpc),
@@ -246,7 +252,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
                             ctx2.toast(&format!("Undid “{name_done}”"));
                         }
                         Err(e) => {
-                            ctx2.toast(&crate::util::log_and_format_client_error(&e));
+                            error2.set(&crate::util::log_and_format_client_error(&e));
                             refresh2();
                             focus_guard.restore_or_fallback(&[keep2.upcast_ref()]);
                         }

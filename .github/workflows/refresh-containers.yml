@@ -1,0 +1,71 @@
+name: Refresh workflow containers
+
+# Weekly (and on-demand) refresh of pinned @sha256 container digests across
+# .github/workflows/*.yml so rolling Arch and stable Debian/Fedora images stay
+# current while remaining immutable and reviewable.
+on:
+  schedule:
+    - cron: "37 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refresh container digests
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/refresh_workflow_containers.py \
+            --summary-file "${RUNNER_TEMP}/container-refresh-summary.md"
+          python3 .github/scripts/check_workflow_containers.py
+      - name: Open or update pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- .github/workflows/; then
+            echo "All pinned workflow container digests are already up to date."
+            exit 0
+          fi
+
+          branch="chore/refresh-workflow-containers"
+          title="ci: refresh pinned workflow container digests"
+          summary_file="${RUNNER_TEMP}/container-refresh-summary.md"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add .github/workflows/
+          git commit -m "$title"
+
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${auth_header}" \
+            push --force origin "HEAD:refs/heads/${branch}"
+
+          existing_pr=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --title "$title" --body-file "$summary_file"
+            echo "Updated pull request #${existing_pr}."
+          else
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$branch" \
+              --title "$title" \
+              --body-file "$summary_file"
+          fi

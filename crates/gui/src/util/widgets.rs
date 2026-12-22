@@ -105,6 +105,30 @@ pub fn text_button_labeled(label: &str, classes: &[&str], accessible_name: &str)
     b
 }
 
+/// Build an `adw::ActionRow` with a single suffix action button linked via
+/// `set_activatable_widget`.
+///
+/// The outer row is marked non-focusable so keyboard users land once on the
+/// suffix button (avoiding duplicate Tab stops under WCAG 2.2 SC 2.4.3), while
+/// pointer clicks anywhere on the row still activate the button.
+pub fn action_button_row(
+    title: &str,
+    subtitle: &str,
+    button_label: &str,
+    button_classes: &[&str],
+    accessible_name: &str,
+) -> (adw::ActionRow, gtk::Button) {
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .build();
+    let button = text_button_labeled(button_label, button_classes, accessible_name);
+    row.add_suffix(&button);
+    row.set_activatable_widget(Some(&button));
+    row.set_focusable(false);
+    (row, button)
+}
+
 /// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
 #[derive(Clone)]
 pub struct WrapToggleGroup {

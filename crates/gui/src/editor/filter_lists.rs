@@ -90,10 +90,9 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
                 set_row_key(&row, id);
                 row.add_prefix(&decorative_icon("folder-documents-symbolic"));
                 if cl.source_url.is_some() {
-                    let refresh = icon_button_labeled(
-                        "view-refresh-symbolic",
-                        "Refresh from URL",
-                        &format!("Refresh custom list {}", cl.name),
+                    let refresh = dialogs::custom_list_refresh_button(
+                        &cl.name,
+                        ed.ctx.is_custom_list_refreshing(&cl.id),
                     );
                     let ed2 = ed.clone();
                     let cl2 = cl.clone();

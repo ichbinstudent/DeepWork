@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
+use crate::a11y;
 use crate::window::Ctx;
 
 use activity::ActivitySection;
@@ -34,6 +35,12 @@ use website_blocking::WebsiteBlockingSection;
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
+
+    let heading = a11y::heading_label("Settings", 1, "title-1");
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    content.append(&heading);
 
     let notifications = NotificationsSection::new(ctx);
     let website_blocking = WebsiteBlockingSection::new(ctx, notifications.focus_fallback());

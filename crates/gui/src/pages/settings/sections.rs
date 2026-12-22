@@ -5,7 +5,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 
 use crate::backup;
-use crate::util::decorative_icon;
+use crate::util::{action_button_row, decorative_icon};
 use crate::window::Ctx;
 
 use super::display::{LIMITS, format_diagnostics};
@@ -24,45 +24,29 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         .subtitle("Also include daily focus and blocked-app history when exporting")
         .active(true)
         .build();
-    let export_row = adw::ActionRow::builder()
-        .title("Export configuration")
-        .subtitle("Save blocks, schedules, and settings to a JSON file")
-        .activatable(true)
-        .build();
-    let export_btn = gtk::Button::builder()
-        .label("Export…")
-        .valign(gtk::Align::Center)
-        .build();
-    export_row.add_suffix(&export_btn);
+    let (export_row, export_btn) = action_button_row(
+        "Export configuration",
+        "Save blocks, schedules, and settings to a JSON file",
+        "Export…",
+        &[],
+        "Export configuration",
+    );
     {
         let (ctx, include_stats) = (ctx.clone(), include_stats.clone());
         export_btn.connect_clicked(move |_| {
             backup::export_dialog(&ctx, include_stats.is_active(), "deepwork-backup.json");
         });
     }
-    {
-        let (ctx, include_stats) = (ctx.clone(), include_stats.clone());
-        export_row.connect_activated(move |_| {
-            backup::export_dialog(&ctx, include_stats.is_active(), "deepwork-backup.json");
-        });
-    }
-    let import_row = adw::ActionRow::builder()
-        .title("Import configuration")
-        .subtitle("Merge or replace blocks and settings from a JSON backup")
-        .activatable(true)
-        .build();
-    let import_btn = gtk::Button::builder()
-        .label("Import…")
-        .valign(gtk::Align::Center)
-        .build();
-    import_row.add_suffix(&import_btn);
+    let (import_row, import_btn) = action_button_row(
+        "Import configuration",
+        "Merge or replace blocks and settings from a JSON backup",
+        "Import…",
+        &[],
+        "Import configuration",
+    );
     {
         let ctx = ctx.clone();
         import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
-    }
-    {
-        let ctx = ctx.clone();
-        import_row.connect_activated(move |_| backup::import_dialog(&ctx));
     }
     backup_group.add(&include_stats);
     backup_group.add(&export_row);
@@ -89,19 +73,16 @@ pub fn limits_group(title: Option<&str>) -> adw::PreferencesGroup {
 /// Build the "Help" preferences group (diagnostics export and troubleshooting guide).
 pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     let help = adw::PreferencesGroup::builder().title("Help").build();
-    let copy_diag_row = adw::ActionRow::builder()
-        .title("Copy diagnostics")
-        .subtitle("Copy sanitized system, firewall, and browser protection status for bug reports")
-        .activatable(true)
-        .build();
-    let copy_diag_btn = gtk::Button::builder()
-        .label("Copy")
-        .valign(gtk::Align::Center)
-        .build();
-    copy_diag_row.add_suffix(&copy_diag_btn);
+    let (copy_diag_row, copy_diag_btn) = action_button_row(
+        "Copy diagnostics",
+        "Copy sanitized system, firewall, and browser protection status for bug reports",
+        "Copy",
+        &[],
+        "Copy diagnostics",
+    );
     {
         let ctx = ctx.clone();
-        let copy_action = Rc::new(move || {
+        copy_diag_btn.connect_clicked(move |_| {
             let status = ctx.store.status();
             let caps = ctx.store.capabilities();
             let report = format_diagnostics(status.as_deref(), &caps, deepwork_core::VERSION);
@@ -109,14 +90,7 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
                 .clipboard()
                 .set_text(&report);
             ctx.toast("Diagnostics copied to clipboard");
-            ctx.announce(
-                "Diagnostics copied to clipboard.",
-                gtk::AccessibleAnnouncementPriority::Medium,
-            );
         });
-        let on_btn = copy_action.clone();
-        copy_diag_btn.connect_clicked(move |_| on_btn());
-        copy_diag_row.connect_activated(move |_| copy_action());
     }
     help.add(&copy_diag_row);
 

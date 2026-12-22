@@ -122,7 +122,8 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                             );
                         }
                         Err(e) => {
-                            ed3.ctx.toast(&crate::util::log_and_format_client_error(&e));
+                            ed3.ctx
+                                .toast_error(&crate::util::log_and_format_client_error(&e));
                             del_btn.set_sensitive(true);
                             focus_guard.restore();
                         }
@@ -428,7 +429,7 @@ fn handle_save_result(req: SaveRequest, res: Result<Option<String>, ClientError>
         Err(e) => {
             req.ed
                 .ctx
-                .toast(&crate::util::log_and_format_client_error(&e));
+                .toast_error(&crate::util::log_and_format_client_error(&e));
             req.focus_guard.restore();
         }
     }
