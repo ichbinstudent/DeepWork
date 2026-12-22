@@ -1164,8 +1164,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                             "Couldn't refresh statistics. {}",
                             crate::util::log_and_format_client_error(&e)
                         );
-                        ctx2.toast(&msg);
-                        ctx2.announce(&msg, gtk::AccessibleAnnouncementPriority::High);
+                        ctx2.toast_error(&msg);
                     }
                 }
             });

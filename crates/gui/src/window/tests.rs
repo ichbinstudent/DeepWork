@@ -2380,3 +2380,130 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
         assert!(!start_session_btn.get_visible());
     });
 }
+
+#[test]
+fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+        store.set_status(Ok(make_status(1, vec![])), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let medium = crate::announce::capture_announcements(|| {
+            ctx.toast("Exported 1 block to backup.json");
+        });
+        assert_eq!(medium.len(), 1);
+        assert_eq!(medium[0].message, "Exported 1 block to backup.json");
+        assert_eq!(
+            medium[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+
+        let high = crate::announce::capture_announcements(|| {
+            ctx.toast_error("Couldn't save backup: permission denied");
+        });
+        assert_eq!(high.len(), 1);
+        assert_eq!(high[0].message, "Couldn't save backup: permission denied");
+        assert_eq!(high[0].priority, gtk::AccessibleAnnouncementPriority::High);
+
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+    });
+}
+
+#[test]
+fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+        store.set_status(Ok(make_status(1, vec![])), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let entry = crate::apps::AppEntry {
+            name: "Steam".into(),
+            rules: vec!["steam".into()],
+            allow_path: None,
+            detail: "steam".into(),
+            icon: crate::apps::LazyIcon::none(),
+        };
+        let dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            std::slice::from_ref(&entry),
+            &[],
+            deepwork_core::model::AppMode::Block,
+            vec![],
+            vec![],
+            |_entry, _active| Err("Maximum apps reached".into()),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !dialog.is_mapped() && std::time::Instant::now() < deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(dialog.is_mapped(), "apps dialog should be mapped");
+
+        let mut check: Option<gtk::CheckButton> = None;
+        let mut form_error: Option<gtk::Box> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if check.is_none()
+                && let Some(c) = w.downcast_ref::<gtk::CheckButton>()
+            {
+                check = Some(c.clone());
+            }
+            if form_error.is_none()
+                && w.has_css_class("form-error")
+                && let Some(b) = w.downcast_ref::<gtk::Box>()
+            {
+                form_error = Some(b.clone());
+            }
+        });
+        let check = check.expect("app row check button");
+        let form_error = form_error.expect("inline form-error banner inside apps dialog");
+        assert!(!check.is_active());
+        assert!(!form_error.is_visible());
+
+        let announced = crate::announce::capture_announcements(|| {
+            check.set_active(true);
+        });
+        assert!(
+            !check.is_active(),
+            "checkbox should revert when on_toggle returns Err"
+        );
+        assert!(
+            form_error.is_visible(),
+            "inline FormError should be visible inside the open dialog"
+        );
+        assert_eq!(announced.len(), 1);
+        assert_eq!(announced[0].message, "Maximum apps reached");
+        assert_eq!(
+            announced[0].priority,
+            gtk::AccessibleAnnouncementPriority::High
+        );
+
+        dialog.close();
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+    });
+}

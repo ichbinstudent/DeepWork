@@ -88,7 +88,7 @@ impl FormError {
         self.container.is_visible() && self.label.label() == message
     }
 
-    /// Show `message`, mark the bound target invalid, link `ErrorMessage`, and announce it.
+    /// Show `message`, mark any bound target invalid, link `ErrorMessage`, and announce it.
     pub fn set(&self, message: &str) {
         self.label.set_label(message);
         self.container.set_visible(true);
@@ -107,6 +107,18 @@ impl FormError {
             let announcer = a11y_targets.last().unwrap_or(target);
             crate::announce::announce_widget(
                 announcer,
+                message,
+                gtk::AccessibleAnnouncementPriority::High,
+            );
+        } else if self.container.is_mapped() {
+            crate::announce::announce_widget(
+                &self.container,
+                message,
+                gtk::AccessibleAnnouncementPriority::High,
+            );
+        } else if let Some(root) = self.container.root() {
+            crate::announce::announce_widget(
+                &root,
                 message,
                 gtk::AccessibleAnnouncementPriority::High,
             );
