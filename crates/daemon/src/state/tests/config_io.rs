@@ -197,6 +197,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
             apps: BTreeMap::from([("steam".into(), 5)]),
             blocked_websites: 4,
             websites: BTreeMap::from([("reddit.com".into(), 4)]),
+            blocks: BTreeMap::new(),
         },
     );
 
@@ -244,6 +245,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
                     apps: BTreeMap::from([("steam".into(), 2), ("discord".into(), 1)]),
                     blocked_websites: 7,
                     websites: BTreeMap::from([("reddit.com".into(), 2), ("x.com".into(), 5)]),
+                    blocks: BTreeMap::new(),
                 },
             ),
             (
@@ -256,6 +258,7 @@ fn import_merge_and_stats_keep_higher_daily_totals() {
                 },
             ),
         ])),
+        sessions: None,
     };
 
     let resp = d.handle(
@@ -337,6 +340,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -364,6 +368,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
             ..Default::default()
         },
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -396,6 +401,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -427,6 +433,7 @@ fn import_refuses_replace_and_weakening_while_locked_or_frozen() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -483,6 +490,7 @@ fn import_downgrades_password_lock_and_warns() {
         custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -518,6 +526,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -564,6 +573,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
             ..Default::default()
         },
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -596,6 +606,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -630,6 +641,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -676,6 +688,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -709,6 +722,7 @@ fn import_rejects_future_format_limits_capabilities_hardcore_atomically() {
         custom_lists: vec![],
         settings: Settings::default(),
         stats: None,
+        sessions: None,
     };
     let r = limited.handle(
         Request::ImportConfig {
@@ -756,6 +770,7 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -801,6 +816,7 @@ fn import_merge_refuses_block_edits_during_manual_freeze_but_allows_add_skip_and
             ..d.p.settings.clone()
         },
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -852,6 +868,7 @@ fn import_replace_refuses_active_unlocked_block() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -908,6 +925,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -945,6 +963,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
                 ..Default::default()
             },
         )])),
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -977,6 +996,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let t_arm = T + 5.0;
     let r = d.handle(
@@ -1049,6 +1069,7 @@ fn import_merge_enforces_exit_cooldown_for_active_unlocked_blocks() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -1133,6 +1154,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
                 custom_lists: vec![],
                 settings: d.p.settings.clone(),
                 stats: None,
+                sessions: None,
             },
             mode: ImportMode::Merge,
             import_stats: false,
@@ -1173,6 +1195,7 @@ fn import_merge_multi_block_exit_cooldown_preserves_ready_window() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -1278,6 +1301,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         custom_lists: vec![],
         settings: d.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d.handle(
         Request::ImportConfig {
@@ -1423,6 +1447,7 @@ fn import_clears_stale_lock_and_challenge_runtime_state() {
         custom_lists: vec![],
         settings: d2.p.settings.clone(),
         stats: None,
+        sessions: None,
     };
     let r = d2.handle(
         Request::ImportConfig {

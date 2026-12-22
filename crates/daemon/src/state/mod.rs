@@ -11,6 +11,7 @@ mod hardcore;
 mod locks;
 mod plan;
 mod requests;
+mod sessions;
 mod status;
 mod tick;
 mod warnings;
@@ -25,7 +26,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
-    Response, StateRecoveryStatus, Stats,
+    Response, SessionRecord, StateRecoveryStatus, Stats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -205,10 +206,16 @@ pub struct Daemon {
     pub config_dirty: bool,
     pub runtime_dirty: bool,
     pub stats_dirty: bool,
+    pub sessions_dirty: bool,
     /// Monotonic counter incremented each time a config snapshot is taken.
     pub(crate) config_save_seq: u64,
     /// Monotonic counter incremented each time a runtime snapshot is taken.
     pub(crate) runtime_save_seq: u64,
+    /// Monotonic counter incremented each time a sessions snapshot is taken.
+    pub(crate) sessions_save_seq: u64,
+    /// Bounded session history persisted separately in `sessions.json`.
+    pub sessions: Vec<SessionRecord>,
+    next_session_seq: u64,
     challenges: HashMap<String, RandomChallenge>,
     /// Block id -> failed random-text unlock attempts in a row, and when the next attempt may come.
     random_backoff: HashMap<String, (u32, f64)>,
@@ -314,11 +321,32 @@ fn wrap<T: Serialize>(r: R<T>) -> Response {
 }
 
 impl Daemon {
+    #[cfg(test)]
     pub fn new(p: Persisted, boot_id: String, caps: Capabilities) -> Self {
-        Self::new_at(p, boot_id, caps, deepwork_core::now())
+        Self::new_at_with_sessions(p, Vec::new(), boot_id, caps, deepwork_core::now())
     }
 
-    pub(crate) fn new_at(mut p: Persisted, boot_id: String, caps: Capabilities, now: f64) -> Self {
+    pub fn new_with_sessions(
+        p: Persisted,
+        sessions: Vec<SessionRecord>,
+        boot_id: String,
+        caps: Capabilities,
+    ) -> Self {
+        Self::new_at_with_sessions(p, sessions, boot_id, caps, deepwork_core::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_at(p: Persisted, boot_id: String, caps: Capabilities, now: f64) -> Self {
+        Self::new_at_with_sessions(p, Vec::new(), boot_id, caps, now)
+    }
+
+    pub(crate) fn new_at_with_sessions(
+        mut p: Persisted,
+        sessions: Vec<SessionRecord>,
+        boot_id: String,
+        caps: Capabilities,
+        now: f64,
+    ) -> Self {
         p.format = STATE_FORMAT;
         let block_ids: HashSet<&str> = p.blocks.iter().map(|b| b.id.as_str()).collect();
         p.guesses.retain(|id, _| block_ids.contains(id.as_str()));
@@ -358,14 +386,18 @@ impl Daemon {
             None
         };
         let zone = p.last_zone.as_ref().map(PersistedZone::to_zone);
-        Self {
+        let mut daemon = Self {
             p,
             boot_id,
             config_dirty: false,
             runtime_dirty: false,
             stats_dirty: false,
+            sessions_dirty: false,
             config_save_seq: 0,
             runtime_save_seq: 0,
+            sessions_save_seq: 0,
+            sessions,
+            next_session_seq: 0,
             challenges: HashMap::new(),
             random_backoff: HashMap::new(),
             challenge_requests: HashMap::new(),
@@ -401,7 +433,12 @@ impl Daemon {
             compiled_schedules,
             compiled_freeze_schedule,
             tick_windows,
+        };
+        if daemon.sessions.iter().any(|s| s.end_ts.is_none()) {
+            let recovery_ts = last_wall.unwrap_or(now);
+            daemon.finalize_open_sessions(recovery_ts);
         }
+        daemon
     }
 
     fn bump_config_version(&mut self) {

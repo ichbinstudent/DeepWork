@@ -277,6 +277,7 @@ fn record_site_blocks_includes_custom_message_in_notification_body() {
         vec![SiteBlockEvent {
             host: "reddit.com".into(),
             meta: Some(BlockMeta {
+                block_id: "b1".into(),
                 block_name: "Deep Focus".into(),
                 unblock_at: Some(T + 1800.0),
                 break_available: false,

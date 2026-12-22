@@ -11,7 +11,7 @@ use gtk::glib;
 
 use deepwork_core::client::{self, Client, ClientError};
 use deepwork_core::model::{BlockConfig, CustomList};
-use deepwork_core::protocol::{BlockStatus, Event, Stats, Status};
+use deepwork_core::protocol::{BlockStatus, Event, SessionHistoryPage, Stats, Status};
 
 type WorkerJob = Box<dyn FnOnce(&Client) + Send + 'static>;
 
@@ -269,7 +269,7 @@ impl Store {
                     }
                 }
                 if tick % 30 == 0
-                    && let Ok(stats) = client.stats(60)
+                    && let Ok(stats) = client.stats(400)
                 {
                     out.push(Polled::Stats(stats));
                 }
@@ -433,18 +433,67 @@ impl Store {
         self.refresh_stats_then(|_| {});
     }
 
-    pub fn fetch_stats(
+    pub fn fetch_stats_filtered(
         self: &Rc<Self>,
         days: u32,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        block_id: Option<String>,
         on_done: impl FnOnce(Result<Stats, ClientError>) + 'static,
     ) {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.worker.send_blocking(Box::new(move |client| {
-            let _ = tx.send_blocking(client.stats(days));
+            let _ = tx.send_blocking(client.stats_filtered(days, start_date, end_date, block_id));
         }));
         glib::spawn_future_local(async move {
             if let Ok(stats) = rx.recv().await {
                 on_done(stats);
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_session_history(
+        self: &Rc<Self>,
+        limit: u32,
+        offset: u32,
+        block_id: Option<String>,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        query: Option<String>,
+        on_done: impl FnOnce(Result<SessionHistoryPage, ClientError>) + 'static,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.worker.send_blocking(Box::new(move |client| {
+            let _ = tx.send_blocking(client.session_history(
+                start_date,
+                end_date,
+                block_id,
+                query,
+                offset as usize,
+                limit as usize,
+            ));
+        }));
+        glib::spawn_future_local(async move {
+            if let Ok(page) = rx.recv().await {
+                on_done(page);
+            }
+        });
+    }
+
+    pub fn update_session_note(
+        self: &Rc<Self>,
+        id: String,
+        note: String,
+        on_done: impl FnOnce(Result<(), ClientError>) + 'static,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = self.worker.send_blocking(Box::new(move |client| {
+            let _ = tx.send_blocking(client.update_session_note(&id, &note).map(|_| ()));
+        }));
+        glib::spawn_future_local(async move {
+            if let Ok(res) = rx.recv().await {
+                on_done(res);
             }
         });
     }
@@ -454,7 +503,7 @@ impl Store {
         if self
             .worker
             .send_blocking(Box::new(move |client| {
-                let stats = client.stats(60);
+                let stats = client.stats(400);
                 let _ = tx.send_blocking(stats);
             }))
             .is_err()

@@ -246,6 +246,7 @@ fn dispatch_request_with_clock(
         Request::Status { .. }
             | Request::Events { .. }
             | Request::Stats { .. }
+            | Request::SessionHistory { .. }
             | Request::ExportConfig { .. }
     ) {
         let (now, mono, zone) = clock();

@@ -94,6 +94,10 @@ impl NotificationsSection {
         &self.group
     }
 
+    pub(super) fn focus_fallback(&self) -> gtk::Widget {
+        self.warning_row.clone().upcast()
+    }
+
     pub(super) fn update(&self, status: &Status) {
         if self.in_flight.get() {
             return;

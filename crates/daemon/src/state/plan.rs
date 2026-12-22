@@ -7,6 +7,7 @@ use deepwork_core::model::{
     domain_matches, domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule,
     minute_of_week_in, website_rule_covered_by, website_rule_host,
 };
+use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionTrigger};
 
 use crate::webfilter::{AllowlistRule, BlockMeta, WebRules};
 
@@ -17,6 +18,7 @@ enum Transition {
     BlockStarted {
         id: String,
         name: String,
+        trigger: SessionTrigger,
     },
     UsageLimitReached {
         id: String,
@@ -69,14 +71,23 @@ impl Daemon {
         let hardcore_until = self.hardcore_cap(now, snap.hardcore_wanted);
         let frozen_until = self.effective_frozen_until_at(now, mow);
         let frozen = frozen_until > now;
-        if !self.was_frozen && frozen && self.p.frozen_until <= now {
-            self.push_event(
+        if !self.was_frozen && frozen {
+            self.open_session(
+                FREEZE_SESSION_BLOCK_ID.into(),
+                "Freeze".into(),
+                SessionTrigger::Freeze,
                 now,
-                "frozen",
-                "Scheduled freeze started".into(),
-                "Your computer will stay locked until the scheduled freeze ends.".into(),
             );
+            if self.p.frozen_until <= now {
+                self.push_event(
+                    now,
+                    "frozen",
+                    "Scheduled freeze started".into(),
+                    "Your computer will stay locked until the scheduled freeze ends.".into(),
+                );
+            }
         } else if self.was_frozen && !frozen {
+            self.close_session(FREEZE_SESSION_BLOCK_ID, now);
             self.push_event(
                 now,
                 "thawed",
@@ -184,9 +195,15 @@ impl Daemon {
                                 until: window.map(|(_, end)| end),
                             });
                         } else {
+                            let trigger = if b.session_active(now) {
+                                SessionTrigger::Manual
+                            } else {
+                                SessionTrigger::Scheduled
+                            };
                             snap.transitions.push(Transition::BlockStarted {
                                 id: b.id.clone(),
                                 name: b.config.name.clone(),
+                                trigger,
                             });
                         }
                     } else if was_on_break {
@@ -209,7 +226,8 @@ impl Daemon {
     fn emit_transitions(&mut self, now: f64, transitions: Vec<Transition>) {
         for t in transitions {
             match t {
-                Transition::BlockStarted { id, name } => {
+                Transition::BlockStarted { id, name, trigger } => {
+                    self.open_session(id.clone(), name.clone(), trigger, now);
                     self.push_block_event(
                         now,
                         "block_started",
@@ -220,6 +238,7 @@ impl Daemon {
                     );
                 }
                 Transition::UsageLimitReached { id, name, until } => {
+                    self.open_session(id.clone(), name.clone(), SessionTrigger::UsageLimit, now);
                     let body = match until {
                         Some(end) => {
                             let at = format_time(end);
@@ -241,6 +260,7 @@ impl Daemon {
                     );
                 }
                 Transition::BlockEnded { id, name } => {
+                    self.close_session(&id, now);
                     self.push_block_event(
                         now,
                         "block_ended",
@@ -327,6 +347,7 @@ impl Daemon {
             let message = resolve_block_message(&b.config, &self.p.settings, block_idx);
             let redirect_url = resolve_redirect_url(&b.config, &self.p.settings);
             let meta = BlockMeta {
+                block_id: b.id.clone(),
                 block_name: b.config.name.clone(),
                 unblock_at: window.map(|(_, end)| end),
                 break_available: b.config.allowance_minutes > 0
@@ -476,6 +497,7 @@ impl Daemon {
                                 .map(|site| website_rule_host(site).to_string())
                                 .collect(),
                             meta: BlockMeta {
+                                block_id: b.id.clone(),
                                 block_name: b.config.name.clone(),
                                 unblock_at: None,
                                 break_available: false,

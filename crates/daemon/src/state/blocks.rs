@@ -659,6 +659,7 @@ impl Daemon {
             }
         }
         self.require_exit_cooldown(id, ExitCooldownAction::Delete, "Deleting", now)?;
+        self.close_session(id, now);
         self.p.blocks.retain(|b| b.id != id);
         self.block_counts.remove(id);
         self.compiled_schedules.remove(id);

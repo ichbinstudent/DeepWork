@@ -18,10 +18,38 @@ $InnoSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
 $RceditVersion = 'v2.0.0'
 $RceditSha256 = '3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a'
 
+$cacheDir = if ($env:PACKAGE_CACHE_DIR) {
+    $env:PACKAGE_CACHE_DIR
+} elseif ($env:RUNNER_TEMP) {
+    $env:RUNNER_TEMP
+} else {
+    [IO.Path]::GetTempPath()
+}
+
 function Download([string]$url, [string]$file, [string]$sha256) {
-    if (-not (Test-Path $file)) { Invoke-WebRequest $url -OutFile $file }
+    $dir = Split-Path -Parent $file
+    if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
+    if (-not (Test-Path -Path $file -PathType Leaf)) {
+        $maxAttempts = 3
+        $delaySeconds = 2
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $file -TimeoutSec 120
+                break
+            } catch {
+                Remove-Item -Force $file -ErrorAction SilentlyContinue
+                if ($attempt -eq $maxAttempts) { throw }
+                Write-Warning "Download attempt $attempt/$maxAttempts failed for ${url}: $($_.Exception.Message). Retrying in ${delaySeconds}s..."
+                Start-Sleep -Seconds $delaySeconds
+                $delaySeconds *= 2
+            }
+        }
+    }
     $hash = (Get-FileHash $file -Algorithm SHA256).Hash
-    if ($hash -ne $sha256) { throw "$url has the wrong checksum: $hash" }
+    if ($hash -ne $sha256) {
+        Remove-Item -Force $file -ErrorAction SilentlyContinue
+        throw "$url has the wrong checksum: $hash"
+    }
 }
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -32,7 +60,7 @@ $iscc = @(
     "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if (-not $iscc) {
-    $setup = Join-Path $env:RUNNER_TEMP "innosetup-$InnoVersion.exe"
+    $setup = Join-Path $cacheDir "innosetup-$InnoVersion.exe"
     $tag = 'is-' + $InnoVersion.Replace('.', '_')
     Download "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$InnoVersion.exe" $setup $InnoSha256
     $dir = Join-Path $env:RUNNER_TEMP 'inno'
@@ -48,7 +76,7 @@ Copy-Item "$App/*" $stage -Recurse
 Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", README.md, LICENSE $stage
 # Version information, icon and manifest in every program (file properties,
 # Task Manager, SmartScreen).
-$rcedit = Join-Path $env:RUNNER_TEMP 'rcedit-x64.exe'
+$rcedit = Join-Path $cacheDir 'rcedit-x64.exe'
 Download "https://github.com/electron/rcedit/releases/download/$RceditVersion/rcedit-x64.exe" $rcedit $RceditSha256
 $programs = @(
     @{ File = 'deepwork.exe'; Description = 'DeepWork'; Manifest = 'windows\app.manifest' },

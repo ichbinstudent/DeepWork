@@ -35,13 +35,16 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 24);
 
-    let website_blocking = WebsiteBlockingSection::new(ctx);
+    let notifications = NotificationsSection::new(ctx);
+    let website_blocking = WebsiteBlockingSection::new(ctx, notifications.focus_fallback());
     let browser_protection = BrowserProtectionSection::new();
     let block_page = BlockPageSection::new(ctx);
-    let notifications = NotificationsSection::new(ctx);
     let hooks = HooksSection::new(ctx);
     let activity = ActivitySection::new(ctx);
-    let hardcore = HardcoreSection::new(website_blocking.focus_fallback());
+    let hardcore = HardcoreSection::new(vec![
+        website_blocking.focus_fallback(),
+        notifications.focus_fallback(),
+    ]);
 
     content.append(website_blocking.widget());
     content.append(browser_protection.widget());

@@ -1,6 +1,6 @@
 //! Curated one-click starter block templates for empty Focus and Blocks pages.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -9,7 +9,7 @@ use deepwork_core::protocol::Capabilities;
 
 use crate::a11y;
 use crate::editor;
-use crate::util::{dot, plural, text_button};
+use crate::util::{AsyncFocusGuard, dot, plural, text_button};
 use crate::window::Ctx;
 
 /// A curated starter block backed by built-in filter list IDs.
@@ -114,6 +114,7 @@ fn starter_card(
     ctx: &Rc<Ctx>,
     template: &'static StarterTemplate,
     caps: &Capabilities,
+    fallbacks: &Rc<RefCell<Vec<gtk::Widget>>>,
 ) -> gtk::Box {
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -172,10 +173,12 @@ fn starter_card(
     a11y::set_label(&add_btn, &format!("Add {} block", template.name));
     {
         let ctx = ctx.clone();
+        let fallbacks = fallbacks.clone();
         add_btn.connect_clicked(move |btn| {
+            let focus_guard = AsyncFocusGuard::capture(btn);
             btn.set_sensitive(false);
             let cfg = template.to_block_config();
-            let (ctx2, btn2) = (ctx.clone(), btn.clone());
+            let (ctx2, btn2, fallbacks) = (ctx.clone(), btn.clone(), fallbacks.clone());
             ctx.act(
                 move |c| c.create_block(cfg, None),
                 move |res| {
@@ -183,6 +186,9 @@ fn starter_card(
                     if res.is_some() {
                         ctx2.toast(&format!("Added “{}” block", template.name));
                     }
+                    let fbs = fallbacks.borrow();
+                    let refs: Vec<&gtk::Widget> = fbs.iter().collect();
+                    focus_guard.restore_or_fallback(&refs);
                 },
             );
         });
@@ -215,6 +221,7 @@ pub struct StarterSection {
     group: adw::PreferencesGroup,
     flow: gtk::FlowBox,
     last_caps: Cell<Option<(bool, bool)>>,
+    focus_fallbacks: Rc<RefCell<Vec<gtk::Widget>>>,
 }
 
 impl StarterSection {
@@ -243,7 +250,12 @@ impl StarterSection {
             group,
             flow,
             last_caps: Cell::new(None),
+            focus_fallbacks: Rc::default(),
         }
+    }
+
+    pub fn set_focus_fallbacks(&self, fallbacks: Vec<gtk::Widget>) {
+        *self.focus_fallbacks.borrow_mut() = fallbacks;
     }
 
     pub fn widget(&self) -> &adw::PreferencesGroup {
@@ -260,7 +272,7 @@ impl StarterSection {
                 self.flow.remove(&child);
             }
             for template in &templates {
-                let card = starter_card(&self.ctx, template, caps);
+                let card = starter_card(&self.ctx, template, caps, &self.focus_fallbacks);
                 let item = gtk::FlowBoxChild::builder()
                     .child(&card)
                     .focusable(false)

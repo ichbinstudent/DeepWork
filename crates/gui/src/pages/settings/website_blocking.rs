@@ -7,7 +7,7 @@ use adw::prelude::*;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{Capabilities, Status};
 
-use crate::util::{FormError, decorative_image};
+use crate::util::{FormError, decorative_image, set_visible_with_fallback};
 use crate::window::Ctx;
 
 use super::display::{
@@ -27,10 +27,11 @@ pub(super) struct WebsiteBlockingSection {
     prev_settings: Cell<Option<Settings>>,
     prev_locked: Cell<bool>,
     prev_net_error: RefCell<Option<String>>,
+    fallback: gtk::Widget,
 }
 
 impl WebsiteBlockingSection {
-    pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
+    pub(super) fn new(ctx: &Rc<Ctx>, fallback: gtk::Widget) -> Self {
         let group = adw::PreferencesGroup::builder()
             .title("Website blocking")
             .description(
@@ -131,6 +132,7 @@ impl WebsiteBlockingSection {
             prev_settings: Cell::new(None),
             prev_locked: Cell::new(false),
             prev_net_error: RefCell::new(None),
+            fallback,
         }
     }
 
@@ -170,7 +172,7 @@ impl WebsiteBlockingSection {
         // Nothing to switch on this OS: leave the section out. (On Linux
         // it stays, to explain what's missing, e.g. system firewall support.)
         let show_website_blocking = website_blocking_visible(caps);
-        self.group.set_visible(show_website_blocking);
+        set_visible_with_fallback(&self.group, show_website_blocking, &[&self.fallback]);
         if show_website_blocking {
             let fw = firewall_status_display(net, &status.settings, &caps.os);
             self.status_icon.set_icon_name(Some(fw.icon));
