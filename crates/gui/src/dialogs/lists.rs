@@ -7,14 +7,108 @@ use deepwork_core::lists::{
     LISTS, fetch_remote_domain_list, parse_domain_list, validate_remote_list_url,
 };
 use deepwork_core::model::{CustomList, MAX_WEBSITES};
-use deepwork_core::protocol::ErrorCode;
+use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use gtk::glib;
 
 use super::{dialog_shell, explain};
 use crate::util::{
-    decorative_icon, glib_escape, icon_button_labeled, plural, present_dialog_with_focus,
+    decorative_icon, glib_escape, icon_button_labeled, plural, present_alert_dialog_with_focus,
+    present_dialog_with_focus,
 };
 use crate::window::Ctx;
+
+pub(super) struct TruncatedDomains {
+    pub(super) domains: Vec<String>,
+    pub(super) truncated: usize,
+}
+
+pub(super) fn truncate_fetched_domains(mut domains: Vec<String>) -> TruncatedDomains {
+    let total = domains.len();
+    let truncated = total.saturating_sub(MAX_WEBSITES);
+    if total > MAX_WEBSITES {
+        domains.truncate(MAX_WEBSITES);
+    }
+    TruncatedDomains { domains, truncated }
+}
+
+pub(super) fn format_refresh_toast(
+    name: &str,
+    kept: usize,
+    truncated: usize,
+    skipped: usize,
+) -> String {
+    let mut details = vec![plural(kept, "website", "websites")];
+    if truncated > 0 {
+        details.push(format!("{truncated} over limit of {MAX_WEBSITES}"));
+    }
+    if skipped > 0 {
+        details.push(format!("{} skipped", plural(skipped, "line", "lines")));
+    }
+    format!("Refreshed “{name}” ({})", details.join(", "))
+}
+
+pub(super) fn format_save_custom_list_toast(created: bool, name: &str, skipped: usize) -> String {
+    let action = if created { "Created" } else { "Saved" };
+    if skipped == 0 {
+        format!("{action} “{name}”")
+    } else {
+        format!(
+            "{action} “{name}” ({} skipped)",
+            plural(skipped, "line", "lines")
+        )
+    }
+}
+
+pub(super) fn count_referencing_blocks(blocks: &[BlockStatus], list_id: &str) -> usize {
+    blocks
+        .iter()
+        .filter(|b| b.config.lists.iter().any(|id| id == list_id))
+        .count()
+}
+
+pub(super) fn delete_custom_list_confirmation(
+    name: &str,
+    affected_blocks: usize,
+) -> (String, String) {
+    let heading = format!("Delete “{name}”?");
+    let body = if affected_blocks == 0 {
+        "This permanently deletes the custom list. This can't be undone.".to_string()
+    } else {
+        format!(
+            "This permanently deletes the custom list and removes it from {}. This can't be undone.",
+            plural(affected_blocks, "block", "blocks")
+        )
+    };
+    (heading, body)
+}
+
+/// Build the refresh button for a custom list row, showing a disabled spinner
+/// while an HTTPS refresh is in flight.
+pub fn custom_list_refresh_button(list_name: &str, refreshing: bool) -> gtk::Button {
+    if refreshing {
+        let spinner = adw::Spinner::builder()
+            .width_request(16)
+            .height_request(16)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build();
+        let btn = gtk::Button::builder()
+            .child(&spinner)
+            .tooltip_text("Refreshing from URL…")
+            .sensitive(false)
+            .valign(gtk::Align::Center)
+            .build();
+        btn.add_css_class("flat");
+        crate::a11y::set_label(&btn, &format!("Refreshing custom list {list_name}"));
+        btn
+    } else {
+        icon_button_labeled(
+            "view-refresh-symbolic",
+            "Refresh from URL",
+            &format!("Refresh custom list {list_name}"),
+        )
+    }
+}
 
 fn custom_list_subtitle(cl: &CustomList) -> String {
     let mut parts = vec![plural(cl.websites.len(), "website", "websites")];
@@ -47,6 +141,7 @@ fn confirm_locked_merge(
     updated: CustomList,
     reason: String,
     on_saved: Rc<dyn Fn()>,
+    on_settled: Rc<dyn Fn()>,
 ) {
     let d = adw::AlertDialog::new(
         Some("Attached block is locked"),
@@ -62,6 +157,7 @@ fn confirm_locked_merge(
     let ctx2 = ctx.clone();
     d.connect_response(None, move |_, resp| {
         if resp != "merge" {
+            on_settled();
             return;
         }
         let id = list_id.clone();
@@ -69,14 +165,19 @@ fn confirm_locked_merge(
         let name = list.name.clone();
         let ctx3 = ctx2.clone();
         let on_saved2 = on_saved.clone();
+        let on_settled2 = on_settled.clone();
         ctx2.store.run_and_refresh(
             move |c| c.update_custom_list(&id, list, true),
             move |res| match res {
                 Ok(()) => {
+                    on_settled2();
                     ctx3.toast(&format!("Merged new websites into “{name}”"));
                     on_saved2();
                 }
-                Err(e) => explain(&ctx3, "Couldn't update custom list", &e.to_string()),
+                Err(e) => {
+                    on_settled2();
+                    explain(&ctx3, "Couldn't update custom list", &e.to_string());
+                }
             },
         );
     });
@@ -91,8 +192,21 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
         ctx.toast("This custom list has no source URL to refresh");
         return;
     };
+    if !ctx.begin_custom_list_refresh(&list.id) {
+        return;
+    }
     let ctx2 = ctx.clone();
     let on_done: Rc<dyn Fn()> = Rc::new(on_done);
+    on_done();
+    let finish: Rc<dyn Fn()> = {
+        let ctx_f = ctx.clone();
+        let id_f = list.id.clone();
+        let on_done_f = on_done.clone();
+        Rc::new(move || {
+            ctx_f.finish_custom_list_refresh(&id_f);
+            on_done_f();
+        })
+    };
     let (tx, rx) = async_channel::bounded(1);
     let url_bg = url.clone();
     std::thread::spawn(move || {
@@ -101,15 +215,19 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
     });
     glib::spawn_future_local(async move {
         let Ok(res) = rx.recv().await else {
+            finish();
             return;
         };
         match res {
             Ok(fetched) => {
-                let count = fetched.domains.len();
+                let TruncatedDomains { domains, truncated } =
+                    truncate_fetched_domains(fetched.domains);
+                let count = domains.len();
+                let skipped = fetched.skipped;
                 let updated = CustomList {
                     id: list.id.clone(),
                     name: list.name.clone(),
-                    websites: fetched.domains,
+                    websites: domains,
                     source_url: Some(url),
                     last_refreshed: Some(deepwork_core::now()),
                 };
@@ -117,16 +235,13 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
                 let name = list.name.clone();
                 let updated_for_rpc = updated.clone();
                 let ctx3 = ctx2.clone();
-                let on_done2 = on_done.clone();
+                let finish2 = finish.clone();
                 ctx2.store.run_and_refresh(
                     move |c| c.update_custom_list(&id, updated_for_rpc, false),
                     move |rpc_res| match rpc_res {
                         Ok(()) => {
-                            ctx3.toast(&format!(
-                                "Refreshed “{name}” ({})",
-                                plural(count, "website", "websites")
-                            ));
-                            on_done2();
+                            finish2();
+                            ctx3.toast(&format_refresh_toast(&name, count, truncated, skipped));
                         }
                         Err(ClientError::Refused {
                             code: Some(ErrorCode::Locked),
@@ -137,14 +252,21 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
                                 list.id.clone(),
                                 updated,
                                 message,
-                                on_done2,
+                                Rc::new(|| {}),
+                                finish2,
                             );
                         }
-                        Err(e) => explain(&ctx3, "Couldn't refresh custom list", &e.to_string()),
+                        Err(e) => {
+                            finish2();
+                            explain(&ctx3, "Couldn't refresh custom list", &e.to_string());
+                        }
                     },
                 );
             }
-            Err(e) => explain(&ctx2, "Couldn't fetch remote list", &e),
+            Err(e) => {
+                finish();
+                explain(&ctx2, "Couldn't fetch remote list", &e);
+            }
         }
     });
 }
@@ -291,9 +413,10 @@ pub fn edit_custom_list(
                 fetch_btn2.set_sensitive(true);
                 match res {
                     Ok(Ok(fetched)) => {
-                        let total = fetched.domains.len();
-                        let truncated = total.saturating_sub(MAX_WEBSITES);
-                        let kept = &fetched.domains[..total.min(MAX_WEBSITES)];
+                        let TruncatedDomains {
+                            domains: kept,
+                            truncated,
+                        } = truncate_fetched_domains(fetched.domains);
                         buffer2.set_text(&kept.join("\n"));
                         *last_refreshed2.borrow_mut() = Some(deepwork_core::now());
                         let mut summary = format!(
@@ -358,7 +481,7 @@ pub fn edit_custom_list(
             };
             let (start, end) = buffer.bounds();
             let raw_text = buffer.text(&start, &end, false);
-            let (websites, _) = parse_domain_list(&raw_text);
+            let (websites, skipped) = parse_domain_list(&raw_text);
             if websites.len() > MAX_WEBSITES {
                 status_label.set_label(&format!(
                     "A custom list can hold at most {MAX_WEBSITES} websites (currently {})",
@@ -390,7 +513,7 @@ pub fn edit_custom_list(
                         match res {
                             Ok(()) => {
                                 dialog2.close();
-                                ctx2.toast(&format!("Saved “{name}”"));
+                                ctx2.toast(&format_save_custom_list_toast(false, &name, skipped));
                                 on_saved2(id);
                             }
                             Err(ClientError::Refused {
@@ -408,6 +531,7 @@ pub fn edit_custom_list(
                                         dialog3.close();
                                         on_saved2(id_done.clone());
                                     }),
+                                    Rc::new(|| {}),
                                 );
                             }
                             Err(e) => {
@@ -425,7 +549,7 @@ pub fn edit_custom_list(
                         match res {
                             Ok(new_id) => {
                                 dialog2.close();
-                                ctx2.toast(&format!("Created “{name}”"));
+                                ctx2.toast(&format_save_custom_list_toast(true, &name, skipped));
                                 on_saved2(new_id);
                             }
                             Err(e) => {
@@ -491,11 +615,8 @@ pub fn choose_lists(
                 row.add_prefix(&decorative_icon("folder-documents-symbolic"));
 
                 if cl.source_url.is_some() {
-                    let refresh_btn = icon_button_labeled(
-                        "view-refresh-symbolic",
-                        "Refresh from URL",
-                        &format!("Refresh custom list {}", cl.name),
-                    );
+                    let refresh_btn =
+                        custom_list_refresh_button(&cl.name, ctx.is_custom_list_refreshing(&cl.id));
                     let ctx_r = ctx.clone();
                     let cl_r = cl.clone();
                     let rebuild_r = rebuild_slot.clone();
@@ -545,29 +666,54 @@ pub fn choose_lists(
                     let on_change_d = on_change.clone();
                     let rebuild_d = rebuild_slot.clone();
                     del_btn.connect_clicked(move |_| {
-                        let ctx_rpc = ctx_d.clone();
-                        let id_rpc = id_d.clone();
-                        let id_done = id_d.clone();
-                        let name_done = name_d.clone();
-                        let chosen_done = chosen_d.clone();
-                        let on_change_done = on_change_d.clone();
-                        let rebuild_done = rebuild_d.clone();
-                        ctx_d.store.run_and_refresh(
-                            move |c| c.delete_custom_list(&id_rpc),
-                            move |res| match res {
-                                Ok(()) => {
-                                    chosen_done.borrow_mut().retain(|x| x != &id_done);
-                                    on_change_done(chosen_done.borrow().clone());
-                                    ctx_rpc.toast(&format!("Deleted “{name_done}”"));
-                                    if let Some(f) = rebuild_done.borrow().as_ref() {
-                                        f();
+                        let affected_blocks = ctx_d
+                            .store
+                            .status()
+                            .map_or(0, |s| count_referencing_blocks(&s.blocks, &id_d));
+                        let (heading, body) =
+                            delete_custom_list_confirmation(&name_d, affected_blocks);
+                        let d = adw::AlertDialog::new(Some(&heading), Some(&body));
+                        d.add_response("cancel", "Cancel");
+                        d.add_response("delete", "Delete List");
+                        d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+                        d.set_default_response(Some("cancel"));
+                        d.set_close_response("cancel");
+                        let ctx_confirm = ctx_d.clone();
+                        let id_confirm = id_d.clone();
+                        let name_confirm = name_d.clone();
+                        let chosen_confirm = chosen_d.clone();
+                        let on_change_confirm = on_change_d.clone();
+                        let rebuild_confirm = rebuild_d.clone();
+                        present_alert_dialog_with_focus(&d, &ctx_d.window, &[], move |resp| {
+                            if resp != "delete" {
+                                return;
+                            }
+                            let ctx_rpc = ctx_confirm.clone();
+                            let id_rpc = id_confirm.clone();
+                            let id_done = id_confirm.clone();
+                            let name_done = name_confirm.clone();
+                            let chosen_done = chosen_confirm.clone();
+                            let on_change_done = on_change_confirm.clone();
+                            let rebuild_done = rebuild_confirm.clone();
+                            ctx_confirm.store.run_and_refresh(
+                                move |c| c.delete_custom_list(&id_rpc),
+                                move |res| match res {
+                                    Ok(()) => {
+                                        chosen_done.borrow_mut().retain(|x| x != &id_done);
+                                        on_change_done(chosen_done.borrow().clone());
+                                        ctx_rpc.toast(&format!("Deleted “{name_done}”"));
+                                        if let Some(f) = rebuild_done.borrow().as_ref() {
+                                            f();
+                                        }
                                     }
-                                }
-                                Err(e) => {
-                                    explain(&ctx_rpc, "Couldn't delete custom list", &e.to_string())
-                                }
-                            },
-                        );
+                                    Err(e) => explain(
+                                        &ctx_rpc,
+                                        "Couldn't delete custom list",
+                                        &e.to_string(),
+                                    ),
+                                },
+                            );
+                        });
                     });
                 }
                 row.add_suffix(&del_btn);

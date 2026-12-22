@@ -1,6 +1,7 @@
 //! Shared window context, navigation callback state, and block-editor lifecycle tracking.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -63,6 +64,26 @@ struct EditorState {
     active: RefCell<Option<ActiveEditor>>,
 }
 
+/// Tracks custom list IDs with an in-flight URL refresh.
+#[derive(Default)]
+pub(crate) struct CustomListRefreshGuard {
+    active: RefCell<HashSet<String>>,
+}
+
+impl CustomListRefreshGuard {
+    pub(crate) fn begin(&self, id: &str) -> bool {
+        self.active.borrow_mut().insert(id.to_string())
+    }
+
+    pub(crate) fn finish(&self, id: &str) -> bool {
+        self.active.borrow_mut().remove(id)
+    }
+
+    pub(crate) fn is_refreshing(&self, id: &str) -> bool {
+        self.active.borrow().contains(id)
+    }
+}
+
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
@@ -77,6 +98,7 @@ pub struct Ctx {
     nav: NavState,
     editor: EditorState,
     announcer: RefCell<Announcer>,
+    refreshing_custom_lists: CustomListRefreshGuard,
 }
 
 impl Ctx {
@@ -98,6 +120,7 @@ impl Ctx {
             nav: NavState::new(initial_page),
             editor: EditorState::default(),
             announcer: RefCell::new(Announcer::new()),
+            refreshing_custom_lists: CustomListRefreshGuard::default(),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -357,5 +380,20 @@ impl Ctx {
         } else {
             on_discard();
         }
+    }
+
+    /// Mark custom list `id` as refreshing; returns `false` if already in flight.
+    pub fn begin_custom_list_refresh(&self, id: &str) -> bool {
+        self.refreshing_custom_lists.begin(id)
+    }
+
+    /// Clear the in-flight refresh mark for custom list `id`.
+    pub fn finish_custom_list_refresh(&self, id: &str) {
+        self.refreshing_custom_lists.finish(id);
+    }
+
+    /// Returns `true` while custom list `id` has an in-flight URL refresh.
+    pub fn is_custom_list_refreshing(&self, id: &str) -> bool {
+        self.refreshing_custom_lists.is_refreshing(id)
     }
 }
