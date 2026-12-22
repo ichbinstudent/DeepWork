@@ -6,7 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::protocol::Status;
 
-use crate::util::{decorative_icon, rebuild_listbox, set_row_key};
+use crate::util::{decorative_icon, rebuild_listbox, set_row_key, set_visible_with_fallback};
 use crate::window::Ctx;
 
 pub(super) struct HardcoreSection {
@@ -14,11 +14,11 @@ pub(super) struct HardcoreSection {
     row: adw::ActionRow,
     warnings: gtk::ListBox,
     prev_warnings: RefCell<Option<Vec<String>>>,
-    fallback: gtk::Widget,
+    fallbacks: Vec<gtk::Widget>,
 }
 
 impl HardcoreSection {
-    pub(super) fn new(fallback: gtk::Widget) -> Self {
+    pub(super) fn new(fallbacks: Vec<gtk::Widget>) -> Self {
         // Only shown while a hardcore block runs.
         let group = adw::PreferencesGroup::builder()
             .title("Hardcore mode")
@@ -40,7 +40,7 @@ impl HardcoreSection {
             row,
             warnings,
             prev_warnings: RefCell::new(None),
-            fallback,
+            fallbacks,
         }
     }
 
@@ -51,7 +51,8 @@ impl HardcoreSection {
     pub(super) fn update(&self, ctx: &Rc<Ctx>, status: &Status) {
         let hc = &status.hardcore;
         let hc_active = hc.until > status.now;
-        self.group.set_visible(hc_active);
+        let fallback_refs: Vec<&gtk::Widget> = self.fallbacks.iter().collect();
+        set_visible_with_fallback(&self.group, hc_active, &fallback_refs);
         let hc_until = deepwork_core::format_time(hc.until);
         let hc_subtitle = format!(
             "Nobody can use sudo, su, pkexec or admin passwords until {hc_until}{}.",
@@ -79,22 +80,21 @@ impl HardcoreSection {
         }
         if self.prev_warnings.borrow().as_deref() != Some(hc.warnings.as_slice()) {
             *self.prev_warnings.borrow_mut() = Some(hc.warnings.clone());
-            rebuild_listbox(
-                &self.warnings,
-                &[self.row.upcast_ref(), &self.fallback],
-                |list| {
-                    list.set_visible(!hc.warnings.is_empty());
-                    for w in &hc.warnings {
-                        let row = adw::ActionRow::builder()
-                            .title("Still open")
-                            .subtitle(gtk::glib::markup_escape_text(w).as_str())
-                            .build();
-                        set_row_key(&row, w);
-                        row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
-                        list.append(&row);
-                    }
-                },
-            );
+            let mut warning_fallbacks = Vec::with_capacity(self.fallbacks.len() + 1);
+            warning_fallbacks.push(self.row.upcast_ref());
+            warning_fallbacks.extend(self.fallbacks.iter());
+            rebuild_listbox(&self.warnings, &warning_fallbacks, |list| {
+                list.set_visible(!hc.warnings.is_empty());
+                for w in &hc.warnings {
+                    let row = adw::ActionRow::builder()
+                        .title("Still open")
+                        .subtitle(gtk::glib::markup_escape_text(w).as_str())
+                        .build();
+                    set_row_key(&row, w);
+                    row.add_prefix(&decorative_icon("dialog-warning-symbolic"));
+                    list.append(&row);
+                }
+            });
         }
         if hc_active && !hc.warnings.is_empty() {
             let state = hc.warnings.join("\n");
