@@ -82,10 +82,26 @@ CHANGELOG
 
 nfpm=$(command -v nfpm || true)
 if [[ -z "$nfpm" ]]; then
-    curl -sSfL -o "$work/nfpm.tar.gz" \
-        "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-    echo "$NFPM_SHA256  $work/nfpm.tar.gz" | sha256sum -c -
-    tar -C "$work" -xzf "$work/nfpm.tar.gz" nfpm
+    cache_dir="${PACKAGE_CACHE_DIR:-$work}"
+    mkdir -p "$cache_dir"
+    nfpm_tar="$cache_dir/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+    if [[ ! -f "$nfpm_tar" ]]; then
+        nfpm_tmp=$(mktemp "$cache_dir/nfpm.XXXXXX")
+        if ! curl -sSfL \
+            --retry 3 --retry-delay 2 --retry-all-errors \
+            --connect-timeout 15 --max-time 120 \
+            -o "$nfpm_tmp" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"; then
+            rm -f "$nfpm_tmp"
+            exit 1
+        fi
+        mv -f "$nfpm_tmp" "$nfpm_tar"
+    fi
+    if ! echo "$NFPM_SHA256  $nfpm_tar" | sha256sum -c -; then
+        rm -f "$nfpm_tar"
+        exit 1
+    fi
+    tar -C "$work" -xzf "$nfpm_tar" nfpm
     nfpm="$work/nfpm"
 fi
 sed -e "s|\${VERSION}|$version|g" -e "s|\${GLIBC}|$glibc|g" -e "s|\${STAGE}|$stage|g" \
