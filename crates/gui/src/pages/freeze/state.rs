@@ -4,13 +4,9 @@ use deepwork_core::model::{
     CompiledSchedule, EXIT_COOLDOWN_GRACE, Settings, current_zone, freeze_schedule_weakening,
     normalize_schedule, validate_freeze_schedule,
 };
-use deepwork_core::until::LocalDateTimeTarget;
 use deepwork_core::{describe_schedule, format_duration, format_time};
 
-pub(super) const MODE_DURATION: u32 = 0;
-pub(super) const MODE_UNTIL: u32 = 1;
-pub(super) const MODE_CHOICES: &[(u32, &str)] =
-    &[(MODE_DURATION, "Duration"), (MODE_UNTIL, "Until")];
+use crate::util::MODE_DURATION;
 
 pub(super) const CHOICES: &[(u32, &str)] = &[
     (15, "15 min"),
@@ -68,42 +64,14 @@ pub(super) enum SaveStart {
 pub(super) struct ImmediateFreezeState {
     pub(super) mode: u32,
     pub(super) minutes: u32,
-    pub(super) until_date: (i16, i8, i8),
-    pub(super) date_pinned: bool,
-    pub(super) updating: bool,
-    pub(super) cal_syncing: bool,
 }
 
 impl ImmediateFreezeState {
-    pub(super) fn new(init_target: LocalDateTimeTarget) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             mode: MODE_DURATION,
             minutes: 30,
-            until_date: (init_target.year, init_target.month, init_target.day),
-            date_pinned: false,
-            updating: false,
-            cal_syncing: false,
         }
-    }
-
-    pub(super) fn until_target(&self, hour: u8, minute: u8) -> LocalDateTimeTarget {
-        let (year, month, day) = self.until_date;
-        LocalDateTimeTarget {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-        }
-    }
-
-    pub(super) fn set_until_date(&mut self, year: i16, month: i8, day: i8) {
-        self.until_date = (year, month, day);
-    }
-
-    pub(super) fn pin_date(&mut self, year: i16, month: i8, day: i8) {
-        self.until_date = (year, month, day);
-        self.date_pinned = true;
     }
 }
 

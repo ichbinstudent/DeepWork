@@ -5,9 +5,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::{LockKind, MAX_SESSION_MINUTES, PomodoroOverride};
 use deepwork_core::protocol::BlockStatus;
-use deepwork_core::until::{
-    LocalDateTimeTarget, default_until_target, next_local_occurrence, target_to_minutes,
-};
+use deepwork_core::until::{default_until_target, target_to_minutes};
 use deepwork_core::{format_duration, format_time};
 
 use super::timers::DebounceTimer;
@@ -16,21 +14,18 @@ use crate::a11y;
 use crate::announce::format_duration_announcement;
 use crate::pages::dashboard::block_matches_search;
 use crate::util::{
-    AsyncFocusGuard, FormError, WrapToggleGroup, decorative_icon, decorative_lock_icon, dot,
-    glib_escape, idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
-    text_button,
+    AsyncFocusGuard, MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig,
+    WrapToggleGroup, decorative_icon, decorative_lock_icon, dot, glib_escape, idle_block_summary,
+    plural, present_dialog_with_focus, row_key, set_row_key, text_button,
 };
 use crate::window::Ctx;
 
-const MODE_DURATION: u32 = 0;
-const MODE_UNTIL: u32 = 1;
 const MODE_LATER: u32 = 2;
-const MODE_CHOICES: &[(u32, &str)] = &[
+const START_MODE_CHOICES: &[(u32, &str)] = &[
     (MODE_DURATION, "Duration"),
     (MODE_UNTIL, "Until"),
     (MODE_LATER, "Start Later"),
 ];
-const SESSION_MODE_CHOICES: &[(u32, &str)] = &[(MODE_DURATION, "Duration"), (MODE_UNTIL, "Until")];
 
 const LATER_END_DURATION: u32 = 0;
 const LATER_END_UNTIL: u32 = 1;
@@ -119,19 +114,6 @@ fn active_min_end(block: &BlockStatus, now: f64) -> Option<f64> {
         .active
         .then(|| block.session_until.max(block.window_end.unwrap_or(0.0)))
         .filter(|&end| end > now)
-}
-
-fn select_calendar_date(cal: &gtk::Calendar, date: (i16, i8, i8)) {
-    if let Ok(dt) = gtk::glib::DateTime::from_local(
-        i32::from(date.0),
-        i32::from(date.1),
-        i32::from(date.2),
-        12,
-        0,
-        0.0,
-    ) {
-        cal.select_day(&dt);
-    }
 }
 
 /// Minutes from now so that "add time" extends a running session by `m`.
@@ -338,24 +320,15 @@ struct TimerControls {
     hours: adw::SpinRow,
     minutes: adw::SpinRow,
     group: adw::PreferencesGroup,
-    until_hour: adw::SpinRow,
-    until_minute: adw::SpinRow,
-    date_row: adw::ActionRow,
-    cal: gtk::Calendar,
-    pop: gtk::Popover,
-    until_error: FormError,
-    until_box: gtk::Box,
+    until: UntilPicker,
     mode: Rc<Cell<u32>>,
     total: Rc<Cell<u32>>,
-    until_date: Rc<Cell<(i16, i8, i8)>>,
-    date_pinned: Rc<Cell<bool>>,
     updating: Rc<Cell<bool>>,
-    cal_syncing: Rc<Cell<bool>>,
 }
 
 impl TimerControls {
     fn new(initial: u32, init_now: f64, min_end: Option<f64>) -> Self {
-        let mode_toggles = WrapToggleGroup::new(SESSION_MODE_CHOICES);
+        let mode_toggles = WrapToggleGroup::new(MODE_CHOICES);
         a11y::set_label(
             mode_toggles.widget.upcast_ref::<gtk::Widget>(),
             "Timer mode",
@@ -384,44 +357,8 @@ impl TimerControls {
         group.add(&hours);
         group.add(&minutes);
 
-        let until_hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
-        until_hour.set_title("Hour");
-        let until_minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
-        until_minute.set_title("Minute");
-        let date_row = adw::ActionRow::builder().title("Date").build();
-        let cal = gtk::Calendar::new();
-        a11y::set_label(&cal, "Target date");
-        let pop = gtk::Popover::builder().child(&cal).build();
-        let date_btn = gtk::MenuButton::builder()
-            .icon_name("x-office-calendar-symbolic")
-            .tooltip_text("Choose date")
-            .popover(&pop)
-            .valign(gtk::Align::Center)
-            .build();
-        a11y::set_label(&date_btn, "Choose date");
-        date_btn.add_css_class("flat");
-        date_row.add_suffix(&date_btn);
-
-        let until_group = adw::PreferencesGroup::new();
-        until_group.add(&until_hour);
-        until_group.add(&until_minute);
-        until_group.add(&date_row);
-        let until_error = FormError::new(&until_group);
-
-        let until_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .visible(false)
-            .build();
-        until_box.append(&until_group);
-        until_box.append(until_error.widget());
-
         let init_target = default_until_target(init_now, initial, min_end);
-        let updating = Rc::new(Cell::new(true));
-        until_hour.set_value(f64::from(init_target.hour));
-        until_minute.set_value(f64::from(init_target.minute));
-        date_row.set_subtitle(&init_target.format_date_label(init_now));
-        updating.set(false);
+        let until = UntilPicker::new("Target date", None, init_now, init_target);
 
         Self {
             mode_toggles,
@@ -432,23 +369,10 @@ impl TimerControls {
             hours,
             minutes,
             group,
-            until_hour,
-            until_minute,
-            date_row,
-            cal,
-            pop,
-            until_error,
-            until_box,
+            until,
             mode: Rc::new(Cell::new(MODE_DURATION)),
             total: Rc::new(Cell::new(initial)),
-            until_date: Rc::new(Cell::new((
-                init_target.year,
-                init_target.month,
-                init_target.day,
-            ))),
-            date_pinned: Rc::new(Cell::new(false)),
-            updating,
-            cal_syncing: Rc::new(Cell::new(false)),
+            updating: Rc::new(Cell::new(false)),
         }
     }
 
@@ -457,25 +381,14 @@ impl TimerControls {
         content.append(&self.big_box);
         content.append(&self.toggles.widget);
         content.append(&self.group);
-        content.append(&self.until_box);
+        content.append(self.until.widget());
     }
 
     fn bind_activate(&self, go: &gtk::Button) {
         bind_spin_activate(&self.hours, go);
         bind_spin_activate(&self.minutes, go);
-        bind_spin_activate(&self.until_hour, go);
-        bind_spin_activate(&self.until_minute, go);
-    }
-
-    fn current_until_target(&self) -> LocalDateTimeTarget {
-        let (year, month, day) = self.until_date.get();
-        LocalDateTimeTarget {
-            year,
-            month,
-            day,
-            hour: self.until_hour.value() as u8,
-            minute: self.until_minute.value() as u8,
-        }
+        bind_spin_activate(self.until.hour_row(), go);
+        bind_spin_activate(self.until.minute_row(), go);
     }
 
     fn set_total(&self, m: u32, from_toggle: bool) {
@@ -503,15 +416,12 @@ impl TimerControls {
                 let is_until = next_mode == MODE_UNTIL;
                 timer.toggles.widget.set_visible(!is_until);
                 timer.group.set_visible(!is_until);
-                timer.until_box.set_visible(is_until);
-                if is_until && !timer.date_pinned.get() {
+                timer.until.set_visible(is_until);
+                if is_until {
                     let now = deepwork_core::now();
-                    let def = default_until_target(now, timer.total.get(), min_end_fn(now));
-                    timer.updating.set(true);
-                    timer.until_hour.set_value(f64::from(def.hour));
-                    timer.until_minute.set_value(f64::from(def.minute));
-                    timer.until_date.set((def.year, def.month, def.day));
-                    timer.updating.set(false);
+                    timer
+                        .until
+                        .reset_if_unpinned(now, timer.total.get(), min_end_fn(now));
                 }
                 on_refresh(true);
             });
@@ -537,46 +447,9 @@ impl TimerControls {
                 }
             });
         }
-        for row in [&self.until_hour, &self.until_minute] {
-            let timer = self.clone();
-            let on_refresh = on_refresh.clone();
-            row.connect_value_notify(move |_| {
-                if !timer.updating.get() {
-                    if !timer.date_pinned.get()
-                        && let Ok((next, _)) = next_local_occurrence(
-                            deepwork_core::now(),
-                            timer.until_hour.value() as u8,
-                            timer.until_minute.value() as u8,
-                        )
-                    {
-                        timer.until_date.set((next.year, next.month, next.day));
-                    }
-                    on_refresh(true);
-                }
-            });
-        }
         {
-            let timer = self.clone();
-            self.pop.connect_show(move |_| {
-                timer.cal_syncing.set(true);
-                select_calendar_date(&timer.cal, timer.until_date.get());
-                timer.cal_syncing.set(false);
-                timer.cal.grab_focus();
-            });
-        }
-        {
-            let timer = self.clone();
             let on_refresh = on_refresh.clone();
-            self.cal.connect_day_selected(move |cal| {
-                if timer.cal_syncing.get() {
-                    return;
-                }
-                let d = cal.date();
-                timer
-                    .until_date
-                    .set((d.year() as i16, d.month() as i8, d.day_of_month() as i8));
-                timer.date_pinned.set(true);
-                timer.pop.popdown();
+            self.until.connect_changed(move || {
                 on_refresh(true);
             });
         }
@@ -594,7 +467,7 @@ impl TimerControls {
         announce: bool,
     ) -> bool {
         if self.mode.get() == MODE_DURATION {
-            self.until_error.clear();
+            self.until.clear_error();
             let m = self.total.get();
             let duration = format_duration(m as f64 * 60.0);
             self.big.set_label(&duration);
@@ -610,14 +483,14 @@ impl TimerControls {
             }
             m > 0
         } else {
-            let target = self.current_until_target();
-            self.date_row.set_subtitle(&target.format_date_label(now));
+            let target = self.until.target();
+            self.until.sync_date_label(now);
             let resolved = target.resolve().and_then(|ts| {
                 target_to_minutes(ts, now, MAX_SESSION_MINUTES, min_after, "30 days")
             });
             match resolved {
                 Ok(m) => {
-                    self.until_error.clear();
+                    self.until.clear_error();
                     let end = (now + m as f64 * 60.0).max(window_end.unwrap_or(0.0));
                     let until_text = format_time(end);
                     let dur_text = format!("for {}", format_duration(m as f64 * 60.0));
@@ -634,9 +507,7 @@ impl TimerControls {
                     true
                 }
                 Err(msg) => {
-                    if !self.until_error.is_showing(&msg) {
-                        self.until_error.set(&msg);
-                    }
+                    self.until.set_error(&msg);
                     let preview = target
                         .resolve()
                         .ok()
@@ -665,7 +536,7 @@ impl TimerControls {
             }
             Ok((effective_duration(chosen), save_pref.then_some(chosen)))
         } else {
-            let target = self.current_until_target();
+            let target = self.until.target();
             target
                 .resolve()
                 .and_then(|ts| {
@@ -682,6 +553,17 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     let title = if extending { "Add time" } else { "Start block" };
     let content = vbox(18);
 
+    let initial = initial_minutes.unwrap_or_else(|| {
+        if extending {
+            crate::prefs::DEFAULT_DURATION_MINUTES
+        } else {
+            crate::prefs::last_duration_minutes()
+        }
+    });
+    let init_now = deepwork_core::now();
+    let init_target = default_until_target(init_now, initial, active_min_end(block, init_now));
+    let init_later_start = default_until_target(init_now, 60, None);
+
     let prompt = if extending {
         format!("Keep “{}” on for longer", block.config.name)
     } else {
@@ -691,7 +573,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     heading.set_wrap(true);
     content.append(&heading);
 
-    let mode_toggles = WrapToggleGroup::new(MODE_CHOICES);
+    let mode_toggles = WrapToggleGroup::new(START_MODE_CHOICES);
     a11y::set_label(
         mode_toggles.widget.upcast_ref::<gtk::Widget>(),
         "Timer mode",
@@ -708,46 +590,27 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     big_box.append(&ends);
     content.append(&big_box);
 
-    let later_hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
-    later_hour.set_title("Start hour");
-    let later_minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
-    later_minute.set_title("Start minute");
-    let later_date_row = adw::ActionRow::builder().title("Start date").build();
-    let later_cal = gtk::Calendar::new();
-    a11y::set_label(&later_cal, "Start date");
-    let later_pop = gtk::Popover::builder().child(&later_cal).build();
-    let later_date_btn = gtk::MenuButton::builder()
-        .icon_name("x-office-calendar-symbolic")
-        .tooltip_text("Choose start date")
-        .popover(&later_pop)
-        .valign(gtk::Align::Center)
-        .build();
-    a11y::set_label(&later_date_btn, "Choose start date");
-    later_date_btn.add_css_class("flat");
-    later_date_row.add_suffix(&later_date_btn);
-
-    let later_start_group = adw::PreferencesGroup::builder().title("Starts at").build();
-    later_start_group.add(&later_hour);
-    later_start_group.add(&later_minute);
-    later_start_group.add(&later_date_row);
-    let later_error = FormError::new(&later_start_group);
-
+    let later_picker = UntilPicker::with_config(
+        UntilPickerConfig {
+            hour_title: "Start hour",
+            minute_title: "Start minute",
+            date_title: "Start date",
+            calendar_label: "Start date",
+            date_button_label: "Choose start date",
+            group_title: Some("Starts at"),
+            leading: None,
+        },
+        init_now,
+        init_later_start,
+    );
     let later_end_toggles = WrapToggleGroup::new(LATER_END_CHOICES);
     a11y::set_label(
         later_end_toggles.widget.upcast_ref::<gtk::Widget>(),
         "Scheduled session length mode",
     );
     later_end_toggles.set_active(Some(LATER_END_DURATION));
-
-    let later_start_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .visible(false)
-        .build();
-    later_start_box.append(&later_start_group);
-    later_start_box.append(later_error.widget());
-    later_start_box.append(&later_end_toggles.widget);
-    content.append(&later_start_box);
+    later_picker.widget().append(&later_end_toggles.widget);
+    content.append(later_picker.widget());
 
     let toggles = WrapToggleGroup::new(PRESETS);
     a11y::set_label(
@@ -765,38 +628,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     group.add(&minutes);
     content.append(&group);
 
-    let until_hour = adw::SpinRow::with_range(0.0, 23.0, 1.0);
-    until_hour.set_title("Hour");
-    let until_minute = adw::SpinRow::with_range(0.0, 59.0, 5.0);
-    until_minute.set_title("Minute");
-    let date_row = adw::ActionRow::builder().title("Date").build();
-    let cal = gtk::Calendar::new();
-    a11y::set_label(&cal, "Target date");
-    let pop = gtk::Popover::builder().child(&cal).build();
-    let date_btn = gtk::MenuButton::builder()
-        .icon_name("x-office-calendar-symbolic")
-        .tooltip_text("Choose date")
-        .popover(&pop)
-        .valign(gtk::Align::Center)
-        .build();
-    a11y::set_label(&date_btn, "Choose date");
-    date_btn.add_css_class("flat");
-    date_row.add_suffix(&date_btn);
-
-    let until_group = adw::PreferencesGroup::new();
-    until_group.add(&until_hour);
-    until_group.add(&until_minute);
-    until_group.add(&date_row);
-    let until_error = FormError::new(&until_group);
-
-    let until_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .visible(false)
-        .build();
-    until_box.append(&until_group);
-    until_box.append(until_error.widget());
-    content.append(&until_box);
+    let until_picker = UntilPicker::new("Target date", None, init_now, init_target);
+    content.append(until_picker.widget());
 
     let saved_pomo = block.config.pomodoro_config();
     let session_pomo = if saved_pomo.is_enabled() {
@@ -863,88 +696,22 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
 
     let dialog = dialog_shell(title, 460, &content);
 
-    let initial = initial_minutes.unwrap_or_else(|| {
-        if extending {
-            crate::prefs::DEFAULT_DURATION_MINUTES
-        } else {
-            crate::prefs::last_duration_minutes()
-        }
-    });
-    let init_now = deepwork_core::now();
-    let init_target = default_until_target(init_now, initial, active_min_end(block, init_now));
-    let init_later_start = default_until_target(init_now, 60, None);
     let mode = Rc::new(Cell::new(MODE_DURATION));
     let later_end_mode = Rc::new(Cell::new(LATER_END_DURATION));
     let total = Rc::new(Cell::new(initial));
-    let until_date = Rc::new(Cell::new((
-        init_target.year,
-        init_target.month,
-        init_target.day,
-    )));
-    let date_pinned = Rc::new(Cell::new(false));
-    let later_start_date = Rc::new(Cell::new((
-        init_later_start.year,
-        init_later_start.month,
-        init_later_start.day,
-    )));
-    let later_date_pinned = Rc::new(Cell::new(false));
     let updating = Rc::new(Cell::new(false));
-    let cal_syncing = Rc::new(Cell::new(false));
-    let later_cal_syncing = Rc::new(Cell::new(false));
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     let in_flight = Rc::new(Cell::new(false));
 
-    updating.set(true);
-    until_hour.set_value(f64::from(init_target.hour));
-    until_minute.set_value(f64::from(init_target.minute));
-    date_row.set_subtitle(&init_target.format_date_label(init_now));
-    later_hour.set_value(f64::from(init_later_start.hour));
-    later_minute.set_value(f64::from(init_later_start.minute));
-    later_date_row.set_subtitle(&init_later_start.format_date_label(init_now));
-    updating.set(false);
-
-    let current_until_target = {
-        let (until_date, until_hour, until_minute) =
-            (until_date.clone(), until_hour.clone(), until_minute.clone());
-        move || {
-            let (year, month, day) = until_date.get();
-            LocalDateTimeTarget {
-                year,
-                month,
-                day,
-                hour: until_hour.value() as u8,
-                minute: until_minute.value() as u8,
-            }
-        }
-    };
-
-    let current_later_start_target = {
-        let (later_start_date, later_hour, later_minute) = (
-            later_start_date.clone(),
-            later_hour.clone(),
-            later_minute.clone(),
-        );
-        move || {
-            let (year, month, day) = later_start_date.get();
-            LocalDateTimeTarget {
-                year,
-                month,
-                day,
-                hour: later_hour.value() as u8,
-                minute: later_minute.value() as u8,
-            }
-        }
-    };
-
     let resolve_later_window = {
-        let (later_end_mode, total, current_later_start_target, current_until_target) = (
+        let (later_end_mode, total, later_picker, until_picker) = (
             later_end_mode.clone(),
             total.clone(),
-            current_later_start_target.clone(),
-            current_until_target.clone(),
+            later_picker.clone(),
+            until_picker.clone(),
         );
         move |now: f64| -> Result<(f64, f64), (bool, String)> {
-            let start_target = current_later_start_target();
+            let start_target = later_picker.target();
             let start_ts = start_target.resolve().map_err(|e| (true, e))?;
             if !start_ts.is_finite() || start_ts <= now {
                 return Err((true, "Choose a start time in the future".into()));
@@ -956,7 +723,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 }
                 Ok((start_ts, start_ts + m as f64 * 60.0))
             } else {
-                let end_target = current_until_target();
+                let end_target = until_picker.target();
                 let end_ts = end_target.resolve().map_err(|e| (false, e))?;
                 target_to_minutes(end_ts, start_ts, MAX_SESSION_MINUTES, None, "30 days")
                     .map_err(|e| (false, e))?;
@@ -977,12 +744,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             block,
             debounce,
             in_flight,
-            date_row,
-            later_date_row,
-            until_error,
-            later_error,
-            current_until_target,
-            current_later_start_target,
+            until_picker,
+            later_picker,
             resolve_later_window,
         ) = (
             ctx.clone(),
@@ -995,12 +758,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             block.clone(),
             debounce,
             in_flight.clone(),
-            date_row.clone(),
-            later_date_row.clone(),
-            until_error.clone(),
-            later_error.clone(),
-            current_until_target.clone(),
-            current_later_start_target.clone(),
+            until_picker.clone(),
+            later_picker.clone(),
             resolve_later_window.clone(),
         );
         move |announce: bool| {
@@ -1015,8 +774,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 "Start blocking"
             });
             if active_mode == MODE_DURATION {
-                until_error.clear();
-                later_error.clear();
+                until_picker.clear_error();
+                later_picker.clear_error();
                 let m = total.get();
                 let duration = format_duration(m as f64 * 60.0);
                 big.set_label(&duration);
@@ -1034,16 +793,16 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                     });
                 }
             } else if active_mode == MODE_UNTIL {
-                later_error.clear();
-                let target = current_until_target();
-                date_row.set_subtitle(&target.format_date_label(now));
+                later_picker.clear_error();
+                let target = until_picker.target();
+                until_picker.sync_date_label(now);
                 let min_after = active_min_end(&current, now);
                 let resolved = target.resolve().and_then(|ts| {
                     target_to_minutes(ts, now, MAX_SESSION_MINUTES, min_after, "30 days")
                 });
                 match resolved {
                     Ok(m) => {
-                        until_error.clear();
+                        until_picker.clear_error();
                         let end = (now + m as f64 * 60.0).max(current.window_end.unwrap_or(0.0));
                         let until_text = format_time(end);
                         let dur_text = format!("for {}", format_duration(m as f64 * 60.0));
@@ -1062,9 +821,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                         }
                     }
                     Err(msg) => {
-                        if !until_error.is_showing(&msg) {
-                            until_error.set(&msg);
-                        }
+                        until_picker.set_error(&msg);
                         let preview = target
                             .resolve()
                             .ok()
@@ -1077,16 +834,15 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                     }
                 }
             } else {
-                let start_target = current_later_start_target();
-                later_date_row.set_subtitle(&start_target.format_date_label(now));
+                let start_target = later_picker.target();
+                later_picker.sync_date_label(now);
                 if later_end_mode.get() == LATER_END_UNTIL {
-                    let end_target = current_until_target();
-                    date_row.set_subtitle(&end_target.format_date_label(now));
+                    until_picker.sync_date_label(now);
                 }
                 match resolve_later_window(now) {
                     Ok((start_ts, end_ts)) => {
-                        later_error.clear();
-                        until_error.clear();
+                        later_picker.clear_error();
+                        until_picker.clear_error();
                         let start_text = format_time(start_ts);
                         let end_text = format_time(end_ts);
                         let dur_text = format_duration((end_ts - start_ts).max(0.0));
@@ -1108,15 +864,11 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                     }
                     Err((is_start_err, msg)) => {
                         if is_start_err {
-                            until_error.clear();
-                            if !later_error.is_showing(&msg) {
-                                later_error.set(&msg);
-                            }
+                            until_picker.clear_error();
+                            later_picker.set_error(&msg);
                         } else {
-                            later_error.clear();
-                            if !until_error.is_showing(&msg) {
-                                until_error.set(&msg);
-                            }
+                            later_picker.clear_error();
+                            until_picker.set_error(&msg);
                         }
                         let preview = start_target
                             .resolve()
@@ -1162,8 +914,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             later_end_mode,
             toggles_w,
             group,
-            until_box,
-            later_start_box,
+            until_picker,
+            later_picker,
             pomo_group,
             pomo_switch,
             rounds_row,
@@ -1172,8 +924,8 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             later_end_mode.clone(),
             toggles.widget.clone(),
             group.clone(),
-            until_box.clone(),
-            later_start_box.clone(),
+            until_picker.clone(),
+            later_picker.clone(),
             pomo_group.clone(),
             pomo_switch.clone(),
             rounds_row.clone(),
@@ -1185,45 +937,22 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 m == MODE_DURATION || (is_later && later_end_mode.get() == LATER_END_DURATION);
             let show_until =
                 m == MODE_UNTIL || (is_later && later_end_mode.get() == LATER_END_UNTIL);
-            later_start_box.set_visible(is_later);
+            later_picker.set_visible(is_later);
             toggles_w.set_visible(show_duration);
             group.set_visible(show_duration);
-            until_box.set_visible(show_until);
+            until_picker.set_visible(show_until);
             pomo_group.set_visible(!is_later);
             rounds_row.set_visible(pomo_switch.is_active() && m == MODE_DURATION);
         }
     };
     {
-        let (
-            ctx,
-            block,
-            mode,
-            total,
-            until_hour,
-            until_minute,
-            until_date,
-            date_pinned,
-            later_hour,
-            later_minute,
-            later_start_date,
-            later_date_pinned,
-            updating,
-            sync_mode_visibility,
-            refresh,
-        ) = (
+        let (ctx, block, mode, total, until_picker, later_picker, sync_mode_visibility, refresh) = (
             ctx.clone(),
             block.clone(),
             mode.clone(),
             total.clone(),
-            until_hour.clone(),
-            until_minute.clone(),
-            until_date.clone(),
-            date_pinned.clone(),
-            later_hour.clone(),
-            later_minute.clone(),
-            later_start_date.clone(),
-            later_date_pinned.clone(),
-            updating.clone(),
+            until_picker.clone(),
+            later_picker.clone(),
             sync_mode_visibility.clone(),
             refresh.clone(),
         );
@@ -1231,54 +960,24 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             mode.set(next_mode);
             sync_mode_visibility();
             let now = deepwork_core::now();
-            if next_mode == MODE_UNTIL && !date_pinned.get() {
+            if next_mode == MODE_UNTIL {
                 let current = ctx.store.block(&block.id).unwrap_or_else(|| block.clone());
-                let def = default_until_target(now, total.get(), active_min_end(&current, now));
-                updating.set(true);
-                until_hour.set_value(f64::from(def.hour));
-                until_minute.set_value(f64::from(def.minute));
-                until_date.set((def.year, def.month, def.day));
-                updating.set(false);
-            } else if next_mode == MODE_LATER && !later_date_pinned.get() {
-                let def_start = default_until_target(now, 60, None);
-                updating.set(true);
-                later_hour.set_value(f64::from(def_start.hour));
-                later_minute.set_value(f64::from(def_start.minute));
-                later_start_date.set((def_start.year, def_start.month, def_start.day));
-                if !date_pinned.get()
-                    && let Ok(start_ts) = def_start.resolve()
-                {
-                    let def_end = default_until_target(start_ts, total.get(), None);
-                    until_hour.set_value(f64::from(def_end.hour));
-                    until_minute.set_value(f64::from(def_end.minute));
-                    until_date.set((def_end.year, def_end.month, def_end.day));
-                }
-                updating.set(false);
+                until_picker.reset_if_unpinned(now, total.get(), active_min_end(&current, now));
+            } else if next_mode == MODE_LATER
+                && let Some(def_start) = later_picker.reset_if_unpinned(now, 60, None)
+                && let Ok(start_ts) = def_start.resolve()
+            {
+                until_picker.reset_if_unpinned(start_ts, total.get(), None);
             }
             refresh(true);
         });
     }
     {
-        let (
-            later_end_mode,
-            total,
-            until_hour,
-            until_minute,
-            until_date,
-            date_pinned,
-            updating,
-            current_later_start_target,
-            sync_mode_visibility,
-            refresh,
-        ) = (
+        let (later_end_mode, total, until_picker, later_picker, sync_mode_visibility, refresh) = (
             later_end_mode.clone(),
             total.clone(),
-            until_hour.clone(),
-            until_minute.clone(),
-            until_date.clone(),
-            date_pinned.clone(),
-            updating.clone(),
-            current_later_start_target.clone(),
+            until_picker.clone(),
+            later_picker.clone(),
             sync_mode_visibility,
             refresh.clone(),
         );
@@ -1286,15 +985,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             later_end_mode.set(next_end_mode);
             sync_mode_visibility();
             if next_end_mode == LATER_END_UNTIL
-                && !date_pinned.get()
-                && let Ok(start_ts) = current_later_start_target().resolve()
+                && let Ok(start_ts) = later_picker.target().resolve()
             {
-                let def_end = default_until_target(start_ts, total.get(), None);
-                updating.set(true);
-                until_hour.set_value(f64::from(def_end.hour));
-                until_minute.set_value(f64::from(def_end.minute));
-                until_date.set((def_end.year, def_end.month, def_end.day));
-                updating.set(false);
+                until_picker.reset_if_unpinned(start_ts, total.get(), None);
             }
             refresh(true);
         });
@@ -1365,111 +1058,15 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             }
         });
     }
-    for row in [&until_hour, &until_minute] {
-        let (until_hour, until_minute, until_date, date_pinned, updating, refresh) = (
-            until_hour.clone(),
-            until_minute.clone(),
-            until_date.clone(),
-            date_pinned.clone(),
-            updating.clone(),
-            refresh.clone(),
-        );
-        row.connect_value_notify(move |_| {
-            if !updating.get() {
-                if !date_pinned.get()
-                    && let Ok((next, _)) = next_local_occurrence(
-                        deepwork_core::now(),
-                        until_hour.value() as u8,
-                        until_minute.value() as u8,
-                    )
-                {
-                    until_date.set((next.year, next.month, next.day));
-                }
-                refresh(true);
-            }
-        });
-    }
     {
-        let (cal, until_date, cal_syncing) = (cal.clone(), until_date.clone(), cal_syncing.clone());
-        pop.connect_show(move |_| {
-            cal_syncing.set(true);
-            select_calendar_date(&cal, until_date.get());
-            cal_syncing.set(false);
-            cal.grab_focus();
-        });
-    }
-    {
-        let (until_date, date_pinned, cal_syncing, pop, refresh) = (
-            until_date.clone(),
-            date_pinned.clone(),
-            cal_syncing.clone(),
-            pop.clone(),
-            refresh.clone(),
-        );
-        cal.connect_day_selected(move |cal| {
-            if cal_syncing.get() {
-                return;
-            }
-            let d = cal.date();
-            until_date.set((d.year() as i16, d.month() as i8, d.day_of_month() as i8));
-            date_pinned.set(true);
-            pop.popdown();
+        let refresh = refresh.clone();
+        until_picker.connect_changed(move || {
             refresh(true);
         });
     }
-    for row in [&later_hour, &later_minute] {
-        let (later_hour, later_minute, later_start_date, later_date_pinned, updating, refresh) = (
-            later_hour.clone(),
-            later_minute.clone(),
-            later_start_date.clone(),
-            later_date_pinned.clone(),
-            updating.clone(),
-            refresh.clone(),
-        );
-        row.connect_value_notify(move |_| {
-            if !updating.get() {
-                if !later_date_pinned.get()
-                    && let Ok((next, _)) = next_local_occurrence(
-                        deepwork_core::now(),
-                        later_hour.value() as u8,
-                        later_minute.value() as u8,
-                    )
-                {
-                    later_start_date.set((next.year, next.month, next.day));
-                }
-                refresh(true);
-            }
-        });
-    }
     {
-        let (later_cal, later_start_date, later_cal_syncing) = (
-            later_cal.clone(),
-            later_start_date.clone(),
-            later_cal_syncing.clone(),
-        );
-        later_pop.connect_show(move |_| {
-            later_cal_syncing.set(true);
-            select_calendar_date(&later_cal, later_start_date.get());
-            later_cal_syncing.set(false);
-            later_cal.grab_focus();
-        });
-    }
-    {
-        let (later_start_date, later_date_pinned, later_cal_syncing, later_pop, refresh) = (
-            later_start_date.clone(),
-            later_date_pinned.clone(),
-            later_cal_syncing.clone(),
-            later_pop.clone(),
-            refresh.clone(),
-        );
-        later_cal.connect_day_selected(move |cal| {
-            if later_cal_syncing.get() {
-                return;
-            }
-            let d = cal.date();
-            later_start_date.set((d.year() as i16, d.month() as i8, d.day_of_month() as i8));
-            later_date_pinned.set(true);
-            later_pop.popdown();
+        let refresh = refresh.clone();
+        later_picker.connect_changed(move || {
             refresh(true);
         });
     }
@@ -1485,10 +1082,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             total,
             in_flight,
             block_snapshot,
-            current_until_target,
+            until_picker,
+            later_picker,
             resolve_later_window,
-            until_error,
-            later_error,
             pomo_switch,
             refresh,
         ) = (
@@ -1500,10 +1096,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
             total.clone(),
             in_flight.clone(),
             block.clone(),
-            current_until_target.clone(),
+            until_picker.clone(),
+            later_picker.clone(),
             resolve_later_window,
-            until_error.clone(),
-            later_error.clone(),
             pomo_switch.clone(),
             refresh.clone(),
         );
@@ -1522,11 +1117,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                     Ok(window) => window,
                     Err((is_start_err, msg)) => {
                         if is_start_err {
-                            if !later_error.is_showing(&msg) {
-                                later_error.set(&msg);
-                            }
-                        } else if !until_error.is_showing(&msg) {
-                            until_error.set(&msg);
+                            later_picker.set_error(&msg);
+                        } else {
+                            until_picker.set_error(&msg);
                         }
                         refresh(false);
                         focus_guard.restore();
@@ -1607,16 +1200,14 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
                 )
             } else {
                 let now = deepwork_core::now();
-                let target = current_until_target();
+                let target = until_picker.target();
                 let min_after = active_min_end(&current, now);
                 match target.resolve().and_then(|ts| {
                     target_to_minutes(ts, now, MAX_SESSION_MINUTES, min_after, "30 days")
                 }) {
                     Ok(m) => (m, None),
                     Err(msg) => {
-                        if !until_error.is_showing(&msg) {
-                            until_error.set(&msg);
-                        }
+                        until_picker.set_error(&msg);
                         refresh(false);
                         focus_guard.restore();
                         return;
@@ -1686,10 +1277,10 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     }
     bind_spin_activate(&hours, &go);
     bind_spin_activate(&minutes, &go);
-    bind_spin_activate(&until_hour, &go);
-    bind_spin_activate(&until_minute, &go);
-    bind_spin_activate(&later_hour, &go);
-    bind_spin_activate(&later_minute, &go);
+    bind_spin_activate(until_picker.hour_row(), &go);
+    bind_spin_activate(until_picker.minute_row(), &go);
+    bind_spin_activate(later_picker.hour_row(), &go);
+    bind_spin_activate(later_picker.minute_row(), &go);
     dialog.set_default_widget(Some(&go));
     present_dialog_with_focus(&dialog, &ctx.window, Some(&hours));
 }
@@ -2045,9 +1636,7 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
                     Ok(pair) => pair,
                     Err(msg) => {
                         if let Some(msg) = msg {
-                            if !timer.until_error.is_showing(&msg) {
-                                timer.until_error.set(&msg);
-                            }
+                            timer.until.set_error(&msg);
                             refresh(false);
                             focus_guard.restore();
                         }
