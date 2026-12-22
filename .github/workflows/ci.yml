@@ -20,7 +20,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python
+        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python python-yaml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -29,7 +29,9 @@ jobs:
       - name: Lint workflows
         run: actionlint .github/workflows/*.yml
       - name: Check Python scripts
-        run: python3 -m py_compile .github/scripts/third_party_notices.py
+        run: python3 -m py_compile .github/scripts/*.py
+      - name: Validate branch ruleset
+        run: python3 .github/scripts/validate_branch_ruleset.py
       - name: Install Rust
         # The version in rust-toolchain.toml.
         run: rustup toolchain install

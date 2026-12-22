@@ -215,10 +215,39 @@ EOF
         rm -rf "$tmp_py"
         trap - EXIT HUP INT TERM
         if [ "$py_bad" -ne 0 ]; then
-            echo "pre-commit: Python syntax check failed. Fix the errors and rerun 'python3 -m py_compile .github/scripts/third_party_notices.py'." >&2
+            echo "pre-commit: Python syntax check failed. Fix the errors and rerun 'python3 -m py_compile .github/scripts/*.py'." >&2
             exit 1
         fi
     else
         echo "pre-commit: warning: 'python3' not installed; skipping Python syntax check for staged .github/scripts/*.py files." >&2
+    fi
+fi
+
+# 9. Branch ruleset validation when main.json, ci.yml, or validate_branch_ruleset.py is staged
+staged_ruleset=$(git diff --cached --name-only --diff-filter=ACMR -- .github/rulesets/main.json .github/workflows/ci.yml .github/scripts/validate_branch_ruleset.py)
+if [ -n "$staged_ruleset" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "pre-commit: warning: 'python3' not installed; skipping branch ruleset validation against .github/workflows/ci.yml." >&2
+    elif ! python3 -c 'import yaml' >/dev/null 2>&1; then
+        echo "pre-commit: warning: 'PyYAML' (python-yaml) not installed; skipping branch ruleset validation against .github/workflows/ci.yml." >&2
+    else
+        tmp_ruleset=$(mktemp -d)
+        trap 'rm -rf "$tmp_ruleset"' EXIT HUP INT TERM
+        mkdir -p "$tmp_ruleset/.github/rulesets" "$tmp_ruleset/.github/workflows" "$tmp_ruleset/.github/scripts"
+        git show ":.github/rulesets/main.json" > "$tmp_ruleset/.github/rulesets/main.json"
+        git show ":.github/workflows/ci.yml" > "$tmp_ruleset/.github/workflows/ci.yml"
+        git show ":.github/scripts/validate_branch_ruleset.py" > "$tmp_ruleset/.github/scripts/validate_branch_ruleset.py"
+        ruleset_bad=0
+        if ! python3 "$tmp_ruleset/.github/scripts/validate_branch_ruleset.py" \
+            --workflow "$tmp_ruleset/.github/workflows/ci.yml" \
+            --ruleset "$tmp_ruleset/.github/rulesets/main.json"; then
+            ruleset_bad=1
+        fi
+        rm -rf "$tmp_ruleset"
+        trap - EXIT HUP INT TERM
+        if [ "$ruleset_bad" -ne 0 ]; then
+            echo "pre-commit: branch ruleset validation failed. Fix the mismatch and rerun 'python3 .github/scripts/validate_branch_ruleset.py'." >&2
+            exit 1
+        fi
     fi
 fi

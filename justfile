@@ -96,8 +96,12 @@ check-py:
     trap 'rm -rf "$tmp_cache"' EXIT HUP INT TERM
     PYTHONPYCACHEPREFIX="$tmp_cache" python3 -m py_compile .github/scripts/*.py
 
-# Run all shell, workflow, and Python script lints (ci.yml: check)
-lint-scripts: shellcheck actionlint check-py
+# Validate .github/rulesets/main.json against .github/workflows/ci.yml (ci.yml: check -> Validate branch ruleset)
+check-ruleset:
+    python3 .github/scripts/validate_branch_ruleset.py
+
+# Run all shell, workflow, Python, and branch ruleset lints (ci.yml: check)
+lint-scripts: shellcheck actionlint check-py check-ruleset
 
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
 check-portable: fmt clippy-portable test-portable check-ps1 test-ps1

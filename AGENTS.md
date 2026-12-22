@@ -28,7 +28,7 @@ On every commit, `.githooks/pre-commit` runs:
 1. `cargo fmt --all --check`
 2. Strict Clippy (`-D warnings`): full workspace when `pkg-config --exists 'gtk4 >= 4.14' 'libadwaita-1 >= 1.7'` succeeds, or portable crates (`deepwork-core`, `deepwork-daemon`) with a warning when GTK4/libadwaita dev libraries are absent.
 3. ASCII-only check on staged `.github/scripts/*.ps1` files (plus PowerShell AST parsing, and `.github/scripts/test-windows-e2e-defender.ps1` when `.github/scripts/windows-e2e.ps1` or `.github/scripts/test-windows-e2e-defender.ps1` is staged, when `pwsh` is installed).
-4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, and `python3 -m py_compile` for `.github/scripts/*.py`), printing a clear warning if a tool is absent.
+4. Optional validators when relevant files are staged (`desktop-file-validate` for `data/*.desktop`, `appstreamcli` for `data/*.metainfo.xml`, `cargo-deny` for `Cargo.toml`/`Cargo.lock`/`deny.toml`, `shellcheck` for `.githooks/pre-commit`, `install.sh`, `uninstall.sh`, `.github/scripts/*.sh`, `packaging/arch/*.sh`, and `packaging/linux/*.sh`, `actionlint` for `.github/workflows/*.yml`, `python3 -m py_compile` for `.github/scripts/*.py`, and `python3 .github/scripts/validate_branch_ruleset.py` requiring `python3` + `PyYAML`/`python-yaml` when `.github/rulesets/main.json`, `.github/workflows/ci.yml`, or `.github/scripts/validate_branch_ruleset.py` is staged), printing a clear warning if a tool or dependency is absent.
 
 ## Local CI Checks (Raw Commands)
 
@@ -112,14 +112,15 @@ desktop-file-validate data/*.desktop
 appstreamcli validate --no-net data/*.metainfo.xml
 ```
 
-### Shell, Workflow, and Python Lints
+### Shell, Workflow, Python, and Branch Ruleset Lints
 
-Run the script and workflow checks enforced by the `check` job in `.github/workflows/ci.yml` (installing `shellcheck` alongside `actionlint` also lints inline `run:` blocks inside `.github/workflows/*.yml`):
+Run the script, workflow, and branch ruleset checks enforced by the `check` job in `.github/workflows/ci.yml` (installing `shellcheck` alongside `actionlint` also lints inline `run:` blocks inside `.github/workflows/*.yml`; `validate_branch_ruleset.py` requires `python3` and `PyYAML` / `python-yaml`):
 
 ```sh
 shellcheck .githooks/pre-commit install.sh uninstall.sh .github/scripts/*.sh packaging/arch/*.sh packaging/linux/*.sh
 actionlint .github/workflows/*.yml
-python3 -m py_compile .github/scripts/third_party_notices.py
+python3 -m py_compile .github/scripts/*.py
+python3 .github/scripts/validate_branch_ruleset.py
 ```
 
 ## Optional `justfile` Wrapper
@@ -136,7 +137,8 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
 - `just actionlint` — `actionlint` across `.github/workflows/*.yml`
 - `just check-py` — `python3 -m py_compile` across `.github/scripts/*.py` (using a temporary `PYTHONPYCACHEPREFIX`)
-- `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`
+- `just check-ruleset` — validate `.github/rulesets/main.json` against `.github/workflows/ci.yml` (requires `python3` and `PyYAML` / `python-yaml`)
+- `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`, `check-ruleset`
 - `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`, `test-ps1`
 - `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `test-ps1`, `check-linux-meta`, `lint-scripts`)
 
@@ -171,8 +173,8 @@ rpmlint dist/*.rpm
 - Keep full release optimization settings in `.github/workflows/release.yml` (do not copy CI's `CARGO_PROFILE_RELEASE_LTO: "off"` / `CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"` overrides).
 - Keep workflow-level `permissions: { contents: read }` and scope write permissions only to the specific job that requires them.
 - Set `persist-credentials: false` on `actions/checkout` steps unless a job explicitly pushes to Git.
-- Enforce an up-to-date branch merge policy on `main` via the GitHub branch ruleset in `.github/rulesets/main.json` (`strict_required_status_checks_policy: true`) and repository setting `allow_update_branch: true` (applied with `.github/scripts/configure-branch-ruleset.sh`). Pull requests must include the latest `main` commit and pass all required CI checks before merging; stale branches can be updated from the GitHub pull request page.
-- Required status checks on `main` must match the exact GitHub Actions check run names reported by `.github/workflows/ci.yml`: `check`, `dependencies`, `portable (windows-latest)`, `windows-app (x64, windows-latest, UCRT64)`, `windows-app (arm64, windows-11-arm, CLANGARM64)`, `linux-packages`, `linux-package-test (debian:trixie, *.deb)`, `linux-package-test (fedora:42, *.rpm)`, `linux-package-test (archlinux:latest, *.pkg.tar.zst)`, and `linux-newest`. If a job or matrix entry in `.github/workflows/ci.yml` is renamed, update `.github/rulesets/main.json` and re-run `.github/scripts/configure-branch-ruleset.sh` in tandem so pull requests never hang waiting for missing statuses.
+- Enforce an up-to-date branch merge policy on `main` via the GitHub branch ruleset in `.github/rulesets/main.json` (`strict_required_status_checks_policy: true`) and repository setting `allow_update_branch: true` (applied with `.github/scripts/configure-branch-ruleset.sh`, which runs `python3 .github/scripts/validate_branch_ruleset.py` before `--dry-run` output or GitHub API calls). Pull requests must include the latest `main` commit and pass all required CI checks before merging; stale branches can be updated from the GitHub pull request page.
+- Required status checks on `main` must match the exact GitHub Actions check run names reported by `.github/workflows/ci.yml`: `check`, `dependencies`, `portable (windows-latest)`, `windows-app (x64, windows-latest, UCRT64)`, `windows-app (arm64, windows-11-arm, CLANGARM64)`, `linux-packages`, `linux-package-test (debian:trixie, *.deb)`, `linux-package-test (fedora:42, *.rpm)`, `linux-package-test (archlinux:latest, *.pkg.tar.zst)`, and `linux-newest`. Parity is enforced automatically by `python3 .github/scripts/validate_branch_ruleset.py` (in the CI `check` job, `just check-ruleset`, `.githooks/pre-commit`, and `.github/scripts/configure-branch-ruleset.sh`). If a job or matrix entry in `.github/workflows/ci.yml` is renamed, update `.github/rulesets/main.json` and re-run `.github/scripts/configure-branch-ruleset.sh` in tandem so pull requests never hang waiting for missing statuses.
 
 ## Windows End-to-End Tests
 
