@@ -9,7 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ use crate::platform::{WindowClose, WindowGuard};
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
 /// Cache discovered `/proc` X11 targets briefly to avoid scanning `/proc` every tick.
 const TARGET_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Maximum size of an `.Xauthority` file we are willing to read (64 KiB).
+const MAX_XAUTH_BYTES: u64 = 64 * 1024;
 
 const OPCODE_INTERN_ATOM: u8 = 16;
 const OPCODE_GET_PROPERTY: u8 = 20;
@@ -36,11 +39,12 @@ const CLIENT_MESSAGE_EVENT: u8 = 33;
 /// `_NET_CLOSE_WINDOW` client messages sent to the root window.
 const EWMH_ROOT_EVENT_MASK: u32 = 0x0018_0000;
 
-/// An active X11 display target and optional `XAUTHORITY` file path.
+/// An active X11 display target, optional `XAUTHORITY` file path, and owning process UID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct X11Target {
     pub display: String,
     pub xauthority: Option<PathBuf>,
+    pub uid: Option<u32>,
 }
 
 /// Linux X11 window-title enforcer and foreground-window inspector.
@@ -132,8 +136,9 @@ impl WindowGuard for X11WindowGuard {
             let auth = target
                 .xauthority
                 .as_deref()
-                .and_then(|p| read_xauthority_cookie(p, &target.display));
-            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref()) else {
+                .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
+            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref(), target.uid)
+            else {
                 continue;
             };
             if let Ok(mut matches) =
@@ -163,8 +168,9 @@ impl WindowGuard for X11WindowGuard {
             let auth = target
                 .xauthority
                 .as_deref()
-                .and_then(|p| read_xauthority_cookie(p, &target.display));
-            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref()) else {
+                .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
+            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref(), target.uid)
+            else {
                 continue;
             };
             if let Ok(active_pid) = conn.active_window_pid() {
@@ -199,6 +205,7 @@ pub(super) fn classify_env_session(
         return Some(Some(X11Target {
             display: d.to_string(),
             xauthority: xauthority.filter(|p| !p.as_os_str().is_empty()),
+            uid: None,
         }));
     }
     if session_type.is_some_and(|v| !v.trim().is_empty()) {
@@ -239,18 +246,18 @@ pub(super) fn parse_environ_x11_target(environ: &[u8]) -> Option<X11Target> {
         .or_else(|| {
             home.filter(|h| !h.trim().is_empty())
                 .map(|h| Path::new(h).join(".Xauthority"))
-                .filter(|p| p.is_file())
+                .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
         });
     classify_env_session(display, wayland, session_type, xauth).flatten()
 }
 
 /// Scan `/proc` for active native X11 user sessions.
-fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X11Target> {
+pub(super) fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X11Target> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
-    let mut by_display: HashMap<String, Option<PathBuf>> = HashMap::new();
-    let mut wayland_displays: HashSet<String> = HashSet::new();
+    let mut by_uid_display: HashMap<(u32, String), Option<PathBuf>> = HashMap::new();
+    let mut wayland_displays: HashSet<(u32, String)> = HashSet::new();
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -264,32 +271,35 @@ fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X11Target> {
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if !is_user_account(meta.uid(), uid_min) {
+        let uid = meta.uid();
+        if !is_user_account(uid, uid_min) {
             continue;
         }
         let Ok(environ) = fs::read(path.join("environ")) else {
             continue;
         };
-        // Track any DISPLAY that also appears alongside WAYLAND_DISPLAY so an
-        // XWayland display is never misclassified as native X11.
+        // Track any DISPLAY that also appears alongside WAYLAND_DISPLAY for
+        // the same UID so an XWayland display is never misclassified as native
+        // X11, while preventing one user from suppressing another user's display.
         if let Some(wl_disp) = xwayland_display(&environ) {
-            wayland_displays.insert(wl_disp);
+            wayland_displays.insert((uid, wl_disp));
             continue;
         }
         if let Some(target) = parse_environ_x11_target(&environ) {
-            let slot = by_display.entry(target.display).or_insert(None);
+            let slot = by_uid_display.entry((uid, target.display)).or_insert(None);
             if slot.is_none() && target.xauthority.is_some() {
                 *slot = target.xauthority;
             }
         }
     }
 
-    by_display
+    by_uid_display
         .into_iter()
-        .filter(|(disp, _)| !wayland_displays.contains(disp))
-        .map(|(display, xauthority)| X11Target {
+        .filter(|(key, _)| !wayland_displays.contains(key))
+        .map(|((uid, display), xauthority)| X11Target {
             display,
             xauthority,
+            uid: Some(uid),
         })
         .collect()
 }
@@ -340,10 +350,56 @@ pub(super) struct X11Auth {
     pub data: Vec<u8>,
 }
 
+/// Check that `path`'s parent directory is root-owned and not world-writable
+/// (e.g. display-manager directories under `/run/` or `/var/run/`).
+fn is_root_owned_safe_dir(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(link_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() && link_meta.uid() != 0 {
+        return false;
+    }
+    let Ok(dir_meta) = fs::metadata(parent) else {
+        return false;
+    };
+    dir_meta.is_dir() && dir_meta.uid() == 0 && (dir_meta.mode() & 0o002) == 0
+}
+
 /// Read the `MIT-MAGIC-COOKIE-1` entry for `display` from an `.Xauthority` file.
-pub(super) fn read_xauthority_cookie(path: &Path, display: &str) -> Option<X11Auth> {
-    let data = fs::read(path).ok()?;
+///
+/// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, validates via `fstat` that
+/// the descriptor is a small regular file owned by `expected_uid` (or root
+/// inside a root-owned non-world-writable directory), and performs a bounded
+/// read to prevent blocking on FIFOs or exhausting memory on special files.
+pub(super) fn read_xauthority_cookie(
+    path: &Path,
+    display: &str,
+    expected_uid: Option<u32>,
+) -> Option<X11Auth> {
     let target_num = display_number(display)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_XAUTH_BYTES {
+        return None;
+    }
+    if let Some(uid) = expected_uid {
+        let file_uid = meta.uid();
+        if file_uid != uid && !(file_uid == 0 && is_root_owned_safe_dir(path)) {
+            return None;
+        }
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_XAUTH_BYTES + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MAX_XAUTH_BYTES {
+        return None;
+    }
     parse_xauthority_cookie(&data, target_num)
 }
 
@@ -361,7 +417,6 @@ pub(super) fn parse_xauthority_cookie(data: &[u8], target_display_num: &str) -> 
     }
 
     let mut pos = 0usize;
-    let mut fallback: Option<X11Auth> = None;
     while pos < data.len() {
         let _family = read_u16_be(data, &mut pos)?;
         let _addr = read_counted(data, &mut pos)?;
@@ -371,18 +426,40 @@ pub(super) fn parse_xauthority_cookie(data: &[u8], target_display_num: &str) -> 
         if name != b"MIT-MAGIC-COOKIE-1" {
             continue;
         }
-        let auth = X11Auth {
-            name: name.to_vec(),
-            data: cookie.to_vec(),
-        };
         if number == target_display_num.as_bytes() {
-            return Some(auth);
-        }
-        if number.is_empty() && fallback.is_none() {
-            fallback = Some(auth);
+            return Some(X11Auth {
+                name: name.to_vec(),
+                data: cookie.to_vec(),
+            });
         }
     }
-    fallback
+    None
+}
+
+fn current_euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn socket_peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred.uid)
 }
 
 /// Minimal synchronous X11 wire-protocol client over a Unix domain socket.
@@ -392,10 +469,23 @@ pub(super) struct X11Connection {
 }
 
 impl X11Connection {
-    pub(super) fn connect(socket_path: &Path, auth: Option<&X11Auth>) -> io::Result<Self> {
+    pub(super) fn connect(
+        socket_path: &Path,
+        auth: Option<&X11Auth>,
+        expected_uid: Option<u32>,
+    ) -> io::Result<Self> {
         let mut stream = UnixStream::connect(socket_path)?;
         stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
         stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+
+        let peer_uid = socket_peer_uid(&stream)?;
+        let allowed_uid = expected_uid.unwrap_or_else(current_euid);
+        if peer_uid != 0 && peer_uid != allowed_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "X11 socket peer UID mismatch",
+            ));
+        }
 
         let (auth_name, auth_data) = match auth {
             Some(a) => (a.name.as_slice(), a.data.as_slice()),

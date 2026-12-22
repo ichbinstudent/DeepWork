@@ -1,6 +1,7 @@
 //! Shared window context, navigation callback state, and block-editor lifecycle tracking.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -63,6 +64,26 @@ struct EditorState {
     active: RefCell<Option<ActiveEditor>>,
 }
 
+/// Tracks custom list IDs with an in-flight URL refresh.
+#[derive(Default)]
+pub(crate) struct CustomListRefreshGuard {
+    active: RefCell<HashSet<String>>,
+}
+
+impl CustomListRefreshGuard {
+    pub(crate) fn begin(&self, id: &str) -> bool {
+        self.active.borrow_mut().insert(id.to_string())
+    }
+
+    pub(crate) fn finish(&self, id: &str) -> bool {
+        self.active.borrow_mut().remove(id)
+    }
+
+    pub(crate) fn is_refreshing(&self, id: &str) -> bool {
+        self.active.borrow().contains(id)
+    }
+}
+
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
@@ -77,6 +98,7 @@ pub struct Ctx {
     nav: NavState,
     editor: EditorState,
     announcer: RefCell<Announcer>,
+    refreshing_custom_lists: CustomListRefreshGuard,
 }
 
 impl Ctx {
@@ -98,6 +120,7 @@ impl Ctx {
             nav: NavState::new(initial_page),
             editor: EditorState::default(),
             announcer: RefCell::new(Announcer::new()),
+            refreshing_custom_lists: CustomListRefreshGuard::default(),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -129,10 +152,21 @@ impl Ctx {
         *self.nav.current_page.borrow_mut() = page.to_string();
     }
 
-    pub fn toast(&self, msg: &str) {
+    fn show_toast(&self, msg: &str, priority: gtk::AccessibleAnnouncementPriority) {
         let t = adw::Toast::new(msg);
         t.set_timeout(4);
         self.toasts.add_toast(t);
+        self.announce(msg, priority);
+    }
+
+    pub fn toast(&self, msg: &str) {
+        self.show_toast(msg, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
+    /// Show an error toast and announce it at high priority to assistive
+    /// technologies without moving keyboard focus.
+    pub fn toast_error(&self, msg: &str) {
+        self.show_toast(msg, gtk::AccessibleAnnouncementPriority::High);
     }
 
     /// Announce a status message immediately to assistive technologies without
@@ -209,7 +243,7 @@ impl Ctx {
         self.store.run_and_refresh(op, move |r| match r {
             Ok(v) => on_done(Some(v)),
             Err(e) => {
-                ctx.toast(&crate::util::log_and_format_client_error(&e));
+                ctx.toast_error(&crate::util::log_and_format_client_error(&e));
                 on_done(None);
             }
         });
@@ -346,5 +380,20 @@ impl Ctx {
         } else {
             on_discard();
         }
+    }
+
+    /// Mark custom list `id` as refreshing; returns `false` if already in flight.
+    pub fn begin_custom_list_refresh(&self, id: &str) -> bool {
+        self.refreshing_custom_lists.begin(id)
+    }
+
+    /// Clear the in-flight refresh mark for custom list `id`.
+    pub fn finish_custom_list_refresh(&self, id: &str) {
+        self.refreshing_custom_lists.finish(id);
+    }
+
+    /// Returns `true` while custom list `id` has an in-flight URL refresh.
+    pub fn is_custom_list_refreshing(&self, id: &str) -> bool {
+        self.refreshing_custom_lists.is_refreshing(id)
     }
 }

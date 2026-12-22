@@ -34,7 +34,7 @@ pub(crate) use exit_cooldown::{
     exit_cooldown_status_box, format_grace_remaining,
 };
 pub use limits::blocking_limits;
-pub use lists::{choose_lists, edit_custom_list, refresh_custom_list};
+pub use lists::{choose_lists, custom_list_refresh_button, edit_custom_list, refresh_custom_list};
 pub use schedule_pause::{pause_schedule, resume_schedule, skip_next_schedule};
 #[cfg(test)]
 pub(crate) use undo_grace::{UNDO_GRACE_ANNOUNCE_KEY, UndoGracePhase, describe_undo_grace};

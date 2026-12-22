@@ -93,7 +93,7 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
                             b
                         }
                         Err(e) => {
-                            ctx2.toast(&format!("Couldn't format backup JSON: {e}"));
+                            ctx2.toast_error(&format!("Couldn't format backup JSON: {e}"));
                             return;
                         }
                     };
@@ -104,7 +104,7 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
                         gio::FileCreateFlags::REPLACE_DESTINATION,
                         gio::Cancellable::NONE,
                     ) {
-                        ctx2.toast(&format!("Couldn't save backup: {e}"));
+                        ctx2.toast_error(&format!("Couldn't save backup: {e}"));
                         return;
                     }
                     let name = file
@@ -145,14 +145,14 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
             let bytes = match file.load_contents(gio::Cancellable::NONE) {
                 Ok((bytes, _)) => bytes,
                 Err(e) => {
-                    ctx.toast(&format!("Couldn't read backup file: {e}"));
+                    ctx.toast_error(&format!("Couldn't read backup file: {e}"));
                     return;
                 }
             };
             let loaded = match decode_import_bytes(&bytes) {
                 Ok(loaded) => loaded,
                 Err(err) => {
-                    ctx.toast(&format_decode_error(&err));
+                    ctx.toast_error(&format_decode_error(&err));
                     return;
                 }
             };

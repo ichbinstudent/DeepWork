@@ -101,6 +101,14 @@ fn add_time_button(ctx: &Rc<Ctx>, b: &BlockStatus) -> gtk::Button {
     more
 }
 
+pub(crate) fn unlock_accessible_label(state: UnlockActionState, block_name: &str) -> String {
+    match state {
+        UnlockActionState::CooldownClaim => format!("Confirm unlock for {block_name}"),
+        UnlockActionState::CooldownPending => format!("Unlock {block_name} (cooldown pending)"),
+        UnlockActionState::Ready => format!("Unlock {block_name}"),
+    }
+}
+
 fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Button {
     let unlock_icon_button = |tooltip: &str, label: &str| {
         let btn = icon_button_labeled("changes-prevent-symbolic", tooltip, label);
@@ -125,11 +133,11 @@ fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Butto
         stop
     };
     match stop_action(b, now) {
-        StopAction::Unlock(UnlockActionState::CooldownClaim) => {
+        StopAction::Unlock(state @ UnlockActionState::CooldownClaim) => {
             let btn = text_button_labeled(
                 "Confirm Unlock",
                 &["flat", "error"],
-                &format!("Confirm unlock for {}", b.config.name),
+                &unlock_accessible_label(state, &b.config.name),
             );
             set_control_name(&btn, "unlock");
             let (ctx, id) = (ctx.clone(), b.id.clone());
@@ -140,11 +148,12 @@ fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Butto
             });
             btn
         }
-        StopAction::Unlock(UnlockActionState::CooldownPending) => {
-            unlock_icon_button("Cooldown pending", &format!("Unlock {}", b.config.name))
-        }
-        StopAction::Unlock(UnlockActionState::Ready) => {
-            unlock_icon_button("Unlock", &format!("Unlock {}", b.config.name))
+        StopAction::Unlock(state @ UnlockActionState::CooldownPending) => unlock_icon_button(
+            "Cooldown pending",
+            &unlock_accessible_label(state, &b.config.name),
+        ),
+        StopAction::Unlock(state @ UnlockActionState::Ready) => {
+            unlock_icon_button("Unlock", &unlock_accessible_label(state, &b.config.name))
         }
         StopAction::LockedUntilEnd { .. } => {
             unlock_icon_button("Locked", &format!("{} is locked", b.config.name))

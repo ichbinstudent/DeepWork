@@ -88,6 +88,37 @@ pub(crate) fn at_context_supports_announce(type_name: &str) -> bool {
     matches!(type_name, "GtkAtSpiContext" | "GtkMacOSATContext")
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedAnnouncement {
+    pub(crate) widget: gtk::Widget,
+    pub(crate) message: String,
+    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECORDED_ANNOUNCEMENTS: std::cell::RefCell<Option<Vec<RecordedAnnouncement>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn capture_announcements<F: FnOnce()>(f: F) -> Vec<RecordedAnnouncement> {
+    struct Reset(Option<Vec<RecordedAnnouncement>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RECORDED_ANNOUNCEMENTS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let prev = RECORDED_ANNOUNCEMENTS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let _reset = Reset(prev);
+    f();
+    RECORDED_ANNOUNCEMENTS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+}
+
 /// Safely emit a screen reader announcement on `widget` when the window is
 /// mapped and the active GTK accessibility backend implements `announce`.
 pub fn announce_widget(
@@ -101,6 +132,16 @@ pub fn announce_widget(
     if message.trim().is_empty() || !widget.is_mapped() {
         return;
     }
+    #[cfg(test)]
+    RECORDED_ANNOUNCEMENTS.with(|slot| {
+        if let Some(entries) = slot.borrow_mut().as_mut() {
+            entries.push(RecordedAnnouncement {
+                widget: widget.clone(),
+                message: message.to_string(),
+                priority,
+            });
+        }
+    });
     let at = widget.at_context();
     if at_context_supports_announce(at.type_().name()) {
         widget.announce(message, priority);
