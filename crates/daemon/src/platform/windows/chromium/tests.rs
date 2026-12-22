@@ -390,3 +390,271 @@ fn registry_policies_fast_path_reconciles_stale_allowlist_in_block_only_mode() {
     unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
     let _ = fs::remove_dir_all(dir);
 }
+
+fn four_browser_keys(root: &str) -> Vec<String> {
+    vec![
+        format!(r"{root}\Google\Chrome"),
+        format!(r"{root}\Microsoft\Edge"),
+        format!(r"{root}\BraveSoftware\Brave"),
+        format!(r"{root}\Chromium"),
+    ]
+}
+
+fn settle_stamps() {
+    std::thread::sleep(STAMP_SETTLE_WINDOW + Duration::from_millis(25));
+}
+
+#[test]
+fn registry_policies_fast_path_skips_rebuilds_and_list_reads_and_heals_tampering() {
+    let root = format!(r"Software\DeepWorkStampFastPath{}", std::process::id());
+    let dir = std::env::temp_dir().join(format!("deepwork-reg-stamp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let hkcu = Hive::User.hkey();
+    let keys = four_browser_keys(&root);
+    let s = RegistryPolicies::new(
+        Hive::User,
+        keys.clone(),
+        dir.join("chromium-registry.orig.json"),
+    );
+
+    let mut denied: Vec<String> = (0..CHROMIUM_MAX_ENTRIES)
+        .map(|i| format!("b{i:04}.example.com"))
+        .collect();
+    let mut allowed: Vec<String> = (0..=CHROMIUM_MAX_ENTRIES)
+        .map(|i| format!("a{i:04}.example.com"))
+        .collect();
+
+    // Initial write populates all four browser keys.
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+
+    // Sub-settle-window tamper with identical length must still be caught immediately.
+    {
+        let sub = Key::open(hkcu, &format!(r"{}\URLAllowlist", keys[0]), true).unwrap();
+        sub.set_sz("1", "z9999.example.com").unwrap();
+    }
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &keys[0], false).unwrap();
+        assert_eq!(key.read_list("URLAllowlist").unwrap()[0], allowed[0]);
+    }
+
+    // After the settle window, unchanged ticks skip policy rebuilds and list reads.
+    settle_stamps();
+    reset_write_stats();
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
+    let fast_stats = take_write_stats();
+    assert_eq!(fast_stats.policy_rebuilds, 0);
+    assert_eq!(fast_stats.merge_calls, 0);
+    assert_eq!(fast_stats.read_list_calls, 0);
+    assert_eq!(fast_stats.query_value_calls, 0);
+    assert_eq!(fast_stats.query_info_calls, 12);
+
+    // Changes beyond CHROMIUM_MAX_ENTRIES do not invalidate the cached capped inputs.
+    denied[CHROMIUM_MAX_ENTRIES - 1] = "ignored-denied.example.com".to_string();
+    allowed[CHROMIUM_MAX_ENTRIES] = "ignored-allowed.example.com".to_string();
+    reset_write_stats();
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
+    let capped_stats = take_write_stats();
+    assert_eq!(capped_stats.policy_rebuilds, 0);
+    assert_eq!(capped_stats.merge_calls, 0);
+    assert_eq!(capped_stats.read_list_calls, 0);
+    assert_eq!(capped_stats.query_value_calls, 0);
+    assert_eq!(capped_stats.query_info_calls, 12);
+
+    // Tamper 1 (post-settle): modify DnsOverHttpsMode on Chrome -> healed.
+    {
+        let key = Key::open(hkcu, &keys[0], true).unwrap();
+        key.set_sz("DnsOverHttpsMode", "automatic").unwrap();
+    }
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &keys[0], false).unwrap();
+        assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
+    }
+
+    // After settling again, unchanged ticks return to the fast path.
+    settle_stamps();
+    reset_write_stats();
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
+    let recovered_stats = take_write_stats();
+    assert_eq!(recovered_stats.policy_rebuilds, 0);
+    assert_eq!(recovered_stats.read_list_calls, 0);
+    assert_eq!(recovered_stats.query_info_calls, 12);
+
+    // Tamper 2 (post-settle): delete BuiltInDnsClientEnabled on Edge -> healed.
+    {
+        let key = Key::open(hkcu, &keys[1], true).unwrap();
+        key.delete_value("BuiltInDnsClientEnabled");
+    }
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &keys[1], false).unwrap();
+        assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
+    }
+
+    // Tamper 3 (post-settle): edit an entry inside URLBlocklist on Brave -> healed.
+    settle_stamps();
+    {
+        let sub = Key::open(hkcu, &format!(r"{}\URLBlocklist", keys[2]), true).unwrap();
+        sub.set_sz("2", "t9999.example.com").unwrap();
+    }
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &keys[2], false).unwrap();
+        assert_eq!(key.read_list("URLBlocklist").unwrap()[1], denied[0]);
+    }
+
+    // Tamper 4 (post-settle): delete the Chromium browser key -> recreated & healed.
+    settle_stamps();
+    // SAFETY: valid path under HKCU test root.
+    unsafe { RegDeleteTreeW(hkcu, wide(&keys[3]).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&keys[3]).as_ptr(), KEY_WOW64_64KEY, 0) };
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &keys[3], false).unwrap();
+        assert_eq!(key.get("DnsOverHttpsMode"), Some(Saved::Sz("off".into())));
+        assert_eq!(key.get("BuiltInDnsClientEnabled"), Some(Saved::Dword(0)));
+        assert_eq!(
+            key.read_list("URLBlocklist").unwrap().len(),
+            CHROMIUM_MAX_ENTRIES
+        );
+        assert_eq!(
+            key.read_list("URLAllowlist").unwrap().len(),
+            CHROMIUM_MAX_ENTRIES
+        );
+    }
+
+    // Restore clears cached inputs, desired maps, written values, and key stamps.
+    assert!(s.write(&[], None, &[]).unwrap());
+    {
+        let cache = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(cache.backup.is_none());
+        assert!(cache.inputs.is_none());
+        assert!(cache.desired.is_empty());
+        assert!(cache.written.is_empty());
+        assert!(cache.stamps.is_empty());
+    }
+
+    // Block-only mode without URLAllowlist queries only 8 stamps (4 keys + 4 URLBlocklist)
+    // and still heals a post-settle injected stale URLAllowlist subkey.
+    assert!(s.write(&denied, None, &[]).unwrap());
+    settle_stamps();
+    reset_write_stats();
+    assert!(!s.write(&denied, None, &[]).unwrap());
+    let block_only_stats = take_write_stats();
+    assert_eq!(block_only_stats.policy_rebuilds, 0);
+    assert_eq!(block_only_stats.read_list_calls, 0);
+    assert_eq!(block_only_stats.query_info_calls, 8);
+    {
+        let key = Key::open(hkcu, &keys[0], true).unwrap();
+        key.write_list("URLAllowlist", &["injected.example.com".into()])
+            .unwrap();
+    }
+    assert!(s.write(&denied, None, &[]).unwrap());
+    {
+        let key = Key::open(hkcu, &keys[0], false).unwrap();
+        assert!(key.read_list("URLAllowlist").is_none());
+    }
+    assert!(s.write(&[], None, &[]).unwrap());
+
+    // SAFETY: valid path under HKCU test root.
+    unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn registry_policies_bench_unchanged_tick_1000_entries_four_keys() {
+    let root = format!(r"Software\DeepWorkBenchTest{}", std::process::id());
+    let dir = std::env::temp_dir().join(format!("deepwork-reg-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let hkcu = Hive::User.hkey();
+    let keys = four_browser_keys(&root);
+    let s = RegistryPolicies::new(
+        Hive::User,
+        keys.clone(),
+        dir.join("chromium-registry.orig.json"),
+    );
+
+    let denied: Vec<String> = (0..CHROMIUM_MAX_ENTRIES - 1)
+        .map(|i| format!("blocked{i:04}.example.com"))
+        .collect();
+    let allowed: Vec<String> = (0..CHROMIUM_MAX_ENTRIES)
+        .map(|i| format!("allowed{i:04}.example.com"))
+        .collect();
+
+    // Populate all four keys with 1,000-entry URLBlocklist and URLAllowlist.
+    assert!(s.write(&denied, Some(&allowed), &[]).unwrap());
+
+    // Measure baseline (uncached inputs & stamps -> full policy rebuild + full list reads).
+    {
+        let mut cache = s.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.inputs = None;
+        cache.stamps.clear();
+    }
+    reset_write_stats();
+    let baseline_start = Instant::now();
+    assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
+    let baseline_elapsed = baseline_start.elapsed();
+    let baseline_stats = take_write_stats();
+
+    assert_eq!(baseline_stats.policy_rebuilds, 1);
+    assert_eq!(baseline_stats.merge_calls, 8);
+    assert_eq!(baseline_stats.read_list_calls, 8);
+    assert!(
+        baseline_stats.query_value_calls >= 16_000,
+        "expected >= 16,000 RegQueryValueExW calls on baseline, got {}",
+        baseline_stats.query_value_calls
+    );
+
+    // Measure patched unchanged ticks after the settle window.
+    settle_stamps();
+    const ITERATIONS: usize = 10;
+    reset_write_stats();
+    let fast_start = Instant::now();
+    for _ in 0..ITERATIONS {
+        assert!(!s.write(&denied, Some(&allowed), &[]).unwrap());
+    }
+    let fast_elapsed = fast_start.elapsed() / (ITERATIONS as u32);
+    let fast_stats = take_write_stats();
+
+    assert_eq!(
+        fast_stats.policy_rebuilds, 0,
+        "unchanged ticks must not rebuild chromium_policy"
+    );
+    assert_eq!(
+        fast_stats.merge_calls, 0,
+        "unchanged ticks must not re-run merge_blocklist"
+    );
+    assert_eq!(
+        fast_stats.read_list_calls, 0,
+        "unchanged ticks must not revert to full read_list calls"
+    );
+    assert_eq!(
+        fast_stats.query_value_calls, 0,
+        "unchanged ticks must not query individual registry values"
+    );
+    assert_eq!(
+        fast_stats.query_info_calls,
+        12 * ITERATIONS,
+        "expected exactly 12 RegQueryInfoKeyW calls per unchanged tick"
+    );
+
+    eprintln!(
+        "RegistryPolicies::write (4 keys x 1,000 URLBlocklist + 1,000 URLAllowlist): \
+         baseline={:?} (read_list={}, RegQueryValueExW={}) -> \
+         patched={:?}/tick (read_list=0, RegQueryInfoKeyW=12)",
+        baseline_elapsed,
+        baseline_stats.read_list_calls,
+        baseline_stats.query_value_calls,
+        fast_elapsed,
+    );
+
+    assert!(s.write(&[], None, &[]).unwrap());
+    // SAFETY: valid path under HKCU test root.
+    unsafe { RegDeleteTreeW(hkcu, wide(&root).as_ptr()) };
+    unsafe { RegDeleteKeyExW(hkcu, wide(&root).as_ptr(), KEY_WOW64_64KEY, 0) };
+    let _ = fs::remove_dir_all(dir);
+}
