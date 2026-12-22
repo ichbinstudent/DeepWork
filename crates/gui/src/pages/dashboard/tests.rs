@@ -857,3 +857,21 @@ fn block_matches_search_matches_name_websites_apps_and_filter_lists() {
     assert!(!block_matches_search(&cfg, "gambling"));
     assert!(!block_matches_search(&cfg, "reddit.com"));
 }
+
+#[test]
+fn unlock_accessible_label_announces_cooldown_pending_state() {
+    use crate::block_actions::UnlockActionState;
+
+    assert_eq!(
+        super::unlock_accessible_label(UnlockActionState::CooldownPending, "Social Media"),
+        "Unlock Social Media (cooldown pending)"
+    );
+    assert_eq!(
+        super::unlock_accessible_label(UnlockActionState::Ready, "Social Media"),
+        "Unlock Social Media"
+    );
+    assert_eq!(
+        super::unlock_accessible_label(UnlockActionState::CooldownClaim, "Social Media"),
+        "Confirm unlock for Social Media"
+    );
+}

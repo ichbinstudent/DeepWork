@@ -249,6 +249,8 @@ pub struct Daemon {
     last_wall: Option<f64>,
     /// Last synced monotonic clock timestamp (shared by ticks and IPC requests).
     last_mono: Option<f64>,
+    /// Monotonic timestamp when clock baselines were last marked dirty (or loaded from disk).
+    last_baseline_mark_mono: Option<f64>,
     /// Monotonic timestamp of the last `tick_clock` call (used for focus stats).
     last_tick_mono: Option<f64>,
     /// Accumulated `(wall_dt - mono_dt)` skew not yet compensated.
@@ -335,7 +337,6 @@ impl Daemon {
         Self::new_at_with_sessions(p, sessions, boot_id, caps, deepwork_core::now())
     }
 
-    #[cfg(test)]
     pub(crate) fn new_at(p: Persisted, boot_id: String, caps: Capabilities, now: f64) -> Self {
         Self::new_at_with_sessions(p, Vec::new(), boot_id, caps, now)
     }
@@ -420,6 +421,7 @@ impl Daemon {
             zone,
             last_wall,
             last_mono,
+            last_baseline_mark_mono: last_mono,
             last_tick_mono: None,
             skew_acc: 0.0,
             clock_jumped_since_tick: false,
