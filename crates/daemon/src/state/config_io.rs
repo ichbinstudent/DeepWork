@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use deepwork_core::model::{
-    Block, BlockConfig, CompiledSchedule, CustomList, EXIT_COOLDOWN_SECONDS, ExitCooldown,
-    ExitCooldownAction, LockKind, MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES,
-    custom_list_update_weakens_block, new_custom_list_id, schedule_minutes,
-    validate_config_with_lists_at, validate_custom_list, validate_settings, weakening_reasons_with,
+    Block, BlockConfig, CompiledSchedule, CustomList, ExitCooldownAction, LockKind,
+    MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES, custom_list_update_weakens_block, minute_of_week_in,
+    new_custom_list_id, schedule_minutes, validate_config_with_lists_at, validate_custom_list,
+    validate_settings, weakening_reasons_with,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
@@ -16,10 +16,7 @@ use super::blocks::{
     locked_weakening_error,
 };
 use super::sessions::{merge_block_day_stats, prune_sessions_vec};
-use super::{
-    Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, MAX_TOTAL_WEBSITES, R, RequestError,
-    seconds_text,
-};
+use super::{Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, MAX_TOTAL_WEBSITES, R, RequestError};
 
 #[derive(Default)]
 struct ImportStaging {
@@ -208,15 +205,20 @@ impl Daemon {
                 return Ok(());
             }
             self.check_not_frozen(now)?;
+            let zone = self.effective_zone();
+            let mow = minute_of_week_in(now, &zone);
             let mut candidate = staged_lists.clone();
             candidate[idx] = validated.clone();
             for b in &self.p.blocks {
                 if !b.config.lists.iter().any(|l| l == &validated.id) {
                     continue;
                 }
-                let settings_locked = b.settings_locked(now, &self.boot_id)
-                    || self.commitment_locked(b, now).is_some();
-                let unlocked_active = b.config.lock == LockKind::None && b.in_window(now);
+                let in_window = self.block_window_at(b, now, mow).is_some();
+                let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+                let settings_locked =
+                    self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
+                let unlocked_active = b.config.lock == LockKind::None
+                    && (in_window || b.usage_metering_protected_in(now, &zone));
                 if (settings_locked || unlocked_active)
                     && custom_list_update_weakens_block(&b.config, &self.p.custom_lists, &candidate)
                 {
@@ -276,6 +278,8 @@ impl Daemon {
             ));
         }
         if mode == ImportMode::Replace {
+            let zone = self.effective_zone();
+            let mow = minute_of_week_in(now, &zone);
             if let Some(b) = self.p.blocks.iter().find(|b| self.block_locked(b, now)) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
@@ -285,12 +289,11 @@ impl Daemon {
                     ),
                 ));
             }
-            if let Some(b) = self
-                .p
-                .blocks
-                .iter()
-                .find(|b| b.config.lock == LockKind::None && b.in_window(now))
-            {
+            if let Some(b) = self.p.blocks.iter().find(|b| {
+                b.config.lock == LockKind::None
+                    && (self.block_window_at(b, now, mow).is_some()
+                        || b.usage_metering_protected_in(now, &zone))
+            }) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -385,12 +388,18 @@ impl Daemon {
         new_cfg: &BlockConfig,
         now: f64,
     ) -> R<()> {
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
         let block = &staging.blocks[idx];
-        let base_locked = block.settings_locked(now, &self.boot_id);
-        let commitment_start = self.commitment_locked(block, now);
+        let in_window = self.block_window_at(block, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(block, now, mow, &zone);
+        let base_locked =
+            block.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace);
+        let commitment_start =
+            self.commitment_locked_at(block, now, mow, &zone, in_window, in_undo_grace);
         let unlocked_active = idx < staging.existing_count
             && block.config.lock == LockKind::None
-            && block.in_window(now);
+            && (in_window || block.usage_metering_protected_in(now, &zone));
         if !(base_locked || commitment_start.is_some() || unlocked_active) {
             return Ok(());
         }
@@ -433,53 +442,7 @@ impl Daemon {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut first_err: Option<RequestError> = None;
-        for id in ids {
-            let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *id) else {
-                continue;
-            };
-            if b.config.lock != LockKind::None || !b.in_window(now) {
-                continue;
-            }
-            let entry =
-                b.rt.exit_cooldowns
-                    .get(&ExitCooldownAction::Update)
-                    .copied();
-            if entry.is_some_and(|cd| cd.is_ready(now)) {
-                continue;
-            }
-            let name = b.config.name.clone();
-            let err = if let Some(active) = entry.filter(|cd| cd.is_valid(now)) {
-                let remaining = active.until - now;
-                RequestError::new(
-                    ErrorCode::Cooldown,
-                    format!(
-                        "Cooldown active for “{name}”. Try again in {}.",
-                        seconds_text(remaining)
-                    ),
-                )
-            } else {
-                b.rt.exit_cooldowns.insert(
-                    ExitCooldownAction::Update,
-                    ExitCooldown::new(now + EXIT_COOLDOWN_SECONDS),
-                );
-                self.runtime_dirty = true;
-                RequestError::new(
-                    ErrorCode::Cooldown,
-                    format!(
-                        "Weakening “{name}” requires a {}-second cooldown. Try again in {}.",
-                        EXIT_COOLDOWN_SECONDS as u64,
-                        seconds_text(EXIT_COOLDOWN_SECONDS)
-                    ),
-                )
-            };
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        self.arm_or_check_update_exit_cooldowns(ids, now)?;
         for id in ids {
             if let Some(b) = staged_blocks.iter_mut().find(|b| b.id == *id) {
                 b.rt.exit_cooldowns.remove(&ExitCooldownAction::Update);

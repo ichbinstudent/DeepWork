@@ -7,9 +7,9 @@ use deepwork_core::lists::{
     MAX_REMOTE_LIST_BYTES, fetch_remote_domain_list, parse_domain_list, read_bounded,
     validate_remote_list_url,
 };
-use deepwork_core::model::{CustomList, normalize_website_rule};
-use deepwork_core::protocol::ErrorCode;
-use deepwork_core::{format_time, now};
+use deepwork_core::model::{CustomList, ExitCooldownAction, normalize_website_rule};
+use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::{format_duration, format_time, now};
 
 use crate::CliExit;
 
@@ -418,10 +418,18 @@ fn cmd_list_edit(
     let id = existing.id.clone();
     let display_name = updated.name.clone();
     let count = updated.websites.len();
+    let retry_cmd = format!("deepworkctl list edit {key} ...");
     match client.update_custom_list(&id, updated, merge_only) {
         Ok(()) => {
             println!("Updated custom list “{display_name}” [{id}] ({count} sites)");
             Ok(())
+        }
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            report_list_cooldown(client, &id, &retry_cmd, &message, !merge_only);
+            Err(CliExit::silent(1))
         }
         Err(ClientError::Refused {
             code: Some(ErrorCode::Locked),
@@ -436,11 +444,21 @@ fn cmd_list_edit(
 fn cmd_list_delete(client: &Client, key: &str) -> Result<(), CliExit> {
     let status = client.status().map_err(CliExit::fail)?;
     let existing = find_custom_list(&status.custom_lists, key).map_err(CliExit::fail)?;
-    client
-        .delete_custom_list(&existing.id)
-        .map_err(CliExit::fail)?;
-    println!("Deleted custom list “{}” [{}]", existing.name, existing.id);
-    Ok(())
+    match client.delete_custom_list(&existing.id) {
+        Ok(()) => {
+            println!("Deleted custom list “{}” [{}]", existing.name, existing.id);
+            Ok(())
+        }
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            let retry_cmd = format!("deepworkctl list delete {key}");
+            report_list_cooldown(client, &existing.id, &retry_cmd, &message, false);
+            Err(CliExit::silent(1))
+        }
+        Err(e) => Err(CliExit::fail(e)),
+    }
 }
 
 fn cmd_list_refresh(
@@ -469,6 +487,29 @@ fn cmd_list_refresh(
         source_url: Some(url.to_string()),
         last_refreshed: Some(now()),
     };
+    submit_list_refresh(
+        client,
+        key,
+        existing,
+        updated,
+        url,
+        fetched_count,
+        skipped,
+        merge_only,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_list_refresh(
+    client: &Client,
+    key: &str,
+    existing: &CustomList,
+    updated: CustomList,
+    url: &str,
+    fetched_count: usize,
+    skipped: usize,
+    merge_only: bool,
+) -> Result<(), CliExit> {
     match client.update_custom_list(&existing.id, updated, merge_only) {
         Ok(()) => {
             let skip_note = if skipped > 0 {
@@ -484,11 +525,68 @@ fn cmd_list_refresh(
             Ok(())
         }
         Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            let retry_cmd = format!("deepworkctl list refresh {key}");
+            report_list_cooldown(client, &existing.id, &retry_cmd, &message, !merge_only);
+            Err(CliExit::silent(1))
+        }
+        Err(ClientError::Refused {
             code: Some(ErrorCode::Locked),
             message,
         }) if !merge_only => Err(CliExit::fail(format!(
             "{message}\nTip: re-run with --merge to add new websites without removing existing ones."
         ))),
         Err(e) => Err(CliExit::fail(e)),
+    }
+}
+
+pub(crate) fn format_list_cooldown_lines(
+    blocks: &[BlockStatus],
+    list_id: &str,
+    retry_cmd: &str,
+    message: &str,
+    merge_tip: bool,
+    current_time: f64,
+) -> Vec<String> {
+    let mut lines = vec![format!("deepworkctl: {message}")];
+    let ready_at = blocks
+        .iter()
+        .filter(|b| {
+            b.config.lists.iter().any(|l| l == list_id)
+                && b.exit_cooldown_until > 0.0
+                && b.exit_cooldown_action
+                    .is_none_or(|a| a == ExitCooldownAction::Update)
+        })
+        .map(|b| b.exit_cooldown_until)
+        .fold(0.0_f64, f64::max);
+    if ready_at > 0.0 {
+        let remaining = (ready_at - current_time).max(0.0);
+        lines.push(format!(
+            "Exit ready at {} ({} remaining). Run `{retry_cmd}` again then to confirm.",
+            format_time(ready_at),
+            format_duration(remaining)
+        ));
+    }
+    if merge_tip {
+        lines.push(
+            "Tip: re-run with --merge to add new websites without removing existing ones."
+                .to_string(),
+        );
+    }
+    lines
+}
+
+fn report_list_cooldown(
+    client: &Client,
+    list_id: &str,
+    retry_cmd: &str,
+    message: &str,
+    merge_tip: bool,
+) {
+    let blocks = client.status().map(|s| s.blocks).unwrap_or_default();
+    for line in format_list_cooldown_lines(&blocks, list_id, retry_cmd, message, merge_tip, now()) {
+        eprintln!("{line}");
     }
 }

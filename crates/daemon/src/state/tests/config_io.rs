@@ -1956,3 +1956,221 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
         r.error
     );
 }
+
+#[test]
+fn import_replace_and_merge_protect_usage_metering_unlocked_blocks() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let list_r = d.handle(
+        Request::CreateCustomList {
+            list: CustomList {
+                id: String::new(),
+                name: "Distractions".into(),
+                websites: vec!["reddit.com".into(), "x.com".into()],
+                source_url: None,
+                last_refreshed: None,
+            },
+        },
+        T,
+    );
+    assert!(list_r.ok, "{:?}", list_r.error);
+    let list_id = list_r.data.as_str().unwrap().to_string();
+
+    let b_r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Metered".into(),
+                websites: vec!["youtube.com".into()],
+                lists: vec![list_id.clone()],
+                lock: LockKind::None,
+                usage_limit_enabled: true,
+                usage_limit_minutes: 30,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(b_r.ok, "{:?}", b_r.error);
+    let b_id = b_r.data.as_str().unwrap().to_string();
+
+    let zone = d.effective_zone();
+    d.p.blocks[0]
+        .rt
+        .usage_used
+        .insert(deepwork_core::model::today_key_in(T, &zone), 120.0);
+    assert!(!d.p.blocks[0].in_window(T));
+    assert!(d.p.blocks[0].usage_metering_protected_in(T, &zone));
+
+    // 1. Replace mode must refuse while the unlocked block is actively metering usage.
+    let replace_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r_replace = d.handle(
+        Request::ImportConfig {
+            bundle: replace_bundle,
+            mode: ImportMode::Replace,
+            import_stats: false,
+        },
+        T + 5.0,
+    );
+    assert!(!r_replace.ok);
+    assert_eq!(r_replace.error_code, Some(ErrorCode::Locked));
+
+    // 2. Merge mode weakening the custom list must require an exit cooldown.
+    let weak_list_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        custom_lists: vec![CustomList {
+            id: list_id.clone(),
+            name: "Distractions".into(),
+            websites: vec!["reddit.com".into()],
+            source_url: None,
+            last_refreshed: None,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r_list_arm = d.handle(
+        Request::ImportConfig {
+            bundle: weak_list_bundle.clone(),
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 10.0,
+    );
+    assert!(!r_list_arm.ok);
+    assert_eq!(r_list_arm.error_code, Some(ErrorCode::Cooldown));
+
+    let r_list_ok = d.handle(
+        Request::ImportConfig {
+            bundle: weak_list_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 10.0 + EXIT_COOLDOWN_SECONDS,
+    );
+    assert!(r_list_ok.ok, "{:?}", r_list_ok.error);
+
+    // 3. Merge mode weakening the block's own websites must also require an exit cooldown.
+    let weak_block_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(b_id),
+            config: BlockConfig {
+                name: "Metered".into(),
+                websites: vec![],
+                lists: vec![list_id],
+                lock: LockKind::None,
+                usage_limit_enabled: true,
+                usage_limit_minutes: 30,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let t_blk = T + 100.0;
+    let r_blk_arm = d.handle(
+        Request::ImportConfig {
+            bundle: weak_block_bundle.clone(),
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t_blk,
+    );
+    assert!(!r_blk_arm.ok);
+    assert_eq!(r_blk_arm.error_code, Some(ErrorCode::Cooldown));
+
+    let r_blk_ok = d.handle(
+        Request::ImportConfig {
+            bundle: weak_block_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        t_blk + EXIT_COOLDOWN_SECONDS,
+    );
+    assert!(r_blk_ok.ok, "{:?}", r_blk_ok.error);
+}
+
+#[test]
+fn import_replace_and_merge_honor_pinned_timezone() {
+    let east = fixed_zone(utc_offset(&system_zone(), T) + 5 * 3600);
+    let m = deepwork_core::model::minute_of_week_in(T, &east) as u32;
+    assert!(m >= 60 && m + 60 <= WEEK_MINUTES);
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "PinnedSched".into(),
+            websites: vec!["reddit.com".into(), "x.com".into()],
+            schedule: vec![[m - 60, m + 60]],
+            schedule_enabled: true,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(d.p.blocks[0].sched_window_in(T, &east).is_some());
+    assert!(d.p.blocks[0].sched_window(T).is_none());
+    d.zone = Some(east);
+
+    // Replace mode must refuse while active in the pinned zone.
+    let r_replace = d.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                settings: d.p.settings.clone(),
+                ..Default::default()
+            },
+            mode: ImportMode::Replace,
+            import_stats: false,
+        },
+        T + 1.0,
+    );
+    assert!(!r_replace.ok);
+    assert_eq!(r_replace.error_code, Some(ErrorCode::Locked));
+
+    // Merge mode weakening the block must require an exit cooldown in the pinned zone.
+    let weak_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        blocks: vec![ExportBlock {
+            id: Some(id),
+            config: BlockConfig {
+                name: "PinnedSched".into(),
+                websites: vec!["reddit.com".into()],
+                schedule: vec![[m - 60, m + 60]],
+                schedule_enabled: true,
+                lock: LockKind::None,
+                ..Default::default()
+            },
+            had_password: false,
+        }],
+        settings: d.p.settings.clone(),
+        ..Default::default()
+    };
+    let r_merge_arm = d.handle(
+        Request::ImportConfig {
+            bundle: weak_bundle.clone(),
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 2.0,
+    );
+    assert!(!r_merge_arm.ok);
+    assert_eq!(r_merge_arm.error_code, Some(ErrorCode::Cooldown));
+
+    let r_merge_ok = d.handle(
+        Request::ImportConfig {
+            bundle: weak_bundle,
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 2.0 + EXIT_COOLDOWN_SECONDS,
+    );
+    assert!(r_merge_ok.ok, "{:?}", r_merge_ok.error);
+}
