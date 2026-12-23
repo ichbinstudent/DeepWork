@@ -79,6 +79,49 @@ fn record_path_exception(
     });
 }
 
+fn import_unique_domains(
+    target: &mut Vec<String>,
+    set: &mut HashSet<String>,
+    domains: Vec<String>,
+    mut on_insert: impl FnMut(&str),
+) -> (usize, usize) {
+    let mut room = MAX_WEBSITES.saturating_sub(target.len());
+    if set.is_empty() {
+        let total = domains.len();
+        let to_add = total.min(room);
+        let dropped = total - to_add;
+        set.reserve(to_add);
+        target.reserve(to_add);
+        for domain in domains.into_iter().take(to_add) {
+            if set.insert(domain.clone()) {
+                on_insert(&domain);
+            }
+            target.push(domain);
+        }
+        return (to_add, dropped);
+    }
+    let mut added = 0;
+    let mut dropped = 0;
+    let to_reserve = room.min(domains.len());
+    set.reserve(to_reserve);
+    target.reserve(to_reserve);
+    for domain in domains {
+        if set.contains(&domain) {
+            continue;
+        }
+        if room > 0 {
+            on_insert(&domain);
+            set.insert(domain.clone());
+            target.push(domain);
+            room -= 1;
+            added += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    (added, dropped)
+}
+
 pub(super) struct BlockDraft {
     pub(super) original: BlockConfig,
     pub(super) config: BlockConfig,
@@ -353,43 +396,17 @@ impl BlockDraft {
         if !self.can_add_sites() {
             return (0, 0);
         }
-        let mut room = MAX_WEBSITES.saturating_sub(self.config.websites.len());
-        if self.site_set.is_empty() {
-            let total = domains.len();
-            let to_add = total.min(room);
-            let dropped = total - to_add;
-            self.site_set.reserve(to_add);
-            self.config.websites.reserve(to_add);
-            for domain in domains.into_iter().take(to_add) {
-                if self.site_set.insert(domain.clone()) && is_path_or_wildcard_rule(&domain) {
-                    self.site_path_count += 1;
+        let site_path_count = &mut self.site_path_count;
+        import_unique_domains(
+            &mut self.config.websites,
+            &mut self.site_set,
+            domains,
+            |domain| {
+                if is_path_or_wildcard_rule(domain) {
+                    *site_path_count += 1;
                 }
-                self.config.websites.push(domain);
-            }
-            return (to_add, dropped);
-        }
-        let mut added = 0;
-        let mut dropped = 0;
-        let to_reserve = room.min(domains.len());
-        self.site_set.reserve(to_reserve);
-        self.config.websites.reserve(to_reserve);
-        for domain in domains {
-            if self.site_set.contains(&domain) {
-                continue;
-            }
-            if room > 0 {
-                if is_path_or_wildcard_rule(&domain) {
-                    self.site_path_count += 1;
-                }
-                self.site_set.insert(domain.clone());
-                self.config.websites.push(domain);
-                room -= 1;
-                added += 1;
-            } else {
-                dropped += 1;
-            }
-        }
-        (added, dropped)
+            },
+        )
     }
 
     pub(super) fn set_website_mode(
@@ -458,41 +475,16 @@ impl BlockDraft {
         if !self.can_add_exceptions() {
             return (0, 0);
         }
-        let mut room = MAX_WEBSITES.saturating_sub(self.config.website_exceptions.len());
-        if self.exception_set.is_empty() {
-            let total = domains.len();
-            let to_add = total.min(room);
-            let dropped = total - to_add;
-            self.exception_set.reserve(to_add);
-            self.config.website_exceptions.reserve(to_add);
-            for domain in domains.into_iter().take(to_add) {
-                if self.exception_set.insert(domain.clone()) {
-                    self.index_path_exception(&domain);
-                }
-                self.config.website_exceptions.push(domain);
-            }
-            return (to_add, dropped);
-        }
-        let mut added = 0;
-        let mut dropped = 0;
-        let to_reserve = room.min(domains.len());
-        self.exception_set.reserve(to_reserve);
-        self.config.website_exceptions.reserve(to_reserve);
-        for domain in domains {
-            if self.exception_set.contains(&domain) {
-                continue;
-            }
-            if room > 0 {
-                self.index_path_exception(&domain);
-                self.exception_set.insert(domain.clone());
-                self.config.website_exceptions.push(domain);
-                room -= 1;
-                added += 1;
-            } else {
-                dropped += 1;
-            }
-        }
-        (added, dropped)
+        let exception_path_count = &mut self.exception_path_count;
+        let path_exception_hosts = &mut self.path_exception_hosts;
+        import_unique_domains(
+            &mut self.config.website_exceptions,
+            &mut self.exception_set,
+            domains,
+            |domain| {
+                record_path_exception(exception_path_count, path_exception_hosts, domain);
+            },
+        )
     }
 
     pub(super) fn remove_exception(&mut self, site: &str) {
