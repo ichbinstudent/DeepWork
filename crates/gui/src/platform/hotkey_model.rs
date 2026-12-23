@@ -7,9 +7,6 @@ use gtk::gdk;
 
 use crate::prefs::GuiPrefs;
 
-pub const QUICK_START_SHORTCUT_ID: &str = "start-focus";
-pub const QUICK_START_DESCRIPTION: &str = "Start a focus block";
-
 /// How global hotkeys are configured on the current OS/desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyBackendKind {

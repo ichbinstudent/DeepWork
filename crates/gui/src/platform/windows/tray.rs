@@ -50,9 +50,11 @@ const CALLBACK: u32 = WM_APP + 1;
 /// Explorer (re)started: the icon has to be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
+type HotkeyHandler = Box<dyn Fn(i32)>;
+
 thread_local! {
     static TRAY: RefCell<Weak<Tray>> = const { RefCell::new(Weak::new()) };
-    static HOTKEY_HANDLER: RefCell<Option<Box<dyn Fn(i32)>>> = const { RefCell::new(None) };
+    static HOTKEY_HANDLER: RefCell<Option<HotkeyHandler>> = const { RefCell::new(None) };
 }
 
 /// Hidden `DeepWorkTray` window handle used for Win32 global hotkey registration.
@@ -61,7 +63,7 @@ pub(crate) fn hwnd() -> Option<HWND> {
 }
 
 /// Register or clear the `WM_HOTKEY` callback invoked on the GTK main loop.
-pub(crate) fn set_hotkey_handler(handler: Option<Box<dyn Fn(i32)>>) {
+pub(crate) fn set_hotkey_handler(handler: Option<HotkeyHandler>) {
     HOTKEY_HANDLER.with(|slot| *slot.borrow_mut() = handler);
 }
 

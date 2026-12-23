@@ -13,11 +13,11 @@ use gtk::gio;
 use gtk::glib::{Variant, variant::ObjectPath};
 use gtk::prelude::*;
 
-use crate::platform::hotkey_model::{
-    HotkeyBackendKind, HotkeyStatus, QUICK_START_DESCRIPTION, QUICK_START_SHORTCUT_ID,
-    parse_accelerator,
-};
+use crate::platform::hotkey_model::{HotkeyBackendKind, HotkeyStatus, parse_accelerator};
 use crate::prefs::GlobalShortcutPrefs;
+
+const QUICK_START_SHORTCUT_ID: &str = "start-focus";
+const QUICK_START_DESCRIPTION: &str = "Start a focus block";
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
