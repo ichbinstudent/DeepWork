@@ -1,5 +1,6 @@
 //! Small widget helpers.
 
+mod file_io;
 mod focus;
 mod format;
 mod forms;
@@ -7,6 +8,7 @@ mod lists;
 mod until;
 mod widgets;
 
+pub use file_io::{ReadImportError, read_file_bounded_async, write_file_bytes_async};
 pub use focus::{
     AsyncFocusGuard, has_focus_within, present_alert_dialog_with_focus, present_dialog_with_focus,
     set_banner_revealed_with_fallback, set_sensitive_with_fallback, set_visible_with_fallback,
@@ -29,9 +31,9 @@ pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPicke
 #[allow(unused_imports)]
 pub use widgets::color_rgba_for_theme;
 pub use widgets::{
-    WrapToggleGroup, action_button_row, color_rgba, decorative_gicon, decorative_icon,
-    decorative_image, decorative_lock_icon, dot, icon_button, icon_button_labeled, pill,
-    text_button, text_button_labeled,
+    WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba, decorative_gicon,
+    decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button, icon_button_labeled,
+    pill, text_button, text_button_labeled,
 };
 
 /// Groups of the current user that give root-equivalent access (e.g.

@@ -69,26 +69,37 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
     let ctb = br#"{
         "name": "Social",
         "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"],
-        "win": ["Discord"]
+        "win": ["Discord"],
+        "apps": ["steam"],
+        "schedule": [{"day": "mon"}]
     }"#;
     let loaded = decode_import_bytes(ctb).expect("Cold Turkey .ctb should decode");
     assert_eq!(loaded.blocks.len(), 1);
-    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.websites,
+        vec!["reddit.com", "youtube.com/shorts"]
+    );
     assert_eq!(
         loaded.blocks[0].config.website_exceptions,
         vec!["docs.reddit.com"]
     );
+    assert_eq!(loaded.blocks[0].config.window_titles, vec!["Discord"]);
+    assert_eq!(loaded.blocks[0].config.apps, vec!["steam"]);
     assert_eq!(
         loaded.competitor,
         Some(CompetitorSummary {
             format: CompetitorFormat::ColdTurkey,
-            imported_domains: 1,
+            imported_domains: 2,
             imported_exceptions: 1,
-            skipped_rules: 2,
+            imported_window_titles: 1,
+            imported_apps: 1,
+            imported_usage_limits: 0,
+            skipped_rules: 1,
         })
     );
 
-    let lb = b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\ntimes1=0900-1700\n";
+    let lb =
+        b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\nlimitMins1=30\ntimes1=0900-1700\n";
     let loaded = read_bounded_import(&lb[..]).expect("LeechBlockOptions.txt should decode");
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
@@ -97,12 +108,17 @@ fn decode_falls_back_to_cold_turkey_and_leechblock() {
         loaded.blocks[0].config.website_exceptions,
         vec!["docs.bbc.com"]
     );
+    assert!(loaded.blocks[0].config.usage_limit_enabled);
+    assert_eq!(loaded.blocks[0].config.usage_limit_minutes, 30);
     assert_eq!(
         loaded.competitor,
         Some(CompetitorSummary {
             format: CompetitorFormat::LeechBlock,
             imported_domains: 2,
             imported_exceptions: 1,
+            imported_window_titles: 0,
+            imported_apps: 0,
+            imported_usage_limits: 1,
             skipped_rules: 1,
         })
     );
@@ -168,6 +184,9 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         format: CompetitorFormat::ColdTurkey,
         imported_domains: 1,
         imported_exceptions: 0,
+        imported_window_titles: 0,
+        imported_apps: 0,
+        imported_usage_limits: 0,
         skipped_rules: 0,
     };
     assert_eq!(
@@ -183,21 +202,115 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         format: CompetitorFormat::LeechBlock,
         imported_domains: 2,
         imported_exceptions: 1,
+        imported_window_titles: 1,
+        imported_apps: 1,
+        imported_usage_limits: 1,
         skipped_rules: 1,
     };
     assert_eq!(
         competitor_summary_clauses(&full, "domain", "domains"),
-        vec!["2 domains", "1 exception", "1 unsupported rule skipped"]
+        vec![
+            "2 domains",
+            "1 exception",
+            "1 window title",
+            "1 app",
+            "1 daily limit",
+            "1 unsupported rule skipped",
+        ]
     );
 
     let plural_all = CompetitorSummary {
         format: CompetitorFormat::ColdTurkey,
         imported_domains: 3,
         imported_exceptions: 2,
+        imported_window_titles: 2,
+        imported_apps: 3,
+        imported_usage_limits: 2,
         skipped_rules: 4,
     };
     assert_eq!(
         competitor_summary_clauses(&plural_all, "website", "websites"),
-        vec!["3 websites", "2 exceptions", "4 unsupported rules skipped",]
+        vec![
+            "3 websites",
+            "2 exceptions",
+            "2 window titles",
+            "3 apps",
+            "2 daily limits",
+            "4 unsupported rules skipped",
+        ]
     );
+
+    let apps_only = CompetitorSummary {
+        format: CompetitorFormat::ColdTurkey,
+        imported_domains: 0,
+        imported_exceptions: 0,
+        imported_window_titles: 1,
+        imported_apps: 2,
+        imported_usage_limits: 0,
+        skipped_rules: 0,
+    };
+    assert_eq!(
+        competitor_summary_clauses(&apps_only, "website", "websites"),
+        vec!["1 window title", "2 apps"]
+    );
+}
+
+#[test]
+fn decode_strips_utf8_bom_for_native_and_cold_turkey() {
+    let native_bom = b"\xEF\xBB\xBF  {\"format_version\":1,\"blocks\":[],\"settings\":{\"block_doh\":true,\"https_filter\":false}}";
+    let loaded = decode_import_bytes(native_bom).expect("BOM native backup should decode");
+    assert_eq!(loaded.format_version, 1);
+    assert!(loaded.competitor.is_none());
+
+    let ctb_bom = b"\xEF\xBB\xBF {\"name\":\"Social\",\"web\":[\"reddit.com\"]}";
+    let loaded = decode_import_bytes(ctb_bom).expect("BOM Cold Turkey should decode");
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.competitor.map(|c| c.format),
+        Some(CompetitorFormat::ColdTurkey)
+    );
+}
+
+#[test]
+fn decode_preserves_malformed_format_version_errors_for_syntax_and_non_object() {
+    let truncated_native = br#"{"format_version":1,"blocks":["#;
+    let err = decode_import_bytes(truncated_native).unwrap_err();
+    assert!(matches!(err, ImportDecodeError::InvalidBackupJson(_)));
+
+    let array_with_format_version = br#"[{"format_version":1}]"#;
+    let err = decode_import_bytes(array_with_format_version).unwrap_err();
+    assert!(matches!(err, ImportDecodeError::InvalidBackupJson(_)));
+
+    let ctb_only_unsupported = br#"{"name":"Empty","web":["chrome://settings","/regex/"]}"#;
+    let err = decode_import_bytes(ctb_only_unsupported).unwrap_err();
+    assert!(
+        matches!(err, ImportDecodeError::UnrecognizedFormat(ref msg) if msg.contains("2 unsupported rules skipped")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn decode_large_cold_turkey_payload_single_pass() {
+    let mut payload = String::from(r#"{"name":"Large","web":["#);
+    for i in 0..42_000 {
+        if i > 0 {
+            payload.push(',');
+        }
+        payload.push_str(&format!("\"site-{i:05}.example.com\""));
+    }
+    payload.push_str("]}");
+    assert!(
+        payload.len() >= 1024 * 1024 && payload.len() <= MAX_IPC_FRAME,
+        "unexpected fixture size: {}",
+        payload.len()
+    );
+
+    let loaded = decode_import_bytes(payload.as_bytes()).expect("large .ctb should decode");
+    assert_eq!(
+        loaded.competitor.map(|c| c.format),
+        Some(CompetitorFormat::ColdTurkey)
+    );
+    assert_eq!(loaded.blocks.len(), 1);
+    assert!(!loaded.blocks[0].config.websites.is_empty());
 }

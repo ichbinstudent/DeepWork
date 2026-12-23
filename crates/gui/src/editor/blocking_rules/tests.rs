@@ -8,10 +8,11 @@ use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 
 use super::{
-    PAGE_SIZE, ReadImportError, allow_only_subtitle, filter_and_paginate, format_count,
-    format_domain_search_announcement, format_group_title, format_import_summary_with_exceptions,
-    format_show_more_announcement, format_show_more_label, import_file_async,
-    website_group_description, website_group_description_for_rules,
+    IgnoredExceptionsReason, ImportFeedback, PAGE_SIZE, ReadImportError, allow_only_subtitle,
+    filter_and_paginate, format_count, format_domain_search_announcement, format_group_title,
+    format_import_feedback, format_import_summary_with_exceptions, format_show_more_announcement,
+    format_show_more_label, import_file_async, should_show_window_titles,
+    website_group_description, website_group_description_for_rules, window_title_group_description,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +62,7 @@ fn import_file_async_parses_cold_turkey_ctb_files() {
     let path = temp_file_path("cold-turkey.ctb");
     fs::write(
         &path,
-        r#"{"name":"Social","web":["reddit.com","@@docs.reddit.com","youtube.com/shorts"]}"#,
+        r#"{"name":"Social","web":["reddit.com","@@docs.reddit.com","youtube.com/shorts","/regex/"],"windowTitles":["Discord"],"apps":["steam"]}"#,
     )
     .expect("write temp ctb");
 
@@ -71,9 +72,12 @@ fn import_file_async_parses_cold_turkey_ctb_files() {
     let _ = fs::remove_file(&path);
 
     let parsed = result.expect("ctb import should succeed");
-    assert_eq!(parsed.domains, vec!["reddit.com"]);
+    assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
     assert_eq!(parsed.skipped, 1);
+    assert_eq!(parsed.ignored_window_titles, 1);
+    assert_eq!(parsed.ignored_apps, 1);
+    assert_eq!(parsed.ignored_usage_limits, 0);
 }
 
 #[test]
@@ -85,6 +89,54 @@ fn format_import_summary_with_exceptions_includes_exception_and_skipped_counts()
     assert_eq!(
         format_import_summary_with_exceptions(1, 0, 1, 0, 0),
         "Imported 1 website and 1 exception. Save to apply."
+    );
+}
+
+#[test]
+fn format_import_feedback_separates_ignored_exceptions_and_non_website_rules() {
+    let allow_mode = format_import_feedback(ImportFeedback {
+        added_sites: 3,
+        ignored_exceptions: 2,
+        ignored_exceptions_reason: Some(IgnoredExceptionsReason::AllowOnlyMode),
+        skipped: 1,
+        ..ImportFeedback::default()
+    });
+    assert_eq!(
+        allow_mode,
+        "Imported 3 websites, ignored 2 exceptions (allow-only mode does not use exceptions), skipped 1 line. Save to apply."
+    );
+
+    let locked = format_import_feedback(ImportFeedback {
+        added_sites: 2,
+        ignored_exceptions: 1,
+        ignored_exceptions_reason: Some(IgnoredExceptionsReason::LockedBlock),
+        ..ImportFeedback::default()
+    });
+    assert_eq!(
+        locked,
+        "Imported 2 websites, ignored 1 exception (cannot add exceptions while locked). Save to apply."
+    );
+
+    let competitor_extras = format_import_feedback(ImportFeedback {
+        added_sites: 2,
+        ignored_window_titles: 1,
+        ignored_apps: 2,
+        ignored_usage_limits: 1,
+        ..ImportFeedback::default()
+    });
+    assert_eq!(
+        competitor_extras,
+        "Imported 2 websites. Save to apply. 1 window title, 2 apps, and 1 daily limit can be imported via Settings backup import."
+    );
+
+    let apps_only = format_import_feedback(ImportFeedback {
+        added_sites: 0,
+        ignored_apps: 3,
+        ..ImportFeedback::default()
+    });
+    assert_eq!(
+        apps_only,
+        "Imported 0 websites. 3 apps can be imported via Settings backup import."
     );
 }
 
@@ -382,4 +434,37 @@ fn filter_and_paginate_handles_pagination_search_and_20k_domains() {
     assert_eq!(none.matched, 0);
     assert!(none.visible.is_empty());
     assert_eq!(none.remaining, 0);
+}
+
+#[test]
+fn window_title_copy_explains_plain_substring_and_wildcards_and_visibility_hides_empty_unsupported()
+{
+    let supported = Capabilities::all("Linux");
+    let desc = window_title_group_description(&supported);
+    assert!(desc.contains("Plain text matches anywhere in a title"));
+    assert!(desc.contains("case-insensitive"));
+    assert!(desc.contains('*'));
+    assert!(should_show_window_titles(&supported, 0));
+    assert!(should_show_window_titles(&supported, 2));
+
+    let wayland = Capabilities {
+        window_titles: false,
+        ..Capabilities::all("Linux")
+    };
+    let wayland_desc = window_title_group_description(&wayland);
+    assert!(wayland_desc.contains("Wayland"));
+    assert!(wayland_desc.contains("Existing rules are kept"));
+    assert!(!should_show_window_titles(&wayland, 0));
+    assert!(should_show_window_titles(&wayland, 1));
+
+    let macos = Capabilities {
+        os: "macOS".into(),
+        window_titles: false,
+        ..Default::default()
+    };
+    let macos_desc = window_title_group_description(&macos);
+    assert!(macos_desc.contains("macOS"));
+    assert!(macos_desc.contains("Existing rules are kept"));
+    assert!(!should_show_window_titles(&macos, 0));
+    assert!(should_show_window_titles(&macos, 1));
 }

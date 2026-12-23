@@ -20,6 +20,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let hero = HeroSection::new();
     let immediate = ImmediateSection::new(ctx);
     let schedule = ScheduleSection::new(ctx);
+    {
+        let (schedule, ctx_weak) = (schedule.clone(), Rc::downgrade(ctx));
+        ctx.set_skip_next_freeze(Rc::new(move || {
+            if let Some(ctx) = ctx_weak.upgrade() {
+                schedule.prompt_skip_next_freeze(&ctx);
+            }
+        }));
+    }
 
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)

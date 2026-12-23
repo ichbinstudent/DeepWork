@@ -2,6 +2,7 @@
 
 mod focus;
 mod quick_start;
+mod readiness;
 mod search;
 mod state;
 
@@ -14,15 +15,16 @@ use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
+use crate::backup;
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
 use crate::dialogs;
 use crate::editor;
 use crate::prefs;
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, badge, decorative_icon, decorative_lock_icon, dot, glib_escape, icon_button,
-    icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox, row_key,
-    schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
+    AsyncFocusGuard, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
+    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
+    row_key, schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
     text_button, text_button_labeled, usage_quota_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
@@ -30,7 +32,8 @@ use crate::window::Ctx;
 
 use focus::{ReturnFocusTargets, attach_return_focus_handler};
 use quick_start::{QuickStartController, build_start_session_button};
-use search::{SearchController, filter_idle_blocks, should_show_search_empty};
+use readiness::SetupReadinessCard;
+use search::{SearchController, filter_blocks, should_show_search_empty};
 #[cfg(test)]
 pub(crate) use state::format_focus_subtitle;
 pub(crate) use state::{BreakRingTracker, block_matches_search};
@@ -171,94 +174,42 @@ fn active_row(
     b: &BlockStatus,
     now: f64,
 ) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
-    let title = gtk::Label::builder()
-        .label(&b.config.name)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .css_classes(["title"])
-        .build();
-    let subtitle = gtk::Label::builder()
-        .label(live_line(b, now))
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["subtitle", "muted-text", "caption"])
-        .build();
-    let text_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
-        .valign(gtk::Align::Center)
-        .hexpand(true)
-        .build();
-    text_box.append(&title);
-    text_box.append(&subtitle);
-
-    let header_box = gtk::Box::builder()
-        .spacing(12)
-        .valign(gtk::Align::Center)
-        .hexpand(true)
-        .build();
-    header_box.append(&dot(&b.config.color));
-    header_box.append(&text_box);
-
-    let actions = adw::WrapBox::builder()
-        .child_spacing(6)
-        .line_spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+    let wrap_row = WrappingActionRow::new(&b.config.name, Some(&live_line(b, now)), true);
+    wrap_row.add_prefix(&dot(&b.config.color));
 
     let (text, class) = badge(b);
-    actions.append(&pill(text, class));
+    wrap_row.add_action(&pill(text, class));
     if let Some(btn) = break_action_button(ctx, b, now) {
-        actions.append(&btn);
+        wrap_row.add_action(&btn);
     }
-    actions.append(&add_time_button(ctx, b));
-    actions.append(&stop_or_unlock_button(ctx, b, now));
-    actions.append(&decorative_icon("go-next-symbolic"));
+    wrap_row.add_action(&add_time_button(ctx, b));
+    wrap_row.add_action(&stop_or_unlock_button(ctx, b, now));
+    wrap_row.add_action(&decorative_icon("go-next-symbolic"));
 
-    let outer = adw::WrapBox::builder()
-        .child_spacing(12)
-        .line_spacing(8)
-        .margin_top(10)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-    outer.append(&header_box);
-    outer.append(&actions);
-
-    let row = gtk::ListBoxRow::builder()
-        .activatable(true)
-        .child(&outer)
-        .build();
-    set_row_key(&row, &b.id);
-    (row, subtitle, b.clone())
+    set_row_key(&wrap_row.row, &b.id);
+    (wrap_row.row, wrap_row.subtitle, b.clone())
 }
 
-fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
+fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::ListBoxRow {
     let mut summary = idle_block_summary(b, now);
     if let Some(quota) = usage_quota_label(b) {
         summary.push_str(&format!(" · {quota}"));
     }
-    let row = adw::ActionRow::builder()
-        .title(glib_escape(&b.config.name))
-        .subtitle(glib_escape(&summary))
-        .activatable(true)
-        .build();
-    set_row_key(&row, &b.id);
-    row.add_prefix(&dot(&b.config.color));
+    let wrap_row = WrappingActionRow::new(&b.config.name, Some(&summary), true);
+    set_row_key(&wrap_row.row, &b.id);
+    wrap_row.add_prefix(&dot(&b.config.color));
     if b.usage_metering {
         let (text, class) = badge(b);
-        row.add_suffix(&pill(text, class));
+        wrap_row.add_action(&pill(text, class));
     }
     if b.commitment_locked {
-        row.add_suffix(&pill("Committed", "locked"));
+        wrap_row.add_action(&pill("Committed", "locked"));
     }
     if b.config.lock != LockKind::None {
-        row.add_suffix(&decorative_lock_icon(b.config.lock));
+        wrap_row.add_action(&decorative_lock_icon(b.config.lock));
     }
     if let Some(&[start_ts, _]) = b.upcoming_sessions.first() {
-        row.add_suffix(&pill(&format!("Starts {}", format_time(start_ts)), "break"));
+        wrap_row.add_action(&pill(&format!("Starts {}", format_time(start_ts)), "break"));
         if !b.settings_locked {
             let cancel = text_button_labeled(
                 "Cancel",
@@ -267,31 +218,19 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
             );
             set_control_name(&cancel, "cancel-scheduled");
             {
-                let (ctx, id, name) = (ctx.clone(), b.id.clone(), b.config.name.clone());
+                let (ctx, id) = (ctx.clone(), b.id.clone());
                 cancel.connect_clicked(move |btn| {
-                    let focus_guard = AsyncFocusGuard::capture(btn);
-                    btn.set_sensitive(false);
-                    let (ctx2, btn, id, name) =
-                        (ctx.clone(), btn.clone(), id.clone(), name.clone());
-                    ctx.act(
-                        move |c| c.cancel_scheduled_session(&id, start_ts),
-                        move |res| {
-                            btn.set_sensitive(true);
-                            if res.is_some() {
-                                ctx2.toast(&format!("Cancelled scheduled session for “{name}”"));
-                            } else {
-                                focus_guard.restore();
-                            }
-                        },
-                    );
+                    if let Some(b) = ctx.store.block(&id) {
+                        dialogs::cancel_scheduled_session(&ctx, &b, start_ts, btn);
+                    }
                 });
             }
-            row.add_suffix(&cancel);
+            wrap_row.add_action(&cancel);
         }
     }
     if b.config.schedule_enabled && !b.config.schedule.is_empty() {
         if let Some(paused_text) = schedule_paused_pill_text(b, now) {
-            row.add_suffix(&pill(&paused_text, "break"));
+            wrap_row.add_action(&pill(&paused_text, "break"));
             let resume = text_button_labeled(
                 "Resume schedule",
                 &["flat"],
@@ -306,7 +245,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     }
                 });
             }
-            row.add_suffix(&resume);
+            wrap_row.add_action(&resume);
         } else {
             let skip = text_button_labeled(
                 "Skip next",
@@ -329,7 +268,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     }
                 });
             }
-            row.add_suffix(&skip);
+            wrap_row.add_action(&skip);
 
             let pause_tooltip = if b.commitment_locked {
                 if b.config.lock.is_strict() {
@@ -354,7 +293,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     }
                 });
             }
-            row.add_suffix(&pause);
+            wrap_row.add_action(&pause);
         }
     }
     let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
@@ -363,11 +302,9 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
         let (ctx, b) = (ctx.clone(), b.clone());
         start.connect_clicked(move |_| dialogs::start(&ctx, &b, None));
     }
-    row.add_suffix(&start);
-    row.add_suffix(&decorative_icon("go-next-symbolic"));
-    let (ctx, b) = (ctx.clone(), b.clone());
-    row.connect_activated(move |_| editor::open(&ctx, Some(&b)));
-    row
+    wrap_row.add_action(&start);
+    wrap_row.add_action(&decorative_icon("go-next-symbolic"));
+    wrap_row.row
 }
 
 struct HeroWidgets {
@@ -378,7 +315,7 @@ struct HeroWidgets {
 }
 
 impl HeroWidgets {
-    fn new(ctx: &Rc<Ctx>, create_btn: &gtk::Button, quick_start_btn: &gtk::Button) -> Self {
+    fn new(ctx: &Rc<Ctx>, create_actions: &adw::WrapBox, quick_start_btn: &gtk::Button) -> Self {
         let hero = gtk::Box::builder().spacing(32).build();
         hero.add_css_class("hero");
         let ring = Ring::new(176);
@@ -401,7 +338,7 @@ impl HeroWidgets {
             .build();
         info.append(&title);
         info.append(&subtitle);
-        info.append(create_btn);
+        info.append(create_actions);
         info.append(quick_start_btn);
         hero.append(&info);
 
@@ -500,35 +437,90 @@ struct ListWidgets {
     others_list: gtk::ListBox,
     search: SearchController,
     start_session_btn: gtk::Button,
+    create_actions: adw::WrapBox,
     create_btn: gtk::Button,
+    import_btn: gtk::Button,
     new_btn: gtk::Button,
     starters: StarterSection,
+    live_rows: RefCell<Vec<(gtk::Label, String)>>,
 }
 
 impl ListWidgets {
-    fn rebuild_idle(&self, ctx: &Rc<Ctx>, idle: &[&BlockStatus], now: f64) {
+    fn rebuild_filtered(
+        &self,
+        ctx: &Rc<Ctx>,
+        active: &[&BlockStatus],
+        idle: &[&BlockStatus],
+        now: f64,
+    ) {
+        let running_fallbacks: [&gtk::Widget; 4] = [
+            self.search.search_entry.upcast_ref(),
+            self.others_list.upcast_ref(),
+            self.create_btn.upcast_ref(),
+            self.new_btn.upcast_ref(),
+        ];
         let idle_fallbacks: [&gtk::Widget; 4] = [
             self.search.search_entry.upcast_ref(),
             self.running_list.upcast_ref(),
             self.create_btn.upcast_ref(),
             self.new_btn.upcast_ref(),
         ];
+        let empty_fallbacks: [&gtk::Widget; 5] = [
+            self.search.search_entry.upcast_ref(),
+            self.running_list.upcast_ref(),
+            self.others_list.upcast_ref(),
+            self.create_btn.upcast_ref(),
+            self.new_btn.upcast_ref(),
+        ];
+
         let query = self.search.query();
         let trimmed = query.trim();
-        let filtered_idle = filter_idle_blocks(idle, &query);
+        let filtered_active = filter_blocks(active, &query);
+        let filtered_idle = filter_blocks(idle, &query);
 
-        let has_idle = !idle.is_empty();
-        let show_empty = should_show_search_empty(has_idle, &query, filtered_idle.len());
+        let has_blocks = !active.is_empty() || !idle.is_empty();
+        let show_empty = should_show_search_empty(
+            has_blocks,
+            &query,
+            filtered_active.len() + filtered_idle.len(),
+        );
 
+        let mut live_rows = self.live_rows.borrow_mut();
+        live_rows.clear();
+        rebuild_listbox(&self.running_list, &running_fallbacks, |list| {
+            for b in &filtered_active {
+                let (row, subtitle, b) = active_row(ctx, b, now);
+                list.append(&row);
+                live_rows.push((subtitle, b.id));
+            }
+            self.running.set_visible(!filtered_active.is_empty());
+        });
+        drop(live_rows);
+
+        let others_visible = !filtered_idle.is_empty();
         rebuild_listbox(&self.others_list, &idle_fallbacks, |list| {
             for b in &filtered_idle {
                 list.append(&idle_row(ctx, b, now));
             }
-            self.others_list.set_visible(!filtered_idle.is_empty());
+            self.others_list.set_visible(others_visible);
+            if others_visible {
+                self.others.set_visible(true);
+            }
         });
+        if !others_visible {
+            set_visible_with_fallback(&self.others, false, &idle_fallbacks);
+        }
+
         self.search
-            .sync_empty_state(show_empty, trimmed, &idle_fallbacks);
-        self.others.set_visible(has_idle);
+            .sync_empty_state(show_empty, trimmed, &empty_fallbacks);
+    }
+
+    fn update_live_subtitles(&self, status: &Status, now: f64) {
+        for (subtitle, id) in self.live_rows.borrow().iter() {
+            if let Some(b) = status.blocks.iter().find(|b| b.id == *id) {
+                subtitle.set_label(&live_line(b, now));
+            }
+        }
     }
 
     fn rebuild(
@@ -538,46 +530,35 @@ impl ListWidgets {
         active: &[&BlockStatus],
         idle: &[&BlockStatus],
         now: f64,
-        live_rows: &mut Vec<(gtk::Label, String)>,
     ) {
-        let running_fallbacks: [&gtk::Widget; 3] = [
-            self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
-        ];
         if status.blocks.is_empty() {
+            self.create_actions.set_visible(true);
             self.create_btn.set_visible(true);
+            self.import_btn.set_visible(true);
             self.starters.sync(true, &ctx.store.capabilities());
         }
-        live_rows.clear();
-        rebuild_listbox(&self.running_list, &running_fallbacks, |list| {
-            for b in active {
-                let (row, subtitle, b) = active_row(ctx, b, now);
-                list.append(&row);
-                live_rows.push((subtitle, b.id));
-            }
-            self.running.set_visible(!active.is_empty());
-        });
 
-        let has_idle = !idle.is_empty();
+        let has_blocks = !status.blocks.is_empty();
         let header_fallbacks: [&gtk::Widget; 4] = [
             self.others_list.upcast_ref(),
             self.running_list.upcast_ref(),
             self.create_btn.upcast_ref(),
             self.new_btn.upcast_ref(),
         ];
-        self.search.sync_availability(has_idle, &header_fallbacks);
+        self.search.sync_availability(has_blocks, &header_fallbacks);
         set_visible_with_fallback(&self.start_session_btn, idle.len() >= 2, &header_fallbacks);
 
-        self.rebuild_idle(ctx, idle, now);
+        self.rebuild_filtered(ctx, active, idle, now);
 
-        if !status.blocks.is_empty() {
+        if has_blocks {
             let empty_hide_fallbacks: [&gtk::Widget; 3] = [
                 self.running_list.upcast_ref(),
                 self.others_list.upcast_ref(),
                 self.new_btn.upcast_ref(),
             ];
             set_visible_with_fallback(&self.create_btn, false, &empty_hide_fallbacks);
+            set_visible_with_fallback(&self.import_btn, false, &empty_hide_fallbacks);
+            set_visible_with_fallback(&self.create_actions, false, &empty_hide_fallbacks);
             set_visible_with_fallback(self.starters.widget(), false, &empty_hide_fallbacks);
             self.starters.sync(false, &ctx.store.capabilities());
         }
@@ -587,32 +568,33 @@ impl ListWidgets {
 struct DashboardUpdater {
     ctx: Rc<Ctx>,
     hero: HeroWidgets,
+    readiness: SetupReadinessCard,
     lists: Rc<ListWidgets>,
     quick_start: QuickStartController,
     sig: RefCell<DashboardSig>,
     last_start_cache: RefCell<(Option<String>, u32)>,
     counts_cache: RefCell<EnforcingCountsCache>,
     break_tracker: RefCell<BreakRingTracker>,
-    live_rows: RefCell<Vec<(gtk::Label, String)>>,
 }
 
 impl DashboardUpdater {
     fn new(
         ctx: Rc<Ctx>,
         hero: HeroWidgets,
+        readiness: SetupReadinessCard,
         lists: Rc<ListWidgets>,
         quick_start: QuickStartController,
     ) -> Self {
         Self {
             ctx,
             hero,
+            readiness,
             lists,
             quick_start,
             sig: RefCell::new(DashboardSig::default()),
             last_start_cache: RefCell::new(prefs::last_start()),
             counts_cache: RefCell::new(EnforcingCountsCache::default()),
             break_tracker: RefCell::new(BreakRingTracker::default()),
-            live_rows: RefCell::default(),
         }
     }
 
@@ -620,21 +602,17 @@ impl DashboardUpdater {
         let Some(s) = self.ctx.store.status() else {
             return;
         };
+        let caps = self.ctx.store.capabilities();
         let now = deepwork_core::now();
         let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
         let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
 
         if self.sig.borrow_mut().changed(&s, now) {
             *self.last_start_cache.borrow_mut() = prefs::last_start();
-            let mut rows = self.live_rows.borrow_mut();
-            self.lists
-                .rebuild(&self.ctx, &s, &active, &idle, now, &mut rows);
+            self.lists.rebuild(&self.ctx, &s, &active, &idle, now);
         }
-        for (subtitle, id) in self.live_rows.borrow().iter() {
-            if let Some(b) = s.blocks.iter().find(|b| b.id == *id) {
-                subtitle.set_label(&live_line(b, now));
-            }
-        }
+        self.readiness.update(&s, &caps);
+        self.lists.update_live_subtitles(&s, now);
 
         let frozen = s.frozen_until > now;
         let (last_id, last_minutes) = self.last_start_cache.borrow().clone();
@@ -683,10 +661,33 @@ fn build_create_button(ctx: &Rc<Ctx>) -> gtk::Button {
         lbl.set_justify(gtk::Justification::Center);
     }
     create_btn.set_halign(gtk::Align::Start);
-    create_btn.set_margin_top(14);
     let ctx = ctx.clone();
     create_btn.connect_clicked(move |_| editor::open(&ctx, None));
     create_btn
+}
+
+fn build_import_button(ctx: &Rc<Ctx>) -> gtk::Button {
+    let import_btn = text_button("Import from Cold Turkey, LeechBlock, or backup", &["pill"]);
+    if let Some(lbl) = import_btn.child().and_downcast::<gtk::Label>() {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        lbl.set_justify(gtk::Justification::Center);
+    }
+    import_btn.set_halign(gtk::Align::Start);
+    let ctx = ctx.clone();
+    import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
+    import_btn
+}
+
+fn build_empty_actions(create_btn: &gtk::Button, import_btn: &gtk::Button) -> adw::WrapBox {
+    let actions = adw::WrapBox::builder()
+        .child_spacing(10)
+        .line_spacing(8)
+        .margin_top(14)
+        .build();
+    actions.append(create_btn);
+    actions.append(import_btn);
+    actions
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -705,14 +706,21 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     // ---------------------------------------------------------------- hero
     let create_btn = build_create_button(ctx);
+    let import_btn = build_import_button(ctx);
+    let create_actions = build_empty_actions(&create_btn, &import_btn);
     let quick_start = QuickStartController::new();
-    let hero_widgets = HeroWidgets::new(ctx, &create_btn, &quick_start.button);
+    let hero_widgets = HeroWidgets::new(ctx, &create_actions, &quick_start.button);
     content.append(&hero_widgets.hero);
+
+    let readiness = SetupReadinessCard::new(ctx);
+    content.append(readiness.widget());
 
     let starters = StarterSection::new(ctx);
     content.append(starters.widget());
 
     // ---------------------------------------------------------------- lists
+    content.append(&search.search_bar);
+
     let running = adw::PreferencesGroup::builder()
         .title("Running now")
         .build();
@@ -743,13 +751,27 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     others_list.add_css_class("boxed-list");
+    {
+        let ctx = ctx.clone();
+        others_list.connect_row_activated(move |_, row| {
+            if let Some(id) = row_key(row)
+                && let Some(b) = ctx.store.block(&id)
+            {
+                editor::open(&ctx, Some(&b));
+            }
+        });
+    }
 
-    let others_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    others_body.append(&search.search_bar);
-    others_body.append(&others_list);
-    others_body.append(&search.search_empty);
-    others.add(&others_body);
+    others.add(&others_list);
     content.append(&others);
+    content.append(&search.search_empty);
+
+    readiness.set_focus_fallbacks(vec![
+        create_btn.clone().upcast(),
+        running_list.clone().upcast(),
+        others_list.clone().upcast(),
+        new_btn.clone().upcast(),
+    ]);
 
     starters.set_focus_fallbacks(vec![
         running_list.clone().upcast(),
@@ -775,9 +797,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         others_list,
         search: search.clone(),
         start_session_btn,
+        create_actions,
         create_btn,
+        import_btn,
         new_btn,
         starters,
+        live_rows: RefCell::default(),
     });
 
     {
@@ -788,11 +813,17 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             &list_widgets.running_list,
             &list_widgets.create_btn,
             &list_widgets.new_btn,
-            move |ctx, idle, now| lw_search.rebuild_idle(ctx, idle, now),
+            move |ctx, active, idle, now| lw_search.rebuild_filtered(ctx, active, idle, now),
         );
     }
 
-    let updater = DashboardUpdater::new(ctx.clone(), hero_widgets, list_widgets, quick_start);
+    let updater = DashboardUpdater::new(
+        ctx.clone(),
+        hero_widgets,
+        readiness,
+        list_widgets,
+        quick_start,
+    );
     updater.update();
     ctx.store.subscribe_ui(move || updater.update());
 

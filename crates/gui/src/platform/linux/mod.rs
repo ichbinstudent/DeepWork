@@ -2,4 +2,5 @@
 //! through desktop files, `/proc` and systemd scopes.
 
 pub mod apps;
+pub mod hotkeys;
 pub mod tray;

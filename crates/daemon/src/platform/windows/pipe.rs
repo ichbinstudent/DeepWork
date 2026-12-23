@@ -123,7 +123,7 @@ impl Drop for ImpersonationGuard {
 
 /// Create an anonymous, manual-reset, initially non-signaled Win32 event for
 /// overlapped I/O.
-fn create_event() -> io::Result<OwnedHandle> {
+pub(super) fn create_event() -> io::Result<OwnedHandle> {
     // SAFETY: valid null pointers for default security and unnamed event.
     let event = unsafe { CreateEventW(null(), 1, 0, null()) };
     if event.is_null() {
@@ -135,7 +135,7 @@ fn create_event() -> io::Result<OwnedHandle> {
 
 /// Convert a `Duration` into a Win32 millisecond timeout, clamped below
 /// `INFINITE` (`u32::MAX`) so callers always get a bounded wait.
-fn timeout_millis(timeout: Duration) -> u32 {
+pub(super) fn timeout_millis(timeout: Duration) -> u32 {
     let ms = u32::try_from(timeout.as_millis())
         .unwrap_or(u32::MAX - 1)
         .min(u32::MAX - 1);
@@ -151,7 +151,7 @@ fn timeout_millis(timeout: Duration) -> u32 {
 /// # Safety
 /// `h` must be a valid overlapped handle with an in-flight I/O operation
 /// associated with `ov` and `event`.
-unsafe fn wait_overlapped(
+pub(super) unsafe fn wait_overlapped(
     h: HANDLE,
     event: &OwnedHandle,
     ov: &mut OVERLAPPED,

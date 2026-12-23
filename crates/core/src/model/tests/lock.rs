@@ -1,5 +1,5 @@
 use super::super::*;
-use super::block;
+use super::{block, validate_config_at, weakening_reasons};
 
 #[test]
 fn manual_session_and_locks() {
@@ -11,7 +11,12 @@ fn manual_session_and_locks() {
     assert!(!b.locked(now, "boot"));
     b.rt.session_start = now;
     b.rt.session_until = now + 3600.0;
-    assert!(b.enforcing(now) && b.session_locked(now, "boot") && b.settings_locked(now, "boot"));
+    assert!(
+        b.in_window(now)
+            && !b.on_break(now)
+            && b.session_locked(now, "boot")
+            && b.settings_locked(now, "boot")
+    );
     // Unlocking the session does not unlock settings.
     b.rt.session_unlocked_until = now + 300.0;
     assert!(!b.session_locked(now, "boot"));
@@ -24,7 +29,7 @@ fn manual_session_and_locks() {
     assert!(b.session_locked(now + 400.0, "boot"));
     assert!(!b.settings_locked(now + 400.0, "boot"));
     assert!(!b.locked(now + 4000.0, "boot"));
-    assert!(!b.enforcing(now + 4000.0));
+    assert!(!(b.in_window(now + 4000.0) && !b.on_break(now + 4000.0)));
 }
 
 #[test]
@@ -147,6 +152,8 @@ fn cooldown_config_validation_weakening_and_serde_defaults() {
     assert_eq!(old_cfg.cooldown_minutes, DEFAULT_COOLDOWN_MINUTES);
     let old_rt: BlockRuntime = serde_json::from_str(r#"{"session_until":100.0}"#).unwrap();
     assert_eq!(old_rt.cooldown_unlock_at, 0.0);
+    assert_eq!(old_rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(old_rt.cooldown_unlock_extensions, 0);
     assert_eq!(old_rt.undo_grace_until, 0.0);
 
     // Clamping cooldown_minutes to 5..=120.
@@ -188,7 +195,6 @@ fn unlock_scope_presentation_and_grace_durations() {
     assert_eq!(SETTINGS_UNLOCK_GRACE, 900.0);
 
     assert_eq!(UnlockScope::Session.grace_seconds(), SESSION_UNLOCK_GRACE);
-    assert_eq!(UnlockScope::Session.grace_minutes(), 5);
     assert_eq!(UnlockScope::Session.grace_label(), "5 minutes");
     assert_eq!(UnlockScope::Session.label(), "Session");
     assert_eq!(UnlockScope::Session.dialog_title(), "Unlock session");
@@ -205,7 +211,6 @@ fn unlock_scope_presentation_and_grace_durations() {
     assert_eq!(UnlockScope::Session.cli_arg(), "session");
 
     assert_eq!(UnlockScope::Settings.grace_seconds(), SETTINGS_UNLOCK_GRACE);
-    assert_eq!(UnlockScope::Settings.grace_minutes(), 15);
     assert_eq!(UnlockScope::Settings.grace_label(), "15 minutes");
     assert_eq!(UnlockScope::Settings.label(), "Settings");
     assert_eq!(UnlockScope::Settings.dialog_title(), "Unlock settings");
@@ -257,7 +262,7 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
         b.rt.usage_used.insert(today.clone(), 60.0);
         assert!(b.usage_metering_protected(now), "{lock:?}");
         assert!(!b.in_window(now), "{lock:?}");
-        assert!(!b.enforcing(now), "{lock:?}");
+        assert!(!(b.in_window(now) && !b.on_break(now)), "{lock:?}");
         assert!(!b.session_locked(now, "boot-a"), "{lock:?}");
         assert!(b.hardcore_until(now).is_none(), "{lock:?}");
         assert!(b.settings_locked(now, "boot-a"), "{lock:?}");
@@ -374,6 +379,47 @@ fn exit_cooldown_deserializes_legacy_f64_and_structured_json() {
 }
 
 #[test]
+fn cooldown_claim_extension_bounds_and_legacy_runtime_fallback() {
+    use super::{
+        COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
+    };
+
+    // Legacy runtime JSON without cooldown_unlock_first_ready_at / cooldown_unlock_extensions.
+    let legacy_json = r#"{
+        "session_until": 1700010000.0,
+        "cooldown_unlock_at": 1700000300.0
+    }"#;
+    let mut rt: BlockRuntime = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(rt.cooldown_unlock_at, 1700000300.0);
+    assert_eq!(rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(rt.cooldown_unlock_extensions, 0);
+    assert_eq!(rt.cooldown_effective_first_ready_at(), 1700000300.0);
+    assert!(!rt.can_extend_cooldown(1700000299.0));
+    assert!(rt.can_extend_cooldown(1700000300.0));
+    assert!(rt.can_extend_cooldown(1700000300.0 + COOLDOWN_CLAIM_WINDOW - 1.0));
+    assert!(!rt.can_extend_cooldown(1700000300.0 + COOLDOWN_CLAIM_WINDOW));
+
+    // Count cap enforced at COOLDOWN_CLAIM_MAX_EXTENSIONS.
+    rt.cooldown_unlock_first_ready_at = 1700000300.0;
+    rt.cooldown_unlock_extensions = COOLDOWN_CLAIM_MAX_EXTENSIONS;
+    assert!(!rt.can_extend_cooldown(1700000300.0 + 10.0));
+
+    // Lifetime cap enforced even when extension count is below the cap.
+    rt.cooldown_unlock_extensions = 1;
+    let at_lifetime_cap = rt.cooldown_unlock_first_ready_at + COOLDOWN_CLAIM_MAX_LIFETIME;
+    rt.cooldown_unlock_at = at_lifetime_cap - 10.0;
+    assert!(rt.can_extend_cooldown(at_lifetime_cap - 1.0));
+    assert!(!rt.can_extend_cooldown(at_lifetime_cap));
+
+    // clear_cooldown_unlock resets all three fields together.
+    assert!(rt.clear_cooldown_unlock());
+    assert_eq!(rt.cooldown_unlock_at, 0.0);
+    assert_eq!(rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(rt.cooldown_unlock_extensions, 0);
+    assert!(!rt.clear_cooldown_unlock());
+}
+
+#[test]
 fn undo_grace_ends_on_scheduled_and_usage_windows() {
     use super::{MON, ts, ts_in};
 
@@ -437,4 +483,45 @@ fn undo_grace_ends_on_scheduled_and_usage_windows() {
     assert!(b.session_locked(noon_local, "boot"));
     assert!(b.settings_locked(noon_local, "boot"));
     assert!(b.hardcore_until(noon_local).is_some());
+
+    // Outside weekly schedules and usage exhaustion, an active one-off session
+    // also ends undo grace immediately.
+    let one_off_start = ts_in(2026, 11, MON, 15, 0, &utc);
+    let before_one_off = one_off_start - 10.0;
+    let mut one_off_block = block(BlockConfig {
+        lock: LockKind::Hardcore,
+        one_off_sessions: vec![[one_off_start, one_off_start + 1800.0]],
+        ..Default::default()
+    });
+    let empty_compiled = CompiledSchedule::new(&one_off_block.config.schedule);
+    one_off_block.rt.session_start = before_one_off;
+    one_off_block.rt.session_until = before_one_off + 1800.0;
+    // Intentionally leave undo_grace_until past one_off_start to verify
+    // evaluation-time gating even if the stored timer was not capped.
+    one_off_block.rt.undo_grace_until = before_one_off + STRICT_UNDO_GRACE;
+
+    let mow_before_one_off = minute_of_week_in(before_one_off, &utc);
+    assert!(one_off_block.in_undo_grace_in(before_one_off, &utc));
+    assert!(one_off_block.in_undo_grace_at(
+        before_one_off,
+        &empty_compiled,
+        mow_before_one_off,
+        &utc
+    ));
+    assert!(one_off_block.in_undo_grace(before_one_off));
+    assert!(!one_off_block.session_locked(before_one_off, "boot"));
+    assert!(!one_off_block.settings_locked(before_one_off, "boot"));
+    assert_eq!(one_off_block.hardcore_until(before_one_off), None);
+
+    let mow_one_off = minute_of_week_in(one_off_start, &utc);
+    assert!(one_off_block.one_off_window(one_off_start).is_some());
+    assert!(!one_off_block.in_undo_grace_in(one_off_start, &utc));
+    assert!(!one_off_block.in_undo_grace_at(one_off_start, &empty_compiled, mow_one_off, &utc));
+    assert!(!one_off_block.in_undo_grace(one_off_start));
+    assert!(one_off_block.session_locked(one_off_start, "boot"));
+    assert!(one_off_block.settings_locked(one_off_start, "boot"));
+    assert_eq!(
+        one_off_block.hardcore_until(one_off_start),
+        Some(one_off_start + 1800.0)
+    );
 }

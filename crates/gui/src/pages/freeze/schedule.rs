@@ -36,6 +36,7 @@ pub(super) struct ScheduleSection {
     sched_error: FormError,
     save_btn: gtk::Button,
     reset_btn: gtk::Button,
+    undo_toast: Rc<RefCell<Option<gtk::glib::WeakRef<adw::Toast>>>>,
 }
 
 impl ScheduleSection {
@@ -139,6 +140,7 @@ impl ScheduleSection {
             sched_error: sched_error.clone(),
             save_btn,
             reset_btn,
+            undo_toast: Rc::default(),
         };
 
         for (label, ranges) in schedule_presets() {
@@ -304,7 +306,19 @@ impl ScheduleSection {
         }
     }
 
+    fn dismiss_undo_toast(&self) {
+        if let Some(toast) = self
+            .undo_toast
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade())
+        {
+            toast.dismiss();
+        }
+    }
+
     fn sync_widgets(&self, ranges: &[[u32; 2]], enabled: bool) {
+        self.dismiss_undo_toast();
         self.state.borrow_mut().set_syncing(true);
         self.sched_switch.set_active(enabled);
         self.grid.set_ranges(ranges);
@@ -312,6 +326,7 @@ impl ScheduleSection {
     }
 
     fn apply_preset(&self, ctx: &Ctx, label: &str, ranges: &[[u32; 2]]) {
+        self.dismiss_undo_toast();
         self.sched_error.clear();
         let next = self.state.borrow_mut().apply_preset(ranges);
         self.grid.set_ranges(&next);
@@ -326,11 +341,28 @@ impl ScheduleSection {
     }
 
     fn on_grid_changed(&self, ranges: &[[u32; 2]]) {
+        self.dismiss_undo_toast();
         self.sched_error.clear();
         if let Some(normalized) = self.state.borrow_mut().apply_grid_change(ranges) {
             self.grid.set_ranges(&normalized);
         }
         self.refresh_draft_ui();
+    }
+
+    fn restore_grid_ranges(&self, ctx: &Ctx, previous: &[[u32; 2]]) {
+        self.dismiss_undo_toast();
+        self.sched_error.clear();
+        let normalized = self
+            .state
+            .borrow_mut()
+            .apply_grid_change(previous)
+            .unwrap_or_else(|| previous.to_vec());
+        self.grid.set_ranges(&normalized);
+        self.refresh_draft_ui();
+        ctx.announce(
+            "Restored previous schedule",
+            gtk::AccessibleAnnouncementPriority::Medium,
+        );
     }
 
     fn on_switch_toggled(&self, active: bool) {
@@ -464,7 +496,14 @@ impl ScheduleSection {
         focus_guard.restore_or_fallback(&[self.sched_switch.upcast_ref()]);
     }
 
+    pub(super) fn prompt_skip_next_freeze(&self, ctx: &Rc<Ctx>) {
+        self.on_skip_clicked(ctx, &self.skip_btn);
+    }
+
     fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
+        if !btn.is_sensitive() {
+            return;
+        }
         let focus_guard = AsyncFocusGuard::capture(btn);
         self.sched_error.clear();
 
@@ -524,6 +563,24 @@ impl ScheduleSection {
         let s = self.clone();
         self.grid.connect_changed(move |ranges| {
             s.on_grid_changed(&ranges);
+        });
+
+        let (s, ctx_partial) = (self.clone(), ctx.clone());
+        self.grid.connect_partial_modified(move |previous| {
+            s.dismiss_undo_toast();
+            let (s_undo, ctx_undo) = (s.clone(), ctx_partial.clone());
+            let toast =
+                ctx_partial.toast_with_action("Updated exact time span", "Undo", move || {
+                    s_undo.restore_grid_ranges(&ctx_undo, &previous);
+                });
+            *s.undo_toast.borrow_mut() = Some(toast.downgrade());
+        });
+
+        let undo_toast = self.undo_toast.clone();
+        self.grid.widget.connect_unmap(move |_| {
+            if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
+                toast.dismiss();
+            }
         });
 
         let s = self.clone();

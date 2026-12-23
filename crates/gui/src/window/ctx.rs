@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 
 use crate::announce::Announcer;
+use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
@@ -87,6 +88,7 @@ impl CustomListRefreshGuard {
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
+    pub hotkeys: Rc<HotkeyController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -99,11 +101,13 @@ pub struct Ctx {
     editor: EditorState,
     announcer: RefCell<Announcer>,
     refreshing_custom_lists: CustomListRefreshGuard,
+    skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Ctx {
     pub(super) fn new(
         store: Rc<Store>,
+        hotkeys: Rc<HotkeyController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
         narrow: adw::Breakpoint,
@@ -112,6 +116,7 @@ impl Ctx {
     ) -> Rc<Self> {
         let ctx = Rc::new(Self {
             store,
+            hotkeys,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),
@@ -121,6 +126,7 @@ impl Ctx {
             editor: EditorState::default(),
             announcer: RefCell::new(Announcer::new()),
             refreshing_custom_lists: CustomListRefreshGuard::default(),
+            skip_next_freeze: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -161,6 +167,28 @@ impl Ctx {
 
     pub fn toast(&self, msg: &str) {
         self.show_toast(msg, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
+    /// Show a non-blocking toast with an action button (such as "Undo") and
+    /// announce the message to assistive technologies.
+    pub fn toast_with_action(
+        &self,
+        msg: &str,
+        button_label: &str,
+        on_action: impl Fn() + 'static,
+    ) -> adw::Toast {
+        let t = adw::Toast::new(msg);
+        t.set_timeout(6);
+        t.set_button_label(Some(button_label));
+        let ran = std::cell::Cell::new(false);
+        t.connect_button_clicked(move |_| {
+            if !ran.replace(true) {
+                on_action();
+            }
+        });
+        self.toasts.add_toast(t.clone());
+        self.announce(msg, gtk::AccessibleAnnouncementPriority::Medium);
+        t
     }
 
     /// Show an error toast and announce it at high priority to assistive
@@ -395,5 +423,19 @@ impl Ctx {
     /// Returns `true` while custom list `id` has an in-flight URL refresh.
     pub fn is_custom_list_refreshing(&self, id: &str) -> bool {
         self.refreshing_custom_lists.is_refreshing(id)
+    }
+
+    /// Register the Freeze page callback that opens the skip-next-freeze
+    /// confirmation dialog and handles cooldown display.
+    pub fn set_skip_next_freeze(&self, handler: Rc<dyn Fn()>) {
+        *self.skip_next_freeze.borrow_mut() = Some(handler);
+    }
+
+    /// Invoke the Freeze page skip-next-freeze confirmation and cooldown flow.
+    pub fn skip_next_freeze(&self) {
+        let handler = self.skip_next_freeze.borrow().clone();
+        if let Some(f) = handler {
+            f();
+        }
     }
 }

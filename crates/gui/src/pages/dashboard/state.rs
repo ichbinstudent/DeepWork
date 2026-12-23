@@ -4,10 +4,11 @@
 use std::collections::BTreeSet;
 
 use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::{BlockStatus, Status};
+use deepwork_core::protocol::{BlockStatus, Capabilities, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
+use crate::pages::settings::browser_protection_display;
 use crate::util::{all_apps_but, all_websites_but, plural, short_duration, usage_quota_label};
 use crate::widgets::ring::{RingColor, RingMode};
 
@@ -641,4 +642,31 @@ pub(crate) fn select_quick_start_target(
         duration_minutes,
         label: format!("Start {} · {dur}", block.config.name),
     })
+}
+
+/// Pure display state for the first-run protection readiness card on the Focus page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadinessCardState {
+    pub visible: bool,
+    pub browser_icon: &'static str,
+    pub browser_summary: String,
+    pub browser_warnings: Vec<(String, String)>,
+    pub show_https_filter_hint: bool,
+}
+
+/// Derive the Focus page protection readiness card state from dismissal preference,
+/// live daemon status, and platform capabilities.
+pub(crate) fn derive_readiness_card_state(
+    dismissed: bool,
+    status: &Status,
+    caps: &Capabilities,
+) -> ReadinessCardState {
+    let bp = browser_protection_display(&status.browser_policies, caps);
+    ReadinessCardState {
+        visible: !dismissed,
+        browser_icon: bp.icon,
+        browser_summary: bp.summary,
+        browser_warnings: bp.warnings,
+        show_https_filter_hint: caps.https_filter && !status.settings.https_filter,
+    }
 }

@@ -1,0 +1,105 @@
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  font: 14px/1.45 system-ui, -apple-system, sans-serif;
+  width: 280px;
+  margin: 0;
+  padding: 14px;
+  box-sizing: border-box;
+  background: #f6f5f4;
+  color: #2e3436;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+h1 {
+  font-size: 15px;
+  margin: 0;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+}
+
+.row + .row {
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.label {
+  opacity: 0.72;
+}
+
+.val {
+  font-weight: 600;
+}
+
+.badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.badge.connected {
+  background: rgba(46, 194, 126, 0.16);
+  color: #1b8a5a;
+}
+
+.badge.disconnected {
+  background: rgba(224, 27, 36, 0.14);
+  color: #a51d2d;
+}
+
+.hint {
+  font-size: 12px;
+  opacity: 0.78;
+  margin: 10px 0 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+@media (prefers-color-scheme: dark) {
+  body {
+    background: #222226;
+    color: #eee;
+  }
+
+  .card {
+    background: #2e2e33;
+    border-color: rgba(255, 255, 255, 0.1);
+  }
+
+  .row + .row {
+    border-top-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .badge.connected {
+    background: rgba(46, 194, 126, 0.22);
+    color: #57e389;
+  }
+
+  .badge.disconnected {
+    background: rgba(224, 27, 36, 0.22);
+    color: #ff7b63;
+  }
+}

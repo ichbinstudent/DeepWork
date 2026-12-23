@@ -6,9 +6,12 @@ use std::hash::BuildHasherDefault;
 use serde_json::Value;
 
 use super::domain_list::{
-    FastHasher, ParsedDomainList, normalize_strict_domain, parse_domain_list_with_exceptions,
+    FastHasher, ParsedDomainList, normalize_import_website_rule, parse_domain_list_with_exceptions,
 };
-use crate::model::{BlockConfig, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES, Settings, WebsiteMode};
+use crate::model::{
+    AppMode, BlockConfig, MAX_APPS, MAX_BLOCK_NAME_CHARS, MAX_WEBSITES, MAX_WINDOW_TITLES,
+    Settings, WebsiteMode, normalize_app_rule, normalize_window_title,
+};
 use crate::protocol::{EXPORT_FORMAT_VERSION, ExportBlock, ExportBundle};
 
 /// Supported third-party blocker export formats.
@@ -34,39 +37,64 @@ pub struct CompetitorImport {
     pub bundle: ExportBundle,
     pub imported_domains: usize,
     pub imported_exceptions: usize,
+    pub imported_window_titles: usize,
+    pub imported_apps: usize,
+    pub imported_usage_limits: usize,
     pub skipped_rules: usize,
 }
 
-/// Deduplicating domain collector that enforces [`MAX_WEBSITES`] and tracks skipped entries.
-struct CappedDomainSet {
+/// Deduplicating rule collector that enforces a per-block capacity limit and
+/// tracks skipped entries.
+struct CappedRuleSet {
     seen: HashSet<String, BuildHasherDefault<FastHasher>>,
     items: Vec<String>,
+    max: usize,
     skipped: usize,
 }
 
-impl CappedDomainSet {
-    fn new() -> Self {
+impl CappedRuleSet {
+    fn new(max: usize) -> Self {
         Self {
             seen: HashSet::with_hasher(BuildHasherDefault::default()),
             items: Vec::new(),
+            max,
             skipped: 0,
         }
     }
 
-    fn insert(&mut self, domain: String) {
-        if !self.seen.insert(domain.clone()) {
+    fn insert_with_key(&mut self, value: String, key: String) {
+        if !self.seen.insert(key) {
             return;
         }
-        if self.items.len() < MAX_WEBSITES {
-            self.items.push(domain);
+        if self.items.len() < self.max {
+            self.items.push(value);
         } else {
             self.skipped += 1;
         }
     }
 
-    fn push_normalized(&mut self, raw: &str) {
-        if let Some(d) = normalize_strict_domain(raw, false) {
-            self.insert(d.into_owned());
+    fn push_website(&mut self, raw: &str) {
+        if let Some(rule) = normalize_import_website_rule(raw, false) {
+            let key = rule.clone();
+            self.insert_with_key(rule, key);
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    fn push_window_title(&mut self, raw: &str) {
+        if let Ok(title) = normalize_window_title(raw) {
+            let key = title.to_lowercase();
+            self.insert_with_key(title, key);
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    fn push_app(&mut self, raw: &str) {
+        if let Ok(app) = normalize_app_rule(raw, AppMode::Block) {
+            let key = app.to_lowercase();
+            self.insert_with_key(app, key);
         } else {
             self.skipped += 1;
         }
@@ -78,32 +106,43 @@ impl CappedDomainSet {
 }
 
 #[derive(Default)]
+struct ParsedCompetitorBlock {
+    block: Option<ExportBlock>,
+    domains: usize,
+    exceptions: usize,
+    window_titles: usize,
+    apps: usize,
+    usage_limits: usize,
+    skipped: usize,
+}
+
+#[derive(Default)]
 struct ImportAccumulator {
     blocks: Vec<ExportBlock>,
     imported_domains: usize,
     imported_exceptions: usize,
+    imported_window_titles: usize,
+    imported_apps: usize,
+    imported_usage_limits: usize,
     skipped_rules: usize,
 }
 
 impl ImportAccumulator {
-    fn push_block(
-        &mut self,
-        block: Option<ExportBlock>,
-        domains: usize,
-        exceptions: usize,
-        skipped: usize,
-    ) {
-        if let Some(b) = block {
+    fn push_block(&mut self, parsed: ParsedCompetitorBlock) {
+        if let Some(b) = parsed.block {
             self.blocks.push(b);
         }
-        self.imported_domains += domains;
-        self.imported_exceptions += exceptions;
-        self.skipped_rules += skipped;
+        self.imported_domains += parsed.domains;
+        self.imported_exceptions += parsed.exceptions;
+        self.imported_window_titles += parsed.window_titles;
+        self.imported_apps += parsed.apps;
+        self.imported_usage_limits += parsed.usage_limits;
+        self.skipped_rules += parsed.skipped;
     }
 
     fn push_cold_turkey_block(&mut self, obj: &serde_json::Map<String, Value>, default_name: &str) {
-        let (block, domains, exceptions, skipped) = parse_cold_turkey_block(obj, default_name);
-        self.push_block(block, domains, exceptions, skipped);
+        let parsed = parse_cold_turkey_block(obj, default_name);
+        self.push_block(parsed);
     }
 
     fn into_import(
@@ -114,11 +153,11 @@ impl ImportAccumulator {
         if self.blocks.is_empty() {
             return Err(if self.skipped_rules > 0 {
                 format!(
-                    "No supported websites found in {empty_label} export ({} unsupported rules skipped)",
+                    "No supported rules found in {empty_label} export ({} unsupported rules skipped)",
                     self.skipped_rules
                 )
             } else {
-                format!("No supported websites found in {empty_label} export")
+                format!("No supported rules found in {empty_label} export")
             });
         }
 
@@ -136,6 +175,9 @@ impl ImportAccumulator {
             },
             imported_domains: self.imported_domains,
             imported_exceptions: self.imported_exceptions,
+            imported_window_titles: self.imported_window_titles,
+            imported_apps: self.imported_apps,
+            imported_usage_limits: self.imported_usage_limits,
             skipped_rules: self.skipped_rules,
         })
     }
@@ -173,21 +215,36 @@ fn count_unsupported_json_field(obj: &serde_json::Map<String, Value>, keys: &[&s
 }
 
 fn has_cold_turkey_block_fields(obj: &serde_json::Map<String, Value>) -> bool {
-    ["web", "websites", "sites", "exceptions", "webExceptions"]
-        .iter()
-        .any(|k| obj.get(*k).is_some_and(Value::is_array))
+    [
+        "web",
+        "websites",
+        "sites",
+        "exceptions",
+        "webExceptions",
+        "allow",
+        "win",
+        "windows",
+        "windowTitles",
+        "apps",
+        "applications",
+        "exe",
+    ]
+    .iter()
+    .any(|k| obj.get(*k).is_some_and(Value::is_array))
 }
 
 fn ingest_cold_turkey_item(
     item: &Value,
     exceptions_only: bool,
     is_whitelist: bool,
-    domains: &mut CappedDomainSet,
-    exceptions: &mut CappedDomainSet,
+    domains: &mut CappedRuleSet,
+    exceptions: &mut CappedRuleSet,
     skipped: &mut usize,
 ) {
     let Some(raw) = item.as_str() else {
-        *skipped += 1;
+        if is_non_empty_json_entry(item) {
+            *skipped += 1;
+        }
         return;
     };
     let trimmed = raw.trim();
@@ -200,9 +257,9 @@ fn ingest_cold_turkey_item(
             *skipped += 1;
             return;
         }
-        exceptions.push_normalized(stripped.unwrap_or(trimmed));
+        exceptions.push_website(stripped.unwrap_or(trimmed));
     } else {
-        domains.push_normalized(trimmed);
+        domains.push_website(trimmed);
     }
 }
 
@@ -211,8 +268,8 @@ fn ingest_cold_turkey_entries(
     keys: &[&str],
     exceptions_only: bool,
     is_whitelist: bool,
-    domains: &mut CappedDomainSet,
-    exceptions: &mut CappedDomainSet,
+    domains: &mut CappedRuleSet,
+    exceptions: &mut CappedRuleSet,
     skipped: &mut usize,
 ) {
     for key in keys {
@@ -232,10 +289,46 @@ fn ingest_cold_turkey_entries(
     }
 }
 
+fn ingest_cold_turkey_string_rules(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    target: &mut CappedRuleSet,
+    push: impl Fn(&mut CappedRuleSet, &str),
+    skipped: &mut usize,
+) {
+    for key in keys {
+        let Some(val) = obj.get(*key) else { continue };
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        Value::String(raw) => {
+                            let trimmed = raw.trim();
+                            if !trimmed.is_empty() {
+                                push(target, trimmed);
+                            }
+                        }
+                        Value::Null => {}
+                        _ => *skipped += 1,
+                    }
+                }
+            }
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    push(target, trimmed);
+                }
+            }
+            Value::Object(map) if !map.is_empty() => *skipped += map.len(),
+            _ => {}
+        }
+    }
+}
+
 fn parse_cold_turkey_block(
     obj: &serde_json::Map<String, Value>,
     default_name: &str,
-) -> (Option<ExportBlock>, usize, usize, usize) {
+) -> ParsedCompetitorBlock {
     let name = sanitize_block_name(
         obj.get("name")
             .or_else(|| obj.get("listName"))
@@ -252,8 +345,10 @@ fn parse_cold_turkey_block(
         WebsiteMode::Block
     };
 
-    let mut domains = CappedDomainSet::new();
-    let mut exceptions = CappedDomainSet::new();
+    let mut domains = CappedRuleSet::new(MAX_WEBSITES);
+    let mut exceptions = CappedRuleSet::new(MAX_WEBSITES);
+    let mut window_titles = CappedRuleSet::new(MAX_WINDOW_TITLES);
+    let mut apps = CappedRuleSet::new(MAX_APPS);
     let mut skipped = 0usize;
 
     ingest_cold_turkey_entries(
@@ -274,32 +369,41 @@ fn parse_cold_turkey_block(
         &mut exceptions,
         &mut skipped,
     );
+    ingest_cold_turkey_string_rules(
+        obj,
+        &["win", "windows", "windowTitles"],
+        &mut window_titles,
+        CappedRuleSet::push_window_title,
+        &mut skipped,
+    );
+    ingest_cold_turkey_string_rules(
+        obj,
+        &["apps", "applications", "exe"],
+        &mut apps,
+        CappedRuleSet::push_app,
+        &mut skipped,
+    );
 
     let (websites, domain_skipped) = domains.into_parts();
     let (website_exceptions, exception_skipped) = exceptions.into_parts();
-    skipped += domain_skipped + exception_skipped;
+    let (window_titles, title_skipped) = window_titles.into_parts();
+    let (apps, app_skipped) = apps.into_parts();
+    skipped += domain_skipped + exception_skipped + title_skipped + app_skipped;
 
     skipped += count_unsupported_json_field(
         obj,
-        &[
-            "win",
-            "windows",
-            "windowTitles",
-            "apps",
-            "applications",
-            "exe",
-            "folders",
-            "files",
-            "schedule",
-            "schedules",
-            "timers",
-        ],
+        &["folders", "files", "schedule", "schedules", "timers"],
     );
 
     let domain_count = websites.len();
     let exception_count = website_exceptions.len();
-    if domain_count == 0 && exception_count == 0 {
-        return (None, 0, 0, skipped);
+    let window_title_count = window_titles.len();
+    let app_count = apps.len();
+    if domain_count == 0 && exception_count == 0 && window_title_count == 0 && app_count == 0 {
+        return ParsedCompetitorBlock {
+            skipped,
+            ..ParsedCompetitorBlock::default()
+        };
     }
 
     let block = ExportBlock {
@@ -309,11 +413,21 @@ fn parse_cold_turkey_block(
             websites,
             website_mode,
             website_exceptions,
+            apps,
+            window_titles,
             ..BlockConfig::default()
         },
         had_password: false,
     };
-    (Some(block), domain_count, exception_count, skipped)
+    ParsedCompetitorBlock {
+        block: Some(block),
+        domains: domain_count,
+        exceptions: exception_count,
+        window_titles: window_title_count,
+        apps: app_count,
+        usage_limits: 0,
+        skipped,
+    }
 }
 
 fn collect_cold_turkey_blocks(blocks_val: &Value, acc: &mut ImportAccumulator) -> bool {
@@ -342,11 +456,15 @@ fn collect_cold_turkey_blocks(blocks_val: &Value, acc: &mut ImportAccumulator) -
     matched_any
 }
 
-fn try_parse_cold_turkey(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
-    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let value: Value = serde_json::from_slice(trimmed).ok()?;
-    let obj = value.as_object()?;
+pub(crate) const UNRECOGNIZED_IMPORT_FORMAT_MSG: &str = "Unrecognized file format: expected a DeepWork backup (.json), Cold Turkey blocklist (.ctb), or LeechBlock export (LeechBlockOptions.txt)";
 
+/// Extract a Cold Turkey Blocker export from an already-parsed JSON object.
+///
+/// Returns `None` if the object is a native DeepWork backup (contains
+/// `"format_version"`) or does not match Cold Turkey's block schema.
+pub(crate) fn try_parse_cold_turkey_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Result<CompetitorImport, String>> {
     // Never misidentify a native DeepWork ExportBundle (even a malformed one) as Cold Turkey.
     if obj.contains_key("format_version") {
         return None;
@@ -362,10 +480,19 @@ fn try_parse_cold_turkey(bytes: &[u8]) -> Option<Result<CompetitorImport, String
     Some(acc.into_import(CompetitorFormat::ColdTurkey, "Cold Turkey"))
 }
 
+fn try_parse_cold_turkey(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let value: Value = serde_json::from_slice(trimmed).ok()?;
+    let obj = value.as_object()?;
+    try_parse_cold_turkey_object(obj)
+}
+
 #[derive(Default)]
 struct LeechBlockSet {
     name: Option<String>,
     sites: String,
+    limit_mins: Option<String>,
+    limit_period: Option<String>,
     unsupported_rules: usize,
 }
 
@@ -399,16 +526,47 @@ fn apply_leechblock_kv(
     }
     if let Some(n) = parse_leechblock_key_index(key, "setName") {
         sets.entry(n).or_default().name = Some(val.to_string());
+    } else if let Some(n) = parse_leechblock_key_index(key, "limitMins") {
+        sets.entry(n).or_default().limit_mins = Some(val.to_string());
+    } else if let Some(n) = parse_leechblock_key_index(key, "limitPeriod") {
+        sets.entry(n).or_default().limit_period = Some(val.to_string());
     } else if let Some(n) = parse_leechblock_key_index(key, "times")
         .or_else(|| parse_leechblock_key_index(key, "regexpBlock"))
         .or_else(|| parse_leechblock_key_index(key, "regexpAllow"))
     {
         sets.entry(n).or_default().unsupported_rules += 1;
-    } else if let Some(n) = parse_leechblock_key_index(key, "limitMins")
-        && val != "0"
-    {
-        sets.entry(n).or_default().unsupported_rules += 1;
     }
+}
+
+fn parse_leechblock_daily_limit(
+    limit_mins: Option<&str>,
+    limit_period: Option<&str>,
+) -> (bool, u32, usize) {
+    let Some(raw_mins) = limit_mins else {
+        return (false, 0, 0);
+    };
+    let trimmed = raw_mins.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return (false, 0, 0);
+    }
+    let Ok(mins) = trimmed.parse::<u32>() else {
+        return (false, 0, 1);
+    };
+    if mins == 0 {
+        return (false, 0, 0);
+    }
+    let is_daily = match limit_period.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(period) => {
+            period == "86400"
+                || period.eq_ignore_ascii_case("day")
+                || period.eq_ignore_ascii_case("daily")
+        }
+    };
+    if !is_daily {
+        return (false, 0, 1);
+    }
+    (true, mins.min(24 * 60), 0)
 }
 
 fn parse_leechblock_sets(text: &str) -> Option<BTreeMap<usize, LeechBlockSet>> {
@@ -429,33 +587,35 @@ fn parse_leechblock_sets(text: &str) -> Option<BTreeMap<usize, LeechBlockSet>> {
     saw_sites_key.then_some(sets)
 }
 
-fn build_leechblock_block(
-    index: usize,
-    set: LeechBlockSet,
-) -> (Option<ExportBlock>, usize, usize, usize) {
-    let mut domains = CappedDomainSet::new();
-    let mut exceptions = CappedDomainSet::new();
+fn build_leechblock_block(index: usize, set: LeechBlockSet) -> ParsedCompetitorBlock {
+    let mut domains = CappedRuleSet::new(MAX_WEBSITES);
+    let mut exceptions = CappedRuleSet::new(MAX_WEBSITES);
     let has_sites = !set.sites.is_empty();
 
     for tok in set.sites.split_whitespace() {
         if let Some(rest) = tok.strip_prefix('+') {
-            exceptions.push_normalized(rest);
+            exceptions.push_website(rest);
         } else {
-            domains.push_normalized(tok);
+            domains.push_website(tok);
         }
     }
 
     let (websites, domain_skipped) = domains.into_parts();
     let (website_exceptions, exception_skipped) = exceptions.into_parts();
+    let (usage_limit_enabled, usage_limit_minutes, limit_skipped) =
+        parse_leechblock_daily_limit(set.limit_mins.as_deref(), set.limit_period.as_deref());
     let mut set_skipped = domain_skipped + exception_skipped;
     if has_sites {
-        set_skipped += set.unsupported_rules;
+        set_skipped += set.unsupported_rules + limit_skipped;
     }
 
     let domain_count = websites.len();
     let exception_count = website_exceptions.len();
     if domain_count == 0 && exception_count == 0 {
-        return (None, 0, 0, set_skipped);
+        return ParsedCompetitorBlock {
+            skipped: set_skipped,
+            ..ParsedCompetitorBlock::default()
+        };
     }
 
     let fallback = format!("LeechBlock Set {index}");
@@ -467,22 +627,31 @@ fn build_leechblock_block(
             websites,
             website_mode: WebsiteMode::Block,
             website_exceptions,
+            usage_limit_enabled,
+            usage_limit_minutes,
             ..BlockConfig::default()
         },
         had_password: false,
     };
-    (Some(block), domain_count, exception_count, set_skipped)
+    ParsedCompetitorBlock {
+        block: Some(block),
+        domains: domain_count,
+        exceptions: exception_count,
+        window_titles: 0,
+        apps: 0,
+        usage_limits: usize::from(usage_limit_enabled),
+        skipped: set_skipped,
+    }
 }
 
-fn try_parse_leechblock(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
+pub(crate) fn try_parse_leechblock(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let sets = parse_leechblock_sets(text)?;
 
     let mut acc = ImportAccumulator::default();
     for (n, set) in sets {
-        let (block, domains, exceptions, skipped) = build_leechblock_block(n, set);
-        acc.push_block(block, domains, exceptions, skipped);
+        acc.push_block(build_leechblock_block(n, set));
     }
 
     Some(acc.into_import(CompetitorFormat::LeechBlock, "LeechBlock"))
@@ -491,8 +660,10 @@ fn try_parse_leechblock(bytes: &[u8]) -> Option<Result<CompetitorImport, String>
 /// Convert a Cold Turkey Blocker (`.ctb` JSON) or LeechBlock NG
 /// (`LeechBlockOptions.txt`) export into a DeepWork [`ExportBundle`].
 ///
-/// Preserves blocked domains and website exceptions while skipping unsupported
-/// competitor features (regexes, URL paths, window titles, apps, and schedules).
+/// Preserves supported website rules (including URL paths and simple path
+/// wildcards), exceptions, Cold Turkey window titles and applications, and
+/// LeechBlock daily usage limits while counting unsupported competitor features
+/// (regexes, non-daily limits, folders, files, and schedules) as skipped.
 pub fn parse_competitor_import(bytes: &[u8]) -> Result<CompetitorImport, String> {
     if let Some(res) = try_parse_cold_turkey(bytes) {
         return res;
@@ -500,9 +671,7 @@ pub fn parse_competitor_import(bytes: &[u8]) -> Result<CompetitorImport, String>
     if let Some(res) = try_parse_leechblock(bytes) {
         return res;
     }
-    Err(
-        "Unrecognized file format: expected a DeepWork backup (.json), Cold Turkey blocklist (.ctb), or LeechBlock export (LeechBlockOptions.txt)".to_string(),
-    )
+    Err(UNRECOGNIZED_IMPORT_FORMAT_MSG.to_string())
 }
 
 fn flatten_competitor_import(comp: CompetitorImport) -> ParsedDomainList {
@@ -532,14 +701,18 @@ fn flatten_competitor_import(comp: CompetitorImport) -> ParsedDomainList {
         domains,
         exceptions,
         skipped: comp.skipped_rules,
+        ignored_window_titles: comp.imported_window_titles,
+        ignored_apps: comp.imported_apps,
+        ignored_usage_limits: comp.imported_usage_limits,
     }
 }
 
 /// Parse bytes from a website import file in the block editor.
 ///
 /// Accepts Cold Turkey `.ctb` JSON, LeechBlock `LeechBlockOptions.txt`, or
-/// line-based domain lists (plain domains, hosts files, Adblock rules, Cold
-/// Turkey `@@` exceptions, and LeechBlock `+domain` exceptions).
+/// line-based website lists (plain domains, URL path rules, hosts files,
+/// Adblock rules, Cold Turkey `@@` exceptions, and LeechBlock `+domain`
+/// exceptions).
 pub fn parse_website_import_bytes(bytes: &[u8]) -> ParsedDomainList {
     if let Ok(comp) = parse_competitor_import(bytes) {
         return flatten_competitor_import(comp);

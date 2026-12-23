@@ -4,4 +4,5 @@
 //! - macOS tray: `NSStatusItem` (e.g. through the `tray-icon` crate).
 
 pub mod apps;
+pub mod hotkeys;
 pub mod tray;

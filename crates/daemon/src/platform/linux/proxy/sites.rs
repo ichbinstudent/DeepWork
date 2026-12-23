@@ -93,6 +93,13 @@ impl Names {
         self.has_with(host, ip, resolve)
     }
 
+    /// Non-blocking cache probe: returns `Some(true)` on a fresh positive hit,
+    /// `Some(false)` on a fresh negative retry window, or `None` on a cache miss
+    /// that requires a blocking resolver lookup.
+    pub(super) fn check_cached(&self, host: &str, ip: IpAddr) -> Option<bool> {
+        self.lookup_cached(host, ip.to_canonical(), Instant::now())
+    }
+
     pub(super) fn has_with(
         &self,
         host: &str,

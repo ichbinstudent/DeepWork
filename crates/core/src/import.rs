@@ -12,6 +12,9 @@ pub struct CompetitorSummary {
     pub format: CompetitorFormat,
     pub imported_domains: usize,
     pub imported_exceptions: usize,
+    pub imported_window_titles: usize,
+    pub imported_apps: usize,
+    pub imported_usage_limits: usize,
     pub skipped_rules: usize,
 }
 
@@ -21,6 +24,9 @@ impl From<&CompetitorImport> for CompetitorSummary {
             format: import.format,
             imported_domains: import.imported_domains,
             imported_exceptions: import.imported_exceptions,
+            imported_window_titles: import.imported_window_titles,
+            imported_apps: import.imported_apps,
+            imported_usage_limits: import.imported_usage_limits,
             skipped_rules: import.skipped_rules,
         }
     }
@@ -82,36 +88,74 @@ impl std::error::Error for ImportDecodeError {
     }
 }
 
+fn loaded_from_competitor(comp: CompetitorImport) -> LoadedImport {
+    let summary = CompetitorSummary::from(&comp);
+    LoadedImport {
+        bundle: comp.bundle,
+        competitor: Some(summary),
+    }
+}
+
 /// Decode an in-memory DeepWork JSON backup or third-party blocker export,
 /// enforcing the [`MAX_IPC_FRAME`] transfer size limit.
+///
+/// Strips any leading UTF-8 BOM, parses JSON payloads in a single pass when
+/// the input begins with a JSON object (routing between native [`ExportBundle`]
+/// and Cold Turkey `.ctb` based on `"format_version"`), and falls back to
+/// LeechBlock text parsing for non-JSON inputs.
 pub fn decode_import_bytes(bytes: &[u8]) -> Result<LoadedImport, ImportDecodeError> {
     if bytes.len() > MAX_IPC_FRAME {
         return Err(ImportDecodeError::TooLarge {
             max_bytes: MAX_IPC_FRAME,
         });
     }
-    match serde_json::from_slice::<ExportBundle>(bytes) {
-        Ok(bundle) => Ok(LoadedImport {
-            bundle,
-            competitor: None,
-        }),
-        Err(json_err) => match lists::parse_competitor_import(bytes) {
-            Ok(comp) => {
-                let summary = CompetitorSummary::from(&comp);
-                Ok(LoadedImport {
-                    bundle: comp.bundle,
-                    competitor: Some(summary),
-                })
-            }
-            Err(comp_err) => {
-                if std::str::from_utf8(bytes).is_ok_and(|s| s.contains("\"format_version\"")) {
-                    Err(ImportDecodeError::InvalidBackupJson(json_err))
-                } else {
-                    Err(ImportDecodeError::UnrecognizedFormat(comp_err))
+
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let starts_with_object =
+        trimmed.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{');
+
+    if starts_with_object {
+        match serde_json::from_slice::<serde_json::Value>(trimmed) {
+            Ok(value) => {
+                if let Some(obj) = value.as_object() {
+                    if obj.contains_key("format_version") {
+                        return serde_json::from_value::<ExportBundle>(value)
+                            .map(|bundle| LoadedImport {
+                                bundle,
+                                competitor: None,
+                            })
+                            .map_err(ImportDecodeError::InvalidBackupJson);
+                    }
+                    if let Some(res) = lists::try_parse_cold_turkey_object(obj) {
+                        return res
+                            .map(loaded_from_competitor)
+                            .map_err(ImportDecodeError::UnrecognizedFormat);
+                    }
                 }
             }
-        },
+            Err(json_err) => {
+                if std::str::from_utf8(trimmed).is_ok_and(|s| s.contains("\"format_version\"")) {
+                    return Err(ImportDecodeError::InvalidBackupJson(json_err));
+                }
+            }
+        }
     }
+
+    if let Some(res) = lists::try_parse_leechblock(trimmed) {
+        return res
+            .map(loaded_from_competitor)
+            .map_err(ImportDecodeError::UnrecognizedFormat);
+    }
+
+    if std::str::from_utf8(trimmed).is_ok_and(|s| s.contains("\"format_version\""))
+        && let Err(json_err) = serde_json::from_slice::<ExportBundle>(trimmed)
+    {
+        return Err(ImportDecodeError::InvalidBackupJson(json_err));
+    }
+
+    Err(ImportDecodeError::UnrecognizedFormat(
+        lists::UNRECOGNIZED_IMPORT_FORMAT_MSG.to_string(),
+    ))
 }
 
 /// Read up to `MAX_IPC_FRAME + 1` bytes from `reader` and decode it as a
@@ -170,17 +214,40 @@ pub fn competitor_summary_clauses(
     item_singular: &str,
     item_plural: &str,
 ) -> Vec<String> {
-    let mut parts = vec![plural_word(
-        summary.imported_domains,
-        item_singular,
-        item_plural,
-    )];
+    let mut parts = Vec::new();
+    if summary.imported_domains > 0 {
+        parts.push(plural_word(
+            summary.imported_domains,
+            item_singular,
+            item_plural,
+        ));
+    }
     if summary.imported_exceptions > 0 {
         parts.push(plural_word(
             summary.imported_exceptions,
             "exception",
             "exceptions",
         ));
+    }
+    if summary.imported_window_titles > 0 {
+        parts.push(plural_word(
+            summary.imported_window_titles,
+            "window title",
+            "window titles",
+        ));
+    }
+    if summary.imported_apps > 0 {
+        parts.push(plural_word(summary.imported_apps, "app", "apps"));
+    }
+    if summary.imported_usage_limits > 0 {
+        parts.push(plural_word(
+            summary.imported_usage_limits,
+            "daily limit",
+            "daily limits",
+        ));
+    }
+    if parts.is_empty() {
+        parts.push(plural_word(0, item_singular, item_plural));
     }
     if summary.skipped_rules > 0 {
         parts.push(format!(

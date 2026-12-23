@@ -5,11 +5,6 @@ use super::linux_allow::parse_linux_allow_rule;
 use super::protected::is_protected_process;
 use super::{ValidationError, invalid, wildcard_matches};
 
-/// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
-pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
-    normalize_app_rule(raw, AppMode::Block)
-}
-
 /// A rule for an app to block or, with [`AppMode::Allow`], to allow (system
 /// processes may be allowed; they are never closed anyway).
 pub fn normalize_app_rule(raw: &str, mode: AppMode) -> Result<String, ValidationError> {
@@ -107,13 +102,21 @@ pub fn normalize_window_title(raw: &str) -> Result<String, ValidationError> {
     Ok(normalized)
 }
 
-/// Case-insensitive wildcard matching for window titles (`*` matches zero or
-/// more characters).
+/// Case-insensitive matching for window titles.
+///
+/// Patterns without `*` match as a case-insensitive substring anywhere in
+/// `title`. Patterns containing `*` use full-string wildcard matching where
+/// `*` matches zero or more characters.
 pub fn window_title_matches(title: &str, pattern: &str) -> bool {
     if title.is_empty() || pattern.is_empty() {
         return false;
     }
-    let text: Vec<char> = title.to_lowercase().chars().collect();
-    let pat: Vec<char> = pattern.to_lowercase().chars().collect();
-    wildcard_matches(&text, &pat, '*')
+    let text = title.to_lowercase();
+    let pat = pattern.to_lowercase();
+    if !pat.contains('*') {
+        return text.contains(&pat);
+    }
+    let text_chars: Vec<char> = text.chars().collect();
+    let pat_chars: Vec<char> = pat.chars().collect();
+    wildcard_matches(&text_chars, &pat_chars, '*')
 }

@@ -5,17 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use super::custom_list::CustomList;
 use super::lock::{
-    COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST,
-    LockKind, UnlockScope, random_text,
+    COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
+    DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_MAX_EXTENSIONS,
+    EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, random_text,
 };
 use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
     next_schedule_start_in, schedule_window_in, today_key, today_key_in,
 };
 use super::validation::{
-    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
-    website_rule_host,
+    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, pomodoro_weakened,
+    website_rule_covered_by, website_rule_host,
 };
 
 /// What a block's own website rules mean.
@@ -126,7 +126,7 @@ impl PomodoroOverride {
         self.is_enabled() && self.long_break_length > 0 && self.long_break_every > 0
     }
 
-    /// Clamp fields to the same safe bounds enforced by [`validate_config_at`].
+    /// Clamp fields to the same safe bounds enforced by [`super::validate_config_with_lists_at`].
     pub fn sanitized(self) -> Self {
         Self {
             break_every: self.break_every.min(MAX_POMODORO_MINUTES),
@@ -338,10 +338,6 @@ impl BlockConfig {
             ids.push(HARDCORE_LIST);
         }
         ids.into_iter().filter_map(crate::lists::get).collect()
-    }
-
-    pub fn blocks_nothing(&self) -> bool {
-        self.blocks_nothing_with(&[])
     }
 
     pub fn blocks_nothing_with(&self, custom_lists: &[CustomList]) -> bool {
@@ -616,6 +612,15 @@ pub struct BlockRuntime {
     /// Timestamp when a pending [`LockKind::Cooldown`] unlock finishes counting
     /// down and enters its claim window (`0.0` = no pending request).
     pub cooldown_unlock_at: f64,
+    /// Initial maturity timestamp when the current [`LockKind::Cooldown`] unlock
+    /// request first became ready, used to bound total armed lifetime across
+    /// claim-window extensions (`0.0` = unset / fallback to `cooldown_unlock_at`).
+    #[serde(default)]
+    pub cooldown_unlock_first_ready_at: f64,
+    /// Number of times the current [`LockKind::Cooldown`] unlock claim window has
+    /// been extended.
+    #[serde(default)]
+    pub cooldown_unlock_extensions: u32,
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
@@ -627,6 +632,46 @@ pub struct BlockRuntime {
     /// date (YYYY-MM-DD) -> seconds of active usage metered toward the daily usage limit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_used: BTreeMap<String, f64>,
+}
+
+impl BlockRuntime {
+    /// Returns `true` if any [`LockKind::Cooldown`] unlock state is currently set.
+    pub fn has_cooldown_unlock(&self) -> bool {
+        self.cooldown_unlock_at != 0.0
+            || self.cooldown_unlock_first_ready_at != 0.0
+            || self.cooldown_unlock_extensions != 0
+    }
+
+    /// Clears any pending or ready [`LockKind::Cooldown`] unlock state.
+    /// Returns `true` if any cooldown unlock field was previously set.
+    pub fn clear_cooldown_unlock(&mut self) -> bool {
+        let had = self.has_cooldown_unlock();
+        self.cooldown_unlock_at = 0.0;
+        self.cooldown_unlock_first_ready_at = 0.0;
+        self.cooldown_unlock_extensions = 0;
+        had
+    }
+
+    /// Effective initial ready timestamp for an armed cooldown unlock, falling
+    /// back to `cooldown_unlock_at` for legacy runtime files that predate
+    /// `cooldown_unlock_first_ready_at`.
+    pub fn cooldown_effective_first_ready_at(&self) -> f64 {
+        if self.cooldown_unlock_first_ready_at > 0.0 {
+            self.cooldown_unlock_first_ready_at
+        } else {
+            self.cooldown_unlock_at
+        }
+    }
+
+    /// Returns `true` if the active cooldown unlock claim window is open and
+    /// may still be extended within the extension count and total lifetime bounds.
+    pub fn can_extend_cooldown(&self, now: f64) -> bool {
+        self.cooldown_unlock_at > 0.0
+            && now >= self.cooldown_unlock_at
+            && now < self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+            && self.cooldown_unlock_extensions < COOLDOWN_CLAIM_MAX_EXTENSIONS
+            && now < self.cooldown_effective_first_ready_at() + COOLDOWN_CLAIM_MAX_LIFETIME
+    }
 }
 
 /// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.
@@ -787,13 +832,8 @@ impl Block {
     }
 
     /// Timestamp of the next upcoming scheduled window start after `now`
-    /// (weekly schedule or one-off session), ignoring weekly starts covered by
-    /// `skip_until` or `schedule_paused_until`.
-    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
-        self.next_sched_start_in(now, &current_zone())
-    }
-
-    /// [`Block::next_sched_start`] in the given time zone.
+    /// (weekly schedule or one-off session) in the given time zone, ignoring
+    /// weekly starts covered by `skip_until` or `schedule_paused_until`.
     pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
         let weekly = self.next_weekly_sched_start_in(now, zone);
         let one_off = self.next_one_off_start(now);
@@ -803,7 +843,7 @@ impl Block {
         }
     }
 
-    /// [`Block::next_sched_start`] using a precomputed [`CompiledSchedule`]
+    /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`]
     /// and `mow = minute_of_week_in(now, zone)`.
     pub fn next_sched_start_at(
         &self,
@@ -881,24 +921,92 @@ impl Block {
         self.window(now).is_some()
     }
 
-    /// Active Pomodoro rhythm at `now`: the manual-session override while a
-    /// manual session is active, otherwise the saved [`BlockConfig`] rhythm.
-    pub fn effective_pomodoro(&self, now: f64) -> PomodoroOverride {
+    /// Whether any non-manual enforcement window (weekly schedule, one-off
+    /// session, or daily usage exhaustion) is active at `now`.
+    pub fn non_manual_window_active(&self, now: f64) -> bool {
+        self.non_manual_window_active_in(now, &current_zone())
+    }
+
+    /// [`Block::non_manual_window_active`] evaluated in `zone`.
+    pub fn non_manual_window_active_in(&self, now: f64, zone: &TimeZone) -> bool {
+        self.sched_window_in(now, zone).is_some()
+            || self.one_off_window(now).is_some()
+            || self.usage_window_in(now, zone).is_some()
+    }
+
+    /// [`Block::non_manual_window_active`] using a precomputed [`CompiledSchedule`],
+    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
+    pub fn non_manual_window_active_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        self.sched_window_at(now, compiled, mow).is_some()
+            || self.one_off_window(now).is_some()
+            || self.usage_window_in(now, zone).is_some()
+    }
+
+    /// Active Pomodoro rhythm at `now`, given whether a non-manual window
+    /// (weekly schedule, one-off session, or daily usage exhaustion) is active.
+    ///
+    /// A weakening manual-session override applies only when no non-manual
+    /// window is active; stricter overrides (such as disabling breaks) remain
+    /// allowed during overlapping windows.
+    pub fn effective_pomodoro_for_window(
+        &self,
+        now: f64,
+        non_manual_active: bool,
+    ) -> PomodoroOverride {
+        let base = self.config.pomodoro_config();
         if self.session_active(now)
             && let Some(ov) = self.rt.pomodoro_override
+            && (!non_manual_active || !pomodoro_weakened(base, ov))
         {
             ov
         } else {
-            self.config.pomodoro_config()
+            base
         }
+    }
+
+    /// Active Pomodoro rhythm at `now`: a weakening manual-session override
+    /// applies only when no scheduled, one-off, or daily-usage-exhausted window
+    /// is active; otherwise the saved [`BlockConfig`] rhythm applies.
+    pub fn effective_pomodoro(&self, now: f64) -> PomodoroOverride {
+        self.effective_pomodoro_for_window(now, self.non_manual_window_active(now))
+    }
+
+    /// [`Block::effective_pomodoro`] evaluated in `zone`.
+    pub fn effective_pomodoro_in(&self, now: f64, zone: &TimeZone) -> PomodoroOverride {
+        self.effective_pomodoro_for_window(now, self.non_manual_window_active_in(now, zone))
+    }
+
+    /// [`Block::effective_pomodoro`] using a precomputed [`CompiledSchedule`],
+    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
+    pub fn effective_pomodoro_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> PomodoroOverride {
+        self.effective_pomodoro_for_window(
+            now,
+            self.non_manual_window_active_at(now, compiled, mow, zone),
+        )
     }
 
     /// Detailed Pomodoro state when Pomodoro breaks are active at `now`.
     pub fn pomodoro_detail(&self, now: f64) -> Option<PomodoroDetail> {
-        if !self.effective_pomodoro(now).is_enabled() {
+        let non_manual_active = self.non_manual_window_active(now);
+        if !self
+            .effective_pomodoro_for_window(now, non_manual_active)
+            .is_enabled()
+        {
             return None;
         }
-        self.pomodoro_detail_for_window(now, self.window(now))
+        self.pomodoro_detail_for_window_scoped(now, self.window(now), non_manual_active)
     }
 
     /// [`Block::pomodoro_detail`] computed from an already-resolved active `window`.
@@ -907,7 +1015,18 @@ impl Block {
         now: f64,
         window: Option<(f64, f64)>,
     ) -> Option<PomodoroDetail> {
-        let cfg = self.effective_pomodoro(now);
+        self.pomodoro_detail_for_window_scoped(now, window, self.non_manual_window_active(now))
+    }
+
+    /// [`Block::pomodoro_detail`] computed from an already-resolved active
+    /// `window` and `non_manual_active` flag.
+    pub fn pomodoro_detail_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> Option<PomodoroDetail> {
+        let cfg = self.effective_pomodoro_for_window(now, non_manual_active);
         if !cfg.is_enabled() {
             return None;
         }
@@ -1005,6 +1124,18 @@ impl Block {
             .map(|d| (d.phase.is_break(), d.seconds_until_switch))
     }
 
+    /// [`Block::pomodoro`] computed from an already-resolved active `window`
+    /// and `non_manual_active` flag.
+    pub fn pomodoro_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> Option<(bool, f64)> {
+        self.pomodoro_detail_for_window_scoped(now, window, non_manual_active)
+            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
+    }
+
     pub fn paused(&self, now: f64) -> bool {
         self.rt.pause_until > now
     }
@@ -1018,13 +1149,34 @@ impl Block {
         self.paused(now) || self.pomodoro_for_window(now, window).is_some_and(|p| p.0)
     }
 
-    pub fn enforcing(&self, now: f64) -> bool {
-        self.in_window(now) && !self.on_break(now)
+    /// [`Block::on_break`] computed from an already-resolved active `window`
+    /// and `non_manual_active` flag.
+    pub fn on_break_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> bool {
+        self.paused(now)
+            || self
+                .pomodoro_for_window_scoped(now, window, non_manual_active)
+                .is_some_and(|p| p.0)
     }
 
-    /// [`Block::enforcing`] computed from an already-resolved active `window`.
+    /// Whether the block is actively enforcing for an already-resolved active `window`.
     pub fn enforcing_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
         window.is_some() && !self.on_break_for_window(now, window)
+    }
+
+    /// Whether the block is actively enforcing for an already-resolved active `window`
+    /// and `non_manual_active` flag.
+    pub fn enforcing_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> bool {
+        window.is_some() && !self.on_break_for_window_scoped(now, window, non_manual_active)
     }
 
     /// The "protect settings until" date is in force. It follows the lock
@@ -1047,7 +1199,7 @@ impl Block {
     /// its short undo grace window.
     ///
     /// Undo grace applies only to standalone manual sessions and ends as soon
-    /// as a scheduled or daily usage window is active.
+    /// as a scheduled, one-off, or daily usage window is active.
     pub fn in_undo_grace(&self, now: f64) -> bool {
         self.in_undo_grace_in(now, &current_zone())
     }
@@ -1057,8 +1209,7 @@ impl Block {
         self.config.lock.is_strict()
             && self.rt.undo_grace_until > now
             && self.session_active(now)
-            && self.sched_window_in(now, zone).is_none()
-            && self.usage_window_in(now, zone).is_none()
+            && !self.non_manual_window_active_in(now, zone)
     }
 
     /// [`Block::in_undo_grace`] using a precomputed [`CompiledSchedule`],
@@ -1073,8 +1224,7 @@ impl Block {
         self.config.lock.is_strict()
             && self.rt.undo_grace_until > now
             && self.session_active(now)
-            && self.sched_window_at(now, compiled, mow).is_none()
-            && self.usage_window_in(now, zone).is_none()
+            && !self.non_manual_window_active_at(now, compiled, mow, zone)
     }
 
     /// Whether a cooldown unlock request is currently counting down.
@@ -1090,6 +1240,16 @@ impl Block {
         }
         let claim_end = self.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
         (now >= self.rt.cooldown_unlock_at && now < claim_end).then_some(claim_end)
+    }
+
+    /// Clears all pending cooldown unlock state on this block's runtime.
+    pub fn clear_cooldown_unlock(&mut self) -> bool {
+        self.rt.clear_cooldown_unlock()
+    }
+
+    /// Whether the active cooldown unlock claim window may still be extended.
+    pub fn cooldown_can_extend(&self, now: f64) -> bool {
+        self.config.lock == LockKind::Cooldown && self.rt.can_extend_cooldown(now)
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {
@@ -1167,14 +1327,6 @@ impl Block {
             && self.rt.settings_unlocked_until <= now
     }
 
-    /// Whether the given unlock scope is currently locked.
-    pub fn locked_for(&self, scope: UnlockScope, now: f64, boot_id: &str) -> bool {
-        match scope {
-            UnlockScope::Session => self.session_locked(now, boot_id),
-            UnlockScope::Settings => self.settings_locked(now, boot_id),
-        }
-    }
-
     /// Whether either the active session or settings protection is currently locked.
     pub fn locked(&self, now: f64, boot_id: &str) -> bool {
         self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
@@ -1233,11 +1385,6 @@ impl Block {
     /// Whether this block has an active daily usage limit configured.
     pub fn usage_limit_active(&self) -> bool {
         self.config.usage_limit_enabled && self.config.usage_limit_minutes > 0
-    }
-
-    /// Active usage seconds metered today in the current time zone.
-    pub fn usage_used_today(&self, now: f64) -> f64 {
-        self.usage_used_today_in(now, &current_zone())
     }
 
     /// Active usage seconds metered today in `zone`.

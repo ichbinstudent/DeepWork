@@ -12,14 +12,17 @@ use std::time::{Duration, Instant, SystemTime};
 use deepwork_core::doh::DOH_HOSTS;
 use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus};
 
-use crate::browser::Policies;
+use crate::browser::{Policies, PolicyOptions};
 use crate::hosts;
-use crate::platform::{NetWant, Options, Platform, UserActivity, WindowClose};
+use crate::platform::{
+    AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, NetWant, Options, Platform, UserActivity,
+    WindowClose,
+};
 use crate::procs::Killer;
 use crate::state::{Plan, PlanAllowlist};
 use crate::webfilter::{AllowlistRule, BlockMeta, SiteBlockEvent, WebRules};
 
-/// Enforcement events produced during a single [`Enforcer::apply`] tick.
+/// Enforcement events produced during a single [`Enforcer::apply_shared`] tick.
 #[derive(Debug, Default)]
 pub struct ApplyOutcome {
     /// `(app, block)` pairs that were just closed.
@@ -68,10 +71,11 @@ const HOSTS_DEFER_DEADLINE: Duration = Duration::from_secs(2);
 /// Maximum time workers continue pulling hostnames from a single resolve batch.
 const RESOLVE_BATCH_DEADLINE: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PlanDiff {
     browser_priority_changed: bool,
     browser_exceptions_changed: bool,
+    browser_options_changed: bool,
     allow_changed: bool,
     allowed_priority_changed: bool,
     doh_changed: bool,
@@ -89,6 +93,7 @@ struct DnsReconcileOutcome {
 
 #[derive(Default)]
 struct PlanSnapshot {
+    last_plan: Option<Arc<Plan>>,
     last_domains: Option<BTreeSet<String>>,
     last_domain_meta: Option<BTreeMap<String, BlockMeta>>,
     last_priority: Option<Vec<String>>,
@@ -162,6 +167,7 @@ struct PolicySyncState {
     last_browser_priority: Option<Vec<String>>,
     last_browser_exceptions: Option<Vec<String>>,
     last_allowed_priority: Option<Vec<String>>,
+    last_policy_options: Option<PolicyOptions>,
     last_policies_check: Instant,
     policies_dirty: bool,
 }
@@ -173,6 +179,7 @@ impl PolicySyncState {
             last_browser_priority: None,
             last_browser_exceptions: None,
             last_allowed_priority: None,
+            last_policy_options: None,
             last_policies_check: Instant::now(),
             policies_dirty: false,
         }
@@ -343,8 +350,31 @@ impl Enforcer {
     }
 
     /// Apply `plan` and return any newly closed apps and blocked-site refusals.
+    #[cfg(test)]
     pub fn apply(&mut self, plan: &Plan) -> ApplyOutcome {
+        self.plan_snapshot.last_plan = None;
         let diff = self.diff_plan(plan);
+        self.apply_with_diff(plan, diff)
+    }
+
+    /// Apply a shared `Arc<Plan>`, skipping [`Self::diff_plan`] in `O(1)` when
+    /// it points to the same cached plan as the previous tick.
+    pub fn apply_shared(&mut self, plan: &Arc<Plan>) -> ApplyOutcome {
+        if self
+            .plan_snapshot
+            .last_plan
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, plan))
+        {
+            return self.apply_with_diff(plan, PlanDiff::default());
+        }
+        let diff = self.diff_plan(plan);
+        let outcome = self.apply_with_diff(plan, diff);
+        self.plan_snapshot.last_plan = Some(Arc::clone(plan));
+        outcome
+    }
+
+    fn apply_with_diff(&mut self, plan: &Plan, diff: PlanDiff) -> ApplyOutcome {
         let dns = self.reconcile_dns_resolution(plan, diff);
         self.reconcile_hosts(plan, diff, dns);
         self.reconcile_web_rules(plan, diff);
@@ -362,6 +392,11 @@ impl Enforcer {
             self.policies.last_browser_priority.as_deref() != Some(browser_priority);
         let browser_exceptions_changed =
             self.policies.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
+        let policy_options = PolicyOptions {
+            defer_chromium_url_filter: plan.defer_chromium_url_filter,
+            defer_firefox_url_filter: plan.defer_firefox_url_filter,
+        };
+        let browser_options_changed = self.policies.last_policy_options != Some(policy_options);
         let allow_changed =
             self.plan_snapshot.last_allow_domains.as_ref() != Some(&plan.allow_domains);
         let allowed_priority_changed =
@@ -380,6 +415,7 @@ impl Enforcer {
         PlanDiff {
             browser_priority_changed,
             browser_exceptions_changed,
+            browser_options_changed,
             allow_changed,
             allowed_priority_changed,
             doh_changed,
@@ -535,21 +571,32 @@ impl Enforcer {
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
         let periodic_policies = (!browser_priority.is_empty() || allow_active)
             && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
+        let policy_options = PolicyOptions {
+            defer_chromium_url_filter: plan.defer_chromium_url_filter,
+            defer_firefox_url_filter: plan.defer_firefox_url_filter,
+        };
         if let Some(p) = &self.policies.policies
             && (diff.browser_priority_changed
                 || diff.browser_exceptions_changed
+                || diff.browser_options_changed
                 || diff.allow_changed
                 || diff.allowed_priority_changed
                 || self.policies.policies_dirty
                 || periodic_policies)
         {
             self.policies.last_policies_check = Instant::now();
-            match p.apply(browser_priority, allowed_arg, &plan.browser_exceptions) {
+            match p.apply_with_options(
+                browser_priority,
+                allowed_arg,
+                &plan.browser_exceptions,
+                policy_options,
+            ) {
                 Ok(()) => {
                     self.policies.policies_dirty = false;
                     self.policies.last_browser_priority = Some(browser_priority.to_vec());
                     self.policies.last_browser_exceptions = Some(plan.browser_exceptions.clone());
                     self.policies.last_allowed_priority = Some(plan.allowed_priority.clone());
+                    self.policies.last_policy_options = Some(policy_options);
                 }
                 Err(e) => {
                     self.policies.policies_dirty = true;
@@ -659,7 +706,7 @@ impl Enforcer {
         reported
     }
 
-    fn record_lock_result(&mut self, res: Result<(), String>) -> Option<&str> {
+    pub(crate) fn record_lock_result(&mut self, res: Result<(), String>) -> Option<&str> {
         match res {
             Ok(()) => {
                 self.last_lock_error = None;
@@ -692,9 +739,16 @@ impl Enforcer {
             .unwrap_or_default()
     }
 
-    pub fn drain_blocked_websites_attributed(
-        &mut self,
-    ) -> std::collections::BTreeMap<(String, Option<String>), u32> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {
+        self.platform
+            .net
+            .as_mut()
+            .map(|n| n.drain_blocked_websites())
+            .unwrap_or_default()
+    }
+
+    pub fn drain_blocked_websites_attributed(&mut self) -> AttributedBlockedWebsiteCounts {
         self.platform
             .net
             .as_mut()
@@ -716,6 +770,7 @@ impl Enforcer {
 
     /// Undo everything (service uninstall).
     pub fn cleanup(&mut self) -> std::io::Result<()> {
+        self.plan_snapshot.last_plan = None;
         self.dns_cut.cancel();
         self.last_lock = None;
         self.last_lock_error = None;

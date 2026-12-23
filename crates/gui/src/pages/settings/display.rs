@@ -1,8 +1,9 @@
-//! Pure display models, diagnostics formatting, and OS limits for the Settings page.
+//! Pure display models and OS limits for the Settings page.
 
+use deepwork_core::diagnostics::browser_state_label;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
-    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus, NetStatus, Status,
 };
 
 use crate::util::plural;
@@ -105,22 +106,22 @@ pub(super) fn firewall_status_display(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserRowDisplay {
-    pub(super) name: String,
-    pub(super) icon: &'static str,
-    pub(super) subtitle: String,
+pub(crate) struct BrowserRowDisplay {
+    pub(crate) name: String,
+    pub(crate) icon: &'static str,
+    pub(crate) subtitle: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserProtectionDisplay {
-    pub(super) icon: &'static str,
-    pub(super) summary: String,
-    pub(super) rows: Vec<BrowserRowDisplay>,
-    pub(super) warnings: Vec<(String, String)>,
-    pub(super) state_key: String,
-    pub(super) spoken: String,
-    pub(super) priority: gtk::AccessibleAnnouncementPriority,
-    pub(super) alert: bool,
+pub(crate) struct BrowserProtectionDisplay {
+    pub(crate) icon: &'static str,
+    pub(crate) summary: String,
+    pub(crate) rows: Vec<BrowserRowDisplay>,
+    pub(crate) warnings: Vec<(String, String)>,
+    pub(crate) state_key: String,
+    pub(crate) spoken: String,
+    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) alert: bool,
 }
 
 struct BrowserStatusSummary {
@@ -154,17 +155,6 @@ fn format_truncation_detail(browser_family: &str, blocked: usize, allowed: usize
         ""
     };
     format!("{joined} exceed {browser_family}'s 1,000-entry policy limit.{suffix}")
-}
-
-fn browser_state_label(state: BrowserEnforcementState) -> &'static str {
-    match state {
-        BrowserEnforcementState::Idle => "idle",
-        BrowserEnforcementState::Enforcing => "enforcing",
-        BrowserEnforcementState::RestartRequired => "restart_required",
-        BrowserEnforcementState::SkippedNonAdmin => "skipped_non_admin",
-        BrowserEnforcementState::Error => "error",
-        BrowserEnforcementState::Unknown => "unknown",
-    }
 }
 
 fn browser_rows(bp: &BrowserPolicyStatus) -> Vec<BrowserRowDisplay> {
@@ -402,7 +392,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
     }
 }
 
-pub(super) fn browser_protection_display(
+pub(crate) fn browser_protection_display(
     bp: &BrowserPolicyStatus,
     caps: &Capabilities,
 ) -> BrowserProtectionDisplay {
@@ -420,130 +410,6 @@ pub(super) fn browser_protection_display(
         priority: status.priority,
         alert: status.alert,
     }
-}
-
-fn sanitize_single_line(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.chars().count() > 240 {
-        let prefix: String = trimmed.chars().take(240).collect();
-        format!("{prefix}…")
-    } else {
-        trimmed
-    }
-}
-
-/// Build a privacy-sanitized diagnostic summary for clipboard export.
-///
-/// Intentionally omits `status.blocks` so passwords, block names, and
-/// user-configured domain lists are never included.
-pub(super) fn format_diagnostics(
-    status: Option<&Status>,
-    caps: &Capabilities,
-    app_version: &str,
-) -> String {
-    let os = if caps.os.is_empty() {
-        "unknown"
-    } else {
-        caps.os.as_str()
-    };
-    let service_version = status
-        .map(|s| s.version.as_str())
-        .filter(|v| !v.is_empty())
-        .unwrap_or("unavailable");
-    let net = status.map(|s| &s.net);
-    let bp = status.map(|s| &s.browser_policies);
-
-    let mut lines = vec![
-        "DeepWork diagnostics".to_string(),
-        format!("OS: {os}"),
-        format!("App version: {app_version}"),
-        format!("Service version: {service_version}"),
-        format!(
-            "Capabilities: websites={}, website_allowlist={}, browser_policies={}, \
-             chromium_policies={}, firefox_policies={}, apps={}, app_allowlist={}, \
-             window_titles={}, encrypted_dns={}, https_filter={}, tunnels={}, freeze={}, \
-             restart_lock={}, hardcore={}, idle_detection={}, foreground_metering={}",
-            caps.websites,
-            caps.website_allowlist,
-            caps.browser_policies,
-            caps.chromium_policies,
-            caps.firefox_policies,
-            caps.apps,
-            caps.app_allowlist,
-            caps.window_titles,
-            caps.encrypted_dns,
-            caps.https_filter,
-            caps.tunnels,
-            caps.freeze,
-            caps.restart_lock,
-            caps.hardcore,
-            caps.idle_detection,
-            caps.foreground_metering,
-        ),
-    ];
-
-    if let Some(net) = net {
-        let fw_err = net
-            .error
-            .as_deref()
-            .map(sanitize_single_line)
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| "none".to_string());
-        lines.push(format!(
-            "Firewall: available={}, doh_blocked={}, filtering={}, tunnels_blocked={}, \
-             filtered_connections={}, error={fw_err}",
-            net.firewall_available,
-            net.doh_blocked,
-            net.filtering,
-            net.tunnels_blocked,
-            net.filtered_connections,
-        ));
-    } else {
-        lines.push("Firewall: unavailable".to_string());
-    }
-
-    if let Some(bp) = bp {
-        let browsers = if bp.browsers.is_empty() {
-            "none".to_string()
-        } else {
-            bp.browsers
-                .iter()
-                .map(|b| format!("{} ({})", b.name, browser_state_label(b.state)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let bp_err = bp
-            .error
-            .as_deref()
-            .map(sanitize_single_line)
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| "none".to_string());
-        lines.push(format!("Browser policies: detected=[{browsers}]"));
-        lines.push(format!(
-            "Browser warnings: firefox_skipped_non_admin={}, firefox_restart_required={}, \
-             firefox_exceptions_suppressed={}",
-            bp.firefox_skipped_non_admin,
-            bp.firefox_restart_required,
-            bp.firefox_exceptions_suppressed
-        ));
-        lines.push(format!(
-            "Browser truncations: chromium_blocked={}, chromium_allowed={}, \
-             firefox_blocked={}, firefox_allowed={}",
-            bp.chromium_blocked_truncated,
-            bp.chromium_allowed_truncated,
-            bp.firefox_blocked_truncated,
-            bp.firefox_allowed_truncated
-        ));
-        lines.push(format!("Browser policy error: {bp_err}"));
-    } else {
-        lines.push("Browser policies: unavailable".to_string());
-    }
-
-    lines.join("\n")
 }
 
 /// Whether a visible Settings refusal error should be cleared on a fresh
@@ -642,5 +508,43 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
         idle_sensitive: caps.idle_detection,
         foreground_subtitle,
         foreground_sensitive: caps.foreground_metering,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExtensionStatusDisplay {
+    pub(super) icon: &'static str,
+    pub(super) subtitle: String,
+}
+
+pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatusDisplay {
+    if ext.connected {
+        let browsers = if ext.browsers.is_empty() {
+            "browser".to_string()
+        } else {
+            ext.browsers.join(", ")
+        };
+        let version_suffix = ext
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" (v{v})"))
+            .unwrap_or_default();
+        ExtensionStatusDisplay {
+            icon: "security-high-symbolic",
+            subtitle: format!(
+                "Connected ({browsers}){version_suffix} · Showing in-tab block pages and \
+                 redirects for HTTPS and HTTP sites"
+            ),
+        }
+    } else {
+        ExtensionStatusDisplay {
+            icon: "security-low-symbolic",
+            subtitle: "Not connected · Install the DeepWork Manifest V3 browser extension for \
+                       Chrome, Edge, Brave, or Firefox to show in-tab block pages and redirects \
+                       on HTTPS sites"
+                .to_string(),
+        }
     }
 }

@@ -9,6 +9,7 @@
 
 mod cmd;
 mod hardcore;
+mod input;
 mod net;
 mod netfilter;
 mod procs;
@@ -22,17 +23,15 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Options, Paths, Platform, System, UserActivity, spawn_quiet};
 use crate::browser::{ChromiumFlavor, Layout};
 
 /// Upper bound on any single `ss -tnHe` socket scan.
 const SS_TIMEOUT: Duration = Duration::from_secs(5);
-/// Minimum interval between `loginctl` user-activity polls.
-const LOGIND_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Upper bound on any single `loginctl` user-activity query.
-const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on any single `loginctl` screen-lock or verification call.
+const LOGINCTL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn paths() -> Paths {
     Paths {
@@ -236,10 +235,155 @@ fn cut_worker_loop(
     }
 }
 
-#[derive(Default)]
-struct ActivityCache {
-    last_poll: Option<Instant>,
-    last_activity: Option<UserActivity>,
+trait SessionLocker: Send + 'static {
+    fn run_loginctl(&self, args: &[&str]) -> Result<String, String>;
+}
+
+struct SystemSessionLocker;
+
+impl SessionLocker for SystemSessionLocker {
+    fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
+        run_loginctl(args)
+    }
+}
+
+struct LockState {
+    pending: bool,
+    busy: bool,
+    shutdown: bool,
+    last_result: Result<(), String>,
+}
+
+struct LockWorker {
+    shared: Arc<(Mutex<LockState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    live_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LockWorker {
+    fn new(locker: Box<dyn SessionLocker>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(LockState {
+                pending: false,
+                busy: false,
+                shutdown: false,
+                last_result: Ok(()),
+            }),
+            Condvar::new(),
+        ));
+        #[cfg(test)]
+        let live_workers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        #[cfg(test)]
+        let worker_live = Arc::clone(&live_workers);
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for LiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _guard = LiveGuard(worker_live);
+            lock_worker_loop(worker_shared, locker);
+        });
+        Self {
+            shared,
+            worker: Some(worker),
+            #[cfg(test)]
+            live_workers,
+        }
+    }
+
+    fn enqueue(&self) -> Result<(), String> {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = state.last_result.clone();
+        if state.shutdown {
+            return latest;
+        }
+        state.pending = true;
+        drop(state);
+        self.shared.1.notify_all();
+        latest
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (state.pending || state.busy) && !state.shutdown {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for LockWorker {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.pending = false;
+        drop(state);
+        self.shared.1.notify_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn lock_worker_loop(shared: Arc<(Mutex<LockState>, Condvar)>, locker: Box<dyn SessionLocker>) {
+    let (lock, cvar) = &*shared;
+    loop {
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if state.pending {
+                    state.pending = false;
+                    state.busy = true;
+                    break;
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let result = run_lock_cycle(&*locker);
+
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_result = result;
+        state.busy = false;
+        cvar.notify_all();
+    }
+}
+
+fn run_lock_cycle(locker: &dyn SessionLocker) -> Result<(), String> {
+    locker.run_loginctl(&["lock-sessions"])?;
+    let listing = locker.run_loginctl(&["list-sessions", "--no-legend", "--no-pager"])?;
+    let ids = parse_session_ids(&listing);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut args = Vec::with_capacity(ids.len() + 10);
+    args.push("show-session");
+    args.extend(ids.iter().copied());
+    args.extend([
+        "-p",
+        "Id",
+        "-p",
+        "Type",
+        "-p",
+        "State",
+        "-p",
+        "LockedHint",
+        "--no-pager",
+    ]);
+    let out = locker.run_loginctl(&args)?;
+    let sessions = parse_batched_sessions(&out, &ids);
+    verify_sessions_locked(&sessions)
 }
 
 struct LinuxSystem {
@@ -248,19 +392,23 @@ struct LinuxSystem {
     run: bool,
     loginctl_ok: bool,
     cut_worker: Option<CutWorker>,
-    activity_cache: Mutex<ActivityCache>,
+    lock_worker: Option<LockWorker>,
+    input_monitor: Option<input::InputMonitor>,
 }
 
 impl LinuxSystem {
     fn new(hosts: PathBuf, run: bool, uid_min: u32) -> Self {
         let loginctl_ok = run && loginctl_available();
         let cut_worker = run.then(|| CutWorker::new(uid_min, Box::new(SystemSocketCutter)));
+        let lock_worker = run.then(|| LockWorker::new(Box::new(SystemSessionLocker)));
+        let input_monitor = run.then(input::InputMonitor::new);
         Self {
             hosts,
             run,
             loginctl_ok,
             cut_worker,
-            activity_cache: Mutex::new(ActivityCache::default()),
+            lock_worker,
+            input_monitor,
         }
     }
 
@@ -271,7 +419,49 @@ impl LinuxSystem {
             run: true,
             loginctl_ok: false,
             cut_worker: Some(CutWorker::new(uid_min, cutter)),
-            activity_cache: Mutex::new(ActivityCache::default()),
+            lock_worker: None,
+            input_monitor: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_locker(hosts: PathBuf, locker: Box<dyn SessionLocker>) -> Self {
+        Self {
+            hosts,
+            run: true,
+            loginctl_ok: true,
+            cut_worker: None,
+            lock_worker: Some(LockWorker::new(locker)),
+            input_monitor: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_workers(
+        hosts: PathBuf,
+        uid_min: u32,
+        cutter: Box<dyn SocketCutter>,
+        locker: Box<dyn SessionLocker>,
+    ) -> Self {
+        Self {
+            hosts,
+            run: true,
+            loginctl_ok: true,
+            cut_worker: Some(CutWorker::new(uid_min, cutter)),
+            lock_worker: Some(LockWorker::new(locker)),
+            input_monitor: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_input_monitor(hosts: PathBuf, monitor: input::InputMonitor) -> Self {
+        Self {
+            hosts,
+            run: true,
+            loginctl_ok: true,
+            cut_worker: None,
+            lock_worker: None,
+            input_monitor: Some(monitor),
         }
     }
 }
@@ -330,24 +520,10 @@ impl System for LinuxSystem {
         if !self.run {
             return Ok(());
         }
-        run_loginctl(&["lock-sessions"])?;
-        let listing = run_loginctl(&["list-sessions", "--no-legend", "--no-pager"])?;
-        let mut sessions = Vec::new();
-        for id in parse_session_ids(&listing) {
-            let out = run_loginctl(&[
-                "show-session",
-                id,
-                "-p",
-                "Type",
-                "-p",
-                "State",
-                "-p",
-                "LockedHint",
-                "--no-pager",
-            ])?;
-            sessions.push((id.to_string(), SessionInfo::parse(&out)));
+        match &self.lock_worker {
+            Some(worker) => worker.enqueue(),
+            None => Ok(()),
         }
-        verify_sessions_locked(&sessions)
     }
 
     fn boot_id(&self) -> Option<String> {
@@ -358,72 +534,19 @@ impl System for LinuxSystem {
     }
 
     fn supports_idle_detection(&self) -> bool {
-        self.loginctl_ok
+        self.input_monitor
+            .as_ref()
+            .is_some_and(input::InputMonitor::has_devices)
     }
 
     fn user_activity(&self) -> Option<UserActivity> {
-        if !self.loginctl_ok {
-            return None;
-        }
-        let now = Instant::now();
-        {
-            let cache = self
-                .activity_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache
-                .last_poll
-                .is_some_and(|t| now.saturating_duration_since(t) < LOGIND_POLL_INTERVAL)
-            {
-                return cache.last_activity;
-            }
-        }
-        let activity = query_logind_activity();
-        let mut cache = self
-            .activity_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.last_poll = Some(Instant::now());
-        cache.last_activity = activity;
-        activity
+        self.input_monitor
+            .as_ref()
+            .and_then(input::InputMonitor::activity)
     }
 }
 
-fn query_logind_activity() -> Option<UserActivity> {
-    let listing = run_loginctl_timeout(&["list-sessions", "--no-legend", "--no-pager"]).ok()?;
-    let mut sessions = Vec::new();
-    for id in parse_session_ids(&listing) {
-        if let Ok(out) = run_loginctl_timeout(&[
-            "show-session",
-            id,
-            "-p",
-            "Type",
-            "-p",
-            "State",
-            "-p",
-            "LockedHint",
-            "-p",
-            "IdleHint",
-            "-p",
-            "IdleSinceHintMonotonic",
-            "--no-pager",
-        ]) {
-            sessions.push(SessionInfo::parse(&out));
-        }
-    }
-    summarize_sessions_activity(&sessions, monotonic_micros())
-}
-
-fn run_loginctl_timeout(args: &[&str]) -> Result<String, String> {
-    let out = cmd::run_with_timeout("loginctl", args, None, true, false, LOGIND_TIMEOUT)?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!("loginctl failed ({})", out.status))
-    }
-}
-
-fn monotonic_micros() -> u64 {
+pub(super) fn monotonic_micros() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -446,11 +569,7 @@ fn loginctl_available() -> bool {
 }
 
 fn run_loginctl(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("loginctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run loginctl: {e}"))?;
+    let out = cmd::run_with_timeout("loginctl", args, None, true, true, LOGINCTL_LOCK_TIMEOUT)?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -471,30 +590,100 @@ fn parse_session_ids(listing: &str) -> Vec<&str> {
         .collect()
 }
 
+fn parse_batched_sessions(output: &str, requested_ids: &[&str]) -> Vec<(String, SessionInfo)> {
+    let mut blocks: Vec<(Option<String>, SessionInfo)> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    let flush = |lines: &mut Vec<&str>, out: &mut Vec<(Option<String>, SessionInfo)>| {
+        if lines.is_empty() {
+            return;
+        }
+        let mut id: Option<String> = None;
+        let mut info = SessionInfo::default();
+        let mut saw_kv = false;
+        for line in lines.drain(..) {
+            if let Some((key, value)) = line.split_once('=') {
+                saw_kv = true;
+                let key = key.trim();
+                let value = value.trim();
+                if key == "Id" {
+                    if !value.is_empty() {
+                        id = Some(value.to_string());
+                    }
+                } else {
+                    info.apply_property(key, value);
+                }
+            }
+        }
+        if saw_kv {
+            out.push((id, info));
+        }
+    };
+
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            flush(&mut current_lines, &mut blocks);
+        } else {
+            current_lines.push(line);
+        }
+    }
+    flush(&mut current_lines, &mut blocks);
+
+    let same_count = blocks.len() == requested_ids.len();
+    let mut used_ids: HashSet<String> = blocks.iter().filter_map(|(id, _)| id.clone()).collect();
+
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (id, info))| {
+            let resolved_id = match id {
+                Some(id) => id,
+                None if same_count => {
+                    let fallback = requested_ids[idx].to_string();
+                    used_ids.insert(fallback.clone());
+                    fallback
+                }
+                None => {
+                    if let Some(fallback) = requested_ids
+                        .iter()
+                        .copied()
+                        .find(|cand| !used_ids.contains(*cand))
+                    {
+                        used_ids.insert(fallback.to_string());
+                        fallback.to_string()
+                    } else {
+                        format!("unknown-{idx}")
+                    }
+                }
+            };
+            (resolved_id, info)
+        })
+        .collect()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SessionInfo {
     session_type: String,
     state: String,
     locked_hint: bool,
-    idle_hint: bool,
-    idle_since_hint_monotonic: u64,
 }
 
 impl SessionInfo {
+    fn apply_property(&mut self, key: &str, value: &str) {
+        match key {
+            "Type" => self.session_type = value.to_string(),
+            "State" => self.state = value.to_string(),
+            "LockedHint" => self.locked_hint = value == "yes",
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
     fn parse(output: &str) -> Self {
         let mut info = Self::default();
         for line in output.lines() {
             if let Some((key, value)) = line.split_once('=') {
-                match key.trim() {
-                    "Type" => info.session_type = value.trim().to_string(),
-                    "State" => info.state = value.trim().to_string(),
-                    "LockedHint" => info.locked_hint = value.trim() == "yes",
-                    "IdleHint" => info.idle_hint = value.trim() == "yes",
-                    "IdleSinceHintMonotonic" => {
-                        info.idle_since_hint_monotonic = value.trim().parse().unwrap_or(0);
-                    }
-                    _ => {}
-                }
+                info.apply_property(key.trim(), value.trim());
             }
         }
         info
@@ -506,60 +695,6 @@ impl SessionInfo {
 
     fn is_active_graphical(&self) -> bool {
         self.state == "active" && self.is_graphical()
-    }
-}
-
-/// Summarize `systemd-logind` session properties into a single [`UserActivity`]
-/// snapshot across X11 and Wayland sessions.
-fn summarize_sessions_activity(
-    sessions: &[SessionInfo],
-    now_mono_usec: u64,
-) -> Option<UserActivity> {
-    let mut saw_graphical = false;
-    let mut saw_active_graphical = false;
-    let mut min_idle: Option<Duration> = None;
-
-    for info in sessions {
-        if !info.is_graphical() {
-            continue;
-        }
-        saw_graphical = true;
-        if !info.is_active_graphical() {
-            continue;
-        }
-        saw_active_graphical = true;
-        if info.locked_hint {
-            continue;
-        }
-        let idle = if info.idle_hint && info.idle_since_hint_monotonic > 0 {
-            Duration::from_micros(now_mono_usec.saturating_sub(info.idle_since_hint_monotonic))
-        } else {
-            Duration::ZERO
-        };
-        min_idle = Some(match min_idle {
-            Some(prev) => prev.min(idle),
-            None => idle,
-        });
-    }
-
-    if !saw_graphical {
-        return None;
-    }
-    if !saw_active_graphical {
-        return Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        });
-    }
-    match min_idle {
-        Some(idle) => Some(UserActivity {
-            locked: false,
-            idle_for: Some(idle),
-        }),
-        None => Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        }),
     }
 }
 

@@ -1,11 +1,14 @@
+use deepwork_core::client::ClientError;
+use deepwork_core::diagnostics::format_diagnostics;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
-    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus,
+    NetStatus, Status,
 };
 
 use super::display::{
-    activity_settings_display, browser_protection_display, firewall_status_display,
-    format_diagnostics, should_clear_settings_error, website_blocking_visible,
+    activity_settings_display, browser_protection_display, extension_status_display,
+    firewall_status_display, should_clear_settings_error, website_blocking_visible,
 };
 
 fn net_available() -> NetStatus {
@@ -358,7 +361,7 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
         ..Default::default()
     };
 
-    let report = format_diagnostics(Some(&status), &caps, "0.3.1");
+    let report = format_diagnostics(Some(&status), &caps, None, "0.3.1");
     assert!(report.contains("OS: Windows"));
     assert!(report.contains("App version: 0.3.1"));
     assert!(report.contains("Service version: 0.3.1"));
@@ -376,6 +379,17 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
     assert!(!report.contains("secret-diary.example"));
     assert!(!report.contains("blk-secret"));
     assert!(!report.to_ascii_lowercase().contains("password"));
+
+    // Offline report includes classified error and falls back to host OS.
+    let offline = format_diagnostics(
+        None,
+        &Capabilities::default(),
+        Some(&ClientError::ServiceNotRunning),
+        "0.3.1",
+    );
+    assert!(offline.contains(&format!("OS: {}", std::env::consts::OS)));
+    assert!(offline.contains("Service version: unavailable"));
+    assert!(offline.contains("Connection error: service_stopped"));
 }
 
 #[test]
@@ -408,4 +422,24 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     let d_unsup = activity_settings_display(&unsupported);
     assert!(!d_unsup.idle_sensitive);
     assert!(!d_unsup.foreground_sensitive);
+}
+
+#[test]
+fn extension_status_display_shows_install_guidance_and_connected_browsers() {
+    let disconnected = extension_status_display(&ExtensionStatus::default());
+    assert_eq!(disconnected.icon, "security-low-symbolic");
+    assert!(disconnected.subtitle.contains("Not connected"));
+    assert!(disconnected.subtitle.contains("Manifest V3"));
+    assert!(disconnected.subtitle.contains("HTTPS"));
+
+    let connected = extension_status_display(&ExtensionStatus {
+        connected: true,
+        browsers: vec!["Chromium".into(), "Firefox".into()],
+        version: Some("0.1.0".into()),
+        last_seen_secs: 1_700_000_000,
+    });
+    assert_eq!(connected.icon, "security-high-symbolic");
+    assert!(connected.subtitle.contains("Connected"));
+    assert!(connected.subtitle.contains("Chromium, Firefox"));
+    assert!(connected.subtitle.contains("v0.1.0"));
 }

@@ -91,13 +91,41 @@ fn freeze_arguments() {
         parse_freeze(&["--yes", "--until=2026-06-15T23:30"]),
         Ok((DurationArg::Until("2026-06-15T23:30".into()), true))
     );
+    assert_eq!(
+        parse_freeze(&["-y", "--yes", "15"]),
+        Ok((DurationArg::Minutes(15), true))
+    );
     assert!(parse_freeze(&[]).is_err());
     assert!(parse_freeze(&["--yes"]).is_err());
-    assert!(parse_freeze(&["abc"]).is_err());
+    assert_eq!(
+        parse_freeze(&["abc"]).unwrap_err(),
+        "minutes must be a number"
+    );
     assert!(parse_freeze(&["15", "20"]).is_err());
-    assert!(parse_freeze(&["15", "--until", "23:30"]).is_err());
-    assert!(parse_freeze(&["--until"]).is_err());
-    assert!(parse_freeze(&["--force", "15"]).is_err());
+    assert_eq!(
+        parse_freeze(&["15", "--until", "23:30"]).unwrap_err(),
+        "specify either minutes or --until, not both"
+    );
+    assert_eq!(
+        parse_freeze(&["--until"]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_freeze(&["--until="]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_freeze(&["--until", "23:00", "--until=23:30"]).unwrap_err(),
+        "usage: deepworkctl freeze [--yes] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>)"
+    );
+    assert_eq!(
+        parse_freeze(&["--force", "15"]).unwrap_err(),
+        "unknown flag “--force” (expected --yes or --until)"
+    );
+    assert_eq!(
+        parse_freeze(&["--at", "14:00", "15"]).unwrap_err(),
+        "unknown flag “--at” (expected --yes or --until)"
+    );
     assert!(USAGE.contains("freeze [--yes] <min>"));
     assert!(USAGE.contains("freeze [--yes] --until"));
 }
@@ -315,10 +343,40 @@ fn cooldown_add_and_start_flags() {
             yes: true,
         }
     );
+    assert_eq!(
+        parse_start(&["-y", "--yes", "Focus", "45"]).unwrap(),
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Minutes(45),
+            yes: true,
+        }
+    );
     assert!(parse_start(&["Focus"]).is_err());
-    assert!(parse_start(&["Focus", "abc"]).is_err());
-    assert!(parse_start(&["Focus", "60", "--until", "17:00"]).is_err());
-    assert!(parse_start(&["Focus", "--until"]).is_err());
+    assert_eq!(
+        parse_start(&["Focus", "abc"]).unwrap_err(),
+        "minutes must be a number"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "60", "--until", "17:00"]).unwrap_err(),
+        "specify either minutes or --until, not both"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until"]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until="]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until", "17:00", "--until=18:00"]).unwrap_err(),
+        "usage: deepworkctl start <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--force", "60"]).unwrap_err(),
+        "unknown flag “--force” (expected --yes, --at, or --until)"
+    );
 }
 
 #[test]
@@ -401,6 +459,93 @@ fn strict_confirmation_prompt_requires_explicit_yes() {
     let mut out2 = Vec::new();
     let mut yes = std::io::Cursor::new(b"yes\n");
     assert!(confirm_strict_start(&block, 60, 1_700_000_000.0, &mut yes, &mut out2).unwrap());
+}
+
+#[test]
+fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
+    // Freeze prompts end with " [y/N] " (no colon).
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_freeze(15, false, true, &mut input, &mut out),
+        Ok(false)
+    );
+    let freeze_prompt = String::from_utf8(out).unwrap();
+    assert!(
+        freeze_prompt.ends_with(" [y/N] "),
+        "expected freeze prompt suffix ` [y/N] `, got: {freeze_prompt:?}"
+    );
+    assert!(!freeze_prompt.ends_with("[y/N]: "));
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_freeze_schedule_action(
+            "Skip next freeze?",
+            "skip the next freeze",
+            false,
+            true,
+            &mut input,
+            &mut out,
+        ),
+        Ok(false)
+    );
+    let schedule_action_prompt = String::from_utf8(out).unwrap();
+    assert_eq!(schedule_action_prompt, "Skip next freeze? [y/N] ");
+
+    // Strict start and schedule prompts end with " [y/N]: " (with colon) and accept
+    // case-insensitive y/yes replies.
+    let block = BlockStatus {
+        id: "b1".into(),
+        config: BlockConfig {
+            name: "StrictWork".into(),
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (reply, expected) in [
+        ("Y\n", true),
+        ("YES\r\n", true),
+        ("  Yes \n", true),
+        ("n\n", false),
+        ("\n", false),
+        ("nope\n", false),
+    ] {
+        let mut start_out = Vec::new();
+        let mut start_in = std::io::Cursor::new(reply.as_bytes());
+        assert_eq!(
+            confirm_strict_start(&block, 60, 1_700_000_000.0, &mut start_in, &mut start_out)
+                .unwrap(),
+            expected,
+            "unexpected strict start result for {reply:?}"
+        );
+        let start_prompt = String::from_utf8(start_out).unwrap();
+        assert!(
+            start_prompt.ends_with("Confirm start? [y/N]: "),
+            "expected strict start suffix, got: {start_prompt:?}"
+        );
+
+        let mut sched_out = Vec::new();
+        let mut sched_in = std::io::Cursor::new(reply.as_bytes());
+        assert_eq!(
+            confirm_strict_schedule(
+                &block,
+                1_700_000_000.0,
+                1_700_003_600.0,
+                &mut sched_in,
+                &mut sched_out,
+            )
+            .unwrap(),
+            expected,
+            "unexpected strict schedule result for {reply:?}"
+        );
+        let sched_prompt = String::from_utf8(sched_out).unwrap();
+        assert!(
+            sched_prompt.ends_with("Confirm schedule? [y/N]: "),
+            "expected strict schedule suffix, got: {sched_prompt:?}"
+        );
+    }
 }
 
 #[test]
@@ -536,28 +681,39 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     let ctb = br#"{
         "name": "Social",
         "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"],
-        "win": ["Discord"]
+        "win": ["Discord"],
+        "apps": ["steam"],
+        "schedule": [{"day": "mon"}]
     }"#;
     let loaded = read_bounded_bundle(&ctb[..]).expect("Cold Turkey .ctb should import");
     assert_eq!(loaded.blocks.len(), 1);
-    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.websites,
+        vec!["reddit.com", "youtube.com/shorts"]
+    );
     assert_eq!(
         loaded.blocks[0].config.website_exceptions,
         vec!["docs.reddit.com"]
     );
+    assert_eq!(loaded.blocks[0].config.window_titles, vec!["Discord"]);
+    assert_eq!(loaded.blocks[0].config.apps, vec!["steam"]);
     let summary = loaded
         .competitor
         .expect("competitor summary should be populated");
     assert_eq!(summary.format, lists::CompetitorFormat::ColdTurkey);
-    assert_eq!(summary.imported_domains, 1);
+    assert_eq!(summary.imported_domains, 2);
     assert_eq!(summary.imported_exceptions, 1);
-    assert_eq!(summary.skipped_rules, 2);
+    assert_eq!(summary.imported_window_titles, 1);
+    assert_eq!(summary.imported_apps, 1);
+    assert_eq!(summary.imported_usage_limits, 0);
+    assert_eq!(summary.skipped_rules, 1);
     assert_eq!(
         format_competitor_import_note(&summary),
-        "Converted from Cold Turkey Blocker: 1 domain, 1 exception, 2 unsupported rules skipped"
+        "Converted from Cold Turkey Blocker: 2 domains, 1 exception, 1 window title, 1 app, 1 unsupported rule skipped"
     );
 
-    let lb = b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\ntimes1=0900-1700\n";
+    let lb =
+        b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\nlimitMins1=30\ntimes1=0900-1700\n";
     let loaded = read_bounded_bundle(&lb[..]).expect("LeechBlockOptions.txt should import");
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
@@ -566,11 +722,13 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
         loaded.blocks[0].config.website_exceptions,
         vec!["docs.bbc.com"]
     );
+    assert!(loaded.blocks[0].config.usage_limit_enabled);
+    assert_eq!(loaded.blocks[0].config.usage_limit_minutes, 30);
     let summary = loaded.competitor.expect("LeechBlock summary");
     assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
     assert_eq!(
         format_competitor_import_note(&summary),
-        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 unsupported rule skipped"
+        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 daily limit, 1 unsupported rule skipped"
     );
 
     // Native ExportBundle takes precedence and has no competitor summary.
@@ -1030,6 +1188,8 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
                                 Request::Status { .. } => {
                                     let mut blk = sample_block("blk-1", "Social");
                                     blk.active = true;
+                                    let start = now() + 3600.0;
+                                    blk.upcoming_sessions = vec![[start, start + 1800.0]];
                                     if cooldown_refuse {
                                         blk.exit_cooldown_until = now() + 300.0;
                                     }
@@ -1039,7 +1199,9 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
                                         ..Default::default()
                                     })
                                 }
-                                Request::StopBlock { .. } | Request::DeleteBlock { .. } => {
+                                Request::StopBlock { .. }
+                                | Request::DeleteBlock { .. }
+                                | Request::CancelScheduledSession { .. } => {
                                     if cooldown_refuse {
                                         Response::refusal(
                                             ErrorCode::Cooldown,
@@ -1077,11 +1239,19 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
     with_mock_daemon(false, |client| {
         assert_eq!(run(client, &["stop", "Social"]), Ok(()));
         assert_eq!(run(client, &["delete", "Social"]), Ok(()));
+        assert_eq!(
+            run(client, &["cancel-scheduled", "Social", "--yes"]),
+            Ok(())
+        );
     });
 
     with_mock_daemon(true, |client| {
         assert_eq!(run(client, &["stop", "Social"]), Err(CliExit::silent(1)));
         assert_eq!(run(client, &["delete", "Social"]), Err(CliExit::silent(1)));
+        assert_eq!(
+            run(client, &["cancel-scheduled", "Social", "-y"]),
+            Err(CliExit::silent(1))
+        );
     });
 }
 
@@ -2151,8 +2321,18 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
             yes: true,
         }
     );
-    assert!(parse_start(&["Focus", "--at"]).is_err());
-    assert!(parse_start(&["Focus", "--at="]).is_err());
+    assert_eq!(
+        parse_start(&["Focus", "--at"]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--at="]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--at", "14:00", "--at=15:00", "60"]).unwrap_err(),
+        "usage: deepworkctl start <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]"
+    );
 
     let zone = fixed_zone(0);
     // 2026-06-15 14:00:00 UTC
@@ -2179,13 +2359,129 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
     );
 
     // cancel-scheduled parsing.
-    assert_eq!(parse_cancel_scheduled(&["Focus"]).unwrap(), ("Focus", None));
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: false,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--yes"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: true,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["-y", "Focus"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: true,
+        }
+    );
     assert_eq!(
         parse_cancel_scheduled(&["Focus", "--at", "14:00"]).unwrap(),
-        ("Focus", Some("14:00".into()))
+        CancelScheduledArgs {
+            key: "Focus",
+            at: Some("14:00".into()),
+            yes: false,
+        }
     );
-    assert!(parse_cancel_scheduled(&["Focus", "--at"]).is_err());
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at=14:00", "-y"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: Some("14:00".into()),
+            yes: true,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["-y", "--yes", "Focus"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: true,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at"]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at="]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at", "14:00", "--at=15:00"]).unwrap_err(),
+        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--force"]).unwrap_err(),
+        "unknown flag “--force” (expected --at or --yes)"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--until", "15:00"]).unwrap_err(),
+        "unknown flag “--until” (expected --at or --yes)"
+    );
+    assert!(parse_cancel_scheduled(&["--yes"]).is_err());
     assert!(parse_cancel_scheduled(&[]).is_err());
+    assert!(USAGE.contains("cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]"));
+
+    // cancel-scheduled confirmation prompt handling.
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"";
+    assert_eq!(
+        confirm_cancel_scheduled("Focus", s, true, false, &mut input, &mut out),
+        Ok(true)
+    );
+    assert!(out.is_empty());
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"y\n";
+    let err = confirm_cancel_scheduled("Focus", s, false, false, &mut input, &mut out).unwrap_err();
+    assert!(err.contains("--yes"), "unexpected error: {err}");
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"yes\n";
+    assert_eq!(
+        confirm_cancel_scheduled("Focus", s, false, true, &mut input, &mut out),
+        Ok(true)
+    );
+    let prompt = String::from_utf8(out).unwrap();
+    assert!(prompt.contains("Focus"), "prompt missing block: {prompt}");
+    assert!(
+        prompt.contains(&deepwork_core::format_time(s)),
+        "prompt missing time: {prompt}"
+    );
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_cancel_scheduled("Focus", s, false, true, &mut input, &mut out),
+        Ok(false)
+    );
+
+    // cancel-scheduled cooldown retry command formatting.
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", None, false),
+        "Focus"
+    );
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", Some("14:00"), false),
+        "Focus --at 14:00"
+    );
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", Some("14:00"), true),
+        "Focus --at 14:00 --yes"
+    );
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", None, true),
+        "Focus --yes"
+    );
 
     // Strict schedule confirmation prompt.
     let strict_block = BlockStatus {
@@ -2468,4 +2764,98 @@ fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
     assert_eq!(streamed[1].seq, 1);
     assert_eq!(streamed[1].kind, "block_ended");
     assert_eq!(streamed[1].block_id.as_deref(), Some("b-restart"));
+}
+
+#[test]
+fn diagnostics_usage_and_offline_output() {
+    assert!(USAGE.contains("diagnostics"));
+    assert!(USAGE.contains("doctor"));
+
+    let missing_path = std::env::temp_dir().join(format!(
+        "deepworkctl-diag-missing-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing_path);
+    let client = Client::new(missing_path.to_string_lossy().into_owned());
+
+    let mut out = Vec::new();
+    let res = write_diagnostics(&client, || "stub log line".to_string(), &mut out);
+    assert_eq!(res, Ok(()));
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("DeepWork diagnostics"));
+    assert!(text.contains(&format!("OS: {}", std::env::consts::OS)));
+    assert!(text.contains(&format!("App version: {}", deepwork_core::VERSION)));
+    assert!(text.contains("Service version: unavailable"));
+    assert!(text.contains("Connection error:"));
+    assert!(text.contains("Recent service logs:\nstub log line"));
+
+    // Empty log collector output falls back to platform hint.
+    let mut out_fallback = Vec::new();
+    let res = write_diagnostics(&client, String::new, &mut out_fallback);
+    assert_eq!(res, Ok(()));
+    let fallback_text = String::from_utf8(out_fallback).unwrap();
+    assert!(fallback_text.contains(deepwork_core::diagnostics::platform_log_hint()));
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
+    use deepwork_core::protocol::{Capabilities, Request, Response};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-diag-online-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let req: Request = serde_json::from_str(&line).unwrap();
+            let resp = match req {
+                Request::Status { .. } => {
+                    let mut block = sample_block("blk-private", "Secret Block Name");
+                    block.config.websites = vec!["private-site.example".into()];
+                    let status = Status {
+                        version: "0.4.2".into(),
+                        capabilities: Capabilities::all("Linux"),
+                        blocks: vec![block],
+                        ..Default::default()
+                    };
+                    Response::ok(serde_json::to_value(status).unwrap())
+                }
+                _ => Response::err("unexpected"),
+            };
+            let mut out = serde_json::to_vec(&resp).unwrap();
+            out.push(b'\n');
+            let _ = stream.write_all(&out);
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let mut out = Vec::new();
+    let res = write_diagnostics(&client, || "daemon started ok".to_string(), &mut out);
+    assert_eq!(res, Ok(()));
+    let _ = server.join();
+    let _ = std::fs::remove_file(&sock_path);
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("OS: Linux"));
+    assert!(text.contains("Service version: 0.4.2"));
+    assert!(!text.contains("Connection error:"));
+    assert!(text.contains("Recent service logs:\ndaemon started ok"));
+    assert!(!text.contains("Secret Block Name"));
+    assert!(!text.contains("private-site.example"));
+    assert!(!text.contains("blk-private"));
 }

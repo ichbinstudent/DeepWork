@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deepwork_core::client::{Client, ClientError};
+use deepwork_core::diagnostics::{collect_recent_logs, format_diagnostic_report};
 use deepwork_core::import::read_bounded_import;
 use deepwork_core::lists;
 #[cfg(target_os = "linux")]
@@ -12,7 +13,7 @@ use deepwork_core::model::AppMode;
 use deepwork_core::model::{
     CompiledSchedule, LockKind, Settings, current_zone, freeze_schedule_weakening,
 };
-use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
+use deepwork_core::protocol::{BlockStatus, Capabilities, ErrorCode, UnlockScope};
 use deepwork_core::until::parse_until_spec_in;
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
@@ -23,11 +24,12 @@ use crate::format::{
     write_event, write_status, write_status_json,
 };
 use crate::parse::{
-    DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze,
-    confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start, find, parse_add,
-    parse_break, parse_cancel_scheduled, parse_clone, parse_events_args, parse_export_args,
-    parse_freeze_cmd, parse_import_args, parse_pause_schedule, parse_start, parse_status_args,
-    resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes, usage_exit,
+    DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_cancel_scheduled,
+    confirm_freeze, confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start,
+    find, format_cancel_scheduled_retry_args, parse_add, parse_break, parse_cancel_scheduled,
+    parse_clone, parse_events_args, parse_export_args, parse_freeze_cmd, parse_import_args,
+    parse_pause_schedule, parse_start, parse_status_args, resolve_freeze_minutes,
+    resolve_scheduled_window, resolve_start_minutes, usage_exit,
 };
 use crate::tty::{read_password_tty, read_random_tty};
 use crate::{CliExit, USAGE, locked_exit_code};
@@ -48,6 +50,40 @@ pub(crate) fn cmd_status(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
     } else {
         write_status(&s, t, &mut stdout).map_err(CliExit::fail)
     }
+}
+
+pub(crate) fn cmd_diagnostics(client: &Client) -> Result<(), CliExit> {
+    let mut stdout = io::stdout().lock();
+    write_diagnostics(client, collect_recent_logs, &mut stdout)
+}
+
+pub(crate) fn write_diagnostics(
+    client: &Client,
+    collect_logs: impl FnOnce() -> String,
+    out: &mut impl Write,
+) -> Result<(), CliExit> {
+    let (status, caps, err) = match client.status() {
+        Ok(s) => {
+            let caps = s.capabilities.clone();
+            (Some(s), caps, None)
+        }
+        Err(e) => (None, Capabilities::default(), Some(e)),
+    };
+    let logs = collect_logs();
+    let report = format_diagnostic_report(
+        status.as_ref(),
+        &caps,
+        err.as_ref(),
+        deepwork_core::VERSION,
+        Some(&logs),
+    );
+    if let Err(e) = writeln!(out, "{report}") {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(CliExit::fail(e));
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_events(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
@@ -135,6 +171,24 @@ pub(crate) fn cmd_dismiss_recovery(client: &Client) -> Result<(), CliExit> {
     Ok(())
 }
 
+fn require_strict_confirmation(
+    block: &BlockStatus,
+    yes: bool,
+    prompt: impl FnOnce(&mut io::StdinLock<'_>, &mut io::Stdout) -> io::Result<bool>,
+) -> Result<(), CliExit> {
+    if !block.config.lock.is_strict() || yes {
+        return Ok(());
+    }
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    let confirmed = prompt(&mut reader, &mut stdout).map_err(CliExit::fail)?;
+    if !confirmed {
+        return Err(CliExit::raw(1, "Cancelled."));
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     let args = parse_start(rest).map_err(CliExit::fail)?;
     let s = client.status().map_err(CliExit::fail)?;
@@ -144,16 +198,9 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     if let Some(at_spec) = args.at {
         let (start_ts, end_ts) = resolve_scheduled_window(&at_spec, &args.target, now_ts, &zone)
             .map_err(CliExit::fail)?;
-        if b.config.lock.is_strict() && !args.yes {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            let mut stdout = std::io::stdout();
-            let confirmed = confirm_strict_schedule(b, start_ts, end_ts, &mut reader, &mut stdout)
-                .map_err(CliExit::fail)?;
-            if !confirmed {
-                return Err(CliExit::raw(1, "Cancelled."));
-            }
-        }
+        require_strict_confirmation(b, args.yes, |reader, stdout| {
+            confirm_strict_schedule(b, start_ts, end_ts, reader, stdout)
+        })?;
         client
             .schedule_session(&b.id, start_ts, end_ts)
             .map_err(CliExit::fail)?;
@@ -161,16 +208,9 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
         return Ok(());
     }
     let m = resolve_start_minutes(&args.target, b, now_ts, &zone).map_err(CliExit::fail)?;
-    if b.config.lock.is_strict() && !args.yes {
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        let mut stdout = std::io::stdout();
-        let confirmed =
-            confirm_strict_start(b, m, now_ts, &mut reader, &mut stdout).map_err(CliExit::fail)?;
-        if !confirmed {
-            return Err(CliExit::raw(1, "Cancelled."));
-        }
-    }
+    require_strict_confirmation(b, args.yes, |reader, stdout| {
+        confirm_strict_start(b, m, now_ts, reader, stdout)
+    })?;
     client.start_block(&b.id, m, None).map_err(CliExit::fail)?;
     let after_status = client.status().map_err(CliExit::fail)?;
     let after = after_status.blocks.iter().find(|x| x.id == b.id);
@@ -184,12 +224,12 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
 }
 
 pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (key, at_spec) = parse_cancel_scheduled(rest).map_err(CliExit::fail)?;
+    let args = parse_cancel_scheduled(rest).map_err(CliExit::fail)?;
     let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    let b = find(&s.blocks, args.key).map_err(CliExit::fail)?;
     let now_ts = if s.now > 0.0 { s.now } else { now() };
-    let start_ts = match at_spec {
-        Some(spec) => parse_until_spec_in(&spec, now_ts, &current_zone())
+    let start_ts = match args.at.as_deref() {
+        Some(spec) => parse_until_spec_in(spec, now_ts, &current_zone())
             .map(|(_, ts)| ts)
             .map_err(CliExit::fail)?,
         None => b
@@ -203,9 +243,24 @@ pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(),
                 ))
             })?,
     };
-    client
-        .cancel_scheduled_session(&b.id, start_ts)
-        .map_err(CliExit::fail)?;
+    if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+        confirm_cancel_scheduled(&b.config.name, start_ts, args.yes, is_tty, reader, stderr)
+    })? {
+        return Ok(());
+    }
+    match client.cancel_scheduled_session(&b.id, start_ts) {
+        Ok(()) => {}
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            let retry_args =
+                format_cancel_scheduled_retry_args(args.key, args.at.as_deref(), args.yes);
+            report_cooldown(client, &b.id, &retry_args, "cancel-scheduled", &message);
+            return Err(CliExit::silent(1));
+        }
+        Err(e) => return Err(CliExit::fail(e)),
+    }
     println!(
         "Cancelled scheduled session for “{}” at {}",
         b.config.name,
@@ -543,20 +598,27 @@ fn update_settings<T>(
     Ok(out)
 }
 
+fn confirm_freeze_prompt(
+    prompt: impl FnOnce(bool, &mut io::StdinLock<'_>, &mut io::Stderr) -> Result<bool, String>,
+) -> Result<bool, CliExit> {
+    let stdin = io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut reader = stdin.lock();
+    let mut stderr = io::stderr();
+    let confirmed = prompt(is_tty, &mut reader, &mut stderr).map_err(CliExit::fail)?;
+    if !confirmed {
+        println!("Cancelled.");
+    }
+    Ok(confirmed)
+}
+
 fn cmd_freeze_now(client: &Client, target: DurationArg, yes: bool) -> Result<(), CliExit> {
     let now_ts = now();
     let minutes =
         resolve_freeze_minutes(&target, now_ts, &current_zone()).map_err(CliExit::fail)?;
-    let confirmed = confirm_freeze(
-        minutes,
-        yes,
-        std::io::stdin().is_terminal(),
-        &mut std::io::stdin().lock(),
-        &mut std::io::stderr(),
-    )
-    .map_err(CliExit::fail)?;
-    if !confirmed {
-        println!("Cancelled.");
+    if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+        confirm_freeze(minutes, yes, is_tty, reader, stderr)
+    })? {
         return Ok(());
     }
     client.freeze(minutes).map_err(CliExit::fail)?;
@@ -635,17 +697,16 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             Ok(())
         }
         FreezeCmd::Disable { yes } => {
-            let confirmed = confirm_freeze_schedule_action(
-                "Disable the recurring freeze schedule?",
-                "disable the freeze schedule",
-                yes,
-                std::io::stdin().is_terminal(),
-                &mut std::io::stdin().lock(),
-                &mut std::io::stderr(),
-            )
-            .map_err(CliExit::fail)?;
-            if !confirmed {
-                println!("Cancelled.");
+            if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+                confirm_freeze_schedule_action(
+                    "Disable the recurring freeze schedule?",
+                    "disable the freeze schedule",
+                    yes,
+                    is_tty,
+                    reader,
+                    stderr,
+                )
+            })? {
                 return Ok(());
             }
             update_settings(client, |settings| {
@@ -665,20 +726,19 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             if enable {
                 next.freeze_schedule_enabled = true;
             }
-            if !freeze_schedule_weakening(&current, &next).is_empty() {
-                let confirmed = confirm_freeze_schedule_action(
-                    "Remove scheduled freeze time from the active freeze schedule?",
-                    "shorten the freeze schedule",
-                    yes,
-                    std::io::stdin().is_terminal(),
-                    &mut std::io::stdin().lock(),
-                    &mut std::io::stderr(),
-                )
-                .map_err(CliExit::fail)?;
-                if !confirmed {
-                    println!("Cancelled.");
-                    return Ok(());
-                }
+            if !freeze_schedule_weakening(&current, &next).is_empty()
+                && !confirm_freeze_prompt(|is_tty, reader, stderr| {
+                    confirm_freeze_schedule_action(
+                        "Remove scheduled freeze time from the active freeze schedule?",
+                        "shorten the freeze schedule",
+                        yes,
+                        is_tty,
+                        reader,
+                        stderr,
+                    )
+                })?
+            {
+                return Ok(());
             }
             let enabled = next.freeze_schedule_enabled;
             client.set_settings(next).map_err(CliExit::fail)?;
@@ -690,17 +750,16 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             Ok(())
         }
         FreezeCmd::Clear { yes } => {
-            let confirmed = confirm_freeze_schedule_action(
-                "Clear and disable the recurring freeze schedule?",
-                "clear the freeze schedule",
-                yes,
-                std::io::stdin().is_terminal(),
-                &mut std::io::stdin().lock(),
-                &mut std::io::stderr(),
-            )
-            .map_err(CliExit::fail)?;
-            if !confirmed {
-                println!("Cancelled.");
+            if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+                confirm_freeze_schedule_action(
+                    "Clear and disable the recurring freeze schedule?",
+                    "clear the freeze schedule",
+                    yes,
+                    is_tty,
+                    reader,
+                    stderr,
+                )
+            })? {
                 return Ok(());
             }
             update_settings(client, |settings| {
@@ -711,17 +770,16 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
             Ok(())
         }
         FreezeCmd::Skip { yes } => {
-            let confirmed = confirm_freeze_schedule_action(
-                "Skip the next upcoming scheduled freeze?",
-                "skip the next freeze",
-                yes,
-                std::io::stdin().is_terminal(),
-                &mut std::io::stdin().lock(),
-                &mut std::io::stderr(),
-            )
-            .map_err(CliExit::fail)?;
-            if !confirmed {
-                println!("Cancelled.");
+            if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+                confirm_freeze_schedule_action(
+                    "Skip the next upcoming scheduled freeze?",
+                    "skip the next freeze",
+                    yes,
+                    is_tty,
+                    reader,
+                    stderr,
+                )
+            })? {
                 return Ok(());
             }
             let until = client.skip_next_freeze().map_err(CliExit::fail)?;

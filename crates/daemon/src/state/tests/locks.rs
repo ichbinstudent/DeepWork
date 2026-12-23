@@ -1,3 +1,5 @@
+use deepwork_core::model::{BlockRuntime, COOLDOWN_CLAIM_MAX_EXTENSIONS};
+
 use super::*;
 
 #[test]
@@ -2130,6 +2132,8 @@ fn cooldown_ready_is_not_duplicated_across_clock_jump() {
 
 #[test]
 fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_events() {
+    use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
+
     let (mut d, id) = daemon_with(
         BlockConfig {
             lock: LockKind::Cooldown,
@@ -2158,6 +2162,8 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         .as_f64()
         .unwrap();
     assert_eq!(unlock_at, req_t + 5.0 * 60.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 0);
 
     // Enter the claim window: emits exactly one cooldown_ready event.
     d.tick(unlock_at, 1.0, 1.0);
@@ -2169,16 +2175,18 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         1
     );
 
-    // Extend at least 10 consecutive times (12 here) without duplicating cooldown_ready
-    // or unlocking the block automatically.
+    // Extend up to COOLDOWN_CLAIM_MAX_EXTENSIONS (10) consecutive times without
+    // duplicating cooldown_ready or unlocking the block automatically.
     let mut now = unlock_at;
-    for _ in 0..12 {
+    for i in 1..=COOLDOWN_CLAIM_MAX_EXTENSIONS {
         now += 240.0;
         d.runtime_dirty = false;
         let resp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
-        assert!(resp.ok, "extension failed at {now}: {:?}", resp.error);
+        assert!(resp.ok, "extension {i} failed at {now}: {:?}", resp.error);
         assert!(d.runtime_dirty);
         assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, now);
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, i);
         assert_eq!(d.announced_cooldowns.get(&id), Some(&(now.round() as i64)));
 
         let st = d.status(now);
@@ -2186,6 +2194,10 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         assert_eq!(
             st.blocks[0].cooldown_claim_until,
             now + COOLDOWN_CLAIM_WINDOW
+        );
+        assert_eq!(
+            st.blocks[0].cooldown_can_extend,
+            i < COOLDOWN_CLAIM_MAX_EXTENSIONS
         );
 
         // Ticking after extension must not emit a duplicate cooldown_ready event.
@@ -2199,7 +2211,32 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         );
     }
 
-    // Explicit unlock still succeeds within the extended claim window.
+    // The 11th extension is rejected with Locked without modifying or clearing
+    // the active claim window from the 10th extension.
+    let eleventh_at = now + 10.0;
+    d.runtime_dirty = false;
+    let eleventh = d.handle(
+        Request::ExtendCooldownUnlock { id: id.clone() },
+        eleventh_at,
+    );
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
+    assert!(!d.runtime_dirty);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, now);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+    assert_eq!(
+        d.p.blocks[0].rt.cooldown_unlock_extensions,
+        COOLDOWN_CLAIM_MAX_EXTENSIONS
+    );
+    let st_eleventh = d.status(eleventh_at);
+    assert_eq!(
+        st_eleventh.blocks[0].cooldown_claim_until,
+        now + COOLDOWN_CLAIM_WINDOW
+    );
+    assert!(!st_eleventh.blocks[0].cooldown_can_extend);
+
+    // Explicit unlock still succeeds within the 10th extension's claim window
+    // and clears all cooldown unlock tracking metadata.
     let claim_t = now + COOLDOWN_CLAIM_WINDOW - 5.0;
     assert!(
         d.handle(
@@ -2213,6 +2250,83 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         .ok
     );
     assert!(!d.status(claim_t).blocks[0].session_locked);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 0);
+
+    // Restart the block and verify the lifetime cap also blocks extensions even
+    // when cooldown_unlock_extensions is below COOLDOWN_CLAIM_MAX_EXTENSIONS.
+    let t2 = claim_t + 10.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            t2,
+        )
+        .ok
+    );
+    let ready2 = t2 + 5.0 * 60.0;
+    d.p.blocks[0].rt.cooldown_unlock_at = ready2 + COOLDOWN_CLAIM_MAX_LIFETIME - 10.0;
+    d.p.blocks[0].rt.cooldown_unlock_first_ready_at = ready2;
+    d.p.blocks[0].rt.cooldown_unlock_extensions = 2;
+    let at_lifetime_cap = ready2 + COOLDOWN_CLAIM_MAX_LIFETIME;
+    let capped = d.handle(
+        Request::ExtendCooldownUnlock { id: id.clone() },
+        at_lifetime_cap,
+    );
+    assert!(!capped.ok);
+    assert_eq!(capped.error_code, Some(ErrorCode::Locked));
+    assert_eq!(
+        d.p.blocks[0].rt.cooldown_unlock_at,
+        ready2 + COOLDOWN_CLAIM_MAX_LIFETIME - 10.0
+    );
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            at_lifetime_cap + 5.0,
+        )
+        .ok
+    );
+
+    // Legacy runtime state (cooldown_unlock_first_ready_at == 0.0) falls back to
+    // cooldown_unlock_at and still enforces the 10-extension cap.
+    let t3 = at_lifetime_cap + 20.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            t3,
+        )
+        .ok
+    );
+    let legacy_ready = t3 + 10.0;
+    d.p.blocks[0].rt.cooldown_unlock_at = legacy_ready;
+    d.p.blocks[0].rt.cooldown_unlock_first_ready_at = 0.0;
+    d.p.blocks[0].rt.cooldown_unlock_extensions = 0;
+    let mut legacy_now = legacy_ready;
+    for i in 1..=COOLDOWN_CLAIM_MAX_EXTENSIONS {
+        legacy_now += 10.0;
+        let resp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, legacy_now);
+        assert!(resp.ok, "legacy extension {i} failed: {:?}", resp.error);
+        assert_eq!(
+            d.p.blocks[0].rt.cooldown_unlock_first_ready_at,
+            legacy_ready
+        );
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, i);
+    }
+    let legacy_eleventh = d.handle(Request::ExtendCooldownUnlock { id }, legacy_now + 10.0);
+    assert!(!legacy_eleventh.ok);
+    assert_eq!(legacy_eleventh.error_code, Some(ErrorCode::Locked));
 }
 
 #[test]
@@ -2426,4 +2540,286 @@ fn strict_challenge_refusal_preserves_branch_priority() {
         fallback.message,
         "This block is strict. It ends when the time is up."
     );
+}
+
+#[test]
+fn extend_cooldown_unlock_enforces_max_lifetime_bound() {
+    use deepwork_core::model::COOLDOWN_CLAIM_MAX_LIFETIME;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 180,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 10.0)
+        .data
+        .as_f64()
+        .unwrap();
+
+    // Simulate an active claim window whose initial ready timestamp has reached
+    // COOLDOWN_CLAIM_MAX_LIFETIME even with fewer than 10 extensions recorded.
+    let at_cap = unlock_at + COOLDOWN_CLAIM_MAX_LIFETIME;
+    d.p.blocks[0].rt.cooldown_unlock_at = at_cap - 30.0;
+    d.p.blocks[0].rt.cooldown_unlock_first_ready_at = unlock_at;
+    d.p.blocks[0].rt.cooldown_unlock_extensions = 2;
+
+    assert!(d.status(at_cap - 1.0).blocks[0].cooldown_can_extend);
+    assert!(!d.status(at_cap).blocks[0].cooldown_can_extend);
+
+    let resp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, at_cap);
+    assert!(!resp.ok);
+    assert_eq!(resp.error_code, Some(ErrorCode::Locked));
+
+    // Confirming unlock still succeeds within the remaining claim window.
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id,
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            at_cap + 1.0,
+        )
+        .ok
+    );
+}
+
+#[test]
+fn freeze_clears_armed_cooldown_unlocks_on_manual_and_scheduled_freeze() {
+    use deepwork_core::model::WEEK_MINUTES;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    d.caps.freeze = true;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 180,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm a cooldown unlock, enter its claim window, and extend once.
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 10.0)
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(unlock_at, 1.0, 1.0);
+    assert!(d.announced_cooldowns.contains_key(&id));
+    assert!(
+        d.handle(
+            Request::ExtendCooldownUnlock { id: id.clone() },
+            unlock_at + 60.0
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 1);
+
+    // Manual 2-minute freeze clears cooldown unlock state and announced_cooldowns immediately.
+    let freeze_at = unlock_at + 70.0;
+    assert!(d.handle(Request::Freeze { minutes: 2 }, freeze_at).ok);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 0);
+    assert!(!d.announced_cooldowns.contains_key(&id));
+
+    // After the 2-minute freeze ends, the old 5-minute claim window must NOT survive.
+    let after_manual = freeze_at + 125.0;
+    let unlock_after = d.handle(
+        Request::Unlock {
+            id: id.clone(),
+            response: String::new(),
+            scope: UnlockScope::Session,
+        },
+        after_manual,
+    );
+    assert!(!unlock_after.ok);
+    assert_eq!(unlock_after.error_code, Some(ErrorCode::Locked));
+
+    // Schedule a 3-minute freeze starting 7 minutes after `after_manual` so a freshly
+    // armed 5-minute cooldown enters its claim window before the scheduled freeze starts.
+    let sched_start = after_manual + 7.0 * 60.0;
+    let m_start = deepwork_core::model::minute_of_week(sched_start) as u32;
+    let mut settings = d.p.settings.clone();
+    settings.freeze_schedule = vec![[m_start, (m_start + 3) % WEEK_MINUTES]];
+    settings.freeze_schedule_enabled = true;
+    assert!(
+        d.handle(Request::SetSettings { settings }, after_manual + 1.0)
+            .ok
+    );
+
+    let unlock_at2 = d
+        .handle(
+            Request::RequestCooldownUnlock { id: id.clone() },
+            after_manual + 10.0,
+        )
+        .data
+        .as_f64()
+        .unwrap();
+    d.tick(unlock_at2 + 10.0, 1.0, 1.0);
+    assert!(d.announced_cooldowns.contains_key(&id));
+    assert!(d.p.blocks[0].rt.cooldown_unlock_at > 0.0);
+
+    // Tick during the scheduled freeze: cooldown unlock state and announcements are cleared.
+    let in_sched = sched_start + 30.0;
+    d.tick(in_sched, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 0);
+    assert!(!d.announced_cooldowns.contains_key(&id));
+
+    // After the 3-minute scheduled freeze ends, unlock requires a fresh cooldown.
+    let after_sched = sched_start + 4.0 * 60.0;
+    let unlock_after_sched = d.handle(
+        Request::Unlock {
+            id,
+            response: String::new(),
+            scope: UnlockScope::Session,
+        },
+        after_sched,
+    );
+    assert!(!unlock_after_sched.ok);
+    assert_eq!(unlock_after_sched.error_code, Some(ErrorCode::Locked));
+}
+
+#[test]
+fn clock_jump_shifts_cooldown_first_ready_at_and_preserves_extension_cap() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 240,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    d.tick(T, 1.0, 1.0);
+
+    let unlock_at = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 10.0)
+        .data
+        .as_f64()
+        .unwrap();
+    let first_ext = unlock_at + 60.0;
+    assert!(
+        d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, first_ext)
+            .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 1);
+
+    // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
+    let fwd_skew = 7200.0;
+    let after_fwd = first_ext + 1.0 + fwd_skew;
+    d.tick(after_fwd, fwd_skew + 1.0, 1.0);
+    assert!((d.p.blocks[0].rt.cooldown_unlock_at - (first_ext + fwd_skew)).abs() < 1e-6);
+    assert!(
+        (d.p.blocks[0].rt.cooldown_unlock_first_ready_at - (unlock_at + fwd_skew)).abs() < 1e-6
+    );
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 1);
+
+    // Backward wall-clock jump of -1 hour while 1 monotonic second passes.
+    let bwd_skew = -3600.0;
+    let after_bwd = after_fwd + 1.0 + bwd_skew;
+    d.tick(after_bwd, bwd_skew + 1.0, 1.0);
+    assert!((d.p.blocks[0].rt.cooldown_unlock_at - (first_ext + fwd_skew + bwd_skew)).abs() < 1e-6);
+    assert!(
+        (d.p.blocks[0].rt.cooldown_unlock_first_ready_at - (unlock_at + fwd_skew + bwd_skew)).abs()
+            < 1e-6
+    );
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 1);
+
+    // Remaining 9 extensions succeed, and the 11th is refused with Locked.
+    let mut now = after_bwd;
+    for i in 1..COOLDOWN_CLAIM_MAX_EXTENSIONS {
+        now += 120.0;
+        let ext = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
+        assert!(
+            ext.ok,
+            "extension {i} after clock jumps should succeed: {:?}",
+            ext.error
+        );
+    }
+    let eleventh = d.handle(Request::ExtendCooldownUnlock { id }, now + 10.0);
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
+}
+
+#[test]
+fn legacy_runtime_cooldown_unlock_reloads_and_enforces_extension_cap() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    let ready_at = T + 300.0;
+    let legacy_rt: BlockRuntime = serde_json::from_str(&format!(
+        r#"{{
+            "session_start": {T},
+            "session_until": {},
+            "cooldown_unlock_at": {ready_at}
+        }}"#,
+        T + 14400.0
+    ))
+    .unwrap();
+    assert_eq!(legacy_rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(legacy_rt.cooldown_unlock_extensions, 0);
+    d.p.blocks[0].rt = legacy_rt;
+
+    assert!(d.status(ready_at + 10.0).blocks[0].cooldown_can_extend);
+
+    let mut now = ready_at;
+    for i in 0..COOLDOWN_CLAIM_MAX_EXTENSIONS {
+        now += 120.0;
+        let ext = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
+        assert!(
+            ext.ok,
+            "legacy extension {i} should succeed: {:?}",
+            ext.error
+        );
+        // First extension must materialize cooldown_unlock_first_ready_at from the legacy unlock_at.
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, ready_at);
+    }
+    let eleventh = d.handle(Request::ExtendCooldownUnlock { id }, now + 10.0);
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
 }

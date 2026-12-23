@@ -30,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
     SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_SETTINGCHANGE,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -50,8 +50,21 @@ const CALLBACK: u32 = WM_APP + 1;
 /// Explorer (re)started: the icon has to be added again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
+type HotkeyHandler = Box<dyn Fn(i32)>;
+
 thread_local! {
     static TRAY: RefCell<Weak<Tray>> = const { RefCell::new(Weak::new()) };
+    static HOTKEY_HANDLER: RefCell<Option<HotkeyHandler>> = const { RefCell::new(None) };
+}
+
+/// Hidden `DeepWorkTray` window handle used for Win32 global hotkey registration.
+pub(crate) fn hwnd() -> Option<HWND> {
+    TRAY.with(|t| t.borrow().upgrade().map(|tray| tray.hwnd))
+}
+
+/// Register or clear the `WM_HOTKEY` callback invoked on the GTK main loop.
+pub(crate) fn set_hotkey_handler(handler: Option<HotkeyHandler>) {
+    HOTKEY_HANDLER.with(|slot| *slot.borrow_mut() = handler);
 }
 
 /// Show a notification from the tray icon (GLib has no notifications on
@@ -243,6 +256,7 @@ impl Tray {
     }
 
     fn remove(&self) {
+        HOTKEY_HANDLER.with(|slot| *slot.borrow_mut() = None);
         if self.added.replace(false) {
             self.notify(NIM_DELETE);
         }
@@ -311,7 +325,7 @@ impl Tray {
         }
     }
 
-    fn handle(self: &Rc<Self>, msg: u32, lparam: LPARAM) -> bool {
+    fn handle(self: &Rc<Self>, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
         match msg {
             CALLBACK => {
                 match (lparam.0 as u32) & 0xffff {
@@ -328,6 +342,17 @@ impl Tray {
             }
             SHOW => {
                 self.act(Action::Open(None));
+                true
+            }
+            WM_HOTKEY => {
+                let id = wparam.0 as i32;
+                glib::idle_add_local_once(move || {
+                    HOTKEY_HANDLER.with(|slot| {
+                        if let Some(handler) = slot.borrow().as_ref() {
+                            handler(id);
+                        }
+                    });
+                });
                 true
             }
             WM_SETTINGCHANGE => {
@@ -356,7 +381,7 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     if let Some(tray) = TRAY.with(|t| t.borrow().upgrade())
         && tray.hwnd == hwnd
-        && tray.handle(msg, lparam)
+        && tray.handle(msg, wparam, lparam)
     {
         return LRESULT(0);
     }

@@ -13,12 +13,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::ptr::{NonNull, null, null_mut};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
@@ -26,7 +25,6 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
-use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess,
     PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
@@ -37,11 +35,10 @@ pub const LOCK_SCREEN: &str = "--lock-screen";
 
 const PREFETCH_KEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+const VOLATILE_PARENT_KEY: &str = r"SOFTWARE\DeepWork";
+const VOLATILE_SUBKEY: &str = "Volatile";
 const BOOT_ID_VALUE: &str = "BootId";
-
-/// Coarse rounding window (10 seconds in 100 ns FILETIME ticks) for the
-/// fallback boot-time identifier when `PrefetchParameters\BootId` is absent.
-pub(crate) const FALLBACK_WINDOW_100NS: u64 = 10 * 10_000_000;
+const VOLATILE_TOKEN_LEN: usize = 32;
 
 /// Maximum total time [`lock_all_sessions`] waits for spawned `--lock-screen`
 /// helpers so it never stalls the enforcer's 2-second Freeze loop.
@@ -53,18 +50,22 @@ pub fn boot_id() -> Option<String> {
     if let Some(id) = read_registry_boot_id() {
         return Some(format_registry_boot_id(id));
     }
-    Some(fallback_boot_id())
+    if let Some(id) = volatile_boot_id_in(HKEY_LOCAL_MACHINE, VOLATILE_PARENT_KEY, VOLATILE_SUBKEY)
+    {
+        return Some(id);
+    }
+    eprintln!(
+        "deepwork: failed to read PrefetchParameters\\BootId or volatile registry boot ID; restart-lock disabled"
+    );
+    None
 }
 
 pub(crate) fn format_registry_boot_id(id: u32) -> String {
     format!("win-boot-{id}")
 }
 
-pub(crate) fn format_fallback_boot_id(filetime_100ns: u64, uptime_ms: u64) -> String {
-    let uptime_100ns = uptime_ms.saturating_mul(10_000);
-    let boot_100ns = filetime_100ns.saturating_sub(uptime_100ns);
-    let bucket = boot_100ns.saturating_add(FALLBACK_WINDOW_100NS / 2) / FALLBACK_WINDOW_100NS;
-    format!("win-boottime-{bucket}")
+pub(crate) fn format_volatile_boot_id(token: &str) -> String {
+    format!("win-volatile-{token}")
 }
 
 fn read_registry_boot_id() -> Option<u32> {
@@ -107,18 +108,131 @@ fn read_registry_boot_id() -> Option<u32> {
     }
 }
 
-fn fallback_boot_id() -> String {
-    let mut ft: FILETIME = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
+fn read_registry_sz(key: HKEY, value_name: &str) -> Option<String> {
+    let name = wide(value_name);
+    let mut ty: u32 = 0;
+    let mut len: u32 = 0;
+    // SAFETY: valid open key handle, NUL-terminated name, and out pointers.
+    let size_query =
+        unsafe { RegQueryValueExW(key, name.as_ptr(), null(), &mut ty, null_mut(), &mut len) };
+    if size_query != ERROR_SUCCESS || ty != REG_SZ || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: valid open key handle, NUL-terminated name, and buffer of `len` bytes.
+    let query = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
     };
-    // SAFETY: `ft` is a valid out pointer; `GetTickCount64` has no preconditions.
-    let uptime_ms = unsafe {
-        GetSystemTimeAsFileTime(&mut ft);
-        GetTickCount64()
+    if query != ERROR_SUCCESS || ty != REG_SZ {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let units: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let s = String::from_utf16_lossy(&units);
+    let trimmed = s.trim_end_matches('\0');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(crate) fn volatile_boot_id_in(
+    root: HKEY,
+    parent_subkey: &str,
+    volatile_name: &str,
+) -> Option<String> {
+    let full_subkey = wide(&format!(r"{parent_subkey}\{volatile_name}"));
+    let mut read_key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated path and out pointer.
+    let open = unsafe {
+        RegOpenKeyExW(
+            root,
+            full_subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut read_key,
+        )
     };
-    let filetime_100ns = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-    format_fallback_boot_id(filetime_100ns, uptime_ms)
+    if open == ERROR_SUCCESS {
+        let _guard = RegKey(read_key);
+        if let Some(token) = read_registry_sz(read_key, BOOT_ID_VALUE) {
+            return Some(format_volatile_boot_id(&token));
+        }
+    }
+
+    let parent_wide = wide(parent_subkey);
+    let mut parent_key: HKEY = null_mut();
+    // SAFETY: valid NUL-terminated path and out pointer.
+    let parent_create = unsafe {
+        RegCreateKeyExW(
+            root,
+            parent_wide.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+            null(),
+            &mut parent_key,
+            null_mut(),
+        )
+    };
+    if parent_create != ERROR_SUCCESS {
+        return None;
+    }
+    let _parent_guard = RegKey(parent_key);
+
+    let volatile_wide = wide(volatile_name);
+    let mut volatile_key: HKEY = null_mut();
+    // SAFETY: valid parent key handle, NUL-terminated child name, and out pointer.
+    let volatile_create = unsafe {
+        RegCreateKeyExW(
+            parent_key,
+            volatile_wide.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_VOLATILE,
+            KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+            null(),
+            &mut volatile_key,
+            null_mut(),
+        )
+    };
+    if volatile_create != ERROR_SUCCESS {
+        return None;
+    }
+    let _volatile_guard = RegKey(volatile_key);
+
+    if let Some(token) = read_registry_sz(volatile_key, BOOT_ID_VALUE) {
+        return Some(format_volatile_boot_id(&token));
+    }
+
+    let token = deepwork_core::model::random_text(VOLATILE_TOKEN_LEN);
+    let value_name = wide(BOOT_ID_VALUE);
+    let data = wide(&token);
+    // SAFETY: valid key handle, NUL-terminated name, and UTF-16 NUL-terminated data buffer.
+    let set = unsafe {
+        RegSetValueExW(
+            volatile_key,
+            value_name.as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr().cast(),
+            (data.len() * size_of::<u16>()) as u32,
+        )
+    };
+    if set != ERROR_SUCCESS {
+        return None;
+    }
+    Some(format_volatile_boot_id(&token))
 }
 
 /// The [`LOCK_SCREEN`] user-session helper entry point.
@@ -326,7 +440,7 @@ fn spawn_lock_helper(session_id: u32) -> Result<OwnedHandle, String> {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 

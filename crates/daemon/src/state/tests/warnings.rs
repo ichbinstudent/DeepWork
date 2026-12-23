@@ -64,7 +64,7 @@ fn tick_emits_block_warning_once_per_lead_time_for_scheduled_start() {
     // At start -> enforcing begins, no extra warning.
     d.tick(start, 1.0, 1.0);
     assert_eq!(warning_events(&d).len(), 2);
-    assert!(d.p.blocks[0].enforcing(start));
+    assert!(d.block_status(&d.p.blocks[0], start).enforcing);
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn tick_emits_block_warning_for_pomodoro_break_end() {
     // Break ends -> enforcement resumes, no extra warning.
     d.tick(break_end, 1.0, 1.0);
     assert_eq!(warning_events(&d).len(), 2);
-    assert!(d.p.blocks[0].enforcing(break_end));
+    assert!(d.block_status(&d.p.blocks[0], break_end).enforcing);
 }
 
 #[test]

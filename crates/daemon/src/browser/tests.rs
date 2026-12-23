@@ -1128,3 +1128,470 @@ fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn chromium_and_firefox_defer_url_filter_while_keeping_doh_off() {
+    let domains = vec!["reddit.com".to_string(), "youtube.com/shorts".to_string()];
+    let exceptions = vec!["reddit.com/r/rust".to_string()];
+
+    let deferred_chromium = chromium_policy_with_options(&domains, None, &exceptions, true);
+    assert_eq!(deferred_chromium["DnsOverHttpsMode"], json!("off"));
+    assert_eq!(deferred_chromium["BuiltInDnsClientEnabled"], json!(false));
+    assert!(deferred_chromium.get("URLBlocklist").is_none());
+    assert!(deferred_chromium.get("URLAllowlist").is_none());
+
+    let enforced_chromium = chromium_policy_with_options(&domains, None, &exceptions, false);
+    assert!(enforced_chromium.get("URLBlocklist").is_some());
+    assert!(enforced_chromium.get("URLAllowlist").is_some());
+
+    let orig_ff = json!({
+        "policies": {
+            "DisableTelemetry": true,
+            "WebsiteFilter": {"Block": ["*://corp.example/*"]}
+        }
+    });
+    let active_ff = firefox_policy(&orig_ff, &orig_ff, &domains, None, &exceptions);
+    assert!(
+        active_ff
+            .pointer("/policies/WebsiteFilter/Block")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .contains(&json!("*://reddit.com/*"))
+    );
+
+    let deferred_ff =
+        firefox_policy_with_options(&active_ff, &orig_ff, &domains, None, &exceptions, true);
+    assert_eq!(
+        deferred_ff.pointer("/policies/DNSOverHTTPS/Enabled"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        deferred_ff.pointer("/policies/WebsiteFilter"),
+        orig_ff.pointer("/policies/WebsiteFilter")
+    );
+    assert_eq!(
+        deferred_ff.pointer("/policies/DisableTelemetry"),
+        Some(&json!(true))
+    );
+}
+
+#[test]
+fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
+    let root = std::env::temp_dir().join(format!("dw-defer-toggle-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    static FLAVORS: &[ChromiumFlavor] = &[ChromiumFlavor {
+        name: "Chrome",
+        dir: "/etc/opt/chrome/policies/managed",
+        markers: &[],
+    }];
+    let p = Policies::new(
+        Layout {
+            chromium: FLAVORS,
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        root.join("state"),
+        true,
+    );
+    fs::create_dir_all(&p.state_dir).unwrap();
+    let chrome_file = root
+        .join("etc/opt/chrome/policies/managed")
+        .join(POLICY_FILE);
+    let ff_file = root.join("etc/firefox/policies/policies.json");
+    let domains = vec!["reddit.com".to_string()];
+
+    // Start with Chromium deferred (extension connected) and Firefox enforcing (extension absent).
+    p.apply_with_options(
+        &domains,
+        None,
+        &[],
+        PolicyOptions {
+            defer_chromium_url_filter: true,
+            defer_firefox_url_filter: false,
+        },
+    )
+    .unwrap();
+    let chrome_val: Value =
+        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
+    assert_eq!(chrome_val["DnsOverHttpsMode"], json!("off"));
+    assert!(chrome_val.get("URLBlocklist").is_none());
+    let ff_val: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
+    assert!(ff_val.pointer("/policies/WebsiteFilter/Block").is_some());
+
+    // Extension disconnects: fallback URLBlocklist is immediately restored.
+    p.apply_with_options(&domains, None, &[], PolicyOptions::default())
+        .unwrap();
+    let chrome_val2: Value =
+        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
+    assert_eq!(chrome_val2["URLBlocklist"], json!(["reddit.com"]));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn linear_build_firefox_policy(
+    current: &Value,
+    original: &Value,
+    domains: &[String],
+    allowed: Option<&[String]>,
+    exceptions: &[String],
+) -> (Value, usize) {
+    use deepwork_core::model::{
+        domain_matches, website_rule_covered_by, website_rule_has_narrower_conflict,
+        website_rule_host, website_rule_overlaps,
+    };
+
+    let linear_exceptions =
+        |candidates: &[String], denied: &[String], skip_denied: bool| -> (Vec<Value>, usize) {
+            let mut ex_list: Vec<Value> = original
+                .pointer("/policies/WebsiteFilter/Exceptions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut suppressed = 0usize;
+            for candidate in candidates
+                .iter()
+                .take(FIREFOX_MAX_ENTRIES)
+                .collect::<BTreeSet<_>>()
+            {
+                if skip_denied
+                    && denied
+                        .iter()
+                        .any(|blocked| website_rule_covered_by(candidate, blocked))
+                {
+                    continue;
+                }
+                let host = website_rule_host(candidate);
+                if denied.iter().any(|blocked| {
+                    let b_host = website_rule_host(blocked);
+                    domain_matches(host, b_host)
+                        && website_rule_has_narrower_conflict(candidate, blocked)
+                }) {
+                    suppressed += 1;
+                    continue;
+                }
+                let (apex, sub) = firefox_patterns(candidate);
+                let apex_val = json!(apex);
+                if !ex_list.contains(&apex_val) {
+                    ex_list.push(apex_val);
+                }
+                if denied.iter().any(|blocked| {
+                    let b_host = website_rule_host(blocked);
+                    b_host != host
+                        && domain_matches(b_host, host)
+                        && website_rule_overlaps(candidate, blocked)
+                }) {
+                    suppressed += 1;
+                } else {
+                    let sub_val = json!(sub);
+                    if !ex_list.contains(&sub_val) {
+                        ex_list.push(sub_val);
+                    }
+                }
+            }
+            (ex_list, suppressed)
+        };
+
+    let mut root = current.as_object().cloned().unwrap_or_default();
+    let mut policies = root
+        .get("policies")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(Map::new);
+    let mut exceptions_suppressed = 0usize;
+    if domains.is_empty() && allowed.is_none() {
+        for name in ["DNSOverHTTPS", "WebsiteFilter"] {
+            match original.pointer(&format!("/policies/{name}")) {
+                Some(v) => policies.insert(name.into(), v.clone()),
+                None => policies.remove(name),
+            };
+        }
+    } else {
+        policies.insert(
+            "DNSOverHTTPS".into(),
+            json!({ "Enabled": false, "Locked": true }),
+        );
+        let mut filter = original
+            .pointer("/policies/WebsiteFilter")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut block: Vec<Value> = original
+            .pointer("/policies/WebsiteFilter/Block")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match allowed {
+            None => {
+                for d in domains
+                    .iter()
+                    .take(FIREFOX_MAX_ENTRIES)
+                    .collect::<BTreeSet<_>>()
+                {
+                    let (apex, sub) = firefox_patterns(d);
+                    block.push(json!(apex));
+                    block.push(json!(sub));
+                }
+                if !exceptions.is_empty() {
+                    let (ex_list, suppressed) = linear_exceptions(exceptions, domains, false);
+                    exceptions_suppressed = suppressed;
+                    filter.insert("Exceptions".into(), Value::Array(ex_list));
+                }
+            }
+            Some(allowed_domains) => {
+                let all_urls = json!("<all_urls>");
+                if !block.contains(&all_urls) {
+                    block.push(all_urls);
+                }
+                for d in domains
+                    .iter()
+                    .take(FIREFOX_MAX_ENTRIES)
+                    .collect::<BTreeSet<_>>()
+                {
+                    let (apex, sub) = firefox_patterns(d);
+                    let apex = json!(apex);
+                    if !block.contains(&apex) {
+                        block.push(apex);
+                    }
+                    let sub = json!(sub);
+                    if !block.contains(&sub) {
+                        block.push(sub);
+                    }
+                }
+                let (ex_list, suppressed) = linear_exceptions(allowed_domains, domains, true);
+                exceptions_suppressed = suppressed;
+                filter.insert("Exceptions".into(), Value::Array(ex_list));
+            }
+        }
+        filter.insert("Block".into(), Value::Array(block));
+        policies.insert("WebsiteFilter".into(), Value::Object(filter));
+    }
+    root.insert("policies".into(), Value::Object(policies));
+    (Value::Object(root), exceptions_suppressed)
+}
+
+#[test]
+fn firefox_indexed_policy_matches_linear_reference() {
+    let hosts = [
+        "alpha.example",
+        "m.alpha.example",
+        "api.alpha.example",
+        "v2.api.alpha.example",
+        "beta.org",
+        "sub.beta.org",
+        "deep.sub.beta.org",
+        "gamma.net",
+    ];
+    let paths = [
+        "",
+        "/watch",
+        "/watch/bad",
+        "/shorts",
+        "/r/*",
+        "/r/*/top",
+        "/r/all",
+        "/r/all/top",
+        "/a*b",
+        "/a/x/b",
+        "/docs",
+        "/docs/guide",
+    ];
+    let mut pool = Vec::with_capacity(hosts.len() * paths.len());
+    for host in hosts {
+        for path in paths {
+            pool.push(format!("{host}{path}"));
+        }
+    }
+
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let originals = [
+        json!({"policies": {}}),
+        json!({
+            "policies": {
+                "WebsiteFilter": {
+                    "Block": [42, "*://alpha.example/*", "<all_urls>", null],
+                    "Exceptions": [true, "*://beta.org/*", "*://*.alpha.example/watch*", {"custom": 1}]
+                }
+            }
+        }),
+    ];
+
+    for trial in 0..80 {
+        let denied_len = (next_u64() % 28) as usize;
+        let mut denied = Vec::with_capacity(denied_len);
+        for _ in 0..denied_len {
+            let idx = (next_u64() as usize) % pool.len();
+            denied.push(pool[idx].clone());
+        }
+
+        let cand_len = (next_u64() % 24) as usize;
+        let mut candidates = Vec::with_capacity(cand_len);
+        for _ in 0..cand_len {
+            let idx = (next_u64() as usize) % pool.len();
+            candidates.push(pool[idx].clone());
+        }
+
+        let orig = &originals[trial % originals.len()];
+
+        // Allowlist mode
+        let actual_allow = build_firefox_policy(orig, orig, &denied, Some(&candidates), &[], false);
+        let (expected_allow_val, expected_allow_sup) =
+            linear_build_firefox_policy(orig, orig, &denied, Some(&candidates), &[]);
+        assert_eq!(
+            actual_allow.value, expected_allow_val,
+            "allowlist JSON mismatch on trial {trial}"
+        );
+        assert_eq!(
+            actual_allow.exceptions_suppressed, expected_allow_sup,
+            "allowlist suppressed count mismatch on trial {trial}"
+        );
+
+        // Block mode with exceptions
+        let actual_block = build_firefox_policy(orig, orig, &denied, None, &candidates, false);
+        let (expected_block_val, expected_block_sup) =
+            linear_build_firefox_policy(orig, orig, &denied, None, &candidates);
+        assert_eq!(
+            actual_block.value, expected_block_val,
+            "block-mode JSON mismatch on trial {trial}"
+        );
+        assert_eq!(
+            actual_block.exceptions_suppressed, expected_block_sup,
+            "block-mode suppressed count mismatch on trial {trial}"
+        );
+    }
+
+    // Empty allowlist and block-only edge cases
+    let orig = &originals[1];
+    let denied = vec![
+        "alpha.example".to_string(),
+        "m.alpha.example/shorts".to_string(),
+    ];
+    let actual_empty_allow = build_firefox_policy(orig, orig, &denied, Some(&[]), &[], false);
+    let (exp_empty_val, exp_empty_sup) =
+        linear_build_firefox_policy(orig, orig, &denied, Some(&[]), &[]);
+    assert_eq!(actual_empty_allow.value, exp_empty_val);
+    assert_eq!(actual_empty_allow.exceptions_suppressed, exp_empty_sup);
+
+    let actual_block_only = build_firefox_policy(orig, orig, &denied, None, &[], false);
+    let (exp_block_only_val, exp_block_only_sup) =
+        linear_build_firefox_policy(orig, orig, &denied, None, &[]);
+    assert_eq!(actual_block_only.value, exp_block_only_val);
+    assert_eq!(actual_block_only.exceptions_suppressed, exp_block_only_sup);
+}
+
+#[test]
+fn firefox_policy_large_scale_allowlist_and_block_exceptions() {
+    let orig = json!({
+        "policies": {
+            "WebsiteFilter": {
+                "Block": [99, "*://d00000.denied.example/*"],
+                "Exceptions": [false, "*://allow0010.example/*"]
+            }
+        }
+    });
+
+    let mut denied: Vec<String> = (0..49_995)
+        .map(|i| format!("d{i:05}.denied.example"))
+        .collect();
+    // Add targeted rules covering bare cover, apex path conflict, wildcard overlap,
+    // and subdomain path conflicts (50,000 total denied rules).
+    denied.push("allow0000.example".to_string());
+    denied.push("allow0001.example/shorts".to_string());
+    denied.push("m.allow0002.example/feed".to_string());
+    denied.push("allow0003.example/r/*/top".to_string());
+    denied.push("m.allow0004.example/watch/bad".to_string());
+    assert_eq!(denied.len(), 50_000);
+
+    let mut allowed: Vec<String> = (0..1_000)
+        .map(|i| match i {
+            3 => "allow0003.example/r/all".to_string(),
+            4 => "allow0004.example/watch".to_string(),
+            _ => format!("allow{i:04}.example"),
+        })
+        .collect();
+    assert_eq!(allowed.len(), 1_000);
+
+    let t_allow = std::time::Instant::now();
+    let allow_out = build_firefox_policy(&orig, &orig, &denied, Some(&allowed), &[], false);
+    let allow_ms = t_allow.elapsed().as_secs_f64() * 1000.0;
+
+    // allow0000.example is covered by bare deny (skipped, not counted as suppressed).
+    // allow0001.example (apex path conflict), allow0002.example (subdomain path conflict),
+    // allow0003.example/r/all (wildcard apex conflict), allow0004.example/watch (subdomain path conflict)
+    // => 4 suppressed exceptions.
+    assert_eq!(allow_out.exceptions_suppressed, 4);
+
+    let allow_block = allow_out
+        .value
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    // Preserves non-string entry at index 0 and avoids duplicating pre-existing string.
+    assert_eq!(allow_block[0], json!(99));
+    assert_eq!(
+        allow_block
+            .iter()
+            .filter(|v| *v == &json!("*://d00000.denied.example/*"))
+            .count(),
+        1
+    );
+    assert!(allow_block.contains(&json!("<all_urls>")));
+
+    let allow_ex = allow_out
+        .value
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(allow_ex[0], json!(false));
+    assert!(!allow_ex.contains(&json!("*://allow0000.example/*")));
+    assert!(!allow_ex.contains(&json!("*://allow0001.example/*")));
+    assert!(allow_ex.contains(&json!("*://allow0002.example/*")));
+    assert!(!allow_ex.contains(&json!("*://*.allow0002.example/*")));
+    assert!(!allow_ex.contains(&json!("*://allow0003.example/r/all*")));
+    assert!(allow_ex.contains(&json!("*://allow0004.example/watch*")));
+    assert!(!allow_ex.contains(&json!("*://*.allow0004.example/watch*")));
+    assert_eq!(
+        allow_ex
+            .iter()
+            .filter(|v| *v == &json!("*://allow0010.example/*"))
+            .count(),
+        1
+    );
+
+    // Block mode with 1,000 exceptions against the same 50,000 denied rules.
+    allowed[0] = "allow0000.example/docs".to_string();
+    let t_block = std::time::Instant::now();
+    let block_out = build_firefox_policy(&orig, &orig, &denied, None, &allowed, false);
+    let block_ms = t_block.elapsed().as_secs_f64() * 1000.0;
+
+    // allow0000.example/docs has no narrower conflict (bare parent deny is allowed in block mode).
+    // allow0001, allow0002, allow0003, allow0004 still produce 4 suppressions.
+    assert_eq!(block_out.exceptions_suppressed, 4);
+    let block_ex = block_out
+        .value
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block_ex.contains(&json!("*://allow0000.example/docs*")));
+    assert!(!block_ex.contains(&json!("*://allow0001.example/*")));
+    assert!(block_ex.contains(&json!("*://allow0002.example/*")));
+    assert!(!block_ex.contains(&json!("*://*.allow0002.example/*")));
+    assert!(!block_ex.contains(&json!("*://allow0003.example/r/all*")));
+    assert!(block_ex.contains(&json!("*://allow0004.example/watch*")));
+    assert!(!block_ex.contains(&json!("*://*.allow0004.example/watch*")));
+
+    eprintln!(
+        "firefox_policy_large_scale (1000x50000): allowlist={allow_ms:.2}ms, block_exceptions={block_ms:.2}ms"
+    );
+}

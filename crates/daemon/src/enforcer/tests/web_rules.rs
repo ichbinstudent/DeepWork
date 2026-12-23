@@ -82,6 +82,7 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
         allow_domains: vec![PlanAllowlist {
             block_id: "block-allow-1".into(),
             domains: BTreeSet::from(["docs.rs".into()]),
+            rules: BTreeSet::from(["docs.rs".into()]),
             meta: meta_initial.clone(),
         }],
         https_filter: true,
@@ -123,6 +124,10 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[1].0.allowlists[0].meta, meta_updated);
     }
+
+    // 4. Draining blocked website counts returns empty BlockedWebsiteCounts by default.
+    assert!(enforcer.drain_blocked_websites().is_empty());
+    assert!(enforcer.drain_blocked_websites_attributed().is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

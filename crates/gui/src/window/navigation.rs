@@ -267,6 +267,7 @@ fn build_service_status() -> (gtk::Box, gtk::Box, gtk::Label) {
 
 fn build_sidebar_page(list: &gtk::ListBox, service: &gtk::Box) -> adw::NavigationPage {
     let menu = gio::Menu::new();
+    menu.append(Some("Keyboard shortcuts"), Some("app.shortcuts"));
     menu.append(Some("Blocking limits"), Some("app.blocking-limits"));
     menu.append(Some("About DeepWork"), Some("app.about"));
     menu.append(Some("Quit"), Some("app.quit"));

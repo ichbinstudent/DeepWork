@@ -342,6 +342,7 @@ fn app_accelerators_define_all_unique_shortcuts() {
         APP_ACCELERATORS,
         &[
             ("app.quit", &["<Control>q"][..]),
+            ("app.shortcuts", &["<Control>question"][..]),
             ("window.close", &["<Control>w"][..]),
             ("win.new-block", &["<Control>n"][..]),
             ("win.focus-search", &["<Control>f"][..]),
