@@ -49,12 +49,11 @@ fn parses_loginctl_session_listing_and_properties() {
             session_type: "wayland".into(),
             state: "active".into(),
             locked_hint: true,
-            idle_hint: false,
-            idle_since_hint_monotonic: 0,
         }
     );
     assert!(wayland.is_active_graphical());
 
+    // Spoofable IdleHint / IdleSinceHintMonotonic properties are ignored.
     let idle_session = SessionInfo::parse(
         "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=500000000\n",
     );
@@ -64,8 +63,6 @@ fn parses_loginctl_session_listing_and_properties() {
             session_type: "wayland".into(),
             state: "active".into(),
             locked_hint: false,
-            idle_hint: true,
-            idle_since_hint_monotonic: 500_000_000,
         }
     );
 
@@ -77,77 +74,290 @@ fn parses_loginctl_session_listing_and_properties() {
 }
 
 #[test]
-fn summarizes_logind_sessions_for_idle_and_lock_state() {
-    let now_usec = 700_000_000; // 700s
+fn input_monitor_device_filtering_and_trust_checks() {
+    use std::path::Path;
 
-    // Non-graphical sessions only -> None (cannot determine desktop activity).
-    let tty_only = vec![SessionInfo::parse(
-        "Type=tty\nState=active\nLockedHint=no\nIdleHint=no\n",
-    )];
-    assert_eq!(summarize_sessions_activity(&tty_only, now_usec), None);
+    // Event device naming.
+    assert!(input::is_event_device_name("event0"));
+    assert!(input::is_event_device_name("event42"));
+    assert!(!input::is_event_device_name("event"));
+    assert!(!input::is_event_device_name("event0a"));
+    assert!(!input::is_event_device_name("mice"));
+    assert!(!input::is_event_device_name("mouse0"));
 
-    // Active unlocked Wayland session, not idle -> active with 0s idle.
-    let active = vec![SessionInfo::parse(
-        "Type=wayland\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&active, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::ZERO),
-        })
+    // Trust checks: only root-owned, non-world-writable char devices.
+    assert!(input::is_trusted_device_stat(libc::S_IFCHR | 0o660, 0));
+    assert!(input::is_trusted_device_stat(libc::S_IFCHR | 0o600, 0));
+    assert!(!input::is_trusted_device_stat(libc::S_IFCHR | 0o660, 1000));
+    assert!(!input::is_trusted_device_stat(libc::S_IFCHR | 0o666, 0));
+    assert!(!input::is_trusted_device_stat(libc::S_IFREG | 0o600, 0));
+    assert!(!input::is_trusted_device_stat(libc::S_IFIFO | 0o600, 0));
+
+    // Virtual uinput rejection vs physical & Bluetooth uhid acceptance.
+    assert!(input::is_virtual_uinput_device(input::BUS_VIRTUAL, None));
+    assert!(input::is_virtual_uinput_device(
+        0x03, // spoofed BUS_USB on uinput
+        Some(Path::new("/sys/devices/virtual/input/input9")),
+    ));
+    assert!(!input::is_virtual_uinput_device(
+        0x03,
+        Some(Path::new(
+            "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/input/input3"
+        )),
+    ));
+    assert!(!input::is_virtual_uinput_device(
+        0x05, // BUS_BLUETOOTH via uhid
+        Some(Path::new(
+            "/sys/devices/virtual/misc/uhid/0005:046D:B35B.0001/input/input7"
+        )),
+    ));
+
+    let set_bit = |mask: &mut [u8], bit: usize| {
+        mask[bit / 8] |= 1u8 << (bit % 8);
+    };
+
+    // Keyboard capability accepted.
+    let mut ev = [0u8; input::EV_BITS_LEN];
+    let mut key = [0u8; input::KEY_BITS_LEN];
+    let rel = [0u8; input::REL_BITS_LEN];
+    let abs = [0u8; input::ABS_BITS_LEN];
+    set_bit(&mut ev, input::EV_KEY as usize);
+    set_bit(&mut key, input::KEY_SPACE);
+    assert!(input::is_keyboard_or_pointer_caps(&ev, &key, &rel, &abs));
+
+    // Power-button-only device rejected (KEY_POWER = 116).
+    let mut power_key = [0u8; input::KEY_BITS_LEN];
+    set_bit(&mut power_key, 116);
+    assert!(!input::is_keyboard_or_pointer_caps(
+        &ev, &power_key, &rel, &abs
+    ));
+
+    // Relative mouse accepted.
+    let mut rel_ev = [0u8; input::EV_BITS_LEN];
+    let mut rel_axes = [0u8; input::REL_BITS_LEN];
+    set_bit(&mut rel_ev, input::EV_REL as usize);
+    set_bit(&mut rel_axes, input::REL_X);
+    assert!(input::is_keyboard_or_pointer_caps(
+        &rel_ev,
+        &[0u8; input::KEY_BITS_LEN],
+        &rel_axes,
+        &abs,
+    ));
+
+    // Multi-touch touchpad accepted.
+    let mut abs_ev = [0u8; input::EV_BITS_LEN];
+    let mut abs_axes = [0u8; input::ABS_BITS_LEN];
+    set_bit(&mut abs_ev, input::EV_ABS as usize);
+    set_bit(&mut abs_axes, input::ABS_MT_POSITION_X);
+    set_bit(&mut abs_axes, input::ABS_MT_POSITION_Y);
+    assert!(input::is_keyboard_or_pointer_caps(
+        &abs_ev,
+        &[0u8; input::KEY_BITS_LEN],
+        &rel,
+        &abs_axes,
+    ));
+
+    // Real user event types vs non-user feedback events.
+    assert!(input::is_user_input_event(input::EV_KEY));
+    assert!(input::is_user_input_event(input::EV_REL));
+    assert!(input::is_user_input_event(input::EV_ABS));
+    assert!(!input::is_user_input_event(0x00)); // EV_SYN
+    assert!(!input::is_user_input_event(0x11)); // EV_LED
+    assert!(!input::is_user_input_event(0x12)); // EV_SND
+}
+
+fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 writes two valid fds into `fds`.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: both fds were just created by pipe2.
+    unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    }
+}
+
+fn write_input_event(write_fd: &std::os::fd::OwnedFd, type_: u16, code: u16, value: i32) {
+    use std::os::fd::AsRawFd;
+    let ev = input::InputEvent {
+        time: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        type_,
+        code,
+        value,
+    };
+    let size = std::mem::size_of::<input::InputEvent>();
+    // SAFETY: ev is a valid repr(C) struct and write_fd is an open pipe write end.
+    let written = unsafe {
+        libc::write(
+            write_fd.as_raw_fd(),
+            (&ev as *const input::InputEvent).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    assert_eq!(written as usize, size);
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pred()
+}
+
+#[test]
+fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and_shutdown() {
+    use std::sync::atomic::Ordering;
+
+    let (read1, write1) = make_test_pipe();
+    let monitor = input::InputMonitor::with_test_fds(vec![read1]);
+    let live = monitor.live_workers();
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+
+    let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
+    assert!(sys.supports_idle_detection());
+
+    // Backdate last input to 0 (always strictly before current CLOCK_MONOTONIC,
+    // even on freshly booted CI VMs with uptime < 300s) and verify both
+    // arbitrary 300s idle calculation via activity_at and live user_activity().
+    let baseline_mono = monotonic_micros();
+    let monitor_ref = sys.input_monitor.as_ref().unwrap();
+    monitor_ref.set_last_input_mono_usec_for_test(0);
+
+    let idle_300s = monitor_ref
+        .activity_at(300_000_000)
+        .expect("device is monitored");
+    assert!(
+        !idle_300s.locked,
+        "Linux input monitor must never set locked=true"
+    );
+    assert_eq!(idle_300s.idle_for, Some(Duration::from_secs(300)));
+
+    let idle = sys.user_activity().expect("device is monitored");
+    assert!(
+        !idle.locked,
+        "Linux input monitor must never set locked=true"
+    );
+    assert!(
+        idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
+        "live idle_for should reflect elapsed CLOCK_MONOTONIC since last input: {idle:?}"
     );
 
-    // Active unlocked X11 session idle for 200 seconds.
-    let idle = vec![SessionInfo::parse(
-        "Type=x11\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=500000000\n",
-    )];
+    // Non-user events (EV_SYN, EV_LED) must NOT reset the idle timer.
+    write_input_event(&write1, 0x00, 0, 0);
+    write_input_event(&write1, 0x11, 0, 1);
+    std::thread::sleep(Duration::from_millis(40));
     assert_eq!(
-        summarize_sessions_activity(&idle, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::from_secs(200)),
-        })
+        monitor_ref.last_input_mono_usec_for_test(),
+        0,
+        "EV_SYN/EV_LED must not update last_input_mono_usec"
+    );
+    let still_idle = sys.user_activity().unwrap();
+    assert!(
+        still_idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
+        "EV_SYN/EV_LED must not reset idle duration: {still_idle:?}"
     );
 
-    // Active graphical session with LockedHint=yes -> locked.
-    let locked = vec![SessionInfo::parse(
-        "Type=wayland\nState=active\nLockedHint=yes\nIdleHint=no\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&locked, now_usec),
-        Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        })
+    // Real keyboard event (EV_KEY) resets idle_for near zero.
+    write_input_event(&write1, input::EV_KEY, 30, 1);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+                && sys
+                    .user_activity()
+                    .and_then(|a| a.idle_for)
+                    .is_some_and(|d| d < Duration::from_secs(5))
+        }),
+        "EV_KEY should reset idle_for"
     );
 
-    // Graphical session in online (background VT) state -> treated as locked.
-    let vt_away = vec![SessionInfo::parse(
-        "Type=x11\nState=online\nLockedHint=no\nIdleHint=no\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&vt_away, now_usec),
-        Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        })
+    // Real pointer movement (EV_REL) also resets idle_for.
+    monitor_ref.set_last_input_mono_usec_for_test(0);
+    write_input_event(&write1, input::EV_REL, 0, 4);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+                && sys
+                    .user_activity()
+                    .and_then(|a| a.idle_for)
+                    .is_some_and(|d| d < Duration::from_secs(5))
+        }),
+        "EV_REL should reset idle_for"
     );
 
-    // Multiple active graphical sessions: unlocked active session wins.
-    let mixed = vec![
-        SessionInfo::parse("Type=x11\nState=active\nLockedHint=yes\nIdleHint=yes\n"),
-        SessionInfo::parse(
-            "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=650000000\n",
-        ),
-    ];
-    assert_eq!(
-        summarize_sessions_activity(&mixed, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::from_secs(50)),
-        })
+    // Unplugging the last device (EOF/EPOLLHUP) drops watched count to 0 and
+    // returns None (fails closed as active instead of freezing at a stale timestamp).
+    drop(write1);
+    assert!(
+        wait_until(Duration::from_secs(2), || !sys.supports_idle_detection()),
+        "unplugging last device must clear has_devices"
     );
+    assert_eq!(sys.user_activity(), None);
+
+    // Hot-plugging a new device restores monitoring and resets idle_for to 0.
+    monitor_ref.set_last_input_mono_usec_for_test(0);
+    let (read2, write2) = make_test_pipe();
+    monitor_ref.inject_fd_for_test(read2);
+    assert!(
+        wait_until(Duration::from_secs(2), || sys.supports_idle_detection()),
+        "hot-plugged device must restore idle detection"
+    );
+    assert!(
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono,
+        "hot-plugging first device must refresh last_input_mono_usec"
+    );
+    let resumed = sys.user_activity().unwrap();
+    assert!(!resumed.locked);
+    assert!(resumed.idle_for.unwrap() < Duration::from_secs(5));
+
+    // EV_ABS on the hot-plugged device also refreshes activity.
+    monitor_ref.set_last_input_mono_usec_for_test(0);
+    write_input_event(&write2, input::EV_ABS, 0, 128);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+                && sys
+                    .user_activity()
+                    .and_then(|a| a.idle_for)
+                    .is_some_and(|d| d < Duration::from_secs(5))
+        }),
+        "EV_ABS on hot-plugged device should reset idle_for"
+    );
+
+    // Dropping LinuxSystem stops the background monitor cleanly.
+    drop(sys);
+    drop(write2);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn linux_system_fails_closed_when_input_devices_unavailable_ignoring_logind() {
+    let dir = std::env::temp_dir().join(format!(
+        "dw-empty-input-{}-{}",
+        std::process::id(),
+        std::time::Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Even when loginctl_ok is true, without trusted /dev/input/event* devices
+    // LinuxSystem::user_activity must return None (fail closed as active).
+    let monitor = input::InputMonitor::with_dirs(dir.clone(), dir.join("sysfs"));
+    let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
+    assert!(!sys.supports_idle_detection());
+    assert_eq!(sys.user_activity(), None);
+
+    drop(sys);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -207,6 +417,12 @@ fn sandbox_linux_system_reports_can_lock_and_succeeds() {
         sys.lock_worker.is_none(),
         "sandbox must not spawn LockWorker"
     );
+    assert!(
+        sys.input_monitor.is_none(),
+        "sandbox must not spawn InputMonitor"
+    );
+    assert!(!sys.supports_idle_detection());
+    assert_eq!(sys.user_activity(), None);
     assert!(sys.can_lock_screen());
     assert!(sys.lock_screen().is_ok());
 }
@@ -371,21 +587,6 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         fn kill_chunk(&self, _filter: &str) {}
     }
 
-    struct SlowLogindRunner(Duration);
-    impl LogindRunner for SlowLogindRunner {
-        fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
-            std::thread::sleep(self.0);
-            if args.first() == Some(&"list-sessions") {
-                Ok("1 1000 alice seat0 tty2\n".into())
-            } else {
-                Ok(
-                    "Type=wayland\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n"
-                        .into(),
-                )
-            }
-        }
-    }
-
     struct SlowSessionLocker(Duration);
     impl SessionLocker for SlowSessionLocker {
         fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
@@ -417,12 +618,6 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         fn lock_screen(&self) -> Result<(), String> {
             self.locks.fetch_add(1, Ordering::SeqCst);
             self.inner.lock_screen()
-        }
-        fn supports_idle_detection(&self) -> bool {
-            self.inner.supports_idle_detection()
-        }
-        fn user_activity(&self) -> Option<UserActivity> {
-            self.inner.user_activity()
         }
     }
 
@@ -472,8 +667,6 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         1000,
         Box::new(SlowCutter(stall)),
         Box::new(SlowSessionLocker(stall)),
-        LOGIND_POLL_INTERVAL,
-        Box::new(SlowLogindRunner(stall)),
     );
 
     let platform = Platform {
@@ -505,10 +698,9 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
     };
 
     // Simulate 3 consecutive enforcement ticks while all background subprocesses
-    // are stalled for 400ms each (> 1600ms total synchronous work).
+    // are stalled for 400ms each (> 1200ms total synchronous work).
     for tick in 0..3 {
         let start = Instant::now();
-        let _activity = enforcer.user_activity();
         let _outcome = enforcer.apply(&plan);
         let _net_status = enforcer.net_status();
         let _hc_status = enforcer.hardcore_status();
@@ -537,444 +729,6 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
     );
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn parses_batched_show_session_blocks_identically_to_summarize() {
-    let now_usec = 700_000_000;
-
-    let batched = "\
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=x11
-State=active
-LockedHint=yes
-IdleHint=yes
-IdleSinceHintMonotonic=400000000
-
-Type=wayland
-State=active
-LockedHint=no
-IdleHint=yes
-IdleSinceHintMonotonic=650000000
-
-Type=x11
-State=online
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-";
-
-    let parsed = parse_sessions_output(batched);
-    let individual = vec![
-        SessionInfo::parse(
-            "Type=tty\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
-        ),
-        SessionInfo::parse(
-            "Type=x11\nState=active\nLockedHint=yes\nIdleHint=yes\nIdleSinceHintMonotonic=400000000\n",
-        ),
-        SessionInfo::parse(
-            "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=650000000\n",
-        ),
-        SessionInfo::parse(
-            "Type=x11\nState=online\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
-        ),
-    ];
-    assert_eq!(parsed, individual);
-    assert_eq!(
-        summarize_sessions_activity(&parsed, now_usec),
-        summarize_sessions_activity(&individual, now_usec)
-    );
-    assert_eq!(
-        summarize_sessions_activity(&parsed, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::from_secs(50)),
-        })
-    );
-
-    // Extra blank lines and locked-only graphical sessions.
-    let locked_only = "\n\nType=tty\nState=active\nLockedHint=no\n\n\nType=wayland\nState=active\nLockedHint=yes\nIdleHint=no\n\n";
-    let parsed_locked = parse_sessions_output(locked_only);
-    assert_eq!(parsed_locked.len(), 2);
-    assert_eq!(
-        summarize_sessions_activity(&parsed_locked, now_usec),
-        Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        })
-    );
-
-    // Empty or whitespace-only output yields no sessions -> None.
-    assert!(parse_sessions_output("  \n\n  ").is_empty());
-    assert_eq!(summarize_sessions_activity(&[], now_usec), None);
-}
-
-struct RecordingLogindRunner {
-    calls: Arc<Mutex<Vec<Vec<String>>>>,
-    listing: Result<String, String>,
-    show_output: Result<String, String>,
-}
-
-impl LogindRunner for RecordingLogindRunner {
-    fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(args.iter().map(|s| (*s).to_string()).collect());
-        if args.first() == Some(&"list-sessions") {
-            self.listing.clone()
-        } else {
-            self.show_output.clone()
-        }
-    }
-}
-
-#[test]
-fn query_logind_activity_batches_show_session_and_handles_vanished_sessions() {
-    let now_usec = 700_000_000;
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let runner = RecordingLogindRunner {
-        calls: Arc::clone(&calls),
-        listing: Ok(
-            "  1 1000 alice seat0 tty2\n  2 1000 alice - pts/0\n  3 1001 bob seat1 tty3\n  c1 1000 alice - pts/1\n"
-                .into(),
-        ),
-        // Simulate session "2" vanishing while sessions 1, 3, c1 are returned.
-        show_output: Ok(
-            "\
-Type=x11
-State=active
-LockedHint=yes
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=wayland
-State=active
-LockedHint=no
-IdleHint=yes
-IdleSinceHintMonotonic=620000000
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-"
-            .into(),
-        ),
-    };
-
-    let activity = query_logind_activity_at(&runner, now_usec);
-    assert_eq!(
-        activity,
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::from_secs(80)),
-        })
-    );
-
-    let recorded = calls.lock().unwrap();
-    assert_eq!(
-        recorded.len(),
-        2,
-        "4 sessions must spawn at most 2 loginctl calls, got {}",
-        recorded.len()
-    );
-    assert_eq!(
-        recorded[0],
-        vec!["list-sessions", "--no-legend", "--no-pager"]
-    );
-    assert_eq!(
-        recorded[1],
-        vec![
-            "show-session",
-            "1",
-            "2",
-            "3",
-            "c1",
-            "-p",
-            "Type",
-            "-p",
-            "State",
-            "-p",
-            "LockedHint",
-            "-p",
-            "IdleHint",
-            "-p",
-            "IdleSinceHintMonotonic",
-            "--no-pager",
-        ]
-    );
-
-    // Empty session listing should not even spawn show-session (1 call total).
-    let empty_calls = Arc::new(Mutex::new(Vec::new()));
-    let empty_runner = RecordingLogindRunner {
-        calls: Arc::clone(&empty_calls),
-        listing: Ok("   \n".into()),
-        show_output: Err("should not be called".into()),
-    };
-    assert_eq!(query_logind_activity_at(&empty_runner, now_usec), None);
-    assert_eq!(empty_calls.lock().unwrap().len(), 1);
-
-    // Complete show-session failure returns None gracefully without panicking.
-    let err_calls = Arc::new(Mutex::new(Vec::new()));
-    let err_runner = RecordingLogindRunner {
-        calls: Arc::clone(&err_calls),
-        listing: Ok("1 1000 alice seat0 tty2\n".into()),
-        show_output: Err("loginctl failed (exit status: 1)".into()),
-    };
-    assert_eq!(query_logind_activity_at(&err_runner, now_usec), None);
-    assert_eq!(err_calls.lock().unwrap().len(), 2);
-}
-
-struct BlockingLogindRunner {
-    gate: Arc<(Mutex<bool>, Condvar)>,
-    entered: Arc<(Mutex<bool>, Condvar)>,
-    active_polls: Arc<std::sync::atomic::AtomicUsize>,
-    max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
-    total_spawns: Arc<std::sync::atomic::AtomicUsize>,
-    total_polls: Arc<std::sync::atomic::AtomicUsize>,
-    listing: String,
-    show_output: String,
-}
-
-impl BlockingLogindRunner {
-    fn new(listing: impl Into<String>, show_output: impl Into<String>) -> Self {
-        Self {
-            gate: Arc::new((Mutex::new(false), Condvar::new())),
-            entered: Arc::new((Mutex::new(false), Condvar::new())),
-            active_polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            total_spawns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            total_polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            listing: listing.into(),
-            show_output: show_output.into(),
-        }
-    }
-}
-
-impl LogindRunner for BlockingLogindRunner {
-    fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
-        use std::sync::atomic::Ordering;
-        self.total_spawns.fetch_add(1, Ordering::SeqCst);
-        if args.first() == Some(&"list-sessions") {
-            let cur = self.active_polls.fetch_add(1, Ordering::SeqCst) + 1;
-            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
-            self.total_polls.fetch_add(1, Ordering::SeqCst);
-            {
-                let mut e = self.entered.0.lock().unwrap();
-                *e = true;
-                self.entered.1.notify_all();
-            }
-            let mut open = self.gate.0.lock().unwrap();
-            while !*open {
-                open = self.gate.1.wait(open).unwrap();
-            }
-            self.active_polls.fetch_sub(1, Ordering::SeqCst);
-            Ok(self.listing.clone())
-        } else {
-            Ok(self.show_output.clone())
-        }
-    }
-}
-
-#[test]
-fn user_activity_is_non_blocking_coalesces_polls_and_stops_cleanly() {
-    use std::sync::atomic::Ordering;
-
-    let listing = "\
-1 1000 alice seat0 tty2
-2 1000 alice - pts/0
-3 1000 alice - pts/1
-";
-    let show_output = "\
-Type=wayland
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-";
-    let runner = BlockingLogindRunner::new(listing, show_output);
-    let gate = Arc::clone(&runner.gate);
-    let entered = Arc::clone(&runner.entered);
-    let max_concurrent = Arc::clone(&runner.max_concurrent);
-    let total_polls = Arc::clone(&runner.total_polls);
-    let total_spawns = Arc::clone(&runner.total_spawns);
-
-    let sys = LinuxSystem::with_activity_runner(
-        "/tmp/hosts".into(),
-        LOGIND_POLL_INTERVAL,
-        Box::new(runner),
-    );
-    let live = Arc::clone(&sys.activity_worker.as_ref().unwrap().live_workers);
-    assert_eq!(live.load(Ordering::SeqCst), 1);
-
-    // Initial call triggers background poll and returns None immediately.
-    let start = Instant::now();
-    assert_eq!(sys.user_activity(), None);
-    assert!(
-        start.elapsed() < Duration::from_millis(50),
-        "initial user_activity() must return immediately"
-    );
-
-    // Wait until the worker is blocked inside list-sessions.
-    {
-        let mut e = entered.0.lock().unwrap();
-        while !*e {
-            e = entered.1.wait(e).unwrap();
-        }
-    }
-
-    // Concurrent calls while blocked must return immediately and coalesce.
-    for _ in 0..8 {
-        let t = Instant::now();
-        assert_eq!(sys.user_activity(), None);
-        assert!(
-            t.elapsed() < Duration::from_millis(50),
-            "overlapping user_activity() must not block on stalled loginctl"
-        );
-    }
-
-    // Unblock worker and wait for the poll to finish.
-    {
-        let mut open = gate.0.lock().unwrap();
-        *open = true;
-        gate.1.notify_all();
-    }
-    sys.activity_worker.as_ref().unwrap().wait_idle();
-
-    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        total_polls.load(Ordering::SeqCst),
-        1,
-        "overlapping triggers while busy must coalesce into one poll"
-    );
-    assert_eq!(
-        total_spawns.load(Ordering::SeqCst),
-        2,
-        "one poll across 3 sessions must spawn at most 2 loginctl processes"
-    );
-
-    // Cached snapshot is now returned immediately without triggering another poll.
-    let cached_start = Instant::now();
-    assert_eq!(
-        sys.user_activity(),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::ZERO),
-        })
-    );
-    assert!(
-        cached_start.elapsed() < Duration::from_millis(1),
-        "cached user_activity() should complete in < 1ms"
-    );
-    assert_eq!(total_polls.load(Ordering::SeqCst), 1);
-
-    drop(sys);
-    assert_eq!(live.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn activity_worker_respects_poll_interval_and_bounds_spawns_across_ticks() {
-    use std::sync::atomic::Ordering;
-
-    // 5 simulated sessions (1 graphical + 4 SSH/TTY).
-    let listing = "\
-1 1000 alice seat0 tty2
-2 1000 alice - pts/0
-3 1000 alice - pts/1
-4 1000 alice - pts/2
-5 1000 alice - pts/3
-";
-    let show_output = "\
-Type=wayland
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-
-Type=tty
-State=active
-LockedHint=no
-IdleHint=no
-IdleSinceHintMonotonic=0
-";
-    let runner = BlockingLogindRunner::new(listing, show_output);
-    // Keep gate open so polls complete immediately in the background.
-    *runner.gate.0.lock().unwrap() = true;
-    let total_polls = Arc::clone(&runner.total_polls);
-    let total_spawns = Arc::clone(&runner.total_spawns);
-
-    // Use a scaled 50ms poll interval with 10ms ticks (equivalent to 5s interval at 1 Hz over 10s).
-    let sys = LinuxSystem::with_activity_runner(
-        "/tmp/hosts".into(),
-        Duration::from_millis(50),
-        Box::new(runner),
-    );
-
-    let mut max_call = Duration::ZERO;
-    for tick in 0..10 {
-        let t = Instant::now();
-        let _ = sys.user_activity();
-        let elapsed = t.elapsed();
-        max_call = max_call.max(elapsed);
-        if tick == 0 {
-            sys.activity_worker.as_ref().unwrap().wait_idle();
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    sys.activity_worker.as_ref().unwrap().wait_idle();
-
-    assert!(
-        max_call < Duration::from_millis(1),
-        "steady-state user_activity() call took {max_call:?}, expected < 1ms"
-    );
-    let polls = total_polls.load(Ordering::SeqCst);
-    let spawns = total_spawns.load(Ordering::SeqCst);
-    assert!(
-        (2..=3).contains(&polls),
-        "expected ~2 polls across 10 scaled ticks, got {polls}"
-    );
-    assert_eq!(
-        spawns,
-        polls * 2,
-        "each poll across 5 sessions must spawn exactly 2 loginctl processes (got {spawns} for {polls} polls)"
-    );
 }
 
 #[test]
