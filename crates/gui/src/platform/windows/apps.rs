@@ -2,7 +2,7 @@
 //! an open window.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use deepwork_core::procinfo::start_menu_rules;
 
@@ -16,33 +16,29 @@ mod tests;
 pub type InstalledSnapshot = Vec<StartApp>;
 pub type RunningSnapshot = Vec<start_apps::OpenApp>;
 
-static APPS: OnceLock<SyncedAppCache<StartApp>> = OnceLock::new();
-
-fn cache() -> &'static SyncedAppCache<StartApp> {
-    APPS.get_or_init(SyncedAppCache::new)
-}
+static APPS: LazyLock<SyncedAppCache<StartApp>> = LazyLock::new(SyncedAppCache::new);
 
 /// Start reading the installed apps on a background thread if no scan is running
 /// and the cache is empty or stale.
 pub fn preload() {
-    cache().preload(start_apps::installed);
+    APPS.preload(start_apps::installed);
 }
 
 /// Whether the installed-apps cache has been populated at least once.
 pub fn is_cached() -> bool {
-    cache().is_cached()
+    APPS.is_cached()
 }
 
 /// Return cached installed apps without blocking if already populated
 /// (triggering a guarded background refresh if stale), or `None` when cold.
 pub fn cached_installed() -> Option<InstalledSnapshot> {
-    cache().cached_installed(preload)
+    APPS.cached_installed(preload)
 }
 
 /// Return cached installed apps (triggering a background refresh if stale),
 /// or scan once and populate the cache if it is still empty.
 pub fn scan_installed() -> InstalledSnapshot {
-    cache().scan_installed(start_apps::installed, preload)
+    APPS.scan_installed(start_apps::installed, preload)
 }
 
 pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {

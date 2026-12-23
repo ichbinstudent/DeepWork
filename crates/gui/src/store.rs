@@ -36,6 +36,7 @@ pub struct Store {
     /// Window and page callbacks, skipped while the main window is hidden.
     ui_listeners: RefCell<Vec<Box<dyn Fn()>>>,
     ui_visible: Cell<bool>,
+    mini_timer_visible: Cell<bool>,
     /// True once the first status answer (online or offline) has arrived.
     loaded: Cell<bool>,
     /// Counts user-initiated requests and refreshes, so an older answer from
@@ -77,6 +78,7 @@ impl Store {
             listeners: RefCell::new(Vec::new()),
             ui_listeners: RefCell::new(Vec::new()),
             ui_visible: Cell::new(false),
+            mini_timer_visible: Cell::new(false),
             loaded: Cell::new(false),
             generation: Arc::default(),
             applied_generation: Cell::new(0),
@@ -154,6 +156,20 @@ impl Store {
         let was = self.ui_visible.replace(visible);
         if visible && !was {
             self.notify_ui();
+        }
+    }
+
+    /// Whether the floating mini-timer window is currently visible.
+    pub fn mini_timer_visible(&self) -> bool {
+        self.mini_timer_visible.get()
+    }
+
+    /// Track whether the floating mini-timer window is visible, notifying
+    /// listeners on transitions so tray and header toggles stay in sync.
+    pub fn set_mini_timer_visible(&self, visible: bool) {
+        let was = self.mini_timer_visible.replace(visible);
+        if visible != was {
+            self.notify_listeners();
         }
     }
 

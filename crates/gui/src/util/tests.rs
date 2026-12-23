@@ -5,13 +5,11 @@ use gtk::gdk;
 /// multiple GTK tests in the same binary never panic with "Attempted to
 /// initialize GTK from two different threads".
 pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
-    use std::sync::{OnceLock, mpsc};
+    use std::sync::{LazyLock, mpsc};
 
     type Job = Box<dyn FnOnce() + Send>;
     type Message = (Job, mpsc::Sender<std::thread::Result<()>>);
-    static TX: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
-
-    let tx = TX.get_or_init(|| {
+    static TX: LazyLock<mpsc::Sender<Message>> = LazyLock::new(|| {
         let (tx, rx) = mpsc::channel::<Message>();
         std::thread::spawn(move || {
             let ok =
@@ -29,7 +27,7 @@ pub(crate) fn run_on_gtk_thread(f: impl FnOnce() + Send + 'static) {
     });
 
     let (done_tx, done_rx) = mpsc::channel();
-    tx.send((Box::new(f), done_tx))
+    TX.send((Box::new(f), done_tx))
         .expect("GTK test thread exited");
     if let Err(payload) = done_rx.recv().expect("GTK test thread dropped response") {
         std::panic::resume_unwind(payload);

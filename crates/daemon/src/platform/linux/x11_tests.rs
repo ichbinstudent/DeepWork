@@ -70,7 +70,7 @@ fn env_session_classification_distinguishes_x11_from_wayland() {
 }
 
 #[test]
-fn parse_environ_skips_wayland_and_extracts_x11() {
+fn parse_environ_extracts_x11_and_ignores_wayland_env_vars() {
     let x11_env = b"DISPLAY=:1\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/run/user/1000/xauth\0";
     assert_eq!(
         parse_environ_x11_target(x11_env),
@@ -81,9 +81,21 @@ fn parse_environ_skips_wayland_and_extracts_x11() {
         })
     );
 
+    // Client-controlled WAYLAND_DISPLAY / XDG_SESSION_TYPE must not suppress DISPLAY;
+    // XWayland exclusion is enforced by inspecting the X server peer on the socket.
     let wayland_env = b"DISPLAY=:0\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0";
-    assert_eq!(parse_environ_x11_target(wayland_env), None);
-    assert_eq!(xwayland_display(wayland_env).as_deref(), Some(":0"));
+    assert_eq!(
+        parse_environ_x11_target(wayland_env),
+        Some(X11Target {
+            display: ":0".into(),
+            xauthority: None,
+            uid: None,
+        })
+    );
+    assert_eq!(
+        parse_environ_x11_target(b"WAYLAND_DISPLAY=wayland-0\0"),
+        None
+    );
 }
 
 #[test]
@@ -654,9 +666,9 @@ fn parse_xauthority_cookie_rejects_empty_display_fallback() {
 }
 
 #[test]
-fn discover_proc_x11_targets_records_uid_and_filters_wayland() {
+fn discover_proc_x11_targets_records_uid_and_resists_wayland_env_poisoning() {
     run_as_user(
-        "discover_proc_x11_targets_records_uid_and_filters_wayland",
+        "discover_proc_x11_targets_records_uid_and_resists_wayland_env_poisoning",
         || {
             let uid = current_euid();
             let dir = std::env::temp_dir().join(format!(
@@ -674,22 +686,37 @@ fn discover_proc_x11_targets_records_uid_and_filters_wayland() {
                 b"DISPLAY=:10\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/tmp/xauth10\0",
             )
             .unwrap();
+            // A malicious user process exporting WAYLAND_DISPLAY=poison alongside DISPLAY=:10
+            // must NOT suppress :10 from /proc discovery.
             fs::write(
                 dir.join("101/environ"),
-                b"DISPLAY=:20\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0",
+                b"DISPLAY=:10\0WAYLAND_DISPLAY=poison\0XDG_SESSION_TYPE=wayland\0",
             )
             .unwrap();
-            // Same user also has a process without WAYLAND_DISPLAY on :20; must be filtered out.
-            fs::write(dir.join("102/environ"), b"DISPLAY=:20\0").unwrap();
+            // Another display :20 with WAYLAND_DISPLAY is still discovered and later verified
+            // against the listening X server peer process.
+            fs::write(
+                dir.join("102/environ"),
+                b"DISPLAY=:20\0WAYLAND_DISPLAY=wayland-0\0",
+            )
+            .unwrap();
 
-            let targets = discover_proc_x11_targets(&dir, 0);
+            let mut targets = discover_proc_x11_targets(&dir, 0);
+            targets.sort_by(|a, b| a.display.cmp(&b.display));
             assert_eq!(
                 targets,
-                vec![X11Target {
-                    display: ":10".into(),
-                    xauthority: Some(PathBuf::from("/tmp/xauth10")),
-                    uid: Some(uid),
-                }]
+                vec![
+                    X11Target {
+                        display: ":10".into(),
+                        xauthority: Some(PathBuf::from("/tmp/xauth10")),
+                        uid: Some(uid),
+                    },
+                    X11Target {
+                        display: ":20".into(),
+                        xauthority: None,
+                        uid: Some(uid),
+                    },
+                ]
             );
 
             let _ = fs::remove_dir_all(&dir);
@@ -1323,41 +1350,38 @@ fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
 }
 
 #[test]
-fn single_pass_classify_environ_and_deduplicated_home_xauthority() {
+fn single_pass_parse_environ_and_deduplicated_home_xauthority() {
     assert_eq!(
-        classify_environ(
+        parse_environ_display(
             b"DISPLAY=:1\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/run/xauth\0HOME=/home/u\0"
         ),
-        EnvironSession::NativeX11 {
+        Some(EnvironDisplay {
             display: ":1".into(),
             xauthority: Some(PathBuf::from("/run/xauth")),
             home: Some(PathBuf::from("/home/u")),
-        }
+        })
     );
     assert_eq!(
-        classify_environ(b"DISPLAY=:2\0HOME=/home/u\0"),
-        EnvironSession::NativeX11 {
+        parse_environ_display(b"DISPLAY=:2\0HOME=/home/u\0"),
+        Some(EnvironDisplay {
             display: ":2".into(),
             xauthority: None,
             home: Some(PathBuf::from("/home/u")),
-        }
+        })
     );
     assert_eq!(
-        classify_environ(b"DISPLAY=:0\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0"),
-        EnvironSession::XWayland(":0".into())
+        parse_environ_display(b"DISPLAY=:0\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0"),
+        Some(EnvironDisplay {
+            display: ":0".into(),
+            xauthority: None,
+            home: None,
+        })
     );
-    assert_eq!(
-        classify_environ(b"DISPLAY=:0\0XDG_SESSION_TYPE=wayland\0"),
-        EnvironSession::XWayland(":0".into())
-    );
-    assert_eq!(
-        classify_environ(b"WAYLAND_DISPLAY=wayland-0\0"),
-        EnvironSession::None
-    );
-    assert_eq!(classify_environ(b"HOME=/home/u\0"), EnvironSession::None);
+    assert_eq!(parse_environ_display(b"WAYLAND_DISPLAY=wayland-0\0"), None);
+    assert_eq!(parse_environ_display(b"HOME=/home/u\0"), None);
 
     run_as_user(
-        "single_pass_classify_environ_and_deduplicated_home_xauthority",
+        "single_pass_parse_environ_and_deduplicated_home_xauthority",
         || {
             let uid = current_euid();
             let dir = std::env::temp_dir().join(format!(
@@ -1393,7 +1417,7 @@ fn single_pass_classify_environ_and_deduplicated_home_xauthority() {
             )
             .unwrap();
 
-            // Display :20 is XWayland and must be excluded.
+            // Display :20 with WAYLAND_DISPLAY is still discovered (verified via socket peer).
             fs::write(
                 proc_dir.join("204/environ"),
                 format!(
@@ -1410,12 +1434,17 @@ fn single_pass_classify_environ_and_deduplicated_home_xauthority() {
                 vec![
                     X11Target {
                         display: ":10".into(),
-                        xauthority: Some(home_xauth),
+                        xauthority: Some(home_xauth.clone()),
                         uid: Some(uid),
                     },
                     X11Target {
                         display: ":11".into(),
                         xauthority: Some(PathBuf::from("/tmp/explicit.xauth")),
+                        uid: Some(uid),
+                    },
+                    X11Target {
+                        display: ":20".into(),
+                        xauthority: Some(home_xauth),
                         uid: Some(uid),
                     },
                 ]
@@ -1490,6 +1519,289 @@ fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
     assert_eq!(m.xres_query_version_count, 1);
     assert_eq!(m.xres_client_id_queries.len(), 20);
     assert_eq!(m.get_property_count, 120);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn xwayland_peer_detection_and_query_extension_fallback() {
+    // Root-owned Xwayland binaries (including upgraded "(deleted)" binaries) are detected.
+    assert!(is_xwayland_exe(0, Path::new("/usr/bin/Xwayland")));
+    assert!(is_xwayland_exe(0, Path::new("/usr/libexec/Xwayland")));
+    assert!(is_xwayland_exe(0, Path::new("/usr/bin/Xwayland (deleted)")));
+
+    // Root/rootless Xorg and non-root binaries are not classified as Xwayland.
+    assert!(!is_xwayland_exe(0, Path::new("/usr/lib/xorg/Xorg")));
+    assert!(!is_xwayland_exe(0, Path::new("/usr/bin/Xvfb")));
+    assert!(!is_xwayland_exe(1000, Path::new("/tmp/Xwayland")));
+
+    let dir = std::env::temp_dir().join(format!(
+        "deepwork-x11-xwayland-fallback-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let empty_proc = dir.join("empty-proc");
+    fs::create_dir_all(&empty_proc).unwrap();
+
+    // Missing /proc/<pid>/exe returns None so connect falls back to QueryExtension("XWAYLAND").
+    assert_eq!(
+        is_xwayland_server_pid(&empty_proc, std::process::id()),
+        None
+    );
+    assert_eq!(is_xwayland_server_pid(Path::new("/proc"), 0), None);
+
+    // Spawn a mock X11 server that advertises XWAYLAND and verify fallback rejects it.
+    let spawn_ext_server = |sock_path: &Path, advertise_xwayland: bool| {
+        let listener = UnixListener::bind(sock_path).unwrap();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut init = [0u8; 12];
+            if s.read_exact(&mut init).is_err() {
+                return;
+            }
+            let mut setup = vec![0u8; 8 + 32 + 4];
+            setup[0] = 1;
+            let words = ((setup.len() - 8) / 4) as u16;
+            setup[6..8].copy_from_slice(&words.to_le_bytes());
+            setup[8 + 20] = 1;
+            setup[8 + 32..8 + 36].copy_from_slice(&0x100u32.to_le_bytes());
+            if s.write_all(&setup).is_err() {
+                return;
+            }
+
+            let mut head = [0u8; 4];
+            while s.read_exact(&mut head).is_ok() {
+                let opcode = head[0];
+                let req_words = usize::from(u16::from_le_bytes([head[2], head[3]]));
+                let mut rest = vec![0u8; req_words * 4 - 4];
+                if s.read_exact(&mut rest).is_err() {
+                    break;
+                }
+                match opcode {
+                    OPCODE_QUERY_EXTENSION => {
+                        let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                        let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                        let mut reply = [0u8; 32];
+                        reply[0] = 1;
+                        if name == XWAYLAND_EXTENSION_NAME && advertise_xwayland {
+                            reply[8] = 1;
+                            reply[9] = 150;
+                        }
+                        let _ = s.write_all(&reply);
+                    }
+                    OPCODE_INTERN_ATOM => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = 1;
+                        let _ = s.write_all(&reply);
+                    }
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+        })
+    };
+
+    let sock_wl = dir.join("X60");
+    let srv_wl = spawn_ext_server(&sock_wl, true);
+    let err = match X11Connection::connect_with_timeout_in(
+        &sock_wl,
+        None,
+        None,
+        SOCKET_TIMEOUT,
+        &empty_proc,
+    ) {
+        Ok(_) => panic!("expected XWayland display to be rejected via XWAYLAND extension"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    srv_wl.join().unwrap();
+
+    let sock_xorg = dir.join("X61");
+    let srv_xorg = spawn_ext_server(&sock_xorg, false);
+    let conn =
+        X11Connection::connect_with_timeout_in(&sock_xorg, None, None, SOCKET_TIMEOUT, &empty_proc)
+            .expect("native X11 display without XWAYLAND extension should connect");
+    drop(conn);
+    srv_xorg.join().unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn is_pid_protected_rejects_comm_and_user_owned_exe_spoofing() {
+    // Pure executable check requires root ownership (uid == 0).
+    assert!(is_protected_exe(0, Path::new("/usr/lib/systemd/systemd")));
+    assert!(is_protected_exe(0, Path::new("/usr/bin/gnome-shell")));
+    assert!(is_protected_exe(
+        0,
+        Path::new("/usr/bin/deepwork-daemon (deleted)")
+    ));
+    assert!(!is_protected_exe(1000, Path::new("/tmp/systemd")));
+    assert!(!is_protected_exe(1000, Path::new("/home/u/gnome-shell")));
+    assert!(!is_protected_exe(0, Path::new("/usr/bin/firefox")));
+
+    run_as_user(
+        "is_pid_protected_rejects_comm_and_user_owned_exe_spoofing",
+        || {
+            let own_pid = std::process::id();
+            let uid_min = current_euid();
+            assert!(is_pid_protected(1, own_pid, uid_min));
+            assert!(is_pid_protected(own_pid, own_pid, uid_min));
+
+            let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+                .expect("sleep binary present");
+
+            let dir = std::env::temp_dir().join(format!(
+                "deepwork-x11-exe-spoof-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("comm-spoof")).unwrap();
+            fs::create_dir_all(dir.join("exe-spoof")).unwrap();
+
+            // 1. Child process whose /proc/<pid>/comm is "systemd" (while /proc/<pid>/exe
+            //    resolves to the real sleep binary) must NOT be protected.
+            let comm_symlink = dir.join("comm-spoof/systemd");
+            std::os::unix::fs::symlink(sleep_bin, &comm_symlink).unwrap();
+            let mut comm_child = Command::new(&comm_symlink)
+                .arg("30")
+                .spawn()
+                .expect("spawn comm-spoofing child");
+            let comm_pid = comm_child.id();
+            let comm_val = fs::read_to_string(format!("/proc/{comm_pid}/comm")).unwrap_or_default();
+            assert_eq!(comm_val.trim(), "systemd");
+            assert!(
+                !is_pid_protected(comm_pid, own_pid, uid_min),
+                "spoofed /proc/<pid>/comm = \"systemd\" must not grant protection"
+            );
+            let _ = comm_child.kill();
+            let _ = comm_child.wait();
+
+            // 2. Child process running a user-owned binary named "systemd" must NOT be protected.
+            let fake_systemd = dir.join("exe-spoof/systemd");
+            fs::copy(sleep_bin, &fake_systemd).unwrap();
+            let mut exe_child = Command::new(&fake_systemd)
+                .arg("30")
+                .spawn()
+                .expect("spawn user-owned systemd binary");
+            let exe_pid = exe_child.id();
+            assert!(
+                !is_pid_protected(exe_pid, own_pid, uid_min),
+                "user-owned binary named \"systemd\" must not grant protection"
+            );
+            let _ = exe_child.kill();
+            let _ = exe_child.wait();
+            let _ = fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+#[test]
+fn close_matching_windows_fails_closed_when_xres_absent_and_ignores_spoofed_wm_pid() {
+    let dir = std::env::temp_dir().join(format!(
+        "deepwork-x11-no-xres-close-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("X62");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    const ROOT: u32 = 0x100;
+    const WIN_SPOOFED: u32 = 0x202;
+    const ATOM_CLIENT_LIST: u32 = 100;
+    const ATOM_CLOSE_WINDOW: u32 = 101;
+    const ATOM_NET_WM_NAME: u32 = 102;
+    const ATOM_UTF8_STRING: u32 = 103;
+    const ATOM_NET_WM_PID: u32 = 105;
+
+    let closed_windows: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_server = Arc::clone(&closed_windows);
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut init = [0u8; 12];
+        s.read_exact(&mut init).unwrap();
+        let mut setup = vec![0u8; 8 + 32 + 4];
+        setup[0] = 1;
+        let words = ((setup.len() - 8) / 4) as u16;
+        setup[6..8].copy_from_slice(&words.to_le_bytes());
+        setup[8 + 20] = 1;
+        setup[8 + 32..8 + 36].copy_from_slice(&ROOT.to_le_bytes());
+        s.write_all(&setup).unwrap();
+
+        let atoms: HashMap<&str, u32> = HashMap::from([
+            ("_NET_CLIENT_LIST", ATOM_CLIENT_LIST),
+            ("_NET_CLOSE_WINDOW", ATOM_CLOSE_WINDOW),
+            ("_NET_WM_NAME", ATOM_NET_WM_NAME),
+            ("UTF8_STRING", ATOM_UTF8_STRING),
+            ("_NET_WM_PID", ATOM_NET_WM_PID),
+        ]);
+
+        let mut head = [0u8; 4];
+        while s.read_exact(&mut head).is_ok() {
+            let opcode = head[0];
+            let words = usize::from(u16::from_le_bytes([head[2], head[3]]));
+            let mut rest = vec![0u8; words * 4 - 4];
+            s.read_exact(&mut rest).unwrap();
+            match opcode {
+                OPCODE_INTERN_ATOM => {
+                    let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                    let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                    assert_ne!(name, "_NET_WM_PID");
+                    let atom = atoms.get(name).copied().unwrap_or(0);
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    reply[8..12].copy_from_slice(&atom.to_le_bytes());
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_QUERY_EXTENSION => {
+                    // X-Resource absent (present = 0).
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_GET_PROPERTY => {
+                    let win = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                    let prop = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                    let (fmt, val_len, data): (u8, u32, Vec<u8>) = match (win, prop) {
+                        (ROOT, ATOM_CLIENT_LIST) => (32, 1, WIN_SPOOFED.to_le_bytes().to_vec()),
+                        (WIN_SPOOFED, ATOM_NET_WM_NAME) => {
+                            let t = b"Blocked Target Window";
+                            (8, t.len() as u32, t.to_vec())
+                        }
+                        (WIN_SPOOFED, ATOM_NET_WM_PID) => (32, 1, 1u32.to_le_bytes().to_vec()),
+                        _ => (0, 0, Vec::new()),
+                    };
+                    let padded = pad4(data.len());
+                    let mut reply = vec![0u8; 32 + padded];
+                    reply[0] = 1;
+                    reply[1] = fmt;
+                    reply[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+                    reply[16..20].copy_from_slice(&val_len.to_le_bytes());
+                    reply[32..32 + data.len()].copy_from_slice(&data);
+                    s.write_all(&reply).unwrap();
+                }
+                OPCODE_SEND_EVENT => {
+                    let ev = &rest[8..40];
+                    let target_win = u32::from_le_bytes(ev[4..8].try_into().unwrap());
+                    closed_server.lock().unwrap().push(target_win);
+                }
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+    });
+
+    let mut conn = X11Connection::connect(&sock_path, None, None).unwrap();
+    let rules = vec![("*Blocked Target*".to_string(), "Strict".to_string())];
+    let closed = conn.close_matching_windows(&rules, |pid| pid == 1).unwrap();
+    drop(conn);
+    server.join().unwrap();
+
+    assert_eq!(closed.len(), 1);
+    assert_eq!(*closed_windows.lock().unwrap(), vec![WIN_SPOOFED]);
 
     let _ = fs::remove_dir_all(&dir);
 }

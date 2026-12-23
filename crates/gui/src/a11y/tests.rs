@@ -200,6 +200,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     assert_eq!(v_start.phase, ExitCooldownPhase::Starting);
     assert!(!v_start.can_stop);
     assert!(!v_start.show_extend);
+    assert!(!v_start.show_restart);
     assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_start.phase.state_key(), false));
 
     // Cooldown starts: announces once at Medium priority, repeated 250ms ticks stay silent.
@@ -212,6 +213,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     );
     assert!(!v_count1.can_stop);
     assert!(!v_count1.show_extend);
+    assert!(!v_count1.show_restart);
     assert!(v_count1.announcement.is_some());
     assert!(announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
@@ -221,6 +223,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
 
     let v_count2 = describe_exit_cooldown(until, 100.50, true);
     assert_eq!(v_count2.phase, ExitCooldownPhase::Counting);
+    assert!(!v_count2.show_restart);
     assert!(!announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
         v_count2.phase.state_key(),
@@ -236,6 +239,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     );
     assert!(v_ready1.can_stop);
     assert!(v_ready1.show_extend);
+    assert!(!v_ready1.show_restart);
     assert!(v_ready1.detail.contains("45s"));
     assert!(announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
@@ -243,6 +247,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
         false
     ));
     let v_ready2 = describe_exit_cooldown(until, until + 15.25, true);
+    assert!(!v_ready2.show_restart);
     assert!(!announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
         v_ready2.phase.state_key(),
@@ -252,6 +257,7 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     // Still Ready just above the 20s WCAG 2.2 SC 2.2.1 warning threshold.
     let v_ready_above = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE - 20.1, true);
     assert_eq!(v_ready_above.phase, ExitCooldownPhase::Ready);
+    assert!(!v_ready_above.show_restart);
     assert!(!announcer.check_change(
         EXIT_COOLDOWN_ANNOUNCE_KEY,
         v_ready_above.phase.state_key(),
@@ -264,18 +270,78 @@ fn exit_cooldown_phase_transitions_announce_once_per_state() {
     assert_eq!(v_warn.priority, gtk::AccessibleAnnouncementPriority::High);
     assert!(v_warn.can_stop);
     assert!(v_warn.show_extend);
+    assert!(!v_warn.show_restart);
     assert!(v_warn.detail.contains("20s"));
     assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
     assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_warn.phase.state_key(), false));
 
-    // Expired state (past grace or reset to 0.0 after cooldown started): High priority, hides Extend, disables Stop.
-    let v_exp = describe_exit_cooldown(0.0, until + EXIT_COOLDOWN_GRACE + 1.0, true);
-    assert_eq!(v_exp.phase, ExitCooldownPhase::Expired);
-    assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);
-    assert!(!v_exp.can_stop);
-    assert!(!v_exp.show_extend);
-    assert!(announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
-    assert!(!announcer.check_change(EXIT_COOLDOWN_ANNOUNCE_KEY, v_exp.phase.state_key(), false));
+    // Expired state (past grace window while until is still non-zero): High priority,
+    // hides Extend, disables Stop, shows Restart Cooldown, and announces recovery once.
+    let v_exp_grace = describe_exit_cooldown(until, until + EXIT_COOLDOWN_GRACE + 1.0, true);
+    assert_eq!(v_exp_grace.phase, ExitCooldownPhase::Expired);
+    assert_eq!(
+        v_exp_grace.priority,
+        gtk::AccessibleAnnouncementPriority::High
+    );
+    assert!(!v_exp_grace.can_stop);
+    assert!(!v_exp_grace.show_extend);
+    assert!(v_exp_grace.show_restart);
+    assert!(v_exp_grace.detail.contains("Restart Cooldown"));
+    assert!(v_exp_grace.detail.contains("Keep Running"));
+    assert!(
+        v_exp_grace
+            .announcement
+            .as_deref()
+            .is_some_and(|a| a.contains("Restart Cooldown") && a.contains("Keep Running"))
+    );
+    assert!(announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_exp_grace.phase.state_key(),
+        false
+    ));
+
+    // Expired state (cleared to 0.0 after cooldown started): same view, stays silent on repeat ticks.
+    let v_exp_cleared = describe_exit_cooldown(0.0, until + EXIT_COOLDOWN_GRACE + 2.0, true);
+    assert_eq!(v_exp_cleared.phase, ExitCooldownPhase::Expired);
+    assert_eq!(
+        v_exp_cleared.priority,
+        gtk::AccessibleAnnouncementPriority::High
+    );
+    assert!(!v_exp_cleared.can_stop);
+    assert!(!v_exp_cleared.show_extend);
+    assert!(v_exp_cleared.show_restart);
+    assert!(v_exp_cleared.detail.contains("Restart Cooldown"));
+    assert!(v_exp_cleared.detail.contains("Keep Running"));
+    assert!(
+        v_exp_cleared
+            .announcement
+            .as_deref()
+            .is_some_and(|a| a.contains("Restart Cooldown") && a.contains("Keep Running"))
+    );
+    assert!(!announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_exp_cleared.phase.state_key(),
+        false
+    ));
+
+    // Restarting transitions Expired -> Counting: hides Restart Cooldown and announces once.
+    let restarted_until = until + EXIT_COOLDOWN_GRACE + 32.0;
+    let v_restarted =
+        describe_exit_cooldown(restarted_until, until + EXIT_COOLDOWN_GRACE + 2.5, true);
+    assert_eq!(v_restarted.phase, ExitCooldownPhase::Counting);
+    assert!(!v_restarted.can_stop);
+    assert!(!v_restarted.show_extend);
+    assert!(!v_restarted.show_restart);
+    assert!(announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_restarted.phase.state_key(),
+        false
+    ));
+    assert!(!announcer.check_change(
+        EXIT_COOLDOWN_ANNOUNCE_KEY,
+        v_restarted.phase.state_key(),
+        false
+    ));
 }
 
 #[test]

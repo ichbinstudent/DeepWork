@@ -5,14 +5,16 @@ pub mod hotkeys;
 mod start_apps;
 pub mod tray;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::Media::timeBeginPeriod;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId,
+    HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 
 /// Tie the app's windows and notifications to its Start menu entry (the
 /// installer gives the shortcut the same id).
@@ -70,4 +72,66 @@ pub fn hand_over_to_running_copy(background: bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     true
+}
+
+/// Pin or unpin a top-level window belonging to the current process whose title
+/// matches `title` above normal windows via Win32 `SetWindowPos` and `HWND_TOPMOST`.
+pub fn set_window_topmost_by_title(title: &str, topmost: bool) -> bool {
+    struct Search {
+        pid: u32,
+        target: Vec<u16>,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `Search` on the caller's stack for the
+        // duration of `EnumWindows`.
+        unsafe {
+            let search = &mut *(lparam.0 as *mut Search);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != search.pid {
+                return true.into();
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 && buf[..len as usize] == search.target[..] {
+                search.found = Some(hwnd);
+                return false.into();
+            }
+        }
+        true.into()
+    }
+
+    let mut search = Search {
+        // SAFETY: no preconditions.
+        pid: unsafe { GetCurrentProcessId() },
+        target: title.encode_utf16().collect(),
+        found: None,
+    };
+    // SAFETY: `each` only dereferences `search` while `EnumWindows` executes.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&raw mut search as isize));
+    }
+    let Some(hwnd) = search.found else {
+        return false;
+    };
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: `hwnd` is a top-level window owned by this process.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
 }

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | **Windows** | Windows 11, and Windows 10 22H2 (build 19045) or later | x64 and ARM64, each with its own native installer. Windows Server may work but isn't supported. |
 | **Linux** | x86_64 with systemd, GTK 4.14+ and libadwaita 1.7+ | Tested on Arch/CachyOS. Expected to work on Debian 13+, Ubuntu 25.04+, Fedora 42+ and current rolling distributions. |
-| **Linux desktops** | GNOME, KDE Plasma, and others with StatusNotifierItem tray support | On GNOME the tray icon needs the AppIndicator extension; without it the app still works, it just quits when its window closes. |
+| **Linux desktops** | GNOME, KDE Plasma, and others with StatusNotifierItem tray support | On GNOME the tray icon needs the AppIndicator extension; without it you can still keep the floating mini-timer open to track countdowns and keep the app alive when closing the main window. |
 | **Browsers** | Chrome, Edge, Brave, Chromium, Vivaldi (Linux), Firefox | Every browser is covered by the hosts file. The Chromium family also gets an enterprise URL blocklist, and Firefox gets a policy file at its next start. |
 | **Not supported** | macOS, Linux on ARM (aarch64), 32-bit systems | aarch64 Linux can be built from source but isn't tested. The macOS code compiles but has never run. |
 
@@ -32,6 +32,7 @@ and the service refuses it.
 | *Until restart* lock | ✅ | ✅ |
 | Hardcore lock | ✅ | — |
 | Tray icon | ✅ | ✅ |
+| Floating mini-timer | ✅ (best-effort on-top) | ✅ (always-on-top) |
 | Running-app picker | ✅ | ✅ |
 
 ### Known limitations
@@ -71,6 +72,9 @@ and the service refuses it.
 - Hardcore mode removes administrator rights through sudo, doas, polkit and the root password.
   Other ways to become root (a root shell left open, `su` with another password, physical access)
   aren't covered.
+- The floating mini-timer runs as a compact utility window. Always-on-top pinning is best-effort on
+  Linux because Wayland compositors restrict client-initiated always-on-top positioning; under X11
+  or Wayland you can use your window manager's "Always on Top" window action if needed.
 
 ## Beta
 

@@ -1,17 +1,17 @@
 use adw::prelude::*;
 use deepwork_core::lists::{LISTS, RemoteListFetch};
 use deepwork_core::model::{BlockConfig, CustomList, LockKind, MAX_WEBSITES, PomodoroOverride};
-use deepwork_core::protocol::{BlockStatus, UnlockScope};
+use deepwork_core::protocol::{BlockStatus, ExitCooldownAction, UnlockScope};
 
 use super::apps::format_apps_loaded_announcement;
 use super::confirm::DialogPhase;
 use super::lists::{
     CustomListFeedback, CustomListFormField, FetchedPreview, TruncatedDomains,
-    build_choose_lists_headings, build_empty_custom_lists_row, build_website_editor,
-    count_referencing_blocks, custom_list_refresh_button, delete_custom_list_confirmation,
-    format_fetch_preview_summary, format_refresh_toast, format_save_custom_list_toast,
-    prepare_fetched_preview, toggle_selected_list, truncate_fetched_domains,
-    validate_custom_list_form,
+    armed_cooldown_block_ids_for_list, build_choose_lists_headings, build_empty_custom_lists_row,
+    build_website_editor, count_referencing_blocks, custom_list_refresh_button,
+    delete_custom_list_confirmation, format_fetch_preview_summary, format_refresh_toast,
+    format_save_custom_list_toast, prepare_fetched_preview, toggle_selected_list,
+    truncate_fetched_domains, validate_custom_list_form,
 };
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
@@ -81,7 +81,7 @@ fn undo_grace_transitions_from_active_to_warning_to_expired() {
 }
 
 #[test]
-fn dialog_phase_blocks_concurrent_confirm_and_extend() {
+fn dialog_phase_blocks_concurrent_confirm_extend_and_restart() {
     let mut phase = DialogPhase::Idle;
     assert!(!phase.is_busy());
     assert!(phase.should_cancel_on_close());
@@ -92,6 +92,7 @@ fn dialog_phase_blocks_concurrent_confirm_and_extend() {
     assert!(phase.should_cancel_on_close());
     assert!(!phase.begin_confirm());
     assert!(!phase.begin_extend());
+    assert!(!phase.begin_restart());
     assert_eq!(phase, DialogPhase::ConfirmInFlight);
 
     phase.finish_idle();
@@ -104,7 +105,21 @@ fn dialog_phase_blocks_concurrent_confirm_and_extend() {
     assert!(phase.should_cancel_on_close());
     assert!(!phase.begin_extend());
     assert!(!phase.begin_confirm());
+    assert!(!phase.begin_restart());
     assert_eq!(phase, DialogPhase::ExtendInFlight);
+
+    phase.finish_idle();
+    assert_eq!(phase, DialogPhase::Idle);
+    assert!(!phase.is_busy());
+
+    assert!(phase.begin_restart());
+    assert_eq!(phase, DialogPhase::RestartInFlight);
+    assert!(phase.is_busy());
+    assert!(phase.should_cancel_on_close());
+    assert!(!phase.begin_restart());
+    assert!(!phase.begin_confirm());
+    assert!(!phase.begin_extend());
+    assert_eq!(phase, DialogPhase::RestartInFlight);
 
     phase.finish_idle();
     assert_eq!(phase, DialogPhase::Idle);
@@ -121,6 +136,7 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
     assert!(!completed.should_cancel_on_close());
     assert!(!completed.begin_confirm());
     assert!(!completed.begin_extend());
+    assert!(!completed.begin_restart());
     completed.finish_idle();
     assert_eq!(completed, DialogPhase::Completed);
     completed.mark_canceled();
@@ -130,6 +146,7 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
         DialogPhase::Idle,
         DialogPhase::ConfirmInFlight,
         DialogPhase::ExtendInFlight,
+        DialogPhase::RestartInFlight,
     ] {
         let mut phase = start;
         assert!(phase.should_cancel_on_close());
@@ -139,6 +156,7 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
         assert!(!phase.should_cancel_on_close());
         assert!(!phase.begin_confirm());
         assert!(!phase.begin_extend());
+        assert!(!phase.begin_restart());
         phase.finish_idle();
         assert_eq!(phase, DialogPhase::Canceled);
     }
@@ -462,6 +480,32 @@ fn delete_custom_list_confirmation_reflects_affected_block_count() {
     let (heading3, body3) = delete_custom_list_confirmation("My List", 3);
     assert_eq!(heading3, "Delete “My List”?");
     assert!(body3.contains("removes it from 3 blocks."));
+}
+
+#[test]
+fn armed_cooldown_block_ids_for_list_filters_matching_update_cooldowns() {
+    let make_block =
+        |id: &str, lists: &[&str], until: f64, action: Option<ExitCooldownAction>| BlockStatus {
+            id: id.into(),
+            config: BlockConfig {
+                lists: lists.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
+            },
+            exit_cooldown_until: until,
+            exit_cooldown_action: action,
+            ..Default::default()
+        };
+    let blocks = vec![
+        make_block("b1", &["custom:1"], 120.0, Some(ExitCooldownAction::Update)),
+        make_block("b2", &["custom:1"], 120.0, Some(ExitCooldownAction::Stop)),
+        make_block("b3", &["custom:1"], 0.0, Some(ExitCooldownAction::Update)),
+        make_block("b4", &["custom:2"], 120.0, Some(ExitCooldownAction::Update)),
+        make_block("b5", &["custom:1"], 130.0, None),
+    ];
+    assert_eq!(
+        armed_cooldown_block_ids_for_list(&blocks, "custom:1"),
+        vec!["b1".to_string(), "b5".to_string()]
+    );
 }
 
 #[test]

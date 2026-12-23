@@ -39,6 +39,7 @@ const OPCODE_SEND_EVENT: u8 = 25;
 const OPCODE_QUERY_EXTENSION: u8 = 98;
 
 const XRES_EXTENSION_NAME: &str = "X-Resource";
+const XWAYLAND_EXTENSION_NAME: &str = "XWAYLAND";
 const XRES_OP_QUERY_VERSION: u8 = 0;
 const XRES_OP_QUERY_CLIENT_IDS: u8 = 4;
 const XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID: u32 = 0x2;
@@ -143,9 +144,48 @@ impl X11WindowGuard {
     fn record_connection_failure(&mut self, key: ConnectionKey, err: &io::Error) {
         self.connections.remove(&key);
         self.cached_targets = None;
-        if is_timeout_error(err) {
+        if is_timeout_error(err) || err.kind() == io::ErrorKind::Unsupported {
             self.reconnect_backoff
                 .insert(key, Instant::now() + self.reconnect_backoff_duration);
+        }
+    }
+
+    fn is_target_native_x11(&self, target: &X11Target) -> bool {
+        let Some(socket_path) = display_socket_path_in(&self.socket_dir, &target.display) else {
+            return false;
+        };
+        let Ok(stream) = UnixStream::connect(&socket_path) else {
+            return false;
+        };
+        if stream.set_read_timeout(Some(self.socket_timeout)).is_err()
+            || stream.set_write_timeout(Some(self.socket_timeout)).is_err()
+        {
+            return false;
+        }
+        let Ok(cred) = socket_peer_cred(&stream) else {
+            return false;
+        };
+        let allowed_uid = target.uid.unwrap_or_else(current_euid);
+        if cred.uid != 0 && cred.uid != allowed_uid {
+            return false;
+        }
+        let peer_pid = u32::try_from(cred.pid).ok().filter(|&p| p > 0);
+        match peer_pid.and_then(|pid| is_xwayland_server_pid(Path::new("/proc"), pid)) {
+            Some(true) => false,
+            Some(false) => true,
+            None => {
+                let auth = target
+                    .xauthority
+                    .as_deref()
+                    .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
+                X11Connection::connect_with_timeout(
+                    &socket_path,
+                    auth.as_ref(),
+                    target.uid,
+                    self.socket_timeout,
+                )
+                .is_ok()
+            }
         }
     }
 
@@ -234,34 +274,50 @@ fn is_timeout_error(err: &io::Error) -> bool {
     )
 }
 
+fn is_protected_exe(exe_uid: u32, exe_path: &Path) -> bool {
+    if exe_uid != 0 {
+        return false;
+    }
+    exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| name.strip_suffix(" (deleted)").unwrap_or(name))
+        .is_some_and(is_protected_process)
+}
+
 fn is_pid_protected(pid: u32, own_pid: u32, uid_min: u32) -> bool {
+    is_pid_protected_in(Path::new("/proc"), pid, own_pid, uid_min)
+}
+
+fn is_pid_protected_in(proc_root: &Path, pid: u32, own_pid: u32, uid_min: u32) -> bool {
     if pid <= 1 || pid == own_pid {
         return true;
     }
-    let base = format!("/proc/{pid}");
+    let base = proc_root.join(pid.to_string());
     let Ok(meta) = fs::metadata(&base) else {
         return false;
     };
     if !is_user_account(meta.uid(), uid_min) {
         return true;
     }
-    if let Ok(comm) = fs::read_to_string(format!("{base}/comm"))
-        && is_protected_process(comm.trim())
-    {
-        return true;
-    }
-    if let Ok(exe) = fs::read_link(format!("{base}/exe"))
-        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
-        && is_protected_process(name)
-    {
-        return true;
-    }
-    false
+    let exe_path = base.join("exe");
+    let Ok(exe_meta) = fs::metadata(&exe_path) else {
+        return false;
+    };
+    let Ok(exe_link) = fs::read_link(&exe_path) else {
+        return false;
+    };
+    is_protected_exe(exe_meta.uid(), &exe_link)
 }
 
 impl WindowGuard for X11WindowGuard {
     fn available(&self) -> bool {
-        !self.discover_targets().is_empty()
+        if !self.connections.is_empty() {
+            return true;
+        }
+        self.discover_targets()
+            .iter()
+            .any(|t| self.is_target_native_x11(t))
     }
 
     fn close_matching(&mut self, rules: &[(String, String)]) -> Vec<WindowClose> {
@@ -402,27 +458,23 @@ pub(super) fn classify_env_session(
     None
 }
 
-/// Single-pass classification of a `/proc/<pid>/environ` buffer.
+/// Single-pass extraction of X11 connection details from a `/proc/<pid>/environ` buffer.
+///
+/// Client environment variables such as `WAYLAND_DISPLAY` and `XDG_SESSION_TYPE`
+/// are intentionally ignored here so an unprivileged process cannot suppress a
+/// real X11 display; XWayland exclusion is enforced by inspecting the listening
+/// X server peer process on the socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum EnvironSession {
-    /// Wayland session that also exports an XWayland `DISPLAY`.
-    XWayland(String),
-    /// Native X11 session with optional explicit `XAUTHORITY` and fallback `HOME`.
-    NativeX11 {
-        display: String,
-        xauthority: Option<PathBuf>,
-        home: Option<PathBuf>,
-    },
-    /// No graphical X11 display, or Wayland without `DISPLAY`.
-    None,
+pub(super) struct EnvironDisplay {
+    pub display: String,
+    pub xauthority: Option<PathBuf>,
+    pub home: Option<PathBuf>,
 }
 
-/// Classify a `/proc/<pid>/environ` buffer in a single pass without performing
-/// any filesystem metadata lookups.
-pub(super) fn classify_environ(environ: &[u8]) -> EnvironSession {
+/// Extract `DISPLAY`, optional `XAUTHORITY`, and optional `HOME` from a
+/// `/proc/<pid>/environ` buffer in a single pass without filesystem lookups.
+pub(super) fn parse_environ_display(environ: &[u8]) -> Option<EnvironDisplay> {
     let mut display: Option<&str> = None;
-    let mut wayland: Option<&str> = None;
-    let mut session_type: Option<&str> = None;
     let mut xauthority: Option<&str> = None;
     let mut home: Option<&str> = None;
 
@@ -435,70 +487,51 @@ pub(super) fn classify_environ(environ: &[u8]) -> EnvironSession {
         };
         match k {
             "DISPLAY" => display = Some(v),
-            "WAYLAND_DISPLAY" => wayland = Some(v),
-            "XDG_SESSION_TYPE" => session_type = Some(v),
             "XAUTHORITY" => xauthority = Some(v),
             "HOME" => home = Some(v),
             _ => {}
         }
     }
 
-    let is_wayland = wayland.is_some_and(|v| !v.trim().is_empty())
-        || session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
-    let display = display.map(str::trim).filter(|v| !v.is_empty());
-
-    if is_wayland {
-        return match display {
-            Some(d) => EnvironSession::XWayland(d.to_string()),
-            None => EnvironSession::None,
-        };
-    }
-
-    let Some(d) = display else {
-        return EnvironSession::None;
-    };
-
-    EnvironSession::NativeX11 {
-        display: d.to_string(),
+    let display = display.map(str::trim).filter(|v| !v.is_empty())?;
+    Some(EnvironDisplay {
+        display: display.to_string(),
         xauthority: xauthority
             .filter(|p| !p.trim().is_empty())
             .map(PathBuf::from),
         home: home.filter(|h| !h.trim().is_empty()).map(PathBuf::from),
-    }
+    })
 }
 
 /// Parse NUL-separated `KEY=VALUE` entries from a `/proc/<pid>/environ` buffer
-/// into an [`X11Target`] when the process belongs to a native X11 session.
+/// into an [`X11Target`].
 #[cfg(test)]
 pub(super) fn parse_environ_x11_target(environ: &[u8]) -> Option<X11Target> {
-    match classify_environ(environ) {
-        EnvironSession::NativeX11 {
-            display,
-            xauthority,
-            home,
-        } => {
-            let xauth = xauthority.or_else(|| {
-                home.map(|h| h.join(".Xauthority"))
-                    .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
-            });
-            Some(X11Target {
-                display,
-                xauthority: xauth,
-                uid: None,
-            })
-        }
-        EnvironSession::XWayland(_) | EnvironSession::None => None,
-    }
+    let parsed = parse_environ_display(environ)?;
+    let xauth = parsed.xauthority.or_else(|| {
+        parsed
+            .home
+            .map(|h| h.join(".Xauthority"))
+            .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+    });
+    Some(X11Target {
+        display: parsed.display,
+        xauthority: xauth,
+        uid: None,
+    })
 }
 
-/// Scan `/proc` for active native X11 user sessions.
+/// Scan `/proc` for active X11 display targets owned by user accounts.
+///
+/// XWayland displays are filtered at connection time by inspecting the actual X
+/// server peer process rather than trusting client-controlled `WAYLAND_DISPLAY`
+/// or `XDG_SESSION_TYPE` environment variables.
 pub(super) fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X11Target> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
     let mut by_uid_display: HashMap<(u32, String), (Option<PathBuf>, Vec<PathBuf>)> =
         HashMap::new();
-    let mut wayland_displays: HashSet<(u32, String)> = HashSet::new();
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -519,39 +552,26 @@ pub(super) fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X
         let Ok(environ) = fs::read(path.join("environ")) else {
             continue;
         };
-        // Track any DISPLAY that also appears alongside WAYLAND_DISPLAY for
-        // the same UID so an XWayland display is never misclassified as native
-        // X11, while preventing one user from suppressing another user's display.
-        match classify_environ(&environ) {
-            EnvironSession::XWayland(wl_disp) => {
-                wayland_displays.insert((uid, wl_disp));
+        let Some(parsed) = parse_environ_display(&environ) else {
+            continue;
+        };
+        let (slot, fallback_homes) = by_uid_display
+            .entry((uid, parsed.display))
+            .or_insert_with(|| (None, Vec::new()));
+        if slot.is_none() {
+            if let Some(xauth) = parsed.xauthority {
+                *slot = Some(xauth);
+                fallback_homes.clear();
+            } else if let Some(h) = parsed.home
+                && !fallback_homes.contains(&h)
+            {
+                fallback_homes.push(h);
             }
-            EnvironSession::NativeX11 {
-                display,
-                xauthority,
-                home,
-            } => {
-                let (slot, fallback_homes) = by_uid_display
-                    .entry((uid, display))
-                    .or_insert_with(|| (None, Vec::new()));
-                if slot.is_none() {
-                    if let Some(xauth) = xauthority {
-                        *slot = Some(xauth);
-                        fallback_homes.clear();
-                    } else if let Some(h) = home
-                        && !fallback_homes.contains(&h)
-                    {
-                        fallback_homes.push(h);
-                    }
-                }
-            }
-            EnvironSession::None => {}
         }
     }
 
     by_uid_display
         .into_iter()
-        .filter(|(key, _)| !wayland_displays.contains(key))
         .map(|((uid, display), (explicit_xauth, fallback_homes))| {
             let xauthority = explicit_xauth.or_else(|| {
                 fallback_homes.into_iter().find_map(|home| {
@@ -568,14 +588,6 @@ pub(super) fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-fn xwayland_display(environ: &[u8]) -> Option<String> {
-    match classify_environ(environ) {
-        EnvironSession::XWayland(d) => Some(d),
-        EnvironSession::NativeX11 { .. } | EnvironSession::None => None,
-    }
 }
 
 /// Convert a local X11 `DISPLAY` string (e.g. `:0`, `:1.0`, `unix:0`) to its
@@ -695,7 +707,7 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn socket_peer_uid(stream: &UnixStream) -> io::Result<u32> {
+fn socket_peer_cred(stream: &UnixStream) -> io::Result<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -714,7 +726,34 @@ fn socket_peer_uid(stream: &UnixStream) -> io::Result<u32> {
     if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.uid)
+    Ok(cred)
+}
+
+fn is_xwayland_exe(exe_uid: u32, exe_path: &Path) -> bool {
+    if exe_uid != 0 {
+        return false;
+    }
+    exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| name.strip_suffix(" (deleted)").unwrap_or(name))
+        == Some("Xwayland")
+}
+
+/// Inspect `/proc/<pid>/exe` for the listening X11 server peer process.
+///
+/// Returns `Some(true)` if the server executable is root-owned `Xwayland`,
+/// `Some(false)` if the executable was inspected and is not root-owned
+/// `Xwayland` (e.g. root or rootless `Xorg`), or `None` if `/proc/<pid>/exe`
+/// could not be read so the caller should fall back to `QueryExtension("XWAYLAND")`.
+fn is_xwayland_server_pid(proc_root: &Path, pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    let exe_path = proc_root.join(pid.to_string()).join("exe");
+    let exe_meta = fs::metadata(&exe_path).ok()?;
+    let exe_link = fs::read_link(&exe_path).ok()?;
+    Some(is_xwayland_exe(exe_meta.uid(), &exe_link))
 }
 
 /// EWMH atoms interned once when establishing an [`X11Connection`].
@@ -752,16 +791,35 @@ impl X11Connection {
         expected_uid: Option<u32>,
         timeout: Duration,
     ) -> io::Result<Self> {
+        Self::connect_with_timeout_in(socket_path, auth, expected_uid, timeout, Path::new("/proc"))
+    }
+
+    fn connect_with_timeout_in(
+        socket_path: &Path,
+        auth: Option<&X11Auth>,
+        expected_uid: Option<u32>,
+        timeout: Duration,
+        proc_root: &Path,
+    ) -> io::Result<Self> {
         let mut stream = UnixStream::connect(socket_path)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
-        let peer_uid = socket_peer_uid(&stream)?;
+        let cred = socket_peer_cred(&stream)?;
         let allowed_uid = expected_uid.unwrap_or_else(current_euid);
-        if peer_uid != 0 && peer_uid != allowed_uid {
+        if cred.uid != 0 && cred.uid != allowed_uid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "X11 socket peer UID mismatch",
+            ));
+        }
+
+        let peer_pid = u32::try_from(cred.pid).ok().filter(|&p| p > 0);
+        let xwayland_from_peer = peer_pid.and_then(|pid| is_xwayland_server_pid(proc_root, pid));
+        if xwayland_from_peer == Some(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "XWayland display skipped",
             ));
         }
 
@@ -838,6 +896,12 @@ impl X11Connection {
             atoms: EwmhAtoms::default(),
             xres_opcode: None,
         };
+        if xwayland_from_peer.is_none() && conn.has_extension(XWAYLAND_EXTENSION_NAME)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "XWayland display skipped",
+            ));
+        }
         conn.atoms = EwmhAtoms {
             net_active_window: conn.intern_atom("_NET_ACTIVE_WINDOW", true)?,
             net_client_list: conn.intern_atom("_NET_CLIENT_LIST", true)?,
@@ -849,7 +913,7 @@ impl X11Connection {
         Ok(conn)
     }
 
-    fn query_extension(&mut self, name: &str) -> io::Result<Option<u8>> {
+    fn query_extension_raw(&mut self, name: &str) -> io::Result<(bool, u8)> {
         let bytes = name.as_bytes();
         let total_len = 8 + pad4(bytes.len());
         let words = (total_len / 4) as u16;
@@ -864,8 +928,15 @@ impl X11Connection {
         self.stream.write_all(&req)?;
 
         let reply = self.read_reply()?;
-        let present = reply[8] != 0;
-        let major_opcode = reply[9];
+        Ok((reply[8] != 0, reply[9]))
+    }
+
+    fn has_extension(&mut self, name: &str) -> io::Result<bool> {
+        Ok(self.query_extension_raw(name)?.0)
+    }
+
+    fn query_extension(&mut self, name: &str) -> io::Result<Option<u8>> {
+        let (present, major_opcode) = self.query_extension_raw(name)?;
         Ok((present && major_opcode != 0).then_some(major_opcode))
     }
 

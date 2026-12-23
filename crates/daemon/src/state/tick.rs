@@ -8,9 +8,9 @@ use deepwork_core::model::{
 use deepwork_core::protocol::FREEZE_SESSION_BLOCK_ID;
 use deepwork_core::{format_duration, format_time};
 
-use crate::platform::{
-    AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, UserActivity, WindowClose,
-};
+#[cfg(test)]
+use crate::platform::BlockedWebsiteCounts;
+use crate::platform::{AttributedBlockedWebsiteCounts, UserActivity, WindowClose};
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
@@ -56,14 +56,14 @@ impl Daemon {
 
     /// Advance bookkeeping. `wall_dt`/`mono_dt` are the seconds elapsed since
     /// the last tick according to the wall clock and the monotonic clock.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn tick(&mut self, now: f64, wall_dt: f64, mono_dt: f64) -> Arc<Plan> {
         self.tick_with_activity(now, wall_dt, mono_dt, true)
     }
 
     /// Advance bookkeeping with explicit OS user-activity state (`false` when
     /// idle past the configured timeout or screen-locked).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn tick_with_activity(
         &mut self,
         now: f64,
@@ -285,7 +285,7 @@ impl Daemon {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn record_website_blocks(&mut self, now: f64, blocks: BlockedWebsiteCounts) {
         if blocks.is_empty() {
             return;
@@ -361,7 +361,7 @@ impl Daemon {
     ///
     /// Uses a bounded monotonic delta (`0..=5s`) so system sleep or clock jumps
     /// cannot drain a user's daily quota in a single tick.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn record_metered_usage(&mut self, now: f64, mono_dt: f64, active_blocks: HashSet<String>) {
         self.record_metered_usage_with_activity(now, mono_dt, active_blocks, true);
     }
