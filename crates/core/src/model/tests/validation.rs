@@ -217,7 +217,7 @@ fn allow_only_apps() {
             app_mode: AppMode::Allow,
             ..Default::default()
         }
-        .blocks_nothing()
+        .blocks_nothing_with(&[])
     );
 
     // Allowing fewer apps is stricter, allowing more is not.

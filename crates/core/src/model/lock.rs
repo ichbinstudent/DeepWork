@@ -139,14 +139,6 @@ impl UnlockScope {
         }
     }
 
-    /// How long an unlock for this scope lasts (in whole minutes).
-    pub const fn grace_minutes(self) -> u32 {
-        match self {
-            UnlockScope::Session => 5,
-            UnlockScope::Settings => 15,
-        }
-    }
-
     /// Plain-language grace duration (e.g. `"5 minutes"` or `"15 minutes"`).
     pub const fn grace_label(self) -> &'static str {
         match self {
