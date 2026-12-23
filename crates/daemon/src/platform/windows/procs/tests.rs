@@ -188,8 +188,11 @@ fn read_helper_stdout_times_out_and_terminates_stalled_child() {
 #[test]
 fn read_helper_stdout_reads_normal_output_until_eof() {
     let (read_pipe, write_pipe) = create_overlapped_stdout_pipe().unwrap();
+    // Pass separate quote-free arguments so Rust's Windows command-line
+    // escaping does not inject backslashes that `cmd.exe`'s `echo` prints
+    // verbatim.
     let mut child = Command::new("cmd")
-        .args(["/C", r#"echo {"locked":false}"#])
+        .args(["/C", "echo", "deepwork-helper-ok"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(write_pipe))
         .stderr(Stdio::null())
@@ -200,8 +203,9 @@ fn read_helper_stdout_reads_normal_output_until_eof() {
     let raw =
         read_helper_stdout_with_timeout(read_pipe, &helper_handle, 1 << 16, Duration::from_secs(5));
     let out = String::from_utf8_lossy(&raw);
-    assert!(
-        out.contains(r#"{"locked":false}"#),
+    assert_eq!(
+        out.trim(),
+        "deepwork-helper-ok",
         "unexpected stdout: {out:?}"
     );
     let status = child.wait().unwrap();
