@@ -1072,3 +1072,59 @@ fn status_reports_firefox_exceptions_suppressed_lifecycle() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
+    let root = std::env::temp_dir().join(format!("dw-browser-ff-backup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let p = Policies::new(
+        Layout {
+            chromium: &[],
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir.clone(),
+        true,
+    );
+
+    let ff_file = root.join("etc/firefox/policies/policies.json");
+    let backup_file = state_dir.join("firefox-policies.orig.json");
+
+    // First apply creates the backup ("null") and caches its stamp.
+    p.apply(&["blocked.example".to_string()], None, &[])
+        .unwrap();
+    assert!(backup_file.exists());
+
+    // Rewrite the backup file on disk with a pre-existing WebsiteFilter.Block entry
+    // so its FileStamp (size / mtime / inode) changes under the cache.
+    let updated_backup = r#"{"policies":{"WebsiteFilter":{"Block":["*://corp.example/*"]}}}"#;
+    crate::write_atomic(&backup_file, updated_backup.as_bytes(), 0o600).unwrap();
+
+    // Next apply with the same domains must detect the changed backup stamp,
+    // reload the backup from disk, and merge its original Block entry.
+    p.apply(&["blocked.example".to_string()], None, &[])
+        .unwrap();
+    let active: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
+    let block = active
+        .pointer("/policies/WebsiteFilter/Block")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(block.contains(&json!("*://corp.example/*")));
+    assert!(block.contains(&json!("*://blocked.example/*")));
+
+    // Mutate the backup again before restoring to idle; restore_firefox must
+    // reload the updated backup text from disk rather than using stale cache.
+    let restored_backup = r#"{"policies":{"WebsiteFilter":{"Block":["*://restored.example/*"]}}}"#;
+    crate::write_atomic(&backup_file, restored_backup.as_bytes(), 0o600).unwrap();
+
+    p.apply(&[], None, &[]).unwrap();
+    assert_eq!(fs::read_to_string(&ff_file).unwrap(), restored_backup);
+    assert!(!backup_file.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

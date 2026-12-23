@@ -1,13 +1,15 @@
 use adw::prelude::*;
-use deepwork_core::model::{BlockConfig, LockKind, MAX_WEBSITES, PomodoroOverride};
+use deepwork_core::lists::{LISTS, RemoteListFetch};
+use deepwork_core::model::{BlockConfig, CustomList, LockKind, MAX_WEBSITES, PomodoroOverride};
 use deepwork_core::protocol::{BlockStatus, UnlockScope};
 
 use super::apps::format_apps_loaded_announcement;
 use super::confirm::DialogPhase;
 use super::lists::{
-    TruncatedDomains, build_website_editor, count_referencing_blocks,
-    delete_custom_list_confirmation, format_refresh_toast, format_save_custom_list_toast,
-    truncate_fetched_domains,
+    CustomListFormField, FetchedPreview, TruncatedDomains, build_website_editor,
+    count_referencing_blocks, delete_custom_list_confirmation, format_fetch_preview_summary,
+    format_refresh_toast, format_save_custom_list_toast, prepare_fetched_preview,
+    toggle_selected_list, truncate_fetched_domains, validate_custom_list_form,
 };
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
@@ -683,4 +685,157 @@ fn evaluate_challenge_input_handles_paste_prefix_mismatch_and_completion() {
             ready_to_submit: false,
         }
     );
+}
+
+#[test]
+fn validate_custom_list_form_checks_name_url_and_website_limit() {
+    // Empty or whitespace-only name fails on Name field.
+    let err = validate_custom_list_form(None, "   ", "", "example.com", None).unwrap_err();
+    assert_eq!(err.field, CustomListFormField::Name);
+    assert_eq!(err.message, "Enter a name for the custom list");
+
+    // Non-HTTPS or otherwise invalid URL fails on Url field.
+    let err = validate_custom_list_form(
+        None,
+        "News",
+        "http://example.com/list.txt",
+        "example.com",
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.field, CustomListFormField::Url);
+    assert!(err.message.contains("https://"));
+
+    // Valid edit trims name and URL, parses domains with skipped lines, and preserves metadata.
+    let validated = validate_custom_list_form(
+        Some("custom-1"),
+        "  Ads & Trackers  ",
+        "  https://example.com/hosts.txt  ",
+        "# comment\n0.0.0.0 ads.example.com\nnot a domain!!!\ntracker.example.org\n",
+        Some(1_800_000_000.0),
+    )
+    .unwrap();
+    assert_eq!(validated.list.id, "custom-1");
+    assert_eq!(validated.list.name, "Ads & Trackers");
+    assert_eq!(
+        validated.list.source_url.as_deref(),
+        Some("https://example.com/hosts.txt")
+    );
+    assert_eq!(validated.list.last_refreshed, Some(1_800_000_000.0));
+    assert_eq!(
+        validated.list.websites,
+        vec![
+            "ads.example.com".to_string(),
+            "tracker.example.org".to_string(),
+        ]
+    );
+    assert_eq!(validated.skipped, 1);
+
+    // Blank URL yields source_url: None and empty id for a new list.
+    let created = validate_custom_list_form(None, "Manual", "   ", "example.com", None).unwrap();
+    assert_eq!(created.list.id, "");
+    assert_eq!(created.list.source_url, None);
+    assert_eq!(created.list.websites, vec!["example.com".to_string()]);
+    assert_eq!(created.skipped, 0);
+
+    // Exceeding MAX_WEBSITES fails on Websites field.
+    let too_many: String = (0..=MAX_WEBSITES)
+        .map(|i| format!("site{i}.example.com"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let err = validate_custom_list_form(None, "Huge", "", &too_many, None).unwrap_err();
+    assert_eq!(err.field, CustomListFormField::Websites);
+    assert_eq!(
+        err.message,
+        format!(
+            "A custom list can hold at most {MAX_WEBSITES} websites (currently {})",
+            MAX_WEBSITES + 1
+        )
+    );
+}
+
+#[test]
+fn prepare_fetched_preview_truncates_and_formats_summary() {
+    assert_eq!(
+        format_fetch_preview_summary(1, 128, 0, 0),
+        "Fetched 1 website (128 bytes)"
+    );
+    assert_eq!(
+        format_fetch_preview_summary(12, 2048, 0, 3),
+        "Fetched 12 websites (2048 bytes), 3 lines skipped"
+    );
+
+    let FetchedPreview { domains, summary } = prepare_fetched_preview(RemoteListFetch {
+        domains: (0..MAX_WEBSITES + 4)
+            .map(|i| format!("s{i}.example"))
+            .collect(),
+        skipped: 2,
+        bytes_read: 65_536,
+    });
+    assert_eq!(domains.len(), MAX_WEBSITES);
+    assert_eq!(domains[0], "s0.example");
+    assert_eq!(
+        domains[MAX_WEBSITES - 1],
+        format!("s{}.example", MAX_WEBSITES - 1)
+    );
+    assert_eq!(
+        summary,
+        format!(
+            "Fetched {MAX_WEBSITES} websites (65536 bytes), 4 over limit of {MAX_WEBSITES}, 2 lines skipped"
+        )
+    );
+}
+
+#[test]
+fn toggle_selected_list_preserves_canonical_order_across_builtins_and_customs() {
+    let builtin_first = LISTS[0].id;
+    let builtin_second = LISTS[1].id;
+    let custom_lists = vec![
+        CustomList {
+            id: "custom-a".into(),
+            name: "Alpha".into(),
+            websites: vec!["a.example".into()],
+            source_url: None,
+            last_refreshed: None,
+        },
+        CustomList {
+            id: "custom-b".into(),
+            name: "Beta".into(),
+            websites: vec!["b.example".into()],
+            source_url: None,
+            last_refreshed: None,
+        },
+    ];
+
+    // Adding out of order produces canonical order: built-ins in LISTS order, then custom lists.
+    let selected = toggle_selected_list(&[], "custom-b", true, &custom_lists);
+    assert_eq!(selected, vec!["custom-b"]);
+
+    let selected = toggle_selected_list(&selected, builtin_second, true, &custom_lists);
+    assert_eq!(selected, vec![builtin_second, "custom-b"]);
+
+    let selected = toggle_selected_list(&selected, "custom-a", true, &custom_lists);
+    assert_eq!(selected, vec![builtin_second, "custom-a", "custom-b"]);
+
+    let selected = toggle_selected_list(&selected, builtin_first, true, &custom_lists);
+    assert_eq!(
+        selected,
+        vec![builtin_first, builtin_second, "custom-a", "custom-b"]
+    );
+
+    // Toggling an already-selected list on again does not duplicate it.
+    let selected = toggle_selected_list(&selected, "custom-a", true, &custom_lists);
+    assert_eq!(
+        selected,
+        vec![builtin_first, builtin_second, "custom-a", "custom-b"]
+    );
+
+    // Toggling off removes only the targeted list and keeps remaining order.
+    let selected = toggle_selected_list(&selected, builtin_first, false, &custom_lists);
+    assert_eq!(selected, vec![builtin_second, "custom-a", "custom-b"]);
+
+    // Stale/deleted IDs are pruned during canonical ordering.
+    let with_stale = vec!["deleted-custom".to_string(), builtin_second.to_string()];
+    let cleaned = toggle_selected_list(&with_stale, "custom-a", true, &custom_lists);
+    assert_eq!(cleaned, vec![builtin_second, "custom-a"]);
 }

@@ -96,6 +96,20 @@ impl GridMetrics {
         (total_w - self.left).max(1.0) / SLOTS_PER_DAY as f64
     }
 
+    pub(crate) fn row_y(&self, row: usize) -> f64 {
+        self.top + row as f64 * (self.row_h + self.gap)
+    }
+
+    /// Bounding rectangle `(x, y, width, height)` for the `(row, col)` half-hour cell,
+    /// including the 1px hour-boundary offset on even columns and narrow width clamping.
+    pub(crate) fn cell_rect(&self, total_w: f64, row: usize, col: usize) -> (f64, f64, f64, f64) {
+        let cw = self.cell_width(total_w);
+        let x = self.left + col as f64 * cw + if col.is_multiple_of(2) { 1.0 } else { 0.0 };
+        let y = self.row_y(row);
+        let w = (cw - 1.5).max(1.0);
+        (x, y, w, self.row_h)
+    }
+
     pub(crate) fn cell_at(&self, total_w: f64, x: f64, y: f64) -> (usize, usize) {
         let cw = self.cell_width(total_w);
         let col = ((x - self.left) / cw)
@@ -185,9 +199,7 @@ pub(crate) fn horizontal_scroll_for_col(
         return 0.0;
     }
     let col = col.min(SLOTS_PER_DAY - 1);
-    let cw = metrics.cell_width(total_w);
-    let fx = metrics.left + col as f64 * cw + if col.is_multiple_of(2) { 1.0 } else { 0.0 };
-    let fw = (cw - 1.5).max(1.0);
+    let (fx, _, fw, _) = metrics.cell_rect(total_w, 0, col);
     // Focus outline rect is expanded by 1px around the cell and stroked with FOCUS_RING_WIDTH.
     let outline_pad = 1.0 + FOCUS_RING_WIDTH / 2.0;
     let target_left = if col == 0 {
@@ -538,6 +550,427 @@ fn announce_slot(
     crate::announce::announce_widget(widget, &msg, gtk::AccessibleAnnouncementPriority::Medium);
 }
 
+struct DrawContext<'a> {
+    area: &'a gtk::DrawingArea,
+    cr: &'a gtk::cairo::Context,
+    metrics: GridMetrics,
+    width: f64,
+    height: f64,
+    fg: gdk::RGBA,
+    accent: gdk::RGBA,
+}
+
+fn draw_hour_labels(ctx: &DrawContext<'_>) {
+    let cw = ctx.metrics.cell_width(ctx.width);
+    for h in (0..24).step_by(3) {
+        let x = ctx.metrics.left + (h * 2) as f64 * cw;
+        set_source_alpha(ctx.cr, &ctx.fg, CAIRO_LABEL_ALPHA);
+        text(
+            ctx.area,
+            ctx.cr,
+            &format!("{h:02}"),
+            x,
+            0.0,
+            0.0,
+            HOUR_SCALE,
+            false,
+        );
+    }
+}
+
+fn draw_slot_cell(
+    ctx: &DrawContext<'_>,
+    rect: (f64, f64, f64, f64),
+    on: bool,
+    is_fixed: bool,
+    preview: bool,
+) {
+    let (x, y, cell_w, cell_h) = rect;
+    let cr = ctx.cr;
+    if on {
+        set_source_opaque(cr, &ctx.accent);
+        rounded_rect(cr, x, y, cell_w, cell_h, 3.0);
+        let _ = cr.fill();
+
+        // Diagonal hatching distinguishes locked slots without relying on color alone.
+        if is_fixed {
+            let _ = cr.save();
+            rounded_rect(cr, x, y, cell_w, cell_h, 3.0);
+            cr.clip();
+            set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
+            cr.set_line_width(1.25);
+            let step = 5.0;
+            let mut offset = -cell_h;
+            while offset < cell_w + cell_h {
+                cr.move_to(x + offset, y + cell_h);
+                cr.line_to(x + offset + cell_h, y);
+                offset += step;
+            }
+            let _ = cr.stroke();
+            let _ = cr.restore();
+        }
+
+        if preview && cell_w > 2.0 {
+            set_source_alpha(cr, &ctx.fg, PREVIEW_BORDER_ALPHA);
+            cr.set_dash(&[3.0, 2.0], 0.0);
+            cr.set_line_width(1.5);
+            rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, cell_h - 1.5, 2.5);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        } else if cell_w > 1.5 {
+            set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
+            cr.set_line_width(1.25);
+            rounded_rect(
+                cr,
+                x + 0.5,
+                y + 0.5,
+                (cell_w - 1.0).max(0.5),
+                cell_h - 1.0,
+                2.5,
+            );
+            let _ = cr.stroke();
+        }
+    } else if preview {
+        set_source_alpha(cr, &ctx.fg, ERASE_BORDER_ALPHA);
+        cr.set_dash(&[3.0, 2.0], 0.0);
+        cr.set_line_width(1.5);
+        rounded_rect(
+            cr,
+            x + 0.75,
+            y + 0.75,
+            (cell_w - 1.5).max(1.0),
+            cell_h - 1.5,
+            2.5,
+        );
+        let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
+    } else {
+        set_source_alpha(cr, &ctx.fg, CELL_BORDER_ALPHA);
+        cr.set_line_width(1.0);
+        rounded_rect(
+            cr,
+            x + 0.5,
+            y + 0.5,
+            (cell_w - 1.0).max(1.0),
+            cell_h - 1.0,
+            3.0,
+        );
+        let _ = cr.stroke();
+    }
+}
+
+fn draw_day_rows(
+    ctx: &DrawContext<'_>,
+    slots: &Slots,
+    fixed: &Slots,
+    drag: Option<Drag>,
+    today: usize,
+) {
+    let m = ctx.metrics;
+    for (d, name) in DAY_NAMES.iter().enumerate() {
+        let y = m.row_y(d);
+        set_source_alpha(
+            ctx.cr,
+            &ctx.fg,
+            if d == today {
+                CAIRO_LABEL_HIGHLIGHT_ALPHA
+            } else {
+                CAIRO_LABEL_ALPHA
+            },
+        );
+        text(
+            ctx.area,
+            ctx.cr,
+            name,
+            0.0,
+            y + (m.row_h - m.day_h) / 2.0,
+            0.0,
+            DAY_SCALE,
+            d == today,
+        );
+        for c in 0..SLOTS_PER_DAY {
+            let idx = slot_index(d, c);
+            let is_fixed = fixed[idx];
+            let mut on = slots[idx];
+            let mut preview = false;
+            if let Some(dr) = drag.filter(|dr| in_rect(dr, d, c)) {
+                let target = dr.paint || is_fixed;
+                preview = on != target;
+                on = target;
+            }
+            let rect = m.cell_rect(ctx.width, d, c);
+            draw_slot_cell(ctx, rect, on, is_fixed, preview);
+        }
+    }
+}
+
+fn draw_now_marker(ctx: &DrawContext<'_>, now_mow: f64, today: usize) {
+    let m = ctx.metrics;
+    let cw = m.cell_width(ctx.width);
+    let y = m.row_y(today);
+    let x = m.left + (now_mow % 1440.0) / SLOT_MIN as f64 * cw;
+    let ((hr, hg, hb), (cr_r, cr_g, cr_b)) = now_marker_colors(is_dark());
+    let cr = ctx.cr;
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+    cr.set_source_rgb(hr, hg, hb);
+    cr.set_line_width(5.0);
+    cr.move_to(x, y - 2.0);
+    cr.line_to(x, y + m.row_h + 2.0);
+    let _ = cr.stroke();
+    cr.set_source_rgb(cr_r, cr_g, cr_b);
+    cr.set_line_width(2.0);
+    cr.move_to(x, y - 2.0);
+    cr.line_to(x, y + m.row_h + 2.0);
+    let _ = cr.stroke();
+}
+
+fn draw_cell_outlines(
+    ctx: &DrawContext<'_>,
+    cursor: GridCell,
+    drag: Option<Drag>,
+    hover_cell: Option<GridCell>,
+) {
+    // High-contrast 2px focus outline around the keyboard cursor cell.
+    if ctx.area.has_focus() {
+        let (fx, fy, fw, fh) = ctx.metrics.cell_rect(ctx.width, cursor.0, cursor.1);
+        a11y::draw_focus_rect(ctx.cr, &ctx.fg, fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, 4.0);
+    }
+
+    // Subtle outline around the hovered cell when not dragging.
+    if drag.is_none()
+        && let Some((hr, hc)) = hover_cell
+    {
+        let (hx, hy, hw, hh) = ctx.metrics.cell_rect(ctx.width, hr, hc);
+        ctx.cr.set_line_width(1.5);
+        set_source_alpha(ctx.cr, &ctx.fg, PREVIEW_BORDER_ALPHA);
+        rounded_rect(ctx.cr, hx, hy, hw, hh, 3.0);
+        let _ = ctx.cr.stroke();
+    }
+}
+
+fn draw_callout_pill(
+    ctx: &DrawContext<'_>,
+    callout: &RefCell<CalloutState<ScheduleCalloutTarget>>,
+    drag: Option<Drag>,
+    hover_cell: Option<GridCell>,
+    cursor: GridCell,
+) {
+    // Live hover, drag, or keyboard-focus time readout pill, clamped strictly inside widget bounds.
+    let readout = resolve_schedule_callout(
+        drag.map(|d| (d.start, d.current, d.paint)),
+        hover_cell,
+        ctx.area.has_focus(),
+        cursor,
+    );
+    if let Some((target, label, (ar, ac))) = readout
+        && callout.borrow().should_show(target)
+    {
+        let m = ctx.metrics;
+        let cw = m.cell_width(ctx.width);
+        let (tw, th) = measure_text(ctx.area, &label, CALLOUT_SCALE, true);
+        let box_w = tw + 2.0 * CALLOUT_PAD_X;
+        let box_h = th + 2.0 * CALLOUT_PAD_Y;
+        let anchor_x = m.left + (ac as f64 + 0.5) * cw;
+        let (cell_x, cell_y, cell_w, cell_h) = m.cell_rect(ctx.width, ar, ac);
+        let preferred_y = cell_y - box_h - 6.0;
+        let fallback_y = cell_y + cell_h + 6.0;
+        let max_y = ctx.height.max(m.content_height() as f64);
+        let (cx, cy) = clamp_callout_rect(
+            anchor_x,
+            preferred_y,
+            fallback_y,
+            box_w,
+            box_h,
+            m.left,
+            (ctx.width - 2.0).max(m.left),
+            2.0,
+            (max_y - 2.0).max(2.0),
+        );
+        let trigger = CalloutRect::new(cell_x, cell_y, cell_w, cell_h);
+        callout
+            .borrow_mut()
+            .set_visible(target, CalloutRect::new(cx, cy, box_w, box_h), trigger);
+        draw_callout(
+            ctx.area,
+            ctx.cr,
+            &ctx.fg,
+            &label,
+            cx,
+            cy,
+            box_w,
+            box_h,
+            CALLOUT_PAD_X,
+            CALLOUT_PAD_Y,
+            CALLOUT_SCALE,
+        );
+    } else {
+        callout.borrow_mut().clear_visible();
+    }
+}
+
+struct KeyboardContext {
+    ranges: Rc<RefCell<Vec<[u32; 2]>>>,
+    fixed_ranges: Rc<RefCell<Vec<[u32; 2]>>>,
+    slots: Rc<RefCell<Slots>>,
+    fixed: Rc<RefCell<Slots>>,
+    cursor: Rc<Cell<GridCell>>,
+    shift_anchor: Rc<Cell<Option<ShiftAnchor>>>,
+    callout: Rc<RefCell<CalloutState<ScheduleCalloutTarget>>>,
+    widget: gtk::ScrolledWindow,
+    area: gtk::DrawingArea,
+    metrics: Rc<Cell<GridMetrics>>,
+    on_change: Rc<RefCell<Option<ChangeFn>>>,
+}
+
+impl KeyboardContext {
+    fn from_grid(grid: &ScheduleGrid) -> Self {
+        Self {
+            ranges: grid.ranges.clone(),
+            fixed_ranges: grid.fixed_ranges.clone(),
+            slots: grid.slots.clone(),
+            fixed: grid.fixed.clone(),
+            cursor: grid.cursor.clone(),
+            shift_anchor: grid.shift_anchor.clone(),
+            callout: grid.callout.clone(),
+            widget: grid.widget.clone(),
+            area: grid.area.clone(),
+            metrics: grid.metrics.clone(),
+            on_change: grid.on_change.clone(),
+        }
+    }
+
+    fn announce(&self, pos: GridCell, suffix: Option<&str>) {
+        announce_slot(
+            &self.area,
+            &self.slots.borrow(),
+            &self.fixed.borrow(),
+            pos,
+            suffix,
+        );
+    }
+
+    fn commit_ranges(&self, next_ranges: Vec<[u32; 2]>, announce_before_cb: Option<GridCell>) {
+        update_accessible_label(&self.area, &next_ranges);
+        if let Some(pos) = announce_before_cb {
+            self.announce(pos, None);
+        }
+        if let Some(f) = self.on_change.borrow().as_ref() {
+            f(next_ranges);
+        }
+    }
+
+    fn commit_cursor(
+        &self,
+        prev: GridCell,
+        next: GridCell,
+        anchor: Option<ShiftAnchor>,
+        changed_ranges: Option<Vec<[u32; 2]>>,
+    ) {
+        self.cursor.set(next);
+        self.shift_anchor.set(anchor);
+        if next != prev {
+            self.callout
+                .borrow_mut()
+                .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
+        }
+        ensure_cursor_visible(&self.widget, &self.area, self.metrics.get(), next.1);
+        self.area.queue_draw();
+        if let Some(next_ranges) = changed_ranges {
+            self.commit_ranges(next_ranges, None);
+        }
+        self.announce(next, None);
+    }
+
+    fn handle_arrow(&self, dr: isize, dc: isize, shift: bool) {
+        let prev = self.cursor.get();
+        if shift {
+            let (next, anchor, changed, next_ranges) = {
+                let mut r = self.ranges.borrow_mut();
+                let (next, anchor, changed) = apply_shift_move_ranges(
+                    &mut r,
+                    &self.fixed_ranges.borrow(),
+                    prev,
+                    self.shift_anchor.get(),
+                    dr,
+                    dc,
+                );
+                (next, anchor, changed, r.clone())
+            };
+            if changed {
+                *self.slots.borrow_mut() = slots_from_ranges(&next_ranges);
+            }
+            self.commit_cursor(prev, next, Some(anchor), changed.then_some(next_ranges));
+        } else {
+            let next = move_cursor(prev, dr, dc);
+            self.commit_cursor(prev, next, None, None);
+        }
+    }
+
+    fn handle_home_end(&self, keyval: gdk::Key) {
+        let prev = self.cursor.get();
+        let col = if keyval == gdk::Key::Home {
+            0
+        } else {
+            SLOTS_PER_DAY - 1
+        };
+        self.commit_cursor(prev, (prev.0, col), None, None);
+    }
+
+    fn toggle_current_slot(&self) {
+        let pos = self.cursor.get();
+        let (changed, next_ranges) = {
+            let mut r = self.ranges.borrow_mut();
+            let changed = toggle_slot_ranges(&mut r, &self.fixed_ranges.borrow(), pos);
+            (changed, r.clone())
+        };
+        if changed {
+            *self.slots.borrow_mut() = slots_from_ranges(&next_ranges);
+        }
+        let active = self.slots.borrow()[slot_index(pos.0, pos.1)];
+        self.shift_anchor
+            .set(Some(ShiftAnchor { pos, paint: active }));
+        self.area.queue_draw();
+        if changed {
+            self.commit_ranges(next_ranges, Some(pos));
+        } else {
+            self.announce(pos, Some("cannot remove"));
+        }
+    }
+
+    fn handle_key_pressed(&self, keyval: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        if is_unmodified_escape(keyval, state) {
+            if self.callout.borrow_mut().dismiss() {
+                self.area.queue_draw();
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let arrow = match keyval {
+            gdk::Key::Up => Some((-1isize, 0isize)),
+            gdk::Key::Down => Some((1, 0)),
+            gdk::Key::Left => Some((0, -1)),
+            gdk::Key::Right => Some((0, 1)),
+            _ => None,
+        };
+        if let Some((dr, dc)) = arrow {
+            self.handle_arrow(dr, dc, shift);
+            return glib::Propagation::Stop;
+        }
+        match keyval {
+            gdk::Key::Home | gdk::Key::End => {
+                self.handle_home_end(keyval);
+                glib::Propagation::Stop
+            }
+            gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
+                self.toggle_current_slot();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    }
+}
+
 impl ScheduleGrid {
     pub fn new() -> Self {
         let initial = GridMetrics::from_label_extents(0.0, 0.0, 0.0, 0.0);
@@ -631,220 +1064,28 @@ impl ScheduleGrid {
         self.area.set_draw_func(move |area, cr, w, h| {
             let m = GridMetrics::measure(area);
             metrics.set(m);
-            let (w, h) = (w as f64, h as f64);
-            let fg = area.color();
-            let acc = accent();
-            let cw = m.cell_width(w);
+            let ctx = DrawContext {
+                area,
+                cr,
+                metrics: m,
+                width: w as f64,
+                height: h as f64,
+                fg: area.color(),
+                accent: accent(),
+            };
             let slots = slots.borrow();
             let fixed = fixed.borrow();
             let drag = drag.get();
             let hover_cell = hover.get();
+            let cursor_pos = cursor.get();
             let now_mow = minute_of_week(deepwork_core::now());
             let today = (now_mow / 1440.0) as usize;
 
-            // hour labels
-            for h in (0..24).step_by(3) {
-                let x = m.left + (h * 2) as f64 * cw;
-                set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
-                text(area, cr, &format!("{h:02}"), x, 0.0, 0.0, HOUR_SCALE, false);
-            }
-            for (d, name) in DAY_NAMES.iter().enumerate() {
-                let y = m.top + d as f64 * (m.row_h + m.gap);
-                set_source_alpha(
-                    cr,
-                    &fg,
-                    if d == today {
-                        CAIRO_LABEL_HIGHLIGHT_ALPHA
-                    } else {
-                        CAIRO_LABEL_ALPHA
-                    },
-                );
-                text(
-                    area,
-                    cr,
-                    name,
-                    0.0,
-                    y + (m.row_h - m.day_h) / 2.0,
-                    0.0,
-                    DAY_SCALE,
-                    d == today,
-                );
-                for c in 0..SLOTS_PER_DAY {
-                    let idx = slot_index(d, c);
-                    let is_fixed = fixed[idx];
-                    let mut on = slots[idx];
-                    let mut preview = false;
-                    if let Some(dr) = drag.filter(|dr| in_rect(dr, d, c)) {
-                        let target = dr.paint || is_fixed;
-                        preview = on != target;
-                        on = target;
-                    }
-                    // extra gap between hours for readability
-                    let x = m.left + c as f64 * cw + if c % 2 == 0 { 1.0 } else { 0.0 };
-                    let cell_w = (cw - 1.5).max(1.0);
-                    if on {
-                        set_source_opaque(cr, &acc);
-                        rounded_rect(cr, x, y, cell_w, m.row_h, 3.0);
-                        let _ = cr.fill();
-
-                        // Diagonal hatching distinguishes locked slots without relying on color alone.
-                        if is_fixed {
-                            let _ = cr.save();
-                            rounded_rect(cr, x, y, cell_w, m.row_h, 3.0);
-                            cr.clip();
-                            set_source_alpha(cr, &fg, FILLED_CELL_STROKE_ALPHA);
-                            cr.set_line_width(1.25);
-                            let step = 5.0;
-                            let mut offset = -m.row_h;
-                            while offset < cell_w + m.row_h {
-                                cr.move_to(x + offset, y + m.row_h);
-                                cr.line_to(x + offset + m.row_h, y);
-                                offset += step;
-                            }
-                            let _ = cr.stroke();
-                            let _ = cr.restore();
-                        }
-
-                        if preview && cell_w > 2.0 {
-                            set_source_alpha(cr, &fg, PREVIEW_BORDER_ALPHA);
-                            cr.set_dash(&[3.0, 2.0], 0.0);
-                            cr.set_line_width(1.5);
-                            rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, m.row_h - 1.5, 2.5);
-                            let _ = cr.stroke();
-                            cr.set_dash(&[], 0.0);
-                        } else if cell_w > 1.5 {
-                            set_source_alpha(cr, &fg, FILLED_CELL_STROKE_ALPHA);
-                            cr.set_line_width(1.25);
-                            rounded_rect(
-                                cr,
-                                x + 0.5,
-                                y + 0.5,
-                                (cell_w - 1.0).max(0.5),
-                                m.row_h - 1.0,
-                                2.5,
-                            );
-                            let _ = cr.stroke();
-                        }
-                    } else if preview {
-                        set_source_alpha(cr, &fg, ERASE_BORDER_ALPHA);
-                        cr.set_dash(&[3.0, 2.0], 0.0);
-                        cr.set_line_width(1.5);
-                        rounded_rect(
-                            cr,
-                            x + 0.75,
-                            y + 0.75,
-                            (cell_w - 1.5).max(1.0),
-                            m.row_h - 1.5,
-                            2.5,
-                        );
-                        let _ = cr.stroke();
-                        cr.set_dash(&[], 0.0);
-                    } else {
-                        set_source_alpha(cr, &fg, CELL_BORDER_ALPHA);
-                        cr.set_line_width(1.0);
-                        rounded_rect(
-                            cr,
-                            x + 0.5,
-                            y + 0.5,
-                            (cell_w - 1.0).max(1.0),
-                            m.row_h - 1.0,
-                            3.0,
-                        );
-                        let _ = cr.stroke();
-                    }
-                }
-            }
-            // halo-cased "now" marker
-            let y = m.top + today as f64 * (m.row_h + m.gap);
-            let x = m.left + (now_mow % 1440.0) / SLOT_MIN as f64 * cw;
-            let ((hr, hg, hb), (cr_r, cr_g, cr_b)) = now_marker_colors(is_dark());
-            cr.set_line_cap(gtk::cairo::LineCap::Round);
-            cr.set_source_rgb(hr, hg, hb);
-            cr.set_line_width(5.0);
-            cr.move_to(x, y - 2.0);
-            cr.line_to(x, y + m.row_h + 2.0);
-            let _ = cr.stroke();
-            cr.set_source_rgb(cr_r, cr_g, cr_b);
-            cr.set_line_width(2.0);
-            cr.move_to(x, y - 2.0);
-            cr.line_to(x, y + m.row_h + 2.0);
-            let _ = cr.stroke();
-
-            // High-contrast 2px focus outline around the keyboard cursor cell.
-            if area.has_focus() {
-                let (fr, fc) = cursor.get();
-                let fx = m.left + fc as f64 * cw + if fc % 2 == 0 { 1.0 } else { 0.0 };
-                let fy = m.top + fr as f64 * (m.row_h + m.gap);
-                let fw = (cw - 1.5).max(1.0);
-                a11y::draw_focus_rect(cr, &fg, fx - 1.0, fy - 1.0, fw + 2.0, m.row_h + 2.0, 4.0);
-            }
-
-            // Subtle outline around the hovered cell when not dragging.
-            if drag.is_none()
-                && let Some((hr, hc)) = hover_cell
-            {
-                let hx = m.left + hc as f64 * cw + if hc % 2 == 0 { 1.0 } else { 0.0 };
-                let hy = m.top + hr as f64 * (m.row_h + m.gap);
-                let hw = (cw - 1.5).max(1.0);
-                cr.set_line_width(1.5);
-                set_source_alpha(cr, &fg, PREVIEW_BORDER_ALPHA);
-                rounded_rect(cr, hx, hy, hw, m.row_h, 3.0);
-                let _ = cr.stroke();
-            }
-
-            // Live hover, drag, or keyboard-focus time readout pill, clamped strictly inside widget bounds.
-            let readout = resolve_schedule_callout(
-                drag.map(|d| (d.start, d.current, d.paint)),
-                hover_cell,
-                area.has_focus(),
-                cursor.get(),
-            );
-            if let Some((target, label, (ar, ac))) = readout
-                && callout.borrow().should_show(target)
-            {
-                let (tw, th) = measure_text(area, &label, CALLOUT_SCALE, true);
-                let box_w = tw + 2.0 * CALLOUT_PAD_X;
-                let box_h = th + 2.0 * CALLOUT_PAD_Y;
-                let anchor_x = m.left + (ac as f64 + 0.5) * cw;
-                let cell_x = m.left + ac as f64 * cw + if ac % 2 == 0 { 1.0 } else { 0.0 };
-                let cell_w = (cw - 1.5).max(1.0);
-                let cell_y = m.top + ar as f64 * (m.row_h + m.gap);
-                let preferred_y = cell_y - box_h - 6.0;
-                let fallback_y = cell_y + m.row_h + 6.0;
-                let max_y = h.max(m.content_height() as f64);
-                let (cx, cy) = clamp_callout_rect(
-                    anchor_x,
-                    preferred_y,
-                    fallback_y,
-                    box_w,
-                    box_h,
-                    m.left,
-                    (w - 2.0).max(m.left),
-                    2.0,
-                    (max_y - 2.0).max(2.0),
-                );
-                let trigger = CalloutRect::new(cell_x, cell_y, cell_w, m.row_h);
-                callout.borrow_mut().set_visible(
-                    target,
-                    CalloutRect::new(cx, cy, box_w, box_h),
-                    trigger,
-                );
-                draw_callout(
-                    area,
-                    cr,
-                    &fg,
-                    &label,
-                    cx,
-                    cy,
-                    box_w,
-                    box_h,
-                    CALLOUT_PAD_X,
-                    CALLOUT_PAD_Y,
-                    CALLOUT_SCALE,
-                );
-            } else {
-                callout.borrow_mut().clear_visible();
-            }
+            draw_hour_labels(&ctx);
+            draw_day_rows(&ctx, &slots, &fixed, drag, today);
+            draw_now_marker(&ctx, now_mow, today);
+            draw_cell_outlines(&ctx, cursor_pos, drag, hover_cell);
+            draw_callout_pill(&ctx, &callout, drag, hover_cell, cursor_pos);
         });
     }
 
@@ -988,150 +1229,9 @@ impl ScheduleGrid {
 
     fn setup_keyboard(&self) {
         let controller = gtk::EventControllerKey::new();
-        let (
-            ranges,
-            fixed_ranges,
-            slots,
-            fixed,
-            cursor,
-            shift_anchor,
-            callout,
-            widget,
-            area,
-            metrics,
-            cb,
-        ) = (
-            self.ranges.clone(),
-            self.fixed_ranges.clone(),
-            self.slots.clone(),
-            self.fixed.clone(),
-            self.cursor.clone(),
-            self.shift_anchor.clone(),
-            self.callout.clone(),
-            self.widget.clone(),
-            self.area.clone(),
-            self.metrics.clone(),
-            self.on_change.clone(),
-        );
-        controller.connect_key_pressed(move |_, keyval, _, state| {
-            if is_unmodified_escape(keyval, state) {
-                if callout.borrow_mut().dismiss() {
-                    area.queue_draw();
-                    return glib::Propagation::Stop;
-                }
-                return glib::Propagation::Proceed;
-            }
-            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-            let arrow = match keyval {
-                gdk::Key::Up => Some((-1isize, 0isize)),
-                gdk::Key::Down => Some((1, 0)),
-                gdk::Key::Left => Some((0, -1)),
-                gdk::Key::Right => Some((0, 1)),
-                _ => None,
-            };
-            if let Some((dr, dc)) = arrow {
-                let prev = cursor.get();
-                if shift {
-                    let (next, anchor, changed, next_ranges) = {
-                        let mut r = ranges.borrow_mut();
-                        let (next, anchor, changed) = apply_shift_move_ranges(
-                            &mut r,
-                            &fixed_ranges.borrow(),
-                            prev,
-                            shift_anchor.get(),
-                            dr,
-                            dc,
-                        );
-                        (next, anchor, changed, r.clone())
-                    };
-                    if changed {
-                        *slots.borrow_mut() = slots_from_ranges(&next_ranges);
-                    }
-                    cursor.set(next);
-                    shift_anchor.set(Some(anchor));
-                    if next != prev {
-                        callout
-                            .borrow_mut()
-                            .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
-                    }
-                    ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
-                    area.queue_draw();
-                    if changed {
-                        update_accessible_label(&area, &next_ranges);
-                        if let Some(f) = cb.borrow().as_ref() {
-                            f(next_ranges);
-                        }
-                    }
-                    announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
-                } else {
-                    let next = move_cursor(prev, dr, dc);
-                    cursor.set(next);
-                    shift_anchor.set(None);
-                    if next != prev {
-                        callout
-                            .borrow_mut()
-                            .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
-                    }
-                    ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
-                    area.queue_draw();
-                    announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
-                }
-                return glib::Propagation::Stop;
-            }
-            match keyval {
-                gdk::Key::Home | gdk::Key::End => {
-                    let prev = cursor.get();
-                    let col = if keyval == gdk::Key::Home {
-                        0
-                    } else {
-                        SLOTS_PER_DAY - 1
-                    };
-                    let next = (prev.0, col);
-                    cursor.set(next);
-                    shift_anchor.set(None);
-                    if next != prev {
-                        callout
-                            .borrow_mut()
-                            .on_target_changed(Some(ScheduleCalloutTarget::Focus(next)));
-                    }
-                    ensure_cursor_visible(&widget, &area, metrics.get(), next.1);
-                    area.queue_draw();
-                    announce_slot(&area, &slots.borrow(), &fixed.borrow(), next, None);
-                    glib::Propagation::Stop
-                }
-                gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
-                    let pos = cursor.get();
-                    let (changed, next_ranges) = {
-                        let mut r = ranges.borrow_mut();
-                        let changed = toggle_slot_ranges(&mut r, &fixed_ranges.borrow(), pos);
-                        (changed, r.clone())
-                    };
-                    if changed {
-                        *slots.borrow_mut() = slots_from_ranges(&next_ranges);
-                    }
-                    let active = slots.borrow()[slot_index(pos.0, pos.1)];
-                    shift_anchor.set(Some(ShiftAnchor { pos, paint: active }));
-                    area.queue_draw();
-                    if changed {
-                        update_accessible_label(&area, &next_ranges);
-                        announce_slot(&area, &slots.borrow(), &fixed.borrow(), pos, None);
-                        if let Some(f) = cb.borrow().as_ref() {
-                            f(next_ranges);
-                        }
-                    } else {
-                        announce_slot(
-                            &area,
-                            &slots.borrow(),
-                            &fixed.borrow(),
-                            pos,
-                            Some("cannot remove"),
-                        );
-                    }
-                    glib::Propagation::Stop
-                }
-                _ => glib::Propagation::Proceed,
-            }
-        });
+        let kb = KeyboardContext::from_grid(self);
+        controller
+            .connect_key_pressed(move |_, keyval, _, state| kb.handle_key_pressed(keyval, state));
         self.area.add_controller(controller);
     }
 

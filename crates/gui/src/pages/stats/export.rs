@@ -155,13 +155,13 @@ pub(crate) fn format_sessions_json(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExportDataKind {
+pub(super) enum ExportDataKind {
     DailyStats,
     SessionHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExportFormat {
+pub(super) enum ExportFormat {
     Csv,
     Json,
 }
@@ -170,6 +170,71 @@ enum ExportFormat {
 enum ExportScope {
     CurrentFilter,
     AllHistory,
+}
+
+#[derive(Debug, Clone)]
+struct ExportRequest {
+    data: ExportDataKind,
+    format: ExportFormat,
+    scope: ExportScope,
+    filter: ExportFilterContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExportDialogMetadata {
+    pub filter_name: &'static str,
+    pub mime_type: &'static str,
+    pub pattern: &'static str,
+    pub default_name: String,
+}
+
+pub(super) fn export_dialog_metadata(
+    data: ExportDataKind,
+    format: ExportFormat,
+    today: &str,
+) -> ExportDialogMetadata {
+    let (filter_name, mime_type, pattern, ext) = match format {
+        ExportFormat::Csv => ("CSV files", "text/csv", "*.csv", "csv"),
+        ExportFormat::Json => ("JSON files", "application/json", "*.json", "json"),
+    };
+    let prefix = match data {
+        ExportDataKind::DailyStats => "deepwork-stats",
+        ExportDataKind::SessionHistory => "deepwork-sessions",
+    };
+    ExportDialogMetadata {
+        filter_name,
+        mime_type,
+        pattern,
+        default_name: format!("{prefix}-{today}.{ext}"),
+    }
+}
+
+fn build_file_dialog(
+    data: ExportDataKind,
+    format: ExportFormat,
+    today: &str,
+) -> (gtk::FileDialog, String) {
+    let meta = export_dialog_metadata(data, format, today);
+    let primary_filter = gtk::FileFilter::new();
+    primary_filter.set_name(Some(meta.filter_name));
+    primary_filter.add_mime_type(meta.mime_type);
+    primary_filter.add_pattern(meta.pattern);
+
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&primary_filter);
+    filters.append(&all);
+
+    let dialog = gtk::FileDialog::builder()
+        .title("Export Statistics")
+        .initial_name(&meta.default_name)
+        .modal(true)
+        .filters(&filters)
+        .build();
+    (dialog, meta.default_name)
 }
 
 /// Present the Export Statistics dialog letting the user choose data type,
@@ -218,75 +283,33 @@ pub(super) fn show_export_dialog(ctx: &Rc<Ctx>, filter: ExportFilterContext) {
         if response != "export" {
             return;
         }
-        let data = if data_row.selected() == 0 {
-            ExportDataKind::DailyStats
-        } else {
-            ExportDataKind::SessionHistory
+        let req = ExportRequest {
+            data: if data_row.selected() == 0 {
+                ExportDataKind::DailyStats
+            } else {
+                ExportDataKind::SessionHistory
+            },
+            format: if format_row.selected() == 0 {
+                ExportFormat::Csv
+            } else {
+                ExportFormat::Json
+            },
+            scope: if scope_row.selected() == 0 {
+                ExportScope::CurrentFilter
+            } else {
+                ExportScope::AllHistory
+            },
+            filter: filter.clone(),
         };
-        let format = if format_row.selected() == 0 {
-            ExportFormat::Csv
-        } else {
-            ExportFormat::Json
-        };
-        let scope = if scope_row.selected() == 0 {
-            ExportScope::CurrentFilter
-        } else {
-            ExportScope::AllHistory
-        };
-        open_save_dialog(&ctx_c, data, format, scope, filter.clone());
+        open_save_dialog(&ctx_c, req);
     });
 
     dialog.present(Some(&ctx.window));
 }
 
-fn open_save_dialog(
-    ctx: &Rc<Ctx>,
-    data: ExportDataKind,
-    format: ExportFormat,
-    scope: ExportScope,
-    filter: ExportFilterContext,
-) {
-    let primary_filter = gtk::FileFilter::new();
-    let (ext, prefix) = match (format, data) {
-        (ExportFormat::Csv, ExportDataKind::DailyStats) => {
-            primary_filter.set_name(Some("CSV files"));
-            primary_filter.add_mime_type("text/csv");
-            primary_filter.add_pattern("*.csv");
-            ("csv", "deepwork-stats")
-        }
-        (ExportFormat::Csv, ExportDataKind::SessionHistory) => {
-            primary_filter.set_name(Some("CSV files"));
-            primary_filter.add_mime_type("text/csv");
-            primary_filter.add_pattern("*.csv");
-            ("csv", "deepwork-sessions")
-        }
-        (ExportFormat::Json, ExportDataKind::DailyStats) => {
-            primary_filter.set_name(Some("JSON files"));
-            primary_filter.add_mime_type("application/json");
-            primary_filter.add_pattern("*.json");
-            ("json", "deepwork-stats")
-        }
-        (ExportFormat::Json, ExportDataKind::SessionHistory) => {
-            primary_filter.set_name(Some("JSON files"));
-            primary_filter.add_mime_type("application/json");
-            primary_filter.add_pattern("*.json");
-            ("json", "deepwork-sessions")
-        }
-    };
-    let all = gtk::FileFilter::new();
-    all.set_name(Some("All files"));
-    all.add_pattern("*");
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&primary_filter);
-    filters.append(&all);
-
-    let default_name = format!("{prefix}-{}.{ext}", today_key(deepwork_core::now()));
-    let file_dialog = gtk::FileDialog::builder()
-        .title("Export Statistics")
-        .initial_name(&default_name)
-        .modal(true)
-        .filters(&filters)
-        .build();
+fn open_save_dialog(ctx: &Rc<Ctx>, req: ExportRequest) {
+    let today = today_key(deepwork_core::now());
+    let (file_dialog, default_name) = build_file_dialog(req.data, req.format, &today);
 
     let win = ctx.window.clone();
     let ctx = ctx.clone();
@@ -303,73 +326,50 @@ fn open_save_dialog(
             }
         };
 
-        match data {
-            ExportDataKind::DailyStats => {
-                let (days, start_date, end_date, block_id, csv_dates) = match scope {
-                    ExportScope::CurrentFilter => (
-                        400,
-                        Some(filter.start_date.clone()),
-                        Some(filter.end_date.clone()),
-                        filter.block_id.clone(),
-                        Some(filter.dates.clone()),
-                    ),
-                    ExportScope::AllHistory => (400, None, None, None, None),
-                };
-                let ctx2 = ctx.clone();
-                let default_name2 = default_name.clone();
-                ctx.store.fetch_stats_filtered(
-                    days,
-                    start_date,
-                    end_date,
-                    block_id,
-                    move |stats_res| {
-                        let stats = match stats_res {
-                            Ok(stats) => stats,
-                            Err(e) => {
-                                let msg = format!(
-                                    "Couldn't load statistics for export. {}",
-                                    crate::util::log_and_format_client_error(&e)
-                                );
-                                ctx2.toast_error(&msg);
-                                return;
-                            }
-                        };
-                        let payload = match format {
-                            ExportFormat::Csv => {
-                                Ok(format_daily_stats_csv(&stats, csv_dates.as_deref()))
-                            }
-                            ExportFormat::Json => super::format_stats_json(&stats),
-                        };
-                        write_export_payload(&ctx2, &file, &default_name2, payload);
-                    },
-                );
-            }
+        match req.data {
+            ExportDataKind::DailyStats => export_daily_stats(&ctx, &req, file, default_name),
             ExportDataKind::SessionHistory => {
-                let (block_id, start_date, end_date) = match scope {
-                    ExportScope::CurrentFilter => (
-                        filter.block_id.clone(),
-                        Some(filter.start_date.clone()),
-                        Some(filter.end_date.clone()),
-                    ),
-                    ExportScope::AllHistory => (None, None, None),
-                };
-                fetch_all_sessions_and_write(
-                    ctx.clone(),
-                    file,
-                    default_name.clone(),
-                    format,
-                    block_id,
-                    start_date,
-                    end_date,
-                    Vec::new(),
-                );
+                export_session_history(&ctx, &req, file, default_name)
             }
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fetch_all_sessions_and_write(
+fn export_daily_stats(ctx: &Rc<Ctx>, req: &ExportRequest, file: gio::File, default_name: String) {
+    let (days, start_date, end_date, block_id, csv_dates) = match req.scope {
+        ExportScope::CurrentFilter => (
+            400,
+            Some(req.filter.start_date.clone()),
+            Some(req.filter.end_date.clone()),
+            req.filter.block_id.clone(),
+            Some(req.filter.dates.clone()),
+        ),
+        ExportScope::AllHistory => (400, None, None, None, None),
+    };
+    let format = req.format;
+    let ctx2 = ctx.clone();
+    ctx.store
+        .fetch_stats_filtered(days, start_date, end_date, block_id, move |stats_res| {
+            let stats = match stats_res {
+                Ok(stats) => stats,
+                Err(e) => {
+                    let msg = format!(
+                        "Couldn't load statistics for export. {}",
+                        crate::util::log_and_format_client_error(&e)
+                    );
+                    ctx2.toast_error(&msg);
+                    return;
+                }
+            };
+            let payload = match format {
+                ExportFormat::Csv => Ok(format_daily_stats_csv(&stats, csv_dates.as_deref())),
+                ExportFormat::Json => super::format_stats_json(&stats),
+            };
+            write_export_payload(&ctx2, &file, &default_name, payload);
+        });
+}
+
+struct SessionExportJob {
     ctx: Rc<Ctx>,
     file: gio::File,
     default_name: String,
@@ -377,38 +377,60 @@ fn fetch_all_sessions_and_write(
     block_id: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
-    mut acc: Vec<SessionRecord>,
+    acc: Vec<SessionRecord>,
+}
+
+fn export_session_history(
+    ctx: &Rc<Ctx>,
+    req: &ExportRequest,
+    file: gio::File,
+    default_name: String,
 ) {
-    let offset = acc.len() as u32;
-    let ctx2 = ctx.clone();
-    ctx.store.fetch_session_history(
+    let (block_id, start_date, end_date) = match req.scope {
+        ExportScope::CurrentFilter => (
+            req.filter.block_id.clone(),
+            Some(req.filter.start_date.clone()),
+            Some(req.filter.end_date.clone()),
+        ),
+        ExportScope::AllHistory => (None, None, None),
+    };
+    fetch_all_sessions_and_write(SessionExportJob {
+        ctx: ctx.clone(),
+        file,
+        default_name,
+        format: req.format,
+        block_id,
+        start_date,
+        end_date,
+        acc: Vec::new(),
+    });
+}
+
+fn fetch_all_sessions_and_write(mut job: SessionExportJob) {
+    let offset = job.acc.len() as u32;
+    let store = job.ctx.store.clone();
+    let block_id = job.block_id.clone();
+    let start_date = job.start_date.clone();
+    let end_date = job.end_date.clone();
+    store.fetch_session_history(
         200,
         offset,
-        block_id.clone(),
-        start_date.clone(),
-        end_date.clone(),
+        block_id,
+        start_date,
+        end_date,
         None,
         move |res| match res {
             Ok(page) => {
                 let has_more = page.has_more && !page.sessions.is_empty();
-                acc.extend(page.sessions);
-                if has_more && acc.len() < 1_000 {
-                    fetch_all_sessions_and_write(
-                        ctx2,
-                        file,
-                        default_name,
-                        format,
-                        block_id,
-                        start_date,
-                        end_date,
-                        acc,
-                    );
+                job.acc.extend(page.sessions);
+                if has_more && job.acc.len() < 1_000 {
+                    fetch_all_sessions_and_write(job);
                 } else {
-                    let payload = match format {
-                        ExportFormat::Csv => Ok(format_sessions_csv(&acc)),
-                        ExportFormat::Json => format_sessions_json(&acc),
+                    let payload = match job.format {
+                        ExportFormat::Csv => Ok(format_sessions_csv(&job.acc)),
+                        ExportFormat::Json => format_sessions_json(&job.acc),
                     };
-                    write_export_payload(&ctx2, &file, &default_name, payload);
+                    write_export_payload(&job.ctx, &job.file, &job.default_name, payload);
                 }
             }
             Err(e) => {
@@ -416,7 +438,7 @@ fn fetch_all_sessions_and_write(
                     "Couldn't load session history for export. {}",
                     crate::util::log_and_format_client_error(&e)
                 );
-                ctx2.toast_error(&msg);
+                job.ctx.toast_error(&msg);
             }
         },
     );

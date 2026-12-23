@@ -278,3 +278,30 @@ if [ -n "$staged_container_check" ]; then
         echo "pre-commit: warning: 'python3' not installed; skipping workflow container pin check." >&2
     fi
 fi
+
+# 11. Arch Linux PKGBUILD lint when Arch packaging files or the linter script are staged
+staged_arch=$(git diff --cached --name-only --diff-filter=ACMR -- packaging/arch/PKGBUILD packaging/arch/deepwork.install .github/scripts/lint-arch-package.sh)
+if [ -n "$staged_arch" ]; then
+    if command -v namcap >/dev/null 2>&1; then
+        tmp_arch=$(mktemp -d)
+        trap 'rm -rf "$tmp_arch"' EXIT HUP INT TERM
+        mkdir -p "$tmp_arch/packaging/arch" "$tmp_arch/.github/scripts"
+        for f in packaging/arch/PKGBUILD packaging/arch/deepwork.install .github/scripts/lint-arch-package.sh; do
+            if git cat-file -e ":$f" 2>/dev/null; then
+                git show ":$f" > "$tmp_arch/$f"
+            fi
+        done
+        if [ -f "$tmp_arch/.github/scripts/lint-arch-package.sh" ] && [ -f "$tmp_arch/packaging/arch/PKGBUILD" ]; then
+            if ! (cd "$tmp_arch" && bash .github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD); then
+                rm -rf "$tmp_arch"
+                trap - EXIT HUP INT TERM
+                echo "pre-commit: namcap failed. Fix the Arch PKGBUILD errors and rerun '.github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD'." >&2
+                exit 1
+            fi
+        fi
+        rm -rf "$tmp_arch"
+        trap - EXIT HUP INT TERM
+    else
+        echo "pre-commit: warning: 'namcap' not installed; skipping Arch PKGBUILD lint for staged Arch packaging files." >&2
+    fi
+fi

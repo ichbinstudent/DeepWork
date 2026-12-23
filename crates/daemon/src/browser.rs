@@ -218,39 +218,9 @@ fn build_firefox_policy(
                     block.push(json!(sub));
                 }
                 if !exceptions.is_empty() {
-                    let mut ex_list: Vec<Value> = original
-                        .pointer("/policies/WebsiteFilter/Exceptions")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    for ex in exceptions
-                        .iter()
-                        .take(FIREFOX_MAX_ENTRIES)
-                        .collect::<BTreeSet<_>>()
-                    {
-                        // Firefox evaluates Exceptions before Block without
-                        // path-specificity precedence: omit any exception that
-                        // conflicts with a narrower denied rule on the same (or
-                        // parent) host, and omit the wildcard subdomain pattern
-                        // when a strict subdomain has a conflicting denied rule.
-                        if has_apex_path_conflict(ex, domains) {
-                            exceptions_suppressed += 1;
-                            continue;
-                        }
-                        let (apex, sub) = firefox_patterns(ex);
-                        let apex_val = json!(apex);
-                        if !ex_list.contains(&apex_val) {
-                            ex_list.push(apex_val);
-                        }
-                        if has_subdomain_conflict(ex, domains) {
-                            exceptions_suppressed += 1;
-                        } else {
-                            let sub_val = json!(sub);
-                            if !ex_list.contains(&sub_val) {
-                                ex_list.push(sub_val);
-                            }
-                        }
-                    }
+                    let (ex_list, suppressed) =
+                        build_firefox_exceptions(original, exceptions, domains, false);
+                    exceptions_suppressed = suppressed;
                     filter.insert("Exceptions".into(), Value::Array(ex_list));
                 }
             }
@@ -274,45 +244,9 @@ fn build_firefox_policy(
                         block.push(sub);
                     }
                 }
-                let mut ex_list: Vec<Value> = original
-                    .pointer("/policies/WebsiteFilter/Exceptions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for d in allowed_domains
-                    .iter()
-                    .take(FIREFOX_MAX_ENTRIES)
-                    .collect::<BTreeSet<_>>()
-                {
-                    // Firefox evaluates Exceptions before Block without
-                    // host- or path-specificity precedence: skip any allowed
-                    // rule that is itself denied (or under a denied parent),
-                    // skip any allowed rule that conflicts with a narrower
-                    // denied path on the same (or parent) host, and omit the
-                    // wildcard subdomain exception when a strict subdomain has
-                    // a conflicting denied rule so denied subdomains/paths stay
-                    // blocked.
-                    if is_denied_by_any(d, domains) {
-                        continue;
-                    }
-                    if has_apex_path_conflict(d, domains) {
-                        exceptions_suppressed += 1;
-                        continue;
-                    }
-                    let (apex, sub) = firefox_patterns(d);
-                    let apex_val = json!(apex);
-                    if !ex_list.contains(&apex_val) {
-                        ex_list.push(apex_val);
-                    }
-                    if has_subdomain_conflict(d, domains) {
-                        exceptions_suppressed += 1;
-                    } else {
-                        let sub_val = json!(sub);
-                        if !ex_list.contains(&sub_val) {
-                            ex_list.push(sub_val);
-                        }
-                    }
-                }
+                let (ex_list, suppressed) =
+                    build_firefox_exceptions(original, allowed_domains, domains, true);
+                exceptions_suppressed = suppressed;
                 filter.insert("Exceptions".into(), Value::Array(ex_list));
             }
         }
@@ -324,6 +258,57 @@ fn build_firefox_policy(
         value: Value::Object(root),
         exceptions_suppressed,
     }
+}
+
+/// Build Firefox's `WebsiteFilter.Exceptions` array from `original`'s existing
+/// entries plus conflict-filtered `candidates`, returning the list and the
+/// count of exceptions suppressed due to apex or subdomain conflicts.
+///
+/// Firefox evaluates `Exceptions` before `Block` without host- or
+/// path-specificity precedence: when `skip_denied` is true (allowlist mode),
+/// any candidate covered by `denied` is skipped without counting as a conflict
+/// suppression; any candidate conflicting with a narrower denied path on the
+/// same (or parent) host is omitted; and any candidate whose strict subdomain
+/// has a conflicting denied rule omits its wildcard subdomain pattern.
+fn build_firefox_exceptions(
+    original: &Value,
+    candidates: &[String],
+    denied: &[String],
+    skip_denied: bool,
+) -> (Vec<Value>, usize) {
+    let mut ex_list: Vec<Value> = original
+        .pointer("/policies/WebsiteFilter/Exceptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut suppressed = 0usize;
+    for candidate in candidates
+        .iter()
+        .take(FIREFOX_MAX_ENTRIES)
+        .collect::<BTreeSet<_>>()
+    {
+        if skip_denied && is_denied_by_any(candidate, denied) {
+            continue;
+        }
+        if has_apex_path_conflict(candidate, denied) {
+            suppressed += 1;
+            continue;
+        }
+        let (apex, sub) = firefox_patterns(candidate);
+        let apex_val = json!(apex);
+        if !ex_list.contains(&apex_val) {
+            ex_list.push(apex_val);
+        }
+        if has_subdomain_conflict(candidate, denied) {
+            suppressed += 1;
+        } else {
+            let sub_val = json!(sub);
+            if !ex_list.contains(&sub_val) {
+                ex_list.push(sub_val);
+            }
+        }
+    }
+    (ex_list, suppressed)
 }
 
 /// Whether `rule` is covered by any denied rule in `denied`.
@@ -406,6 +391,36 @@ struct FirefoxCache {
     last_policy_stamp: Option<FileStamp>,
     restart_required: bool,
     exceptions_suppressed: usize,
+}
+
+impl FirefoxCache {
+    fn load_backup(
+        &mut self,
+        backup: &Path,
+        refresh_cache: bool,
+    ) -> std::io::Result<(String, Value)> {
+        if let Some(b) = self.backup.as_ref()
+            && file_stamp(backup).as_ref() == Some(&b.stamp)
+        {
+            return Ok((b.text.clone(), b.value.clone()));
+        }
+        let text = match fs::read_to_string(backup) {
+            Ok(text) => text,
+            Err(e) => {
+                self.backup = None;
+                return Err(e);
+            }
+        };
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if refresh_cache {
+            self.backup = file_stamp(backup).map(|stamp| CachedBackup {
+                stamp,
+                text: text.clone(),
+                value: value.clone(),
+            });
+        }
+        Ok((text, value))
+    }
 }
 
 #[derive(Default)]
@@ -823,7 +838,32 @@ impl Policies {
         outcome: &mut BackendOutcome,
     ) {
         let mut guard = self.lock_cache();
-        let same_top = guard.chromium.as_ref().is_some_and(|c| {
+        let Some(cache) = self.ensure_chromium_cache(
+            &mut guard.chromium,
+            domains,
+            allowed,
+            exceptions,
+            slices,
+            outcome,
+        ) else {
+            return;
+        };
+
+        for flavor in self.layout.chromium {
+            self.sync_chromium_flavor(flavor, cache, outcome);
+        }
+    }
+
+    fn ensure_chromium_cache<'a>(
+        &self,
+        slot: &'a mut Option<ChromiumCache>,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        slices: &PolicySlices<'_>,
+        outcome: &mut BackendOutcome,
+    ) -> Option<&'a mut ChromiumCache> {
+        let same_top = slot.as_ref().is_some_and(|c| {
             c.top_domains.as_slice() == slices.domains
                 && c.top_allowed.as_deref() == slices.allowed
                 && c.top_exceptions.as_slice() == slices.exceptions
@@ -848,10 +888,10 @@ impl Policies {
                             });
                         }
                     }
-                    return;
+                    return None;
                 }
             };
-            guard.chromium = Some(ChromiumCache {
+            *slot = Some(ChromiumCache {
                 top_domains: slices.domains.to_vec(),
                 top_allowed: slices.allowed.map(<[String]>::to_vec),
                 top_exceptions: slices.exceptions.to_vec(),
@@ -860,57 +900,63 @@ impl Policies {
             });
         }
 
-        let cache = guard.chromium.as_mut().unwrap();
-        for flavor in self.layout.chromium {
-            let dir = self.path(flavor.dir);
-            let file = dir.join(POLICY_FILE);
-            if !self.installed(flavor.markers) && !dir.exists() {
-                continue;
+        slot.as_mut()
+    }
+
+    fn sync_chromium_flavor(
+        &self,
+        flavor: &ChromiumFlavor,
+        cache: &mut ChromiumCache,
+        outcome: &mut BackendOutcome,
+    ) {
+        let dir = self.path(flavor.dir);
+        let file = dir.join(POLICY_FILE);
+        if !self.installed(flavor.markers) && !dir.exists() {
+            return;
+        }
+        outcome.detected = true;
+        if !is_untrusted_symlink(&file) {
+            if let Some(cached) = cache.flavor_stamps.get(&file)
+                && file_stamp(&file).as_ref() == Some(cached)
+            {
+                outcome.browsers.push(BrowserEntry {
+                    name: flavor.name.to_string(),
+                    state: BrowserEnforcementState::Enforcing,
+                });
+                return;
             }
-            outcome.detected = true;
-            if !is_untrusted_symlink(&file) {
-                if let Some(cached) = cache.flavor_stamps.get(&file)
-                    && file_stamp(&file).as_ref() == Some(cached)
-                {
-                    outcome.browsers.push(BrowserEntry {
-                        name: flavor.name.to_string(),
-                        state: BrowserEnforcementState::Enforcing,
-                    });
-                    continue;
+            if fs::read(&file).ok().as_deref() == Some(cache.serialized.as_slice()) {
+                if let Some(stamp) = file_stamp(&file) {
+                    cache.flavor_stamps.insert(file, stamp);
                 }
-                if fs::read(&file).ok().as_deref() == Some(cache.serialized.as_slice()) {
-                    if let Some(stamp) = file_stamp(&file) {
-                        cache.flavor_stamps.insert(file, stamp);
-                    }
-                    outcome.browsers.push(BrowserEntry {
-                        name: flavor.name.to_string(),
-                        state: BrowserEnforcementState::Enforcing,
-                    });
-                    continue;
-                }
+                outcome.browsers.push(BrowserEntry {
+                    name: flavor.name.to_string(),
+                    state: BrowserEnforcementState::Enforcing,
+                });
+                return;
             }
-            let write_res = fs::create_dir_all(&dir)
-                .and_then(|()| crate::write_atomic(&file, &cache.serialized, 0o644));
-            match write_res {
-                Ok(()) => {
-                    if let Some(stamp) = file_stamp(&file) {
-                        cache.flavor_stamps.insert(file, stamp);
-                    } else {
-                        cache.flavor_stamps.remove(&file);
-                    }
-                    outcome.browsers.push(BrowserEntry {
-                        name: flavor.name.to_string(),
-                        state: BrowserEnforcementState::Enforcing,
-                    });
-                }
-                Err(e) => {
+        }
+        let write_res = fs::create_dir_all(&dir)
+            .and_then(|()| crate::write_atomic(&file, &cache.serialized, 0o644));
+        match write_res {
+            Ok(()) => {
+                if let Some(stamp) = file_stamp(&file) {
+                    cache.flavor_stamps.insert(file, stamp);
+                } else {
                     cache.flavor_stamps.remove(&file);
-                    outcome.errors.push(format!("{}: {e}", file.display()));
-                    outcome.browsers.push(BrowserEntry {
-                        name: flavor.name.to_string(),
-                        state: BrowserEnforcementState::Error,
-                    });
                 }
+                outcome.browsers.push(BrowserEntry {
+                    name: flavor.name.to_string(),
+                    state: BrowserEnforcementState::Enforcing,
+                });
+            }
+            Err(e) => {
+                cache.flavor_stamps.remove(&file);
+                outcome.errors.push(format!("{}: {e}", file.display()));
+                outcome.browsers.push(BrowserEntry {
+                    name: flavor.name.to_string(),
+                    state: BrowserEnforcementState::Error,
+                });
             }
         }
     }
@@ -960,19 +1006,7 @@ impl Policies {
                 value: orig_val,
             });
         }
-        let original = match ff.backup.as_ref() {
-            Some(b) if file_stamp(&backup).as_ref() == Some(&b.stamp) => b.value.clone(),
-            _ => {
-                let text = fs::read_to_string(&backup)?;
-                let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                ff.backup = file_stamp(&backup).map(|stamp| CachedBackup {
-                    stamp,
-                    text,
-                    value: value.clone(),
-                });
-                value
-            }
-        };
+        let (_, original) = ff.load_backup(&backup, true)?;
         let current = current.map_or(Value::Null, |(_, v)| v);
         let out = build_firefox_policy(&current, &original, domains, allowed, exceptions);
         if out.value != current {
@@ -1008,18 +1042,8 @@ impl Policies {
         ff.restart_required = false;
         ff.exceptions_suppressed = 0;
 
-        let (orig, original) = match ff.backup.as_ref() {
-            Some(b) if file_stamp(&backup).as_ref() == Some(&b.stamp) => {
-                (b.text.clone(), b.value.clone())
-            }
-            _ => {
-                let Ok(orig) = fs::read_to_string(&backup) else {
-                    ff.backup = None;
-                    return Ok(());
-                };
-                let original: Value = serde_json::from_str(&orig).unwrap_or(Value::Null);
-                (orig, original)
-            }
+        let Ok((orig, original)) = ff.load_backup(&backup, false) else {
+            return Ok(());
         };
         let file = self.path(policy);
         let current = match read_policies(&file) {

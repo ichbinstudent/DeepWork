@@ -189,6 +189,35 @@ fn tray_skip_schedule_decision(
     }
 }
 
+fn is_cooldown_error(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            ..
+        }
+    )
+}
+
+fn about_version(version: &str) -> String {
+    if version.starts_with("0.") {
+        format!("{version} (beta)")
+    } else {
+        version.to_string()
+    }
+}
+
+const APP_ACCELERATORS: &[(&str, &[&str])] = &[
+    ("app.quit", &["<Control>q"]),
+    ("window.close", &["<Control>w"]),
+    ("win.new-block", &["<Control>n"]),
+    ("win.focus-search", &["<Control>f"]),
+    ("win.nav-focus", &["<Control>1"]),
+    ("win.nav-freeze", &["<Control>2"]),
+    ("win.nav-stats", &["<Control>3"]),
+    ("win.nav-settings", &["<Control>4"]),
+];
+
 /// Everything the app-level callbacks share.
 struct App {
     app: adw::Application,
@@ -250,6 +279,16 @@ impl App {
         }
     }
 
+    fn report_error(&self, err: &ClientError) {
+        self.send(
+            "deepwork-error",
+            "DeepWork",
+            &util::log_and_format_client_error(err),
+            NotificationUrgency::Error,
+            "app.show",
+        );
+    }
+
     /// Run a daemon request from the tray on the background worker; errors
     /// become desktop notifications.
     fn report<T: Send + 'static>(
@@ -258,18 +297,25 @@ impl App {
         + Send
         + 'static,
     ) {
+        self.report_on_ok(op, |_| {});
+    }
+
+    /// Run a daemon request from the tray on the background worker, invoking
+    /// `on_ok` on success or sending a desktop notification on error.
+    fn report_on_ok<T: Send + 'static>(
+        self: &Rc<Self>,
+        op: impl FnOnce(&deepwork_core::client::Client) -> deepwork_core::client::Result<T>
+        + Send
+        + 'static,
+        on_ok: impl FnOnce(T) + 'static,
+    ) {
         let app = Rc::downgrade(self);
-        self.store.run_and_refresh(op, move |r| {
-            if let Err(e) = r
-                && let Some(app) = app.upgrade()
-            {
-                app.send(
-                    "deepwork-error",
-                    "DeepWork",
-                    &crate::util::log_and_format_client_error(&e),
-                    NotificationUrgency::Error,
-                    "app.show",
-                );
+        self.store.run_and_refresh(op, move |r| match r {
+            Ok(value) => on_ok(value),
+            Err(e) => {
+                if let Some(app) = app.upgrade() {
+                    app.report_error(&e);
+                }
             }
         });
     }
@@ -288,6 +334,71 @@ impl App {
         self.app.quit();
     }
 
+    fn handle_start(self: &Rc<Self>, id: String, minutes: u32) {
+        let Some(b) = self.store.block(&id) else {
+            return;
+        };
+        match tray_start_decision(&b, minutes, false) {
+            TrayStartDecision::Confirm(m) => {
+                dialogs::start(&self.show(Some("focus")), &b, Some(m));
+            }
+            TrayStartDecision::Execute(m) => {
+                let id_rpc = id.clone();
+                self.report_on_ok(
+                    move |c| c.start_block(&id_rpc, m, None),
+                    move |_| prefs::save_last_start(&id, m),
+                );
+            }
+        }
+    }
+
+    fn handle_add_time(self: &Rc<Self>, id: String, minutes: u32) {
+        let Some(b) = self.store.block(&id) else {
+            return;
+        };
+        match tray_start_decision(&b, minutes, true) {
+            TrayStartDecision::Confirm(m) => {
+                dialogs::start(&self.show(Some("focus")), &b, Some(m));
+            }
+            TrayStartDecision::Execute(m) => {
+                self.report(move |c| c.start_block(&id, m, None));
+            }
+        }
+    }
+
+    fn handle_skip_next_schedule(self: &Rc<Self>, id: String) {
+        let Some(b) = self.store.block(&id) else {
+            return;
+        };
+        match tray_skip_schedule_decision(&b) {
+            TraySkipScheduleDecision::Dialog => {
+                dialogs::skip_next_schedule(&self.show(Some("focus")), &b);
+            }
+            TraySkipScheduleDecision::Execute => {
+                let app = Rc::downgrade(self);
+                let id_rpc = id.clone();
+                self.store.run_and_refresh(
+                    move |c| c.skip_next_schedule(&id_rpc),
+                    move |r| {
+                        let Err(e) = r else {
+                            return;
+                        };
+                        let Some(app) = app.upgrade() else {
+                            return;
+                        };
+                        if is_cooldown_error(&e) {
+                            if let Some(b) = app.store.block(&id) {
+                                dialogs::skip_next_schedule(&app.show(Some("focus")), &b);
+                            }
+                        } else {
+                            app.report_error(&e);
+                        }
+                    },
+                );
+            }
+        }
+    }
+
     fn handle(self: &Rc<Self>, action: Action) {
         let with_block = |id: &str, f: &dyn Fn(&Rc<Ctx>, &deepwork_core::protocol::BlockStatus)| {
             if let Some(b) = self.store.block(id) {
@@ -298,48 +409,8 @@ impl App {
             Action::Open(page) => {
                 self.show(page);
             }
-            Action::Start(id, m) => {
-                if let Some(b) = self.store.block(&id) {
-                    match tray_start_decision(&b, m, false) {
-                        TrayStartDecision::Confirm(m) => {
-                            dialogs::start(&self.show(Some("focus")), &b, Some(m));
-                        }
-                        TrayStartDecision::Execute(m) => {
-                            let app = Rc::downgrade(self);
-                            let id_rpc = id.clone();
-                            self.store.run_and_refresh(
-                                move |c| c.start_block(&id_rpc, m, None),
-                                move |r| match r {
-                                    Ok(_) => prefs::save_last_start(&id, m),
-                                    Err(e) => {
-                                        if let Some(app) = app.upgrade() {
-                                            app.send(
-                                                "deepwork-error",
-                                                "DeepWork",
-                                                &util::log_and_format_client_error(&e),
-                                                NotificationUrgency::Error,
-                                                "app.show",
-                                            );
-                                        }
-                                    }
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            Action::AddTime(id, m) => {
-                if let Some(b) = self.store.block(&id) {
-                    match tray_start_decision(&b, m, true) {
-                        TrayStartDecision::Confirm(m) => {
-                            dialogs::start(&self.show(Some("focus")), &b, Some(m));
-                        }
-                        TrayStartDecision::Execute(m) => {
-                            self.report(move |c| c.start_block(&id, m, None));
-                        }
-                    }
-                }
-            }
+            Action::Start(id, m) => self.handle_start(id, m),
+            Action::AddTime(id, m) => self.handle_add_time(id, m),
             Action::Stop(id) => with_block(&id, &|ctx, b| dialogs::confirm_stop(ctx, b)),
             Action::EndBreak(id) => self.report(move |c| c.end_break(&id)),
             Action::StartCustom(id) => with_block(&id, &|ctx, b| dialogs::start(ctx, b, None)),
@@ -352,49 +423,7 @@ impl App {
             Action::PauseSchedule(id) => {
                 with_block(&id, &|ctx, b| dialogs::pause_schedule(ctx, b));
             }
-            Action::SkipNextSchedule(id) => {
-                if let Some(b) = self.store.block(&id) {
-                    match tray_skip_schedule_decision(&b) {
-                        TraySkipScheduleDecision::Dialog => {
-                            dialogs::skip_next_schedule(&self.show(Some("focus")), &b);
-                        }
-                        TraySkipScheduleDecision::Execute => {
-                            let app = Rc::downgrade(self);
-                            let id_rpc = id.clone();
-                            self.store.run_and_refresh(
-                                move |c| c.skip_next_schedule(&id_rpc),
-                                move |r| match r {
-                                    Ok(()) => {}
-                                    Err(ClientError::Refused {
-                                        code: Some(ErrorCode::Cooldown),
-                                        ..
-                                    }) => {
-                                        if let Some(app) = app.upgrade()
-                                            && let Some(b) = app.store.block(&id)
-                                        {
-                                            dialogs::skip_next_schedule(
-                                                &app.show(Some("focus")),
-                                                &b,
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(app) = app.upgrade() {
-                                            app.send(
-                                                "deepwork-error",
-                                                "DeepWork",
-                                                &util::log_and_format_client_error(&e),
-                                                NotificationUrgency::Error,
-                                                "app.show",
-                                            );
-                                        }
-                                    }
-                                },
-                            );
-                        }
-                    }
-                }
-            }
+            Action::SkipNextSchedule(id) => self.handle_skip_next_schedule(id),
             Action::ResumeSchedule(id) => self.report(move |c| c.resume_schedule(&id)),
             Action::ToggleTimer => self.store.refresh(),
             Action::Quit => self.request_quit(),
@@ -425,6 +454,101 @@ fn use_bundled_image_loaders() {
         // SAFETY: nothing else runs yet.
         unsafe { std::env::set_var("GDK_PIXBUF_MODULE_FILE", cache) };
     }
+}
+
+fn present_about_dialog(gapp: &adw::Application) {
+    let dialog = adw::AboutDialog::builder()
+        .application_name("DeepWork")
+        .application_icon(APP_ID)
+        .version(about_version(deepwork_core::VERSION))
+        .developer_name("DeepWork contributors")
+        .website(REPO_URL)
+        .issue_url("https://github.com/ichbinstudent/deepwork/issues")
+        .license_type(gtk::License::Gpl30)
+        .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
+        .build();
+    dialog.present(gapp.active_window().as_ref());
+}
+
+fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
+    let show = {
+        let app = Rc::downgrade(app);
+        gio::ActionEntry::builder("show")
+            .activate(move |_: &adw::Application, _, _| {
+                if let Some(app) = app.upgrade() {
+                    app.show(None);
+                }
+            })
+            .build()
+    };
+    let blocking_limits = gio::ActionEntry::builder("blocking-limits")
+        .activate(|gapp: &adw::Application, _, _| {
+            dialogs::blocking_limits(gapp.active_window().as_ref());
+        })
+        .build();
+    let about = gio::ActionEntry::builder("about")
+        .activate(|gapp: &adw::Application, _, _| present_about_dialog(gapp))
+        .build();
+    let quit_app = app.clone();
+    let quit = gio::ActionEntry::builder("quit")
+        .activate(move |_: &adw::Application, _, _| quit_app.request_quit())
+        .build();
+    let open_focus = {
+        let app = Rc::downgrade(app);
+        gio::ActionEntry::builder("open-focus")
+            .activate(move |_: &adw::Application, _, _| {
+                if let Some(app) = app.upgrade() {
+                    app.show(Some("focus"));
+                }
+            })
+            .build()
+    };
+    gapp.add_action_entries([show, blocking_limits, about, quit, open_focus]);
+}
+
+fn configure_accelerators(gapp: &adw::Application) {
+    for &(action, accels) in APP_ACCELERATORS {
+        gapp.set_accels_for_action(action, accels);
+    }
+}
+
+fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
+    let store = app.store.clone();
+    store.refresh();
+    store.refresh_stats();
+
+    // Top-bar / system-tray indicator.
+    let (a1, a2) = (Rc::downgrade(app), Rc::downgrade(app));
+    let tray = Tray::start(
+        gapp,
+        move |action| {
+            if let Some(app) = a1.upgrade() {
+                app.handle(action);
+            }
+        },
+        move || {
+            // With a tray icon there is always a way back to the window.
+            if let Some(app) = a2.upgrade() {
+                app.keep_running.set(true);
+                std::mem::forget(app.app.hold());
+            }
+        },
+    );
+    match tray {
+        Ok(tray) => {
+            tray.update(&store);
+            let s = store.clone();
+            store.subscribe(move || tray.update(&s));
+        }
+        Err(e) => eprintln!("deepwork: no tray icon: {e}"),
+    }
+
+    let weak_app = Rc::downgrade(app);
+    store.poll_in_background(move |events| {
+        if let Some(app) = weak_app.upgrade() {
+            app.notify(events);
+        }
+    });
 }
 
 fn main() -> glib::ExitCode {
@@ -469,103 +593,9 @@ fn main() -> glib::ExitCode {
                 // Keep running without a window for the tray and notifications.
                 std::mem::forget(gapp.hold());
             }
-
-            let show = {
-                let app = Rc::downgrade(&app);
-                gio::ActionEntry::builder("show")
-                    .activate(move |_: &adw::Application, _, _| {
-                        if let Some(app) = app.upgrade() {
-                            app.show(None);
-                        }
-                    })
-                    .build()
-            };
-            let blocking_limits = gio::ActionEntry::builder("blocking-limits")
-                .activate(|gapp: &adw::Application, _, _| {
-                    dialogs::blocking_limits(gapp.active_window().as_ref());
-                })
-                .build();
-            let about = gio::ActionEntry::builder("about")
-                .activate(|gapp: &adw::Application, _, _| {
-                    let dialog = adw::AboutDialog::builder()
-                        .application_name("DeepWork")
-                        .application_icon(APP_ID)
-                        .version(if deepwork_core::VERSION.starts_with("0.") {
-                            format!("{} (beta)", deepwork_core::VERSION)
-                        } else {
-                            deepwork_core::VERSION.to_string()
-                        })
-                        .developer_name("DeepWork contributors")
-                        .website(REPO_URL)
-                        .issue_url("https://github.com/ichbinstudent/deepwork/issues")
-                        .license_type(gtk::License::Gpl30)
-                        .comments("Block distracting websites and apps, on a schedule or on demand, with locks you can't easily talk your way out of.")
-                        .build();
-                    dialog.present(gapp.active_window().as_ref());
-                })
-                .build();
-            let quit_app = app.clone();
-            let quit = gio::ActionEntry::builder("quit")
-                .activate(move |_: &adw::Application, _, _| quit_app.request_quit())
-                .build();
-            let open_focus = {
-                let app = Rc::downgrade(&app);
-                gio::ActionEntry::builder("open-focus")
-                    .activate(move |_: &adw::Application, _, _| {
-                        if let Some(app) = app.upgrade() {
-                            app.show(Some("focus"));
-                        }
-                    })
-                    .build()
-            };
-            gapp.add_action_entries([show, blocking_limits, about, quit, open_focus]);
-            gapp.set_accels_for_action("app.quit", &["<Control>q"]);
-            gapp.set_accels_for_action("window.close", &["<Control>w"]);
-            gapp.set_accels_for_action("win.new-block", &["<Control>n"]);
-            gapp.set_accels_for_action("win.focus-search", &["<Control>f"]);
-            gapp.set_accels_for_action("win.nav-focus", &["<Control>1"]);
-            gapp.set_accels_for_action("win.nav-freeze", &["<Control>2"]);
-            gapp.set_accels_for_action("win.nav-stats", &["<Control>3"]);
-            gapp.set_accels_for_action("win.nav-settings", &["<Control>4"]);
-
-            let store = app.store.clone();
-            store.refresh();
-            store.refresh_stats();
-
-            // Top-bar / system-tray indicator.
-            {
-                let (a1, a2) = (Rc::downgrade(&app), Rc::downgrade(&app));
-                let tray = Tray::start(
-                    gapp,
-                    move |action| {
-                        if let Some(app) = a1.upgrade() {
-                            app.handle(action);
-                        }
-                    },
-                    move || {
-                        // With a tray icon there is always a way back to the window.
-                        if let Some(app) = a2.upgrade() {
-                            app.keep_running.set(true);
-                            std::mem::forget(app.app.hold());
-                        }
-                    },
-                );
-                match tray {
-                    Ok(tray) => {
-                        tray.update(&store);
-                        let s = store.clone();
-                        store.subscribe(move || tray.update(&s));
-                    }
-                    Err(e) => eprintln!("deepwork: no tray icon: {e}"),
-                }
-            }
-
-            let weak_app = Rc::downgrade(&app);
-            store.poll_in_background(move |events| {
-                if let Some(app) = weak_app.upgrade() {
-                    app.notify(events);
-                }
-            });
+            register_app_actions(gapp, &app);
+            configure_accelerators(gapp);
+            start_background_services(gapp, &app);
         });
     }
 
