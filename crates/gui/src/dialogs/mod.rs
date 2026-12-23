@@ -40,19 +40,16 @@ pub use schedule_pause::{
     cancel_scheduled_session, pause_schedule, resume_schedule, skip_next_schedule,
 };
 pub use shortcuts::present_shortcuts_window;
+pub use start::{effective_minutes, start, start_session};
+pub use take_break::take_break;
 #[cfg(test)]
 pub(crate) use undo_grace::{UNDO_GRACE_ANNOUNCE_KEY, UndoGracePhase, describe_undo_grace};
+pub use unlock::{unlock, unlock_then};
 #[cfg(test)]
 pub(crate) use unlock_cooldown::{
     UNLOCK_COOLDOWN_ANNOUNCE_KEY, UNLOCK_COOLDOWN_WARNING_SECONDS, UnlockCooldownPhase,
     describe_unlock_cooldown, unlock_cooldown_status_box,
 };
-// Preserved as a public `crate::dialogs` export for the shared dialog API contract.
-#[allow(unused_imports)]
-pub use start::{confirm_strict_start, confirm_strict_start_blocks};
-pub use start::{effective_minutes, start, start_session};
-pub use take_break::take_break;
-pub use unlock::{unlock, unlock_then};
 
 pub(super) const DEBOUNCE: Duration = Duration::from_millis(300);
 
