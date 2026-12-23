@@ -231,7 +231,7 @@ impl FormStatus {
     }
 
     /// Returns true if the banner is currently visible with the exact same message.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_showing(&self, message: &str) -> bool {
         self.container.is_visible() && self.label.label() == message
     }
