@@ -229,6 +229,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./.github/scripts/test-windows-e2e-defender.ps1
+      - name: Test Windows E2E stop-block helpers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-e2e-stop-block.ps1
       # Windows on ARM: compile-checked from the x64 runner.
       - name: Clippy (Windows on ARM)
         if: runner.os == 'Windows'

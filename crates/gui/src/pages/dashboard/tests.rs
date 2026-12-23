@@ -875,3 +875,99 @@ fn unlock_accessible_label_announces_cooldown_pending_state() {
         "Confirm unlock for Social Media"
     );
 }
+
+#[test]
+fn filter_idle_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_queries() {
+    use super::search::{filter_idle_blocks, search_empty_description, should_show_search_empty};
+
+    let social = BlockStatus {
+        id: "social".into(),
+        config: BlockConfig {
+            name: "Social".into(),
+            websites: vec!["reddit.com".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let gaming = BlockStatus {
+        id: "gaming".into(),
+        config: BlockConfig {
+            name: "Gaming".into(),
+            apps: vec!["Steam".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let idle = [&social, &gaming];
+
+    // Blank/whitespace query keeps all idle blocks and never shows the empty state.
+    let all = filter_idle_blocks(&idle, "   ");
+    assert_eq!(all.len(), 2);
+    assert!(!should_show_search_empty(true, "   ", all.len()));
+
+    // Matching query narrows the list and hides the empty state.
+    let matched = filter_idle_blocks(&idle, "steam");
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, "gaming");
+    assert!(!should_show_search_empty(true, "steam", matched.len()));
+
+    // Non-matching query with idle blocks shows the empty state with formatted description.
+    let none = filter_idle_blocks(&idle, "news");
+    assert!(none.is_empty());
+    assert!(should_show_search_empty(true, "news", none.len()));
+    assert!(!should_show_search_empty(false, "news", none.len()));
+    assert_eq!(
+        search_empty_description("news"),
+        "No idle blocks match “news”. Try another name, website, app, or filter list."
+    );
+}
+
+#[test]
+fn can_activate_focus_search_requires_online_focus_list_page_and_visible_button() {
+    use super::search::can_activate_focus_search;
+
+    assert!(can_activate_focus_search(true, "focus", Some("list"), true));
+    assert!(!can_activate_focus_search(
+        false,
+        "focus",
+        Some("list"),
+        true
+    ));
+    assert!(!can_activate_focus_search(
+        true,
+        "settings",
+        Some("list"),
+        true
+    ));
+    assert!(!can_activate_focus_search(
+        true,
+        "focus",
+        Some("editor"),
+        true
+    ));
+    assert!(!can_activate_focus_search(true, "focus", None, true));
+    assert!(!can_activate_focus_search(
+        true,
+        "focus",
+        Some("list"),
+        false
+    ));
+}
+
+#[test]
+fn quick_start_requires_dialog_for_active_or_locked_blocks_only() {
+    use deepwork_core::model::LockKind;
+
+    use super::quick_start::quick_start_requires_dialog;
+
+    let mut block = BlockStatus::default();
+    block.config.lock = LockKind::None;
+    assert!(!quick_start_requires_dialog(&block));
+
+    block.active = true;
+    assert!(quick_start_requires_dialog(&block));
+
+    block.active = false;
+    block.config.lock = LockKind::Strict;
+    assert!(quick_start_requires_dialog(&block));
+}

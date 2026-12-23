@@ -223,23 +223,25 @@ EOF
     fi
 fi
 
-# 9. Branch ruleset validation when main.json, ci.yml, or validate_branch_ruleset.py is staged
-staged_ruleset=$(git diff --cached --name-only --diff-filter=ACMR -- .github/rulesets/main.json .github/workflows/ci.yml .github/scripts/validate_branch_ruleset.py)
+# 9. Branch ruleset validation when main.json, ci.yml, codeql.yml, or validate_branch_ruleset.py is staged
+staged_ruleset=$(git diff --cached --name-only --diff-filter=ACMR -- .github/rulesets/main.json .github/workflows/ci.yml .github/workflows/codeql.yml .github/scripts/validate_branch_ruleset.py)
 if [ -n "$staged_ruleset" ]; then
     if ! command -v python3 >/dev/null 2>&1; then
-        echo "pre-commit: warning: 'python3' not installed; skipping branch ruleset validation against .github/workflows/ci.yml." >&2
+        echo "pre-commit: warning: 'python3' not installed; skipping branch ruleset validation against .github/workflows/ci.yml and .github/workflows/codeql.yml." >&2
     elif ! python3 -c 'import yaml' >/dev/null 2>&1; then
-        echo "pre-commit: warning: 'PyYAML' (python-yaml) not installed; skipping branch ruleset validation against .github/workflows/ci.yml." >&2
+        echo "pre-commit: warning: 'PyYAML' (python-yaml) not installed; skipping branch ruleset validation against .github/workflows/ci.yml and .github/workflows/codeql.yml." >&2
     else
         tmp_ruleset=$(mktemp -d)
         trap 'rm -rf "$tmp_ruleset"' EXIT HUP INT TERM
         mkdir -p "$tmp_ruleset/.github/rulesets" "$tmp_ruleset/.github/workflows" "$tmp_ruleset/.github/scripts"
         git show ":.github/rulesets/main.json" > "$tmp_ruleset/.github/rulesets/main.json"
         git show ":.github/workflows/ci.yml" > "$tmp_ruleset/.github/workflows/ci.yml"
+        git show ":.github/workflows/codeql.yml" > "$tmp_ruleset/.github/workflows/codeql.yml"
         git show ":.github/scripts/validate_branch_ruleset.py" > "$tmp_ruleset/.github/scripts/validate_branch_ruleset.py"
         ruleset_bad=0
         if ! python3 "$tmp_ruleset/.github/scripts/validate_branch_ruleset.py" \
             --workflow "$tmp_ruleset/.github/workflows/ci.yml" \
+            --workflow "$tmp_ruleset/.github/workflows/codeql.yml" \
             --ruleset "$tmp_ruleset/.github/rulesets/main.json"; then
             ruleset_bad=1
         fi
@@ -276,5 +278,32 @@ if [ -n "$staged_container_check" ]; then
         trap - EXIT HUP INT TERM
     else
         echo "pre-commit: warning: 'python3' not installed; skipping workflow container pin check." >&2
+    fi
+fi
+
+# 11. Arch Linux PKGBUILD lint when Arch packaging files or the linter script are staged
+staged_arch=$(git diff --cached --name-only --diff-filter=ACMR -- packaging/arch/PKGBUILD packaging/arch/deepwork.install .github/scripts/lint-arch-package.sh)
+if [ -n "$staged_arch" ]; then
+    if command -v namcap >/dev/null 2>&1; then
+        tmp_arch=$(mktemp -d)
+        trap 'rm -rf "$tmp_arch"' EXIT HUP INT TERM
+        mkdir -p "$tmp_arch/packaging/arch" "$tmp_arch/.github/scripts"
+        for f in packaging/arch/PKGBUILD packaging/arch/deepwork.install .github/scripts/lint-arch-package.sh; do
+            if git cat-file -e ":$f" 2>/dev/null; then
+                git show ":$f" > "$tmp_arch/$f"
+            fi
+        done
+        if [ -f "$tmp_arch/.github/scripts/lint-arch-package.sh" ] && [ -f "$tmp_arch/packaging/arch/PKGBUILD" ]; then
+            if ! (cd "$tmp_arch" && bash .github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD); then
+                rm -rf "$tmp_arch"
+                trap - EXIT HUP INT TERM
+                echo "pre-commit: namcap failed. Fix the Arch PKGBUILD errors and rerun '.github/scripts/lint-arch-package.sh packaging/arch/PKGBUILD'." >&2
+                exit 1
+            fi
+        fi
+        rm -rf "$tmp_arch"
+        trap - EXIT HUP INT TERM
+    else
+        echo "pre-commit: warning: 'namcap' not installed; skipping Arch PKGBUILD lint for staged Arch packaging files." >&2
     fi
 fi

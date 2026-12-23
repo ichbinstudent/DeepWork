@@ -65,14 +65,15 @@ check-ps1:
         echo "warning: 'pwsh' not installed; skipping PowerShell AST syntax check (ASCII check passed)." >&2
     fi
 
-# Run the Windows E2E Defender fallback unit test (ci.yml: portable; works on Windows, Linux, and macOS with pwsh)
+# Run the Windows E2E PowerShell unit tests (ci.yml: portable; works on Windows, Linux, and macOS with pwsh)
 test-ps1:
     #!/bin/sh
     set -eu
     if command -v pwsh >/dev/null 2>&1; then
         pwsh -NoProfile -File .github/scripts/test-windows-e2e-defender.ps1
+        pwsh -NoProfile -File .github/scripts/test-windows-e2e-stop-block.ps1
     else
-        echo "warning: 'pwsh' not installed; skipping Windows E2E Defender fallback test." >&2
+        echo "warning: 'pwsh' not installed; skipping Windows E2E PowerShell unit tests." >&2
     fi
 
 # Validate Linux desktop entry and AppStream metadata (ci.yml: linux-packages -> Lint)
@@ -96,7 +97,7 @@ check-py:
     trap 'rm -rf "$tmp_cache"' EXIT HUP INT TERM
     PYTHONPYCACHEPREFIX="$tmp_cache" python3 -m py_compile .github/scripts/*.py
 
-# Validate .github/rulesets/main.json against .github/workflows/ci.yml (ci.yml: check -> Validate branch ruleset)
+# Validate .github/rulesets/main.json against .github/workflows/ci.yml and .github/workflows/codeql.yml (ci.yml: check -> Validate branch ruleset)
 check-ruleset:
     python3 .github/scripts/validate_branch_ruleset.py
 
@@ -114,8 +115,8 @@ namcap:
         echo "warning: 'namcap' not installed; skipping Arch PKGBUILD lint." >&2
     fi
 
-# Run all shell, workflow, Python, container pin, and branch ruleset lints (ci.yml: check)
-lint-scripts: shellcheck actionlint check-py check-ruleset check-containers
+# Run all shell, workflow, Python, branch ruleset, container pin, and Arch PKGBUILD lints (ci.yml: check)
+lint-scripts: shellcheck actionlint check-py check-ruleset check-containers namcap
 
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
 check-portable: fmt clippy-portable test-portable check-ps1 test-ps1

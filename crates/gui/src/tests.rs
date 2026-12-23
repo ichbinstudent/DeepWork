@@ -1,14 +1,18 @@
+use std::collections::HashSet;
+
+use deepwork_core::client::ClientError;
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::Event;
+use deepwork_core::protocol::{ErrorCode, Event};
 use gtk::gio;
 
 use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    TraySkipScheduleDecision, TrayStartDecision, build_notification, event_urgency,
-    notification_default_action, notification_id, notification_priority, toast_message,
-    tray_skip_schedule_decision, tray_start_decision,
+    APP_ACCELERATORS, TraySkipScheduleDecision, TrayStartDecision, about_version,
+    build_notification, event_urgency, is_cooldown_error, notification_default_action,
+    notification_id, notification_priority, toast_message, tray_skip_schedule_decision,
+    tray_start_decision,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -297,4 +301,72 @@ fn tray_skip_schedule_decision_opens_dialog_for_active_or_locked_blocks() {
         tray_skip_schedule_decision(&active_locked),
         TraySkipScheduleDecision::Dialog
     );
+}
+
+#[test]
+fn is_cooldown_error_only_matches_refused_cooldown_code() {
+    assert!(is_cooldown_error(&ClientError::Refused {
+        message: "Wait for cooldown".into(),
+        code: Some(ErrorCode::Cooldown),
+    }));
+
+    for non_cooldown in [
+        ClientError::Refused {
+            message: "Locked".into(),
+            code: Some(ErrorCode::Locked),
+        },
+        ClientError::Refused {
+            message: "Not found".into(),
+            code: Some(ErrorCode::NotFound),
+        },
+        ClientError::Refused {
+            message: "Refused without code".into(),
+            code: None,
+        },
+        ClientError::ServiceNotRunning,
+        ClientError::PermissionDenied,
+        ClientError::SpoofedService,
+        ClientError::Unavailable("socket closed".into()),
+        ClientError::Protocol("bad json".into()),
+    ] {
+        assert!(
+            !is_cooldown_error(&non_cooldown),
+            "expected false for {non_cooldown:?}"
+        );
+    }
+}
+
+#[test]
+fn app_accelerators_define_all_unique_shortcuts() {
+    assert_eq!(
+        APP_ACCELERATORS,
+        &[
+            ("app.quit", &["<Control>q"][..]),
+            ("window.close", &["<Control>w"][..]),
+            ("win.new-block", &["<Control>n"][..]),
+            ("win.focus-search", &["<Control>f"][..]),
+            ("win.nav-focus", &["<Control>1"][..]),
+            ("win.nav-freeze", &["<Control>2"][..]),
+            ("win.nav-stats", &["<Control>3"][..]),
+            ("win.nav-settings", &["<Control>4"][..]),
+        ]
+    );
+
+    let mut actions = HashSet::new();
+    let mut accels = HashSet::new();
+    for &(action, keys) in APP_ACCELERATORS {
+        assert!(actions.insert(action), "duplicate action: {action}");
+        assert!(!keys.is_empty(), "empty accelerators for {action}");
+        for &key in keys {
+            assert!(accels.insert(key), "duplicate accelerator: {key}");
+        }
+    }
+}
+
+#[test]
+fn about_version_marks_zero_major_releases_as_beta() {
+    assert_eq!(about_version("0.1.0"), "0.1.0 (beta)");
+    assert_eq!(about_version("0.12.3-rc1"), "0.12.3-rc1 (beta)");
+    assert_eq!(about_version("1.0.0"), "1.0.0");
+    assert_eq!(about_version("2.4.1"), "2.4.1");
 }

@@ -102,22 +102,65 @@ function Wait-Until([scriptblock]$cond, [int]$seconds = 15) {
     }
     [bool](& $cond)
 }
-function Stop-Block([string]$name) {
+function Start-BlockExit([string]$name) {
     $ErrorActionPreference = 'Continue'
-    $out = & $ctl stop $name 2>&1 | Out-String
-    $code = $LASTEXITCODE
-    $ErrorActionPreference = 'Stop'
-    Write-Host "> deepworkctl stop $name`n$out"
-    if ($code -eq 0) { return }
-    Check ($out -match 'Exit ready') "deepworkctl stop $name starts exit cooldown"
-    Start-Sleep -Seconds 30
-    Check (Wait-Until {
-        $ErrorActionPreference = 'Continue'
-        & $ctl stop $name *> $null
-        $ok = $LASTEXITCODE -eq 0
+    try {
+        $out = & $ctl stop $name 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
         $ErrorActionPreference = 'Stop'
+    }
+    Write-Host "> deepworkctl stop $name`n$out"
+    if ($code -eq 0) {
+        return [pscustomobject]@{
+            Name      = $name
+            StartedAt = Get-Date
+            Stopped   = $true
+        }
+    }
+    Check ($out -match 'Exit ready') "deepworkctl stop $name starts exit cooldown"
+    [pscustomobject]@{
+        Name      = $name
+        StartedAt = Get-Date
+        Stopped   = $false
+    }
+}
+function Complete-BlockExit(
+    [psobject]$exit,
+    [int]$CooldownSeconds = 30,
+    [int]$PollTimeoutSeconds = 15
+) {
+    if ($exit.Stopped) { return }
+    $name = $exit.Name
+    $elapsed = [math]::Max(0.0, ((Get-Date) - $exit.StartedAt).TotalSeconds)
+    $remaining = [int][math]::Max(0, [math]::Ceiling($CooldownSeconds - $elapsed))
+    if ($remaining -gt 0) {
+        Start-Sleep -Seconds $remaining
+    }
+    $state = @{ LastOut = '' }
+    $tryStop = {
+        $ErrorActionPreference = 'Continue'
+        try {
+            $state.LastOut = & $ctl stop $name 2>&1 | Out-String
+            $ok = $LASTEXITCODE -eq 0
+        } finally {
+            $ErrorActionPreference = 'Stop'
+        }
         $ok
-    } 15) "deepworkctl stop $name succeeds after cooldown"
+    }
+    $stopped = Wait-Until $tryStop $PollTimeoutSeconds
+    if (-not $stopped -and $state.LastOut -match 'Exit ready') {
+        Write-Host "note: exit cooldown for $name expired; waiting ${CooldownSeconds}s for fresh cooldown"
+        if ($CooldownSeconds -gt 0) {
+            Start-Sleep -Seconds $CooldownSeconds
+        }
+        $stopped = Wait-Until $tryStop $PollTimeoutSeconds
+    }
+    Check $stopped "deepworkctl stop $name succeeds after cooldown"
+}
+function Stop-Block([string]$name) {
+    $exit = Start-BlockExit $name
+    Complete-BlockExit $exit
 }
 function ServiceUp {
     for ($i = 0; $i -lt 40; $i++) {
@@ -342,11 +385,7 @@ Check (Test-Path $asked) 'it was asked to close first'
 $again = Start-Pinger 'blockme'
 Check ($again.WaitForExit(5000)) 'a blocked program is closed when it starts'
 Check (-not $keep.HasExited) 'another program keeps running'
-Stop-Block 'Apps'
-$after = Start-Pinger 'blockme'
-Wait-Until { $after.HasExited } 2 | Out-Null
-Check (-not $after.HasExited) 'the program runs after the block'
-Stop-Process -Id $after.Id, $keep.Id -Force
+Stop-Process -Id $keep.Id -Force
 
 # Microsoft Defender, where the runner has it running: nothing of ours is
 # flagged, and it leaves the blocks in the hosts file alone.
@@ -368,6 +407,11 @@ if ($Fast) {
         Write-Host "note: Microsoft Defender isn't running on this runner"
     }
 }
+
+# Arm both exit cooldowns after the Defender scan so their 30-second countdowns
+# overlap with the independent GUI, app picker, FPS, and crash-restart checks.
+$appsExit = Start-BlockExit 'Apps'
+$testExit = Start-BlockExit 'Test'
 
 # The app, from the installed copy (MSYS2 isn't on the PATH here, so the
 # bundle must be complete). Render all three pages in one launch.
@@ -444,7 +488,13 @@ Wait-Until {
 Check (ServiceUp) 'the service restarts after being killed'
 Check (@(Get-Process deepwork-daemon).Count -eq 1) 'only one service process'
 
-Stop-Block 'Test'
+Complete-BlockExit $appsExit
+$after = Start-Pinger 'blockme'
+Wait-Until { $after.HasExited } 2 | Out-Null
+Check (-not $after.HasExited) 'the program runs after the block'
+Stop-Process -Id $after.Id -Force
+
+Complete-BlockExit $testExit
 Wait-Until {
     -not ((Get-Content $hosts -Raw) -match 'example\.com') -and -not ((Blocklist) -contains 'example.com')
 } 10 | Out-Null
