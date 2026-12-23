@@ -4699,3 +4699,257 @@ fn commitment_error_messages_match_lock_kind() {
         assert_eq!(weakening_err.message, expected_weakening);
     }
 }
+
+#[test]
+fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_committed() {
+    let start = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start) as u32;
+    let inside_60m = start - 30.0 * 60.0;
+    let outside_60m = start - 61.0 * 60.0;
+
+    // 1. Strict weekly block starting in 30m with warning_minutes=[60].
+    let (mut d, _id) = daemon_with(
+        BlockConfig {
+            name: "WeeklyStrict".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.settings.warning_minutes = vec![60, 15];
+
+    // Inside the 60m horizon: shrinking commitment_horizon_minutes() via SetSettings is refused.
+    assert!(d.status(inside_60m).blocks[0].commitment_locked);
+    let r_clear = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_60m,
+    );
+    assert!(!r_clear.ok);
+    assert_eq!(r_clear.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.settings.warning_minutes, vec![60, 15]);
+
+    let r_shrink = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![15],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_60m,
+    );
+    assert!(!r_shrink.ok);
+    assert_eq!(r_shrink.error_code, Some(ErrorCode::Locked));
+
+    // Inside the 60m horizon: shrinking via ImportConfig (Merge and Replace) is also refused.
+    for mode in [ImportMode::Merge, ImportMode::Replace] {
+        let bundle = ExportBundle {
+            format_version: EXPORT_FORMAT_VERSION,
+            exported_at: Some(inside_60m),
+            deepwork_version: Some(deepwork_core::VERSION.into()),
+            blocks: Vec::new(),
+            custom_lists: Vec::new(),
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+            stats: None,
+            sessions: None,
+        };
+        let r_import = d.handle(
+            Request::ImportConfig {
+                bundle,
+                mode,
+                import_stats: false,
+            },
+            inside_60m,
+        );
+        assert!(!r_import.ok, "ImportConfig ({mode:?}) must fail");
+        assert_eq!(r_import.error_code, Some(ErrorCode::Locked));
+        assert_eq!(d.p.settings.warning_minutes, vec![60, 15]);
+    }
+
+    // Keeping commitment_horizon_minutes() unchanged ([60, 15] -> [60]) is allowed.
+    let r_same = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![60],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_60m,
+    );
+    assert!(r_same.ok, "{:?}", r_same.error);
+    assert_eq!(d.p.settings.warning_minutes, vec![60]);
+
+    // Increasing warning_minutes ([15] -> [30]) while inside horizon is allowed.
+    d.p.settings.warning_minutes = vec![15];
+    let inside_15m = start - 10.0 * 60.0;
+    assert!(d.status(inside_15m).blocks[0].commitment_locked);
+    let r_inc = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![30],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_15m,
+    );
+    assert!(r_inc.ok, "{:?}", r_inc.error);
+    assert_eq!(d.p.settings.warning_minutes, vec![30]);
+
+    // Changing [5, 1] -> [] keeps horizon at the 5-minute floor, so it is allowed.
+    d.p.settings.warning_minutes = vec![5, 1];
+    let inside_5m = start - 2.0 * 60.0;
+    assert!(d.status(inside_5m).blocks[0].commitment_locked);
+    let r_floor = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_5m,
+    );
+    assert!(r_floor.ok, "{:?}", r_floor.error);
+    assert!(d.p.settings.warning_minutes.is_empty());
+
+    // Outside the commitment horizon: shrinking warning_minutes succeeds.
+    d.p.settings.warning_minutes = vec![60];
+    assert!(!d.status(outside_60m).blocks[0].commitment_locked);
+    let r_outside = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+        },
+        outside_60m,
+    );
+    assert!(r_outside.ok, "{:?}", r_outside.error);
+    assert!(d.p.settings.warning_minutes.is_empty());
+}
+
+#[test]
+fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings_unlock() {
+    let now = 1_800_000_000.0;
+    let start_ts = now + 30.0 * 60.0;
+    let end_ts = start_ts + 3600.0;
+
+    // 1. LockKind::None inside the horizon never blocks shrinking warning_minutes.
+    let (mut d_none, id_none) = daemon_with(
+        BlockConfig {
+            name: "NoLock".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d_none.p.settings.warning_minutes = vec![60];
+    assert!(
+        d_none
+            .handle(
+                Request::ScheduleSession {
+                    id: id_none,
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+    );
+    let r_none = d_none.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d_none.p.settings.clone()
+            },
+        },
+        now,
+    );
+    assert!(r_none.ok, "{:?}", r_none.error);
+
+    // 2. Random-locked one-off session (schedule_enabled=false) inside 60m horizon:
+    //    refused until UnlockScope::Settings succeeds, then allowed.
+    let (mut d_rand, id_rand) = daemon_with(
+        BlockConfig {
+            name: "OneOffRand".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::Random,
+            random_length: 24,
+            ..Default::default()
+        },
+        None,
+    );
+    d_rand.p.settings.warning_minutes = vec![60];
+    assert!(
+        d_rand
+            .handle(
+                Request::ScheduleSession {
+                    id: id_rand.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+    );
+    assert!(d_rand.status(now).blocks[0].commitment_locked);
+    let r_locked = d_rand.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d_rand.p.settings.clone()
+            },
+        },
+        now,
+    );
+    assert!(!r_locked.ok);
+    assert_eq!(r_locked.error_code, Some(ErrorCode::Locked));
+
+    // Unlock settings via Random challenge, then shrinking warning_minutes succeeds.
+    let ch = d_rand.handle(
+        Request::UnlockChallenge {
+            id: id_rand.clone(),
+            scope: UnlockScope::Settings,
+        },
+        now,
+    );
+    assert!(ch.ok, "{:?}", ch.error);
+    let text = ch.data.as_str().unwrap().to_string();
+    let typed_at = now + min_typing_seconds(text.chars().count()) + 1.0;
+    assert!(
+        d_rand
+            .handle(
+                Request::Unlock {
+                    id: id_rand,
+                    response: text,
+                    scope: UnlockScope::Settings,
+                },
+                typed_at,
+            )
+            .ok
+    );
+    assert!(!d_rand.status(typed_at).blocks[0].commitment_locked);
+    let r_unlocked = d_rand.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d_rand.p.settings.clone()
+            },
+        },
+        typed_at,
+    );
+    assert!(r_unlocked.ok, "{:?}", r_unlocked.error);
+    assert!(d_rand.p.settings.warning_minutes.is_empty());
+}
