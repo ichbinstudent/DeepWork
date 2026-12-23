@@ -9,10 +9,10 @@ fn skip_suppresses_schedule() {
         ..Default::default()
     });
     let now = ts(2026, 11, MON, 12, 0);
-    assert!(b.enforcing(now));
+    assert!(b.in_window(now) && !b.on_break(now));
     b.rt.skip_until = now + 60.0;
-    assert!(!b.enforcing(now));
-    assert!(b.enforcing(now + 61.0));
+    assert!(!(b.in_window(now) && !b.on_break(now)));
+    assert!(b.in_window(now + 61.0) && !b.on_break(now + 61.0));
 }
 
 #[test]
@@ -26,8 +26,8 @@ fn pomodoro_cycles() {
     b.rt.session_until = 1.0 + 7200.0;
     assert_eq!(b.pomodoro(1.0 + 60.0), Some((false, 24.0 * 60.0)));
     assert!(b.on_break(1.0 + 26.0 * 60.0));
-    assert!(!b.enforcing(1.0 + 26.0 * 60.0));
-    assert!(b.enforcing(1.0 + 31.0 * 60.0));
+    assert!(!(b.in_window(1.0 + 26.0 * 60.0) && !b.on_break(1.0 + 26.0 * 60.0)));
+    assert!(b.in_window(1.0 + 31.0 * 60.0) && !b.on_break(1.0 + 31.0 * 60.0));
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn filter_lists() {
     .unwrap();
     assert!(base.effective_websites().contains("instagram.com"));
     assert!(base.effective_websites().contains("example.org"));
-    assert!(!base.blocks_nothing());
+    assert!(!base.blocks_nothing_with(&[]));
     assert!(
         validate_config(BlockConfig {
             lists: vec!["nope".into()],
@@ -101,7 +101,7 @@ fn website_allowlist_and_exceptions_behavior() {
         websites: vec![],
         ..Default::default()
     };
-    assert!(!empty_allow.blocks_nothing());
+    assert!(!empty_allow.blocks_nothing_with(&[]));
     assert!(empty_allow.effective_websites().is_empty());
     assert_eq!(empty_allow.allowed_websites(), Some(&[][..]));
 
@@ -182,12 +182,16 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
             && cfg.allowed_websites().is_none()
             && cfg.effective_apps().is_empty()
             && cfg.allowed_apps().is_none();
-        assert_eq!(cfg.blocks_nothing(), expected, "mismatch for case: {label}");
+        assert_eq!(
+            cfg.blocks_nothing_with(&[]),
+            expected,
+            "mismatch for case: {label}"
+        );
     };
 
     // Empty default block blocks nothing.
     let empty = BlockConfig::default();
-    assert!(empty.blocks_nothing());
+    assert!(empty.blocks_nothing_with(&[]));
     assert_matches_reference("empty default", &empty);
 
     // Empty allowlists still block everything not listed.
@@ -195,14 +199,14 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         website_mode: WebsiteMode::Allow,
         ..Default::default()
     };
-    assert!(!empty_web_allow.blocks_nothing());
+    assert!(!empty_web_allow.blocks_nothing_with(&[]));
     assert_matches_reference("empty website allowlist", &empty_web_allow);
 
     let empty_app_allow = BlockConfig {
         app_mode: AppMode::Allow,
         ..Default::default()
     };
-    assert!(!empty_app_allow.blocks_nothing());
+    assert!(!empty_app_allow.blocks_nothing_with(&[]));
     assert_matches_reference("empty app allowlist", &empty_app_allow);
 
     let empty_both_allow = BlockConfig {
@@ -210,7 +214,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         app_mode: AppMode::Allow,
         ..Default::default()
     };
-    assert!(!empty_both_allow.blocks_nothing());
+    assert!(!empty_both_allow.blocks_nothing_with(&[]));
     assert_matches_reference("empty website and app allowlist", &empty_both_allow);
 
     // Websites all covered by website_exceptions (exact and subdomain) -> blocks nothing.
@@ -223,7 +227,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         website_exceptions: vec!["example.com".into(), "news.org".into()],
         ..Default::default()
     };
-    assert!(all_excepted.blocks_nothing());
+    assert!(all_excepted.blocks_nothing_with(&[]));
     assert_matches_reference("all websites excepted", &all_excepted);
 
     // Hardcore lock ignores website_exceptions for HARDCORE_LIST, so it still blocks.
@@ -231,7 +235,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         lock: LockKind::Hardcore,
         ..all_excepted.clone()
     };
-    assert!(!all_excepted_hardcore.blocks_nothing());
+    assert!(!all_excepted_hardcore.blocks_nothing_with(&[]));
     assert_matches_reference(
         "all websites excepted with hardcore",
         &all_excepted_hardcore,
@@ -243,7 +247,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         website_exceptions: vec!["example.com".into()],
         ..Default::default()
     };
-    assert!(!partially_excepted.blocks_nothing());
+    assert!(!partially_excepted.blocks_nothing_with(&[]));
     assert_matches_reference("partially excepted websites", &partially_excepted);
 
     // All websites excepted but an app is configured -> still blocks.
@@ -251,7 +255,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         apps: vec!["steam".into()],
         ..all_excepted.clone()
     };
-    assert!(!excepted_with_app.blocks_nothing());
+    assert!(!excepted_with_app.blocks_nothing_with(&[]));
     assert_matches_reference("excepted websites with app", &excepted_with_app);
 
     // Unknown filter list id -> blocks nothing.
@@ -259,7 +263,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
         lists: vec!["nonexistent-list-id".into()],
         ..Default::default()
     };
-    assert!(unknown_list.blocks_nothing());
+    assert!(unknown_list.blocks_nothing_with(&[]));
     assert_matches_reference("unknown filter list", &unknown_list);
 
     // Every built-in filter list with all of its websites excepted (normal & hardcore).
@@ -271,7 +275,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
             ..Default::default()
         };
         assert_matches_reference(&format!("list {} excepted normal", list.id), &cfg);
-        assert_eq!(cfg.blocks_nothing(), list.apps.is_empty());
+        assert_eq!(cfg.blocks_nothing_with(&[]), list.apps.is_empty());
 
         let hardcore_cfg = BlockConfig {
             lock: LockKind::Hardcore,
@@ -281,7 +285,7 @@ fn blocks_nothing_matches_effective_sets_across_modes_exceptions_and_hardcore() 
             &format!("list {} excepted hardcore", list.id),
             &hardcore_cfg,
         );
-        assert!(!hardcore_cfg.blocks_nothing());
+        assert!(!hardcore_cfg.blocks_nothing_with(&[]));
     }
 }
 
@@ -295,7 +299,7 @@ fn path_exceptions_keep_parent_domain_in_effective_websites_and_blocks_nothing_f
     let eff = cfg.effective_websites();
     assert!(eff.contains("youtube.com"));
     assert!(eff.contains("reddit.com/r/all"));
-    assert!(!cfg.blocks_nothing());
+    assert!(!cfg.blocks_nothing_with(&[]));
 
     // A bare domain exception still excludes path rules under that domain.
     let excluded_path = BlockConfig {
@@ -304,7 +308,7 @@ fn path_exceptions_keep_parent_domain_in_effective_websites_and_blocks_nothing_f
         ..Default::default()
     };
     assert!(excluded_path.effective_websites().is_empty());
-    assert!(excluded_path.blocks_nothing());
+    assert!(excluded_path.blocks_nothing_with(&[]));
 }
 
 #[test]
@@ -489,7 +493,7 @@ fn window_titles_only_block_is_active_and_legacy_json_deserializes() {
         window_titles: vec!["*sports*".into()],
         ..Default::default()
     };
-    assert!(!titles_only.blocks_nothing());
+    assert!(!titles_only.blocks_nothing_with(&[]));
 
     // Legacy JSON without `window_titles` deserializes cleanly with an empty list.
     let legacy = r#"{"name": "Legacy", "websites": ["example.com"], "apps": ["steam"]}"#;
@@ -682,14 +686,14 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
     weekly.rt.pomodoro_override = Some(extreme_ov);
     // Before schedule starts (manual-only): weakening override is active.
     assert!(weekly.on_break(start + 2.0 * 60.0));
-    assert!(!weekly.enforcing(start + 2.0 * 60.0));
+    assert!(!(weekly.in_window(start + 2.0 * 60.0) && !weekly.on_break(start + 2.0 * 60.0)));
     // Once weekly schedule starts: falls back to saved BlockConfig (no breaks).
     assert_eq!(
         weekly.effective_pomodoro(start + 15.0 * 60.0),
         PomodoroOverride::disabled()
     );
     assert!(!weekly.on_break(start + 15.0 * 60.0));
-    assert!(weekly.enforcing(start + 15.0 * 60.0));
+    assert!(weekly.in_window(start + 15.0 * 60.0) && !weekly.on_break(start + 15.0 * 60.0));
 
     // 2. Overlapping one-off session suppresses a weakening override.
     let mut one_off = Block::new(BlockConfig {
@@ -702,7 +706,7 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
     one_off.rt.pomodoro_override = Some(extreme_ov);
     assert!(one_off.on_break(start + 2.0 * 60.0));
     assert!(!one_off.on_break(start + 15.0 * 60.0));
-    assert!(one_off.enforcing(start + 15.0 * 60.0));
+    assert!(one_off.in_window(start + 15.0 * 60.0) && !one_off.on_break(start + 15.0 * 60.0));
 
     // 3. Overlapping daily-usage-exhausted window suppresses a weakening override.
     let mut usage = Block::new(BlockConfig {
@@ -720,7 +724,7 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
         PomodoroOverride::disabled()
     );
     assert!(!usage.on_break(start + 2.0 * 60.0));
-    assert!(usage.enforcing(start + 2.0 * 60.0));
+    assert!(usage.in_window(start + 2.0 * 60.0) && !usage.on_break(start + 2.0 * 60.0));
 
     // 4. Stricter override (disabling breaks on a Pomodoro-configured block)
     // remains allowed during an overlapping non-manual window.
@@ -740,7 +744,7 @@ fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
         PomodoroOverride::disabled()
     );
     assert!(!stricter.on_break(start + 26.0 * 60.0));
-    assert!(stricter.enforcing(start + 26.0 * 60.0));
+    assert!(stricter.in_window(start + 26.0 * 60.0) && !stricter.on_break(start + 26.0 * 60.0));
 }
 
 #[test]

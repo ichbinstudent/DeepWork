@@ -156,7 +156,7 @@ fn usage_limit_clock_jump_and_monotonic_delta_safety() {
 
     // Huge monotonic delta (e.g. system sleep) is clamped to 5 seconds.
     d.record_metered_usage(T + 3600.0, 3600.0, HashSet::from([id.clone()]));
-    assert!((d.p.blocks[0].usage_used_today(T) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[0].usage_used_today_in(T, &current_zone()) - 5.0).abs() < 0.01);
 
     // Exhaust quota today, then jump the wall clock forward by 2 days without
     // advancing monotonic time: usage must carry over to the new date key.
@@ -524,10 +524,13 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
             "unexpected epoch timestamp in message for {lock:?}: {err}"
         );
 
-        // After local midnight, usage_used_today resets to 0 and settings unlock cleanly.
+        // After local midnight, usage_used_today_in resets to 0 and settings unlock cleanly.
         let after_midnight = midnight + 5.0;
         d.tick(after_midnight, 305.0, 305.0);
-        assert_eq!(d.p.blocks[0].usage_used_today(after_midnight), 0.0);
+        assert_eq!(
+            d.p.blocks[0].usage_used_today_in(after_midnight, &current_zone()),
+            0.0
+        );
         let st_after = d.block_status(&d.p.blocks[0], after_midnight);
         assert!(!st_after.settings_locked, "{lock:?}");
         let del_after = d.handle(Request::DeleteBlock { id }, after_midnight);
@@ -771,8 +774,8 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     d.record_metered_usage_with_activity(T + 5.0, 5.0, metered.clone(), true);
     let focus_after_active = d.p.stats[&today_key(T + 5.0)].focus_seconds;
     assert!((focus_after_active - 5.0).abs() < 0.01);
-    assert!((d.p.blocks[1].usage_used_today(T + 5.0) - 5.0).abs() < 0.01);
-    assert!((d.p.blocks[2].usage_used_today(T + 5.0) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[1].usage_used_today_in(T + 5.0, &current_zone()) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[2].usage_used_today_in(T + 5.0, &current_zone()) - 5.0).abs() < 0.01);
     assert!(d.block_status(&d.p.blocks[1], T + 5.0).usage_metering);
 
     // Idle/locked tick: neither focus_seconds nor app/website usage_used advances,
@@ -781,8 +784,8 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     d.record_metered_usage_with_activity(T + 10.0, 5.0, metered.clone(), false);
     let focus_after_idle = d.p.stats[&today_key(T + 10.0)].focus_seconds;
     assert!((focus_after_idle - 5.0).abs() < 0.01);
-    assert!((d.p.blocks[1].usage_used_today(T + 10.0) - 5.0).abs() < 0.01);
-    assert!((d.p.blocks[2].usage_used_today(T + 10.0) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[1].usage_used_today_in(T + 10.0, &current_zone()) - 5.0).abs() < 0.01);
+    assert!((d.p.blocks[2].usage_used_today_in(T + 10.0, &current_zone()) - 5.0).abs() < 0.01);
     assert!(!d.block_status(&d.p.blocks[1], T + 10.0).usage_metering);
     assert!(!d.block_status(&d.p.blocks[2], T + 10.0).usage_metering);
 
@@ -791,6 +794,6 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     d.record_metered_usage_with_activity(T + 15.0, 5.0, metered, true);
     let focus_after_resume = d.p.stats[&today_key(T + 15.0)].focus_seconds;
     assert!((focus_after_resume - 10.0).abs() < 0.01);
-    assert!((d.p.blocks[1].usage_used_today(T + 15.0) - 10.0).abs() < 0.01);
-    assert!((d.p.blocks[2].usage_used_today(T + 15.0) - 10.0).abs() < 0.01);
+    assert!((d.p.blocks[1].usage_used_today_in(T + 15.0, &current_zone()) - 10.0).abs() < 0.01);
+    assert!((d.p.blocks[2].usage_used_today_in(T + 15.0, &current_zone()) - 10.0).abs() < 0.01);
 }

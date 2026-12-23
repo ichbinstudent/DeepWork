@@ -104,7 +104,7 @@ fn a_new_break_rhythm_starts_with_focus() {
     d.tick(T + 1.0, 1.0, 1.0);
     let t = T + 33.0 * 60.0;
     d.tick(t, 1.0, 1.0);
-    assert!(d.p.blocks[0].enforcing(t));
+    assert!(d.block_status(&d.p.blocks[0], t).enforcing);
     for (every, length) in [(30, 5), (30, 1)] {
         let mut cfg = (*d.p.blocks[0].config).clone();
         (cfg.break_every, cfg.break_length) = (every, length);
@@ -122,7 +122,7 @@ fn a_new_break_rhythm_starts_with_focus() {
             Some((false, (every as f64 - 1.0) * 60.0))
         );
         d.tick(t + 60.0, 1.0, 1.0);
-        assert!(d.p.blocks[0].enforcing(t + 60.0));
+        assert!(d.block_status(&d.p.blocks[0], t + 60.0).enforcing);
     }
 }
 
@@ -143,7 +143,7 @@ fn earlier_schedule_time_keeps_the_break_rhythm() {
         if tick_first {
             d.tick(T, 1.0, 1.0);
         }
-        assert!(d.p.blocks[0].enforcing(T));
+        assert!(d.block_status(&d.p.blocks[0], T).enforcing);
         // 25 more minutes before it: the window has run for 58 minutes, which
         // counted from its new start would be a break.
         let mut earlier = cfg.clone();
@@ -158,7 +158,10 @@ fn earlier_schedule_time_keeps_the_break_rhythm() {
         );
         assert!(r.ok, "{:?}", r.error);
         d.tick(T + 1.0, 1.0, 1.0);
-        assert!(d.p.blocks[0].enforcing(T + 1.0), "tick first: {tick_first}");
+        assert!(
+            d.block_status(&d.p.blocks[0], T + 1.0).enforcing,
+            "tick first: {tick_first}"
+        );
     }
 }
 
