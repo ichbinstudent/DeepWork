@@ -241,7 +241,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         ],
         "win": ["Discord", "Steam", "ab"],
         "windowTitles": ["*YouTube*", "discord"],
-        "apps": ["C:\\Program Files\\Steam\\steam.exe", "systemd"],
+        "apps": ["C:\\Program Files\\Steam\\steam.exe", "deepwork-daemon"],
         "schedule": [{"day": "mon", "start": "09:00"}],
         "folders": ["C:\\Games"]
     }"#;
@@ -253,7 +253,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
     assert_eq!(imported.imported_window_titles, 3);
     assert_eq!(imported.imported_apps, 1);
     assert_eq!(imported.imported_usage_limits, 0);
-    // Skipped: /.*gaming.*/, chrome://extensions, "ab" (short title), "systemd" (protected app),
+    // Skipped: /.*gaming.*/, chrome://extensions, "ab" (short title), "deepwork-daemon" (protected app),
     // 1 schedule, 1 folder = 6
     assert_eq!(imported.skipped_rules, 6);
     assert_eq!(imported.bundle.format_version, EXPORT_FORMAT_VERSION);
