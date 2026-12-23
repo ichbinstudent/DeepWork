@@ -2,6 +2,7 @@
 
 mod focus;
 mod quick_start;
+mod readiness;
 mod search;
 mod state;
 
@@ -14,6 +15,7 @@ use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
 
 use crate::a11y;
+use crate::backup;
 use crate::block_actions::{BreakAction, StopAction, UnlockActionState, break_action, stop_action};
 use crate::dialogs;
 use crate::editor;
@@ -30,6 +32,7 @@ use crate::window::Ctx;
 
 use focus::{ReturnFocusTargets, attach_return_focus_handler};
 use quick_start::{QuickStartController, build_start_session_button};
+use readiness::SetupReadinessCard;
 use search::{SearchController, filter_blocks, should_show_search_empty};
 #[cfg(test)]
 pub(crate) use state::format_focus_subtitle;
@@ -378,7 +381,7 @@ struct HeroWidgets {
 }
 
 impl HeroWidgets {
-    fn new(ctx: &Rc<Ctx>, create_btn: &gtk::Button, quick_start_btn: &gtk::Button) -> Self {
+    fn new(ctx: &Rc<Ctx>, create_actions: &adw::WrapBox, quick_start_btn: &gtk::Button) -> Self {
         let hero = gtk::Box::builder().spacing(32).build();
         hero.add_css_class("hero");
         let ring = Ring::new(176);
@@ -401,7 +404,7 @@ impl HeroWidgets {
             .build();
         info.append(&title);
         info.append(&subtitle);
-        info.append(create_btn);
+        info.append(create_actions);
         info.append(quick_start_btn);
         hero.append(&info);
 
@@ -500,7 +503,9 @@ struct ListWidgets {
     others_list: gtk::ListBox,
     search: SearchController,
     start_session_btn: gtk::Button,
+    create_actions: adw::WrapBox,
     create_btn: gtk::Button,
+    import_btn: gtk::Button,
     new_btn: gtk::Button,
     starters: StarterSection,
     live_rows: RefCell<Vec<(gtk::Label, String)>>,
@@ -593,7 +598,9 @@ impl ListWidgets {
         now: f64,
     ) {
         if status.blocks.is_empty() {
+            self.create_actions.set_visible(true);
             self.create_btn.set_visible(true);
+            self.import_btn.set_visible(true);
             self.starters.sync(true, &ctx.store.capabilities());
         }
 
@@ -616,6 +623,8 @@ impl ListWidgets {
                 self.new_btn.upcast_ref(),
             ];
             set_visible_with_fallback(&self.create_btn, false, &empty_hide_fallbacks);
+            set_visible_with_fallback(&self.import_btn, false, &empty_hide_fallbacks);
+            set_visible_with_fallback(&self.create_actions, false, &empty_hide_fallbacks);
             set_visible_with_fallback(self.starters.widget(), false, &empty_hide_fallbacks);
             self.starters.sync(false, &ctx.store.capabilities());
         }
@@ -625,6 +634,7 @@ impl ListWidgets {
 struct DashboardUpdater {
     ctx: Rc<Ctx>,
     hero: HeroWidgets,
+    readiness: SetupReadinessCard,
     lists: Rc<ListWidgets>,
     quick_start: QuickStartController,
     sig: RefCell<DashboardSig>,
@@ -637,12 +647,14 @@ impl DashboardUpdater {
     fn new(
         ctx: Rc<Ctx>,
         hero: HeroWidgets,
+        readiness: SetupReadinessCard,
         lists: Rc<ListWidgets>,
         quick_start: QuickStartController,
     ) -> Self {
         Self {
             ctx,
             hero,
+            readiness,
             lists,
             quick_start,
             sig: RefCell::new(DashboardSig::default()),
@@ -656,6 +668,7 @@ impl DashboardUpdater {
         let Some(s) = self.ctx.store.status() else {
             return;
         };
+        let caps = self.ctx.store.capabilities();
         let now = deepwork_core::now();
         let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
         let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
@@ -664,6 +677,7 @@ impl DashboardUpdater {
             *self.last_start_cache.borrow_mut() = prefs::last_start();
             self.lists.rebuild(&self.ctx, &s, &active, &idle, now);
         }
+        self.readiness.update(&s, &caps);
         self.lists.update_live_subtitles(&s, now);
 
         let frozen = s.frozen_until > now;
@@ -713,10 +727,33 @@ fn build_create_button(ctx: &Rc<Ctx>) -> gtk::Button {
         lbl.set_justify(gtk::Justification::Center);
     }
     create_btn.set_halign(gtk::Align::Start);
-    create_btn.set_margin_top(14);
     let ctx = ctx.clone();
     create_btn.connect_clicked(move |_| editor::open(&ctx, None));
     create_btn
+}
+
+fn build_import_button(ctx: &Rc<Ctx>) -> gtk::Button {
+    let import_btn = text_button("Import from Cold Turkey, LeechBlock, or backup", &["pill"]);
+    if let Some(lbl) = import_btn.child().and_downcast::<gtk::Label>() {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        lbl.set_justify(gtk::Justification::Center);
+    }
+    import_btn.set_halign(gtk::Align::Start);
+    let ctx = ctx.clone();
+    import_btn.connect_clicked(move |_| backup::import_dialog(&ctx));
+    import_btn
+}
+
+fn build_empty_actions(create_btn: &gtk::Button, import_btn: &gtk::Button) -> adw::WrapBox {
+    let actions = adw::WrapBox::builder()
+        .child_spacing(10)
+        .line_spacing(8)
+        .margin_top(14)
+        .build();
+    actions.append(create_btn);
+    actions.append(import_btn);
+    actions
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -735,9 +772,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
 
     // ---------------------------------------------------------------- hero
     let create_btn = build_create_button(ctx);
+    let import_btn = build_import_button(ctx);
+    let create_actions = build_empty_actions(&create_btn, &import_btn);
     let quick_start = QuickStartController::new();
-    let hero_widgets = HeroWidgets::new(ctx, &create_btn, &quick_start.button);
+    let hero_widgets = HeroWidgets::new(ctx, &create_actions, &quick_start.button);
     content.append(&hero_widgets.hero);
+
+    let readiness = SetupReadinessCard::new(ctx);
+    content.append(readiness.widget());
 
     let starters = StarterSection::new(ctx);
     content.append(starters.widget());
@@ -780,6 +822,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&others);
     content.append(&search.search_empty);
 
+    readiness.set_focus_fallbacks(vec![
+        create_btn.clone().upcast(),
+        running_list.clone().upcast(),
+        others_list.clone().upcast(),
+        new_btn.clone().upcast(),
+    ]);
+
     starters.set_focus_fallbacks(vec![
         running_list.clone().upcast(),
         others_list.clone().upcast(),
@@ -804,7 +853,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         others_list,
         search: search.clone(),
         start_session_btn,
+        create_actions,
         create_btn,
+        import_btn,
         new_btn,
         starters,
         live_rows: RefCell::default(),
@@ -822,7 +873,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         );
     }
 
-    let updater = DashboardUpdater::new(ctx.clone(), hero_widgets, list_widgets, quick_start);
+    let updater = DashboardUpdater::new(
+        ctx.clone(),
+        hero_widgets,
+        readiness,
+        list_widgets,
+        quick_start,
+    );
     updater.update();
     ctx.store.subscribe_ui(move || updater.update());
 
