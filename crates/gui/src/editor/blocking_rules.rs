@@ -1,5 +1,6 @@
 //! Website and application controls for the block editor.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::apps;
 use crate::dialogs;
 use crate::util::{
     AsyncFocusGuard, decorative_gicon, decorative_icon, focus_listbox, has_focus_within,
-    icon_button_labeled, pill, plural, present_alert_dialog_with_focus, rebuild_listbox,
+    icon_button_labeled, pill, plural, present_alert_dialog_with_focus, rebuild_listbox, row_key,
     set_control_name, set_row_key,
 };
 
@@ -945,6 +946,116 @@ fn import_sites(ed: &Rc<Editor>) {
     );
 }
 
+fn apps_group_title(mode: AppMode, count: usize) -> String {
+    let title = match mode {
+        AppMode::Block => "Applications",
+        AppMode::Allow => "Allowed applications",
+    };
+    if count == 0 {
+        title.to_string()
+    } else {
+        format!("{title} ({count})")
+    }
+}
+
+fn build_app_row(
+    ed: &Rc<Editor>,
+    rule: &str,
+    removable: bool,
+    installed: &[apps::AppEntry],
+    index: &apps::AppRuleIndex,
+) -> adw::ActionRow {
+    let (name, icon) = index.describe_rule(rule, installed);
+    let row = adw::ActionRow::builder()
+        .title(glib::markup_escape_text(&name).as_str())
+        .build();
+    set_row_key(&row, rule);
+    if name != *rule {
+        row.set_subtitle(&glib::markup_escape_text(rule));
+    }
+    row.add_prefix(&decorative_gicon(
+        icon.as_ref(),
+        "application-x-executable-symbolic",
+        24,
+    ));
+    let rm = icon_button_labeled(
+        "user-trash-symbolic",
+        "Remove",
+        &format!("Remove app {name}"),
+    );
+    set_control_name(&rm, "remove");
+    rm.set_sensitive(removable);
+    let (ed2, rule_owned) = (ed.clone(), rule.to_string());
+    rm.connect_clicked(move |_| {
+        ed2.draft.borrow_mut().remove_app(&rule_owned);
+        render_apps(&ed2);
+    });
+    row.add_suffix(&rm);
+    row
+}
+
+fn listbox_row_count(list: &gtk::ListBox) -> usize {
+    let mut count = 0;
+    let mut child = list.first_child();
+    while let Some(c) = child {
+        if c.is::<gtk::ListBoxRow>() {
+            count += 1;
+        }
+        child = c.next_sibling();
+    }
+    count
+}
+
+fn sync_app_rows_incremental(
+    ed: &Rc<Editor>,
+    mode: AppMode,
+    added: &[String],
+    removed: &[String],
+    expected_total: usize,
+) {
+    if !added.is_empty() {
+        let installed = ed.installed.borrow();
+        let installed_index = ed.installed_index.borrow();
+        let draft = ed.draft.borrow();
+        for rule in added {
+            let row = build_app_row(
+                ed,
+                rule,
+                draft.removable_app(rule),
+                &installed,
+                &installed_index,
+            );
+            ed.apps.prepend(&row);
+        }
+    }
+    if !removed.is_empty() {
+        let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        let mut to_remove = Vec::with_capacity(removed_set.len());
+        let mut child = ed.apps.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            if let Ok(row) = c.downcast::<gtk::ListBoxRow>()
+                && row_key(&row).is_some_and(|k| removed_set.contains(k.as_str()))
+            {
+                to_remove.push(row);
+                if to_remove.len() == removed_set.len() {
+                    break;
+                }
+            }
+            child = next;
+        }
+        for row in to_remove {
+            ed.apps.remove(&row);
+        }
+    }
+    ed.apps.set_visible(expected_total > 0);
+    ed.apps_group
+        .set_title(&apps_group_title(mode, expected_total));
+    if listbox_row_count(&ed.apps) != expected_total {
+        render_apps(ed);
+    }
+}
+
 pub(super) fn render_apps(ed: &Rc<Editor>) {
     let (list, mode, can_add) = {
         let draft = ed.draft.borrow();
@@ -955,14 +1066,12 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
         )
     };
     let caps = ed.ctx.store.capabilities();
-    let (title, description, add) = match mode {
+    let (description, add) = match mode {
         AppMode::Block => (
-            "Applications",
             "Closed as soon as they start while the block is on.".to_string(),
             "Add by process name, e.g. steam",
         ),
         AppMode::Allow if caps.app_allowlist => (
-            "Allowed applications",
             if cfg!(target_os = "linux") {
                 "Every other app is closed while the block is on. On Linux, allowed apps \
                  must be root-owned system executables (symlinks resolve automatically), \
@@ -981,7 +1090,6 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
             },
         ),
         AppMode::Allow => (
-            "Allowed applications",
             format!(
                 "Blocking all apps except these isn't available on {} yet. \
                  Apps of filter lists are still blocked.",
@@ -996,43 +1104,23 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
     ed.add_app.set_title(add);
     ed.add_app.set_sensitive(can_add);
     ed.choose_app.set_sensitive(can_add);
-    ed.apps_group.set_title(&if list.is_empty() {
-        title.to_string()
-    } else {
-        format!("{title} ({})", list.len())
-    });
+    ed.apps_group.set_title(&apps_group_title(mode, list.len()));
+    let installed = ed.installed.borrow();
+    let installed_index = ed.installed_index.borrow();
+    let draft = ed.draft.borrow();
     rebuild_listbox(
         &ed.apps,
         &[ed.add_app.upcast_ref(), ed.choose_app.upcast_ref()],
         |apps_box| {
             apps_box.set_visible(!list.is_empty());
             for rule in list.iter().rev() {
-                let (name, icon) = apps::describe_rule(rule, &ed.installed.borrow());
-                let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&name).as_str())
-                    .build();
-                set_row_key(&row, rule);
-                if name != *rule {
-                    row.set_subtitle(&glib::markup_escape_text(rule));
-                }
-                row.add_prefix(&decorative_gicon(
-                    icon.as_ref(),
-                    "application-x-executable-symbolic",
-                    24,
-                ));
-                let rm = icon_button_labeled(
-                    "user-trash-symbolic",
-                    "Remove",
-                    &format!("Remove app {name}"),
+                let row = build_app_row(
+                    ed,
+                    rule,
+                    draft.removable_app(rule),
+                    &installed,
+                    &installed_index,
                 );
-                set_control_name(&rm, "remove");
-                rm.set_sensitive(ed.draft.borrow().removable_app(rule));
-                let (ed2, rule) = (ed.clone(), rule.clone());
-                rm.connect_clicked(move |_| {
-                    ed2.draft.borrow_mut().remove_app(&rule);
-                    render_apps(&ed2);
-                });
-                row.add_suffix(&rm);
                 apps_box.append(&row);
             }
         },
@@ -1276,7 +1364,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             if ed.installed.borrow().is_empty()
                 && let Some(cached) = apps::cached_installed()
             {
-                *ed.installed.borrow_mut() = apps::resolve_installed(cached);
+                ed.set_installed(apps::resolve_installed(cached));
             }
             let ed2 = ed.clone();
             let installed = ed.installed.borrow();
@@ -1287,8 +1375,9 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 selected,
                 fixed,
                 move |entry, active| {
-                    let result = if active {
-                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                    let result: Result<(Vec<String>, Vec<String>), String> = if active {
+                        let before_len = ed2.draft.borrow().config.apps.len();
+                        let add_res = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                             match &entry.allow_path {
                                 Some(path) => {
                                     ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path))
@@ -1300,24 +1389,34 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                             }
                         } else {
                             ed2.draft.borrow_mut().add_apps(&entry.rules)
-                        }
+                        };
+                        add_res.map(|()| {
+                            let added = ed2.draft.borrow().config.apps[before_len..].to_vec();
+                            (added, Vec::new())
+                        })
                     } else {
-                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                        let removed = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                             if let Some(path) = &entry.allow_path {
                                 ed2.draft
                                     .borrow_mut()
-                                    .remove_apps(std::slice::from_ref(path));
+                                    .remove_apps(std::slice::from_ref(path))
+                            } else {
+                                Vec::new()
                             }
                         } else {
-                            ed2.draft.borrow_mut().remove_apps(&entry.rules);
-                        }
-                        Ok(())
+                            ed2.draft.borrow_mut().remove_apps(&entry.rules)
+                        };
+                        Ok((Vec::new(), removed))
                     };
                     match result {
-                        Ok(()) => {
+                        Ok((added, removed)) => {
                             ed2.app_error.clear();
-                            render_apps(&ed2);
-                            Ok(ed2.draft.borrow().config.apps.clone())
+                            let (after_len, updated) = {
+                                let draft = ed2.draft.borrow();
+                                (draft.config.apps.len(), draft.config.apps.clone())
+                            };
+                            sync_app_rows_incremental(&ed2, mode, &added, &removed, after_len);
+                            Ok(updated)
                         }
                         Err(e) => Err(e),
                     }

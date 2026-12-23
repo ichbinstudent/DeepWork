@@ -76,6 +76,7 @@ struct Editor {
     lists_group: adw::PreferencesGroup,
     add_lists: gtk::Button,
     installed: RefCell<Vec<AppEntry>>,
+    installed_index: RefCell<apps::AppRuleIndex>,
     discard_dialog_open: Cell<bool>,
     importing: Cell<bool>,
     import_cancellable: RefCell<Option<gio::Cancellable>>,
@@ -220,6 +221,7 @@ impl Editor {
                         .build(),
                 )
                 .build(),
+            installed_index: RefCell::new(apps::AppRuleIndex::build(&initial_installed)),
             installed: RefCell::new(initial_installed),
             discard_dialog_open: Cell::new(false),
             importing: Cell::new(false),
@@ -242,6 +244,12 @@ impl Editor {
             self.add_window_title.text().as_str(),
             self.password.text().as_str(),
         ) || self.hooks.borrow().normalized() != self.original_hooks.normalized()
+    }
+
+    pub(super) fn set_installed(&self, installed: Vec<AppEntry>) {
+        let index = apps::AppRuleIndex::build(&installed);
+        *self.installed.borrow_mut() = installed;
+        *self.installed_index.borrow_mut() = index;
     }
 
     pub(super) fn cancel_import(&self) {
@@ -324,7 +332,7 @@ fn attach_async_app_refresh(
         let (Some(_page), Some(ed)) = (page_weak.upgrade(), ed_weak.upgrade()) else {
             return;
         };
-        *ed.installed.borrow_mut() = apps::resolve_installed(scanned);
+        ed.set_installed(apps::resolve_installed(scanned));
         render_apps(&ed);
         render_lists(&ed);
     });
