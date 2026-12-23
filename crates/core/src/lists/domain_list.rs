@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::model::normalize_domain_cow;
+use crate::model::{normalize_domain_cow, normalize_website_rule, website_rule_host};
 
 /// Fast non-cryptographic hasher (FxHash) for local domain-list deduplication.
 #[derive(Default)]
@@ -144,6 +144,9 @@ pub struct ParsedDomainList {
     pub domains: Vec<String>,
     pub exceptions: Vec<String>,
     pub skipped: usize,
+    pub ignored_window_titles: usize,
+    pub ignored_apps: usize,
+    pub ignored_usage_limits: usize,
 }
 
 const SKIP_HOSTS: &[&str] = &[
@@ -153,6 +156,23 @@ const SKIP_HOSTS: &[&str] = &[
     "broadcasthost",
     "0.0.0.0",
 ];
+
+fn is_local_hostname(host: &str) -> bool {
+    SKIP_HOSTS.contains(&host)
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".localdomain")
+}
+
+fn strip_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &raw[..i];
+        }
+    }
+    raw
+}
 
 fn insert_unique<'a>(
     d: Cow<'a, str>,
@@ -174,12 +194,11 @@ fn insert_unique<'a>(
     }
 }
 
-/// Normalize a single domain token while rejecting regexes, wildcards other than
-/// leading `*.`, non-HTTP(S) schemes, and non-root URL paths or query strings.
-pub(super) fn normalize_strict_domain<'a>(
-    raw: &'a str,
-    allow_adblock: bool,
-) -> Option<Cow<'a, str>> {
+/// Normalize a single website rule token via [`normalize_website_rule`],
+/// accepting bare domains, URL path prefixes, simple path wildcards, and
+/// supported query strings while rejecting regexes, URL fragments, non-HTTP(S)
+/// schemes, and local hostnames.
+pub(super) fn normalize_import_website_rule(raw: &str, allow_adblock: bool) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() {
         return None;
@@ -201,49 +220,12 @@ pub(super) fn normalize_strict_domain<'a>(
         return None;
     }
 
-    // Strip http:// or https://; reject other schemes (e.g. chrome://, file://).
-    if let Some(i) = s.find("://") {
-        let scheme = &s[..i];
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        s = &s[i + 3..];
-    }
-
-    // Reject query strings and fragments.
-    if s.contains('?') || s.contains('#') {
+    let rule = normalize_website_rule(s).ok()?;
+    if is_local_hostname(website_rule_host(&rule)) {
         return None;
     }
 
-    // Reject non-root URL paths (e.g. `youtube.com/shorts` or `reddit.com/r/rust`).
-    if let Some(i) = s.find('/') {
-        let path = &s[i + 1..];
-        if !path.is_empty() {
-            return None;
-        }
-        s = &s[..i];
-    }
-
-    // Strip leading `*.` subdomain wildcards; reject any remaining `*` or regex metacharacters.
-    while let Some(rest) = s.strip_prefix("*.") {
-        s = rest;
-    }
-    if s.is_empty()
-        || s.bytes().any(|b| {
-            matches!(
-                b,
-                b'*' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'\\' | b'^' | b'$' | b'+' | b'|'
-            )
-        })
-    {
-        return None;
-    }
-
-    if matches!(s.as_bytes()[0], b'l' | b'b' | b'0') && SKIP_HOSTS.contains(&s) {
-        return None;
-    }
-
-    normalize_domain_cow(s).ok()
+    Some(rule)
 }
 
 fn process_line_tokens_with_exceptions<'a, I: Iterator<Item = &'a str>>(
@@ -272,27 +254,30 @@ fn process_line_tokens_with_exceptions<'a, I: Iterator<Item = &'a str>>(
         } else {
             (false, tok)
         };
-        if let Some(d) = normalize_strict_domain(raw, true) {
+        if let Some(rule) = normalize_import_website_rule(raw, true) {
             any = true;
+            let entry = Cow::Owned(rule);
             if is_exception {
-                insert_unique(d, seen_exceptions, exceptions);
+                insert_unique(entry, seen_exceptions, exceptions);
             } else {
-                insert_unique(d, seen_domains, domains);
+                insert_unique(entry, seen_domains, domains);
             }
         }
     }
     any
 }
 
-/// Parse a domain list in any common format including Cold Turkey `@@`
+/// Parse a website list in any common format including Cold Turkey `@@`
 /// exceptions and LeechBlock `+domain` exceptions.
 ///
 /// Understands plain domains, hosts files (`0.0.0.0 example.com`),
 /// adblock rules (`||example.com^`), wildcards (`*.example.com`),
-/// root URLs (`https://example.com/`), Cold Turkey `@@` allow-list rules,
-/// and LeechBlock `+domain` exceptions. Comments starting with `#` or `!`
-/// and `[Adblock ...]` headers are ignored. Unsupported rules such as
-/// regexes and non-root URL paths are skipped and counted in `skipped`.
+/// URL path prefixes (`youtube.com/shorts`), simple path wildcards
+/// (`reddit.com/r/*`), supported query strings, Cold Turkey `@@` allow-list
+/// rules, and LeechBlock `+domain` exceptions. Comments starting with `#` or
+/// `!` and `[Adblock ...]` headers are ignored. Unsupported rules such as
+/// regexes, URL fragments, non-HTTP(S) schemes, and local hostnames are
+/// skipped and counted in `skipped`.
 pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let est_cap = text.len() / 48;
@@ -305,10 +290,7 @@ pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
     let mut skipped = 0;
 
     for raw in text.lines() {
-        let before_comment = match raw.find('#') {
-            Some(i) => &raw[..i],
-            None => raw,
-        };
+        let before_comment = strip_inline_comment(raw);
         let is_ascii = before_comment.is_ascii();
         let line = if is_ascii {
             before_comment.trim_ascii()
@@ -344,5 +326,6 @@ pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
         domains,
         exceptions,
         skipped,
+        ..ParsedDomainList::default()
     }
 }

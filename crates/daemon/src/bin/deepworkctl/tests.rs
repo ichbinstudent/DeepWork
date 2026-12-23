@@ -623,28 +623,39 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     let ctb = br#"{
         "name": "Social",
         "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"],
-        "win": ["Discord"]
+        "win": ["Discord"],
+        "apps": ["steam"],
+        "schedule": [{"day": "mon"}]
     }"#;
     let loaded = read_bounded_bundle(&ctb[..]).expect("Cold Turkey .ctb should import");
     assert_eq!(loaded.blocks.len(), 1);
-    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.blocks[0].config.websites,
+        vec!["reddit.com", "youtube.com/shorts"]
+    );
     assert_eq!(
         loaded.blocks[0].config.website_exceptions,
         vec!["docs.reddit.com"]
     );
+    assert_eq!(loaded.blocks[0].config.window_titles, vec!["Discord"]);
+    assert_eq!(loaded.blocks[0].config.apps, vec!["steam"]);
     let summary = loaded
         .competitor
         .expect("competitor summary should be populated");
     assert_eq!(summary.format, lists::CompetitorFormat::ColdTurkey);
-    assert_eq!(summary.imported_domains, 1);
+    assert_eq!(summary.imported_domains, 2);
     assert_eq!(summary.imported_exceptions, 1);
-    assert_eq!(summary.skipped_rules, 2);
+    assert_eq!(summary.imported_window_titles, 1);
+    assert_eq!(summary.imported_apps, 1);
+    assert_eq!(summary.imported_usage_limits, 0);
+    assert_eq!(summary.skipped_rules, 1);
     assert_eq!(
         format_competitor_import_note(&summary),
-        "Converted from Cold Turkey Blocker: 1 domain, 1 exception, 2 unsupported rules skipped"
+        "Converted from Cold Turkey Blocker: 2 domains, 1 exception, 1 window title, 1 app, 1 unsupported rule skipped"
     );
 
-    let lb = b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\ntimes1=0900-1700\n";
+    let lb =
+        b"setName1=News\nsites1=cnn.com bbc.com +docs.bbc.com\nlimitMins1=30\ntimes1=0900-1700\n";
     let loaded = read_bounded_bundle(&lb[..]).expect("LeechBlockOptions.txt should import");
     assert_eq!(loaded.blocks.len(), 1);
     assert_eq!(loaded.blocks[0].config.name, "News");
@@ -653,11 +664,13 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
         loaded.blocks[0].config.website_exceptions,
         vec!["docs.bbc.com"]
     );
+    assert!(loaded.blocks[0].config.usage_limit_enabled);
+    assert_eq!(loaded.blocks[0].config.usage_limit_minutes, 30);
     let summary = loaded.competitor.expect("LeechBlock summary");
     assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
     assert_eq!(
         format_competitor_import_note(&summary),
-        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 unsupported rule skipped"
+        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 daily limit, 1 unsupported rule skipped"
     );
 
     // Native ExportBundle takes precedence and has no competitor summary.

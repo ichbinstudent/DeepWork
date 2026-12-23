@@ -163,7 +163,15 @@ fn parse_domain_list_with_exceptions_supports_cold_turkey_and_leechblock() {
 +*.sub.allowed.org
 https://www.root-only.org/
 youtube.com/shorts
+reddit.com/r/*
+@@youtube.com/@mitocw
 +reddit.com/r/rust
+example.com/watch?v=123
+youtube.com/shorts#fragment
+chrome://settings
+file:///etc/hosts
+printer.local
+sub.localhost
 /regex.*pattern/
 *wildcard*
 plain.example.net # trailing comment
@@ -181,6 +189,9 @@ not a domain
             "tracker.example.com",
             "adblock.example",
             "root-only.org",
+            "youtube.com/shorts",
+            "reddit.com/r/*",
+            "example.com/watch?v=123",
             "plain.example.net",
         ]
     );
@@ -190,11 +201,23 @@ not a domain
             "docs.reddit.com",
             "allowed.example",
             "mail.google.com",
-            "sub.allowed.org"
+            "sub.allowed.org",
+            "youtube.com/@mitocw",
+            "reddit.com/r/rust",
         ]
     );
-    // Skipped: localhost, youtube.com/shorts, +reddit.com/r/rust, /regex.*pattern/, *wildcard*, not a domain
-    assert_eq!(parsed.skipped, 6);
+    // Skipped: localhost, youtube.com/shorts#fragment, chrome://settings, file:///etc/hosts,
+    // printer.local, sub.localhost, /regex.*pattern/, *wildcard*, not a domain
+    assert_eq!(parsed.skipped, 9);
+}
+
+#[test]
+fn parse_domain_list_with_exceptions_preserves_040_path_rules_with_zero_skipped() {
+    let text = "youtube.com/shorts\nreddit.com/r/*\n@@youtube.com/@mitocw\n";
+    let parsed = parse_domain_list_with_exceptions(text);
+    assert_eq!(parsed.domains, vec!["youtube.com/shorts", "reddit.com/r/*"]);
+    assert_eq!(parsed.exceptions, vec!["youtube.com/@mitocw"]);
+    assert_eq!(parsed.skipped, 0);
 }
 
 #[test]
@@ -208,6 +231,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
             "@@docs.reddit.com",
             "youtube.com/shorts/*",
             "/.*gaming.*/",
+            "chrome://extensions",
             "reddit.com"
         ],
         "exceptions": [
@@ -215,29 +239,71 @@ fn parse_competitor_import_cold_turkey_single_block() {
             "@@docs.reddit.com",
             "reddit.com/r/rust"
         ],
-        "win": ["Discord", "Steam"],
-        "apps": ["C:\\Program Files\\Steam\\steam.exe"],
-        "schedule": [{"day": "mon", "start": "09:00"}]
+        "win": ["Discord", "Steam", "ab"],
+        "windowTitles": ["*YouTube*", "discord"],
+        "apps": ["C:\\Program Files\\Steam\\steam.exe", "systemd"],
+        "schedule": [{"day": "mon", "start": "09:00"}],
+        "folders": ["C:\\Games"]
     }"#;
 
     let imported = parse_competitor_import(ctb).expect("Cold Turkey .ctb should parse");
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
-    assert_eq!(imported.imported_domains, 2);
-    assert_eq!(imported.imported_exceptions, 2);
-    // Skipped: youtube.com/shorts/*, /.*gaming.*/, reddit.com/r/rust, 2 win, 1 app, 1 schedule = 7
-    assert_eq!(imported.skipped_rules, 7);
+    assert_eq!(imported.imported_domains, 3);
+    assert_eq!(imported.imported_exceptions, 3);
+    assert_eq!(imported.imported_window_titles, 3);
+    assert_eq!(imported.imported_apps, 1);
+    assert_eq!(imported.imported_usage_limits, 0);
+    // Skipped: /.*gaming.*/, chrome://extensions, "ab" (short title), "systemd" (protected app),
+    // 1 schedule, 1 folder = 6
+    assert_eq!(imported.skipped_rules, 6);
     assert_eq!(imported.bundle.format_version, EXPORT_FORMAT_VERSION);
     assert_eq!(imported.bundle.blocks.len(), 1);
     let block = &imported.bundle.blocks[0];
     assert_eq!(block.config.name, "Social & Video");
     assert_eq!(block.config.website_mode, WebsiteMode::Block);
-    assert_eq!(block.config.websites, vec!["reddit.com", "twitter.com"]);
+    assert_eq!(
+        block.config.websites,
+        vec!["reddit.com", "twitter.com", "youtube.com/shorts/*"]
+    );
     assert_eq!(
         block.config.website_exceptions,
-        vec!["docs.reddit.com", "mail.google.com"]
+        vec!["docs.reddit.com", "mail.google.com", "reddit.com/r/rust"]
+    );
+    assert_eq!(
+        block.config.window_titles,
+        vec!["Discord", "Steam", "*YouTube*"]
+    );
+    assert_eq!(
+        block.config.apps,
+        vec!["C:\\Program Files\\Steam\\steam.exe"]
     );
     crate::model::validate_config_at(block.config.clone(), 0.0)
         .expect("imported Cold Turkey block must pass daemon validation");
+}
+
+#[test]
+fn parse_competitor_import_cold_turkey_apps_and_window_titles_only_block() {
+    let ctb = br#"{
+        "name": "Gaming Apps",
+        "windowTitles": ["*Steam*", "Epic Games"],
+        "apps": ["steam", "lutris"]
+    }"#;
+
+    let imported = parse_competitor_import(ctb)
+        .expect("Cold Turkey block with only apps/window titles should parse");
+    assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
+    assert_eq!(imported.bundle.blocks.len(), 1);
+    assert_eq!(imported.imported_domains, 0);
+    assert_eq!(imported.imported_exceptions, 0);
+    assert_eq!(imported.imported_window_titles, 2);
+    assert_eq!(imported.imported_apps, 2);
+    assert_eq!(imported.skipped_rules, 0);
+    let block = &imported.bundle.blocks[0];
+    assert!(block.config.websites.is_empty());
+    assert_eq!(block.config.window_titles, vec!["*Steam*", "Epic Games"]);
+    assert_eq!(block.config.apps, vec!["steam", "lutris"]);
+    crate::model::validate_config_at(block.config.clone(), 0.0)
+        .expect("apps/window-titles-only block must pass daemon validation");
 }
 
 #[test]
@@ -274,7 +340,7 @@ fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
 
 #[test]
 fn parse_competitor_import_leechblock_options() {
-    let options = b"\xEF\xBB\xBFnumSets=3\r\n\
+    let options = b"\xEF\xBB\xBFnumSets=5\r\n\
 setName1=Social Media\r\n\
 sites1=facebook.com *.reddit.com +developers.facebook.com +reddit.com/r/rust youtube.com/shorts/* *\r\n\
 times1=0900-1700\r\n\
@@ -283,32 +349,62 @@ regexpBlock1=.*shorts.*\r\n\
 setName2=Unused Set\r\n\
 sites2=\r\n\
 times2=0900-1700\r\n\
+limitMins2=15\r\n\
 setName3=\r\n\
 sites3=news.ycombinator.com +docs.ycombinator.com\r\n\
-regexpAllow3=^https://ok\\.example/\r\n";
+limitMins3=2000\r\n\
+limitPeriod3=86400\r\n\
+regexpAllow3=^https://ok\\.example/\r\n\
+setName4=Hourly Limit\r\n\
+sites4=twitch.tv\r\n\
+limitMins4=15\r\n\
+limitPeriod4=3600\r\n\
+setName5=Invalid Limit\r\n\
+sites5=vimeo.com\r\n\
+limitMins5=not-a-number\r\n";
 
     let imported = parse_competitor_import(options).expect("LeechBlockOptions.txt should parse");
     assert_eq!(imported.format, CompetitorFormat::LeechBlock);
-    assert_eq!(imported.bundle.blocks.len(), 2);
-    assert_eq!(imported.imported_domains, 3);
-    assert_eq!(imported.imported_exceptions, 2);
-    // Set 1 skipped: +reddit.com/r/rust, youtube.com/shorts/*, *, times1, limitMins1, regexpBlock1 = 6
+    assert_eq!(imported.bundle.blocks.len(), 4);
+    assert_eq!(imported.imported_domains, 6);
+    assert_eq!(imported.imported_exceptions, 3);
+    assert_eq!(imported.imported_usage_limits, 2);
+    // Set 1 skipped: *, times1, regexpBlock1 = 3
     // Set 2 unused (sites2 empty) -> 0
-    // Set 3 skipped: regexpAllow3 = 1
-    assert_eq!(imported.skipped_rules, 7);
+    // Set 3 skipped: regexpAllow3 = 1 (limitMins3=2000 with limitPeriod3=86400 clamped to 1440)
+    // Set 4 skipped: hourly limitPeriod4=3600 -> 1
+    // Set 5 skipped: invalid limitMins5 -> 1
+    assert_eq!(imported.skipped_rules, 6);
 
     let b1 = &imported.bundle.blocks[0];
     assert_eq!(b1.config.name, "Social Media");
-    assert_eq!(b1.config.websites, vec!["facebook.com", "reddit.com"]);
+    assert_eq!(
+        b1.config.websites,
+        vec!["facebook.com", "reddit.com", "youtube.com/shorts/*"]
+    );
     assert_eq!(
         b1.config.website_exceptions,
-        vec!["developers.facebook.com"]
+        vec!["developers.facebook.com", "reddit.com/r/rust"]
     );
+    assert!(b1.config.usage_limit_enabled);
+    assert_eq!(b1.config.usage_limit_minutes, 30);
 
     let b2 = &imported.bundle.blocks[1];
     assert_eq!(b2.config.name, "LeechBlock Set 3");
     assert_eq!(b2.config.websites, vec!["news.ycombinator.com"]);
     assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
+    assert!(b2.config.usage_limit_enabled);
+    assert_eq!(b2.config.usage_limit_minutes, 24 * 60);
+
+    let b3 = &imported.bundle.blocks[2];
+    assert_eq!(b3.config.name, "Hourly Limit");
+    assert!(!b3.config.usage_limit_enabled);
+    assert_eq!(b3.config.usage_limit_minutes, 0);
+
+    let b4 = &imported.bundle.blocks[3];
+    assert_eq!(b4.config.name, "Invalid Limit");
+    assert!(!b4.config.usage_limit_enabled);
+    assert_eq!(b4.config.usage_limit_minutes, 0);
 
     for b in &imported.bundle.blocks {
         crate::model::validate_config_at(b.config.clone(), 0.0)
@@ -323,7 +419,7 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
     // Native ExportBundle (even malformed) must not be misidentified as Cold Turkey.
     assert!(parse_competitor_import(br#"{"format_version": 1, "web": ["a.com"]}"#).is_err());
     // Competitor export with only unsupported rules returns an error.
-    let only_unsupported = br#"{"name": "Empty", "web": ["youtube.com/shorts", "/regex/"]}"#;
+    let only_unsupported = br#"{"name": "Empty", "web": ["chrome://settings", "/regex/"]}"#;
     let err = parse_competitor_import(only_unsupported).unwrap_err();
     assert!(
         err.contains("2 unsupported rules skipped"),
@@ -333,12 +429,26 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
 
 #[test]
 fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
-    let ctb =
-        br#"{"name": "Social", "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"]}"#;
+    let ctb = br#"{
+        "name": "Social",
+        "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts", "/regex/"],
+        "windowTitles": ["Discord"],
+        "apps": ["steam"]
+    }"#;
     let parsed = parse_website_import_bytes(ctb);
-    assert_eq!(parsed.domains, vec!["reddit.com"]);
+    assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
     assert_eq!(parsed.skipped, 1);
+    assert_eq!(parsed.ignored_window_titles, 1);
+    assert_eq!(parsed.ignored_apps, 1);
+    assert_eq!(parsed.ignored_usage_limits, 0);
+
+    let lb = b"setName1=Video\nsites1=youtube.com/shorts\nlimitMins1=20\n";
+    let parsed = parse_website_import_bytes(lb);
+    assert_eq!(parsed.domains, vec!["youtube.com/shorts"]);
+    assert!(parsed.exceptions.is_empty());
+    assert_eq!(parsed.skipped, 0);
+    assert_eq!(parsed.ignored_usage_limits, 1);
 
     let text = b"example.com\n+allowed.example.com\n@@other.example.com\n";
     let parsed = parse_website_import_bytes(text);
@@ -348,6 +458,9 @@ fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
         vec!["allowed.example.com", "other.example.com"]
     );
     assert_eq!(parsed.skipped, 0);
+    assert_eq!(parsed.ignored_window_titles, 0);
+    assert_eq!(parsed.ignored_apps, 0);
+    assert_eq!(parsed.ignored_usage_limits, 0);
 }
 
 #[test]

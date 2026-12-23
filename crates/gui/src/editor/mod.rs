@@ -136,7 +136,9 @@ impl Editor {
                     .icon_name("document-open-symbolic")
                     .build(),
             )
-            .tooltip_text("Import websites from a text, hosts or adblock list")
+            .tooltip_text(
+                "Import websites from a text, hosts, adblock, Cold Turkey (.ctb), or LeechBlock file",
+            )
             .build();
         let site_error = FormError::new(&add_site);
         let site_status = FormStatus::new();
