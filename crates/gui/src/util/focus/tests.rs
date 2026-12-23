@@ -2,9 +2,25 @@ use super::super::lists::set_row_key;
 use super::super::tests::{pump_events, run_on_gtk_thread};
 use super::*;
 
+fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+    if let Some(b) = root.downcast_ref::<gtk::Button>()
+        && b.label().as_deref() == Some(label)
+    {
+        return Some(b.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(b) = find_button(&c, label) {
+            return Some(b);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 #[test]
 fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
     run_on_gtk_thread(|| {
@@ -383,6 +399,25 @@ fn async_focus_guard_set_visible_and_dialog_focus_gtk() {
             has_focus_within(&btn_a),
             "deferred AsyncFocusGuard::restore on AlertDialog cancel should restore trigger"
         );
+
+        // 18b. Choosing a response reports that one, not the close response.
+        // (Without animations the dialog is closed before `response`.)
+        let alert4 = adw::AlertDialog::new(Some("Start strict block?"), Some("Body"));
+        alert4.add_response("cancel", "Cancel");
+        alert4.add_response("confirm", "Start now");
+        alert4.set_default_response(Some("cancel"));
+        alert4.set_close_response("cancel");
+        let responses = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let responses_cb = responses.clone();
+        present_alert_dialog_with_focus(&alert4, &win, &[], move |resp| {
+            responses_cb.borrow_mut().push(resp.to_string());
+        });
+        pump_events();
+        find_button(alert4.upcast_ref(), "Start now")
+            .expect("confirm button")
+            .emit_clicked();
+        pump_events();
+        assert_eq!(*responses.borrow(), ["confirm"]);
 
         // 19. set_sensitive_with_fallback moves focus when disabling a focused timed button (confirm/undo).
         assert!(btn_b.grab_focus());

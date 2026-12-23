@@ -44,6 +44,16 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.4.2" date="2026-12-23">
+      <description>
+        <p>A bug-fix release, mainly for Windows.</p>
+        <ul>
+          <li>Starting a locked block, freezing and other confirmed actions work again when animations are turned off</li>
+          <li>Automation hooks with quoted paths and the browser extension launcher work on Windows</li>
+          <li>Messages and settings show names with special characters again</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.1" date="2026-12-23">
       <description>
         <p>

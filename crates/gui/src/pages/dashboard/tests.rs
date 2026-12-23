@@ -1323,7 +1323,7 @@ fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
     use super::build_schedule_menu_button;
     use super::state::derive_schedule_controls;
 
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
 

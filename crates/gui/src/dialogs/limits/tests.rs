@@ -41,7 +41,7 @@ fn blocking_limits_scroller_is_focusable_labeled_and_rows_stay_static() {
 
 #[test]
 fn blocking_limits_sets_initial_focus_on_scroller_and_restores_trigger_focus() {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
     run_on_gtk_thread(|| {

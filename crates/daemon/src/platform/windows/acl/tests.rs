@@ -46,7 +46,19 @@ fn data_folder_belongs_to_administrators() {
     let base = std::env::temp_dir().join(format!("deepwork-acl-{}", std::process::id()));
     let outside = base.with_extension("outside");
     let _ = fs::remove_dir_all(&base);
-    secure_data_dir(&base, &["state"], &["deepwork.log"]).unwrap();
+    // Only administrators may give files to their group.
+    const ERROR_INVALID_OWNER: i32 = 1307;
+    match secure_data_dir(&base, &["state"], &["deepwork.log"]) {
+        Err(e)
+            if e.raw_os_error() == Some(ERROR_INVALID_OWNER)
+                && std::env::var_os("CI").is_none() =>
+        {
+            let _ = fs::remove_dir_all(&base);
+            eprintln!("skipped: needs administrator rights");
+            return;
+        }
+        result => result.unwrap(),
+    }
     assert!(base.join("state").is_dir());
 
     // Somebody got in: an extra rule for everyone, files, and a link to

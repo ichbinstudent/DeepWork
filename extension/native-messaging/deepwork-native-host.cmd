@@ -1,2 +1,2 @@
 @echo off
-deepwork-daemon.exe --native-host %*
+"%~dp0deepwork-daemon.exe" --native-host %*

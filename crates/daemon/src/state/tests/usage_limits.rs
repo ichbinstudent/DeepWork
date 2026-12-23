@@ -86,7 +86,7 @@ fn usage_limit_metering_activates_enforcement_and_emits_events() {
 
 #[test]
 fn usage_limit_rolls_over_at_local_midnight() {
-    let zone = fixed_zone(0);
+    let zone = system_zone();
     let mut d = Daemon::new_at(
         Persisted::default(),
         "boot-1".into(),
@@ -109,9 +109,9 @@ fn usage_limit_rolls_over_at_local_midnight() {
     );
     let id = r.data.as_str().unwrap().to_string();
 
-    // 23:58:00 UTC on 2027-01-15
-    let late = 1_799_971_080.0;
-    let midnight = 1_799_971_200.0;
+    // Ticks go by the system's zone: 23:58:00 there, wherever this runs.
+    let (_, midnight) = deepwork_core::model::local_day_bounds_in(T, &zone).unwrap();
+    let late = midnight - 120.0;
     d.p.blocks[0].rt.usage_used.insert(today_key(late), 600.0);
     d.plan_dirty = true;
 

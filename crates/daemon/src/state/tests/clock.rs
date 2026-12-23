@@ -201,6 +201,8 @@ fn time_zone_change_carries_over_break_allowance() {
         },
         None,
     );
+    // Creating it went by the system's zone.
+    pin_zone(utc.clone());
     let late = T - (T % DAY) + 23.0 * 3600.0 + 55.0 * 60.0;
     d2.zone = Some(utc);
     d2.p.blocks[0].rt.session_start = late;

@@ -29,6 +29,8 @@ overrides:
       - systemd
     recommends:
       - nftables
+      # Refreshes custom lists from their web address.
+      - curl
   rpm:
     depends:
       - glibc >= ${GLIBC}
@@ -37,6 +39,8 @@ overrides:
       - systemd
     recommends:
       - nftables
+      # Refreshes custom lists from their web address.
+      - curl
 
 contents:
   - src: ${STAGE}/bin/deepwork

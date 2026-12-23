@@ -390,7 +390,7 @@ fn focus_quick_start_opens_start_dialog_for_locked_block() {
 
 #[test]
 fn editor_push_focuses_name_and_pop_restores_focus_list_focus_gtk() {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
     run_on_gtk_thread(|| {
@@ -4277,7 +4277,7 @@ fn stats_custom_date_range_labels_hint_and_form_error() {
 fn stats_export_dialog_restores_focus_to_export_button() {
     use std::time::Duration;
 
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
     run_on_gtk_thread(|| {
@@ -4340,7 +4340,7 @@ fn stats_history_focus_preservation_and_note_editor_a11y() {
     use crate::util::AsyncFocusGuard;
     use crate::util::tests::assert_accessible_label;
 
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
     run_on_gtk_thread(|| {
@@ -5476,5 +5476,17 @@ fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_
         while main_ctx.pending() {
             main_ctx.iteration(false);
         }
+    });
+}
+
+#[test]
+fn messages_show_block_names_as_they_are_gtk() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        let toast = super::ctx::plain_toast("R&D <3 is on");
+        assert!(!toast.uses_markup());
+        assert_eq!(toast.title().as_deref(), Some("R&D <3 is on"));
     });
 }

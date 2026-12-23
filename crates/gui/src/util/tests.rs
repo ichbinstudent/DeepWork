@@ -1,6 +1,14 @@
 use adw::prelude::*;
 use gtk::gdk;
 
+/// Whether widget tests can run: on Linux only with an X11 or Wayland display,
+/// elsewhere always.
+pub(crate) fn has_display() -> bool {
+    !cfg!(target_os = "linux")
+        || std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 /// Run a GTK4/libadwaita widget test on a single dedicated GTK main thread so
 /// multiple GTK tests in the same binary never panic with "Attempted to
 /// initialize GTK from two different threads".

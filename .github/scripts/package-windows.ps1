@@ -13,6 +13,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# GitHub's temporary folder, or the user's when run by hand.
+$workDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+
 $InnoVersion = '6.7.4'
 $InnoSha256 = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
 $RceditVersion = 'v2.0.0'
@@ -20,10 +23,8 @@ $RceditSha256 = '3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2
 
 $cacheDir = if ($env:PACKAGE_CACHE_DIR) {
     $env:PACKAGE_CACHE_DIR
-} elseif ($env:RUNNER_TEMP) {
-    $env:RUNNER_TEMP
 } else {
-    [IO.Path]::GetTempPath()
+    $workDir
 }
 
 function Download([string]$url, [string]$file, [string]$sha256) {
@@ -55,7 +56,7 @@ function Download([string]$url, [string]$file, [string]$sha256) {
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 $iscc = @(
-    (Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'),
+    (Join-Path $workDir 'inno\ISCC.exe'),
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
@@ -63,13 +64,16 @@ if (-not $iscc) {
     $setup = Join-Path $cacheDir "innosetup-$InnoVersion.exe"
     $tag = 'is-' + $InnoVersion.Replace('.', '_')
     Download "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$InnoVersion.exe" $setup $InnoSha256
-    $dir = Join-Path $env:RUNNER_TEMP 'inno'
-    $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$dir" -Wait -PassThru
+    $dir = Join-Path $workDir 'inno'
+    $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$dir")
+    # By hand: no administrator rights, and nothing installed outside $dir.
+    if (-not $env:RUNNER_TEMP) { $setupArgs += '/CURRENTUSER', '/PORTABLE=1' }
+    $p = Start-Process $setup -ArgumentList $setupArgs -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Installing Inno Setup failed ($($p.ExitCode))" }
     $iscc = Join-Path $dir 'ISCC.exe'
 }
 
-$stage = Join-Path $env:RUNNER_TEMP "deepwork-stage-$Arch"
+$stage = Join-Path $workDir "deepwork-stage-$Arch"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $stage | Out-Null
 Copy-Item "$App/*" $stage -Recurse
@@ -106,7 +110,7 @@ try {
         $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
             Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
         if (-not $signtool) { throw 'signtool.exe not found' }
-        $pfx = Join-Path $env:RUNNER_TEMP 'deepwork-sign.pfx'
+        $pfx = Join-Path $workDir 'deepwork-sign.pfx'
         [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX))
         $sign = @('sign', '/f', $pfx, '/p', $env:WINDOWS_SIGN_PASSWORD, '/fd', 'sha256',
             '/tr', 'http://timestamp.digicert.com', '/td', 'sha256', '/d', 'DeepWork')
@@ -129,7 +133,7 @@ try {
     if ($sign) {
         # ISCC runs this for the installer and the uninstaller ($f is the file).
         # A wrapper in a path without spaces, so the command needs no quoting.
-        $wrapper = Join-Path $env:RUNNER_TEMP 'deepwork-sign.cmd'
+        $wrapper = Join-Path $workDir 'deepwork-sign.cmd'
         # The password comes from the environment, not the file.
         $cmdArgs = $sign | ForEach-Object {
             if ($_ -eq $env:WINDOWS_SIGN_PASSWORD) { '"%WINDOWS_SIGN_PASSWORD%"' }
@@ -148,7 +152,7 @@ try {
 
 # Debug information, published next to the installer: PDBs of the service
 # and command line, and the app's DWARF file.
-$symbols = Join-Path $env:RUNNER_TEMP "deepwork-$version-windows-$Arch-symbols"
+$symbols = Join-Path $workDir "deepwork-$version-windows-$Arch-symbols"
 Remove-Item -Recurse -Force $symbols -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $symbols | Out-Null
 Get-ChildItem "$Bin/*.pdb" -ErrorAction SilentlyContinue | Copy-Item -Destination $symbols

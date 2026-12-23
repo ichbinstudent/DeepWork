@@ -1,0 +1,15 @@
+* text=auto
+
+# Run by a Unix shell or read by Linux tools, also from a Windows checkout.
+*.sh text eol=lf
+.githooks/* text eol=lf
+justfile text eol=lf
+*.py text eol=lf
+*.desktop text eol=lf
+*.service text eol=lf
+*.hook text eol=lf
+*.install text eol=lf
+PKGBUILD text eol=lf
+packaging/linux/man/* text eol=lf
+
+*.cmd text eol=crlf

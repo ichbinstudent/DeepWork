@@ -6,6 +6,24 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
+### Fixed
+
+- **Confirmations did nothing with animations turned off**: Starting a locked block, freezing,
+  cancelling a scheduled session and other confirmed actions were silently cancelled when Windows'
+  *Animation effects* (or GTK's animations) were off.
+- **Blank texts**: The *Activity & usage metering* heading and messages naming a block with `&` or
+  `<` are shown again.
+- **Sandbox on Windows**: `deepwork-daemon --sandbox` accepts connections without administrator
+  rights, and an app started with `DEEPWORK_SOCKET` is separate from the installed one.
+- **Automation hooks on Windows**: Commands with quotes, such as paths with spaces, failed.
+- **Browser extension on Windows**: The native messaging launcher finds the service next to it
+  instead of on the `PATH`.
+- **Linux packages**: `.deb` and `.rpm` recommend `curl`, which refreshing custom lists needs.
+- **Documentation**: The README and privacy notes describe Freeze and *Until restart* on Windows,
+  custom list downloads, session history and other features added in 0.4.1.
+
 ## [0.4.1] - 2026-12-23
 
 ### Added
@@ -376,7 +394,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.0...v0.3.1

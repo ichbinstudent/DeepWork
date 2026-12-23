@@ -5,6 +5,8 @@ use std::time::Duration;
 use super::*;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
+/// What `SetTcpEntry` returns without administrator rights.
+const ERROR_MR_MID_NOT_FOUND: u32 = 317;
 
 /// Open a connection on loopback, close it from outside, and check that
 /// both ends notice.
@@ -27,7 +29,9 @@ fn cuts(listen: &str) {
     let me = std::process::id();
     let (closed, error) = cut_where(|remote, pid| remote == server && pid == me);
     // CI runs as administrator; elsewhere this may not be possible.
-    if error == Some(ERROR_ACCESS_DENIED) && std::env::var_os("CI").is_none() {
+    if matches!(error, Some(ERROR_ACCESS_DENIED | ERROR_MR_MID_NOT_FOUND))
+        && std::env::var_os("CI").is_none()
+    {
         eprintln!("skipped: closing connections needs administrator rights");
         return;
     }
