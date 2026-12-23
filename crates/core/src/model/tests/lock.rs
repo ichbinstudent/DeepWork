@@ -11,7 +11,12 @@ fn manual_session_and_locks() {
     assert!(!b.locked(now, "boot"));
     b.rt.session_start = now;
     b.rt.session_until = now + 3600.0;
-    assert!(b.enforcing(now) && b.session_locked(now, "boot") && b.settings_locked(now, "boot"));
+    assert!(
+        b.in_window(now)
+            && !b.on_break(now)
+            && b.session_locked(now, "boot")
+            && b.settings_locked(now, "boot")
+    );
     // Unlocking the session does not unlock settings.
     b.rt.session_unlocked_until = now + 300.0;
     assert!(!b.session_locked(now, "boot"));
@@ -24,7 +29,7 @@ fn manual_session_and_locks() {
     assert!(b.session_locked(now + 400.0, "boot"));
     assert!(!b.settings_locked(now + 400.0, "boot"));
     assert!(!b.locked(now + 4000.0, "boot"));
-    assert!(!b.enforcing(now + 4000.0));
+    assert!(!(b.in_window(now + 4000.0) && !b.on_break(now + 4000.0)));
 }
 
 #[test]
@@ -188,7 +193,6 @@ fn unlock_scope_presentation_and_grace_durations() {
     assert_eq!(SETTINGS_UNLOCK_GRACE, 900.0);
 
     assert_eq!(UnlockScope::Session.grace_seconds(), SESSION_UNLOCK_GRACE);
-    assert_eq!(UnlockScope::Session.grace_minutes(), 5);
     assert_eq!(UnlockScope::Session.grace_label(), "5 minutes");
     assert_eq!(UnlockScope::Session.label(), "Session");
     assert_eq!(UnlockScope::Session.dialog_title(), "Unlock session");
@@ -205,7 +209,6 @@ fn unlock_scope_presentation_and_grace_durations() {
     assert_eq!(UnlockScope::Session.cli_arg(), "session");
 
     assert_eq!(UnlockScope::Settings.grace_seconds(), SETTINGS_UNLOCK_GRACE);
-    assert_eq!(UnlockScope::Settings.grace_minutes(), 15);
     assert_eq!(UnlockScope::Settings.grace_label(), "15 minutes");
     assert_eq!(UnlockScope::Settings.label(), "Settings");
     assert_eq!(UnlockScope::Settings.dialog_title(), "Unlock settings");
@@ -257,7 +260,7 @@ fn usage_metering_protects_settings_across_locks_without_starting_enforcement() 
         b.rt.usage_used.insert(today.clone(), 60.0);
         assert!(b.usage_metering_protected(now), "{lock:?}");
         assert!(!b.in_window(now), "{lock:?}");
-        assert!(!b.enforcing(now), "{lock:?}");
+        assert!(!(b.in_window(now) && !b.on_break(now)), "{lock:?}");
         assert!(!b.session_locked(now, "boot-a"), "{lock:?}");
         assert!(b.hardcore_until(now).is_none(), "{lock:?}");
         assert!(b.settings_locked(now, "boot-a"), "{lock:?}");
