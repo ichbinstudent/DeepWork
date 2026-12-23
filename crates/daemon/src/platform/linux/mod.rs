@@ -236,10 +236,147 @@ fn cut_worker_loop(
     }
 }
 
-#[derive(Default)]
-struct ActivityCache {
-    last_poll: Option<Instant>,
+trait LogindRunner: Send + 'static {
+    fn run_loginctl(&self, args: &[&str]) -> Result<String, String>;
+}
+
+struct SystemLogindRunner;
+
+impl LogindRunner for SystemLogindRunner {
+    fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
+        run_loginctl_timeout(args)
+    }
+}
+
+struct ActivityState {
     last_activity: Option<UserActivity>,
+    last_poll: Option<Instant>,
+    refresh_requested: bool,
+    busy: bool,
+    shutdown: bool,
+}
+
+struct ActivityWorker {
+    shared: Arc<(Mutex<ActivityState>, Condvar)>,
+    poll_interval: Duration,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    live_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ActivityWorker {
+    fn new(poll_interval: Duration, runner: Box<dyn LogindRunner>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(ActivityState {
+                last_activity: None,
+                last_poll: None,
+                refresh_requested: false,
+                busy: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        #[cfg(test)]
+        let live_workers = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        #[cfg(test)]
+        let worker_live = Arc::clone(&live_workers);
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            #[cfg(test)]
+            struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            #[cfg(test)]
+            impl Drop for LiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            #[cfg(test)]
+            let _guard = LiveGuard(worker_live);
+            activity_worker_loop(worker_shared, runner);
+        });
+        Self {
+            shared,
+            poll_interval,
+            worker: Some(worker),
+            #[cfg(test)]
+            live_workers,
+        }
+    }
+
+    fn user_activity(&self) -> Option<UserActivity> {
+        let now = Instant::now();
+        let (snapshot, notify) = {
+            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = state.last_activity;
+            let should_trigger = !state.shutdown
+                && !state.busy
+                && !state.refresh_requested
+                && state
+                    .last_poll
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.poll_interval);
+            if should_trigger {
+                state.refresh_requested = true;
+            }
+            (snapshot, should_trigger)
+        };
+        if notify {
+            self.shared.1.notify_all();
+        }
+        snapshot
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (state.refresh_requested || state.busy) && !state.shutdown {
+            state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for ActivityWorker {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        state.refresh_requested = false;
+        drop(state);
+        self.shared.1.notify_all();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn activity_worker_loop(
+    shared: Arc<(Mutex<ActivityState>, Condvar)>,
+    runner: Box<dyn LogindRunner>,
+) {
+    let (lock, cvar) = &*shared;
+    loop {
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if state.refresh_requested {
+                    state.refresh_requested = false;
+                    state.busy = true;
+                    break;
+                }
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let activity = query_logind_activity(runner.as_ref());
+
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_activity = activity;
+        state.last_poll = Some(Instant::now());
+        state.busy = false;
+        cvar.notify_all();
+    }
 }
 
 struct LinuxSystem {
@@ -248,19 +385,21 @@ struct LinuxSystem {
     run: bool,
     loginctl_ok: bool,
     cut_worker: Option<CutWorker>,
-    activity_cache: Mutex<ActivityCache>,
+    activity_worker: Option<ActivityWorker>,
 }
 
 impl LinuxSystem {
     fn new(hosts: PathBuf, run: bool, uid_min: u32) -> Self {
         let loginctl_ok = run && loginctl_available();
         let cut_worker = run.then(|| CutWorker::new(uid_min, Box::new(SystemSocketCutter)));
+        let activity_worker = loginctl_ok
+            .then(|| ActivityWorker::new(LOGIND_POLL_INTERVAL, Box::new(SystemLogindRunner)));
         Self {
             hosts,
             run,
             loginctl_ok,
             cut_worker,
-            activity_cache: Mutex::new(ActivityCache::default()),
+            activity_worker,
         }
     }
 
@@ -271,7 +410,39 @@ impl LinuxSystem {
             run: true,
             loginctl_ok: false,
             cut_worker: Some(CutWorker::new(uid_min, cutter)),
-            activity_cache: Mutex::new(ActivityCache::default()),
+            activity_worker: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_activity_runner(
+        hosts: PathBuf,
+        poll_interval: Duration,
+        runner: Box<dyn LogindRunner>,
+    ) -> Self {
+        Self {
+            hosts,
+            run: true,
+            loginctl_ok: true,
+            cut_worker: None,
+            activity_worker: Some(ActivityWorker::new(poll_interval, runner)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_workers(
+        hosts: PathBuf,
+        uid_min: u32,
+        cutter: Box<dyn SocketCutter>,
+        poll_interval: Duration,
+        runner: Box<dyn LogindRunner>,
+    ) -> Self {
+        Self {
+            hosts,
+            run: true,
+            loginctl_ok: true,
+            cut_worker: Some(CutWorker::new(uid_min, cutter)),
+            activity_worker: Some(ActivityWorker::new(poll_interval, runner)),
         }
     }
 }
@@ -362,62 +533,52 @@ impl System for LinuxSystem {
     }
 
     fn user_activity(&self) -> Option<UserActivity> {
-        if !self.loginctl_ok {
-            return None;
-        }
-        let now = Instant::now();
-        {
-            let cache = self
-                .activity_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache
-                .last_poll
-                .is_some_and(|t| now.saturating_duration_since(t) < LOGIND_POLL_INTERVAL)
-            {
-                return cache.last_activity;
-            }
-        }
-        let activity = query_logind_activity();
-        let mut cache = self
-            .activity_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.last_poll = Some(Instant::now());
-        cache.last_activity = activity;
-        activity
+        self.activity_worker.as_ref()?.user_activity()
     }
 }
 
-fn query_logind_activity() -> Option<UserActivity> {
-    let listing = run_loginctl_timeout(&["list-sessions", "--no-legend", "--no-pager"]).ok()?;
-    let mut sessions = Vec::new();
-    for id in parse_session_ids(&listing) {
-        if let Ok(out) = run_loginctl_timeout(&[
-            "show-session",
-            id,
-            "-p",
-            "Type",
-            "-p",
-            "State",
-            "-p",
-            "LockedHint",
-            "-p",
-            "IdleHint",
-            "-p",
-            "IdleSinceHintMonotonic",
-            "--no-pager",
-        ]) {
-            sessions.push(SessionInfo::parse(&out));
-        }
+fn query_logind_activity(runner: &dyn LogindRunner) -> Option<UserActivity> {
+    query_logind_activity_at(runner, monotonic_micros())
+}
+
+fn query_logind_activity_at(runner: &dyn LogindRunner, now_mono_usec: u64) -> Option<UserActivity> {
+    let listing = runner
+        .run_loginctl(&["list-sessions", "--no-legend", "--no-pager"])
+        .ok()?;
+    let ids = parse_session_ids(&listing);
+    if ids.is_empty() {
+        return None;
     }
-    summarize_sessions_activity(&sessions, monotonic_micros())
+    let mut args = Vec::with_capacity(ids.len() + 12);
+    args.push("show-session");
+    args.extend_from_slice(&ids);
+    args.extend_from_slice(&[
+        "-p",
+        "Type",
+        "-p",
+        "State",
+        "-p",
+        "LockedHint",
+        "-p",
+        "IdleHint",
+        "-p",
+        "IdleSinceHintMonotonic",
+        "--no-pager",
+    ]);
+    let out = runner.run_loginctl(&args).ok()?;
+    let sessions = parse_sessions_output(&out);
+    summarize_sessions_activity(&sessions, now_mono_usec)
 }
 
 fn run_loginctl_timeout(args: &[&str]) -> Result<String, String> {
     let out = cmd::run_with_timeout("loginctl", args, None, true, false, LOGIND_TIMEOUT)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(stdout)
+    } else if args.first() == Some(&"show-session") && !stdout.trim().is_empty() {
+        // A single vanished session ID causes `loginctl show-session` to exit
+        // non-zero while still writing property blocks for the remaining sessions.
+        Ok(stdout)
     } else {
         Err(format!("loginctl failed ({})", out.status))
     }
@@ -484,20 +645,26 @@ impl SessionInfo {
     fn parse(output: &str) -> Self {
         let mut info = Self::default();
         for line in output.lines() {
-            if let Some((key, value)) = line.split_once('=') {
-                match key.trim() {
-                    "Type" => info.session_type = value.trim().to_string(),
-                    "State" => info.state = value.trim().to_string(),
-                    "LockedHint" => info.locked_hint = value.trim() == "yes",
-                    "IdleHint" => info.idle_hint = value.trim() == "yes",
-                    "IdleSinceHintMonotonic" => {
-                        info.idle_since_hint_monotonic = value.trim().parse().unwrap_or(0);
-                    }
-                    _ => {}
-                }
-            }
+            info.apply_line(line);
         }
         info
+    }
+
+    fn apply_line(&mut self, line: &str) -> bool {
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        match key.trim() {
+            "Type" => self.session_type = value.trim().to_string(),
+            "State" => self.state = value.trim().to_string(),
+            "LockedHint" => self.locked_hint = value.trim() == "yes",
+            "IdleHint" => self.idle_hint = value.trim() == "yes",
+            "IdleSinceHintMonotonic" => {
+                self.idle_since_hint_monotonic = value.trim().parse().unwrap_or(0);
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn is_graphical(&self) -> bool {
@@ -507,6 +674,32 @@ impl SessionInfo {
     fn is_active_graphical(&self) -> bool {
         self.state == "active" && self.is_graphical()
     }
+}
+
+/// Parse blank-line-separated property blocks from a batched
+/// `loginctl show-session <id1> <id2> ...` invocation.
+fn parse_sessions_output(output: &str) -> Vec<SessionInfo> {
+    let mut sessions = Vec::new();
+    let mut current = SessionInfo::default();
+    let mut has_fields = false;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if has_fields {
+                sessions.push(std::mem::take(&mut current));
+                has_fields = false;
+            }
+            continue;
+        }
+        if current.apply_line(trimmed) {
+            has_fields = true;
+        }
+    }
+    if has_fields {
+        sessions.push(current);
+    }
+    sessions
 }
 
 /// Summarize `systemd-logind` session properties into a single [`UserActivity`]
