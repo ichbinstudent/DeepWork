@@ -412,6 +412,7 @@ pub(super) fn build_website_editor(
         "heading",
     );
     sites_heading.set_xalign(0.0);
+    sites_heading.set_wrap(true);
 
     let text_view = gtk::TextView::builder()
         .buffer(&buffer)

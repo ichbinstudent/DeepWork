@@ -19,6 +19,9 @@ use crate::window::Ctx;
 
 mod export;
 mod filters;
+#[cfg(test)]
+pub(crate) mod history;
+#[cfg(not(test))]
 mod history;
 mod sections;
 
@@ -733,8 +736,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     {
         let ctx = ctx.clone();
         let filter_bar = filter_bar.clone();
-        export.connect_clicked(move |_| {
-            show_export_dialog(&ctx, filter_bar.export_context(deepwork_core::now()));
+        export.connect_clicked(move |btn| {
+            show_export_dialog(
+                &ctx,
+                filter_bar.export_context(deepwork_core::now()),
+                btn.upcast_ref(),
+            );
         });
     }
     wire_refresh_button(&refresh, ctx, last_history_key, last_render_key, update);
@@ -1483,6 +1490,53 @@ mod tests {
                 pattern: "*.json",
                 default_name: "deepwork-sessions-2026-12-16.json".into(),
             }
+        );
+    }
+
+    #[test]
+    fn custom_date_error_targets_matching_entry() {
+        assert!(!filters::is_end_date_error(
+            "Start date must use YYYY-MM-DD format"
+        ));
+        assert!(filters::is_end_date_error(
+            "End date must use YYYY-MM-DD format"
+        ));
+        assert!(!filters::is_end_date_error(
+            "Start date must be on or before end date"
+        ));
+        assert!(!filters::is_end_date_error(
+            "Date range cannot exceed 400 days"
+        ));
+        assert!(!filters::is_end_date_error("Invalid date range"));
+    }
+
+    #[test]
+    fn history_status_announcement_covers_empty_singular_and_plural() {
+        assert_eq!(
+            history::format_history_status_announcement(0, 0),
+            "No sessions match the current filter."
+        );
+        assert_eq!(
+            history::format_history_status_announcement(1, 1),
+            "Showing 1 of 1 session"
+        );
+        assert_eq!(
+            history::format_history_status_announcement(25, 42),
+            "Showing 25 of 42 sessions"
+        );
+    }
+
+    #[test]
+    fn note_button_labels_track_empty_and_non_empty_notes() {
+        assert_eq!(history::note_action_label(""), "Add note");
+        assert_eq!(history::note_action_label("Finished draft"), "Edit note");
+        assert_eq!(
+            history::format_note_button_a11y_label("", "Deep Work"),
+            "Add note for Deep Work"
+        );
+        assert_eq!(
+            history::format_note_button_a11y_label("Finished draft", "Deep Work"),
+            "Edit note for Deep Work"
         );
     }
 }

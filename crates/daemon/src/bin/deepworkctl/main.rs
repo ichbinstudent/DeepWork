@@ -30,7 +30,7 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
   start <block> --at <HH:MM|YYYY-MM-DDTHH:MM> (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]
                          start a block now or schedule a one-off future session
                          (--yes skips Strict/Hardcore prompt)
-  cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]
+  cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]
                          cancel an upcoming one-off scheduled session
   stop <block>           stop a block (unlocked active blocks require a cooldown;
                          Strict/Hardcore blocks can be undone within 60s)

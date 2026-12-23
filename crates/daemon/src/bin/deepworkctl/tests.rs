@@ -1130,6 +1130,8 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
                                 Request::Status { .. } => {
                                     let mut blk = sample_block("blk-1", "Social");
                                     blk.active = true;
+                                    let start = now() + 3600.0;
+                                    blk.upcoming_sessions = vec![[start, start + 1800.0]];
                                     if cooldown_refuse {
                                         blk.exit_cooldown_until = now() + 300.0;
                                     }
@@ -1139,7 +1141,9 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
                                         ..Default::default()
                                     })
                                 }
-                                Request::StopBlock { .. } | Request::DeleteBlock { .. } => {
+                                Request::StopBlock { .. }
+                                | Request::DeleteBlock { .. }
+                                | Request::CancelScheduledSession { .. } => {
                                     if cooldown_refuse {
                                         Response::refusal(
                                             ErrorCode::Cooldown,
@@ -1177,11 +1181,19 @@ fn run_stop_and_delete_handle_success_and_cooldown_refusal_in_process() {
     with_mock_daemon(false, |client| {
         assert_eq!(run(client, &["stop", "Social"]), Ok(()));
         assert_eq!(run(client, &["delete", "Social"]), Ok(()));
+        assert_eq!(
+            run(client, &["cancel-scheduled", "Social", "--yes"]),
+            Ok(())
+        );
     });
 
     with_mock_daemon(true, |client| {
         assert_eq!(run(client, &["stop", "Social"]), Err(CliExit::silent(1)));
         assert_eq!(run(client, &["delete", "Social"]), Err(CliExit::silent(1)));
+        assert_eq!(
+            run(client, &["cancel-scheduled", "Social", "-y"]),
+            Err(CliExit::silent(1))
+        );
     });
 }
 
@@ -2279,13 +2291,104 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
     );
 
     // cancel-scheduled parsing.
-    assert_eq!(parse_cancel_scheduled(&["Focus"]).unwrap(), ("Focus", None));
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: false,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--yes"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: true,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["-y", "Focus"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: true,
+        }
+    );
     assert_eq!(
         parse_cancel_scheduled(&["Focus", "--at", "14:00"]).unwrap(),
-        ("Focus", Some("14:00".into()))
+        CancelScheduledArgs {
+            key: "Focus",
+            at: Some("14:00".into()),
+            yes: false,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at=14:00", "-y"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: Some("14:00".into()),
+            yes: true,
+        }
     );
     assert!(parse_cancel_scheduled(&["Focus", "--at"]).is_err());
+    assert!(parse_cancel_scheduled(&["Focus", "--at="]).is_err());
+    assert!(parse_cancel_scheduled(&["Focus", "--force"]).is_err());
+    assert!(parse_cancel_scheduled(&["--yes"]).is_err());
     assert!(parse_cancel_scheduled(&[]).is_err());
+    assert!(USAGE.contains("cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]"));
+
+    // cancel-scheduled confirmation prompt handling.
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"";
+    assert_eq!(
+        confirm_cancel_scheduled("Focus", s, true, false, &mut input, &mut out),
+        Ok(true)
+    );
+    assert!(out.is_empty());
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"y\n";
+    let err = confirm_cancel_scheduled("Focus", s, false, false, &mut input, &mut out).unwrap_err();
+    assert!(err.contains("--yes"), "unexpected error: {err}");
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"yes\n";
+    assert_eq!(
+        confirm_cancel_scheduled("Focus", s, false, true, &mut input, &mut out),
+        Ok(true)
+    );
+    let prompt = String::from_utf8(out).unwrap();
+    assert!(prompt.contains("Focus"), "prompt missing block: {prompt}");
+    assert!(
+        prompt.contains(&deepwork_core::format_time(s)),
+        "prompt missing time: {prompt}"
+    );
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_cancel_scheduled("Focus", s, false, true, &mut input, &mut out),
+        Ok(false)
+    );
+
+    // cancel-scheduled cooldown retry command formatting.
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", None, false),
+        "Focus"
+    );
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", Some("14:00"), false),
+        "Focus --at 14:00"
+    );
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", Some("14:00"), true),
+        "Focus --at 14:00 --yes"
+    );
+    assert_eq!(
+        format_cancel_scheduled_retry_args("Focus", None, true),
+        "Focus --yes"
+    );
 
     // Strict schedule confirmation prompt.
     let strict_block = BlockStatus {

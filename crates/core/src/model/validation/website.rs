@@ -172,10 +172,6 @@ pub(crate) fn normalize_domain_cow(raw: &str) -> Result<Cow<'_, str>, Validation
     }
 }
 
-pub fn normalize_domain(raw: &str) -> Result<String, ValidationError> {
-    normalize_domain_cow(raw).map(Cow::into_owned)
-}
-
 /// Maximum byte length of a normalized website rule (domain + optional path/query).
 pub const MAX_WEBSITE_RULE_LEN: usize = 2048;
 

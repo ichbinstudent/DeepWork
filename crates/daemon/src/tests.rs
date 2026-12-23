@@ -814,3 +814,169 @@ fn format_startup_banner_lists_only_unavailable_capabilities() {
         )
     );
 }
+
+#[test]
+fn enforcement_loop_skips_user_activity_when_idle_and_resumes_when_rule_activates() {
+    use std::sync::atomic::AtomicUsize;
+
+    use deepwork_core::model::{Block, BlockConfig};
+
+    struct CountingActivitySystem {
+        hosts: PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl platform::System for CountingActivitySystem {
+        fn hosts_file(&self) -> Option<PathBuf> {
+            Some(self.hosts.clone())
+        }
+
+        fn supports_idle_detection(&self) -> bool {
+            true
+        }
+
+        fn user_activity(&self) -> Option<platform::UserActivity> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(platform::UserActivity {
+                locked: false,
+                idle_for: Some(Duration::ZERO),
+            })
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("dw-activity-gate-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("state")).unwrap();
+
+    let opts = Options {
+        root: root.clone(),
+        state_dir: root.join("state"),
+        sandbox: true,
+        force_net: false,
+        filter_uid_min: 1000,
+        filter_ports: (0, 0),
+    };
+    let activity_calls = Arc::new(AtomicUsize::new(0));
+    let mut plat = platform::unsupported(&opts);
+    plat.system = Box::new(CountingActivitySystem {
+        hosts: opts.root.join("etc/hosts"),
+        calls: Arc::clone(&activity_calls),
+    });
+    let mut enforcer = Enforcer::new(plat, &opts);
+
+    let daemon = Arc::new(RwLock::new(Daemon::new(
+        state::Persisted::default(),
+        enforcer.boot_id(),
+        enforcer.capabilities(),
+    )));
+    let saver = persist::Saver::new(opts.state_dir.join("state.json"), Arc::clone(&daemon));
+
+    // Helper: run `n` ticks of run_enforcement_loop (each single-tick call
+    // executes one full loop iteration and exits at the first sleep check).
+    let run_ticks = |n: usize, enforcer: &mut Enforcer| {
+        for _ in 0..n {
+            let called = AtomicUsize::new(0);
+            run_enforcement_loop(
+                &daemon,
+                enforcer,
+                &saver,
+                || called.fetch_add(1, Ordering::SeqCst) >= 1,
+                Duration::ZERO,
+            );
+        }
+    };
+
+    // 1. Idle daemon (no blocks, no freeze, no usage limits): 0 user_activity() calls.
+    run_ticks(3, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        0,
+        "idle daemon must skip user_activity()"
+    );
+
+    // 2. Inactive block (configured but not enforcing and no usage limit): still 0 calls.
+    let now = deepwork_core::now();
+    let inactive = Block::new(BlockConfig {
+        name: "Inactive".into(),
+        websites: vec!["example.com".into()],
+        ..BlockConfig::default()
+    });
+    daemon.write().unwrap().p.blocks.push(inactive);
+    run_ticks(2, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        0,
+        "inactive block must skip user_activity()"
+    );
+
+    // 3. Enforcing block activates: resumes immediately on the very first tick.
+    {
+        let mut d = daemon.write().unwrap();
+        let b = &mut d.p.blocks[0];
+        b.rt.session_start = now - 5.0;
+        b.rt.session_until = now + 300.0;
+    }
+    run_ticks(2, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        2,
+        "enforcing block must resume user_activity() immediately"
+    );
+
+    // 4. Block goes on break: skipped again.
+    {
+        let mut d = daemon.write().unwrap();
+        let b = &mut d.p.blocks[0];
+        b.rt.pause_until = now + 60.0;
+    }
+    run_ticks(2, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        2,
+        "block on break must skip user_activity()"
+    );
+
+    // 5. Block stops, freeze activates: resumes immediately.
+    {
+        let mut d = daemon.write().unwrap();
+        d.p.blocks.clear();
+        d.p.frozen_until = now + 300.0;
+    }
+    run_ticks(1, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        3,
+        "active freeze must call user_activity() immediately"
+    );
+
+    // 6. Freeze ends, usage-limited block activates: resumes immediately.
+    {
+        let mut d = daemon.write().unwrap();
+        d.p.frozen_until = 0.0;
+        d.p.blocks.push(Block::new(BlockConfig {
+            name: "Limited".into(),
+            websites: vec!["example.com".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            ..BlockConfig::default()
+        }));
+    }
+    run_ticks(1, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        4,
+        "usage-limited block must call user_activity() immediately"
+    );
+
+    // 7. All rules cleared: skipped again.
+    daemon.write().unwrap().p.blocks.clear();
+    run_ticks(2, &mut enforcer);
+    assert_eq!(
+        activity_calls.load(Ordering::SeqCst),
+        4,
+        "clearing all rules must stop calling user_activity()"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
