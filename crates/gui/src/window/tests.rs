@@ -5260,3 +5260,221 @@ fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() 
         }
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn choose_app_linux_allow_mode_partitions_incompatible_apps_and_auto_expands_on_search() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let installed = vec![
+            crate::apps::AppEntry {
+                name: "Firefox".into(),
+                icon: crate::apps::LazyIcon::none(),
+                rules: vec!["org.mozilla.firefox".into()],
+                allow_path: Some("flatpak:org.mozilla.firefox".into()),
+                detail: "org.mozilla.firefox".into(),
+            },
+            crate::apps::AppEntry {
+                name: "Obsidian".into(),
+                icon: crate::apps::LazyIcon::none(),
+                rules: vec!["obsidian_obsidian".into()],
+                allow_path: Some("snap:obsidian_obsidian".into()),
+                detail: "obsidian_obsidian".into(),
+            },
+            crate::apps::AppEntry {
+                name: "Local Tool".into(),
+                icon: crate::apps::LazyIcon::none(),
+                rules: vec!["local-tool".into()],
+                allow_path: None,
+                detail: "local-tool".into(),
+            },
+            crate::apps::AppEntry {
+                name: "User Script".into(),
+                icon: crate::apps::LazyIcon::none(),
+                rules: vec!["user-script".into()],
+                allow_path: None,
+                detail: "user-script".into(),
+            },
+        ];
+
+        let state = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let state_cb = state.clone();
+        let dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &[],
+            deepwork_core::model::AppMode::Allow,
+            vec![],
+            vec![],
+            move |entry, active| {
+                let mut list = state_cb.borrow_mut();
+                let path = entry
+                    .allow_path
+                    .clone()
+                    .ok_or_else(|| "unavailable".to_string())?;
+                if active {
+                    if !list.contains(&path) {
+                        list.push(path);
+                    }
+                } else {
+                    list.retain(|x| x != &path);
+                }
+                Ok(list.clone())
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !dialog.is_mapped() && std::time::Instant::now() < deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(dialog.is_mapped(), "choose_app dialog should map");
+
+        let mut search: Option<gtk::SearchEntry> = None;
+        let mut stack: Option<adw::ViewStack> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if search.is_none()
+                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search = Some(s.clone());
+            }
+            if stack.is_none()
+                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
+            {
+                stack = Some(st.clone());
+            }
+        });
+        let search = search.expect("search entry");
+        let stack = stack.expect("view stack");
+        let installed_page = stack.child_by_name("installed").expect("installed tab");
+
+        let mut listboxes: Vec<gtk::ListBox> = Vec::new();
+        let mut expander: Option<adw::ExpanderRow> = None;
+        walk_widgets(installed_page.upcast_ref(), &mut |w| {
+            if let Some(lb) = w.downcast_ref::<gtk::ListBox>()
+                && lb.has_css_class("boxed-list")
+            {
+                listboxes.push(lb.clone());
+            }
+            if expander.is_none()
+                && let Some(exp) = w.downcast_ref::<adw::ExpanderRow>()
+            {
+                expander = Some(exp.clone());
+            }
+        });
+        assert_eq!(
+            listboxes.len(),
+            2,
+            "expected primary list and unavailable section list"
+        );
+        let primary_list = &listboxes[0];
+        let unavailable_list = &listboxes[1];
+        let expander = expander.expect("unavailable expander row");
+
+        // Primary list contains only the 2 compatible apps with clean subtitles.
+        let mut primary_rows = Vec::new();
+        let mut i = 0;
+        while let Some(row) = primary_list.row_at_index(i) {
+            let action = row
+                .downcast::<adw::ActionRow>()
+                .expect("primary row should be ActionRow");
+            primary_rows.push((
+                action.title().to_string(),
+                action.subtitle().map(|s| s.to_string()).unwrap_or_default(),
+                action.is_activatable(),
+            ));
+            i += 1;
+        }
+        assert_eq!(primary_rows.len(), 2);
+        assert_eq!(primary_rows[0].0, "Firefox");
+        assert_eq!(primary_rows[0].1, "Flatpak · org.mozilla.firefox");
+        assert!(primary_rows[0].2);
+        assert_eq!(primary_rows[1].0, "Obsidian");
+        assert_eq!(primary_rows[1].1, "Snap · obsidian");
+        assert!(primary_rows[1].2);
+
+        // Toggling a compatible app adds its verified allow rule.
+        let first_action = primary_list
+            .row_at_index(0)
+            .and_downcast::<adw::ActionRow>()
+            .expect("first primary row");
+        let first_check = first_action
+            .activatable_widget()
+            .and_downcast::<gtk::CheckButton>()
+            .expect("compatible app check button");
+        first_check.set_active(true);
+        assert_eq!(*state.borrow(), vec!["flatpak:org.mozilla.firefox"]);
+
+        // Unavailable section starts collapsed with count in title.
+        assert!(unavailable_list.is_visible());
+        assert!(!expander.is_expanded());
+        assert_eq!(
+            expander.title().as_str(),
+            "Unavailable in allow-only mode (2)"
+        );
+
+        // Searching for an unavailable app auto-expands the unavailable section.
+        set_search_query(&search, "Local Tool");
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+        assert!(primary_list.row_at_index(0).is_none());
+        assert!(unavailable_list.is_visible());
+        assert!(
+            expander.is_expanded(),
+            "unavailable section should auto-expand when only unavailable apps match"
+        );
+        assert_eq!(
+            expander.title().as_str(),
+            "Unavailable in allow-only mode (1)"
+        );
+
+        let mut unavailable_rows = Vec::new();
+        walk_widgets(expander.upcast_ref(), &mut |w| {
+            if let Some(action) = w.downcast_ref::<adw::ActionRow>()
+                && action.title() != expander.title()
+            {
+                unavailable_rows.push(action.clone());
+            }
+        });
+        assert_eq!(unavailable_rows.len(), 1);
+        assert_eq!(unavailable_rows[0].title().as_str(), "Local Tool");
+        assert_eq!(
+            unavailable_rows[0].subtitle().as_deref(),
+            Some("Only system-installed apps can be verified for allow-only mode")
+        );
+        assert!(!unavailable_rows[0].is_activatable());
+        assert!(!unavailable_rows[0].is_sensitive());
+
+        // Searching for a compatible app hides the unavailable section.
+        set_search_query(&search, "Firefox");
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+        assert!(primary_list.row_at_index(0).is_some());
+        assert!(!unavailable_list.is_visible());
+
+        // Clearing search collapses the unavailable section again and restores full counts.
+        set_search_query(&search, "");
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+        assert!(unavailable_list.is_visible());
+        assert!(!expander.is_expanded());
+        assert_eq!(
+            expander.title().as_str(),
+            "Unavailable in allow-only mode (2)"
+        );
+
+        dialog.close();
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+    });
+}

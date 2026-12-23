@@ -14,7 +14,7 @@ use deepwork_core::model::{
     verify_linux_allow_path, verify_linux_allow_rule,
 };
 use deepwork_core::procinfo::{app_id_from_cgroup, app_unit_from_cgroup};
-use gtk::gio;
+use gtk::{gio, glib};
 
 use crate::apps::{AppEntry, LazyIcon};
 #[cfg(test)]
@@ -109,43 +109,138 @@ fn sandbox_allow_rule_from_cgroup(cgroup: &str) -> Option<String> {
     }
 }
 
-fn verified_snap_rule(desktop_id: Option<&str>) -> Option<String> {
+fn is_env_executable(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "env")
+}
+
+fn is_env_assignment(arg: &str) -> bool {
+    let Some((key, _)) = arg.split_once('=') else {
+        return false;
+    };
+    !key.is_empty() && !key.contains('/')
+}
+
+/// Unwrap an `Exec=env ...` command line to the target executable path by
+/// skipping `env` options and `KEY=VALUE` assignments.
+fn unwrap_env_command(commandline: &str) -> Option<PathBuf> {
+    let args: Vec<String> = match glib::shell_parse_argv(commandline) {
+        Ok(parsed) => parsed
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => commandline.split_whitespace().map(str::to_string).collect(),
+    };
+    let first = args.first()?;
+    if !is_env_executable(Path::new(first)) {
+        return None;
+    }
+
+    let mut i = 1;
+    let mut parsing_flags = true;
+    while i < args.len() {
+        let arg = &args[i];
+        if parsing_flags {
+            if arg == "--" {
+                parsing_flags = false;
+                i += 1;
+                continue;
+            }
+            if arg == "-" {
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "--unset" | "--chdir" | "--argv0" | "--split-string"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if let Some(short) = arg.strip_prefix('-')
+                && !short.is_empty()
+            {
+                let mut takes_next = false;
+                let mut chars = short.chars();
+                while let Some(ch) = chars.next() {
+                    if matches!(ch, 'u' | 'C' | 'a' | 'P' | 'S') {
+                        takes_next = chars.as_str().is_empty();
+                        break;
+                    }
+                }
+                i += if takes_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        if is_env_assignment(arg) {
+            i += 1;
+            continue;
+        }
+        let candidate = Path::new(arg);
+        if is_env_executable(candidate) {
+            parsing_flags = true;
+            i += 1;
+            continue;
+        }
+        return Some(candidate.to_path_buf());
+    }
+    None
+}
+
+fn verified_snap_rule_with(
+    desktop_id: Option<&str>,
+    verify_rule: impl Fn(&str) -> bool,
+) -> Option<String> {
     let id = desktop_id?;
     parse_snap_app_id(id)?;
     let rule = format!("{SNAP_PREFIX}{id}");
-    verify_linux_allow_rule(&rule).is_ok().then_some(rule)
+    verify_rule(&rule).then_some(rule)
 }
 
-fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
+fn rules_for_command_with(
+    desktop_id: Option<&str>,
+    exe: &Path,
+    commandline: Option<&str>,
+    verify_rule: impl Fn(&str) -> bool,
+    verify_path: impl Fn(&str) -> bool,
+) -> (Vec<String>, Option<String>) {
     let mut rules = vec![];
     let mut allow_path = None;
-    let desktop_id = info
-        .id()
-        .map(|id| id.trim_end_matches(".desktop").to_string());
-    if let Some(id) = desktop_id.as_ref() {
-        rules.push(id.clone());
+    if let Some(id) = desktop_id {
+        rules.push(id.to_string());
     }
     // Also match the real binary so the app is caught when started from a terminal.
-    let Some(exe) = info.executable() else {
-        return (rules, allow_path);
-    };
-    let base = exe
+    let mut exe = exe.to_path_buf();
+    let mut base = exe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    if base == "env" {
+        let Some(unwrapped) = commandline.and_then(unwrap_env_command) else {
+            return (rules, allow_path);
+        };
+        exe = unwrapped;
+        base = exe
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+    }
     if base == "flatpak" {
-        if let Some(id) = desktop_id.as_deref()
+        if let Some(id) = desktop_id
             && is_valid_flatpak_app_id(id)
         {
             let rule = format!("{FLATPAK_PREFIX}{id}");
-            if verify_linux_allow_rule(&rule).is_ok() {
+            if verify_rule(&rule) {
                 allow_path = Some(rule);
             }
         }
         return (rules, allow_path);
     }
-    if base == "snap" || base == "env" || exe.starts_with("/snap/bin") {
-        allow_path = verified_snap_rule(desktop_id.as_deref());
+    if base == "snap" || exe.starts_with("/snap/bin") {
+        allow_path = verified_snap_rule_with(desktop_id, &verify_rule);
         return (rules, allow_path);
     }
     if !base.is_empty()
@@ -155,19 +250,42 @@ fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
     {
         let name = real.file_name().unwrap().to_string_lossy().to_string();
         if name == "snap" {
-            allow_path = verified_snap_rule(desktop_id.as_deref());
+            allow_path = verified_snap_rule_with(desktop_id, &verify_rule);
             return (rules, allow_path);
         }
         if !is_protected_process(&name) && !rules.iter().any(|r| r.eq_ignore_ascii_case(&name)) {
             rules.push(name);
         }
         if let Some(path_str) = real.to_str()
-            && verify_linux_allow_path(path_str).is_ok()
+            && verify_path(path_str)
         {
             allow_path = Some(path_str.to_string());
         }
     }
     (rules, allow_path)
+}
+
+fn rules_for(info: &gio::AppInfo) -> (Vec<String>, Option<String>) {
+    let desktop_id = info
+        .id()
+        .map(|id| id.trim_end_matches(".desktop").to_string());
+    let Some(exe) = info.executable() else {
+        let mut rules = vec![];
+        if let Some(id) = desktop_id {
+            rules.push(id);
+        }
+        return (rules, None);
+    };
+    let commandline = info
+        .commandline()
+        .map(|cmd| cmd.to_string_lossy().into_owned());
+    rules_for_command_with(
+        desktop_id.as_deref(),
+        &exe,
+        commandline.as_deref(),
+        |rule| verify_linux_allow_rule(rule).is_ok(),
+        |path| verify_linux_allow_path(path).is_ok(),
+    )
 }
 
 /// Scan `/proc` for graphical apps the current user is running right now.

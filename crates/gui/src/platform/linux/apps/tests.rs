@@ -189,3 +189,110 @@ fn sandbox_allow_rule_from_cgroup_extracts_flatpak_and_snap_rules() {
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-firefox-5678.scope";
     assert_eq!(sandbox_allow_rule_from_cgroup(gnome), None);
 }
+
+#[test]
+fn unwrap_env_command_skips_assignments_and_common_flags() {
+    assert_eq!(
+        unwrap_env_command("env FOO=bar BAZ=1 /usr/bin/firefox %U"),
+        Some(PathBuf::from("/usr/bin/firefox"))
+    );
+    assert_eq!(
+        unwrap_env_command("/usr/bin/env -i -u DISPLAY --unset=WAYLAND_DISPLAY -- /usr/bin/app"),
+        Some(PathBuf::from("/usr/bin/app"))
+    );
+    assert_eq!(
+        unwrap_env_command("env -- KEY=VALUE /usr/bin/app --flag"),
+        Some(PathBuf::from("/usr/bin/app"))
+    );
+    assert_eq!(
+        unwrap_env_command("env -iu FOO -C /tmp 'BAR=hello world' \"/usr/bin/my app\" %f"),
+        Some(PathBuf::from("/usr/bin/my app"))
+    );
+    assert_eq!(
+        unwrap_env_command("env -uFOO -v /usr/bin/env BAR=2 flatpak run org.mozilla.firefox"),
+        Some(PathBuf::from("flatpak"))
+    );
+    assert_eq!(
+        unwrap_env_command(
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/obsidian_obsidian.desktop /snap/bin/obsidian %U"
+        ),
+        Some(PathBuf::from("/snap/bin/obsidian"))
+    );
+    assert_eq!(unwrap_env_command("env -i FOO=bar"), None);
+    assert_eq!(unwrap_env_command("/usr/bin/firefox %U"), None);
+}
+
+#[test]
+fn rules_for_command_unwraps_env_for_elf_flatpak_and_snap() {
+    // System ELF binary launched through `env` resolves both block rules and allow_path.
+    let system_elf = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("system true binary should exist on Linux");
+    let canonical_elf = fs::canonicalize(system_elf).expect("canonicalize system true");
+    let expected_bin_name = canonical_elf
+        .file_name()
+        .expect("file name")
+        .to_string_lossy()
+        .to_string();
+    let expected_elf_path = canonical_elf.to_string_lossy().to_string();
+
+    let (rules, allow_path) = rules_for_command_with(
+        Some("com.example.Tool"),
+        Path::new("env"),
+        Some(&format!("env -i -u FOO BAR=1 -- {system_elf} %u")),
+        |_| false,
+        |p| verify_linux_allow_path(p).is_ok(),
+    );
+    assert_eq!(
+        rules,
+        vec!["com.example.Tool".to_string(), expected_bin_name]
+    );
+    assert_eq!(allow_path.as_deref(), Some(expected_elf_path.as_str()));
+
+    // Flatpak launched through `env` resolves its verified flatpak:<id> rule.
+    let (fp_rules, fp_allow) = rules_for_command_with(
+        Some("org.mozilla.firefox"),
+        Path::new("/usr/bin/env"),
+        Some("/usr/bin/env MOZ_ENABLE_WAYLAND=1 flatpak run org.mozilla.firefox %u"),
+        |rule| rule == "flatpak:org.mozilla.firefox",
+        |_| false,
+    );
+    assert_eq!(fp_rules, vec!["org.mozilla.firefox".to_string()]);
+    assert_eq!(fp_allow.as_deref(), Some("flatpak:org.mozilla.firefox"));
+
+    // Snap launched through `env` with `/snap/bin/...` preserves Snap verification.
+    let (snap_bin_rules, snap_bin_allow) = rules_for_command_with(
+        Some("obsidian_obsidian"),
+        Path::new("env"),
+        Some(
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/obsidian_obsidian.desktop /snap/bin/obsidian %U",
+        ),
+        |rule| rule == "snap:obsidian_obsidian",
+        |_| false,
+    );
+    assert_eq!(snap_bin_rules, vec!["obsidian_obsidian".to_string()]);
+    assert_eq!(snap_bin_allow.as_deref(), Some("snap:obsidian_obsidian"));
+
+    // Snap launched through `env` with `snap run ...` preserves Snap verification.
+    let (snap_cmd_rules, snap_cmd_allow) = rules_for_command_with(
+        Some("obsidian_obsidian"),
+        Path::new("env"),
+        Some("env -u GTK_THEME snap run obsidian %U"),
+        |rule| rule == "snap:obsidian_obsidian",
+        |_| false,
+    );
+    assert_eq!(snap_cmd_rules, vec!["obsidian_obsidian".to_string()]);
+    assert_eq!(snap_cmd_allow.as_deref(), Some("snap:obsidian_obsidian"));
+
+    // `env` with no target command does not grant an allow_path.
+    let (empty_rules, empty_allow) = rules_for_command_with(
+        Some("com.example.Broken"),
+        Path::new("env"),
+        Some("env FOO=1"),
+        |_| true,
+        |_| true,
+    );
+    assert_eq!(empty_rules, vec!["com.example.Broken".to_string()]);
+    assert_eq!(empty_allow, None);
+}
