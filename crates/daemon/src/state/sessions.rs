@@ -666,6 +666,13 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         Arc::make_mut(&mut b.config).one_off_sessions = merged;
+        if b.rt.undo_grace_until > now
+            && let Some(next_start) = b.next_one_off_start(now)
+            && next_start < b.rt.undo_grace_until
+        {
+            b.rt.undo_grace_until = next_start;
+            self.runtime_dirty = true;
+        }
         self.bump_config_version();
         self.config_dirty = true;
         self.plan_dirty = true;

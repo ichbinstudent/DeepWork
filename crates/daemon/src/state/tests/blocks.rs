@@ -1719,6 +1719,230 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
 }
 
 #[test]
+fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
+    // 1. Strict block: scheduling a later one-off session leaves undo_grace_until
+    // and runtime_dirty unchanged; scheduling a near-term one-off session caps
+    // undo_grace_until and marks runtime_dirty.
+    let (mut d, strict_id) = daemon_with(
+        BlockConfig {
+            name: "OneOffStrict".into(),
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let initial_grace = T + STRICT_UNDO_GRACE;
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, initial_grace);
+
+    // One-off session starting after undo_grace_until leaves grace and runtime_dirty untouched.
+    d.runtime_dirty = false;
+    let far_start = initial_grace + 3600.0;
+    let far_end = far_start + 1800.0;
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: strict_id.clone(),
+                start_ts: far_start,
+                end_ts: far_end,
+            },
+            T + 5.0,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, initial_grace);
+    assert!(!d.runtime_dirty);
+
+    // Near-term one-off session starting before undo_grace_until caps grace and marks runtime_dirty.
+    let near_start = T + 20.0;
+    let near_end = near_start + 1800.0;
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: strict_id.clone(),
+                start_ts: near_start,
+                end_ts: near_end,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, near_start);
+    assert!(d.runtime_dirty);
+
+    let before_one_off = d.status(T + 15.0).blocks[0].clone();
+    assert_eq!(before_one_off.undo_grace_until, near_start);
+    assert!(!before_one_off.session_locked);
+    assert!(before_one_off.commitment_locked);
+    assert!(before_one_off.settings_locked);
+
+    // At near_start, undo grace ends immediately, StopBlock is rejected with Locked,
+    // and the active one-off session is preserved.
+    let at_one_off = d.status(near_start).blocks[0].clone();
+    assert_eq!(at_one_off.undo_grace_until, 0.0);
+    assert!(at_one_off.session_locked);
+    assert!(at_one_off.settings_locked);
+    let stop_at_one_off = d.handle(
+        Request::StopBlock {
+            id: strict_id.clone(),
+        },
+        near_start,
+    );
+    assert!(!stop_at_one_off.ok);
+    assert_eq!(stop_at_one_off.error_code, Some(ErrorCode::Locked));
+    assert!(
+        d.p.blocks[0]
+            .config
+            .one_off_sessions
+            .contains(&[near_start, near_end])
+    );
+
+    // Even if undo_grace_until were left past near_start (e.g. after a clock jump),
+    // StopBlock still rejects and tick clears undo_grace_until and marks runtime_dirty.
+    d.p.blocks[0].rt.undo_grace_until = near_start + 30.0;
+    let stop_after_jump = d.handle(
+        Request::StopBlock {
+            id: strict_id.clone(),
+        },
+        near_start + 1.0,
+    );
+    assert!(!stop_after_jump.ok);
+    assert_eq!(stop_after_jump.error_code, Some(ErrorCode::Locked));
+    assert!(
+        d.p.blocks[0]
+            .config
+            .one_off_sessions
+            .contains(&[near_start, near_end])
+    );
+    d.runtime_dirty = false;
+    d.tick(near_start + 1.0, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, 0.0);
+    assert!(d.runtime_dirty);
+
+    // 2. Hardcore block: scheduling a near-term one-off session during undo grace
+    // keeps admin revocation deferred before one-off start and arms it immediately
+    // at one-off start while rejecting StopBlock and preserving one_off_sessions.
+    let (mut d2, hc_id) = daemon_with(
+        BlockConfig {
+            name: "OneOffHardcore".into(),
+            lock: LockKind::Hardcore,
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: hc_id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let hc_one_off_start = T + 20.0;
+    let hc_one_off_end = hc_one_off_start + 2400.0;
+    assert!(
+        d2.handle(
+            Request::ScheduleSession {
+                id: hc_id.clone(),
+                start_ts: hc_one_off_start,
+                end_ts: hc_one_off_end,
+            },
+            T + 5.0,
+        )
+        .ok
+    );
+    assert_eq!(d2.p.blocks[0].rt.undo_grace_until, hc_one_off_start);
+    let plan_before = d2.tick(T + 10.0, 1.0, 1.0);
+    assert_eq!(plan_before.hardcore_until, 0.0);
+    assert!(!plan_before.block_tunnels);
+
+    let plan_at_one_off = d2.tick(hc_one_off_start, 1.0, 1.0);
+    assert_eq!(plan_at_one_off.hardcore_until, hc_one_off_end);
+    assert!(plan_at_one_off.block_tunnels);
+    let hc_stop = d2.handle(Request::StopBlock { id: hc_id }, hc_one_off_start);
+    assert!(!hc_stop.ok);
+    assert_eq!(hc_stop.error_code, Some(ErrorCode::Locked));
+    assert_eq!(
+        d2.p.blocks[0].config.one_off_sessions,
+        vec![[hc_one_off_start, hc_one_off_end]]
+    );
+
+    // 3. Starting manually during an already-active one-off session must not grant undo grace.
+    let (mut d3, active_one_off_id) = daemon_with(
+        BlockConfig {
+            name: "ActiveOneOffStrict".into(),
+            lock: LockKind::Strict,
+            one_off_sessions: vec![[T - 60.0, T + 1800.0]],
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d3.handle(
+            Request::StartBlock {
+                id: active_one_off_id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert_eq!(d3.p.blocks[0].rt.undo_grace_until, 0.0);
+    let stop_active = d3.handle(
+        Request::StopBlock {
+            id: active_one_off_id,
+        },
+        T + 1.0,
+    );
+    assert!(!stop_active.ok);
+    assert_eq!(stop_active.error_code, Some(ErrorCode::Locked));
+    assert_eq!(
+        d3.p.blocks[0].config.one_off_sessions,
+        vec![[T - 60.0, T + 1800.0]]
+    );
+
+    // 4. Unlocked (LockKind::None) block can still stop and remove an active one-off session.
+    let (mut d4, unlocked_id) = daemon_with(
+        BlockConfig {
+            name: "UnlockedOneOff".into(),
+            lock: LockKind::None,
+            one_off_sessions: vec![[T - 60.0, T + 1800.0]],
+            ..sites()
+        },
+        None,
+    );
+    let first_stop = d4.handle(
+        Request::StopBlock {
+            id: unlocked_id.clone(),
+        },
+        T,
+    );
+    assert!(!first_stop.ok);
+    assert_eq!(first_stop.error_code, Some(ErrorCode::Cooldown));
+    let confirmed_stop = d4.handle(
+        Request::StopBlock { id: unlocked_id },
+        T + EXIT_COOLDOWN_SECONDS,
+    );
+    assert!(confirmed_stop.ok);
+    assert!(d4.p.blocks[0].config.one_off_sessions.is_empty());
+}
+
+#[test]
 fn daemon_rejects_protect_until_beyond_90_days() {
     let mut d = Daemon::new(
         Persisted::default(),
