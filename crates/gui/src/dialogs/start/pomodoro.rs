@@ -68,6 +68,27 @@ pub(crate) fn start_pomodoro_override(
     }
 }
 
+/// If enabling Pomodoro breaks in the start dialog is disallowed by the block's
+/// lock state, returns a user-facing subtitle explaining why the toggle is disabled.
+pub(crate) fn pomodoro_switch_lock_reason(
+    block: &BlockStatus,
+    extending: bool,
+    initial_pomo_on: bool,
+) -> Option<&'static str> {
+    if initial_pomo_on {
+        return None;
+    }
+    if extending && block.locked {
+        Some("Locked: Pomodoro breaks can't be added while running")
+    } else if block.commitment_locked {
+        Some("Locked: Pomodoro breaks can't be added before a committed schedule")
+    } else if block.settings_locked {
+        Some("Locked: Pomodoro breaks can't be added while settings are protected")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PomodoroSection {
     group: adw::PreferencesGroup,
@@ -94,9 +115,9 @@ impl PomodoroSection {
             .subtitle(format_pomodoro_rhythm(session_pomo))
             .active(initial_pomo_on)
             .build();
-        if extending && block.locked && !initial_pomo_on {
+        if let Some(reason) = pomodoro_switch_lock_reason(block, extending, initial_pomo_on) {
             switch.set_sensitive(false);
-            switch.set_subtitle("Locked: Pomodoro breaks can't be added while running");
+            switch.set_subtitle(reason);
         }
         let rounds_row = adw::SpinRow::with_range(0.0, 24.0, 1.0);
         rounds_row.set_title("Work rounds");

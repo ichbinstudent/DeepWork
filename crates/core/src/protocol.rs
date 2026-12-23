@@ -376,6 +376,9 @@ pub struct BlockStatus {
     pub cooldown_unlock_at: f64,
     /// End of the active cooldown unlock claim window (`0.0` = not ready).
     pub cooldown_claim_until: f64,
+    /// Whether the active cooldown unlock claim window may still be extended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cooldown_can_extend: bool,
     /// End of the short undo grace window for a newly started Strict/Hardcore
     /// session (`0.0` = not in grace window).
     pub undo_grace_until: f64,

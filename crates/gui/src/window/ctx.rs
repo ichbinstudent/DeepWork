@@ -99,6 +99,7 @@ pub struct Ctx {
     editor: EditorState,
     announcer: RefCell<Announcer>,
     refreshing_custom_lists: CustomListRefreshGuard,
+    skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Ctx {
@@ -121,6 +122,7 @@ impl Ctx {
             editor: EditorState::default(),
             announcer: RefCell::new(Announcer::new()),
             refreshing_custom_lists: CustomListRefreshGuard::default(),
+            skip_next_freeze: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -417,5 +419,19 @@ impl Ctx {
     /// Returns `true` while custom list `id` has an in-flight URL refresh.
     pub fn is_custom_list_refreshing(&self, id: &str) -> bool {
         self.refreshing_custom_lists.is_refreshing(id)
+    }
+
+    /// Register the Freeze page callback that opens the skip-next-freeze
+    /// confirmation dialog and handles cooldown display.
+    pub fn set_skip_next_freeze(&self, handler: Rc<dyn Fn()>) {
+        *self.skip_next_freeze.borrow_mut() = Some(handler);
+    }
+
+    /// Invoke the Freeze page skip-next-freeze confirmation and cooldown flow.
+    pub fn skip_next_freeze(&self) {
+        let handler = self.skip_next_freeze.borrow().clone();
+        if let Some(f) = handler {
+            f();
+        }
     }
 }

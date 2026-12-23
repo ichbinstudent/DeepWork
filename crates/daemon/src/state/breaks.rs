@@ -97,10 +97,15 @@ impl Daemon {
 }
 
 /// When a block currently on a manual or pomodoro break is scheduled to resume.
-pub(super) fn break_resume_time(b: &Block, now: f64, window: Option<(f64, f64)>) -> Option<f64> {
+pub(super) fn break_resume_time(
+    b: &Block,
+    now: f64,
+    window: Option<(f64, f64)>,
+    non_manual_active: bool,
+) -> Option<f64> {
     let manual = b.paused(now).then_some(b.rt.pause_until);
     let pomodoro = b
-        .pomodoro_for_window(now, window)
+        .pomodoro_for_window_scoped(now, window, non_manual_active)
         .and_then(|(on_break, left)| on_break.then_some(now + left));
     match (manual, pomodoro) {
         (Some(a), Some(b)) => Some(a.max(b)),

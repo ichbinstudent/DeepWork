@@ -782,6 +782,8 @@ struct DrawContext<'a> {
     metrics: GridMetrics,
     width: f64,
     height: f64,
+    scroll_value: f64,
+    page_size: f64,
     fg: gdk::RGBA,
     accent: gdk::RGBA,
 }
@@ -1053,6 +1055,27 @@ fn draw_cell_outlines(
     }
 }
 
+pub(super) fn visible_callout_x_bounds(
+    min_canvas_x: f64,
+    canvas_width: f64,
+    scroll_value: f64,
+    page_size: f64,
+) -> (f64, f64) {
+    let canvas_max = (canvas_width - 2.0).max(min_canvas_x);
+    if page_size <= 0.0 {
+        return (min_canvas_x, canvas_max);
+    }
+    let vis_min = (scroll_value + 2.0).max(min_canvas_x);
+    let vis_max = (scroll_value + page_size - 2.0).min(canvas_max);
+    if vis_max < vis_min {
+        let fallback_min = scroll_value.max(min_canvas_x).min(canvas_max);
+        let fallback_max = (scroll_value + page_size).min(canvas_max).max(fallback_min);
+        (fallback_min, fallback_max)
+    } else {
+        (vis_min, vis_max)
+    }
+}
+
 fn draw_callout_pill(
     ctx: &DrawContext<'_>,
     callout: &RefCell<CalloutState<ScheduleCalloutTarget>>,
@@ -1062,7 +1085,7 @@ fn draw_callout_pill(
     ranges: &[[u32; 2]],
     fixed_ranges: &[[u32; 2]],
 ) {
-    // Live hover, drag, or keyboard-focus time readout pill, clamped strictly inside widget bounds.
+    // Live hover, drag, or keyboard-focus time readout pill, clamped strictly inside the visible viewport.
     let readout = resolve_schedule_callout(
         drag.map(|d| (d.start, d.current, d.paint)),
         hover_cell,
@@ -1084,14 +1107,16 @@ fn draw_callout_pill(
         let preferred_y = cell_y - box_h - 6.0;
         let fallback_y = cell_y + cell_h + 6.0;
         let max_y = ctx.height.max(m.content_height() as f64);
+        let (min_x, max_x) =
+            visible_callout_x_bounds(m.left, ctx.width, ctx.scroll_value, ctx.page_size);
         let (cx, cy) = clamp_callout_rect(
             anchor_x,
             preferred_y,
             fallback_y,
             box_w,
             box_h,
-            m.left,
-            (ctx.width - 2.0).max(m.left),
+            min_x,
+            max_x,
             2.0,
             (max_y - 2.0).max(2.0),
         );
@@ -1389,15 +1414,36 @@ impl ScheduleGrid {
         let callout = self.callout.clone();
         let metrics = self.metrics.clone();
         let cursor = self.cursor.clone();
+        let widget = self.widget.clone();
+        let hadj = self.widget.hadjustment();
+        {
+            let area_weak = self.area.downgrade();
+            hadj.connect_value_changed(move |_| {
+                if let Some(area) = area_weak.upgrade() {
+                    area.queue_draw();
+                }
+            });
+        }
+        {
+            let area_weak = self.area.downgrade();
+            hadj.connect_changed(move |_| {
+                if let Some(area) = area_weak.upgrade() {
+                    area.queue_draw();
+                }
+            });
+        }
         self.area.set_draw_func(move |area, cr, w, h| {
             let m = GridMetrics::measure(area);
             metrics.set(m);
+            let hadj = widget.hadjustment();
             let ctx = DrawContext {
                 area,
                 cr,
                 metrics: m,
                 width: w as f64,
                 height: h as f64,
+                scroll_value: hadj.value(),
+                page_size: hadj.page_size(),
                 fg: area.color(),
                 accent: accent(),
             };

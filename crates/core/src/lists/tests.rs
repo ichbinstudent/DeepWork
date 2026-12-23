@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::model::{normalize_app, normalize_domain};
+use crate::model::{AppMode, normalize_app_rule, normalize_domain_cow};
 
 #[test]
 fn builtin_lists_are_valid() {
@@ -15,13 +15,13 @@ fn builtin_lists_are_valid() {
         );
         let mut seen = BTreeSet::new();
         for w in l.websites {
-            assert_eq!(normalize_domain(w).as_deref(), Ok(*w), "{}: {w}", l.id);
+            assert_eq!(normalize_domain_cow(w).as_deref(), Ok(*w), "{}: {w}", l.id);
             assert!(seen.insert(*w), "{}: duplicate {w}", l.id);
         }
         let mut seen = BTreeSet::new();
         for a in l.apps {
             assert_eq!(
-                normalize_app(a.rule).as_deref(),
+                normalize_app_rule(a.rule, AppMode::Block).as_deref(),
                 Ok(a.rule),
                 "{}: {}",
                 l.id,
@@ -198,6 +198,85 @@ not a domain
 }
 
 #[test]
+fn domain_list_parsers_preserve_bom_and_multi_token_allow_contracts() {
+    // Leading UTF-8 BOM: parse_domain_list preserves it (causing the BOM-prefixed
+    // first token to fail normalization), while parse_domain_list_with_exceptions strips it.
+    let bom_input = "\u{feff}first.example.com\nsecond.example.com\n";
+    let (plain_domains, plain_skipped) = parse_domain_list(bom_input);
+    assert_eq!(plain_domains, vec!["second.example.com"]);
+    assert_eq!(plain_skipped, 1);
+
+    let with_exc = parse_domain_list_with_exceptions(bom_input);
+    assert_eq!(
+        with_exc.domains,
+        vec!["first.example.com", "second.example.com"]
+    );
+    assert!(with_exc.exceptions.is_empty());
+    assert_eq!(with_exc.skipped, 0);
+
+    // Multi-token @@ lines: parse_domain_list skips any line starting with `@@`,
+    // whereas parse_domain_list_with_exceptions parses each token independently.
+    let allow_lines = "\
+@@allowed.example.com blocked.example.com
+@@first-allow.example.com @@second-allow.example.com
+plain-only.example.com$third-party
+";
+    let (plain_domains, plain_skipped) = parse_domain_list(allow_lines);
+    assert_eq!(plain_domains, vec!["plain-only.example.com"]);
+    assert_eq!(plain_skipped, 2);
+
+    let with_exc = parse_domain_list_with_exceptions(allow_lines);
+    assert_eq!(with_exc.domains, vec!["blocked.example.com"]);
+    assert_eq!(
+        with_exc.exceptions,
+        vec![
+            "allowed.example.com",
+            "first-allow.example.com",
+            "second-allow.example.com",
+        ]
+    );
+    // `plain-only.example.com$third-party` lacks `||` or `^`, so strict normalization rejects `$`.
+    assert_eq!(with_exc.skipped, 1);
+}
+
+#[test]
+fn domain_list_parsers_share_non_ascii_whitespace_placeholders_and_ip_prefixes() {
+    let text = "\
+\u{00A0}0.0.0.0\u{3000}nbsp.example.com\u{00A0}ideographic.example.com # comment
+127.0.0.1 localhost
+127.0.0.1 localhost.localdomain
+0.0.0.0 local
+0.0.0.0 broadcasthost
+0.0.0.0 0.0.0.0
+127.0.0.1 localhost valid-after-placeholder.example.com
+::1 ipv6-loopback.example.com
+:: ipv6-unspec.example.com
+192.168.1.1 lan-prefix.example.com
+fe80::1 link-local-prefix.example.com
+127.0.0.1
+fe80::1
+";
+    let expected_domains = vec![
+        "nbsp.example.com",
+        "ideographic.example.com",
+        "valid-after-placeholder.example.com",
+        "ipv6-loopback.example.com",
+        "ipv6-unspec.example.com",
+        "lan-prefix.example.com",
+        "link-local-prefix.example.com",
+    ];
+    // Skipped: 5 placeholder-only lines + 2 standalone IP-only lines = 7.
+    let (plain_domains, plain_skipped) = parse_domain_list(text);
+    assert_eq!(plain_domains, expected_domains);
+    assert_eq!(plain_skipped, 7);
+
+    let with_exc = parse_domain_list_with_exceptions(text);
+    assert_eq!(with_exc.domains, expected_domains);
+    assert!(with_exc.exceptions.is_empty());
+    assert_eq!(with_exc.skipped, 7);
+}
+
+#[test]
 fn parse_competitor_import_cold_turkey_single_block() {
     let ctb = br#"{
         "name": "Social & Video",
@@ -236,7 +315,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         block.config.website_exceptions,
         vec!["docs.reddit.com", "mail.google.com"]
     );
-    crate::model::validate_config_at(block.config.clone(), 0.0)
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
         .expect("imported Cold Turkey block must pass daemon validation");
 }
 
@@ -311,7 +390,7 @@ regexpAllow3=^https://ok\\.example/\r\n";
     assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
 
     for b in &imported.bundle.blocks {
-        crate::model::validate_config_at(b.config.clone(), 0.0)
+        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0)
             .expect("imported LeechBlock block must pass daemon validation");
     }
 }
@@ -364,6 +443,12 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
             .normalized,
         "https://blocklist.example.org:8443/list.txt?v=1"
     );
+    assert_eq!(
+        validate_remote_list_url("https://93.184.216.34/hosts.txt")
+            .unwrap()
+            .normalized,
+        "https://93.184.216.34/hosts.txt"
+    );
 
     for bad in [
         "",
@@ -376,11 +461,20 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
         "https://sub.localhost/hosts.txt",
         "https://printer.local/hosts.txt",
         "https://127.0.0.1/hosts.txt",
+        "https://10.0.0.1/hosts.txt",
+        "https://172.16.0.1/hosts.txt",
+        "https://192.168.1.1/hosts.txt",
+        "https://100.64.0.1/hosts.txt",
         "https://169.254.169.254/latest/meta-data",
         "https://0.0.0.0/hosts.txt",
         "https://[::1]/hosts.txt",
         "https://[fe80::1]/hosts.txt",
+        "https://[fc00::1]/hosts.txt",
+        "https://[fd00::1]/hosts.txt",
         "https://[::ffff:127.0.0.1]/hosts.txt",
+        "https://[::ffff:10.0.0.1]/hosts.txt",
+        "https://[::ffff:100.64.0.1]/hosts.txt",
+        "https://[::ffff:192.168.1.1]/hosts.txt",
         "https://example.com:99999/hosts.txt",
         "https:///no-host.txt",
     ] {
@@ -389,6 +483,12 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
             "expected URL to be rejected: {bad}"
         );
     }
+
+    let err = validate_remote_list_url("https://10.0.0.1/hosts.txt").unwrap_err();
+    assert!(
+        err.contains("private, loopback, or link-local"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -398,14 +498,36 @@ fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
     for ip in [
         "127.0.0.1",
         "127.255.0.1",
+        "10.0.0.1",
+        "10.255.255.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
         "169.254.169.254",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
         "0.0.0.0",
+        "0.1.2.3",
         "::1",
         "::",
         "fe80::1",
         "febf::1234",
+        "fc00::1",
+        "fd00::1",
+        "fdff::1",
+        "2001:db8::1",
         "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:100.64.0.1",
         "::ffff:169.254.1.1",
+        "::ffff:172.16.0.1",
+        "::ffff:192.168.1.1",
     ] {
         let addr: IpAddr = ip.parse().unwrap();
         assert!(is_forbidden_ip(addr), "expected forbidden IP: {ip}");
@@ -414,6 +536,12 @@ fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
     for ip in [
         "93.184.216.34",
         "1.1.1.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "198.17.255.255",
+        "198.20.0.0",
         "2606:2800:220:1:248:1893:25c8:1946",
     ] {
         let addr: IpAddr = ip.parse().unwrap();

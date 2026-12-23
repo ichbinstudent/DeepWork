@@ -496,7 +496,14 @@ impl ScheduleSection {
         focus_guard.restore_or_fallback(&[self.sched_switch.upcast_ref()]);
     }
 
+    pub(super) fn prompt_skip_next_freeze(&self, ctx: &Rc<Ctx>) {
+        self.on_skip_clicked(ctx, &self.skip_btn);
+    }
+
     fn on_skip_clicked(&self, ctx: &Rc<Ctx>, btn: &gtk::Button) {
+        if !btn.is_sensitive() {
+            return;
+        }
         let focus_guard = AsyncFocusGuard::capture(btn);
         self.sched_error.clear();
 

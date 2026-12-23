@@ -182,6 +182,14 @@
   background: color-mix(in srgb, currentColor 6%, transparent);
 }
 
+/* ---------- wrapping inline locked-block notice ---------- */
+.locked-banner-bar {
+  padding: 10px 16px;
+  color: var(--window-fg-color);
+  background: color-mix(in srgb, var(--accent-bg-color) 18%, var(--window-bg-color));
+  box-shadow: inset 0 -1px var(--card-shade-color);
+}
+
 /* ---------- keyboard-focusable scroll regions ---------- */
 scrolledwindow:focus:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent-color) 80%, transparent);

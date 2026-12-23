@@ -701,3 +701,49 @@ fn single_cell_toggle_on_partial_cell_triggers_undo_and_retains_locked_sub_range
     assert!(toggle_slot_ranges(&mut ranges, &fixed, (0, 16)));
     assert!(!edit_modified_partial_boundary(&before_paint, &ranges));
 }
+
+#[test]
+fn visible_callout_x_bounds_keeps_callout_inside_scrolled_viewport() {
+    let m = GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0);
+    let total_w = 520.0; // m.left = 40.0
+    let page_size = 280.0;
+    let box_w = 130.0;
+    let box_h = 24.0;
+
+    // Unallocated / zero page_size falls back to full canvas bounds.
+    assert_eq!(
+        visible_callout_x_bounds(m.left, total_w, 0.0, 0.0),
+        (m.left, total_w - 2.0)
+    );
+
+    // Unscrolled: callout near the right edge of the 280px viewport clamps inside [40, 278].
+    let (min_x, max_x) = visible_callout_x_bounds(m.left, total_w, 0.0, page_size);
+    assert_eq!((min_x, max_x), (m.left, 278.0));
+    let (cx, _) = clamp_callout_rect(260.0, 40.0, 80.0, box_w, box_h, min_x, max_x, 2.0, 200.0);
+    assert!(cx >= 0.0 && cx + box_w <= page_size);
+
+    // Mid-scroll (scroll_value = 120, viewport = [120, 400]):
+    // callout near left edge and right edge of visible viewport stays inside [122, 398].
+    let scroll_mid = 120.0;
+    let (min_x, max_x) = visible_callout_x_bounds(m.left, total_w, scroll_mid, page_size);
+    assert_eq!((min_x, max_x), (122.0, 398.0));
+    let (cx_left, _) =
+        clamp_callout_rect(130.0, 40.0, 80.0, box_w, box_h, min_x, max_x, 2.0, 200.0);
+    assert!(cx_left >= scroll_mid && cx_left + box_w <= scroll_mid + page_size);
+    let (cx_right, _) =
+        clamp_callout_rect(390.0, 40.0, 80.0, box_w, box_h, min_x, max_x, 2.0, 200.0);
+    assert!(cx_right >= scroll_mid && cx_right + box_w <= scroll_mid + page_size);
+
+    // Fully scrolled right (scroll_value = 240, viewport = [240, 520]):
+    let scroll_right = 240.0;
+    let (min_x, max_x) = visible_callout_x_bounds(m.left, total_w, scroll_right, page_size);
+    assert_eq!((min_x, max_x), (242.0, 518.0));
+    let (cx, _) = clamp_callout_rect(510.0, 40.0, 80.0, box_w, box_h, min_x, max_x, 2.0, 200.0);
+    assert!(cx >= scroll_right && cx + box_w <= scroll_right + page_size);
+
+    // Viewport wider than canvas keeps [m.left, total_w - 2.0].
+    assert_eq!(
+        visible_callout_x_bounds(m.left, total_w, 0.0, 700.0),
+        (m.left, total_w - 2.0)
+    );
+}

@@ -15,7 +15,8 @@ use super::unlock::unlock_then;
 use super::{big_button, dialog_shell, vbox};
 use crate::a11y;
 use crate::util::{
-    AsyncFocusGuard, FormError, log_and_format_client_error, present_dialog_with_focus, text_button,
+    AsyncFocusGuard, FormError, log_and_format_client_error, present_alert_dialog_with_focus,
+    present_dialog_with_focus, text_button,
 };
 use crate::window::Ctx;
 
@@ -439,6 +440,105 @@ pub fn resume_schedule(ctx: &Rc<Ctx>, block: &BlockStatus) {
             }
         },
     );
+}
+
+fn open_cancel_scheduled_cooldown(
+    ctx: &Rc<Ctx>,
+    id: String,
+    name: String,
+    start_ts: f64,
+    arm_on_open: bool,
+) {
+    let id_op = id.clone();
+    let ctx_done = ctx.clone();
+    let name_done = name.clone();
+    confirm_action_with_cooldown(
+        ctx,
+        id,
+        CooldownDialogSpec {
+            action: ExitCooldownAction::SchedulePause,
+            window_title: "Cancel scheduled session".into(),
+            heading: format!("Cancel scheduled session for “{name}”?"),
+            description: format!(
+                "Cancelling the scheduled session starting at {} while “{name}” is active \
+                 requires a short cooldown. You can cancel at any time to keep it scheduled.",
+                format_time(start_ts)
+            ),
+            confirm_label: "Cancel Session".into(),
+            ready_detail: "You can now cancel this scheduled session, or keep it scheduled.".into(),
+            destructive: true,
+            arm_on_open,
+        },
+        Arc::new(move |c| c.cancel_scheduled_session(&id_op, start_ts)),
+        move || ctx_done.toast(&format!("Cancelled scheduled session for “{name_done}”")),
+    );
+}
+
+/// Confirm and cancel an upcoming one-off scheduled session, opening the live
+/// exit cooldown dialog for active unlocked blocks or `ErrorCode::Cooldown`.
+pub fn cancel_scheduled_session(
+    ctx: &Rc<Ctx>,
+    block: &BlockStatus,
+    start_ts: f64,
+    trigger: &gtk::Button,
+) {
+    let id = block.id.clone();
+    let name = block.config.name.clone();
+    if block.active && block.config.lock == LockKind::None {
+        open_cancel_scheduled_cooldown(ctx, id, name, start_ts, true);
+        return;
+    }
+
+    let focus_guard = AsyncFocusGuard::capture(trigger);
+    let heading = format!("Cancel scheduled session for “{name}”?");
+    let body = format!(
+        "The scheduled session starting at {} will be removed and won't start automatically.",
+        format_time(start_ts)
+    );
+    let d = adw::AlertDialog::new(Some(&heading), Some(&body));
+    d.add_response("keep", "Keep Session");
+    d.add_response("cancel", "Cancel Session");
+    d.set_response_appearance("cancel", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("keep"));
+    d.set_close_response("keep");
+
+    let (ctx2, trigger) = (ctx.clone(), trigger.clone());
+    present_alert_dialog_with_focus(&d, &ctx.window, &[], move |resp| {
+        if resp != "cancel" {
+            focus_guard.restore();
+            return;
+        }
+        trigger.set_sensitive(false);
+        let (ctx3, trigger2, id_rpc, id_cd, name_done, focus_guard) = (
+            ctx2.clone(),
+            trigger.clone(),
+            id.clone(),
+            id.clone(),
+            name.clone(),
+            focus_guard.clone(),
+        );
+        ctx2.store.run_and_refresh(
+            move |c| c.cancel_scheduled_session(&id_rpc, start_ts),
+            move |res| {
+                trigger2.set_sensitive(true);
+                match res {
+                    Ok(()) => {
+                        ctx3.toast(&format!("Cancelled scheduled session for “{name_done}”"));
+                    }
+                    Err(ClientError::Refused {
+                        code: Some(ErrorCode::Cooldown),
+                        ..
+                    }) => {
+                        open_cancel_scheduled_cooldown(&ctx3, id_cd, name_done, start_ts, false);
+                    }
+                    Err(e) => {
+                        ctx3.toast_error(&log_and_format_client_error(&e));
+                        focus_guard.restore();
+                    }
+                }
+            },
+        );
+    });
 }
 
 #[cfg(test)]

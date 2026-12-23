@@ -1659,9 +1659,10 @@ fn editor_duplicates_locked_block_into_unlocked_draft() {
                 name_text = Some(entry.text().to_string());
             }
             if banner_revealed.is_none()
-                && let Some(banner) = w.downcast_ref::<adw::Banner>()
+                && let Some(banner) = w.downcast_ref::<gtk::Revealer>()
+                && banner.has_css_class("locked-banner")
             {
-                banner_revealed = Some(banner.is_revealed());
+                banner_revealed = Some(banner.reveals_child());
             }
         });
         assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
@@ -3010,7 +3011,6 @@ impl Drop for MockUnlockDaemon {
     }
 }
 
-#[cfg(unix)]
 fn pump_until(mut cond: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
     let main_ctx = gtk::glib::MainContext::default();
     let deadline = std::time::Instant::now() + timeout;
@@ -3437,20 +3437,22 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         let name_entry = find_name_entry(editor_page.upcast_ref());
         name_entry.set_text("Deep Focus Draft");
 
-        let mut locked_banner: Option<adw::Banner> = None;
+        let mut locked_banner: Option<gtk::Revealer> = None;
         walk_widgets(editor_page.upcast_ref(), &mut |w| {
             if locked_banner.is_none()
-                && let Some(b) = w.downcast_ref::<adw::Banner>()
-                && b.button_label().as_deref() == Some("Unlock…")
+                && let Some(r) = w.downcast_ref::<gtk::Revealer>()
+                && r.has_css_class("locked-banner")
             {
-                locked_banner = Some(b.clone());
+                locked_banner = Some(r.clone());
             }
         });
-        let locked_banner = locked_banner.expect("locked banner with Unlock… button");
-        assert!(locked_banner.is_revealed());
+        let locked_banner = locked_banner.expect("locked banner revealer");
+        assert!(locked_banner.reveals_child());
+        let unlock_btn = find_button_with_label(locked_banner.upcast_ref(), "Unlock…")
+            .expect("locked banner Unlock… button");
 
         let announced = crate::announce::capture_announcements(|| {
-            locked_banner.emit_by_name::<()>("button-clicked", &[]);
+            unlock_btn.emit_clicked();
             let dialog = ctx
                 .window
                 .visible_dialog()
@@ -3475,8 +3477,9 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
 
         let mut reopened_banner_revealed = false;
         walk_widgets(reopened_page.upcast_ref(), &mut |w| {
-            if let Some(b) = w.downcast_ref::<adw::Banner>()
-                && b.is_revealed()
+            if let Some(r) = w.downcast_ref::<gtk::Revealer>()
+                && r.has_css_class("locked-banner")
+                && r.reveals_child()
             {
                 reopened_banner_revealed = true;
             }
@@ -3534,6 +3537,316 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             assert_eq!(alert.heading().as_deref(), Some(expected_heading));
             alert.force_close();
         }
+    });
+}
+
+#[test]
+fn stats_custom_date_range_labels_hint_and_form_error() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats stack page should exist");
+
+        let mut range_dropdown = None;
+        walk_widgets(&stats_page, &mut |w| {
+            if range_dropdown.is_none()
+                && let Some(dd) = w.downcast_ref::<gtk::DropDown>()
+                && let Some(model) = dd.model().and_downcast::<gtk::StringList>()
+                && model.string(5).as_deref() == Some("Custom range")
+            {
+                range_dropdown = Some(dd.clone());
+            }
+        });
+        let range_dropdown = range_dropdown.expect("date range dropdown should exist");
+        range_dropdown.set_selected(5);
+
+        let mut start_label = None;
+        let mut end_label = None;
+        let mut format_hint = None;
+        let mut entries = Vec::new();
+        let mut form_error_box = None;
+        walk_widgets(&stats_page, &mut |w| {
+            if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                match lbl.label().as_str() {
+                    "Start date" => start_label = Some(lbl.clone()),
+                    "End date" => end_label = Some(lbl.clone()),
+                    "Format: YYYY-MM-DD" => format_hint = Some(lbl.clone()),
+                    _ => {}
+                }
+            } else if let Some(entry) = w.downcast_ref::<gtk::Entry>()
+                && entry.placeholder_text().as_deref() == Some("YYYY-MM-DD")
+            {
+                entries.push(entry.clone());
+            } else if let Some(b) = w.downcast_ref::<gtk::Box>()
+                && b.has_css_class("form-error")
+            {
+                form_error_box = Some(b.clone());
+            }
+        });
+
+        let start_label = start_label.expect("visible Start date label should exist");
+        let end_label = end_label.expect("visible End date label should exist");
+        let format_hint = format_hint.expect("visible Format: YYYY-MM-DD hint should exist");
+        assert!(start_label.get_visible());
+        assert!(end_label.get_visible());
+        assert!(format_hint.get_visible());
+        assert_eq!(entries.len(), 2, "expected start and end date entries");
+        let start_entry = &entries[0];
+        let end_entry = &entries[1];
+        assert!(!start_entry.text().is_empty(), "start date is pre-filled");
+        assert!(!end_entry.text().is_empty(), "end date is pre-filled");
+        for entry in [start_entry, end_entry] {
+            let acc = entry.upcast_ref::<gtk::Accessible>();
+            assert!(gtk::test_accessible_has_relation(
+                acc,
+                gtk::AccessibleRelation::LabelledBy
+            ));
+            assert!(gtk::test_accessible_has_relation(
+                acc,
+                gtk::AccessibleRelation::DescribedBy
+            ));
+        }
+
+        let apply_btn = find_button_with_label(&stats_page, "Apply")
+            .expect("Apply button should exist in custom date range");
+        let form_error_box = form_error_box.expect("FormError container should exist");
+        assert!(!form_error_box.get_visible());
+
+        // Invalid end date marks end_entry invalid and links ErrorMessage.
+        end_entry.set_text("not-a-date");
+        apply_btn.emit_clicked();
+        assert!(form_error_box.get_visible());
+        assert!(end_entry.has_css_class("error"));
+        assert!(!start_entry.has_css_class("error"));
+        assert!(gtk::test_accessible_has_state(
+            end_entry.upcast_ref::<gtk::Accessible>(),
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(gtk::test_accessible_has_relation(
+            end_entry.upcast_ref::<gtk::Accessible>(),
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+
+        // Editing end_entry automatically clears FormError.
+        end_entry.set_text("2026-12-16");
+        assert!(!form_error_box.get_visible());
+        assert!(!end_entry.has_css_class("error"));
+
+        // Invalid start date marks start_entry invalid; switching preset clears it.
+        start_entry.set_text("bad-start");
+        apply_btn.emit_clicked();
+        assert!(form_error_box.get_visible());
+        assert!(start_entry.has_css_class("error"));
+        assert!(!end_entry.has_css_class("error"));
+
+        range_dropdown.set_selected(1);
+        assert!(!form_error_box.get_visible());
+        assert!(!start_entry.has_css_class("error"));
+    });
+}
+
+#[test]
+fn stats_export_dialog_restores_focus_to_export_button() {
+    use std::time::Duration;
+
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        ctx.window.present();
+        pump_until(|| ctx.window.is_visible(), Duration::from_secs(1));
+
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats stack page should exist");
+        let mut export_btn = None;
+        walk_widgets(&stats_page, &mut |w| {
+            if export_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                && btn.tooltip_text().as_deref() == Some("Export")
+            {
+                export_btn = Some(btn.clone());
+            }
+        });
+        let export_btn = export_btn.expect("Export button should exist in stats header");
+        assert!(export_btn.grab_focus());
+        pump_until(
+            || crate::util::has_focus_within(&export_btn),
+            Duration::from_secs(1),
+        );
+
+        export_btn.emit_clicked();
+        let alert = ctx
+            .window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .expect("Export Statistics AlertDialog should be presented");
+        assert_eq!(alert.heading().as_deref(), Some("Export Statistics"));
+
+        alert.force_close();
+        pump_until(
+            || ctx.window.visible_dialog().is_none() && crate::util::has_focus_within(&export_btn),
+            Duration::from_secs(2),
+        );
+        assert!(
+            crate::util::has_focus_within(&export_btn),
+            "closing Export dialog should restore focus to the Export button"
+        );
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+    });
+}
+
+#[test]
+fn stats_history_focus_preservation_and_note_editor_a11y() {
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{SessionRecord, SessionTrigger};
+
+    use crate::pages::stats::history::SessionHistorySection;
+    use crate::util::AsyncFocusGuard;
+    use crate::util::tests::assert_accessible_label;
+
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let history = SessionHistorySection::new_for_test(&ctx);
+        ctx.window.set_content(Some(history.test_widget()));
+        ctx.window.present();
+        pump_until(|| ctx.window.is_visible(), Duration::from_secs(1));
+
+        let make_rec = |id: &str, name: &str, note: &str| SessionRecord {
+            id: id.into(),
+            block_id: format!("blk-{id}"),
+            block_name: name.into(),
+            trigger: SessionTrigger::Manual,
+            start_ts: 1_797_422_400.0,
+            end_ts: Some(1_797_424_200.0),
+            focus_seconds: 1800.0,
+            blocked_count: 1,
+            note: note.into(),
+        };
+
+        history.apply_test_page(
+            vec![
+                make_rec("s1", "Deep Work", ""),
+                make_rec("s2", "Writing", "Drafted intro"),
+            ],
+            3,
+            true,
+            false,
+            None,
+        );
+        pump_until(
+            || history.test_load_more().is_visible(),
+            Duration::from_secs(1),
+        );
+
+        // Verify row keys and edit-note button accessible labels.
+        let row1 = find_row_by_key(history.test_list().upcast_ref(), "s1")
+            .expect("row s1 should be tagged with set_row_key");
+        let mut edit_btn_1 = None;
+        let mut cancel_btn_1 = None;
+        let mut entry_1 = None;
+        walk_widgets(row1.upcast_ref(), &mut |w| {
+            if w.widget_name().as_str() == "dw-ctrl:edit-note"
+                && let Some(b) = w.downcast_ref::<gtk::Button>()
+            {
+                edit_btn_1 = Some(b.clone());
+            } else if let Some(b) = w.downcast_ref::<gtk::Button>()
+                && b.label().as_deref() == Some("Cancel")
+            {
+                cancel_btn_1 = Some(b.clone());
+            } else if let Some(e) = w.downcast_ref::<gtk::Entry>() {
+                entry_1 = Some(e.clone());
+            }
+        });
+        let edit_btn_1 = edit_btn_1.expect("edit_btn should be tagged with dw-ctrl:edit-note");
+        let cancel_btn_1 = cancel_btn_1.expect("Cancel button should exist in inline editor");
+        let entry_1 = entry_1.expect("Note entry should exist in inline editor");
+        assert_eq!(edit_btn_1.tooltip_text().as_deref(), Some("Add note"));
+        assert_accessible_label(&edit_btn_1, "Add note for Deep Work");
+
+        // Opening inline editor focuses entry; Cancel hides it and returns focus to edit_btn.
+        edit_btn_1.emit_clicked();
+        pump_until(
+            || crate::util::has_focus_within(&entry_1),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(&entry_1));
+
+        cancel_btn_1.emit_clicked();
+        pump_until(
+            || crate::util::has_focus_within(&edit_btn_1),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(&edit_btn_1));
+
+        // Load more focus preservation: stays on load_more when has_more remains true.
+        let load_more = history.test_load_more();
+        assert!(load_more.grab_focus());
+        pump_until(
+            || crate::util::has_focus_within(load_more),
+            Duration::from_secs(1),
+        );
+        let guard = AsyncFocusGuard::capture(load_more);
+        load_more.set_sensitive(false);
+        history.apply_test_page(
+            vec![
+                make_rec("s1", "Deep Work", ""),
+                make_rec("s2", "Writing", "Drafted intro"),
+            ],
+            3,
+            true,
+            true,
+            Some(&guard),
+        );
+        pump_until(
+            || crate::util::has_focus_within(load_more),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(load_more));
+
+        // When pagination ends (has_more = false), focus moves into the list instead of dropping.
+        let guard = AsyncFocusGuard::capture(load_more);
+        load_more.set_sensitive(false);
+        history.apply_test_page(
+            vec![
+                make_rec("s1", "Deep Work", ""),
+                make_rec("s2", "Writing", "Drafted intro"),
+            ],
+            2,
+            false,
+            true,
+            Some(&guard),
+        );
+        pump_until(
+            || crate::util::has_focus_within(history.test_list()),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(history.test_list()));
+
+        // Rebuilding to an empty list moves focus to the search entry.
+        history.apply_test_page(vec![], 0, false, true, None);
+        pump_until(
+            || crate::util::has_focus_within(history.test_search()),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(history.test_search()));
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
     });
 }
 

@@ -5,11 +5,6 @@ use super::linux_allow::parse_linux_allow_rule;
 use super::protected::is_protected_process;
 use super::{ValidationError, invalid, wildcard_matches};
 
-/// A rule for an app to block. See [`normalize_app_rule`] for ones to allow.
-pub fn normalize_app(raw: &str) -> Result<String, ValidationError> {
-    normalize_app_rule(raw, AppMode::Block)
-}
-
 /// A rule for an app to block or, with [`AppMode::Allow`], to allow (system
 /// processes may be allowed; they are never closed anyway).
 pub fn normalize_app_rule(raw: &str, mode: AppMode) -> Result<String, ValidationError> {
