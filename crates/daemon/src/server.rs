@@ -248,6 +248,8 @@ fn dispatch_request_with_clock(
             | Request::Stats { .. }
             | Request::SessionHistory { .. }
             | Request::ExportConfig { .. }
+            | Request::ExtensionState { .. }
+            | Request::ExtensionBlockRendered { .. }
     ) {
         let (now, mono, zone) = clock();
         pin_zone(zone.clone());

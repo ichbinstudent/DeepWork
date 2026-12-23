@@ -1,5 +1,6 @@
 //! Website and application controls for the block editor.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use crate::dialogs;
 use crate::util::{
     AsyncFocusGuard, ReadImportError, decorative_gicon, decorative_icon, focus_listbox,
     has_focus_within, icon_button_labeled, pill, plural, present_alert_dialog_with_focus,
-    read_file_bounded_async, rebuild_listbox, set_control_name, set_row_key,
+    read_file_bounded_async, rebuild_listbox, row_key, set_control_name, set_row_key,
 };
 
 pub(crate) const PAGE_SIZE: usize = 100;
@@ -724,11 +725,41 @@ fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable, focus_guard:
     focus_guard.restore_or_fallback(&[ed.add_site.upcast_ref(), ed.sites_search.upcast_ref()]);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IgnoredExceptionsReason {
+    AllowOnlyMode,
+    LockedBlock,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ImportFeedback {
+    pub(crate) added_sites: usize,
+    pub(crate) sites_over_limit: usize,
+    pub(crate) added_exceptions: usize,
+    pub(crate) exceptions_over_limit: usize,
+    pub(crate) ignored_exceptions: usize,
+    pub(crate) ignored_exceptions_reason: Option<IgnoredExceptionsReason>,
+    pub(crate) ignored_window_titles: usize,
+    pub(crate) ignored_apps: usize,
+    pub(crate) ignored_usage_limits: usize,
+    pub(crate) skipped: usize,
+}
+
+fn join_english_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
     format_import_summary_with_exceptions(added, over_limit, 0, 0, skipped)
 }
 
+#[cfg(test)]
 pub(crate) fn format_import_summary_with_exceptions(
     added_sites: usize,
     sites_over_limit: usize,
@@ -736,23 +767,87 @@ pub(crate) fn format_import_summary_with_exceptions(
     exceptions_over_limit: usize,
     skipped: usize,
 ) -> String {
-    let mut msg = if added_exceptions > 0 {
+    format_import_feedback(ImportFeedback {
+        added_sites,
+        sites_over_limit,
+        added_exceptions,
+        exceptions_over_limit,
+        skipped,
+        ..ImportFeedback::default()
+    })
+}
+
+pub(crate) fn format_import_feedback(feedback: ImportFeedback) -> String {
+    let mut msg = if feedback.added_exceptions > 0 {
         format!(
             "Imported {} and {}",
-            plural(added_sites, "website", "websites"),
-            plural(added_exceptions, "exception", "exceptions")
+            plural(feedback.added_sites, "website", "websites"),
+            plural(feedback.added_exceptions, "exception", "exceptions")
         )
     } else {
-        format!("Imported {}", plural(added_sites, "website", "websites"))
+        format!(
+            "Imported {}",
+            plural(feedback.added_sites, "website", "websites")
+        )
     };
-    let over_limit = sites_over_limit + exceptions_over_limit;
+    let over_limit = feedback.sites_over_limit + feedback.exceptions_over_limit;
     if over_limit > 0 {
         msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
     }
-    if skipped > 0 {
-        msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
+    if feedback.ignored_exceptions > 0 {
+        let count = plural(feedback.ignored_exceptions, "exception", "exceptions");
+        match feedback.ignored_exceptions_reason {
+            Some(IgnoredExceptionsReason::AllowOnlyMode) => {
+                msg.push_str(&format!(
+                    ", ignored {count} (allow-only mode does not use exceptions)"
+                ));
+            }
+            Some(IgnoredExceptionsReason::LockedBlock) => {
+                msg.push_str(&format!(
+                    ", ignored {count} (cannot add exceptions while locked)"
+                ));
+            }
+            None => {
+                msg.push_str(&format!(", ignored {count}"));
+            }
+        }
     }
-    msg.push_str(". Save to apply.");
+    if feedback.skipped > 0 {
+        msg.push_str(&format!(
+            ", skipped {}",
+            plural(feedback.skipped, "line", "lines")
+        ));
+    }
+    if feedback.added_sites > 0 || feedback.added_exceptions > 0 {
+        msg.push_str(". Save to apply.");
+    } else {
+        msg.push('.');
+    }
+
+    let mut non_website = Vec::new();
+    if feedback.ignored_window_titles > 0 {
+        non_website.push(plural(
+            feedback.ignored_window_titles,
+            "window title",
+            "window titles",
+        ));
+    }
+    if feedback.ignored_apps > 0 {
+        non_website.push(plural(feedback.ignored_apps, "app", "apps"));
+    }
+    if feedback.ignored_usage_limits > 0 {
+        non_website.push(plural(
+            feedback.ignored_usage_limits,
+            "daily limit",
+            "daily limits",
+        ));
+    }
+    if !non_website.is_empty() {
+        msg.push_str(&format!(
+            " {} can be imported via Settings backup import.",
+            join_english_list(&non_website)
+        ));
+    }
     msg
 }
 
@@ -761,7 +856,7 @@ fn import_sites(ed: &Rc<Editor>) {
         return;
     }
     let lists_filter = gtk::FileFilter::new();
-    lists_filter.set_name(Some("Domain lists"));
+    lists_filter.set_name(Some("Website lists, Cold Turkey (.ctb), and LeechBlock"));
     lists_filter.add_mime_type("text/plain");
     lists_filter.add_mime_type("application/json");
     lists_filter.add_pattern("hosts*");
@@ -815,32 +910,53 @@ fn import_sites(ed: &Rc<Editor>) {
                 };
                 match result {
                     Ok(parsed) => {
-                        let (added_sites, sites_over, added_exc, exc_over, skipped) = {
+                        let feedback = {
                             let mut draft = ed.draft.borrow_mut();
-                            let (added_sites, sites_over) =
+                            let (added_sites, sites_over_limit) =
                                 draft.import_unique_sites(parsed.domains);
-                            let mut skipped = parsed.skipped;
-                            let (added_exc, exc_over) = if draft.config.website_mode
-                                == WebsiteMode::Block
-                                && draft.can_add_exceptions()
-                            {
-                                draft.import_unique_exceptions(parsed.exceptions)
+                            let (
+                                added_exceptions,
+                                exceptions_over_limit,
+                                ignored_exceptions,
+                                ignored_exceptions_reason,
+                            ) = if parsed.exceptions.is_empty() {
+                                (0, 0, 0, None)
+                            } else if draft.config.website_mode != WebsiteMode::Block {
+                                (
+                                    0,
+                                    0,
+                                    parsed.exceptions.len(),
+                                    Some(IgnoredExceptionsReason::AllowOnlyMode),
+                                )
+                            } else if !draft.can_add_exceptions() {
+                                (
+                                    0,
+                                    0,
+                                    parsed.exceptions.len(),
+                                    Some(IgnoredExceptionsReason::LockedBlock),
+                                )
                             } else {
-                                skipped += parsed.exceptions.len();
-                                (0, 0)
+                                let (added, over) =
+                                    draft.import_unique_exceptions(parsed.exceptions);
+                                (added, over, 0, None)
                             };
-                            (added_sites, sites_over, added_exc, exc_over, skipped)
+                            ImportFeedback {
+                                added_sites,
+                                sites_over_limit,
+                                added_exceptions,
+                                exceptions_over_limit,
+                                ignored_exceptions,
+                                ignored_exceptions_reason,
+                                ignored_window_titles: parsed.ignored_window_titles,
+                                ignored_apps: parsed.ignored_apps,
+                                ignored_usage_limits: parsed.ignored_usage_limits,
+                                skipped: parsed.skipped,
+                            }
                         };
                         render_sites(&ed);
                         render_exceptions(&ed);
                         ed.site_error.clear();
-                        let msg = format_import_summary_with_exceptions(
-                            added_sites,
-                            sites_over,
-                            added_exc,
-                            exc_over,
-                            skipped,
-                        );
+                        let msg = format_import_feedback(feedback);
                         ed.site_status.set(&msg);
                         finish_import_guard(&ed, &cancellable, &focus_guard);
                     }
@@ -870,6 +986,116 @@ fn import_sites(ed: &Rc<Editor>) {
     );
 }
 
+fn apps_group_title(mode: AppMode, count: usize) -> String {
+    let title = match mode {
+        AppMode::Block => "Applications",
+        AppMode::Allow => "Allowed applications",
+    };
+    if count == 0 {
+        title.to_string()
+    } else {
+        format!("{title} ({count})")
+    }
+}
+
+fn build_app_row(
+    ed: &Rc<Editor>,
+    rule: &str,
+    removable: bool,
+    installed: &[apps::AppEntry],
+    index: &apps::AppRuleIndex,
+) -> adw::ActionRow {
+    let (name, icon) = index.describe_rule(rule, installed);
+    let row = adw::ActionRow::builder()
+        .title(glib::markup_escape_text(&name).as_str())
+        .build();
+    set_row_key(&row, rule);
+    if name != *rule {
+        row.set_subtitle(&glib::markup_escape_text(rule));
+    }
+    row.add_prefix(&decorative_gicon(
+        icon.as_ref(),
+        "application-x-executable-symbolic",
+        24,
+    ));
+    let rm = icon_button_labeled(
+        "user-trash-symbolic",
+        "Remove",
+        &format!("Remove app {name}"),
+    );
+    set_control_name(&rm, "remove");
+    rm.set_sensitive(removable);
+    let (ed2, rule_owned) = (ed.clone(), rule.to_string());
+    rm.connect_clicked(move |_| {
+        ed2.draft.borrow_mut().remove_app(&rule_owned);
+        render_apps(&ed2);
+    });
+    row.add_suffix(&rm);
+    row
+}
+
+fn listbox_row_count(list: &gtk::ListBox) -> usize {
+    let mut count = 0;
+    let mut child = list.first_child();
+    while let Some(c) = child {
+        if c.is::<gtk::ListBoxRow>() {
+            count += 1;
+        }
+        child = c.next_sibling();
+    }
+    count
+}
+
+fn sync_app_rows_incremental(
+    ed: &Rc<Editor>,
+    mode: AppMode,
+    added: &[String],
+    removed: &[String],
+    expected_total: usize,
+) {
+    if !added.is_empty() {
+        let installed = ed.installed.borrow();
+        let installed_index = ed.installed_index.borrow();
+        let draft = ed.draft.borrow();
+        for rule in added {
+            let row = build_app_row(
+                ed,
+                rule,
+                draft.removable_app(rule),
+                &installed,
+                &installed_index,
+            );
+            ed.apps.prepend(&row);
+        }
+    }
+    if !removed.is_empty() {
+        let removed_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        let mut to_remove = Vec::with_capacity(removed_set.len());
+        let mut child = ed.apps.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            if let Ok(row) = c.downcast::<gtk::ListBoxRow>()
+                && row_key(&row).is_some_and(|k| removed_set.contains(k.as_str()))
+            {
+                to_remove.push(row);
+                if to_remove.len() == removed_set.len() {
+                    break;
+                }
+            }
+            child = next;
+        }
+        for row in to_remove {
+            ed.apps.remove(&row);
+        }
+    }
+    ed.apps.set_visible(expected_total > 0);
+    ed.apps_group
+        .set_title(&apps_group_title(mode, expected_total));
+    if listbox_row_count(&ed.apps) != expected_total {
+        render_apps(ed);
+    }
+}
+
 pub(super) fn render_apps(ed: &Rc<Editor>) {
     let (list, mode, can_add) = {
         let draft = ed.draft.borrow();
@@ -880,14 +1106,12 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
         )
     };
     let caps = ed.ctx.store.capabilities();
-    let (title, description, add) = match mode {
+    let (description, add) = match mode {
         AppMode::Block => (
-            "Applications",
             "Closed as soon as they start while the block is on.".to_string(),
             "Add by process name, e.g. steam",
         ),
         AppMode::Allow if caps.app_allowlist => (
-            "Allowed applications",
             if cfg!(target_os = "linux") {
                 "Every other app is closed while the block is on. On Linux, allowed apps \
                  must be root-owned system executables (symlinks resolve automatically), \
@@ -906,7 +1130,6 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
             },
         ),
         AppMode::Allow => (
-            "Allowed applications",
             format!(
                 "Blocking all apps except these isn't available on {} yet. \
                  Apps of filter lists are still blocked.",
@@ -921,43 +1144,23 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
     ed.add_app.set_title(add);
     ed.add_app.set_sensitive(can_add);
     ed.choose_app.set_sensitive(can_add);
-    ed.apps_group.set_title(&if list.is_empty() {
-        title.to_string()
-    } else {
-        format!("{title} ({})", list.len())
-    });
+    ed.apps_group.set_title(&apps_group_title(mode, list.len()));
+    let installed = ed.installed.borrow();
+    let installed_index = ed.installed_index.borrow();
+    let draft = ed.draft.borrow();
     rebuild_listbox(
         &ed.apps,
         &[ed.add_app.upcast_ref(), ed.choose_app.upcast_ref()],
         |apps_box| {
             apps_box.set_visible(!list.is_empty());
             for rule in list.iter().rev() {
-                let (name, icon) = apps::describe_rule(rule, &ed.installed.borrow());
-                let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&name).as_str())
-                    .build();
-                set_row_key(&row, rule);
-                if name != *rule {
-                    row.set_subtitle(&glib::markup_escape_text(rule));
-                }
-                row.add_prefix(&decorative_gicon(
-                    icon.as_ref(),
-                    "application-x-executable-symbolic",
-                    24,
-                ));
-                let rm = icon_button_labeled(
-                    "user-trash-symbolic",
-                    "Remove",
-                    &format!("Remove app {name}"),
+                let row = build_app_row(
+                    ed,
+                    rule,
+                    draft.removable_app(rule),
+                    &installed,
+                    &installed_index,
                 );
-                set_control_name(&rm, "remove");
-                rm.set_sensitive(ed.draft.borrow().removable_app(rule));
-                let (ed2, rule) = (ed.clone(), rule.clone());
-                rm.connect_clicked(move |_| {
-                    ed2.draft.borrow_mut().remove_app(&rule);
-                    render_apps(&ed2);
-                });
-                row.add_suffix(&rm);
                 apps_box.append(&row);
             }
         },
@@ -1201,7 +1404,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
             if ed.installed.borrow().is_empty()
                 && let Some(cached) = apps::cached_installed()
             {
-                *ed.installed.borrow_mut() = apps::resolve_installed(cached);
+                ed.set_installed(apps::resolve_installed(cached));
             }
             let ed2 = ed.clone();
             let installed = ed.installed.borrow();
@@ -1212,8 +1415,9 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                 selected,
                 fixed,
                 move |entry, active| {
-                    let result = if active {
-                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                    let result: Result<(Vec<String>, Vec<String>), String> = if active {
+                        let before_len = ed2.draft.borrow().config.apps.len();
+                        let add_res = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                             match &entry.allow_path {
                                 Some(path) => {
                                     ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path))
@@ -1225,24 +1429,34 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                             }
                         } else {
                             ed2.draft.borrow_mut().add_apps(&entry.rules)
-                        }
+                        };
+                        add_res.map(|()| {
+                            let added = ed2.draft.borrow().config.apps[before_len..].to_vec();
+                            (added, Vec::new())
+                        })
                     } else {
-                        if cfg!(target_os = "linux") && mode == AppMode::Allow {
+                        let removed = if cfg!(target_os = "linux") && mode == AppMode::Allow {
                             if let Some(path) = &entry.allow_path {
                                 ed2.draft
                                     .borrow_mut()
-                                    .remove_apps(std::slice::from_ref(path));
+                                    .remove_apps(std::slice::from_ref(path))
+                            } else {
+                                Vec::new()
                             }
                         } else {
-                            ed2.draft.borrow_mut().remove_apps(&entry.rules);
-                        }
-                        Ok(())
+                            ed2.draft.borrow_mut().remove_apps(&entry.rules)
+                        };
+                        Ok((Vec::new(), removed))
                     };
                     match result {
-                        Ok(()) => {
+                        Ok((added, removed)) => {
                             ed2.app_error.clear();
-                            render_apps(&ed2);
-                            Ok(ed2.draft.borrow().config.apps.clone())
+                            let (after_len, updated) = {
+                                let draft = ed2.draft.borrow();
+                                (draft.config.apps.len(), draft.config.apps.clone())
+                            };
+                            sync_app_rows_incremental(&ed2, mode, &added, &removed, after_len);
+                            Ok(updated)
                         }
                         Err(e) => Err(e),
                     }

@@ -5,6 +5,7 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::ErrorCode;
 
+use super::blocks::commitment_weakening_error;
 use super::warnings::WarningKind;
 use super::{Daemon, MAX_FREEZE_MINUTES, R, RequestError, join_human, seconds_text};
 
@@ -126,6 +127,21 @@ impl Daemon {
                     "Settings can't be relaxed during a freeze",
                 ));
             }
+        }
+        if settings.commitment_horizon_minutes() < self.p.settings.commitment_horizon_minutes()
+            && let Some((b, start)) = self.p.blocks.iter().find_map(|b| {
+                let in_window = self.block_window_at(b, now, mow).is_some();
+                let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+                    .map(|start| (b, start))
+            })
+        {
+            return Err(commitment_weakening_error(
+                &b.config,
+                &["shorten the advance warning horizon"],
+                start,
+                now,
+            ));
         }
         let freeze_reasons = freeze_schedule_weakening(&self.p.settings, settings);
         if !freeze_reasons.is_empty() {

@@ -1129,6 +1129,107 @@ fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn chromium_and_firefox_defer_url_filter_while_keeping_doh_off() {
+    let domains = vec!["reddit.com".to_string(), "youtube.com/shorts".to_string()];
+    let exceptions = vec!["reddit.com/r/rust".to_string()];
+
+    let deferred_chromium = chromium_policy_with_options(&domains, None, &exceptions, true);
+    assert_eq!(deferred_chromium["DnsOverHttpsMode"], json!("off"));
+    assert_eq!(deferred_chromium["BuiltInDnsClientEnabled"], json!(false));
+    assert!(deferred_chromium.get("URLBlocklist").is_none());
+    assert!(deferred_chromium.get("URLAllowlist").is_none());
+
+    let enforced_chromium = chromium_policy_with_options(&domains, None, &exceptions, false);
+    assert!(enforced_chromium.get("URLBlocklist").is_some());
+    assert!(enforced_chromium.get("URLAllowlist").is_some());
+
+    let orig_ff = json!({
+        "policies": {
+            "DisableTelemetry": true,
+            "WebsiteFilter": {"Block": ["*://corp.example/*"]}
+        }
+    });
+    let active_ff = firefox_policy(&orig_ff, &orig_ff, &domains, None, &exceptions);
+    assert!(
+        active_ff
+            .pointer("/policies/WebsiteFilter/Block")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .contains(&json!("*://reddit.com/*"))
+    );
+
+    let deferred_ff =
+        firefox_policy_with_options(&active_ff, &orig_ff, &domains, None, &exceptions, true);
+    assert_eq!(
+        deferred_ff.pointer("/policies/DNSOverHTTPS/Enabled"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        deferred_ff.pointer("/policies/WebsiteFilter"),
+        orig_ff.pointer("/policies/WebsiteFilter")
+    );
+    assert_eq!(
+        deferred_ff.pointer("/policies/DisableTelemetry"),
+        Some(&json!(true))
+    );
+}
+
+#[test]
+fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
+    let root = std::env::temp_dir().join(format!("dw-defer-toggle-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    static FLAVORS: &[ChromiumFlavor] = &[ChromiumFlavor {
+        name: "Chrome",
+        dir: "/etc/opt/chrome/policies/managed",
+        markers: &[],
+    }];
+    let p = Policies::new(
+        Layout {
+            chromium: FLAVORS,
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        root.join("state"),
+        true,
+    );
+    fs::create_dir_all(&p.state_dir).unwrap();
+    let chrome_file = root
+        .join("etc/opt/chrome/policies/managed")
+        .join(POLICY_FILE);
+    let ff_file = root.join("etc/firefox/policies/policies.json");
+    let domains = vec!["reddit.com".to_string()];
+
+    // Start with Chromium deferred (extension connected) and Firefox enforcing (extension absent).
+    p.apply_with_options(
+        &domains,
+        None,
+        &[],
+        PolicyOptions {
+            defer_chromium_url_filter: true,
+            defer_firefox_url_filter: false,
+        },
+    )
+    .unwrap();
+    let chrome_val: Value =
+        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
+    assert_eq!(chrome_val["DnsOverHttpsMode"], json!("off"));
+    assert!(chrome_val.get("URLBlocklist").is_none());
+    let ff_val: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
+    assert!(ff_val.pointer("/policies/WebsiteFilter/Block").is_some());
+
+    // Extension disconnects: fallback URLBlocklist is immediately restored.
+    p.apply_with_options(&domains, None, &[], PolicyOptions::default())
+        .unwrap();
+    let chrome_val2: Value =
+        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
+    assert_eq!(chrome_val2["URLBlocklist"], json!(["reddit.com"]));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn linear_build_firefox_policy(
     current: &Value,
     original: &Value,
@@ -1341,7 +1442,7 @@ fn firefox_indexed_policy_matches_linear_reference() {
         let orig = &originals[trial % originals.len()];
 
         // Allowlist mode
-        let actual_allow = build_firefox_policy(orig, orig, &denied, Some(&candidates), &[]);
+        let actual_allow = build_firefox_policy(orig, orig, &denied, Some(&candidates), &[], false);
         let (expected_allow_val, expected_allow_sup) =
             linear_build_firefox_policy(orig, orig, &denied, Some(&candidates), &[]);
         assert_eq!(
@@ -1354,7 +1455,7 @@ fn firefox_indexed_policy_matches_linear_reference() {
         );
 
         // Block mode with exceptions
-        let actual_block = build_firefox_policy(orig, orig, &denied, None, &candidates);
+        let actual_block = build_firefox_policy(orig, orig, &denied, None, &candidates, false);
         let (expected_block_val, expected_block_sup) =
             linear_build_firefox_policy(orig, orig, &denied, None, &candidates);
         assert_eq!(
@@ -1373,13 +1474,13 @@ fn firefox_indexed_policy_matches_linear_reference() {
         "alpha.example".to_string(),
         "m.alpha.example/shorts".to_string(),
     ];
-    let actual_empty_allow = build_firefox_policy(orig, orig, &denied, Some(&[]), &[]);
+    let actual_empty_allow = build_firefox_policy(orig, orig, &denied, Some(&[]), &[], false);
     let (exp_empty_val, exp_empty_sup) =
         linear_build_firefox_policy(orig, orig, &denied, Some(&[]), &[]);
     assert_eq!(actual_empty_allow.value, exp_empty_val);
     assert_eq!(actual_empty_allow.exceptions_suppressed, exp_empty_sup);
 
-    let actual_block_only = build_firefox_policy(orig, orig, &denied, None, &[]);
+    let actual_block_only = build_firefox_policy(orig, orig, &denied, None, &[], false);
     let (exp_block_only_val, exp_block_only_sup) =
         linear_build_firefox_policy(orig, orig, &denied, None, &[]);
     assert_eq!(actual_block_only.value, exp_block_only_val);
@@ -1419,7 +1520,7 @@ fn firefox_policy_large_scale_allowlist_and_block_exceptions() {
     assert_eq!(allowed.len(), 1_000);
 
     let t_allow = std::time::Instant::now();
-    let allow_out = build_firefox_policy(&orig, &orig, &denied, Some(&allowed), &[]);
+    let allow_out = build_firefox_policy(&orig, &orig, &denied, Some(&allowed), &[], false);
     let allow_ms = t_allow.elapsed().as_secs_f64() * 1000.0;
 
     // allow0000.example is covered by bare deny (skipped, not counted as suppressed).
@@ -1470,7 +1571,7 @@ fn firefox_policy_large_scale_allowlist_and_block_exceptions() {
     // Block mode with 1,000 exceptions against the same 50,000 denied rules.
     allowed[0] = "allow0000.example/docs".to_string();
     let t_block = std::time::Instant::now();
-    let block_out = build_firefox_policy(&orig, &orig, &denied, None, &allowed);
+    let block_out = build_firefox_policy(&orig, &orig, &denied, None, &allowed, false);
     let block_ms = t_block.elapsed().as_secs_f64() * 1000.0;
 
     // allow0000.example/docs has no narrower conflict (bare parent deny is allowed in block mode).

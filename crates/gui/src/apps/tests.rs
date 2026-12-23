@@ -130,3 +130,71 @@ fn describe_rule_matches_flatpak_and_snap_allow_rules() {
     assert_eq!(unknown_name, "flatpak:org.example.Unknown");
     assert!(unknown_icon.is_none());
 }
+
+#[test]
+fn app_rule_index_matches_describe_rule_for_all_rule_forms_and_precedence() {
+    let installed = vec![
+        sample_with_allow(
+            "Firefox ESR",
+            "org.mozilla.firefox",
+            Some("/usr/lib/firefox/firefox"),
+        ),
+        sample_with_allow(
+            "Firefox Flatpak",
+            "firefox-flatpak",
+            Some("flatpak:org.mozilla.firefox"),
+        ),
+        sample_with_allow("Obsidian Snap", "obsidian_obsidian", None),
+        sample_with_allow("Duplicate Obsidian", "obsidian_obsidian", None),
+        sample_with_allow("Allow First", "other-bin", Some("/usr/bin/shared-name")),
+        sample_with_allow("Rule Second", "/usr/bin/shared-name", None),
+    ];
+    let index = AppRuleIndex::build(&installed);
+
+    let cases = [
+        "org.mozilla.firefox",
+        "ORG.MOZILLA.FIREFOX",
+        "/usr/lib/firefox/firefox",
+        "/USR/LIB/FIREFOX/FIREFOX",
+        "flatpak:org.mozilla.firefox",
+        "flatpak:ORG.MOZILLA.FIREFOX",
+        "snap:obsidian_obsidian",
+        "snap:OBSIDIAN_OBSIDIAN",
+        "cmd:my-script --flag",
+        "/usr/bin/shared-name",
+        "flatpak:org.example.Unknown",
+        "unknown-app",
+    ];
+
+    for rule in cases {
+        let (expected_name, expected_icon) = describe_rule(rule, &installed);
+        let (actual_name, actual_icon) = index.describe_rule(rule, &installed);
+        assert_eq!(
+            actual_name, expected_name,
+            "name mismatch for rule {rule:?}"
+        );
+        assert_eq!(
+            actual_icon.is_some(),
+            expected_icon.is_some(),
+            "icon presence mismatch for rule {rule:?}"
+        );
+    }
+
+    // Precedence checks: entry 0 matches `flatpak:org.mozilla.firefox` via bare rule before
+    // entry 1 matches via `allow_path`, and entry 4 matches `/usr/bin/shared-name` via
+    // `allow_path` before entry 5 matches via `rules`.
+    assert_eq!(
+        index
+            .describe_rule("flatpak:org.mozilla.firefox", &installed)
+            .0,
+        "Firefox ESR"
+    );
+    assert_eq!(
+        index.describe_rule("/usr/bin/shared-name", &installed).0,
+        "Allow First"
+    );
+    assert_eq!(
+        index.describe_rule("cmd:foo", &installed).0,
+        "Command line contains “foo”"
+    );
+}

@@ -1719,6 +1719,230 @@ fn undo_grace_caps_at_schedule_start_and_ends_on_schedule_or_usage_window() {
 }
 
 #[test]
+fn undo_grace_caps_on_schedule_session_and_ends_on_one_off_window() {
+    // 1. Strict block: scheduling a later one-off session leaves undo_grace_until
+    // and runtime_dirty unchanged; scheduling a near-term one-off session caps
+    // undo_grace_until and marks runtime_dirty.
+    let (mut d, strict_id) = daemon_with(
+        BlockConfig {
+            name: "OneOffStrict".into(),
+            lock: LockKind::Strict,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: strict_id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let initial_grace = T + STRICT_UNDO_GRACE;
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, initial_grace);
+
+    // One-off session starting after undo_grace_until leaves grace and runtime_dirty untouched.
+    d.runtime_dirty = false;
+    let far_start = initial_grace + 3600.0;
+    let far_end = far_start + 1800.0;
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: strict_id.clone(),
+                start_ts: far_start,
+                end_ts: far_end,
+            },
+            T + 5.0,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, initial_grace);
+    assert!(!d.runtime_dirty);
+
+    // Near-term one-off session starting before undo_grace_until caps grace and marks runtime_dirty.
+    let near_start = T + 20.0;
+    let near_end = near_start + 1800.0;
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: strict_id.clone(),
+                start_ts: near_start,
+                end_ts: near_end,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, near_start);
+    assert!(d.runtime_dirty);
+
+    let before_one_off = d.status(T + 15.0).blocks[0].clone();
+    assert_eq!(before_one_off.undo_grace_until, near_start);
+    assert!(!before_one_off.session_locked);
+    assert!(before_one_off.commitment_locked);
+    assert!(before_one_off.settings_locked);
+
+    // At near_start, undo grace ends immediately, StopBlock is rejected with Locked,
+    // and the active one-off session is preserved.
+    let at_one_off = d.status(near_start).blocks[0].clone();
+    assert_eq!(at_one_off.undo_grace_until, 0.0);
+    assert!(at_one_off.session_locked);
+    assert!(at_one_off.settings_locked);
+    let stop_at_one_off = d.handle(
+        Request::StopBlock {
+            id: strict_id.clone(),
+        },
+        near_start,
+    );
+    assert!(!stop_at_one_off.ok);
+    assert_eq!(stop_at_one_off.error_code, Some(ErrorCode::Locked));
+    assert!(
+        d.p.blocks[0]
+            .config
+            .one_off_sessions
+            .contains(&[near_start, near_end])
+    );
+
+    // Even if undo_grace_until were left past near_start (e.g. after a clock jump),
+    // StopBlock still rejects and tick clears undo_grace_until and marks runtime_dirty.
+    d.p.blocks[0].rt.undo_grace_until = near_start + 30.0;
+    let stop_after_jump = d.handle(
+        Request::StopBlock {
+            id: strict_id.clone(),
+        },
+        near_start + 1.0,
+    );
+    assert!(!stop_after_jump.ok);
+    assert_eq!(stop_after_jump.error_code, Some(ErrorCode::Locked));
+    assert!(
+        d.p.blocks[0]
+            .config
+            .one_off_sessions
+            .contains(&[near_start, near_end])
+    );
+    d.runtime_dirty = false;
+    d.tick(near_start + 1.0, 1.0, 1.0);
+    assert_eq!(d.p.blocks[0].rt.undo_grace_until, 0.0);
+    assert!(d.runtime_dirty);
+
+    // 2. Hardcore block: scheduling a near-term one-off session during undo grace
+    // keeps admin revocation deferred before one-off start and arms it immediately
+    // at one-off start while rejecting StopBlock and preserving one_off_sessions.
+    let (mut d2, hc_id) = daemon_with(
+        BlockConfig {
+            name: "OneOffHardcore".into(),
+            lock: LockKind::Hardcore,
+            apps: vec!["steam".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d2.handle(
+            Request::StartBlock {
+                id: hc_id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let hc_one_off_start = T + 20.0;
+    let hc_one_off_end = hc_one_off_start + 2400.0;
+    assert!(
+        d2.handle(
+            Request::ScheduleSession {
+                id: hc_id.clone(),
+                start_ts: hc_one_off_start,
+                end_ts: hc_one_off_end,
+            },
+            T + 5.0,
+        )
+        .ok
+    );
+    assert_eq!(d2.p.blocks[0].rt.undo_grace_until, hc_one_off_start);
+    let plan_before = d2.tick(T + 10.0, 1.0, 1.0);
+    assert_eq!(plan_before.hardcore_until, 0.0);
+    assert!(!plan_before.block_tunnels);
+
+    let plan_at_one_off = d2.tick(hc_one_off_start, 1.0, 1.0);
+    assert_eq!(plan_at_one_off.hardcore_until, hc_one_off_end);
+    assert!(plan_at_one_off.block_tunnels);
+    let hc_stop = d2.handle(Request::StopBlock { id: hc_id }, hc_one_off_start);
+    assert!(!hc_stop.ok);
+    assert_eq!(hc_stop.error_code, Some(ErrorCode::Locked));
+    assert_eq!(
+        d2.p.blocks[0].config.one_off_sessions,
+        vec![[hc_one_off_start, hc_one_off_end]]
+    );
+
+    // 3. Starting manually during an already-active one-off session must not grant undo grace.
+    let (mut d3, active_one_off_id) = daemon_with(
+        BlockConfig {
+            name: "ActiveOneOffStrict".into(),
+            lock: LockKind::Strict,
+            one_off_sessions: vec![[T - 60.0, T + 1800.0]],
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d3.handle(
+            Request::StartBlock {
+                id: active_one_off_id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    assert_eq!(d3.p.blocks[0].rt.undo_grace_until, 0.0);
+    let stop_active = d3.handle(
+        Request::StopBlock {
+            id: active_one_off_id,
+        },
+        T + 1.0,
+    );
+    assert!(!stop_active.ok);
+    assert_eq!(stop_active.error_code, Some(ErrorCode::Locked));
+    assert_eq!(
+        d3.p.blocks[0].config.one_off_sessions,
+        vec![[T - 60.0, T + 1800.0]]
+    );
+
+    // 4. Unlocked (LockKind::None) block can still stop and remove an active one-off session.
+    let (mut d4, unlocked_id) = daemon_with(
+        BlockConfig {
+            name: "UnlockedOneOff".into(),
+            lock: LockKind::None,
+            one_off_sessions: vec![[T - 60.0, T + 1800.0]],
+            ..sites()
+        },
+        None,
+    );
+    let first_stop = d4.handle(
+        Request::StopBlock {
+            id: unlocked_id.clone(),
+        },
+        T,
+    );
+    assert!(!first_stop.ok);
+    assert_eq!(first_stop.error_code, Some(ErrorCode::Cooldown));
+    let confirmed_stop = d4.handle(
+        Request::StopBlock { id: unlocked_id },
+        T + EXIT_COOLDOWN_SECONDS,
+    );
+    assert!(confirmed_stop.ok);
+    assert!(d4.p.blocks[0].config.one_off_sessions.is_empty());
+}
+
+#[test]
 fn daemon_rejects_protect_until_beyond_90_days() {
     let mut d = Daemon::new(
         Persisted::default(),
@@ -4474,4 +4698,258 @@ fn commitment_error_messages_match_lock_kind() {
         assert_eq!(weakening_err.code, ErrorCode::Locked);
         assert_eq!(weakening_err.message, expected_weakening);
     }
+}
+
+#[test]
+fn shrinking_commitment_horizon_via_set_settings_or_import_config_refused_while_committed() {
+    let start = 1_794_398_400.0;
+    let mow = deepwork_core::model::minute_of_week(start) as u32;
+    let inside_60m = start - 30.0 * 60.0;
+    let outside_60m = start - 61.0 * 60.0;
+
+    // 1. Strict weekly block starting in 30m with warning_minutes=[60].
+    let (mut d, _id) = daemon_with(
+        BlockConfig {
+            name: "WeeklyStrict".into(),
+            websites: vec!["reddit.com".into()],
+            schedule: vec![[mow, mow + 60]],
+            schedule_enabled: true,
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    d.p.settings.warning_minutes = vec![60, 15];
+
+    // Inside the 60m horizon: shrinking commitment_horizon_minutes() via SetSettings is refused.
+    assert!(d.status(inside_60m).blocks[0].commitment_locked);
+    let r_clear = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_60m,
+    );
+    assert!(!r_clear.ok);
+    assert_eq!(r_clear.error_code, Some(ErrorCode::Locked));
+    assert_eq!(d.p.settings.warning_minutes, vec![60, 15]);
+
+    let r_shrink = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![15],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_60m,
+    );
+    assert!(!r_shrink.ok);
+    assert_eq!(r_shrink.error_code, Some(ErrorCode::Locked));
+
+    // Inside the 60m horizon: shrinking via ImportConfig (Merge and Replace) is also refused.
+    for mode in [ImportMode::Merge, ImportMode::Replace] {
+        let bundle = ExportBundle {
+            format_version: EXPORT_FORMAT_VERSION,
+            exported_at: Some(inside_60m),
+            deepwork_version: Some(deepwork_core::VERSION.into()),
+            blocks: Vec::new(),
+            custom_lists: Vec::new(),
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+            stats: None,
+            sessions: None,
+        };
+        let r_import = d.handle(
+            Request::ImportConfig {
+                bundle,
+                mode,
+                import_stats: false,
+            },
+            inside_60m,
+        );
+        assert!(!r_import.ok, "ImportConfig ({mode:?}) must fail");
+        assert_eq!(r_import.error_code, Some(ErrorCode::Locked));
+        assert_eq!(d.p.settings.warning_minutes, vec![60, 15]);
+    }
+
+    // Keeping commitment_horizon_minutes() unchanged ([60, 15] -> [60]) is allowed.
+    let r_same = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![60],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_60m,
+    );
+    assert!(r_same.ok, "{:?}", r_same.error);
+    assert_eq!(d.p.settings.warning_minutes, vec![60]);
+
+    // Increasing warning_minutes ([15] -> [30]) while inside horizon is allowed.
+    d.p.settings.warning_minutes = vec![15];
+    let inside_15m = start - 10.0 * 60.0;
+    assert!(d.status(inside_15m).blocks[0].commitment_locked);
+    let r_inc = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![30],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_15m,
+    );
+    assert!(r_inc.ok, "{:?}", r_inc.error);
+    assert_eq!(d.p.settings.warning_minutes, vec![30]);
+
+    // Changing [5, 1] -> [] keeps horizon at the 5-minute floor, so it is allowed.
+    d.p.settings.warning_minutes = vec![5, 1];
+    let inside_5m = start - 2.0 * 60.0;
+    assert!(d.status(inside_5m).blocks[0].commitment_locked);
+    let r_floor = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+        },
+        inside_5m,
+    );
+    assert!(r_floor.ok, "{:?}", r_floor.error);
+    assert!(d.p.settings.warning_minutes.is_empty());
+
+    // Outside the commitment horizon: shrinking warning_minutes succeeds.
+    d.p.settings.warning_minutes = vec![60];
+    assert!(!d.status(outside_60m).blocks[0].commitment_locked);
+    let r_outside = d.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d.p.settings.clone()
+            },
+        },
+        outside_60m,
+    );
+    assert!(r_outside.ok, "{:?}", r_outside.error);
+    assert!(d.p.settings.warning_minutes.is_empty());
+}
+
+#[test]
+fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings_unlock() {
+    let now = 1_800_000_000.0;
+    let start_ts = now + 30.0 * 60.0;
+    let end_ts = start_ts + 3600.0;
+
+    // 1. LockKind::None inside the horizon never blocks shrinking warning_minutes.
+    let (mut d_none, id_none) = daemon_with(
+        BlockConfig {
+            name: "NoLock".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    d_none.p.settings.warning_minutes = vec![60];
+    assert!(
+        d_none
+            .handle(
+                Request::ScheduleSession {
+                    id: id_none,
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+    );
+    let r_none = d_none.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d_none.p.settings.clone()
+            },
+        },
+        now,
+    );
+    assert!(r_none.ok, "{:?}", r_none.error);
+
+    // 2. Random-locked one-off session (schedule_enabled=false) inside 60m horizon:
+    //    refused until UnlockScope::Settings succeeds, then allowed.
+    let (mut d_rand, id_rand) = daemon_with(
+        BlockConfig {
+            name: "OneOffRand".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::Random,
+            random_length: 24,
+            ..Default::default()
+        },
+        None,
+    );
+    d_rand.p.settings.warning_minutes = vec![60];
+    assert!(
+        d_rand
+            .handle(
+                Request::ScheduleSession {
+                    id: id_rand.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+    );
+    assert!(d_rand.status(now).blocks[0].commitment_locked);
+    let r_locked = d_rand.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d_rand.p.settings.clone()
+            },
+        },
+        now,
+    );
+    assert!(!r_locked.ok);
+    assert_eq!(r_locked.error_code, Some(ErrorCode::Locked));
+
+    // Unlock settings via Random challenge, then shrinking warning_minutes succeeds.
+    let ch = d_rand.handle(
+        Request::UnlockChallenge {
+            id: id_rand.clone(),
+            scope: UnlockScope::Settings,
+        },
+        now,
+    );
+    assert!(ch.ok, "{:?}", ch.error);
+    let text = ch.data.as_str().unwrap().to_string();
+    let typed_at = now + min_typing_seconds(text.chars().count()) + 1.0;
+    assert!(
+        d_rand
+            .handle(
+                Request::Unlock {
+                    id: id_rand,
+                    response: text,
+                    scope: UnlockScope::Settings,
+                },
+                typed_at,
+            )
+            .ok
+    );
+    assert!(!d_rand.status(typed_at).blocks[0].commitment_locked);
+    let r_unlocked = d_rand.handle(
+        Request::SetSettings {
+            settings: Settings {
+                warning_minutes: vec![],
+                ..d_rand.p.settings.clone()
+            },
+        },
+        typed_at,
+    );
+    assert!(r_unlocked.ok, "{:?}", r_unlocked.error);
+    assert!(d_rand.p.settings.warning_minutes.is_empty());
 }

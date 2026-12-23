@@ -14,31 +14,38 @@
 //! connections beyond its limit (also per user, see [`owner`]) are refused,
 //! never passed on unchecked.
 
+mod lookup;
 mod owner;
+mod reactor;
 mod sites;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(test)]
+use std::io::{Read, Write};
 use std::mem::MaybeUninit;
+#[cfg(test)]
+use std::net::{IpAddr, Shutdown};
 use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
-    TcpStream,
+    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
 };
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use deepwork_core::doh::is_doh_host;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use self::sites::{Names, ip_literal, is_name, local_network};
+use self::lookup::LookupPool;
+use self::reactor::EventFd;
+use self::sites::{Names, is_name};
 use super::netfilter::FilterPorts;
 use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
-use crate::webfilter::{
-    BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, WebRules, block_response, matched_domain,
-    read_client_hello,
-};
+#[cfg(test)]
+use crate::webfilter::HttpGate;
+use crate::webfilter::{BlockMeta, SiteBlockEvent, Sites, WebRules, matched_domain};
 
 /// Mark set on the proxy's own outgoing connections so the firewall never
 /// redirects them back to the proxy.
@@ -52,8 +59,6 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 pub const USAGE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// Minimum interval between metered-activity touches from a single relayed connection.
 const METER_TOUCH_INTERVAL_MS: u64 = 1_000;
-/// How often a waiting relay checks whether its connection went idle.
-const POLL: Duration = Duration::from_secs(30);
 /// Per-domain cooldown between emitted blocked-site refusal events.
 const REFUSAL_COOLDOWN: Duration = Duration::from_secs(30);
 /// Maximum buffered refusal events waiting for the daemon loop to drain.
@@ -193,9 +198,16 @@ struct Shared {
     max: usize,
     busy_warned: AtomicBool,
     names: Names,
-    /// Connections being relayed, by number.
-    relays: Mutex<HashMap<u64, Relayed>>,
-    next_relay: AtomicU64,
+    /// Monotonic generation bumped on every [`Proxy::set_blocked`] update.
+    blocked_gen: AtomicU64,
+    /// Registered reactor `eventfd` handles woken on rule updates and shutdown.
+    reactors: Mutex<Vec<Arc<EventFd>>>,
+    /// Shared blocking lookup pool (shut down when [`Shared`] is dropped).
+    lookup: Mutex<Option<Arc<LookupPool>>>,
+    /// Set to `true` when the proxy is shutting down.
+    shutdown: AtomicBool,
+    /// Number of currently active relayed connections across all reactors.
+    active_relays: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -204,10 +216,10 @@ struct Slots {
     per_user: HashMap<u32, usize>,
 }
 
-/// A relayed connection: the sites it is for, and both of its sockets.
-struct Relayed {
-    hosts: Vec<String>,
-    sockets: [Arc<TcpStream>; 2],
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl Shared {
@@ -228,8 +240,11 @@ impl Shared {
             max,
             busy_warned: AtomicBool::new(false),
             names: Names::default(),
-            relays: Mutex::new(HashMap::new()),
-            next_relay: AtomicU64::new(0),
+            blocked_gen: AtomicU64::new(0),
+            reactors: Mutex::new(Vec::new()),
+            lookup: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            active_relays: AtomicUsize::new(0),
         }
     }
 
@@ -414,49 +429,72 @@ impl Shared {
         }
     }
 
-    fn relays(&self) -> MutexGuard<'_, HashMap<u64, Relayed>> {
-        self.relays.lock().unwrap_or_else(|e| e.into_inner())
+    fn blocked_gen(&self) -> u64 {
+        self.blocked_gen.load(Ordering::Acquire)
     }
 
-    /// Whether a request for `host` may go to `dst`: the name must lead
-    /// there. A bare address only counts for plain HTTP on a local network
-    /// (`by_address`); an HTTPS client always sends a name.
+    fn register_reactor(&self, wake: Arc<EventFd>) {
+        self.reactors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(wake);
+    }
+
+    fn unregister_reactor(&self, wake: &Arc<EventFd>) {
+        self.reactors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| !Arc::ptr_eq(w, wake));
+    }
+
+    fn wake_reactors(&self) {
+        let wakes: Vec<Arc<EventFd>> = self
+            .reactors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for w in wakes {
+            w.notify();
+        }
+    }
+
+    fn set_lookup_pool(&self, pool: Arc<LookupPool>) {
+        *self.lookup.lock().unwrap_or_else(|e| e.into_inner()) = Some(pool);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(pool) = self.lookup.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            pool.shutdown();
+        }
+        self.wake_reactors();
+    }
+
+    fn inc_active_relays(&self) {
+        self.active_relays.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dec_active_relays(&self) {
+        self.active_relays.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn active_relays(&self) -> usize {
+        self.active_relays.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     fn leads_to(&self, host: &str, dst: IpAddr, by_address: bool) -> bool {
-        match ip_literal(host) {
-            Some(ip) => by_address && ip.to_canonical() == dst.to_canonical() && local_network(dst),
+        match sites::ip_literal(host) {
+            Some(ip) => {
+                by_address && ip.to_canonical() == dst.to_canonical() && sites::local_network(dst)
+            }
             None => is_name(host) && self.names.has(host, dst),
         }
-    }
-}
-
-/// The active website rules, and where a plain-HTTP connection goes.
-struct Route<'a> {
-    shared: &'a Shared,
-    blocked: Arc<BlockedState>,
-    dst: IpAddr,
-}
-
-impl<'a> Route<'a> {
-    fn new(shared: &'a Shared, dst: IpAddr) -> Self {
-        Route {
-            shared,
-            blocked: shared.blocked(),
-            dst,
-        }
-    }
-}
-
-impl Sites for Route<'_> {
-    fn blocked(&self, host: &str) -> bool {
-        self.blocked.rules.is_blocked(host)
-    }
-
-    fn reaches(&self, host: &str) -> bool {
-        self.shared.leads_to(host, self.dst, true)
-    }
-
-    fn observed(&self, host: &str) {
-        self.shared.record_metered_host(host);
     }
 }
 
@@ -531,9 +569,7 @@ impl Proxy {
                 .collect(),
             max_connections(),
         ));
-        for (l, kind) in listeners {
-            spawn_acceptor(l, kind, shared.clone());
-        }
+        reactor::start_pool(listeners, &shared)?;
         Ok(Proxy { shared, ports })
     }
 
@@ -550,14 +586,8 @@ impl Proxy {
             .blocked
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockedState { rules, meta });
-        let blocked = self.shared.blocked();
-        for relayed in self.shared.relays().values() {
-            if relayed.hosts.iter().any(|h| blocked.rules.is_blocked(h)) {
-                for s in &relayed.sockets {
-                    let _ = s.shutdown(Shutdown::Both);
-                }
-            }
-        }
+        self.shared.blocked_gen.fetch_add(1, Ordering::Release);
+        self.shared.wake_reactors();
     }
 
     pub fn refused(&self) -> u64 {
@@ -645,302 +675,16 @@ impl Drop for Slot {
     }
 }
 
-fn spawn_acceptor(listener: TcpListener, kind: Kind, shared: Arc<Shared>) {
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(conn) = conn else {
-                // Out of files or memory: don't spin.
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            let Ok(dst) = original_dst(&conn) else {
-                continue;
-            };
-            // Cap total worker threads here; ownership lookup and per-user
-            // quota enforcement run inside the worker so /proc reads never
-            // stall the accept loop.
-            let Some(mut slot) = Slot::take_global(&shared) else {
-                shared.warn_busy();
-                continue;
-            };
-            let _ = std::thread::Builder::new()
-                .stack_size(256 * 1024)
-                .spawn(move || {
-                    // Over the limit (or whose it is unknown), the connection
-                    // is closed: refused, not let through.
-                    let uid = conn
-                        .peer_addr()
-                        .ok()
-                        .and_then(|from| owner::owner(from, dst));
-                    let Some(uid) = uid else {
-                        return;
-                    };
-                    if !slot.assign_user(uid) {
-                        slot.shared.warn_busy();
-                        return;
-                    }
-                    slot.shared.busy_warned.store(false, Ordering::Relaxed);
-                    let _ = handle(conn, kind, dst, &slot.shared);
-                    drop(slot);
-                });
-        }
-    });
-}
-
-/// Reads from a socket until `until`, then fails.
-struct Deadline<'a> {
-    socket: &'a TcpStream,
-    until: Instant,
-}
-
-impl Read for Deadline<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self
-            .until
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        self.socket.set_read_timeout(Some(left))?;
-        (&*self.socket).read(buf)
-    }
-}
-
-fn refuse(
-    client: &TcpStream,
-    shared: &Shared,
-    page: Option<(&str, Option<&BlockMeta>, &WebRules)>,
-) {
-    shared.refused.fetch_add(1, Ordering::Relaxed);
-    if let Some((host, meta, rules)) = page {
-        let resp = block_response(host, meta, rules, deepwork_core::now());
-        let _ = (&*client).write_all(resp.as_bytes());
-    }
-    let _ = client.shutdown(Shutdown::Both);
-}
-
+#[cfg(test)]
 fn handle(client: TcpStream, kind: Kind, dst: SocketAddr, shared: &Arc<Shared>) -> io::Result<()> {
-    client.set_nodelay(true).ok();
-    if dst.ip().is_loopback() && shared.ports.contains(&dst.port()) {
-        return Ok(()); // someone connected to the proxy directly
-    }
-    let mut hello = Deadline {
-        socket: &client,
-        until: Instant::now() + HANDSHAKE,
-    };
-    match kind {
-        Kind::Tls => {
-            let (head, info) = read_client_hello(&mut hello)?;
-            // Without a site name — or with Encrypted Client Hello hiding the
-            // real one while blocking is active — the filter can't tell which
-            // site this is.
-            let blocked = shared.blocked();
-            if info.has_ech && blocked.is_active() {
-                refuse(&client, shared, None);
-                return Ok(());
-            }
-            let Some(host) = info.sni else {
-                refuse(&client, shared, None);
-                return Ok(());
-            };
-            if blocked.rules.is_blocked(&host) {
-                let (rule, meta) = match blocked.match_host(&host) {
-                    Some(m) => (m.rule, m.meta),
-                    None => (host.clone(), None),
-                };
-                let block_id = meta.as_ref().map(|m| m.block_id.as_str());
-                shared.record_blocked_host(&host, &blocked.rules, block_id);
-                shared.record_refusal(&host, &rule, meta);
-                refuse(&client, shared, None);
-                return Ok(());
-            }
-            if !shared.leads_to(&host, dst.ip(), false) {
-                refuse(&client, shared, None);
-                return Ok(());
-            }
-            shared.record_metered_host(&host);
-            let upstream = connect_marked(dst)?;
-            (&upstream).write_all(&head)?;
-            relay(client, upstream, None, dst.ip(), vec![host], shared);
-        }
-        Kind::Http => {
-            // The first request decides before anything is connected, so a
-            // blocked site gets a block page instead.
-            let mut gate = HttpGate::default();
-            let mut out = vec![];
-            let mut buf = [0u8; 4096];
-            while !gate.started() {
-                let n = hello.read(&mut buf)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                let route = Route::new(shared, dst.ip());
-                match gate.feed(&buf[..n], &route, &mut out) {
-                    Ok(()) => {}
-                    Err(Stop::Blocked(host)) => {
-                        let (rule, meta) = match route.blocked.match_host(&host) {
-                            Some(m) => (m.rule, m.meta),
-                            None => (host.clone(), None),
-                        };
-                        let block_id = meta.as_ref().map(|m| m.block_id.as_str());
-                        shared.record_blocked_host(&host, &route.blocked.rules, block_id);
-                        shared.record_refusal(&host, &rule, meta.clone());
-                        refuse(
-                            &client,
-                            shared,
-                            Some((&host, meta.as_ref(), &route.blocked.rules)),
-                        );
-                        return Ok(());
-                    }
-                    Err(Stop::Invalid) => {
-                        refuse(&client, shared, None);
-                        return Ok(());
-                    }
-                }
-            }
-            let upstream = connect_marked(dst)?;
-            (&upstream).write_all(&out)?;
-            let hosts = gate.first_hosts().to_vec();
-            relay(client, upstream, Some(gate), dst.ip(), hosts, shared);
-        }
-    }
-    Ok(())
+    reactor::run_single(
+        shared,
+        reactor::IncomingConn::Handle { client, kind, dst },
+        reactor::ReactorTimeouts::default(),
+    )
 }
 
-/// When either direction of a connection last carried data.
-struct Activity {
-    start: Instant,
-    last_ms: AtomicU64,
-    last_meter_ms: AtomicU64,
-    shared: Arc<Shared>,
-    hosts: Vec<String>,
-}
-
-impl Activity {
-    fn touch(&self) {
-        let ms = self.start.elapsed().as_millis() as u64;
-        self.last_ms.store(ms, Ordering::Relaxed);
-        let prev = self.last_meter_ms.load(Ordering::Relaxed);
-        if ms.saturating_sub(prev) >= METER_TOUCH_INTERVAL_MS
-            && self
-                .last_meter_ms
-                .compare_exchange(prev, ms, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.shared.record_metered_hosts(&self.hosts);
-        }
-    }
-
-    fn idle(&self) -> bool {
-        let ms = self.start.elapsed().as_millis() as u64;
-        ms.saturating_sub(self.last_ms.load(Ordering::Relaxed)) > IDLE.as_millis() as u64
-    }
-}
-
-/// Read some bytes, waking up now and then to see whether the whole
-/// connection has gone idle. `Ok(0)`: the other side is done.
-fn read_some(from: &TcpStream, buf: &mut [u8], activity: &Activity) -> io::Result<usize> {
-    loop {
-        match (&*from).read(buf) {
-            Ok(n) => {
-                activity.touch();
-                return Ok(n);
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                if activity.idle() {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Copy `from` to `to`. With `upgrade`, report whether the first answer
-/// is `101 Switching Protocols`.
-fn pump(
-    from: &TcpStream,
-    to: &TcpStream,
-    activity: &Activity,
-    mut upgrade: Option<mpsc::Sender<bool>>,
-) -> io::Result<()> {
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut first = Vec::new();
-    loop {
-        let n = read_some(from, &mut buf, activity)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if let Some(tx) = &upgrade {
-            first.extend_from_slice(&buf[..n.min(16)]);
-            if first.len() >= 12 {
-                let _ = tx
-                    .send(first.starts_with(b"HTTP/1.1 101") || first.starts_with(b"HTTP/1.0 101"));
-                upgrade = None;
-            }
-        }
-        (&*to).write_all(&buf[..n])?;
-    }
-}
-
-/// Copy the client's requests to the server through the gate.
-fn pump_http(
-    client: &TcpStream,
-    upstream: &TcpStream,
-    activity: &Activity,
-    gate: &mut HttpGate,
-    upgrade: Option<mpsc::Receiver<bool>>,
-    dst: IpAddr,
-    shared: &Shared,
-) -> io::Result<()> {
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut out = Vec::new();
-    loop {
-        out.clear();
-        let (result, blocked) = if gate.awaiting_upgrade() {
-            let switched = upgrade
-                .as_ref()
-                .and_then(|rx| rx.recv_timeout(IDLE).ok())
-                .ok_or(io::ErrorKind::TimedOut)?;
-            let route = Route::new(shared, dst);
-            let r = gate.upgrade_answered(switched, &route, &mut out);
-            (r, route.blocked)
-        } else {
-            let n = read_some(client, &mut buf, activity)?;
-            if n == 0 {
-                return Ok(());
-            }
-            let route = Route::new(shared, dst);
-            let r = gate.feed(&buf[..n], &route, &mut out);
-            (r, route.blocked)
-        };
-        (&*upstream).write_all(&out)?;
-        if let Err(stop) = result {
-            // The client retries on a new connection, where it gets the
-            // block page.
-            if let Stop::Blocked(host) = stop {
-                shared.refused.fetch_add(1, Ordering::Relaxed);
-                let (rule, meta) = match blocked.match_host(&host) {
-                    Some(m) => (m.rule, m.meta),
-                    None => (host.clone(), None),
-                };
-                let block_id = meta.as_ref().map(|m| m.block_id.as_str());
-                shared.record_blocked_host(&host, &blocked.rules, block_id);
-                shared.record_refusal(&host, &rule, meta);
-            }
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-}
-
-/// Relays a connection for `hosts` until either side is done, or until one
-/// of the sites gets blocked.
+#[cfg(test)]
 fn relay(
     client: TcpStream,
     upstream: TcpStream,
@@ -949,103 +693,17 @@ fn relay(
     hosts: Vec<String>,
     shared: &Arc<Shared>,
 ) {
-    let client = Arc::new(client);
-    let upstream = Arc::new(upstream);
-    let id = shared.next_relay.fetch_add(1, Ordering::Relaxed);
-    let _registered = Registered { shared, id };
-    shared.relays().insert(
-        id,
-        Relayed {
-            hosts: hosts.clone(),
-            sockets: [Arc::clone(&client), Arc::clone(&upstream)],
+    let _ = reactor::run_single(
+        shared,
+        reactor::IncomingConn::Relay {
+            client,
+            upstream,
+            gate,
+            dst_ip: dst,
+            hosts,
         },
+        reactor::ReactorTimeouts::default(),
     );
-    // Blocked since it was checked, before it was registered.
-    let blocked = shared.blocked();
-    if hosts.iter().any(|h| blocked.rules.is_blocked(h)) {
-        return;
-    }
-    for s in [&client, &upstream] {
-        let _ = s.set_read_timeout(Some(POLL));
-        // A peer that stops reading can't hold the connection forever.
-        let _ = s.set_write_timeout(Some(IDLE));
-    }
-    let activity = Arc::new(Activity {
-        start: Instant::now(),
-        last_ms: AtomicU64::new(0),
-        last_meter_ms: AtomicU64::new(0),
-        shared: Arc::clone(shared),
-        hosts,
-    });
-    let (tx, rx) = mpsc::channel();
-    let watch = gate.as_ref().is_some_and(HttpGate::awaiting_upgrade);
-    let c2 = Arc::clone(&client);
-    let u2 = Arc::clone(&upstream);
-    let act = activity.clone();
-    let back = std::thread::Builder::new()
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            let result = pump(&u2, &c2, &act, watch.then_some(tx));
-            match result {
-                Ok(()) => {
-                    let _ = c2.shutdown(Shutdown::Write);
-                }
-                Err(_) => {
-                    let _ = c2.shutdown(Shutdown::Both);
-                    let _ = u2.shutdown(Shutdown::Both);
-                }
-            }
-        });
-    if back.is_err() {
-        return;
-    }
-    let result = match gate {
-        Some(mut gate) => pump_http(
-            &client,
-            &upstream,
-            &activity,
-            &mut gate,
-            Some(rx),
-            dst,
-            shared,
-        ),
-        None => pump(&client, &upstream, &activity, None),
-    };
-    match result {
-        Ok(()) => {
-            let _ = upstream.shutdown(Shutdown::Write);
-        }
-        Err(_) => {
-            let _ = client.shutdown(Shutdown::Both);
-            let _ = upstream.shutdown(Shutdown::Both);
-        }
-    }
-    if let Ok(t) = back {
-        let _ = t.join();
-    }
-}
-
-/// Removes a relayed connection from [`Shared::relays`] when it ends.
-struct Registered<'a> {
-    shared: &'a Shared,
-    id: u64,
-}
-
-impl Drop for Registered<'_> {
-    fn drop(&mut self) {
-        self.shared.relays().remove(&self.id);
-    }
-}
-
-fn connect_marked(dst: SocketAddr) -> io::Result<TcpStream> {
-    let socket = Socket::new(Domain::for_address(dst), Type::STREAM, Some(Protocol::TCP))?;
-    // Needs CAP_NET_ADMIN; without it (e.g. unprivileged tests) the uid rule
-    // is what keeps the connection from being redirected again.
-    let _ = socket.set_mark(MARK);
-    socket.connect_timeout(&SockAddr::from(dst), Duration::from_secs(10))?;
-    let s: TcpStream = socket.into();
-    s.set_nodelay(true).ok();
-    Ok(s)
 }
 
 /// Where the client was originally connecting to before the redirect.

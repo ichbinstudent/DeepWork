@@ -1,7 +1,10 @@
 use super::*;
 
+#[cfg(test)]
+mod bench;
 mod names;
 mod owner_lookup;
+mod reactor;
 mod refusals;
 mod relay;
 mod slots;

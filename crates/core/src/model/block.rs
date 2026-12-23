@@ -1199,7 +1199,7 @@ impl Block {
     /// its short undo grace window.
     ///
     /// Undo grace applies only to standalone manual sessions and ends as soon
-    /// as a scheduled or daily usage window is active.
+    /// as a scheduled, one-off, or daily usage window is active.
     pub fn in_undo_grace(&self, now: f64) -> bool {
         self.in_undo_grace_in(now, &current_zone())
     }
@@ -1209,8 +1209,7 @@ impl Block {
         self.config.lock.is_strict()
             && self.rt.undo_grace_until > now
             && self.session_active(now)
-            && self.sched_window_in(now, zone).is_none()
-            && self.usage_window_in(now, zone).is_none()
+            && !self.non_manual_window_active_in(now, zone)
     }
 
     /// [`Block::in_undo_grace`] using a precomputed [`CompiledSchedule`],
@@ -1225,8 +1224,7 @@ impl Block {
         self.config.lock.is_strict()
             && self.rt.undo_grace_until > now
             && self.session_active(now)
-            && self.sched_window_at(now, compiled, mow).is_none()
-            && self.usage_window_in(now, zone).is_none()
+            && !self.non_manual_window_active_at(now, compiled, mow, zone)
     }
 
     /// Whether a cooldown unlock request is currently counting down.

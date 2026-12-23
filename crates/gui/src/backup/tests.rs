@@ -40,17 +40,35 @@ fn format_competitor_confirm_body_preserves_gui_copy_and_uses_shared_clauses() {
         format: CompetitorFormat::ColdTurkey,
         imported_domains: 1,
         imported_exceptions: 2,
+        imported_window_titles: 2,
+        imported_apps: 1,
+        imported_usage_limits: 0,
         skipped_rules: 1,
     };
     let body = format_competitor_confirm_body(1, &summary);
     assert!(
         body.starts_with(
-            "Detected Cold Turkey Blocker export: 1 block (1 website, 2 exceptions, 1 unsupported rule skipped)."
+            "Detected Cold Turkey Blocker export: 1 block (1 website, 2 exceptions, 2 window titles, 1 app, 1 unsupported rule skipped)."
         ),
         "unexpected body: {body}"
     );
     assert!(body.contains("Merge adds new blocks"));
     assert!(body.contains("Replace All removes existing blocks first"));
+
+    let lb_summary = CompetitorSummary {
+        format: CompetitorFormat::LeechBlock,
+        imported_domains: 2,
+        imported_exceptions: 0,
+        imported_window_titles: 0,
+        imported_apps: 0,
+        imported_usage_limits: 1,
+        skipped_rules: 0,
+    };
+    let lb_body = format_competitor_confirm_body(1, &lb_summary);
+    assert!(
+        lb_body.starts_with("Detected LeechBlock NG export: 1 block (2 websites, 1 daily limit)."),
+        "unexpected body: {lb_body}"
+    );
 }
 
 #[test]

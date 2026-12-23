@@ -201,6 +201,12 @@ impl Daemon {
                     for id in &active_ids {
                         day.blocks.entry(id.clone()).or_default().focus_seconds += dt;
                     }
+                    if frozen {
+                        day.blocks
+                            .entry(FREEZE_SESSION_BLOCK_ID.to_string())
+                            .or_default()
+                            .focus_seconds += dt;
+                    }
                 }
                 for id in &active_ids {
                     self.add_session_focus(id, dt);
@@ -259,6 +265,9 @@ impl Daemon {
 
     pub fn record_site_blocks(&mut self, now: f64, blocks: Vec<SiteBlockEvent>) {
         for ev in blocks {
+            if self.was_rendered_by_extension(&ev.host, now) {
+                continue;
+            }
             let title = format!("{} is blocked", ev.host);
             let body = format_site_block_body(ev.meta.as_ref(), now);
             self.push_event(now, "site_blocked", title, body);

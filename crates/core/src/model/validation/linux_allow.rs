@@ -361,20 +361,6 @@ pub fn verify_linux_allow_rule(rule: &str) -> Result<(), ValidationError> {
     }
 }
 
-/// Resolve a user-entered Linux allow-only path (following symlinks via
-/// [`std::fs::canonicalize`]), verify that the target is an existing
-/// root-owned regular file, and return its canonical path string.
-#[cfg(target_os = "linux")]
-pub fn resolve_linux_allow_path(path: &str) -> Result<String, ValidationError> {
-    let trimmed = path.trim();
-    if !trimmed.starts_with('/') || trimmed.contains('\0') || trimmed.contains('\n') {
-        return invalid(format!(
-            "“{trimmed}”: allow-only rules on Linux must be absolute executable paths (e.g. /usr/bin/firefox)"
-        ));
-    }
-    validate_linux_allow_path(trimmed, LinuxAllowPathMode::ResolveSymlinks)
-}
-
 /// Resolve a user-entered Linux allow-only rule: canonical root-owned path
 /// (resolving symlinks), system-installed Flatpak (`flatpak:<app_id>`), or
 /// Snap (`snap:<pkg>_<app>`).

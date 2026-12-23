@@ -235,7 +235,7 @@ impl FilterBarSection {
     }
 
     /// Build the filter context snapshot passed to the export dialog.
-    pub(super) fn export_context(&self, now: f64) -> ExportFilterContext {
+    pub(super) fn export_context(&self, now: f64, query: Option<String>) -> ExportFilterContext {
         let (c_start, c_end) = self.applied_custom.borrow().clone();
         let resolved = resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now)
             .unwrap_or_else(|_| resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap());
@@ -244,6 +244,7 @@ impl FilterBarSection {
             start_date: resolved.start_date,
             end_date: resolved.end_date,
             dates: resolved.dates,
+            query,
         }
     }
 

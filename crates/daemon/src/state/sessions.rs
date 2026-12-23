@@ -7,8 +7,8 @@ use deepwork_core::model::{
     current_zone, minute_of_week_in, normalize_one_off_sessions, pomodoro_weakened, today_key,
 };
 use deepwork_core::protocol::{
-    BlockDayStats, DayStats, ErrorCode, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
-    SessionTrigger, Stats,
+    BlockDayStats, DayStats, ErrorCode, FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS,
+    SessionHistoryPage, SessionRecord, SessionTrigger, Stats,
 };
 
 use super::blocks::commitment_locked_error;
@@ -102,6 +102,48 @@ impl Daemon {
         if changed {
             self.prune_sessions(now);
             self.sessions_dirty = true;
+        }
+    }
+
+    /// Backfill missing `day.blocks[FREEZE_SESSION_BLOCK_ID]` entries from
+    /// persisted Freeze session records on daemon startup so historical Freeze
+    /// sessions immediately appear in per-block stats, streaks, and exports.
+    pub(super) fn backfill_freeze_block_stats(&mut self, now: f64) {
+        let cutoff = today_key(now - 400.0 * DAY);
+        let mut freeze_by_day: BTreeMap<String, f64> = BTreeMap::new();
+        for rec in &self.sessions {
+            if rec.block_id != FREEZE_SESSION_BLOCK_ID
+                || !rec.start_ts.is_finite()
+                || !rec.focus_seconds.is_finite()
+                || rec.focus_seconds <= 0.0
+            {
+                continue;
+            }
+            let date = today_key(rec.start_ts);
+            if date <= cutoff {
+                continue;
+            }
+            *freeze_by_day.entry(date).or_default() += rec.focus_seconds;
+        }
+        for (date, total_focus) in freeze_by_day {
+            let already_recorded = self
+                .p
+                .stats
+                .get(&date)
+                .and_then(|d| d.blocks.get(FREEZE_SESSION_BLOCK_ID))
+                .is_some_and(|b| b.focus_seconds > 0.0);
+            if already_recorded {
+                continue;
+            }
+            let day = self.p.stats.entry(date).or_default();
+            day.blocks
+                .entry(FREEZE_SESSION_BLOCK_ID.to_string())
+                .or_default()
+                .focus_seconds = total_focus;
+            if day.focus_seconds < total_focus {
+                day.focus_seconds = total_focus;
+            }
+            self.stats_dirty = true;
         }
     }
 
@@ -666,6 +708,13 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         Arc::make_mut(&mut b.config).one_off_sessions = merged;
+        if b.rt.undo_grace_until > now
+            && let Some(next_start) = b.next_one_off_start(now)
+            && next_start < b.rt.undo_grace_until
+        {
+            b.rt.undo_grace_until = next_start;
+            self.runtime_dirty = true;
+        }
         self.bump_config_version();
         self.config_dirty = true;
         self.plan_dirty = true;

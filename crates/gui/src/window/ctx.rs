@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 
 use crate::announce::Announcer;
+use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
@@ -87,6 +88,7 @@ impl CustomListRefreshGuard {
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
+    pub hotkeys: Rc<HotkeyController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -106,6 +108,7 @@ pub struct Ctx {
 impl Ctx {
     pub(super) fn new(
         store: Rc<Store>,
+        hotkeys: Rc<HotkeyController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
         narrow: adw::Breakpoint,
@@ -114,6 +117,7 @@ impl Ctx {
     ) -> Rc<Self> {
         let ctx = Rc::new(Self {
             store,
+            hotkeys,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),
@@ -165,6 +169,28 @@ impl Ctx {
 
     pub fn toast(&self, msg: &str) {
         self.show_toast(msg, gtk::AccessibleAnnouncementPriority::Medium);
+    }
+
+    /// Show a non-blocking toast with an action button (such as "Undo") and
+    /// announce the message to assistive technologies.
+    pub fn toast_with_action(
+        &self,
+        msg: &str,
+        button_label: &str,
+        on_action: impl Fn() + 'static,
+    ) -> adw::Toast {
+        let t = adw::Toast::new(msg);
+        t.set_timeout(6);
+        t.set_button_label(Some(button_label));
+        let ran = std::cell::Cell::new(false);
+        t.connect_button_clicked(move |_| {
+            if !ran.replace(true) {
+                on_action();
+            }
+        });
+        self.toasts.add_toast(t.clone());
+        self.announce(msg, gtk::AccessibleAnnouncementPriority::Medium);
+        t
     }
 
     /// Show an error toast and announce it at high priority to assistive

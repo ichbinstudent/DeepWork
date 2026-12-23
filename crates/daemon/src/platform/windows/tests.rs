@@ -1,10 +1,13 @@
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_WOW64_64KEY, RegDeleteKeyExW, RegDeleteTreeW,
+};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSDisconnected, WTSListen,
 };
 
 use super::session::{
-    FALLBACK_WINDOW_100NS, filter_active_user_sessions, format_fallback_boot_id,
-    format_registry_boot_id, session_flags_is_locked,
+    filter_active_user_sessions, format_registry_boot_id, format_volatile_boot_id,
+    session_flags_is_locked, volatile_boot_id_in, wide,
 };
 use super::{Options, platform};
 use crate::platform::DEFAULT_UID_MIN;
@@ -29,23 +32,58 @@ fn registry_boot_id_formatting_is_stable_and_distinct() {
 }
 
 #[test]
-fn fallback_boot_id_handles_jitter_and_changes_on_reboot() {
-    // Anchor in the middle of a coarse bucket so small jitter stays inside it.
-    let base_boot_100ns =
-        133_500_000_000_000_000u64 - (133_500_000_000_000_000u64 % FALLBACK_WINDOW_100NS);
-    let uptime_ms = 600_000u64; // 10 minutes
-    let now_100ns = base_boot_100ns + uptime_ms * 10_000;
+fn volatile_boot_id_formatting_is_stable_and_distinct() {
+    assert_eq!(format_volatile_boot_id("abc123"), "win-volatile-abc123");
+    assert_ne!(
+        format_volatile_boot_id("abc123"),
+        format_volatile_boot_id("xyz789")
+    );
+}
 
-    let id_a = format_fallback_boot_id(now_100ns, uptime_ms);
-    // 500 ms later with 20 ms clock jitter: same boot, identical ID.
-    let id_b = format_fallback_boot_id(now_100ns + 520 * 10_000, uptime_ms + 500);
-    assert_eq!(id_a, id_b);
-    assert!(id_a.starts_with("win-boottime-"));
+#[test]
+fn volatile_boot_id_persists_until_key_deleted() {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let path = wide(&self.0);
+            // SAFETY: valid NUL-terminated path under HKEY_CURRENT_USER.
+            unsafe {
+                RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr());
+                RegDeleteKeyExW(HKEY_CURRENT_USER, path.as_ptr(), KEY_WOW64_64KEY, 0);
+            }
+        }
+    }
 
-    // Simulated reboot 30 seconds after previous boot time.
-    let reboot_boot_100ns = base_boot_100ns + 30 * 10_000_000;
-    let id_after_reboot = format_fallback_boot_id(reboot_boot_100ns + 5_000 * 10_000, 5_000);
-    assert_ne!(id_a, id_after_reboot);
+    let parent = format!(r"Software\DeepWorkBootIdTest-{}", std::process::id());
+    let _cleanup = Cleanup(parent.clone());
+    let volatile_subkey = "Volatile";
+
+    let first = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey)
+        .expect("creates volatile boot ID under HKCU");
+    assert!(first.starts_with("win-volatile-"));
+    assert!(first.len() > "win-volatile-".len());
+
+    let second = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey)
+        .expect("re-reads existing volatile boot ID");
+    assert_eq!(first, second);
+
+    // Simulate a Windows reboot clearing the REG_OPTION_VOLATILE subkey.
+    let volatile_path = wide(&format!(r"{parent}\{volatile_subkey}"));
+    // SAFETY: valid NUL-terminated path under HKEY_CURRENT_USER.
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, volatile_path.as_ptr());
+        RegDeleteKeyExW(
+            HKEY_CURRENT_USER,
+            volatile_path.as_ptr(),
+            KEY_WOW64_64KEY,
+            0,
+        );
+    }
+
+    let after_reboot = volatile_boot_id_in(HKEY_CURRENT_USER, &parent, volatile_subkey)
+        .expect("generates new volatile boot ID after key deletion");
+    assert!(after_reboot.starts_with("win-volatile-"));
+    assert_ne!(first, after_reboot);
 }
 
 #[test]

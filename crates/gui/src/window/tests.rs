@@ -45,6 +45,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         settings: Default::default(),
         net: NetStatus::default(),
         browser_policies: Default::default(),
+        extension: Default::default(),
         hardcore: HardcoreStatus::default(),
         capabilities: Capabilities::all("Linux"),
         config_version,
@@ -120,7 +121,7 @@ pub(crate) fn test_app() -> adw::Application {
     })
 }
 
-fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
+pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
     let app = test_app();
     let store = Rc::new(Store::with_client(Client::new(
         "/nonexistent/deepwork-gui-test.sock",
@@ -3537,6 +3538,533 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             assert_eq!(alert.heading().as_deref(), Some(expected_heading));
             alert.force_close();
         }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "benchmark"]
+fn bench_app_chooser_and_rule_sync() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let make_entry = |i: usize| crate::apps::AppEntry {
+            name: format!("App {i:03}"),
+            icon: crate::apps::LazyIcon::from_bgra(32, 32, vec![128u8; 32 * 32 * 4]),
+            rules: vec![format!("app-{i:03}")],
+            allow_path: Some(format!("/usr/bin/app-{i:03}")),
+            detail: format!("app-{i:03}"),
+        };
+        let installed: Vec<_> = (0..500).map(make_entry).collect();
+        let running: Vec<_> = (0..50).map(make_entry).collect();
+        let initial_selected: Vec<String> = (100..300).map(|i| format!("app-{i:03}")).collect();
+
+        // 1. Benchmark opening the dialog with 500 installed + 50 running apps.
+        let state = Rc::new(std::cell::RefCell::new(initial_selected.clone()));
+        let state_cb = state.clone();
+        let t_open = std::time::Instant::now();
+        let dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &running,
+            deepwork_core::model::AppMode::Block,
+            initial_selected.clone(),
+            vec![],
+            move |entry, active| {
+                let mut list = state_cb.borrow_mut();
+                if active {
+                    for r in &entry.rules {
+                        if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                            list.push(r.clone());
+                        }
+                    }
+                } else {
+                    list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+                }
+                Ok(list.clone())
+            },
+        );
+        let open_elapsed = t_open.elapsed();
+
+        // Collect first 50 checkboxes in the Installed tab.
+        let mut stack: Option<adw::ViewStack> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if stack.is_none()
+                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
+            {
+                stack = Some(st.clone());
+            }
+        });
+        let stack = stack.expect("view stack");
+        let installed_page = stack.child_by_name("installed").expect("installed page");
+        let mut checks = Vec::new();
+        walk_widgets(installed_page.upcast_ref(), &mut |w| {
+            if checks.len() < 50
+                && let Some(c) = w.downcast_ref::<gtk::CheckButton>()
+            {
+                checks.push(c.clone());
+            }
+        });
+        assert_eq!(checks.len(), 50);
+
+        // 2. Benchmark 50 checkbox toggles.
+        let t_toggles = std::time::Instant::now();
+        for c in &checks {
+            c.set_active(!c.is_active());
+        }
+        let toggles_elapsed = t_toggles.elapsed();
+        dialog.force_close();
+
+        // 3. Benchmark rendering 200 rules against 500 installed apps in the editor.
+        let mut block = make_block("blk-bench", "Bench Block", false, false);
+        block.config.apps = initial_selected;
+        ctx.go("focus");
+        let (tx, rx) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, Some(&block), rx);
+        let snapshot: Vec<_> = (0..500)
+            .map(|i| crate::platform::gio_apps::CachedApp {
+                name: format!("App {i:03}"),
+                icon: None,
+                rules: vec![format!("app-{i:03}")],
+                allow_path: Some(format!("/usr/bin/app-{i:03}")),
+                detail: format!("app-{i:03}"),
+            })
+            .collect();
+        let t_render = std::time::Instant::now();
+        let _ = tx.send_blocking(snapshot);
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+        let render_elapsed = t_render.elapsed();
+        ctx.blocks_nav.pop();
+
+        println!(
+            "BENCH open_500={:?} toggles_50={:?} render_200x500={:?}",
+            open_elapsed, toggles_elapsed, render_elapsed
+        );
+    });
+}
+
+#[test]
+fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let make_entry = |i: usize| crate::apps::AppEntry {
+            name: format!("App {i:03}"),
+            icon: crate::apps::LazyIcon::from_bgra(16, 16, vec![255u8; 16 * 16 * 4]),
+            rules: if i == 1 {
+                vec!["multi-a".into(), "multi-b".into()]
+            } else {
+                vec![format!("app-{i:03}")]
+            },
+            allow_path: None,
+            detail: format!("app-{i:03}"),
+        };
+        let installed: Vec<_> = (0..500).map(make_entry).collect();
+        let running = vec![make_entry(0), make_entry(1), make_entry(2)];
+
+        // Rule `app-000` is in both `fixed` and `selected` (locked).
+        let state = Rc::new(std::cell::RefCell::new(vec!["app-000".to_string()]));
+        let state_cb = state.clone();
+        let dialog = crate::dialogs::choose_app_with_lists(
+            &ctx,
+            &installed,
+            &running,
+            deepwork_core::model::AppMode::Block,
+            vec!["app-000".into()],
+            vec!["app-000".into()],
+            move |entry, active| {
+                let mut list = state_cb.borrow_mut();
+                if active {
+                    for r in &entry.rules {
+                        if !list.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                            list.push(r.clone());
+                        }
+                    }
+                } else {
+                    list.retain(|x| !entry.rules.iter().any(|r| x.eq_ignore_ascii_case(r)));
+                }
+                Ok(list.clone())
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !dialog.is_mapped() && std::time::Instant::now() < deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(dialog.is_mapped(), "choose_app dialog should map");
+
+        let mut search: Option<gtk::SearchEntry> = None;
+        let mut stack: Option<adw::ViewStack> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if search.is_none()
+                && let Some(s) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search = Some(s.clone());
+            }
+            if stack.is_none()
+                && let Some(st) = w.downcast_ref::<adw::ViewStack>()
+            {
+                stack = Some(st.clone());
+            }
+        });
+        let search = search.expect("search entry");
+        let stack = stack.expect("view stack");
+
+        let find_tab_list = |tab: &str| -> (gtk::ScrolledWindow, gtk::ListBox) {
+            let page = stack.child_by_name(tab).expect("tab page");
+            let mut sw = None;
+            let mut lb = None;
+            walk_widgets(page.upcast_ref(), &mut |w| {
+                if sw.is_none()
+                    && let Some(s) = w.downcast_ref::<gtk::ScrolledWindow>()
+                {
+                    sw = Some(s.clone());
+                }
+                if lb.is_none()
+                    && let Some(l) = w.downcast_ref::<gtk::ListBox>()
+                {
+                    lb = Some(l.clone());
+                }
+            });
+            (sw.expect("scrolled window"), lb.expect("listbox"))
+        };
+
+        let count_action_rows = |list: &gtk::ListBox| -> usize {
+            let mut count = 0;
+            let mut i = 0;
+            while let Some(row) = list.row_at_index(i) {
+                if row.is::<adw::ActionRow>() {
+                    count += 1;
+                }
+                i += 1;
+            }
+            count
+        };
+
+        let find_row_check =
+            |list: &gtk::ListBox, title: &str| -> Option<(adw::ActionRow, gtk::CheckButton)> {
+                let mut i = 0;
+                while let Some(row) = list.row_at_index(i) {
+                    if let Ok(action) = row.downcast::<adw::ActionRow>()
+                        && action.title().as_str() == title
+                    {
+                        let check = action
+                            .activatable_widget()
+                            .and_then(|w| w.downcast::<gtk::CheckButton>().ok())
+                            .expect("check button suffix");
+                        return Some((action, check));
+                    }
+                    i += 1;
+                }
+                None
+            };
+
+        let (installed_sw, installed_list) = find_tab_list("installed");
+        let (_running_sw, running_list) = find_tab_list("running");
+
+        // 1. Only the first page (50 rows) is materialized initially, and off-screen icons stay unresolved.
+        assert_eq!(count_action_rows(&installed_list), 50);
+        let first_row = installed_list
+            .row_at_index(0)
+            .expect("first materialized row");
+        let row_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !first_row.is_mapped() && std::time::Instant::now() < row_deadline {
+            main_ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(first_row.is_mapped(), "first page-1 row should be mapped");
+        assert!(
+            installed[0].icon.is_resolved(),
+            "mapped page-1 icon should resolve"
+        );
+        assert!(
+            installed[50..].iter().all(|e| !e.icon.is_resolved()),
+            "off-screen entries must not resolve LazyIcon eagerly"
+        );
+
+        // 2. Locked rule in both `fixed` and `selected` stays checked and insensitive.
+        let (locked_row, locked_check) =
+            find_row_check(&installed_list, "App 000").expect("App 000 row");
+        assert!(locked_check.is_active());
+        assert!(!locked_check.is_sensitive());
+        assert!(
+            locked_row
+                .tooltip_text()
+                .is_some_and(|t| t.contains("locked"))
+        );
+
+        // 3. Multi-rule AppEntry toggles sync across Installed and Running tabs.
+        let (_m_inst_row, m_inst_check) =
+            find_row_check(&installed_list, "App 001").expect("App 001 installed");
+        let (_m_run_row, m_run_check) =
+            find_row_check(&running_list, "App 001").expect("App 001 running");
+        assert!(!m_inst_check.is_active());
+        assert!(!m_run_check.is_active());
+        m_inst_check.set_active(true);
+        assert!(m_run_check.is_active());
+        assert!(state.borrow().iter().any(|r| r == "multi-a"));
+        assert!(state.borrow().iter().any(|r| r == "multi-b"));
+        m_run_check.set_active(false);
+        assert!(!m_inst_check.is_active());
+        assert!(!state.borrow().iter().any(|r| r == "multi-a"));
+        assert!(!state.borrow().iter().any(|r| r == "multi-b"));
+
+        // 4. Activating the Show more row appends page 2, and edge-reached appends page 3.
+        let more_row = find_row_by_key(installed_list.upcast_ref(), "__more__")
+            .and_then(|r| r.downcast::<adw::ButtonRow>().ok())
+            .expect("Show more row exists");
+        more_row.emit_by_name::<()>("activated", &[]);
+        assert_eq!(count_action_rows(&installed_list), 100);
+        assert!(
+            installed[100..].iter().all(|e| !e.icon.is_resolved()),
+            "entries beyond page 2 remain unresolved"
+        );
+
+        installed_sw.emit_by_name::<()>("edge-reached", &[&gtk::PositionType::Bottom]);
+        assert_eq!(count_action_rows(&installed_list), 150);
+
+        // 5. Searching finds entries beyond materialized pages, and clearing restores page 1.
+        search.set_text("App 499");
+        search.emit_by_name::<()>("search-changed", &[]);
+        assert_eq!(count_action_rows(&installed_list), 1);
+        assert!(find_row_check(&installed_list, "App 499").is_some());
+
+        search.set_text("");
+        search.emit_by_name::<()>("search-changed", &[]);
+        assert_eq!(count_action_rows(&installed_list), 50);
+
+        dialog.force_close();
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn editor_choose_app_updates_app_rows_incrementally() {
+    run_on_gtk_thread(|| {
+        let mut block = make_block("blk-inc-apps", "Incremental Apps", false, false);
+        block.config.apps = vec!["existing-app".into()];
+        let (_app, _store, ctx) = build_test_ctx(vec![block.clone()]);
+        ctx.go("focus");
+        let (tx, rx) = async_channel::bounded(1);
+        crate::editor::open_with_pending_apps(&ctx, Some(&block), rx);
+
+        let snapshot = vec![
+            crate::platform::gio_apps::CachedApp {
+                name: "Existing App".into(),
+                icon: None,
+                rules: vec!["existing-app".into()],
+                allow_path: None,
+                detail: "existing-app".into(),
+            },
+            crate::platform::gio_apps::CachedApp {
+                name: "Multi Rule App".into(),
+                icon: None,
+                rules: vec!["rule-one".into(), "rule-two".into()],
+                allow_path: None,
+                detail: "rule-one, rule-two".into(),
+            },
+        ];
+        let _ = tx.send_blocking(snapshot);
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let page = ctx.blocks_nav.visible_page().expect("editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let apps_group = find_preferences_group_by_title_prefix(root, "Applications")
+            .expect("apps preferences group");
+        assert_eq!(apps_group.title().as_str(), "Applications (1)");
+        assert_eq!(list_row_keys_in_group(&apps_group), vec!["existing-app"]);
+
+        // Open Choose apps from the editor header suffix button.
+        let mut choose_btn: Option<gtk::Button> = None;
+        walk_widgets(apps_group.upcast_ref(), &mut |w| {
+            if choose_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                && let Some(child) = btn.child()
+                && let Some(content) = child.downcast_ref::<adw::ButtonContent>()
+                && content.label().as_str() == "Choose apps"
+            {
+                choose_btn = Some(btn.clone());
+            }
+        });
+        choose_btn.expect("Choose apps button").emit_clicked();
+
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("choose_app dialog presented");
+        let mut multi_check: Option<gtk::CheckButton> = None;
+        walk_widgets(dialog.upcast_ref(), &mut |w| {
+            if multi_check.is_none()
+                && let Some(action) = w.downcast_ref::<adw::ActionRow>()
+                && action.title().as_str() == "Multi Rule App"
+            {
+                multi_check = action
+                    .activatable_widget()
+                    .and_then(|aw| aw.downcast::<gtk::CheckButton>().ok());
+            }
+        });
+        let multi_check = multi_check.expect("Multi Rule App check button");
+
+        // Checking prepends both rules in exact reverse-config order (rule-two on top, then rule-one).
+        multi_check.set_active(true);
+        assert_eq!(apps_group.title().as_str(), "Applications (3)");
+        assert_eq!(
+            list_row_keys_in_group(&apps_group),
+            vec!["rule-two", "rule-one", "existing-app"]
+        );
+
+        // Unchecking removes both rules incrementally and restores the previous row list and title.
+        multi_check.set_active(false);
+        assert_eq!(apps_group.title().as_str(), "Applications (1)");
+        assert_eq!(list_row_keys_in_group(&apps_group), vec!["existing-app"]);
+
+        dialog.force_close();
+        ctx.blocks_nav.pop();
+    });
+}
+
+#[test]
+fn stats_page_custom_date_range_error_uses_form_error_widget() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats page should exist in stack");
+
+        // Find the Date range dropdown and switch to Custom range (index 5).
+        let mut dropdowns = Vec::new();
+        walk_widgets(&stats_page, &mut |w| {
+            if let Some(dd) = w.downcast_ref::<gtk::DropDown>() {
+                dropdowns.push(dd.clone());
+            }
+        });
+        let range_dd = dropdowns
+            .into_iter()
+            .find(|dd| dd.selected() == 1)
+            .expect("expected date-range dropdown defaulting to Last 14 days");
+        range_dd.set_selected(5);
+
+        // Locate start_entry (first gtk::Entry in custom date row) and Apply button.
+        let mut entries = Vec::new();
+        walk_widgets(&stats_page, &mut |w| {
+            if let Some(entry) = w.downcast_ref::<gtk::Entry>() {
+                entries.push(entry.clone());
+            }
+        });
+        assert!(entries.len() >= 2, "expected start and end date entries");
+        let start_entry = &entries[0];
+        let apply_btn =
+            find_button_with_label(&stats_page, "Apply").expect("expected Apply button");
+
+        // Enter an invalid date and click Apply.
+        start_entry.set_text("not-a-date");
+        apply_btn.emit_clicked();
+
+        // FormError container (.form-error) should be visible and bound to start_entry.
+        let mut form_errors = Vec::new();
+        walk_widgets(&stats_page, &mut |w| {
+            if w.has_css_class("form-error") {
+                form_errors.push(w.clone());
+            }
+        });
+        assert!(
+            form_errors.iter().any(|w| w.get_visible()),
+            "expected FormError (.form-error) container to be visible on invalid custom date"
+        );
+        assert!(
+            start_entry.has_css_class("error"),
+            "expected start_entry to get .error class from FormError"
+        );
+        assert!(
+            gtk::test_accessible_has_relation(
+                start_entry
+                    .upcast_ref::<gtk::Widget>()
+                    .upcast_ref::<gtk::Accessible>(),
+                gtk::AccessibleRelation::ErrorMessage,
+            ),
+            "expected start_entry to expose AccessibleRelation::ErrorMessage"
+        );
+
+        // Switching back to a preset clears FormError.
+        range_dd.set_selected(1);
+        assert!(
+            !start_entry.has_css_class("error"),
+            "switching away from Custom range should clear FormError"
+        );
+        assert!(
+            form_errors.iter().all(|w| !w.get_visible()),
+            "switching away from Custom range should hide FormError container"
+        );
+    });
+}
+
+#[test]
+fn stats_page_stats_version_bump_updates_summary_tiles() {
+    use deepwork_core::model::today_key;
+    use deepwork_core::protocol::{DayStats, Stats};
+
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats page should exist in stack");
+
+        let today = today_key(deepwork_core::now());
+        let mut stats_v1 = Stats::new();
+        stats_v1.insert(
+            today.clone(),
+            DayStats {
+                focus_seconds: 1800.0, // 30m
+                ..Default::default()
+            },
+        );
+        store.set_stats(stats_v1);
+        let v1 = store.stats_version();
+
+        let has_label = |text: &str| {
+            let mut found = false;
+            walk_widgets(&stats_page, &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.label().as_str() == text
+                {
+                    found = true;
+                }
+            });
+            found
+        };
+        assert!(has_label("30m"), "expected initial 30m summary tile");
+
+        let mut stats_v2 = Stats::new();
+        stats_v2.insert(
+            today,
+            DayStats {
+                focus_seconds: 3600.0, // 1h 00m
+                ..Default::default()
+            },
+        );
+        store.set_stats(stats_v2);
+        assert!(
+            store.stats_version() > v1,
+            "stats_version should increment when focus_seconds changes"
+        );
+        assert!(
+            has_label("1h 00m"),
+            "expected summary tile to update to 1h 00m after stats_version bump"
+        );
     });
 }
 
