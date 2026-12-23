@@ -179,6 +179,8 @@ impl WrappingActionRow {
         let actions = adw::WrapBox::builder()
             .child_spacing(6)
             .line_spacing(6)
+            .align(1.0)
+            .hexpand(true)
             .valign(gtk::Align::Center)
             .build();
 
