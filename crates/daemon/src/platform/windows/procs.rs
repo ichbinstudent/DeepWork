@@ -8,11 +8,13 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::File;
+use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -20,28 +22,39 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE,
-    LPARAM, SetHandleInformation, UNICODE_STRING, WAIT_OBJECT_0,
+    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, FILETIME, GENERIC_WRITE,
+    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LocalFree, UNICODE_STRING,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-    SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenPrimary, TokenUser,
+    DuplicateTokenEx, GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenPrimary, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::ReadFile;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
+};
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
 use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcessId, GetExitCodeProcess,
-    GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -53,6 +66,7 @@ use deepwork_core::model::{is_protected_process, window_title_matches};
 use deepwork_core::windows::{owned_by_system, sid_string};
 use serde::{Deserialize, Serialize};
 
+use super::pipe;
 use crate::platform::{ProcessTable, UserActivity, WindowClose, WindowGuard};
 use crate::procs::Proc;
 
@@ -76,6 +90,12 @@ const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const ACTIVITY_CACHE_TTL: Duration = Duration::from_secs(15);
 /// `DESKTOP_READOBJECTS` access mask for `OpenInputDesktop`.
 const DESKTOP_READOBJECTS: u32 = 0x0001;
+
+/// Total wall-clock budget for reading a session helper's stdout and waiting
+/// for the helper process to exit before cancelling I/O and terminating it.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Monotonic counter for unique per-spawn helper named pipe names.
+static NEXT_HELPER_PIPE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// A program younger than this (in 100 ns, as in FILETIME) has nothing to
 /// save yet and is closed right away.
@@ -264,11 +284,20 @@ fn describe(process: &OwnedHandle, pid: u32, name: String, start: u64) -> Proc {
 
 /// The SID of the user a process runs as.
 fn user(process: &OwnedHandle) -> Option<String> {
+    // SAFETY: `process` is a valid process handle.
+    unsafe { user_of_handle(process.as_raw_handle() as HANDLE) }
+}
+
+/// The SID of the user behind a raw process handle (including pseudo-handles).
+///
+/// # Safety
+/// `process` must be a valid process handle.
+unsafe fn user_of_handle(process: HANDLE) -> Option<String> {
     // SAFETY: valid handles and out pointers; the buffer is aligned and big
     // enough for TOKEN_USER and any SID.
     unsafe {
         let mut token: HANDLE = null_mut();
-        if OpenProcessToken(process.as_raw_handle() as HANDLE, TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return None;
         }
         let token = OwnedHandle::from_raw_handle(token as RawHandle);
@@ -449,15 +478,120 @@ enum SpawnSessionHelperError {
     Spawn(std::io::Error),
 }
 
+/// Security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`,
+/// freed with `LocalFree` when dropped.
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl SecurityDescriptor {
+    fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = encode_wide(sddl);
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: valid NUL-terminated UTF-16 string and out pointer.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sd))
+    }
+}
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// Build a restrictive SDDL for helper stdout pipes: SYSTEM and Builtin
+/// Administrators get full access, plus the current process user when not
+/// running as SYSTEM (e.g. during unprivileged unit tests).
+fn helper_pipe_sddl() -> String {
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle.
+    match unsafe { user_of_handle(GetCurrentProcess()) } {
+        Some(sid) if sid != "S-1-5-18" => {
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})")
+        }
+        _ => "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string(),
+    }
+}
+
+/// Create a single-instance inbound named pipe with an overlapped,
+/// non-inheritable read handle and a connected, synchronous, inheritable write
+/// handle suitable for `STARTUPINFOW::hStdOutput`.
+fn create_overlapped_stdout_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    // SAFETY: no preconditions.
+    let pid = unsafe { GetCurrentProcessId() };
+    let seq = NEXT_HELPER_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+    let name = encode_wide(&format!(r"\\.\pipe\deepwork-helper-{pid}-{seq}"));
+    let sd = SecurityDescriptor::from_sddl(&helper_pipe_sddl())?;
+
+    let server_sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: valid NUL-terminated pipe name and security attributes.
+    let read_raw = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            64 * 1024,
+            0,
+            &server_sa,
+        )
+    };
+    if read_raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `read_raw` is a fresh valid handle we own.
+    let read_pipe = unsafe { OwnedHandle::from_raw_handle(read_raw as RawHandle) };
+
+    let client_sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: valid NUL-terminated pipe name and security attributes.
+    // Open synchronously (without `FILE_FLAG_OVERLAPPED`) because the child
+    // writes to stdout using standard blocking I/O.
+    let write_raw = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &client_sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if write_raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `write_raw` is a fresh valid handle we own.
+    let write_pipe = unsafe { OwnedHandle::from_raw_handle(write_raw as RawHandle) };
+    Ok((read_pipe, write_pipe))
+}
+
 /// Spawn the current executable inside `session` on `winsta0\default` with
 /// `CREATE_NO_WINDOW`.
 ///
 /// Uses `token` when provided (e.g. an elevated process token), otherwise
 /// queries the session's primary user token via `WTSQueryUserToken`. When
-/// `capture_stdout` is `true`, creates an inheritable stdout pipe, clears
-/// `HANDLE_FLAG_INHERIT` on the parent read end, and closes the parent write
-/// end immediately after `CreateProcessAsUserW` returns so `ReadFile` reaches
-/// EOF when the child exits.
+/// `capture_stdout` is `true`, creates a single-instance overlapped inbound
+/// named pipe with an inheritable write handle for `hStdOutput`, and closes the
+/// parent write end immediately after `CreateProcessAsUserW` returns so
+/// overlapped `ReadFile` reaches `ERROR_BROKEN_PIPE` EOF when the child exits.
 fn spawn_session_helper(
     session: u32,
     args: &[&str],
@@ -488,19 +622,8 @@ fn spawn_session_helper(
         };
 
         let (read_pipe, write_pipe) = if capture_stdout {
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: null_mut(),
-                bInheritHandle: 1,
-            };
-            let mut read_pipe: HANDLE = null_mut();
-            let mut write_pipe: HANDLE = null_mut();
-            if CreatePipe(&mut read_pipe, &mut write_pipe, &sa, 0) == 0 {
-                return Err(SpawnSessionHelperError::Pipe);
-            }
-            let read_pipe = OwnedHandle::from_raw_handle(read_pipe as RawHandle);
-            let write_pipe = OwnedHandle::from_raw_handle(write_pipe as RawHandle);
-            SetHandleInformation(read_pipe.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, 0);
+            let (read_pipe, write_pipe) =
+                create_overlapped_stdout_pipe().map_err(|_| SpawnSessionHelperError::Pipe)?;
             (Some(read_pipe), Some(write_pipe))
         } else {
             (None, None)
@@ -546,31 +669,105 @@ fn spawn_session_helper(
     }
 }
 
-/// Read up to `max_bytes` from a session helper's stdout pipe and wait briefly
-/// for the helper process to exit.
-fn read_helper_stdout(read_pipe: &OwnedHandle, helper: &OwnedHandle, max_bytes: usize) -> Vec<u8> {
+/// Read up to `max_bytes` from a session helper's overlapped stdout pipe and
+/// wait for the helper process to exit within [`HELPER_TIMEOUT`], terminating
+/// the helper if the deadline expires.
+fn read_helper_stdout(read_pipe: OwnedHandle, helper: &OwnedHandle, max_bytes: usize) -> Vec<u8> {
+    read_helper_stdout_with_timeout(read_pipe, helper, max_bytes, HELPER_TIMEOUT)
+}
+
+/// Inner implementation of [`read_helper_stdout`] with an explicit wall-clock
+/// `timeout` shared across overlapped stdout reads and helper process exit.
+fn read_helper_stdout_with_timeout(
+    read_pipe: OwnedHandle,
+    helper: &OwnedHandle,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Vec<u8> {
+    let deadline = Instant::now() + timeout;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
-    // SAFETY: valid pipe and process handles; `chunk` is writable for its full length.
-    unsafe {
-        loop {
-            let mut n = 0u32;
-            let ok = ReadFile(
-                read_pipe.as_raw_handle() as HANDLE,
-                chunk.as_mut_ptr(),
-                chunk.len() as u32,
-                &mut n,
-                null_mut(),
-            );
-            if ok == 0 || n == 0 {
+    let mut timed_out = false;
+    let h = read_pipe.as_raw_handle() as HANDLE;
+
+    while raw.len() < max_bytes {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            timed_out = true;
+            break;
+        };
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let Ok(event) = pipe::create_event() else {
+            break;
+        };
+        let to_read = (max_bytes - raw.len()).min(chunk.len()) as u32;
+        // SAFETY: `OVERLAPPED` is a plain C struct where all-zeros is valid.
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = event.as_raw_handle() as HANDLE;
+
+        // SAFETY: `h` is a valid overlapped pipe handle, `chunk` is writable
+        // for `to_read` bytes, and `ov` stays on the stack until the read
+        // completes synchronously or is waited/cancelled and drained by
+        // `pipe::wait_overlapped`.
+        let ok = unsafe { ReadFile(h, chunk.as_mut_ptr(), to_read, null_mut(), &mut ov) };
+        if ok != 0 {
+            let mut transferred = 0u32;
+            // SAFETY: `h` and `ov` are valid and the read completed synchronously.
+            if unsafe { GetOverlappedResult(h, &ov, &mut transferred, 1) } == 0 {
                 break;
             }
-            raw.extend_from_slice(&chunk[..n as usize]);
-            if raw.len() >= max_bytes {
+            if transferred == 0 {
                 break;
+            }
+            raw.extend_from_slice(&chunk[..transferred as usize]);
+        } else {
+            // SAFETY: no preconditions.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BROKEN_PIPE {
+                break;
+            }
+            if err != ERROR_IO_PENDING {
+                break;
+            }
+            // SAFETY: `ReadFile` returned `ERROR_IO_PENDING` for `ov`.
+            match unsafe { pipe::wait_overlapped(h, &event, &mut ov, remaining) } {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => break,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    timed_out = true;
+                    break;
+                }
+                Err(_) => break,
             }
         }
-        WaitForSingleObject(helper.as_raw_handle() as HANDLE, 5_000);
+    }
+
+    // Close the read end before waiting for or terminating the helper so a
+    // helper blocked writing beyond `max_bytes` receives `ERROR_BROKEN_PIPE`.
+    drop(read_pipe);
+
+    let helper_h = helper.as_raw_handle() as HANDLE;
+    let exited = if timed_out {
+        false
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_ms = if remaining.is_zero() {
+            0
+        } else {
+            pipe::timeout_millis(remaining)
+        };
+        // SAFETY: `helper_h` is a valid process handle.
+        unsafe { WaitForSingleObject(helper_h, wait_ms) == WAIT_OBJECT_0 }
+    };
+    if !exited {
+        // SAFETY: `helper_h` is a valid process handle with terminate rights.
+        unsafe {
+            TerminateProcess(helper_h, 1);
+            WaitForSingleObject(helper_h, 1_000);
+        }
     }
     raw
 }
@@ -1008,25 +1205,38 @@ fn hosted_child_pid(window: HWND, host_pid: u32) -> Option<u32> {
     search.found
 }
 
+/// Signals `done_tx` with `session` when dropped so in-flight session tracking
+/// always clears even on early return, thread spawn failure, or panic.
+struct SessionDoneGuard {
+    session: u32,
+    done_tx: mpsc::Sender<u32>,
+}
+
+impl Drop for SessionDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.done_tx.send(self.session);
+    }
+}
+
 fn spawn_query_session_activity_in(
     session: u32,
     tx: mpsc::Sender<(u32, SessionActivityReport)>,
     done_tx: mpsc::Sender<u32>,
 ) {
+    let done = SessionDoneGuard { session, done_tx };
     let Ok(SpawnedSessionHelper {
         process: helper,
         stdout: Some(read_pipe),
     }) = spawn_session_helper(session, &[QUERY_SESSION_ACTIVITY], None, true)
     else {
-        let _ = done_tx.send(session);
         return;
     };
-    std::thread::spawn(move || {
-        let raw = read_helper_stdout(&read_pipe, &helper, 1 << 16);
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _done = done;
+        let raw = read_helper_stdout(read_pipe, &helper, 1 << 16);
         if let Ok(report) = serde_json::from_slice::<SessionActivityReport>(&raw) {
             let _ = tx.send((session, report));
         }
-        let _ = done_tx.send(session);
     });
 }
 
@@ -1143,16 +1353,17 @@ fn spawn_close_window_titles_in(
     tx: mpsc::Sender<Vec<WindowClose>>,
     done_tx: mpsc::Sender<u32>,
 ) {
+    let done = SessionDoneGuard { session, done_tx };
     let Ok(SpawnedSessionHelper {
         process: helper,
         stdout: Some(read_pipe),
     }) = spawn_session_helper(session, &[CLOSE_WINDOW_TITLES, encoded_rules], None, true)
     else {
-        let _ = done_tx.send(session);
         return;
     };
-    std::thread::spawn(move || {
-        let raw = read_helper_stdout(&read_pipe, &helper, 1 << 20);
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _done = done;
+        let raw = read_helper_stdout(read_pipe, &helper, 1 << 20);
         if let Ok(rows) = serde_json::from_slice::<Vec<(String, String, String)>>(&raw) {
             let closes: Vec<WindowClose> = rows
                 .into_iter()
@@ -1162,7 +1373,6 @@ fn spawn_close_window_titles_in(
                 let _ = tx.send(closes);
             }
         }
-        let _ = done_tx.send(session);
     });
 }
 
