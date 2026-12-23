@@ -1,4 +1,5 @@
 pub mod chart;
+pub mod hooks;
 pub mod ring;
 pub mod schedule;
 

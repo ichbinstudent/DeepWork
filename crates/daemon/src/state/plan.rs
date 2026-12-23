@@ -29,8 +29,15 @@ enum Transition {
         id: String,
         name: String,
     },
-    BreakStarted(String, Option<f64>),
-    BreakEnded(String),
+    BreakStarted {
+        id: String,
+        name: String,
+        resume: Option<f64>,
+    },
+    BreakEnded {
+        id: String,
+        name: String,
+    },
 }
 
 struct PlanSnapshot {
@@ -169,10 +176,11 @@ impl Daemon {
                 if on_break {
                     snap.on_break_now.insert(b.id.clone());
                     if !was_active || !was_on_break {
-                        snap.transitions.push(Transition::BreakStarted(
-                            b.config.name.clone(),
-                            break_resume_time(b, now, window),
-                        ));
+                        snap.transitions.push(Transition::BreakStarted {
+                            id: b.id.clone(),
+                            name: b.config.name.clone(),
+                            resume: break_resume_time(b, now, window),
+                        });
                     }
                 } else {
                     snap.enforcing_now.insert(b.id.clone());
@@ -199,8 +207,10 @@ impl Daemon {
                             });
                         }
                     } else if was_on_break {
-                        snap.transitions
-                            .push(Transition::BreakEnded(b.config.name.clone()));
+                        snap.transitions.push(Transition::BreakEnded {
+                            id: b.id.clone(),
+                            name: b.config.name.clone(),
+                        });
                     }
                 }
             } else if was_active {
@@ -217,16 +227,18 @@ impl Daemon {
         for t in transitions {
             match t {
                 Transition::BlockStarted { id, name, trigger } => {
-                    self.open_session(id, name.clone(), trigger, now);
-                    self.push_event(
+                    self.open_session(id.clone(), name.clone(), trigger, now);
+                    self.push_block_event(
                         now,
                         "block_started",
                         format!("{name} is on"),
                         "Time to focus.".into(),
+                        Some(id),
+                        Some(name),
                     );
                 }
                 Transition::UsageLimitReached { id, name, until } => {
-                    self.open_session(id, name.clone(), SessionTrigger::UsageLimit, now);
+                    self.open_session(id.clone(), name.clone(), SessionTrigger::UsageLimit, now);
                     let body = match until {
                         Some(end) => {
                             let at = format_time(end);
@@ -238,35 +250,48 @@ impl Daemon {
                         }
                         None => "Daily usage limit reached. Blocked until tomorrow.".into(),
                     };
-                    self.push_event(
+                    self.push_block_event(
                         now,
                         "usage_limit_reached",
                         format!("{name} daily limit reached"),
                         body,
+                        Some(id),
+                        Some(name),
                     );
                 }
                 Transition::BlockEnded { id, name } => {
                     self.close_session(&id, now);
-                    self.push_event(
+                    self.push_block_event(
                         now,
                         "block_ended",
                         format!("{name} is off"),
                         "Distractions are unblocked.".into(),
+                        Some(id),
+                        Some(name),
                     );
                 }
-                Transition::BreakStarted(name, resume) => {
+                Transition::BreakStarted { id, name, resume } => {
                     let body = match resume {
                         Some(until) => format!("Blocking resumes at {}.", format_time(until)),
                         None => "Blocking is paused for a break.".into(),
                     };
-                    self.push_event(now, "break_started", format!("{name} is on a break"), body);
+                    self.push_block_event(
+                        now,
+                        "break_started",
+                        format!("{name} is on a break"),
+                        body,
+                        Some(id),
+                        Some(name),
+                    );
                 }
-                Transition::BreakEnded(name) => {
-                    self.push_event(
+                Transition::BreakEnded { id, name } => {
+                    self.push_block_event(
                         now,
                         "break_ended",
                         format!("{name} resumed"),
                         "Break is over. Time to focus.".into(),
+                        Some(id),
+                        Some(name),
                     );
                 }
             }

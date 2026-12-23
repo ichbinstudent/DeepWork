@@ -652,6 +652,10 @@ pub struct Event {
     pub kind: String,
     pub title: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_name: Option<String>,
 }
 
 /// Per-block daily statistics breakdown stored inside [`DayStats::blocks`].
@@ -869,6 +873,36 @@ mod tests {
         assert_eq!(json, r#"{"cmd":"dismiss_state_recovery"}"#);
         let parsed: Request = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed, Request::DismissStateRecovery));
+    }
+
+    #[test]
+    fn event_block_fields_are_optional_and_backward_compatible() {
+        let legacy =
+            r#"{"seq":7,"ts":1700000000.0,"kind":"frozen","title":"Frozen","body":"Locked"}"#;
+        let parsed_legacy: Event = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.seq, 7);
+        assert_eq!(parsed_legacy.kind, "frozen");
+        assert_eq!(parsed_legacy.block_id, None);
+        assert_eq!(parsed_legacy.block_name, None);
+
+        let serialized_none = serde_json::to_string(&parsed_legacy).unwrap();
+        assert!(!serialized_none.contains("block_id"));
+        assert!(!serialized_none.contains("block_name"));
+
+        let with_block = Event {
+            seq: 8,
+            ts: 1700000001.0,
+            kind: "block_started".into(),
+            title: "Focus is on".into(),
+            body: "Time to focus.".into(),
+            block_id: Some("b-123".into()),
+            block_name: Some("Focus".into()),
+        };
+        let json = serde_json::to_string(&with_block).unwrap();
+        assert!(json.contains("\"block_id\":\"b-123\""));
+        assert!(json.contains("\"block_name\":\"Focus\""));
+        let round_trip: Event = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, with_block);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use super::general::BlockPageWidgets;
 use super::lock::confirm_hardcore;
 use super::{Editor, group, needs_hardcore_confirm, open_duplicate_with_return};
 use crate::dialogs;
+use crate::prefs::{self, HookSet};
 use crate::util::{AsyncFocusGuard, FormError, icon_button};
 use crate::window::{ConfirmDiscardFn, DiscardAction};
 
@@ -81,6 +82,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                     move |c| c.delete_block(&id_rpc),
                     move |res| match res {
                         Ok(()) => {
+                            prefs::remove_block_hooks(&id_cd);
                             ed3.ctx.blocks_nav.pop();
                             ed3.ctx.toast("Block deleted");
                         }
@@ -90,6 +92,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                         }) => {
                             del_btn.set_sensitive(true);
                             let id_op = id_cd.clone();
+                            let id_cleanup = id_cd.clone();
                             let ctx_done = ed3.ctx.clone();
                             dialogs::confirm_action_with_cooldown(
                                 &ed3.ctx,
@@ -112,6 +115,7 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                                 },
                                 Arc::new(move |c| c.delete_block(&id_op)),
                                 move || {
+                                    prefs::remove_block_hooks(&id_cleanup);
                                     ctx_done.blocks_nav.pop();
                                     ctx_done.toast("Block deleted");
                                 },
@@ -288,6 +292,7 @@ struct SaveRequest {
     btn: gtk::Button,
     cfg: BlockConfig,
     original: BlockConfig,
+    hooks: HookSet,
     password: Option<String>,
     id_opt: Option<String>,
     focus_guard: AsyncFocusGuard,
@@ -373,6 +378,8 @@ fn present_save_cooldown_dialog(req: SaveRequest) {
         )
     };
     let id_op = id.clone();
+    let id_hooks = id.clone();
+    let hooks_to_save = req.hooks;
     let cfg_op = req.cfg;
     let pw_op = req.password;
     let ctx_done = req.ed.ctx.clone();
@@ -392,6 +399,7 @@ fn present_save_cooldown_dialog(req: SaveRequest) {
         },
         Arc::new(move |c| c.update_block(&id_op, cfg_op.clone(), pw_op.clone())),
         move || {
+            prefs::save_block_hooks(&id_hooks, hooks_to_save.clone());
             ctx_done.blocks_nav.pop();
             ctx_done.toast("Saved");
         },
@@ -403,6 +411,9 @@ fn handle_save_result(req: SaveRequest, res: Result<Option<String>, ClientError>
     match res {
         Ok(created_id) => {
             let is_edit = req.id_opt.is_some();
+            if let Some(target_id) = req.id_opt.as_deref().or(created_id.as_deref()) {
+                prefs::save_block_hooks(target_id, req.hooks);
+            }
             if let Some(new_id) = created_id {
                 req.ed.ctx.set_editor_return_block_id(Some(new_id));
             }
@@ -520,6 +531,7 @@ fn wire_save_button(
             btn: btn.clone(),
             cfg,
             original,
+            hooks: ed.hooks.borrow().clone(),
             password: Some(ed.password.text().to_string()).filter(|p| !p.is_empty()),
             id_opt: ed.id.clone(),
             focus_guard: AsyncFocusGuard::capture(btn),

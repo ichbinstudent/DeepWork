@@ -246,12 +246,26 @@ impl Store {
                     Box::new(fetch_slim_status(&client, &known_config_version)),
                 )];
                 if tick % 2 == 0
-                    && let Ok(events) = client.events(since.unwrap_or(0))
+                    && let Ok(events) = client.events(0)
                 {
-                    let seen = since.is_some();
-                    since = events.last().map(|e| e.seq).or(since).or(Some(0));
-                    if seen && !events.is_empty() {
-                        out.push(Polled::Events(events));
+                    let latest_seq = events.last().map(|e| e.seq).unwrap_or(0);
+                    match since {
+                        None => {
+                            // First successful poll only records the tail so historical events
+                            // in the daemon's buffer do not trigger stale notifications or hooks.
+                            since = Some(latest_seq);
+                        }
+                        Some(prev) => {
+                            let effective_since = if latest_seq < prev { 0 } else { prev };
+                            let fresh: Vec<Event> = events
+                                .into_iter()
+                                .filter(|e| e.seq > effective_since)
+                                .collect();
+                            since = fresh.last().map(|e| e.seq).or(Some(effective_since));
+                            if !fresh.is_empty() {
+                                out.push(Polled::Events(fresh));
+                            }
+                        }
                     }
                 }
                 if tick % 30 == 0

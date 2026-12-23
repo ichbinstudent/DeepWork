@@ -2213,3 +2213,259 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
         "expected upcoming session in status line: {line}"
     );
 }
+
+#[test]
+fn status_and_events_argument_parsing() {
+    assert_eq!(
+        parse_status_args(&[]),
+        Ok(StatusArgs {
+            json: false,
+            dismiss_recovery: false,
+        })
+    );
+    assert_eq!(
+        parse_status_args(&["--json"]),
+        Ok(StatusArgs {
+            json: true,
+            dismiss_recovery: false,
+        })
+    );
+    assert_eq!(
+        parse_status_args(&["--dismiss-recovery", "--json"]),
+        Ok(StatusArgs {
+            json: true,
+            dismiss_recovery: true,
+        })
+    );
+    assert!(parse_status_args(&["--bogus"]).is_err());
+
+    assert_eq!(
+        parse_events_args(&[]),
+        Ok(EventsArgs {
+            json: false,
+            since: None,
+            follow: false,
+        })
+    );
+    assert_eq!(
+        parse_events_args(&["--json", "--since", "42", "--follow"]),
+        Ok(EventsArgs {
+            json: true,
+            since: Some(42),
+            follow: true,
+        })
+    );
+    assert_eq!(
+        parse_events_args(&["--since=0", "-f"]),
+        Ok(EventsArgs {
+            json: false,
+            since: Some(0),
+            follow: true,
+        })
+    );
+    assert!(parse_events_args(&["--since"]).is_err());
+    assert!(parse_events_args(&["--since", "not-a-number"]).is_err());
+    assert!(parse_events_args(&["--since=abc"]).is_err());
+    assert!(parse_events_args(&["--unknown"]).is_err());
+    assert!(USAGE.contains("status [--json] [--dismiss-recovery]"));
+    assert!(USAGE.contains("events [--json] [--since <seq>] [--follow]"));
+}
+
+#[test]
+fn status_json_and_events_formatting() {
+    use deepwork_core::protocol::Event;
+
+    let status = Status {
+        version: "0.4.0".into(),
+        now: 1_800_000_000.0,
+        blocks: vec![sample_block("b1", "Deep Work")],
+        ..Default::default()
+    };
+    let mut buf = Vec::new();
+    write_status_json(&status, &mut buf).unwrap();
+    let parsed: Status = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(parsed.version, "0.4.0");
+    assert_eq!(parsed.blocks.len(), 1);
+    assert_eq!(parsed.blocks[0].id, "b1");
+    assert_eq!(parsed.blocks[0].config.name, "Deep Work");
+
+    let ev = Event {
+        seq: 12,
+        ts: 1_800_000_123.0,
+        kind: "block_started".into(),
+        title: "Deep Work is on".into(),
+        body: "Time to focus.".into(),
+        block_id: Some("b1".into()),
+        block_name: Some("Deep Work".into()),
+    };
+    let mut json_buf = Vec::new();
+    write_event(&ev, true, &mut json_buf).unwrap();
+    let json_str = String::from_utf8(json_buf).unwrap();
+    assert_eq!(json_str.lines().count(), 1);
+    let parsed_ev: Event = serde_json::from_str(json_str.trim()).unwrap();
+    assert_eq!(parsed_ev, ev);
+
+    let mut text_buf = Vec::new();
+    write_event(&ev, false, &mut text_buf).unwrap();
+    let text_str = String::from_utf8(text_buf).unwrap();
+    assert!(text_str.contains("#12"));
+    assert!(text_str.contains("block_started"));
+    assert!(text_str.contains("Deep Work (b1)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{Event, Request, Response};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-events-follow-test-{}-{:?}.sock",
+        std::process::id(),
+        thread::current().id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+
+    let shared_events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(vec![Event {
+        seq: 10,
+        ts: 1_800_000_000.0,
+        kind: "block_started".into(),
+        title: "Old is on".into(),
+        body: "Historical".into(),
+        block_id: Some("old".into()),
+        block_name: Some("Old".into()),
+    }]));
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_client = Arc::new(AtomicBool::new(false));
+
+    let sock_server = sock_path.clone();
+    let events_server = Arc::clone(&shared_events);
+    let phase_server = Arc::clone(&phase);
+    let stop_server_bg = Arc::clone(&stop_server);
+    let stop_client_bg = Arc::clone(&stop_client);
+
+    let server = thread::spawn(move || {
+        let mut listener = Some(UnixListener::bind(&sock_server).unwrap());
+        listener.as_ref().unwrap().set_nonblocking(true).unwrap();
+        let mut polls = 0usize;
+
+        while !stop_server_bg.load(Ordering::Relaxed) {
+            if let Some(ref l) = listener {
+                match l.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            let req: Request = serde_json::from_str(&line).unwrap();
+                            let resp = match req {
+                                Request::Events { since } => {
+                                    let list: Vec<Event> = events_server
+                                        .lock()
+                                        .unwrap()
+                                        .iter()
+                                        .filter(|e| e.seq > since)
+                                        .cloned()
+                                        .collect();
+                                    Response::ok(list)
+                                }
+                                _ => Response::err("unexpected"),
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                        }
+                        polls += 1;
+                        match polls {
+                            1 => {
+                                // After initial baseline poll, push a live event seq 11.
+                                events_server.lock().unwrap().push(Event {
+                                    seq: 11,
+                                    ts: 1_800_000_010.0,
+                                    kind: "block_started".into(),
+                                    title: "Live is on".into(),
+                                    body: "Time to focus.".into(),
+                                    block_id: Some("b-live".into()),
+                                    block_name: Some("Live".into()),
+                                });
+                            }
+                            2 => {
+                                // Simulate daemon shutdown & restart with seq reset to 1.
+                                drop(listener.take());
+                                let _ = std::fs::remove_file(&sock_server);
+                                phase_server.store(1, Ordering::SeqCst);
+                                thread::sleep(Duration::from_millis(40));
+                                *events_server.lock().unwrap() = vec![Event {
+                                    seq: 1,
+                                    ts: 1_800_000_050.0,
+                                    kind: "block_ended".into(),
+                                    title: "Restarted is off".into(),
+                                    body: "Distractions are unblocked.".into(),
+                                    block_id: Some("b-restart".into()),
+                                    block_name: Some("Restarted".into()),
+                                }];
+                                let rebound = UnixListener::bind(&sock_server).unwrap();
+                                rebound.set_nonblocking(true).unwrap();
+                                listener = Some(rebound);
+                            }
+                            3 => {
+                                stop_client_bg.store(true, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let mut output = Vec::new();
+    let res = run_events(
+        &client,
+        EventsArgs {
+            json: true,
+            since: None,
+            follow: true,
+        },
+        &mut output,
+        Duration::from_millis(10),
+        Some(&stop_client),
+    );
+    assert_eq!(res, Ok(()));
+
+    stop_server.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let _ = std::fs::remove_file(&sock_path);
+
+    let text = String::from_utf8(output).unwrap();
+    let streamed: Vec<Event> = text
+        .lines()
+        .map(|l| serde_json::from_str::<Event>(l).unwrap())
+        .collect();
+    assert_eq!(
+        streamed.len(),
+        2,
+        "expected 2 live events, got: {streamed:?}"
+    );
+    assert_eq!(streamed[0].seq, 11);
+    assert_eq!(streamed[0].block_id.as_deref(), Some("b-live"));
+    assert_eq!(streamed[1].seq, 1);
+    assert_eq!(streamed[1].kind, "block_ended");
+    assert_eq!(streamed[1].block_id.as_deref(), Some("b-restart"));
+}

@@ -5,7 +5,8 @@ use std::io::{self, Write};
 use deepwork_core::import::{CompetitorSummary, competitor_summary_clauses, import_report_clauses};
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{
-    BlockStatus, ImportReport, StateRecoveryOutcome, StateRecoveryStatus, Status, UnlockScope,
+    BlockStatus, Event, ImportReport, StateRecoveryOutcome, StateRecoveryStatus, Status,
+    UnlockScope,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -426,4 +427,38 @@ pub(crate) fn write_status(s: &Status, t: f64, out: &mut impl Write) -> io::Resu
         writeln!(out, "{}", format_status_line(b, t))?;
     }
     Ok(())
+}
+
+pub(crate) fn write_status_json(s: &Status, out: &mut impl Write) -> io::Result<()> {
+    let json = serde_json::to_string_pretty(s).map_err(io::Error::other)?;
+    writeln!(out, "{json}")
+}
+
+pub(crate) fn write_event(ev: &Event, json: bool, out: &mut impl Write) -> io::Result<()> {
+    if json {
+        let line = serde_json::to_string(ev).map_err(io::Error::other)?;
+        writeln!(out, "{line}")?;
+    } else {
+        let block_suffix = match (&ev.block_name, &ev.block_id) {
+            (Some(name), Some(id)) => format!(" [{name} ({id})]"),
+            (Some(name), None) => format!(" [{name}]"),
+            (None, Some(id)) => format!(" [{id}]"),
+            (None, None) => String::new(),
+        };
+        let ts = format_time(ev.ts);
+        if ev.body.is_empty() {
+            writeln!(
+                out,
+                "#{} {ts} {}{block_suffix}: {}",
+                ev.seq, ev.kind, ev.title
+            )?;
+        } else {
+            writeln!(
+                out,
+                "#{} {ts} {}{block_suffix}: {} — {}",
+                ev.seq, ev.kind, ev.title, ev.body
+            )?;
+        }
+    }
+    out.flush()
 }

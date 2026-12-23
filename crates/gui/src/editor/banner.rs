@@ -60,6 +60,7 @@ pub(super) fn build_locked_banner(
             let reopen: Rc<dyn Fn()> = Rc::new(move || {
                 let preserved = PreservedDraft {
                     config: ed2.draft.borrow().config.clone(),
+                    hooks: ed2.hooks.borrow().clone(),
                     add_site: ed2.add_site.text().to_string(),
                     add_exception: ed2.add_exception.text().to_string(),
                     add_app: ed2.add_app.text().to_string(),

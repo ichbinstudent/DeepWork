@@ -10,6 +10,7 @@ mod backup;
 mod block_actions;
 mod dialogs;
 mod editor;
+mod hooks;
 mod pages;
 mod platform;
 mod prefs;
@@ -195,6 +196,8 @@ struct App {
     ui: RefCell<Option<Rc<Ctx>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
     keep_running: Rc<Cell<bool>>,
+    /// Unprivileged background runner for user-configured lifecycle hooks.
+    hook_runner: hooks::HookRunner,
 }
 
 impl App {
@@ -237,6 +240,7 @@ impl App {
     }
 
     fn notify(&self, events: Vec<deepwork_core::protocol::Event>) {
+        self.hook_runner.dispatch_events(&events);
         for ev in events {
             if let Some(urgency) = event_urgency(&ev.kind) {
                 let id = notification_id(&ev);
@@ -452,6 +456,7 @@ fn main() -> glib::ExitCode {
         store: Rc::new(Store::new()),
         ui: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
+        hook_runner: hooks::HookRunner::new(),
     });
     let skip_first_window = Rc::new(Cell::new(background));
 

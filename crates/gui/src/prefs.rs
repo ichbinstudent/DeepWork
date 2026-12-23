@@ -1,5 +1,6 @@
 //! Persistent GUI preferences stored in `settings.json`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gtk::glib;
@@ -9,12 +10,102 @@ pub const DEFAULT_DURATION_MINUTES: u32 = 60;
 pub const MIN_DURATION_MINUTES: u32 = 1;
 pub const MAX_DURATION_MINUTES: u32 = 24 * 30 * 60 + 59;
 
+pub const DEFAULT_HOOK_TIMEOUT_SECS: u32 = 30;
+pub const MIN_HOOK_TIMEOUT_SECS: u32 = 1;
+pub const MAX_HOOK_TIMEOUT_SECS: u32 = 300;
+
+/// User-configured shell commands for focus session and break transitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookSet {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub block_started: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub block_ended: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub break_started: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub break_ended: String,
+}
+
+impl HookSet {
+    pub fn normalized(&self) -> Self {
+        Self {
+            block_started: self.block_started.trim().to_string(),
+            block_ended: self.block_ended.trim().to_string(),
+            break_started: self.break_started.trim().to_string(),
+            break_ended: self.break_ended.trim().to_string(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.block_started.trim().is_empty()
+            && self.block_ended.trim().is_empty()
+            && self.break_started.trim().is_empty()
+            && self.break_ended.trim().is_empty()
+    }
+
+    pub fn command_for(&self, kind: &str) -> Option<&str> {
+        let raw = match kind {
+            "block_started" => &self.block_started,
+            "block_ended" => &self.block_ended,
+            "break_started" => &self.break_started,
+            "break_ended" => &self.break_ended,
+            _ => return None,
+        };
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn set_for(&mut self, kind: &str, command: String) {
+        match kind {
+            "block_started" => self.block_started = command,
+            "block_ended" => self.block_ended = command,
+            "break_started" => self.break_started = command,
+            "break_ended" => self.break_ended = command,
+            _ => {}
+        }
+    }
+}
+
+/// Unprivileged per-user automation hook configuration stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksPrefs {
+    pub timeout_secs: u32,
+    pub global: HookSet,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blocks: BTreeMap<String, HookSet>,
+}
+
+impl Default for HooksPrefs {
+    fn default() -> Self {
+        Self {
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            global: HookSet::default(),
+            blocks: BTreeMap::new(),
+        }
+    }
+}
+
+impl HooksPrefs {
+    pub fn effective_timeout_secs(&self) -> u32 {
+        clamp_hook_timeout(self.timeout_secs)
+    }
+}
+
+pub fn clamp_hook_timeout(secs: u32) -> u32 {
+    secs.clamp(MIN_HOOK_TIMEOUT_SECS, MAX_HOOK_TIMEOUT_SECS)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
     pub show_timer: bool,
     pub last_block_id: Option<String>,
     pub last_duration_minutes: Option<u32>,
+    #[serde(default)]
+    pub hooks: HooksPrefs,
 }
 
 impl Default for GuiPrefs {
@@ -23,6 +114,7 @@ impl Default for GuiPrefs {
             show_timer: true,
             last_block_id: None,
             last_duration_minutes: None,
+            hooks: HooksPrefs::default(),
         }
     }
 }
@@ -101,6 +193,45 @@ pub fn save_last_start(block_id: &str, duration_minutes: u32) {
     update(|p| {
         p.last_block_id = Some(block_id.to_string());
         p.last_duration_minutes = Some(clamped);
+    });
+}
+
+pub fn load_hooks() -> HooksPrefs {
+    load().hooks
+}
+
+pub fn save_global_hooks(global: HookSet, timeout_secs: u32) {
+    let normalized = global.normalized();
+    let timeout = clamp_hook_timeout(timeout_secs);
+    update(|p| {
+        p.hooks.global = normalized;
+        p.hooks.timeout_secs = timeout;
+    });
+}
+
+pub fn load_block_hooks(block_id: &str) -> HookSet {
+    load()
+        .hooks
+        .blocks
+        .get(block_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn save_block_hooks(block_id: &str, hooks: HookSet) {
+    let normalized = hooks.normalized();
+    update(|p| {
+        if normalized.is_empty() {
+            p.hooks.blocks.remove(block_id);
+        } else {
+            p.hooks.blocks.insert(block_id.to_string(), normalized);
+        }
+    });
+}
+
+pub fn remove_block_hooks(block_id: &str) {
+    update(|p| {
+        p.hooks.blocks.remove(block_id);
     });
 }
 
@@ -196,6 +327,7 @@ mod tests {
             show_timer: true,
             last_block_id: Some("deep-work".into()),
             last_duration_minutes: Some(45),
+            hooks: HooksPrefs::default(),
         };
         assert_eq!(prefs.last_start(), (Some("deep-work".into()), 45));
 
@@ -203,10 +335,59 @@ mod tests {
             show_timer: true,
             last_block_id: Some("deep-work".into()),
             last_duration_minutes: Some(0),
+            hooks: HooksPrefs::default(),
         };
         assert_eq!(
             out_of_range.last_start(),
             (Some("deep-work".into()), MIN_DURATION_MINUTES)
         );
+    }
+
+    #[test]
+    fn hooks_round_trip_in_settings_json_and_preserve_existing_prefs() {
+        let path = temp_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"show_timer":false}"#).unwrap();
+
+        update_at(&path, |p| {
+            p.hooks.timeout_secs = clamp_hook_timeout(15);
+            p.hooks.global = HookSet {
+                block_started: "  notify-send start  ".into(),
+                block_ended: "notify-send end".into(),
+                break_started: String::new(),
+                break_ended: String::new(),
+            }
+            .normalized();
+            p.hooks.blocks.insert(
+                "b-1".into(),
+                HookSet {
+                    block_started: "echo block-start".into(),
+                    ..HookSet::default()
+                },
+            );
+        });
+
+        let loaded = load_from(&path);
+        assert!(!loaded.show_timer);
+        assert_eq!(loaded.hooks.effective_timeout_secs(), 15);
+        assert_eq!(
+            loaded.hooks.global.command_for("block_started"),
+            Some("notify-send start")
+        );
+        assert_eq!(
+            loaded.hooks.global.command_for("block_ended"),
+            Some("notify-send end")
+        );
+        assert_eq!(loaded.hooks.global.command_for("break_started"), None);
+        assert_eq!(
+            loaded
+                .hooks
+                .blocks
+                .get("b-1")
+                .and_then(|h| h.command_for("block_started")),
+            Some("echo block-start")
+        );
+
+        cleanup(&path);
     }
 }

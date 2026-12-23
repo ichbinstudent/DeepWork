@@ -765,6 +765,78 @@ pub(crate) fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Result<&'a Block
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatusArgs {
+    pub(crate) json: bool,
+    pub(crate) dismiss_recovery: bool,
+}
+
+pub(crate) fn parse_status_args(rest: &[&str]) -> Result<StatusArgs, String> {
+    let mut json = false;
+    let mut dismiss_recovery = false;
+    for &arg in rest {
+        match arg {
+            "--json" => json = true,
+            "--dismiss-recovery" => dismiss_recovery = true,
+            other => {
+                return Err(format!(
+                    "unknown status option “{other}” (usage: deepworkctl status [--json] [--dismiss-recovery])"
+                ));
+            }
+        }
+    }
+    Ok(StatusArgs {
+        json,
+        dismiss_recovery,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventsArgs {
+    pub(crate) json: bool,
+    pub(crate) since: Option<u64>,
+    pub(crate) follow: bool,
+}
+
+pub(crate) fn parse_events_args(rest: &[&str]) -> Result<EventsArgs, String> {
+    let mut json = false;
+    let mut since: Option<u64> = None;
+    let mut follow = false;
+    let mut iter = rest.iter().copied();
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" => json = true,
+            "--follow" | "-f" => follow = true,
+            "--since" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--since requires a sequence number".to_string())?;
+                let seq = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --since sequence “{raw}”"))?;
+                since = Some(seq);
+            }
+            a if a.starts_with("--since=") => {
+                let raw = &a["--since=".len()..];
+                let seq = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --since sequence “{raw}”"))?;
+                since = Some(seq);
+            }
+            other => {
+                return Err(format!(
+                    "unknown events option “{other}” (usage: deepworkctl events [--json] [--since <seq>] [--follow])"
+                ));
+            }
+        }
+    }
+    Ok(EventsArgs {
+        json,
+        since,
+        follow,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UsageOutput {
     Stdout,
     Stderr,

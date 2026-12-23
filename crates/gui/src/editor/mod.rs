@@ -9,6 +9,7 @@ use deepwork_core::protocol::BlockStatus;
 use gtk::{gio, glib};
 
 use crate::apps::{self, AppEntry};
+use crate::prefs::{self, HookSet};
 use crate::util::{FormError, FormStatus, has_focus_within};
 use crate::window::{Ctx, EditorReturnTarget, EditorTarget};
 
@@ -18,6 +19,7 @@ mod breaks;
 mod draft;
 mod filter_lists;
 mod general;
+mod hooks;
 mod lock;
 mod save;
 mod schedule;
@@ -32,6 +34,7 @@ use breaks::build_breaks_group;
 use draft::BlockDraft;
 use filter_lists::{build_lists_group, render_lists};
 use general::{build_block_page_group, build_general_group};
+use hooks::build_hooks_group;
 use lock::build_lock_group;
 pub(crate) use lock::needs_hardcore_confirm;
 use save::{build_actions_group, build_editor_page};
@@ -41,6 +44,8 @@ struct Editor {
     ctx: Rc<Ctx>,
     id: Option<String>,
     draft: RefCell<BlockDraft>,
+    original_hooks: HookSet,
+    hooks: RefCell<HookSet>,
     sites: gtk::ListBox,
     exceptions: gtk::ListBox,
     apps: gtk::ListBox,
@@ -149,10 +154,18 @@ impl Editor {
                 needs_scan,
             )
         };
+        let original_hooks = existing
+            .map(|b| prefs::load_block_hooks(&b.id))
+            .unwrap_or_default();
+        let initial_hooks = preserved
+            .map(|p| p.hooks.clone())
+            .unwrap_or_else(|| original_hooks.clone());
         let ed = Rc::new(Self {
             ctx: ctx.clone(),
             id: existing.map(|b| b.id.clone()),
             draft: RefCell::new(BlockDraft::from_baseline(original, cfg.clone(), locked)),
+            original_hooks,
+            hooks: RefCell::new(initial_hooks),
             sites: boxed_list(),
             exceptions: boxed_list(),
             apps: boxed_list(),
@@ -228,7 +241,7 @@ impl Editor {
             self.add_app.text().as_str(),
             self.add_window_title.text().as_str(),
             self.password.text().as_str(),
-        )
+        ) || self.hooks.borrow().normalized() != self.original_hooks.normalized()
     }
 
     pub(super) fn cancel_import(&self) {
@@ -250,6 +263,7 @@ impl Editor {
 
 struct PreservedDraft {
     config: BlockConfig,
+    hooks: HookSet,
     add_site: String,
     add_exception: String,
     add_app: String,
@@ -519,6 +533,7 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     prefs.add(&lock_group);
 
     prefs.add(&build_breaks_group(&ed));
+    prefs.add(&build_hooks_group(&ed));
 
     if existing.is_some() {
         prefs.add(&build_actions_group(&ed));
