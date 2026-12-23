@@ -8,15 +8,15 @@
 //! The policy contents are the same everywhere; the platform supplies the
 //! file locations as a [`Layout`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use deepwork_core::model::{
-    domain_matches, website_rule_covered_by, website_rule_has_narrower_conflict, website_rule_host,
-    website_rule_overlaps, website_rule_parts,
+    website_rule_covered_by, website_rule_has_narrower_conflict, website_rule_overlaps,
+    website_rule_parts,
 };
 use deepwork_core::protocol::{BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus};
 use serde_json::{Map, Value, json};
@@ -225,24 +225,16 @@ fn build_firefox_policy(
                 }
             }
             Some(allowed_domains) => {
-                let all_urls = json!("<all_urls>");
-                if !block.contains(&all_urls) {
-                    block.push(all_urls);
-                }
+                let mut seen_block = seeded_string_set(&block);
+                push_unique_string(&mut block, &mut seen_block, "<all_urls>".to_string());
                 for d in domains
                     .iter()
                     .take(FIREFOX_MAX_ENTRIES)
                     .collect::<BTreeSet<_>>()
                 {
                     let (apex, sub) = firefox_patterns(d);
-                    let apex = json!(apex);
-                    if !block.contains(&apex) {
-                        block.push(apex);
-                    }
-                    let sub = json!(sub);
-                    if !block.contains(&sub) {
-                        block.push(sub);
-                    }
+                    push_unique_string(&mut block, &mut seen_block, apex);
+                    push_unique_string(&mut block, &mut seen_block, sub);
                 }
                 let (ex_list, suppressed) =
                     build_firefox_exceptions(original, allowed_domains, domains, true);
@@ -281,62 +273,162 @@ fn build_firefox_exceptions(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if candidates.is_empty() {
+        return (ex_list, 0);
+    }
+    let mut seen = seeded_string_set(&ex_list);
+    let denied_index = DeniedRuleIndex::new(denied);
     let mut suppressed = 0usize;
     for candidate in candidates
         .iter()
         .take(FIREFOX_MAX_ENTRIES)
         .collect::<BTreeSet<_>>()
     {
-        if skip_denied && is_denied_by_any(candidate, denied) {
+        if skip_denied && denied_index.is_denied_by_any(candidate) {
             continue;
         }
-        if has_apex_path_conflict(candidate, denied) {
+        if denied_index.has_apex_path_conflict(candidate) {
             suppressed += 1;
             continue;
         }
         let (apex, sub) = firefox_patterns(candidate);
-        let apex_val = json!(apex);
-        if !ex_list.contains(&apex_val) {
-            ex_list.push(apex_val);
-        }
-        if has_subdomain_conflict(candidate, denied) {
+        push_unique_string(&mut ex_list, &mut seen, apex);
+        if denied_index.has_subdomain_conflict(candidate) {
             suppressed += 1;
         } else {
-            let sub_val = json!(sub);
-            if !ex_list.contains(&sub_val) {
-                ex_list.push(sub_val);
-            }
+            push_unique_string(&mut ex_list, &mut seen, sub);
         }
     }
     (ex_list, suppressed)
 }
 
-/// Whether `rule` is covered by any denied rule in `denied`.
-fn is_denied_by_any(rule: &str, denied: &[String]) -> bool {
-    denied
+fn seeded_string_set(values: &[Value]) -> HashSet<String> {
+    values
         .iter()
-        .any(|blocked| website_rule_covered_by(rule, blocked))
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
-/// Whether any denied rule on `rule`'s host (or a parent host covering it) has
-/// a narrower, equal, or cross-overlapping path that `rule`'s apex pattern
-/// would bypass in Firefox `WebsiteFilter.Exceptions`.
-fn has_apex_path_conflict(rule: &str, denied: &[String]) -> bool {
-    let host = website_rule_host(rule);
-    denied.iter().any(|blocked| {
-        let b_host = website_rule_host(blocked);
-        domain_matches(host, b_host) && website_rule_has_narrower_conflict(rule, blocked)
-    })
+fn push_unique_string(list: &mut Vec<Value>, seen: &mut HashSet<String>, value: String) {
+    if !seen.contains(&value) {
+        seen.insert(value.clone());
+        list.push(Value::String(value));
+    }
 }
 
-/// Whether any denied rule on a strict subdomain of `rule`'s host overlaps
-/// `rule`'s wildcard subdomain pattern `*://*.<host><path>*`.
-fn has_subdomain_conflict(rule: &str, denied: &[String]) -> bool {
-    let host = website_rule_host(rule);
-    denied.iter().any(|blocked| {
-        let b_host = website_rule_host(blocked);
-        b_host != host && domain_matches(b_host, host) && website_rule_overlaps(rule, blocked)
-    })
+#[derive(Default)]
+struct DeniedHostRules<'a> {
+    has_bare: bool,
+    path_rules: Vec<&'a str>,
+}
+
+/// Pre-indexed view of denied website rules for O(L) host/ancestor conflict
+/// lookups during Firefox policy generation.
+struct DeniedRuleIndex<'a> {
+    /// Denied rules keyed by their exact normalized host.
+    by_host: HashMap<&'a str, DeniedHostRules<'a>>,
+    /// Denied rules on strict subdomains of each ancestor host.
+    by_subdomain_ancestor: HashMap<&'a str, DeniedHostRules<'a>>,
+}
+
+impl<'a> DeniedRuleIndex<'a> {
+    fn new(denied: &'a [String]) -> Self {
+        let mut by_host: HashMap<&'a str, DeniedHostRules<'a>> =
+            HashMap::with_capacity(denied.len());
+        let mut by_subdomain_ancestor: HashMap<&'a str, DeniedHostRules<'a>> = HashMap::new();
+        for rule in denied {
+            let rule = rule.as_str();
+            let (host, path) = website_rule_parts(rule);
+            let entry = by_host.entry(host).or_default();
+            if path.is_none() {
+                entry.has_bare = true;
+            } else {
+                entry.path_rules.push(rule);
+            }
+
+            let mut rest = host;
+            while let Some(dot) = rest.find('.') {
+                rest = &rest[dot + 1..];
+                let sub_entry = by_subdomain_ancestor.entry(rest).or_default();
+                if path.is_none() {
+                    sub_entry.has_bare = true;
+                    sub_entry.path_rules.clear();
+                } else if !sub_entry.has_bare {
+                    sub_entry.path_rules.push(rule);
+                }
+            }
+        }
+        Self {
+            by_host,
+            by_subdomain_ancestor,
+        }
+    }
+
+    /// Whether `rule` is covered by any denied rule in the index.
+    fn is_denied_by_any(&self, rule: &str) -> bool {
+        let (host, path) = website_rule_parts(rule);
+        let mut ancestor = host;
+        loop {
+            if let Some(entry) = self.by_host.get(ancestor)
+                && (entry.has_bare
+                    || (path.is_some()
+                        && entry
+                            .path_rules
+                            .iter()
+                            .any(|blocked| website_rule_covered_by(rule, blocked))))
+            {
+                return true;
+            }
+            match ancestor.find('.') {
+                Some(dot) => ancestor = &ancestor[dot + 1..],
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether any denied rule on `rule`'s host (or a parent host covering it) has
+    /// a narrower, equal, or cross-overlapping path that `rule`'s apex pattern
+    /// would bypass in Firefox `WebsiteFilter.Exceptions`.
+    fn has_apex_path_conflict(&self, rule: &str) -> bool {
+        let (host, path) = website_rule_parts(rule);
+        let mut ancestor = host;
+        loop {
+            if let Some(entry) = self.by_host.get(ancestor)
+                && !entry.path_rules.is_empty()
+                && (path.is_none()
+                    || entry
+                        .path_rules
+                        .iter()
+                        .any(|blocked| website_rule_has_narrower_conflict(rule, blocked)))
+            {
+                return true;
+            }
+            match ancestor.find('.') {
+                Some(dot) => ancestor = &ancestor[dot + 1..],
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether any denied rule on a strict subdomain of `rule`'s host overlaps
+    /// `rule`'s wildcard subdomain pattern `*://*.<host><path>*`.
+    fn has_subdomain_conflict(&self, rule: &str) -> bool {
+        let (host, path) = website_rule_parts(rule);
+        let Some(entry) = self.by_subdomain_ancestor.get(host) else {
+            return false;
+        };
+        if entry.has_bare {
+            return true;
+        }
+        if path.is_none() {
+            return !entry.path_rules.is_empty();
+        }
+        entry
+            .path_rules
+            .iter()
+            .any(|blocked| website_rule_overlaps(rule, blocked))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
