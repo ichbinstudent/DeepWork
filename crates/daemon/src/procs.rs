@@ -641,6 +641,10 @@ impl Killer {
         self.table.knows_apps()
     }
 
+    pub fn process_table(&self) -> &dyn ProcessTable {
+        self.table.as_ref()
+    }
+
     /// Returns newly blocked `(app, block)` pairs worth reporting.
     #[cfg(test)]
     pub fn enforce(&mut self, rules: &AppRules) -> Vec<(String, String)> {

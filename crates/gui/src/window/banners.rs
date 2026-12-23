@@ -1,9 +1,11 @@
-//! Version mismatch and state recovery banners displayed above the main window content.
+//! Version mismatch, state recovery, and browser policy banners displayed above the main window content.
 
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus, Status};
+use deepwork_core::protocol::{
+    BrowserPolicyStatus, StateRecoveryOutcome, StateRecoveryStatus, Status,
+};
 
 use super::ctx::Ctx;
 
@@ -90,10 +92,72 @@ fn default_recovery_reason(outcome: StateRecoveryOutcome) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BrowserPolicyBanner {
+    pub(super) title: String,
+    pub(super) alert_state: String,
+    pub(super) priority: gtk::AccessibleAnnouncementPriority,
+}
+
+pub(super) fn browser_policy_banner(bp: &BrowserPolicyStatus) -> Option<BrowserPolicyBanner> {
+    let has_truncation = bp.chromium_blocked_truncated > 0
+        || bp.chromium_allowed_truncated > 0
+        || bp.firefox_blocked_truncated > 0
+        || bp.firefox_allowed_truncated > 0;
+
+    if let Some(err) = bp.error.as_deref() {
+        Some(BrowserPolicyBanner {
+            title: "Couldn't update browser policies. Open Settings to inspect status or copy \
+                    diagnostics."
+                .to_string(),
+            alert_state: format!("browser_policy:error:{}", err.trim()),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+        })
+    } else if bp.firefox_skipped_non_admin {
+        Some(BrowserPolicyBanner {
+            title: "Firefox was skipped because its policy folder can be changed by \
+                    non-administrators."
+                .to_string(),
+            alert_state: "browser_policy:firefox_skipped_non_admin".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+        })
+    } else if bp.firefox_restart_required {
+        Some(BrowserPolicyBanner {
+            title: "Restart Firefox to apply the updated website block.".to_string(),
+            alert_state: "browser_policy:firefox_restart_required".to_string(),
+            priority: gtk::AccessibleAnnouncementPriority::High,
+        })
+    } else if has_truncation {
+        Some(BrowserPolicyBanner {
+            title: "Some domains exceed the 1,000-entry browser policy limit.".to_string(),
+            alert_state: format!(
+                "browser_policy:truncated:{},{},{},{}",
+                bp.chromium_blocked_truncated,
+                bp.chromium_allowed_truncated,
+                bp.firefox_blocked_truncated,
+                bp.firefox_allowed_truncated,
+            ),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        })
+    } else if bp.firefox_exceptions_suppressed > 0 {
+        Some(BrowserPolicyBanner {
+            title: "Firefox is enforcing stricter blocks for conflicting exceptions.".to_string(),
+            alert_state: format!(
+                "browser_policy:firefox_exceptions_suppressed:{}",
+                bp.firefox_exceptions_suppressed,
+            ),
+            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        })
+    } else {
+        None
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ShellBanners {
     pub(super) mismatch: adw::Banner,
     pub(super) recovery: adw::Banner,
+    pub(super) browser_policy: adw::Banner,
 }
 
 impl ShellBanners {
@@ -118,16 +182,32 @@ impl ShellBanners {
             ctx_dismiss.act(|client| client.dismiss_state_recovery(), |_| {});
         });
 
-        Self { mismatch, recovery }
+        let browser_policy = adw::Banner::builder()
+            .name("browser-policy-banner")
+            .button_label("Open Settings")
+            .use_markup(false)
+            .build();
+        let ctx_settings = ctx.clone();
+        browser_policy.connect_button_clicked(move |_| {
+            ctx_settings.go("settings");
+        });
+
+        Self {
+            mismatch,
+            recovery,
+            browser_policy,
+        }
     }
 
     pub(super) fn update_online(&self, ctx: &Ctx, status: &Status, fallbacks: &[&gtk::Widget]) {
         self.update_version_mismatch(ctx, &status.version, fallbacks);
         self.update_state_recovery(ctx, status.state_recovery.as_ref(), fallbacks);
+        self.update_browser_policy(ctx, &status.browser_policies, fallbacks);
     }
 
-    pub(super) fn hide_recovery(&self, fallbacks: &[&gtk::Widget]) {
+    pub(super) fn hide_online_banners(&self, fallbacks: &[&gtk::Widget]) {
         crate::util::set_banner_revealed_with_fallback(&self.recovery, false, fallbacks);
+        crate::util::set_banner_revealed_with_fallback(&self.browser_policy, false, fallbacks);
     }
 
     fn update_version_mismatch(
@@ -172,5 +252,30 @@ impl ShellBanners {
             ctx.record_announcement_state("state_recovery", "ok");
         }
         crate::util::set_banner_revealed_with_fallback(&self.recovery, banner.is_some(), fallbacks);
+    }
+
+    fn update_browser_policy(
+        &self,
+        ctx: &Ctx,
+        bp: &BrowserPolicyStatus,
+        fallbacks: &[&gtk::Widget],
+    ) {
+        let banner = browser_policy_banner(bp);
+        if let Some(banner) = &banner {
+            self.browser_policy.set_title(&banner.title);
+            ctx.announce_alert(
+                "browser_policy",
+                &banner.alert_state,
+                Some(&banner.title),
+                banner.priority,
+            );
+        } else {
+            ctx.record_announcement_state("browser_policy", "ok");
+        }
+        crate::util::set_banner_revealed_with_fallback(
+            &self.browser_policy,
+            banner.is_some(),
+            fallbacks,
+        );
     }
 }

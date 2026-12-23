@@ -1595,3 +1595,285 @@ fn firefox_policy_large_scale_allowlist_and_block_exceptions() {
         "firefox_policy_large_scale (1000x50000): allowlist={allow_ms:.2}ms, block_exceptions={block_ms:.2}ms"
     );
 }
+
+struct MockProcessTable {
+    procs: Mutex<Vec<Proc>>,
+    list_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl MockProcessTable {
+    fn new(procs: Vec<Proc>) -> Self {
+        Self {
+            procs: Mutex::new(procs),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn set(&self, procs: Vec<Proc>) {
+        *self.procs.lock().unwrap() = procs;
+    }
+
+    fn list_calls(&self) -> usize {
+        self.list_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ProcessTable for MockProcessTable {
+    fn list(&self) -> Vec<Proc> {
+        self.list_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.procs.lock().unwrap().clone()
+    }
+
+    fn terminate(&self, _processes: &[Proc], _force: bool) {}
+}
+
+fn proc_entry(pid: u32, start_time: u64, comm: &str, exe: &str) -> Proc {
+    Proc {
+        pid,
+        start_time,
+        comm: comm.into(),
+        exe: exe.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn is_firefox_process_matches_all_distributions_and_rejects_unrelated() {
+    // Standard Linux
+    assert!(is_firefox_process(&proc_entry(
+        10,
+        100,
+        "firefox",
+        "/usr/lib/firefox/firefox"
+    )));
+    assert!(is_firefox_process(&proc_entry(
+        11,
+        100,
+        "GeckoMain",
+        "/usr/lib/firefox/firefox-bin"
+    )));
+    // Upgraded binary while running on Linux
+    assert!(is_firefox_process(&proc_entry(
+        12,
+        100,
+        "MainThread",
+        "/usr/lib/firefox/firefox (deleted)"
+    )));
+    // Firefox ESR
+    assert!(is_firefox_process(&proc_entry(
+        13,
+        100,
+        "firefox-esr",
+        "/usr/lib/firefox-esr/firefox-esr"
+    )));
+    // Flatpak Firefox (via exe and via app_id)
+    assert!(is_firefox_process(&proc_entry(
+        14,
+        100,
+        "Web Content",
+        "/app/lib/firefox/firefox-bin"
+    )));
+    assert!(is_firefox_process(&Proc {
+        pid: 15,
+        start_time: 100,
+        app_id: Some("org.mozilla.firefox".into()),
+        ..Default::default()
+    }));
+    // Snap Firefox
+    assert!(is_firefox_process(&proc_entry(
+        16,
+        100,
+        "firefox",
+        "/snap/firefox/4848/usr/lib/firefox/firefox"
+    )));
+    assert!(is_firefox_process(&Proc {
+        pid: 17,
+        start_time: 100,
+        app_id: Some("firefox_firefox".into()),
+        ..Default::default()
+    }));
+    // Windows Firefox
+    assert!(is_firefox_process(&proc_entry(
+        18,
+        100,
+        "firefox.exe",
+        r"C:\Program Files\Mozilla Firefox\firefox.exe"
+    )));
+
+    // Unrelated processes must not match
+    assert!(!is_firefox_process(&proc_entry(
+        20,
+        100,
+        "chrome",
+        "/opt/google/chrome/chrome"
+    )));
+    assert!(!is_firefox_process(&proc_entry(
+        21,
+        100,
+        "firefox-sync",
+        "/usr/bin/firefox-sync-server"
+    )));
+    assert!(!is_firefox_process(&proc_entry(
+        22,
+        100,
+        "my-firefox-tool",
+        "/usr/local/bin/my-firefox-tool"
+    )));
+    // Privileged processes must not match
+    assert!(!is_firefox_process(&Proc {
+        pid: 23,
+        start_time: 100,
+        privileged: true,
+        comm: "firefox".into(),
+        exe: "/usr/lib/firefox/firefox".into(),
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn firefox_restart_required_tracks_process_lifetime_and_clears_on_restart() {
+    let root = std::env::temp_dir().join(format!(
+        "dw-browser-ff-procs-{}-{}",
+        std::process::id(),
+        std::time::Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let p = Policies::new(
+        Layout {
+            chromium: &[],
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        state_dir,
+        true,
+    );
+
+    let blocked = vec!["example.com".to_string()];
+
+    // 1. No Firefox running at policy write time -> firefox_restart_required stays false.
+    let procs = MockProcessTable::new(vec![proc_entry(
+        10,
+        100,
+        "chrome",
+        "/opt/google/chrome/chrome",
+    )]);
+    p.apply_with_options_and_processes(&blocked, None, &[], PolicyOptions::default(), Some(&procs))
+        .unwrap();
+    let st = p.status();
+    assert!(!st.firefox_restart_required);
+    assert_eq!(
+        st.browsers
+            .iter()
+            .find(|b| b.name == "Firefox")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::Enforcing)
+    );
+    let calls_after_initial = procs.list_calls();
+    assert_eq!(calls_after_initial, 1);
+
+    // Steady-state re-apply when restart_required is already false does not re-scan processes.
+    p.apply_with_options_and_processes(&blocked, None, &[], PolicyOptions::default(), Some(&procs))
+        .unwrap();
+    assert_eq!(procs.list_calls(), calls_after_initial);
+
+    // 2. Policy changes while two Firefox processes are running -> firefox_restart_required = true.
+    let blocked2 = vec!["example.com".to_string(), "news.example".to_string()];
+    let ff1 = proc_entry(101, 500, "firefox", "/usr/lib/firefox/firefox");
+    let ff2 = proc_entry(102, 505, "Web Content", "/usr/lib/firefox/firefox-bin");
+    procs.set(vec![ff1.clone(), ff2.clone()]);
+    p.apply_with_options_and_processes(
+        &blocked2,
+        None,
+        &[],
+        PolicyOptions::default(),
+        Some(&procs),
+    )
+    .unwrap();
+    let st = p.status();
+    assert!(st.firefox_restart_required);
+    assert_eq!(
+        st.browsers
+            .iter()
+            .find(|b| b.name == "Firefox")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::RestartRequired)
+    );
+
+    // 3. One pre-existing Firefox exits, one remains -> still RestartRequired.
+    procs.set(vec![ff2.clone()]);
+    p.apply_with_options_and_processes(
+        &blocked2,
+        None,
+        &[],
+        PolicyOptions::default(),
+        Some(&procs),
+    )
+    .unwrap();
+    assert!(p.status().firefox_restart_required);
+
+    // 4. Remaining pre-existing Firefox exits and a NEW Firefox starts with a different PID
+    //    -> clears firefox_restart_required automatically.
+    let ff_new_pid = proc_entry(202, 900, "firefox", "/usr/lib/firefox/firefox");
+    procs.set(vec![ff_new_pid]);
+    p.apply_with_options_and_processes(
+        &blocked2,
+        None,
+        &[],
+        PolicyOptions::default(),
+        Some(&procs),
+    )
+    .unwrap();
+    let st = p.status();
+    assert!(!st.firefox_restart_required);
+    assert_eq!(
+        st.browsers
+            .iter()
+            .find(|b| b.name == "Firefox")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::Enforcing)
+    );
+
+    // 5. Policy changes again while Firefox (pid=202, start_time=900) is running, then PID 202
+    //    is reused by a restarted Firefox with a DIFFERENT start_time (1200) -> clears automatically.
+    let blocked3 = vec![
+        "example.com".to_string(),
+        "news.example".to_string(),
+        "video.example".to_string(),
+    ];
+    p.apply_with_options_and_processes(
+        &blocked3,
+        None,
+        &[],
+        PolicyOptions::default(),
+        Some(&procs),
+    )
+    .unwrap();
+    assert!(p.status().firefox_restart_required);
+
+    let ff_reused_pid = proc_entry(202, 1200, "firefox", "/usr/lib/firefox/firefox");
+    procs.set(vec![ff_reused_pid]);
+    p.apply_with_options_and_processes(
+        &blocked3,
+        None,
+        &[],
+        PolicyOptions::default(),
+        Some(&procs),
+    )
+    .unwrap();
+    let st = p.status();
+    assert!(!st.firefox_restart_required);
+    assert_eq!(
+        st.browsers
+            .iter()
+            .find(|b| b.name == "Firefox")
+            .map(|b| b.state),
+        Some(BrowserEnforcementState::Enforcing)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
