@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn idle_and_offline() {
-    let (look, items) = compute(None, None, 0.0, Some(true));
+    let (look, items) = compute(None, None, 0.0, Some(true), false);
     assert_eq!(look.icon, "offline");
     assert!(items.iter().any(|i| i.action == Some(Action::Quit)));
     let (look, items) = compute(
@@ -11,12 +11,13 @@ fn idle_and_offline() {
         None,
         0.0,
         Some(true),
+        false,
     );
     assert_eq!(look.icon, "idle");
     assert_eq!(look.label, "");
     assert!(items.iter().any(|i| i.label == "Start a block"));
 
-    let (look, items) = compute(Some(&status(vec![])), None, 0.0, Some(true));
+    let (look, items) = compute(Some(&status(vec![])), None, 0.0, Some(true), false);
     assert_eq!(look.icon, "idle");
     assert!(
         items
@@ -32,6 +33,7 @@ fn locked_block_shows_timer_and_unlock() {
         None,
         0.0,
         Some(true),
+        false,
     );
     assert_eq!(look.icon, "locked");
     assert_eq!(look.label, "1h 05m");
@@ -65,10 +67,17 @@ fn locked_block_shows_timer_and_unlock() {
         None,
         0.0,
         Some(false),
+        false,
     );
     assert_eq!(look.label, "");
     // Without a timer toggle the countdown is still there (for the tooltip).
-    let (look, items) = compute(Some(&status(vec![block(true, true)])), None, 0.0, None);
+    let (look, items) = compute(
+        Some(&status(vec![block(true, true)])),
+        None,
+        0.0,
+        None,
+        false,
+    );
     assert_eq!(look.label, "1h 05m");
     assert!(items.iter().all(|i| i.action != Some(Action::ToggleTimer)));
 }
@@ -105,6 +114,7 @@ fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
         None,
         0.0,
         Some(true),
+        false,
     );
 
     let act_locked = items
@@ -176,7 +186,7 @@ fn tray_menu_labels_include_lock_text_and_stay_ascii_safe() {
 
 #[test]
 fn accessible_desc_covers_all_six_icon_states() {
-    let (offline, _) = compute(None, None, 0.0, Some(true));
+    let (offline, _) = compute(None, None, 0.0, Some(true), false);
     assert_eq!(offline.icon, "offline");
     assert!(offline.accessible_desc.starts_with("DeepWork"));
     assert!(offline.accessible_desc.contains("Offline"));
@@ -186,6 +196,7 @@ fn accessible_desc_covers_all_six_icon_states() {
         None,
         0.0,
         Some(true),
+        false,
     );
     assert_eq!(idle.icon, "idle");
     assert!(idle.accessible_desc.starts_with("DeepWork"));
@@ -196,6 +207,7 @@ fn accessible_desc_covers_all_six_icon_states() {
         None,
         0.0,
         Some(true),
+        false,
     );
     assert_eq!(active.icon, "active");
     assert!(active.accessible_desc.contains("Blocking until"));
@@ -206,6 +218,7 @@ fn accessible_desc_covers_all_six_icon_states() {
         None,
         0.0,
         Some(false),
+        false,
     );
     assert_eq!(locked.icon, "locked");
     assert_eq!(locked.label, "");
@@ -217,14 +230,14 @@ fn accessible_desc_covers_all_six_icon_states() {
     on_break.on_break = true;
     on_break.paused = true;
     on_break.pause_until = 300.0;
-    let (brk, _) = compute(Some(&status(vec![on_break])), None, 0.0, Some(true));
+    let (brk, _) = compute(Some(&status(vec![on_break])), None, 0.0, Some(true), false);
     assert_eq!(brk.icon, "break");
     assert!(brk.accessible_desc.contains("On a break until"));
     assert!(brk.accessible_desc.contains("5m left"));
 
     let mut frozen_status = status(vec![]);
     frozen_status.frozen_until = 1800.0;
-    let (frozen, _) = compute(Some(&frozen_status), None, 0.0, Some(true));
+    let (frozen, _) = compute(Some(&frozen_status), None, 0.0, Some(true), false);
     assert_eq!(frozen.icon, "frozen");
     assert!(frozen.accessible_desc.contains("Frozen until"));
     assert!(frozen.accessible_desc.contains("30m left"));
@@ -284,6 +297,7 @@ fn tray_menu_handles_cooldown_states_and_undo_grace() {
         None,
         0.0,
         Some(true),
+        false,
     );
 
     let sub1 = items
@@ -338,6 +352,7 @@ fn tray_menu_tracks_session_lock_independently_of_settings_protection() {
         None,
         0.0,
         Some(true),
+        false,
     );
     assert_eq!(look.icon, "locked");
     let sub = items.iter().find(|i| i.label.contains("Social")).unwrap();
@@ -358,7 +373,13 @@ fn tray_menu_tracks_session_lock_independently_of_settings_protection() {
     session_unlocked.protected = true;
     session_unlocked.session_locked = false;
     session_unlocked.settings_locked = true;
-    let (look, items) = compute(Some(&status(vec![session_unlocked])), None, 0.0, Some(true));
+    let (look, items) = compute(
+        Some(&status(vec![session_unlocked])),
+        None,
+        0.0,
+        Some(true),
+        false,
+    );
     assert_eq!(look.icon, "active");
     let sub = items.iter().find(|i| i.label.contains("Social")).unwrap();
     assert!(
@@ -374,7 +395,7 @@ fn tray_menu_shows_break_cooldown_instead_of_take_break_action() {
     b.config.allowance_minutes = 10;
     b.allowance_left = 300.0;
     b.break_cooldown_until = 180.0;
-    let (_, items) = compute(Some(&status(vec![b])), None, 0.0, Some(true));
+    let (_, items) = compute(Some(&status(vec![b])), None, 0.0, Some(true), false);
     let sub = items
         .iter()
         .find(|item| !item.children.is_empty())
@@ -414,7 +435,7 @@ fn freeze_item_omitted_when_unsupported_on_windows() {
         idle_detection: true,
         foreground_metering: true,
     };
-    let (_, items) = compute(Some(&s), None, 0.0, None);
+    let (_, items) = compute(Some(&s), None, 0.0, None, false);
     assert!(!items.iter().any(|i| {
         i.label == "Freeze computer"
             || i.label == "Freeze computer…"
@@ -437,7 +458,7 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     // Explicit Linux capabilities with freeze supported.
     let mut linux = status(vec![block(false, false)]);
     linux.capabilities = deepwork_core::protocol::Capabilities::all("Linux");
-    let (_, items) = compute(Some(&linux), None, 0.0, Some(true));
+    let (_, items) = compute(Some(&linux), None, 0.0, Some(true), false);
     let sub = items
         .iter()
         .find(|i| i.label == "Freeze computer")
@@ -461,7 +482,7 @@ fn freeze_item_included_when_supported_or_legacy_daemon() {
     legacy.capabilities = deepwork_core::protocol::Capabilities::default();
     assert!(legacy.capabilities.os.is_empty());
     assert!(!legacy.capabilities.freeze);
-    let (_, items) = compute(Some(&legacy), None, 0.0, Some(true));
+    let (_, items) = compute(Some(&legacy), None, 0.0, Some(true), false);
     let sub = items
         .iter()
         .find(|i| i.label == "Freeze computer")
@@ -477,7 +498,7 @@ fn no_consecutive_separators_when_all_blocks_active_and_freeze_unsupported() {
         freeze: false,
         ..Default::default()
     };
-    let (_, items) = compute(Some(&s), None, 0.0, None);
+    let (_, items) = compute(Some(&s), None, 0.0, None, false);
     assert!(
         !items.windows(2).any(|w| w[0].separator && w[1].separator),
         "found consecutive separators in {items:?}"
@@ -499,7 +520,7 @@ fn offline_states_emit_distinct_tooltip_menu_and_accessible_desc() {
     let mut descs = std::collections::BTreeSet::new();
 
     for err in &cases {
-        let (look, items) = compute(None, Some(err), 0.0, Some(true));
+        let (look, items) = compute(None, Some(err), 0.0, Some(true), false);
         assert_eq!(look.icon, "offline");
         assert!(look.accessible_desc.starts_with("DeepWork — Offline"));
         assert!(
@@ -552,7 +573,7 @@ fn locked_blocks_use_ellipsis_for_duration_and_add_time_labels() {
     active_locked_none.config.lock = LockKind::None;
     blocks.push(active_locked_none);
 
-    let (_, items) = compute(Some(&status(blocks)), None, 0.0, Some(true));
+    let (_, items) = compute(Some(&status(blocks)), None, 0.0, Some(true), false);
     let start_menu = items.iter().find(|i| i.label == "Start a block").unwrap();
 
     for (idx, lock) in LockKind::ALL.into_iter().enumerate() {
@@ -671,7 +692,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     s.settings.freeze_schedule_enabled = true;
     s.settings.freeze_schedule = vec![[1380, 1440]];
     s.freeze_skip_until = 0.0;
-    let (_, items) = compute(Some(&s), None, now, Some(true));
+    let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
     let sub = items
@@ -684,7 +705,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
 
     // Scheduled freeze already skipped: shows disabled info item instead of action.
     s.freeze_skip_until = now + 3600.0;
-    let (_, items) = compute(Some(&s), None, now, Some(true));
+    let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
     let sub = items
@@ -708,7 +729,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     // Freeze schedule disabled: no skip item or extra separator.
     s.settings.freeze_schedule_enabled = false;
     s.freeze_skip_until = 0.0;
-    let (_, items) = compute(Some(&s), None, now, Some(true));
+    let (_, items) = compute(Some(&s), None, now, Some(true), false);
     let sub = items
         .iter()
         .find(|i| i.label == "Freeze computer")
@@ -718,7 +739,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     // Already frozen: Freeze computer submenu is hidden altogether.
     s.settings.freeze_schedule_enabled = true;
     s.frozen_until = now + 900.0;
-    let (_, items) = compute(Some(&s), None, now, Some(true));
+    let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
     assert!(!items.iter().any(|i| i.label == "Freeze computer"));
 }
@@ -767,6 +788,7 @@ fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
         None,
         now,
         Some(true),
+        false,
     );
     assert_clean_separators(&items);
     assert_ascii_safe_labels(&items);
@@ -863,4 +885,43 @@ fn block_schedule_controls_cover_idle_active_paused_and_locked_states() {
     assert!(ap.children.iter().any(|c| {
         c.label == "Resume schedule" && c.action == Some(Action::ResumeSchedule("ap".into()))
     }));
+}
+
+#[test]
+fn mini_timer_toggle_reflects_open_state_on_linux_windows_and_offline() {
+    let s = status(vec![block(true, false)]);
+
+    // Linux (show_timer = Some(true)), mini-timer closed
+    let (_, items) = compute(Some(&s), None, 0.0, Some(true), false);
+    let mini = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleMiniTimer))
+        .expect("Show mini-timer item present on Linux");
+    assert_eq!(mini.label, "Show mini-timer");
+    assert_eq!(mini.toggle, Some(false));
+
+    // Linux, mini-timer open
+    let (_, items) = compute(Some(&s), None, 0.0, Some(true), true);
+    let mini = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleMiniTimer))
+        .expect("Show mini-timer item present when open");
+    assert_eq!(mini.toggle, Some(true));
+
+    // Windows (show_timer = None), mini-timer open
+    let (_, items) = compute(Some(&s), None, 0.0, None, true);
+    assert!(items.iter().all(|i| i.action != Some(Action::ToggleTimer)));
+    let mini = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleMiniTimer))
+        .expect("Show mini-timer item present on Windows");
+    assert_eq!(mini.toggle, Some(true));
+
+    // Offline tray also exposes the mini-timer toggle
+    let (_, items) = compute(None, None, 0.0, None, true);
+    let mini = items
+        .iter()
+        .find(|i| i.action == Some(Action::ToggleMiniTimer))
+        .expect("Show mini-timer item present when offline");
+    assert_eq!(mini.toggle, Some(true));
 }

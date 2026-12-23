@@ -165,6 +165,7 @@ impl Tray {
             error.as_ref(),
             deepwork_core::now(),
             None,
+            store.mini_timer_visible(),
         );
         *self.items.borrow_mut() = items;
         if *self.look.borrow() != look {

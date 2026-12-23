@@ -11,6 +11,7 @@ mod block_actions;
 mod dialogs;
 mod editor;
 mod hooks;
+mod mini_timer;
 mod pages;
 mod platform;
 mod prefs;
@@ -29,6 +30,7 @@ use deepwork_core::client::ClientError;
 use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
+use crate::mini_timer::{MiniTimer, MiniTimerCallbacks};
 use crate::platform::tray::Tray;
 use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
@@ -223,6 +225,7 @@ struct App {
     app: adw::Application,
     store: Rc<Store>,
     ui: RefCell<Option<Rc<Ctx>>>,
+    mini_timer: RefCell<Option<Rc<MiniTimer>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
     keep_running: Rc<Cell<bool>>,
     /// Unprivileged background runner for user-configured lifecycle hooks.
@@ -230,12 +233,19 @@ struct App {
 }
 
 impl App {
-    fn show(&self, page: Option<&str>) -> Rc<Ctx> {
+    fn show(self: &Rc<Self>, page: Option<&str>) -> Rc<Ctx> {
         let ctx = self
             .ui
             .borrow_mut()
             .get_or_insert_with(|| {
-                window::build(&self.app, self.store.clone(), self.keep_running.clone())
+                let ctx = window::build(&self.app, self.store.clone(), self.keep_running.clone());
+                let weak = Rc::downgrade(self);
+                ctx.set_toggle_mini_timer(Rc::new(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.toggle_mini_timer();
+                    }
+                }));
+                ctx
             })
             .clone();
         ctx.window.present();
@@ -245,8 +255,91 @@ impl App {
         ctx
     }
 
+    fn ensure_mini_timer(self: &Rc<Self>) -> Rc<MiniTimer> {
+        self.mini_timer
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let weak_restore = Rc::downgrade(self);
+                let weak_break = Rc::downgrade(self);
+                let weak_add = Rc::downgrade(self);
+                let weak_stop = Rc::downgrade(self);
+                let weak_unlock = Rc::downgrade(self);
+                let weak_err = Rc::downgrade(self);
+                let weak_closed = Rc::downgrade(self);
+                MiniTimer::new(
+                    &self.app,
+                    self.store.clone(),
+                    MiniTimerCallbacks {
+                        on_restore: Rc::new(move || {
+                            if let Some(app) = weak_restore.upgrade() {
+                                app.show(Some("focus"));
+                            }
+                        }),
+                        on_take_break: Rc::new(move |id| {
+                            if let Some(app) = weak_break.upgrade()
+                                && let Some(b) = app.store.block(&id)
+                            {
+                                dialogs::take_break(&app.show(Some("focus")), &b);
+                            }
+                        }),
+                        on_add_time_confirm: Rc::new(move |id, minutes| {
+                            if let Some(app) = weak_add.upgrade()
+                                && let Some(b) = app.store.block(&id)
+                            {
+                                dialogs::start(&app.show(Some("focus")), &b, Some(minutes));
+                            }
+                        }),
+                        on_stop: Rc::new(move |id| {
+                            if let Some(app) = weak_stop.upgrade()
+                                && let Some(b) = app.store.block(&id)
+                            {
+                                dialogs::confirm_stop(&app.show(Some("focus")), &b);
+                            }
+                        }),
+                        on_unlock: Rc::new(move |id| {
+                            if let Some(app) = weak_unlock.upgrade()
+                                && let Some(b) = app.store.block(&id)
+                            {
+                                dialogs::unlock(&app.show(Some("focus")), &b);
+                            }
+                        }),
+                        on_error: Rc::new(move |err| {
+                            if let Some(app) = weak_err.upgrade() {
+                                app.report_error(err);
+                            }
+                        }),
+                        on_closed: Rc::new(move || {
+                            if let Some(app) = weak_closed.upgrade() {
+                                app.on_mini_timer_closed();
+                            }
+                        }),
+                    },
+                )
+            })
+            .clone()
+    }
+
+    fn toggle_mini_timer(self: &Rc<Self>) {
+        let mini = self.ensure_mini_timer();
+        mini.toggle();
+    }
+
+    fn on_mini_timer_closed(&self) {
+        if self.keep_running.get() {
+            return;
+        }
+        let main_visible = self
+            .ui
+            .borrow()
+            .as_ref()
+            .is_some_and(|ctx| ctx.window.is_visible());
+        if !main_visible {
+            self.request_quit();
+        }
+    }
+
     fn send(
-        &self,
+        self: &Rc<Self>,
         id: &str,
         title: &str,
         body: &str,
@@ -268,7 +361,7 @@ impl App {
         self.app.send_notification(Some(id), &n);
     }
 
-    fn notify(&self, events: Vec<deepwork_core::protocol::Event>) {
+    fn notify(self: &Rc<Self>, events: Vec<deepwork_core::protocol::Event>) {
         self.hook_runner.dispatch_events(&events);
         for ev in events {
             if let Some(urgency) = event_urgency(&ev.kind) {
@@ -279,7 +372,7 @@ impl App {
         }
     }
 
-    fn report_error(&self, err: &ClientError) {
+    fn report_error(self: &Rc<Self>, err: &ClientError) {
         self.send(
             "deepwork-error",
             "DeepWork",
@@ -429,6 +522,7 @@ impl App {
             Action::SkipNextSchedule(id) => self.handle_skip_next_schedule(id),
             Action::ResumeSchedule(id) => self.report(move |c| c.resume_schedule(&id)),
             Action::ToggleTimer => self.store.refresh(),
+            Action::ToggleMiniTimer => self.toggle_mini_timer(),
             Action::Quit => self.request_quit(),
         }
     }
@@ -506,7 +600,24 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
             })
             .build()
     };
-    gapp.add_action_entries([show, blocking_limits, about, quit, open_focus]);
+    let toggle_mini_timer = {
+        let app = Rc::downgrade(app);
+        gio::ActionEntry::builder("toggle-mini-timer")
+            .activate(move |_: &adw::Application, _, _| {
+                if let Some(app) = app.upgrade() {
+                    app.toggle_mini_timer();
+                }
+            })
+            .build()
+    };
+    gapp.add_action_entries([
+        show,
+        blocking_limits,
+        about,
+        quit,
+        open_focus,
+        toggle_mini_timer,
+    ]);
 }
 
 fn configure_accelerators(gapp: &adw::Application) {
@@ -552,6 +663,34 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
             app.notify(events);
         }
     });
+
+    let mini = app.ensure_mini_timer();
+    if prefs::load_mini_timer_enabled() {
+        mini.show(false);
+    }
+    if let Ok(shot_path) = std::env::var("DEEPWORK_DEBUG_MINI_SHOT")
+        && !shot_path.trim().is_empty()
+    {
+        mini.show(false);
+        let win = mini.window().clone();
+        let gapp = gapp.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(2500), move || {
+            let paintable = gtk::WidgetPaintable::new(Some(&win));
+            let w = win.width().max(1);
+            let h = win.height().max(1);
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, w as f64, h as f64);
+            if let Some(node) = snapshot.to_node()
+                && let Some(renderer) = win.native().and_then(|n| n.renderer())
+            {
+                let rect = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                let _ = renderer
+                    .render_texture(node, Some(&rect))
+                    .save_to_png(&shot_path);
+            }
+            gapp.quit();
+        });
+    }
 }
 
 fn main() -> glib::ExitCode {
@@ -582,6 +721,7 @@ fn main() -> glib::ExitCode {
         app: adw_app.clone(),
         store: Rc::new(Store::new()),
         ui: RefCell::new(None),
+        mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
         hook_runner: hooks::HookRunner::new(),
     });

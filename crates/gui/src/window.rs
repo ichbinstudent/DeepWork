@@ -232,7 +232,7 @@ fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
     let allow_close = Rc::new(Cell::new(false));
     let ctx_close = ctx.clone();
     ctx.window.connect_close_request(move |w| {
-        if keep_running.get() {
+        if keep_running.get() || ctx_close.store.mini_timer_visible() {
             w.set_visible(false);
             gtk::glib::Propagation::Stop
         } else if allow_close.get() {
@@ -252,4 +252,4 @@ fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

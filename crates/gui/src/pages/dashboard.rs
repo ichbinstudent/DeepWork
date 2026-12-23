@@ -700,6 +700,39 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     header.pack_start(&new_btn);
 
     let search = SearchController::new();
+    let mini_timer_btn = gtk::ToggleButton::builder()
+        .icon_name("preferences-system-time-symbolic")
+        .tooltip_text("Floating mini-timer")
+        .valign(gtk::Align::Center)
+        .active(ctx.store.mini_timer_visible())
+        .build();
+    mini_timer_btn.add_css_class("flat");
+    a11y::set_label(&mini_timer_btn, "Toggle floating mini-timer");
+    set_control_name(&mini_timer_btn, "mini-timer-toggle");
+    let syncing_mini_timer = Rc::new(std::cell::Cell::new(false));
+    {
+        let ctx = ctx.clone();
+        let syncing = syncing_mini_timer.clone();
+        mini_timer_btn.connect_toggled(move |_| {
+            if !syncing.get() {
+                ctx.toggle_mini_timer();
+            }
+        });
+    }
+    {
+        let btn = mini_timer_btn.clone();
+        let store = ctx.store.clone();
+        let syncing = syncing_mini_timer.clone();
+        ctx.store.subscribe_ui(move || {
+            let visible = store.mini_timer_visible();
+            if btn.is_active() != visible {
+                syncing.set(true);
+                btn.set_active(visible);
+                syncing.set(false);
+            }
+        });
+    }
+    header.pack_end(&mini_timer_btn);
     header.pack_end(&search.search_btn);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 28);
