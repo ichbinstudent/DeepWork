@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deepwork_core::client::{Client, ClientError};
+use deepwork_core::diagnostics::{collect_recent_logs, format_diagnostic_report};
 use deepwork_core::import::read_bounded_import;
 use deepwork_core::lists;
 #[cfg(target_os = "linux")]
@@ -12,7 +13,7 @@ use deepwork_core::model::AppMode;
 use deepwork_core::model::{
     CompiledSchedule, LockKind, Settings, current_zone, freeze_schedule_weakening,
 };
-use deepwork_core::protocol::{BlockStatus, ErrorCode, UnlockScope};
+use deepwork_core::protocol::{BlockStatus, Capabilities, ErrorCode, UnlockScope};
 use deepwork_core::until::parse_until_spec_in;
 use deepwork_core::{describe_schedule, format_duration, format_time, now};
 
@@ -48,6 +49,40 @@ pub(crate) fn cmd_status(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
     } else {
         write_status(&s, t, &mut stdout).map_err(CliExit::fail)
     }
+}
+
+pub(crate) fn cmd_diagnostics(client: &Client) -> Result<(), CliExit> {
+    let mut stdout = io::stdout().lock();
+    write_diagnostics(client, collect_recent_logs, &mut stdout)
+}
+
+pub(crate) fn write_diagnostics(
+    client: &Client,
+    collect_logs: impl FnOnce() -> String,
+    out: &mut impl Write,
+) -> Result<(), CliExit> {
+    let (status, caps, err) = match client.status() {
+        Ok(s) => {
+            let caps = s.capabilities.clone();
+            (Some(s), caps, None)
+        }
+        Err(e) => (None, Capabilities::default(), Some(e)),
+    };
+    let logs = collect_logs();
+    let report = format_diagnostic_report(
+        status.as_ref(),
+        &caps,
+        err.as_ref(),
+        deepwork_core::VERSION,
+        Some(&logs),
+    );
+    if let Err(e) = writeln!(out, "{report}") {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(CliExit::fail(e));
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_events(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
