@@ -232,11 +232,6 @@ pub fn parse_until_spec_in(
     }
 }
 
-/// [`parse_until_spec_in`] in the current time zone.
-pub fn parse_until_spec(spec: &str, now: f64) -> Result<(LocalDateTimeTarget, f64), String> {
-    parse_until_spec_in(spec, now, &current_zone())
-}
-
 /// Convert a target Unix timestamp into whole minutes from `now`, enforcing:
 /// - `target_ts > now`
 /// - `target_ts > min_after` when extending an active session/window
