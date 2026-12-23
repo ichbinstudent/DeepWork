@@ -169,7 +169,13 @@ fn per_block_app_kills_and_website_blocks_are_attributed_and_capped() {
     for i in 0..(MAX_STATS_WEBSITES_PER_DAY + 20) {
         web_counts.insert((format!("site{i}.example"), Some(id2.clone())), 1);
     }
-    d.record_website_blocks_attributed(T + 6.0, web_counts);
+    d.record_website_blocks_attributed(
+        T + 6.0,
+        crate::platform::AttributedBlockedWebsiteCounts {
+            domains: web_counts,
+            ..Default::default()
+        },
+    );
 
     let key = today_key(T + 6.0);
     let day = &d.p.stats[&key];

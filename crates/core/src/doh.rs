@@ -145,5 +145,15 @@ pub const DOH_IPV6: &[&str] = &[
     "2a0d:2a00::/32",
 ];
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Returns whether `host` is a known encrypted DNS (DoH / DoT) endpoint.
+pub fn is_doh_host(host: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| DOH_HOSTS.iter().copied().collect())
+        .contains(host)
+}
+
 #[cfg(test)]
 mod tests;
