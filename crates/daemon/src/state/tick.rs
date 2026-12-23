@@ -17,6 +17,24 @@ use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
 use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
+    /// Whether OS user activity (idle/screen-lock state) is needed on this tick:
+    /// true when any block is enforcing, a freeze is active, or any usage-limited
+    /// block is active.
+    pub fn needs_user_activity(&self, now: f64) -> bool {
+        if self.p.blocks.iter().any(Block::usage_limit_active) {
+            return true;
+        }
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        if self.effective_frozen_until_at(now, mow) > now {
+            return true;
+        }
+        self.p
+            .blocks
+            .iter()
+            .any(|b| b.enforcing_for_window(now, self.block_window_at(b, now, mow)))
+    }
+
     /// Whether the user counts as active under the configured idle timeout.
     /// When the platform cannot report activity (`None`), defaults to active.
     pub fn is_user_active(&self, activity: Option<UserActivity>) -> bool {
