@@ -197,7 +197,7 @@ fn strip_bytes_with_extra_capacity(mut content: &[u8], extra_capacity: usize) ->
 
 /// Remove our section from an existing raw hosts file without transcoding
 /// non-managed bytes.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn strip_bytes(content: &[u8]) -> Vec<u8> {
     strip_bytes_with_extra_capacity(content, 0)
 }
@@ -386,13 +386,13 @@ pub fn expand(domains: &[String]) -> BTreeSet<String> {
 /// The hosts file's bytes as text, one character per byte (Latin-1), so
 /// that [`to_bytes`] gives back exactly the same bytes, whatever the
 /// encoding. Our own lines are ASCII.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn from_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
 /// The inverse of [`from_bytes`].
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn to_bytes(text: &str) -> Vec<u8> {
     text.chars()
         .map(|c| u8::try_from(c).unwrap_or(b'?'))
@@ -400,13 +400,13 @@ pub fn to_bytes(text: &str) -> Vec<u8> {
 }
 
 /// Whether the file has our section.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn has_section(content: &str) -> bool {
     content.lines().any(|l| l.trim_end() == BEGIN)
 }
 
 /// Remove our section from an existing hosts file.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn strip(content: &str) -> String {
     let mut out = Vec::new();
     let mut inside = false;
@@ -430,7 +430,7 @@ pub fn strip(content: &str) -> String {
 /// Our managed section for `domains` (most important first, expanded with
 /// common subdomains) and `exact` (added as-is), or an empty string when
 /// nothing is blocked.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn render_section(domains: &[String], exact: &[&str]) -> String {
     String::from_utf8(render_section_bytes(domains, exact))
         .expect("rendered hosts section is valid UTF-8")
@@ -438,7 +438,7 @@ pub fn render_section(domains: &[String], exact: &[&str]) -> String {
 
 /// The full hosts file with any existing section replaced by `section`
 /// (from [`render_section`], or empty to remove it).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn apply_section(content: &str, section: &str) -> String {
     let mut s = strip(content);
     if !section.is_empty() {
