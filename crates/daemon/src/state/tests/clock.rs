@@ -767,6 +767,78 @@ fn clock_jump_shifts_exit_cooldown_first_ready_at_alongside_until() {
 }
 
 #[test]
+fn clock_jump_shifts_cooldown_unlock_first_ready_at_alongside_unlock_at() {
+    use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    // Arm cooldown unlock, wait until ready, and perform 1 extension.
+    let first_ready = d
+        .handle(Request::RequestCooldownUnlock { id: id.clone() }, T + 1.0)
+        .data
+        .as_f64()
+        .unwrap();
+    let first_ext = first_ready + 20.0;
+    assert!(
+        d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, first_ext)
+            .ok
+    );
+
+    // Forward wall-clock jump of +2 hours while 1 monotonic second passes.
+    let fwd_skew = 7200.0;
+    let after_fwd = first_ext + 1.0 + fwd_skew;
+    d.tick(after_fwd, fwd_skew + 1.0, 1.0);
+    let rt = &d.p.blocks[0].rt;
+    assert!((rt.cooldown_unlock_at - (first_ext + fwd_skew)).abs() < 1e-6);
+    assert!((rt.cooldown_unlock_first_ready_at - (first_ready + fwd_skew)).abs() < 1e-6);
+    assert_eq!(rt.cooldown_unlock_extensions, 1);
+
+    // Backward wall-clock jump of -1 hour while 1 monotonic second passes.
+    let bwd_skew = -3600.0;
+    let after_bwd = after_fwd + 1.0 + bwd_skew;
+    d.tick(after_bwd, bwd_skew + 1.0, 1.0);
+    let rt = &d.p.blocks[0].rt;
+    let expected_first_ready = first_ready + fwd_skew + bwd_skew;
+    assert!((rt.cooldown_unlock_at - (first_ext + fwd_skew + bwd_skew)).abs() < 1e-6);
+    assert!((rt.cooldown_unlock_first_ready_at - expected_first_ready).abs() < 1e-6);
+    assert_eq!(rt.cooldown_unlock_extensions, 1);
+
+    // Remaining 9 extensions succeed, and the 11th is refused.
+    let mut now = after_bwd;
+    for i in 1..COOLDOWN_CLAIM_MAX_EXTENSIONS {
+        now += 60.0;
+        let ext = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
+        assert!(
+            ext.ok,
+            "extension {i} after clock jumps should succeed: {:?}",
+            ext.error
+        );
+    }
+    let eleventh = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now + 10.0);
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
+    assert!(now + 10.0 < expected_first_ready + COOLDOWN_CLAIM_MAX_LIFETIME);
+}
+
+#[test]
 fn backward_clock_jump_preserves_scheduled_strict_and_hardcore_blocks() {
     let mut d = Daemon::new(
         Persisted::default(),

@@ -3355,3 +3355,81 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
         );
     });
 }
+
+#[test]
+fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removing_last_rule() {
+    run_on_gtk_thread(|| {
+        let is_group_visible = |g: &adw::PreferencesGroup| g.property::<bool>("visible");
+        let mut wayland_caps = Capabilities::all("Linux");
+        wayland_caps.window_titles = false;
+
+        // 1. Unsupported platform (Wayland) with no window title rules hides the group.
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let mut status = make_status(1, vec![]);
+        status.capabilities = wayland_caps;
+        store.set_status(Ok(status), false);
+
+        ctx.go("focus");
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let group = find_preferences_group_by_title_prefix(root, "Window titles")
+            .expect("window_titles_group exists");
+        assert!(!is_group_visible(&group));
+        ctx.blocks_nav.pop();
+
+        // 2. Unsupported platform with migrated rules shows the group, disables adding,
+        //    and hides the group once the last unlocked rule is removed.
+        let mut migrated = make_block("blk-migrated", "Focus", false, false);
+        migrated.config.window_titles = vec!["YouTube".into()];
+        let mut status = make_status(2, vec![migrated.clone()]);
+        status.capabilities = macos_caps();
+        store.set_status(Ok(status), false);
+
+        crate::editor::open(&ctx, Some(&migrated));
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let group = find_preferences_group_by_title_prefix(root, "Window titles")
+            .expect("window_titles_group exists");
+        assert!(is_group_visible(&group));
+        assert!(
+            group
+                .description()
+                .is_some_and(|d| d.contains("macOS") && d.contains("Existing rules are kept"))
+        );
+        let add_entry = find_entry_row_by_title(
+            root,
+            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
+        )
+        .expect("add_window_title entry exists");
+        assert!(!add_entry.is_sensitive());
+
+        let row = find_row_by_key(root, "YouTube").expect("migrated rule row exists");
+        find_remove_button_in_row(&row)
+            .expect("remove button exists")
+            .emit_clicked();
+        assert!(!is_group_visible(&group));
+        ctx.blocks_nav.pop();
+
+        // 3. Supported platform shows the group even when empty and explains substring/wildcard matching.
+        let status = make_status(3, vec![]);
+        store.set_status(Ok(status), false);
+
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let group = find_preferences_group_by_title_prefix(root, "Window titles")
+            .expect("window_titles_group exists");
+        assert!(is_group_visible(&group));
+        assert!(group.description().is_some_and(|d| {
+            d.contains("Plain text matches anywhere in a title") && d.contains('*')
+        }));
+        let add_entry = find_entry_row_by_title(
+            root,
+            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
+        )
+        .expect("add_window_title entry exists");
+        assert!(add_entry.is_sensitive());
+        ctx.blocks_nav.pop();
+    });
+}

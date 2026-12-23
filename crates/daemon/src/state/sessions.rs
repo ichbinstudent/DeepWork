@@ -11,6 +11,7 @@ use deepwork_core::protocol::{
     SessionHistoryPage, SessionRecord, SessionTrigger, Stats,
 };
 
+use super::blocks::commitment_locked_error;
 use super::warnings::WarningKind;
 use super::{Daemon, MAX_SESSION_MINUTES, R, RequestError, seconds_text};
 
@@ -545,7 +546,7 @@ impl Daemon {
             }
             b.rt.undo_grace_until = if grace_until > now { grace_until } else { 0.0 };
         }
-        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.clear_cooldown_unlock();
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot.to_string();
@@ -703,13 +704,30 @@ impl Daemon {
             ));
         }
         let boot = self.boot_id.clone();
-        let b = self.block_mut(id)?;
-        if b.settings_locked(now, &boot) {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!("“{}” is locked. Unlock it first.", b.config.name),
-            ));
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            if b.settings_locked_for_window(now, &boot, in_window, in_undo_grace) {
+                return Err(RequestError::new(
+                    ErrorCode::Locked,
+                    format!("“{}” is locked. Unlock it first.", b.config.name),
+                ));
+            }
+            if let Some(start) =
+                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+            {
+                return Err(commitment_locked_error(&b.config, "cancelled", start, now));
+            }
         }
+        let b = self.block_mut(id)?;
         if b.config
             .one_off_sessions
             .iter()
@@ -796,7 +814,7 @@ impl Daemon {
         b.rt.session_start = 0.0;
         b.rt.pomodoro_override = None;
         b.rt.undo_grace_until = 0.0;
-        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.clear_cooldown_unlock();
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.pause_until = 0.0;
