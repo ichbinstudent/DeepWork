@@ -165,6 +165,28 @@ impl Ctx {
         self.show_toast(msg, gtk::AccessibleAnnouncementPriority::Medium);
     }
 
+    /// Show a non-blocking toast with an action button (such as "Undo") and
+    /// announce the message to assistive technologies.
+    pub fn toast_with_action(
+        &self,
+        msg: &str,
+        button_label: &str,
+        on_action: impl Fn() + 'static,
+    ) -> adw::Toast {
+        let t = adw::Toast::new(msg);
+        t.set_timeout(6);
+        t.set_button_label(Some(button_label));
+        let ran = std::cell::Cell::new(false);
+        t.connect_button_clicked(move |_| {
+            if !ran.replace(true) {
+                on_action();
+            }
+        });
+        self.toasts.add_toast(t.clone());
+        self.announce(msg, gtk::AccessibleAnnouncementPriority::Medium);
+        t
+    }
+
     /// Show an error toast and announce it at high priority to assistive
     /// technologies without moving keyboard focus.
     pub fn toast_error(&self, msg: &str) {
