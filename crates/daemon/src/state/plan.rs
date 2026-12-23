@@ -706,8 +706,8 @@ impl Daemon {
         let allowlist_active = !plan.allow_domains.is_empty();
         let websites = !plan.domains.is_empty() || allowlist_active;
         let metering_websites = !plan.meter_websites.is_empty() && self.caps.https_filter;
-        plan.block_doh =
-            (self.p.settings.block_doh || plan.block_tunnels || allowlist_active) && websites;
+        plan.block_doh = (self.p.settings.block_doh || plan.block_tunnels || allowlist_active)
+            && (websites || metering_websites);
         plan.https_filter =
             ((self.p.settings.https_filter || plan.block_tunnels || allowlist_active) && websites)
                 || metering_websites;

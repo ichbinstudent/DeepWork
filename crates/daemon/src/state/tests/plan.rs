@@ -2643,3 +2643,74 @@ fn bench_path_exception_plan_rebuild() {
         println!("{label}: median={median:.2} ms, avg={avg:.2} ms");
     }
 }
+
+#[test]
+fn website_metering_enables_block_doh_when_setting_enabled() {
+    // 1. Default settings (block_doh = true): website metering enables both
+    //    plan.https_filter and plan.block_doh even when no websites are blocked.
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("Linux"),
+    );
+    assert!(d.p.settings.block_doh);
+    let r = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Metered".into(),
+                websites: vec!["metered.example".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 10,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let id = r.data.as_str().unwrap().to_string();
+
+    let plan = d.tick(T, 1.0, 1.0);
+    assert!(plan.domains.is_empty());
+    assert!(plan.allow_domains.is_empty());
+    assert!(plan.meter_websites.contains_key(&id));
+    assert!(plan.https_filter);
+    assert!(plan.block_doh);
+
+    // 2. When settings.block_doh is explicitly disabled and no tunnel/allowlist
+    //    block is active, plan.block_doh stays false while plan.https_filter stays true.
+    let off = Settings {
+        block_doh: false,
+        ..d.p.settings.clone()
+    };
+    assert!(d.handle(Request::SetSettings { settings: off }, T + 1.0).ok);
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(plan.meter_websites.contains_key(&id));
+    assert!(plan.https_filter);
+    assert!(!plan.block_doh);
+
+    // 3. App-only usage metering does not enable plan.block_doh or plan.https_filter.
+    let mut d_apps = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("Linux"),
+    );
+    let r = d_apps.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "AppMetered".into(),
+                apps: vec!["discord".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 10,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let plan = d_apps.tick(T, 1.0, 1.0);
+    assert!(plan.meter_websites.is_empty());
+    assert!(!plan.https_filter);
+    assert!(!plan.block_doh);
+}
