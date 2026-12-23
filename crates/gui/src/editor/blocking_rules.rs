@@ -724,11 +724,41 @@ fn finish_import_guard(ed: &Editor, cancellable: &gio::Cancellable, focus_guard:
     focus_guard.restore_or_fallback(&[ed.add_site.upcast_ref(), ed.sites_search.upcast_ref()]);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IgnoredExceptionsReason {
+    AllowOnlyMode,
+    LockedBlock,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ImportFeedback {
+    pub(crate) added_sites: usize,
+    pub(crate) sites_over_limit: usize,
+    pub(crate) added_exceptions: usize,
+    pub(crate) exceptions_over_limit: usize,
+    pub(crate) ignored_exceptions: usize,
+    pub(crate) ignored_exceptions_reason: Option<IgnoredExceptionsReason>,
+    pub(crate) ignored_window_titles: usize,
+    pub(crate) ignored_apps: usize,
+    pub(crate) ignored_usage_limits: usize,
+    pub(crate) skipped: usize,
+}
+
+fn join_english_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn format_import_summary(added: usize, over_limit: usize, skipped: usize) -> String {
     format_import_summary_with_exceptions(added, over_limit, 0, 0, skipped)
 }
 
+#[cfg(test)]
 pub(crate) fn format_import_summary_with_exceptions(
     added_sites: usize,
     sites_over_limit: usize,
@@ -736,23 +766,87 @@ pub(crate) fn format_import_summary_with_exceptions(
     exceptions_over_limit: usize,
     skipped: usize,
 ) -> String {
-    let mut msg = if added_exceptions > 0 {
+    format_import_feedback(ImportFeedback {
+        added_sites,
+        sites_over_limit,
+        added_exceptions,
+        exceptions_over_limit,
+        skipped,
+        ..ImportFeedback::default()
+    })
+}
+
+pub(crate) fn format_import_feedback(feedback: ImportFeedback) -> String {
+    let mut msg = if feedback.added_exceptions > 0 {
         format!(
             "Imported {} and {}",
-            plural(added_sites, "website", "websites"),
-            plural(added_exceptions, "exception", "exceptions")
+            plural(feedback.added_sites, "website", "websites"),
+            plural(feedback.added_exceptions, "exception", "exceptions")
         )
     } else {
-        format!("Imported {}", plural(added_sites, "website", "websites"))
+        format!(
+            "Imported {}",
+            plural(feedback.added_sites, "website", "websites")
+        )
     };
-    let over_limit = sites_over_limit + exceptions_over_limit;
+    let over_limit = feedback.sites_over_limit + feedback.exceptions_over_limit;
     if over_limit > 0 {
         msg.push_str(&format!(", {over_limit} over the limit of {MAX_WEBSITES}"));
     }
-    if skipped > 0 {
-        msg.push_str(&format!(", skipped {}", plural(skipped, "line", "lines")));
+    if feedback.ignored_exceptions > 0 {
+        let count = plural(feedback.ignored_exceptions, "exception", "exceptions");
+        match feedback.ignored_exceptions_reason {
+            Some(IgnoredExceptionsReason::AllowOnlyMode) => {
+                msg.push_str(&format!(
+                    ", ignored {count} (allow-only mode does not use exceptions)"
+                ));
+            }
+            Some(IgnoredExceptionsReason::LockedBlock) => {
+                msg.push_str(&format!(
+                    ", ignored {count} (cannot add exceptions while locked)"
+                ));
+            }
+            None => {
+                msg.push_str(&format!(", ignored {count}"));
+            }
+        }
     }
-    msg.push_str(". Save to apply.");
+    if feedback.skipped > 0 {
+        msg.push_str(&format!(
+            ", skipped {}",
+            plural(feedback.skipped, "line", "lines")
+        ));
+    }
+    if feedback.added_sites > 0 || feedback.added_exceptions > 0 {
+        msg.push_str(". Save to apply.");
+    } else {
+        msg.push('.');
+    }
+
+    let mut non_website = Vec::new();
+    if feedback.ignored_window_titles > 0 {
+        non_website.push(plural(
+            feedback.ignored_window_titles,
+            "window title",
+            "window titles",
+        ));
+    }
+    if feedback.ignored_apps > 0 {
+        non_website.push(plural(feedback.ignored_apps, "app", "apps"));
+    }
+    if feedback.ignored_usage_limits > 0 {
+        non_website.push(plural(
+            feedback.ignored_usage_limits,
+            "daily limit",
+            "daily limits",
+        ));
+    }
+    if !non_website.is_empty() {
+        msg.push_str(&format!(
+            " {} can be imported via Settings backup import.",
+            join_english_list(&non_website)
+        ));
+    }
     msg
 }
 
@@ -761,7 +855,7 @@ fn import_sites(ed: &Rc<Editor>) {
         return;
     }
     let lists_filter = gtk::FileFilter::new();
-    lists_filter.set_name(Some("Domain lists"));
+    lists_filter.set_name(Some("Website lists, Cold Turkey (.ctb), and LeechBlock"));
     lists_filter.add_mime_type("text/plain");
     lists_filter.add_mime_type("application/json");
     lists_filter.add_pattern("hosts*");
@@ -815,32 +909,53 @@ fn import_sites(ed: &Rc<Editor>) {
                 };
                 match result {
                     Ok(parsed) => {
-                        let (added_sites, sites_over, added_exc, exc_over, skipped) = {
+                        let feedback = {
                             let mut draft = ed.draft.borrow_mut();
-                            let (added_sites, sites_over) =
+                            let (added_sites, sites_over_limit) =
                                 draft.import_unique_sites(parsed.domains);
-                            let mut skipped = parsed.skipped;
-                            let (added_exc, exc_over) = if draft.config.website_mode
-                                == WebsiteMode::Block
-                                && draft.can_add_exceptions()
-                            {
-                                draft.import_unique_exceptions(parsed.exceptions)
+                            let (
+                                added_exceptions,
+                                exceptions_over_limit,
+                                ignored_exceptions,
+                                ignored_exceptions_reason,
+                            ) = if parsed.exceptions.is_empty() {
+                                (0, 0, 0, None)
+                            } else if draft.config.website_mode != WebsiteMode::Block {
+                                (
+                                    0,
+                                    0,
+                                    parsed.exceptions.len(),
+                                    Some(IgnoredExceptionsReason::AllowOnlyMode),
+                                )
+                            } else if !draft.can_add_exceptions() {
+                                (
+                                    0,
+                                    0,
+                                    parsed.exceptions.len(),
+                                    Some(IgnoredExceptionsReason::LockedBlock),
+                                )
                             } else {
-                                skipped += parsed.exceptions.len();
-                                (0, 0)
+                                let (added, over) =
+                                    draft.import_unique_exceptions(parsed.exceptions);
+                                (added, over, 0, None)
                             };
-                            (added_sites, sites_over, added_exc, exc_over, skipped)
+                            ImportFeedback {
+                                added_sites,
+                                sites_over_limit,
+                                added_exceptions,
+                                exceptions_over_limit,
+                                ignored_exceptions,
+                                ignored_exceptions_reason,
+                                ignored_window_titles: parsed.ignored_window_titles,
+                                ignored_apps: parsed.ignored_apps,
+                                ignored_usage_limits: parsed.ignored_usage_limits,
+                                skipped: parsed.skipped,
+                            }
                         };
                         render_sites(&ed);
                         render_exceptions(&ed);
                         ed.site_error.clear();
-                        let msg = format_import_summary_with_exceptions(
-                            added_sites,
-                            sites_over,
-                            added_exc,
-                            exc_over,
-                            skipped,
-                        );
+                        let msg = format_import_feedback(feedback);
                         ed.site_status.set(&msg);
                         finish_import_guard(&ed, &cancellable, &focus_guard);
                     }
