@@ -8,6 +8,7 @@ fn menu_layout_ids() {
         None,
         0.0,
         Some(true),
+        false,
     );
     let m = Menu::build(items);
     let (id, _, children) = m.layout(0, -1);
@@ -46,12 +47,13 @@ fn item_property_serves_icon_accessible_desc() {
     frozen_status.frozen_until = 1800.0;
 
     let cases = [
-        compute(None, None, 0.0, Some(true)).0,
+        compute(None, None, 0.0, Some(true), false).0,
         compute(
             Some(&status(vec![block(false, false)])),
             None,
             0.0,
             Some(true),
+            false,
         )
         .0,
         compute(
@@ -59,6 +61,7 @@ fn item_property_serves_icon_accessible_desc() {
             None,
             0.0,
             Some(true),
+            false,
         )
         .0,
         compute(
@@ -66,10 +69,11 @@ fn item_property_serves_icon_accessible_desc() {
             None,
             0.0,
             Some(true),
+            false,
         )
         .0,
-        compute(Some(&status(vec![on_break])), None, 0.0, Some(true)).0,
-        compute(Some(&frozen_status), None, 0.0, Some(true)).0,
+        compute(Some(&status(vec![on_break])), None, 0.0, Some(true), false).0,
+        compute(Some(&frozen_status), None, 0.0, Some(true), false).0,
     ];
 
     for look in cases {
@@ -93,6 +97,7 @@ fn look_change_signals_emits_icon_and_tooltip_on_accessible_desc_change() {
         None,
         0.0,
         Some(true),
+        false,
     );
     let mut new = old.clone();
     assert_eq!(look_change_signals(&old, &new), LookSignals::default());
@@ -112,6 +117,7 @@ fn menu_props_includes_lock_label_and_icon() {
         None,
         0.0,
         Some(true),
+        false,
     );
     let m = Menu::build(items);
     let locked_active_id = m
