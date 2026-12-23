@@ -41,7 +41,8 @@ Repository settings the pipeline uses:
 5. Download every file of the draft, check them against `SHA256SUMS`, and install each one once
    on a clean machine.
 6. Finish the release notes (supported systems, known limitations) and publish the draft.
-7. Update package manifests and repositories (winget, AUR, APT/RPM repositories) once they exist.
+7. Update package manifests and repositories (winget, AUR, APT/RPM
+   repositories) once they exist. The pacman repository updates itself (see [ARCH.md](ARCH.md)).
 8. Watch new issues for a few days; be ready to ship a fix release.
 
 ## Manual checks before a release
@@ -64,11 +65,11 @@ skip the long manual checks except where the fix touches.
 
 ## How users hear about new versions
 
-DeepWork doesn't check for updates itself (it never contacts anything; see
-[PRIVACY.md](PRIVACY.md)). New versions are announced as GitHub releases: users can follow them
-with *Watch → Custom → Releases* on the repository, or the releases feed
-(`https://github.com/ichbinstudent/DeepWork/releases.atom`). Package repositories and winget,
-once available, update DeepWork with the rest of the system.
+DeepWork doesn't check for updates itself (see [PRIVACY.md](PRIVACY.md)). New versions are
+announced as GitHub releases: users can follow them with *Watch → Custom → Releases* on the
+repository, or the releases feed
+(`https://github.com/ichbinstudent/DeepWork/releases.atom`). The [pacman repository](ARCH.md), and
+other package repositories and winget once available, update DeepWork with the rest of the system.
 
 ## Still to set up
 

@@ -257,7 +257,6 @@ pub struct Daemon {
     announced_cooldowns: HashMap<String, i64>,
     cached_plan: Option<Arc<Plan>>,
     plan_dirty: bool,
-    #[allow(dead_code)]
     plan_generation: u64,
     /// The time zone of the last tick; schedules follow the system's.
     zone: Option<TimeZone>,

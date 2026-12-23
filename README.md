@@ -69,13 +69,19 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
 
   A block includes a list by reference, so lists get new entries when DeepWork is updated.
   While a block is locked, lists can be added but not removed.
-- **Import** your own website lists from a file: plain domains, hosts files (`0.0.0.0 example.com`)
-  or adblock rules (`||example.com^`). Up to 20,000 websites per block.
-- **Weekly schedule**: drag across a 7-day × 30-minute grid to choose when a block turns on.
+- **Custom lists**: your own website lists, shared between blocks and refreshed from a web address
+  whenever you ask.
+- **Import** your own website lists from a file: plain domains, hosts files (`0.0.0.0 example.com`),
+  adblock rules (`||example.com^`), or Cold Turkey and LeechBlock exports. Up to 20,000 websites per
+  block.
+- **Weekly schedule**: drag across a 7-day × 30-minute grid to choose when a block turns on. Skip or
+  pause it for a while, or use *Start Later* for a single session.
+- **Daily usage limits**: allow a number of minutes per day before a block turns on by itself.
 - **Locks**:
   - *Random text*: type N random characters to unlock (pasting is disabled)
   - *Password*: somebody else keeps the password (after 5 wrong guesses, each next one has to
     wait, up to 5 minutes)
+  - *Cooldown*: unlocks after a waiting time, if you still want to by then
   - *Until restart*: unlocks only after a reboot
   - *Strict*: no way out until the time is up
   - *Hardcore*: strict, and nobody gets administrator rights while it runs (see below)
@@ -92,10 +98,15 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
   blocking, locked, on a break, frozen, or the service is offline. On GNOME this needs the
   [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/).
   KDE and most other desktops support it out of the box. The countdown can be hidden from the menu.
+- **Floating mini-timer** and a **global shortcut** to start a block from anywhere.
+- **Automation hooks**: run your own commands when a block or a break starts or ends.
+- **[Browser extension](extension/README.md)** (optional): shows DeepWork's own block page on HTTPS
+  sites too, with your message or a redirect.
 - **Notifications** when an app is blocked or a block starts or ends.
 - **Clock-change protection**: changing the system clock doesn't end blocks early.
 - **CLI**: `deepworkctl status | start <block> <min> | stop <block> | unlock <block> | freeze <min> | locked`,
-  and `deepworkctl add <name> [--lock none|random|strict] <site|list:ID|app:NAME>… | delete <block> | lists` to
+  `break`, `pause-schedule`, `events` and more (see `deepworkctl --help`),
+  and `deepworkctl add <name> [--lock none|random|cooldown|strict] <site|list:ID|app:NAME>… | delete <block> | lists` to
   manage blocks without the app.
 
 ## Hardcore mode
@@ -154,7 +165,8 @@ cd deepwork-*-linux-x86_64
 ```
 
 The binaries need systemd, GTK ≥ 4.14 and libadwaita ≥ 1.7 (Debian 13, Ubuntu 25.04, Fedora 42,
-Arch or newer); `nftables` for the encrypted-DNS blocking and HTTPS filtering.
+Arch or newer); `nftables` for the encrypted-DNS blocking and HTTPS filtering, and
+`curl` to refresh custom lists.
 
 ### Linux, from source
 
@@ -205,8 +217,8 @@ Installing an older version over a newer one is refused (uninstall first).
 
 On Windows, DeepWork blocks websites through the hosts file and browser policies (Chrome, Edge, Brave
 and Firefox), so proxy and VPN extensions in those browsers don't get around a block. Blocked apps
-are closed. Freeze, the network filter and the hardcore lock aren't available yet; the app leaves
-them out.
+are closed, and Freeze locks the screen. The network protections and the hardcore lock aren't
+available yet; the app leaves them out.
 Everything also works from the command line:
 
 ```powershell
@@ -284,8 +296,8 @@ the lock menu).
 | Browser policies | ✅ | Firefox only (untested) | ✅ registry + Firefox |
 | App blocking | ✅ | — | ✅ |
 | Encrypted DNS / HTTPS filter / VPN blocking | ✅ | — | — |
-| Freeze | ✅ | — | — |
-| *Until restart* lock | ✅ | ✅ (untested) | — |
+| Freeze | ✅ | — | ✅ |
+| *Until restart* lock | ✅ | ✅ (untested) | ✅ |
 | Hardcore lock | ✅ | — | — |
 | Service ↔ app connection | Unix socket | Unix socket | named pipe |
 | App | ✅ | — | ✅ |
@@ -344,8 +356,19 @@ cargo fmt --all
 
 # Run the service unprivileged in a sandbox and point the app at it:
 cargo run -p deepwork-daemon -- --sandbox /tmp/dw --socket /tmp/dw.sock &
-DEEPWORK_SOCKET=/tmp/dw.sock cargo run -p deepwork
+DEEPWORK_SOCKET=/tmp/dw.sock XDG_CONFIG_HOME=/tmp/dw cargo run -p deepwork
 ```
+
+On Windows the socket is a named pipe (PowerShell):
+
+```powershell
+Start-Process cargo 'run -p deepwork-daemon -- --sandbox C:\tmp\dw --socket \\.\pipe\deepwork-dev'
+$env:DEEPWORK_SOCKET = '\\.\pipe\deepwork-dev'
+$env:XDG_CONFIG_HOME = 'C:\tmp\dw'
+cargo run -p deepwork
+```
+
+Without `XDG_CONFIG_HOME` the sandboxed app reads and changes your own app preferences.
 
 In `--sandbox` mode the daemon keeps its hosts file, policies and state under the given directory
 and doesn't run system commands. It can still close your own processes that match a running block,

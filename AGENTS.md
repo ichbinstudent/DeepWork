@@ -99,10 +99,19 @@ for f in .github/scripts/*.ps1; do
 done
 ```
 
-Run the Windows E2E Defender fallback unit test (cross-platform with `pwsh` on Windows, Linux, and macOS; matches `.github/workflows/ci.yml` `portable` job):
+Run the Windows E2E Defender fallback and stop-block unit tests (cross-platform with `pwsh` on Windows, Linux, and macOS; matches `.github/workflows/ci.yml` `portable` job):
 
 ```sh
 pwsh -NoProfile -File .github/scripts/test-windows-e2e-defender.ps1
+pwsh -NoProfile -File .github/scripts/test-windows-e2e-stop-block.ps1
+```
+
+### Browser Extension (`extension/`)
+
+Requires Node.js (matches the `.github/workflows/ci.yml` `portable` job):
+
+```sh
+node --test extension/tests/rules.test.mjs
 ```
 
 ### Linux Desktop Metadata (`data/`)
@@ -133,7 +142,8 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just test` / `just test-portable` — tests (full workspace / portable crates)
 - `just deny` — `cargo-deny` check
 - `just check-ps1` — `.github/scripts/*.ps1` ASCII and AST check
-- `just test-ps1` — Windows E2E Defender fallback unit test (`.github/scripts/test-windows-e2e-defender.ps1`, cross-platform with `pwsh`)
+- `just test-ps1` — Windows E2E Defender fallback unit test and stop-block helper test (`.github/scripts/test-windows-e2e-defender.ps1` and `.github/scripts/test-windows-e2e-stop-block.ps1`, cross-platform with `pwsh`)
+- `just test-extension` — browser extension tests (`node --test extension/tests/rules.test.mjs`, when `node` is installed)
 - `just check-linux-meta` — `desktop-file-validate` and `appstreamcli`
 - `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
 - `just actionlint` — `actionlint` across `.github/workflows/*.yml`
@@ -142,8 +152,8 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just check-containers` — verify all `.github/workflows/*.yml` `container:` images are pinned to `@sha256:` digests
 - `just namcap` — optional `namcap` lint of `packaging/arch/PKGBUILD` when `namcap` is installed
 - `just lint-scripts` — `shellcheck`, `actionlint`, `check-py`, `check-ruleset`, `check-containers`, `namcap`
-- `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`, `test-ps1`
-- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `test-ps1`, `check-linux-meta`, `lint-scripts`)
+- `just check-portable` — `fmt`, `clippy-portable`, `test-portable`, `check-ps1`, `test-ps1`, `test-extension`
+- `just check-all` — full local CI suite (`fmt`, `clippy`, `test`, `deny`, `check-ps1`, `test-ps1`, `test-extension`, `check-linux-meta`, `lint-scripts`)
 
 ## Linux Packaging and Package Lints
 

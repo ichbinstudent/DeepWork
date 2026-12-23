@@ -76,6 +76,16 @@ test-ps1:
         echo "warning: 'pwsh' not installed; skipping Windows E2E PowerShell unit tests." >&2
     fi
 
+# Run the browser extension tests when Node.js is installed (ci.yml: portable -> Test the browser extension)
+test-extension:
+    #!/bin/sh
+    set -eu
+    if command -v node >/dev/null 2>&1; then
+        node --test extension/tests/rules.test.mjs
+    else
+        echo "warning: 'node' not installed; skipping browser extension tests." >&2
+    fi
+
 # Validate Linux desktop entry and AppStream metadata (ci.yml: linux-packages -> Lint)
 check-linux-meta:
     desktop-file-validate data/*.desktop
@@ -119,7 +129,7 @@ namcap:
 lint-scripts: shellcheck actionlint check-py check-ruleset check-containers namcap
 
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
-check-portable: fmt clippy-portable test-portable check-ps1 test-ps1
+check-portable: fmt clippy-portable test-portable check-ps1 test-ps1 test-extension
 
 # Run the full local CI suite
-check-all: fmt clippy test deny check-ps1 test-ps1 check-linux-meta lint-scripts
+check-all: fmt clippy test deny check-ps1 test-ps1 test-extension check-linux-meta lint-scripts

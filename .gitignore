@@ -1,4 +1,9 @@
 /target/
+# MSYS2 builds, see AGENTS.md
+/target-gnu/
+/.cargo-gnu/
+# Packages
+/dist/
 *.rs.bk
 *.swp
 *~
