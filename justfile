@@ -65,14 +65,15 @@ check-ps1:
         echo "warning: 'pwsh' not installed; skipping PowerShell AST syntax check (ASCII check passed)." >&2
     fi
 
-# Run the Windows E2E Defender fallback unit test (ci.yml: portable; works on Windows, Linux, and macOS with pwsh)
+# Run the Windows E2E PowerShell unit tests (ci.yml: portable; works on Windows, Linux, and macOS with pwsh)
 test-ps1:
     #!/bin/sh
     set -eu
     if command -v pwsh >/dev/null 2>&1; then
         pwsh -NoProfile -File .github/scripts/test-windows-e2e-defender.ps1
+        pwsh -NoProfile -File .github/scripts/test-windows-e2e-stop-block.ps1
     else
-        echo "warning: 'pwsh' not installed; skipping Windows E2E Defender fallback test." >&2
+        echo "warning: 'pwsh' not installed; skipping Windows E2E PowerShell unit tests." >&2
     fi
 
 # Validate Linux desktop entry and AppStream metadata (ci.yml: linux-packages -> Lint)
