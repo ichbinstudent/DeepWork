@@ -2698,7 +2698,6 @@ impl Drop for MockUnlockDaemon {
     }
 }
 
-#[cfg(unix)]
 fn pump_until(mut cond: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
     let main_ctx = gtk::glib::MainContext::default();
     let deadline = std::time::Instant::now() + timeout;
