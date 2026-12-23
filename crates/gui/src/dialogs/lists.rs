@@ -271,6 +271,43 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
     });
 }
 
+pub(super) fn build_website_editor(
+    initial_text: &str,
+) -> (gtk::Label, gtk::TextView, gtk::ScrolledWindow) {
+    let buffer = gtk::TextBuffer::new(None);
+    if !initial_text.is_empty() {
+        buffer.set_text(initial_text);
+    }
+
+    let sites_heading = crate::a11y::heading_label(
+        "Websites (one per line, or paste hosts / adblock rules)",
+        2,
+        "heading",
+    );
+    sites_heading.set_xalign(0.0);
+
+    let text_view = gtk::TextView::builder()
+        .buffer(&buffer)
+        .accepts_tab(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(8)
+        .right_margin(8)
+        .build();
+    crate::a11y::set_labelled_by(&text_view, &[sites_heading.upcast_ref()]);
+
+    let text_scroller = gtk::ScrolledWindow::builder()
+        .child(&text_view)
+        .min_content_height(220)
+        .vexpand(true)
+        .css_classes(["card"])
+        .build();
+
+    (sites_heading, text_view, text_scroller)
+}
+
 /// Create or edit a reusable custom website list, with optional client-side
 /// HTTPS URL fetch and preview off the GTK main thread.
 pub fn edit_custom_list(
@@ -317,31 +354,12 @@ pub fn edit_custom_list(
         .visible(false)
         .build();
 
-    let buffer = gtk::TextBuffer::new(None);
-    if let Some(ref cl) = existing {
-        buffer.set_text(&cl.websites.join("\n"));
-    }
-    let text_view = gtk::TextView::builder()
-        .buffer(&buffer)
-        .monospace(true)
-        .wrap_mode(gtk::WrapMode::WordChar)
-        .top_margin(8)
-        .bottom_margin(8)
-        .left_margin(8)
-        .right_margin(8)
-        .build();
-    let text_scroller = gtk::ScrolledWindow::builder()
-        .child(&text_view)
-        .min_content_height(220)
-        .vexpand(true)
-        .css_classes(["card"])
-        .build();
-
-    let sites_heading = gtk::Label::builder()
-        .label("Websites (one per line, or paste hosts / adblock rules)")
-        .xalign(0.0)
-        .css_classes(["heading"])
-        .build();
+    let initial_websites = existing
+        .as_ref()
+        .map(|cl| cl.websites.join("\n"))
+        .unwrap_or_default();
+    let (sites_heading, text_view, text_scroller) = build_website_editor(&initial_websites);
+    let buffer = text_view.buffer();
 
     let save_btn = gtk::Button::builder()
         .label(if is_new { "Create List" } else { "Save List" })
