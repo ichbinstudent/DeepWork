@@ -585,11 +585,13 @@ impl Enforcer {
                 || periodic_policies)
         {
             self.policies.last_policies_check = Instant::now();
-            match p.apply_with_options(
+            let processes = self.killer.as_ref().map(Killer::process_table);
+            match p.apply_with_options_and_processes(
                 browser_priority,
                 allowed_arg,
                 &plan.browser_exceptions,
                 policy_options,
+                processes,
             ) {
                 Ok(()) => {
                     self.policies.policies_dirty = false;

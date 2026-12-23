@@ -25,7 +25,7 @@ pub(crate) use ctx::CustomListRefreshGuard;
 pub use ctx::{ConfirmDiscardFn, Ctx, DiscardAction, EditorReturnTarget, EditorTarget};
 
 #[cfg(test)]
-use banners::{state_recovery_banner, version_mismatch_banner};
+use banners::{browser_policy_banner, state_recovery_banner, version_mismatch_banner};
 #[cfg(test)]
 use debug::{
     DEBUG_SHOT_DEADLINE, DebugShotAction, DebugShotProbe, DebugShotTarget, decide_debug_shot,
@@ -81,6 +81,7 @@ pub fn build_with_hotkeys(
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&shell_banners.mismatch);
     column.append(&shell_banners.recovery);
+    column.append(&shell_banners.browser_policy);
     column.append(&top);
     top.set_vexpand(true);
     toasts.set_child(Some(&column));
@@ -213,7 +214,7 @@ impl ShellUpdater {
 
     fn update_offline(&self) {
         self.banners
-            .hide_recovery(&[self.offline.retry_btn.upcast_ref()]);
+            .hide_online_banners(&[self.offline.retry_btn.upcast_ref()]);
         let err = self.ctx.store.error();
         log_offline_error(err.as_ref(), &self.last_offline_error);
         let presentation = offline::offline_presentation(err.as_ref());

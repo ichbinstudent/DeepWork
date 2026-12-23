@@ -21,6 +21,9 @@ use deepwork_core::model::{
 use deepwork_core::protocol::{BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus};
 use serde_json::{Map, Value, json};
 
+use crate::platform::ProcessTable;
+use crate::procs::Proc;
+
 pub const POLICY_FILE: &str = "deepwork.json";
 
 /// A Chromium-based browser that reads JSON policy files from a directory.
@@ -565,7 +568,92 @@ struct FirefoxCache {
     last_policy_path: Option<PathBuf>,
     last_policy_stamp: Option<FileStamp>,
     restart_required: bool,
+    /// `(pid, start_time)` pairs of Firefox processes running when
+    /// `policies.json` was last updated. `None` when process tracking is
+    /// unavailable (e.g. macOS), preserving `restart_required` until idle.
+    stale_firefox_procs: Option<HashSet<(u32, u64)>>,
     exceptions_suppressed: usize,
+}
+
+fn proc_basename(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
+}
+
+fn is_firefox_binary_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let without_deleted = lower.strip_suffix(" (deleted)").unwrap_or(&lower);
+    let stem = without_deleted
+        .strip_suffix(".exe")
+        .unwrap_or(without_deleted);
+    matches!(
+        stem,
+        "firefox"
+            | "firefox-bin"
+            | "firefox-esr"
+            | "firefox-esr-bin"
+            | "firefox-beta"
+            | "firefox-beta-bin"
+            | "firefox-nightly"
+            | "firefox-nightly-bin"
+            | "firefox-developer-edition"
+            | "firefox-developer-edition-bin"
+    )
+}
+
+fn is_firefox_app_id(app_id: &str) -> bool {
+    matches!(
+        app_id.trim().to_ascii_lowercase().as_str(),
+        "org.mozilla.firefox"
+            | "org.mozilla.firefox.esr"
+            | "firefox"
+            | "firefox-esr"
+            | "firefox_firefox"
+            | "snap.firefox.firefox"
+    )
+}
+
+/// Whether `p` belongs to a user Firefox process (standard, ESR, Beta/Nightly,
+/// Flatpak, Snap, or Windows) without matching unrelated helper tools.
+pub(crate) fn is_firefox_process(p: &Proc) -> bool {
+    if p.privileged {
+        return false;
+    }
+    is_firefox_binary_name(proc_basename(&p.exe))
+        || is_firefox_binary_name(proc_basename(&p.argv0))
+        || is_firefox_binary_name(&p.comm)
+        || p.app_id.as_deref().is_some_and(is_firefox_app_id)
+}
+
+fn running_firefox_procs(processes: &dyn ProcessTable) -> HashSet<(u32, u64)> {
+    processes
+        .list()
+        .into_iter()
+        .filter(is_firefox_process)
+        .map(|p| (p.pid, p.start_time))
+        .collect()
+}
+
+fn refresh_firefox_restart_required(ff: &mut FirefoxCache, processes: Option<&dyn ProcessTable>) {
+    if !ff.restart_required {
+        return;
+    }
+    let (Some(stale), Some(table)) = (ff.stale_firefox_procs.as_mut(), processes) else {
+        return;
+    };
+    let live: HashSet<(u32, u64)> = table
+        .list()
+        .into_iter()
+        .map(|p| (p.pid, p.start_time))
+        .collect();
+    stale.retain(|id| live.contains(id));
+    if stale.is_empty() {
+        ff.restart_required = false;
+        ff.stale_firefox_procs = None;
+    }
 }
 
 impl FirefoxCache {
@@ -822,12 +910,28 @@ impl Policies {
 
     /// Like [`Self::apply`], coordinating URL filter deferral with the
     /// companion browser extension via `options`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_with_options(
         &self,
         domains: &[String],
         allowed: Option<&[String]>,
         exceptions: &[String],
         options: PolicyOptions,
+    ) -> std::io::Result<()> {
+        self.apply_with_options_and_processes(domains, allowed, exceptions, options, None)
+    }
+
+    /// Like [`Self::apply_with_options`], inspecting `processes` (when
+    /// available on this platform) to track pre-existing Firefox processes
+    /// across policy updates and clear `firefox_restart_required` once they
+    /// exit.
+    pub fn apply_with_options_and_processes(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        options: PolicyOptions,
+        processes: Option<&dyn ProcessTable>,
     ) -> std::io::Result<()> {
         let inactive = domains.is_empty() && allowed.is_none();
         let chromium_slices = PolicySlices::for_chromium(domains, allowed, exceptions);
@@ -855,6 +959,7 @@ impl Policies {
             exceptions,
             &firefox_slices,
             options.defer_firefox_url_filter,
+            processes,
         );
         let status = build_status(
             chromium_files,
@@ -954,6 +1059,7 @@ impl Policies {
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_firefox(
         &self,
         inactive: bool,
@@ -962,6 +1068,7 @@ impl Policies {
         exceptions: &[String],
         slices: &PolicySlices<'_>,
         defer_url_filter: bool,
+        processes: Option<&dyn ProcessTable>,
     ) -> BackendOutcome {
         let mut outcome = BackendOutcome::default();
         let Some((policy, markers)) = self.layout.firefox else {
@@ -1013,6 +1120,7 @@ impl Policies {
             {
                 let mut guard = self.lock_cache();
                 guard.firefox.restart_required = false;
+                guard.firefox.stale_firefox_procs = None;
                 guard.firefox.exceptions_suppressed = 0;
             }
             outcome.browsers.push(BrowserEntry {
@@ -1029,6 +1137,7 @@ impl Policies {
             exceptions,
             slices,
             defer_url_filter,
+            processes,
         ) {
             Ok((restart_required, exceptions_suppressed)) => {
                 outcome.firefox_restart_required = restart_required;
@@ -1199,6 +1308,7 @@ impl Policies {
         self.state_dir.join("firefox-policies.orig.json")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_firefox(
         &self,
         policy: &str,
@@ -1207,6 +1317,7 @@ impl Policies {
         exceptions: &[String],
         slices: &PolicySlices<'_>,
         defer_url_filter: bool,
+        processes: Option<&dyn ProcessTable>,
     ) -> std::io::Result<(bool, usize)> {
         let file = self.path(policy);
         let dir = file.parent().unwrap_or(Path::new("/"));
@@ -1225,6 +1336,7 @@ impl Policies {
             && let Some(cached_backup) = ff.backup.as_ref()
             && file_stamp(&backup).as_ref() == Some(&cached_backup.stamp)
         {
+            refresh_firefox_restart_required(ff, processes);
             return Ok((ff.restart_required, ff.exceptions_suppressed));
         }
 
@@ -1259,7 +1371,24 @@ impl Policies {
                 serde_json::to_string_pretty(&out.value)?.as_bytes(),
                 0o644,
             )?;
-            ff.restart_required = true;
+            match processes {
+                Some(table) => {
+                    let running = running_firefox_procs(table);
+                    if running.is_empty() {
+                        ff.restart_required = false;
+                        ff.stale_firefox_procs = None;
+                    } else {
+                        ff.restart_required = true;
+                        ff.stale_firefox_procs = Some(running);
+                    }
+                }
+                None => {
+                    ff.restart_required = true;
+                    ff.stale_firefox_procs = None;
+                }
+            }
+        } else {
+            refresh_firefox_restart_required(ff, processes);
         }
         ff.exceptions_suppressed = out.exceptions_suppressed;
         ff.last_domains = Some(slices.domains.to_vec());
@@ -1285,6 +1414,7 @@ impl Policies {
         ff.last_policy_path = None;
         ff.last_policy_stamp = None;
         ff.restart_required = false;
+        ff.stale_firefox_procs = None;
         ff.exceptions_suppressed = 0;
 
         let Ok((orig, original)) = ff.load_backup(&backup, false) else {
@@ -1328,6 +1458,7 @@ impl Policies {
             let mut guard = self.lock_cache();
             guard.chromium = None;
             guard.firefox.restart_required = false;
+            guard.firefox.stale_firefox_procs = None;
             guard.firefox.exceptions_suppressed = 0;
             guard.status = BrowserPolicyStatus::default();
         }

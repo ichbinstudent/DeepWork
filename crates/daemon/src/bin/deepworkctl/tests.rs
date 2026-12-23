@@ -3050,3 +3050,185 @@ fn custom_list_commands_handle_cooldown_refusal() {
     let _ = handle.join();
     let _ = std::fs::remove_file(&sock_path);
 }
+
+#[test]
+fn write_status_prints_browser_policy_and_net_error_warnings_and_omits_when_clean() {
+    use deepwork_core::protocol::{BrowserPolicyStatus, NetStatus};
+
+    // Clean status omits any warning lines.
+    let clean = Status::default();
+    let mut clean_buf = Vec::new();
+    write_status(&clean, 1_000.0, &mut clean_buf).unwrap();
+    let clean_out = String::from_utf8(clean_buf).unwrap();
+    assert!(!clean_out.contains("Warning:"));
+
+    // Active browser policy warnings and net.error all appear above blocks.
+    let warned = Status {
+        browser_policies: BrowserPolicyStatus {
+            error: Some("permission denied".into()),
+            firefox_skipped_non_admin: true,
+            firefox_restart_required: true,
+            chromium_blocked_truncated: 3,
+            chromium_allowed_truncated: 1,
+            firefox_blocked_truncated: 2,
+            firefox_allowed_truncated: 0,
+            firefox_exceptions_suppressed: 1,
+            ..Default::default()
+        },
+        net: NetStatus {
+            error: Some("nftables failed".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut buf = Vec::new();
+    write_status(&warned, 1_000.0, &mut buf).unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("Warning: Browser policy update failed: permission denied"));
+    assert!(out.contains("Warning: Firefox was skipped"));
+    assert!(out.contains("Warning: Restart Firefox to apply the updated website block."));
+    assert!(out.contains(
+        "Warning: Chromium domain limit reached (3 blocked domains and 1 allowed domain"
+    ));
+    assert!(out.contains("Warning: Firefox domain limit reached (2 blocked domains"));
+    assert!(out.contains("Warning: Stricter Firefox rules active (1 exception was suppressed"));
+    assert!(out.contains("Warning: Website protection error: nftables failed"));
+    let warn_pos = out.find("Warning:").unwrap();
+    let empty_pos = out.find("No blocks yet.").unwrap();
+    assert!(warn_pos < empty_pos);
+}
+
+#[cfg(unix)]
+#[test]
+fn cmd_start_prints_active_browser_policy_and_net_warnings() {
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    use deepwork_core::protocol::{BrowserPolicyStatus, NetStatus, Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-start-warn-{}-{:?}-{}.sock",
+        std::process::id(),
+        thread::current().id(),
+        now().to_bits(),
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+
+    let started = Arc::new(AtomicBool::new(false));
+    let started_bg = Arc::clone(&started);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => {
+                                let is_started = started_bg.load(Ordering::SeqCst);
+                                let mut blk = BlockStatus {
+                                    id: "blk-1".into(),
+                                    config: BlockConfig {
+                                        name: "Focus".into(),
+                                        websites: vec!["example.com".into()],
+                                        lock: LockKind::None,
+                                        ..Default::default()
+                                    },
+                                    active: is_started,
+                                    enforcing: is_started,
+                                    ..Default::default()
+                                };
+                                if is_started {
+                                    blk.session_until = 2_800.0;
+                                }
+                                let status = Status {
+                                    now: 1_000.0,
+                                    blocks: vec![blk],
+                                    browser_policies: if is_started {
+                                        BrowserPolicyStatus {
+                                            firefox_restart_required: true,
+                                            ..Default::default()
+                                        }
+                                    } else {
+                                        Default::default()
+                                    },
+                                    net: if is_started {
+                                        NetStatus {
+                                            error: Some("firewall down".into()),
+                                            ..Default::default()
+                                        }
+                                    } else {
+                                        Default::default()
+                                    },
+                                    ..Default::default()
+                                };
+                                Response::ok(status)
+                            }
+                            Request::StartBlock { .. } => {
+                                started_bg.store(true, Ordering::SeqCst);
+                                Response::ok(())
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let mut out = Vec::new();
+    crate::commands::cmd_start_to(&client, &["Focus", "30"], &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("Started “Focus”"),
+        "unexpected output: {text}"
+    );
+    assert!(
+        text.contains("Warning: Restart Firefox to apply the updated website block."),
+        "missing Firefox restart warning: {text}"
+    );
+    assert!(
+        text.contains("Warning: Website protection error: firewall down"),
+        "missing net error warning: {text}"
+    );
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+}

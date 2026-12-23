@@ -20,8 +20,8 @@ use deepwork_core::{describe_schedule, format_duration, format_time, now};
 use crate::format::{
     UnlockPrompt, format_break_message, format_competitor_import_note, format_cooldown_pending,
     format_cooldown_requested, format_end_break_message, format_import_summary,
-    format_schedule_message, format_start_message, format_unlock_success, unlock_prompt,
-    write_event, write_status, write_status_json,
+    format_runtime_warnings, format_schedule_message, format_start_message, format_unlock_success,
+    unlock_prompt, write_event, write_status, write_status_json,
 };
 use crate::parse::{
     DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_cancel_scheduled,
@@ -190,6 +190,15 @@ fn require_strict_confirmation(
 }
 
 pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
+    let mut stdout = io::stdout().lock();
+    cmd_start_to(client, rest, &mut stdout)
+}
+
+pub(crate) fn cmd_start_to(
+    client: &Client,
+    rest: &[&str],
+    out: &mut impl Write,
+) -> Result<(), CliExit> {
     let args = parse_start(rest).map_err(CliExit::fail)?;
     let s = client.status().map_err(CliExit::fail)?;
     let b = find(&s.blocks, args.key).map_err(CliExit::fail)?;
@@ -204,7 +213,7 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
         client
             .schedule_session(&b.id, start_ts, end_ts)
             .map_err(CliExit::fail)?;
-        println!("{}", format_schedule_message(b, start_ts, end_ts));
+        writeln!(out, "{}", format_schedule_message(b, start_ts, end_ts)).map_err(CliExit::fail)?;
         return Ok(());
     }
     let m = resolve_start_minutes(&args.target, b, now_ts, &zone).map_err(CliExit::fail)?;
@@ -219,7 +228,10 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
     } else {
         now()
     };
-    println!("{}", format_start_message(b, after, m, t));
+    writeln!(out, "{}", format_start_message(b, after, m, t)).map_err(CliExit::fail)?;
+    for warning in format_runtime_warnings(&after_status) {
+        writeln!(out, "{warning}").map_err(CliExit::fail)?;
+    }
     Ok(())
 }
 

@@ -5,8 +5,8 @@ use std::io::{self, Write};
 use deepwork_core::import::{CompetitorSummary, competitor_summary_clauses, import_report_clauses};
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::{
-    BlockStatus, Event, ImportReport, StateRecoveryOutcome, StateRecoveryStatus, Status,
-    UnlockScope,
+    BlockStatus, BrowserPolicyStatus, Event, ImportReport, NetStatus, StateRecoveryOutcome,
+    StateRecoveryStatus, Status, UnlockScope,
 };
 use deepwork_core::{format_duration, format_time};
 
@@ -410,9 +410,87 @@ pub(crate) fn format_state_recovery_warning(recovery: &StateRecoveryStatus) -> S
     lines.join("\n")
 }
 
+fn format_domain_truncation(blocked: usize, allowed: usize) -> String {
+    let mut parts = Vec::new();
+    if blocked > 0 {
+        parts.push(format!(
+            "{blocked} blocked {}",
+            if blocked == 1 { "domain" } else { "domains" }
+        ));
+    }
+    if allowed > 0 {
+        parts.push(format!(
+            "{allowed} allowed {}",
+            if allowed == 1 { "domain" } else { "domains" }
+        ));
+    }
+    parts.join(" and ")
+}
+
+pub(crate) fn format_browser_policy_warnings(bp: &BrowserPolicyStatus) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(err) = bp.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        lines.push(format!("Warning: Browser policy update failed: {err}"));
+    }
+    if bp.firefox_skipped_non_admin {
+        lines.push(
+            "Warning: Firefox was skipped because its policy folder can be changed by \
+             non-administrators."
+                .to_string(),
+        );
+    }
+    if bp.firefox_restart_required {
+        lines.push("Warning: Restart Firefox to apply the updated website block.".to_string());
+    }
+    if bp.chromium_blocked_truncated > 0 || bp.chromium_allowed_truncated > 0 {
+        lines.push(format!(
+            "Warning: Chromium domain limit reached ({} exceed Chromium's 1,000-entry policy limit).",
+            format_domain_truncation(bp.chromium_blocked_truncated, bp.chromium_allowed_truncated),
+        ));
+    }
+    if bp.firefox_blocked_truncated > 0 || bp.firefox_allowed_truncated > 0 {
+        lines.push(format!(
+            "Warning: Firefox domain limit reached ({} exceed Firefox's 1,000-entry policy limit).",
+            format_domain_truncation(bp.firefox_blocked_truncated, bp.firefox_allowed_truncated),
+        ));
+    }
+    if bp.firefox_exceptions_suppressed > 0 {
+        let count = bp.firefox_exceptions_suppressed;
+        let noun = if count == 1 {
+            "exception was"
+        } else {
+            "exceptions were"
+        };
+        lines.push(format!(
+            "Warning: Stricter Firefox rules active ({count} {noun} suppressed due to conflicting blocks)."
+        ));
+    }
+    lines
+}
+
+pub(crate) fn format_net_error_warning(net: &NetStatus) -> Option<String> {
+    let err = net
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())?;
+    Some(format!("Warning: Website protection error: {err}"))
+}
+
+pub(crate) fn format_runtime_warnings(s: &Status) -> Vec<String> {
+    let mut lines = format_browser_policy_warnings(&s.browser_policies);
+    if let Some(net_warn) = format_net_error_warning(&s.net) {
+        lines.push(net_warn);
+    }
+    lines
+}
+
 pub(crate) fn write_status(s: &Status, t: f64, out: &mut impl Write) -> io::Result<()> {
     if let Some(recovery) = s.state_recovery.as_ref() {
         writeln!(out, "{}", format_state_recovery_warning(recovery))?;
+    }
+    for warning in format_runtime_warnings(s) {
+        writeln!(out, "{warning}")?;
     }
     if s.frozen_until > t {
         writeln!(out, "❄  Frozen for {}", format_duration(s.frozen_until - t))?;

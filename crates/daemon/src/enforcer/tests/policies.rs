@@ -311,3 +311,94 @@ fn apply_shared_preserves_retries_periodic_checks_and_change_detection() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn reconcile_browser_policies_clears_firefox_restart_after_process_exit() {
+    use std::sync::Mutex;
+
+    use crate::platform::ProcessTable;
+    use crate::procs::Proc;
+
+    struct SharedProcs {
+        procs: Arc<Mutex<Vec<Proc>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ProcessTable for SharedProcs {
+        fn list(&self) -> Vec<Proc> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.procs.lock().unwrap().clone()
+        }
+
+        fn terminate(&self, _processes: &[Proc], _force: bool) {}
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "dw-enforcer-ff-restart-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("state")).unwrap();
+
+    let opts = Options {
+        root: root.clone(),
+        state_dir: root.join("state"),
+        sandbox: true,
+        force_net: false,
+        filter_uid_min: 1000,
+        filter_ports: (0, 0),
+    };
+    let procs_state = Arc::new(Mutex::new(vec![Proc {
+        pid: 4242,
+        start_time: 777,
+        comm: "firefox".into(),
+        exe: "/usr/lib/firefox/firefox".into(),
+        ..Default::default()
+    }]));
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let mut plat = crate::platform::unsupported(&opts);
+    plat.browsers = Some(crate::browser::Layout {
+        chromium: &[],
+        chromium_store: None,
+        firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+    });
+    plat.processes = Some(Box::new(SharedProcs {
+        procs: Arc::clone(&procs_state),
+        calls: Arc::clone(&list_calls),
+    }));
+
+    let resolver = Resolver::new(Arc::new(|_| vec![]), 1, Duration::from_secs(1));
+    let mut enforcer = Enforcer::with_resolver(plat, &opts, resolver, Duration::ZERO);
+    let plan = plan_for(&["example.com"], false);
+
+    // Tick 1: policies.json written while Firefox is running -> restart_required = true.
+    enforcer.apply(&plan);
+    assert!(enforcer.browser_policy_status().firefox_restart_required);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    // Tick 2: within 5s interval -> no extra ProcessTable::list() scan.
+    enforcer.apply(&plan);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    // Firefox restarts (old PID exits, new PID starts); next 5s periodic reconciliation clears flag.
+    *procs_state.lock().unwrap() = vec![Proc {
+        pid: 5353,
+        start_time: 999,
+        comm: "firefox".into(),
+        exe: "/usr/lib/firefox/firefox".into(),
+        ..Default::default()
+    }];
+    enforcer.policies.last_policies_check = Instant::now() - Duration::from_secs(6);
+    enforcer.apply(&plan);
+    assert!(!enforcer.browser_policy_status().firefox_restart_required);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+    // Subsequent 5s periodic check while already enforcing does not scan processes.
+    enforcer.policies.last_policies_check = Instant::now() - Duration::from_secs(6);
+    enforcer.apply(&plan);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}

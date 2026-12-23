@@ -2416,6 +2416,106 @@ fn state_recovery_banner_shows_announces_and_dismisses() {
 }
 
 #[test]
+fn browser_policy_banner_prioritizes_warnings_and_hides_when_clean() {
+    use deepwork_core::protocol::BrowserPolicyStatus;
+
+    assert_eq!(browser_policy_banner(&BrowserPolicyStatus::default()), None);
+
+    // All warnings active -> policy error takes highest priority.
+    let mut bp = BrowserPolicyStatus {
+        error: Some("write failed".into()),
+        firefox_skipped_non_admin: true,
+        firefox_restart_required: true,
+        chromium_blocked_truncated: 4,
+        firefox_exceptions_suppressed: 2,
+        ..Default::default()
+    };
+    let b = browser_policy_banner(&bp).expect("error banner");
+    assert!(b.title.contains("Couldn't update browser policies"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
+
+    // Clear error -> Firefox skipped takes priority.
+    bp.error = None;
+    let b = browser_policy_banner(&bp).expect("skipped banner");
+    assert!(b.title.contains("Firefox was skipped"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
+
+    // Clear skipped -> Restart Firefox takes priority.
+    bp.firefox_skipped_non_admin = false;
+    let b = browser_policy_banner(&bp).expect("restart banner");
+    assert!(b.title.contains("Restart Firefox"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::High);
+
+    // Clear restart -> domain truncation takes priority.
+    bp.firefox_restart_required = false;
+    let b = browser_policy_banner(&bp).expect("truncation banner");
+    assert!(b.title.contains("1,000-entry"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
+
+    // Clear truncation -> stricter Firefox rules takes priority.
+    bp.chromium_blocked_truncated = 0;
+    let b = browser_policy_banner(&bp).expect("suppressed banner");
+    assert!(b.title.contains("stricter blocks"));
+    assert_eq!(b.priority, gtk::AccessibleAnnouncementPriority::Medium);
+
+    // Clear all -> None.
+    bp.firefox_exceptions_suppressed = 0;
+    assert_eq!(browser_policy_banner(&bp), None);
+}
+
+#[test]
+fn browser_policy_banner_shows_announces_opens_settings_and_hides_when_resolved() {
+    use deepwork_core::protocol::BrowserPolicyStatus;
+
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let mut banner_widget: Option<adw::Banner> = None;
+        walk_widgets(ctx.window.upcast_ref(), &mut |w| {
+            if banner_widget.is_none()
+                && let Some(b) = w.downcast_ref::<adw::Banner>()
+                && b.widget_name() == "browser-policy-banner"
+            {
+                banner_widget = Some(b.clone());
+            }
+        });
+        let banner = banner_widget.expect("browser-policy-banner exists");
+        assert!(!banner.is_revealed());
+
+        // Activate restart_required warning while on Focus page.
+        let mut warned = make_status(2, vec![]);
+        warned.browser_policies = BrowserPolicyStatus {
+            firefox_restart_required: true,
+            ..Default::default()
+        };
+        store.set_status(Ok(warned.clone()), false);
+        assert!(banner.is_revealed());
+        assert!(banner.title().contains("Restart Firefox"));
+        assert_eq!(banner.button_label().as_deref(), Some("Open Settings"));
+
+        // Verify announcement was emitted and deduplicates on repeat.
+        let expected = browser_policy_banner(&warned.browser_policies).unwrap();
+        assert!(
+            !ctx.announce_alert(
+                "browser_policy",
+                &expected.alert_state,
+                Some(&expected.title),
+                expected.priority,
+            ),
+            "browser_policy alert should already have been recorded on status update"
+        );
+
+        // Clicking Open Settings navigates from Focus to Settings.
+        assert_eq!(ctx.current_page(), "focus");
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        assert_eq!(ctx.current_page(), "settings");
+
+        // Resolving all warnings hides the banner automatically.
+        store.set_status(Ok(make_status(3, vec![])), false);
+        assert!(!banner.is_revealed());
+    });
+}
+
+#[test]
 fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_poll() {
     run_on_gtk_thread(|| {
         let app = test_app();
