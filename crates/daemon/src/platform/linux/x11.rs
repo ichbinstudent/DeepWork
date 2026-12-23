@@ -1,5 +1,7 @@
-//! Linux X11 window-title blocking via EWMH (`_NET_CLIENT_LIST`,
-//! `_NET_WM_NAME` / `WM_NAME`, `_NET_WM_PID`, and `_NET_CLOSE_WINDOW`).
+//! Linux X11 window-title blocking and foreground-window tracking via EWMH
+//! (`_NET_CLIENT_LIST`, `_NET_ACTIVE_WINDOW`, `_NET_WM_NAME` / `WM_NAME`, and
+//! `_NET_CLOSE_WINDOW`) with server-authenticated client PID resolution via
+//! the X-Resource (`XRes` v1.2) extension.
 //!
 //! Speaks the minimal X11 wire protocol directly over the local Unix domain
 //! socket (`/tmp/.X11-unix/X<n>`) so no extra C libraries or crates are
@@ -29,9 +31,14 @@ const MAX_XAUTH_BYTES: u64 = 64 * 1024;
 const OPCODE_INTERN_ATOM: u8 = 16;
 const OPCODE_GET_PROPERTY: u8 = 20;
 const OPCODE_SEND_EVENT: u8 = 25;
+const OPCODE_QUERY_EXTENSION: u8 = 98;
+
+const XRES_EXTENSION_NAME: &str = "X-Resource";
+const XRES_OP_QUERY_VERSION: u8 = 0;
+const XRES_OP_QUERY_CLIENT_IDS: u8 = 4;
+const XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID: u32 = 0x2;
 
 const ATOM_ANY_PROPERTY_TYPE: u32 = 0;
-const ATOM_CARDINAL: u32 = 6;
 const ATOM_WINDOW: u32 = 33;
 
 const CLIENT_MESSAGE_EVENT: u8 = 33;
@@ -159,29 +166,56 @@ impl WindowGuard for X11WindowGuard {
         if targets.is_empty() {
             return None;
         }
-        let mut connected_any = false;
-        let mut pids = HashSet::new();
-        for target in targets {
-            let Some(socket_path) = display_socket_path(&target.display) else {
-                continue;
-            };
+        collect_foreground_pids(targets.into_iter().filter_map(|target| {
+            let socket_path = display_socket_path(&target.display)?;
             let auth = target
                 .xauthority
                 .as_deref()
                 .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
-            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref(), target.uid)
-            else {
-                continue;
-            };
-            if let Ok(active_pid) = conn.active_window_pid() {
-                connected_any = true;
-                if let Some(pid) = active_pid {
-                    pids.insert(pid);
-                }
+            Some((socket_path, auth, target.uid))
+        }))
+    }
+}
+
+/// Result of resolving the active EWMH foreground window's PID on an X11 display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActiveWindowPid {
+    /// EWMH explicitly reports no focused window (`_NET_ACTIVE_WINDOW == 0`).
+    NoActiveWindow,
+    /// Focused window's local client PID authenticated by the X server via XRes.
+    Pid(u32),
+    /// `_NET_ACTIVE_WINDOW` is unavailable, or a focused window exists (`win != 0`)
+    /// whose PID could not be authenticated via XRes.
+    Unknown,
+}
+
+pub(super) fn collect_foreground_pids<I>(targets: I) -> Option<HashSet<u32>>
+where
+    I: IntoIterator<Item = (PathBuf, Option<X11Auth>, Option<u32>)>,
+{
+    let mut resolved_any = false;
+    let mut pids = HashSet::new();
+    for (socket_path, auth, expected_uid) in targets {
+        let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref(), expected_uid) else {
+            continue;
+        };
+        match conn.active_window_pid() {
+            Ok(ActiveWindowPid::Pid(pid)) => {
+                resolved_any = true;
+                pids.insert(pid);
+            }
+            Ok(ActiveWindowPid::NoActiveWindow) => {
+                resolved_any = true;
+            }
+            Ok(ActiveWindowPid::Unknown) | Err(_) => {
+                // Fail closed: an active window exists whose PID could not be
+                // authenticated (or EWMH/XRes failed), so fall back to metering
+                // all running matching processes rather than pausing metering.
+                return None;
             }
         }
-        connected_any.then_some(pids)
     }
+    resolved_any.then_some(pids)
 }
 
 /// Classify a session from its environment variables.
@@ -466,6 +500,7 @@ fn socket_peer_uid(stream: &UnixStream) -> io::Result<u32> {
 pub(super) struct X11Connection {
     stream: UnixStream,
     root: u32,
+    xres_opcode: Option<Option<u8>>,
 }
 
 impl X11Connection {
@@ -554,7 +589,106 @@ impl X11Connection {
             .unwrap();
         let root = u32::from_le_bytes(root_bytes);
 
-        Ok(Self { stream, root })
+        Ok(Self {
+            stream,
+            root,
+            xres_opcode: None,
+        })
+    }
+
+    fn query_extension(&mut self, name: &str) -> io::Result<Option<u8>> {
+        let bytes = name.as_bytes();
+        let total_len = 8 + pad4(bytes.len());
+        let words = (total_len / 4) as u16;
+        let mut req = Vec::with_capacity(total_len);
+        req.push(OPCODE_QUERY_EXTENSION);
+        req.push(0); // unused
+        req.extend_from_slice(&words.to_le_bytes());
+        req.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(bytes);
+        req.resize(total_len, 0);
+        self.stream.write_all(&req)?;
+
+        let reply = self.read_reply()?;
+        let present = reply[8] != 0;
+        let major_opcode = reply[9];
+        Ok((present && major_opcode != 0).then_some(major_opcode))
+    }
+
+    fn xres_major_opcode(&mut self) -> io::Result<Option<u8>> {
+        if let Some(cached) = self.xres_opcode {
+            return Ok(cached);
+        }
+        let Some(major) = self.query_extension(XRES_EXTENSION_NAME)? else {
+            self.xres_opcode = Some(None);
+            return Ok(None);
+        };
+        let mut req = [0u8; 8];
+        req[0] = major;
+        req[1] = XRES_OP_QUERY_VERSION;
+        req[2..4].copy_from_slice(&2u16.to_le_bytes()); // 8 / 4 = 2 words
+        req[4..6].copy_from_slice(&1u16.to_le_bytes()); // client_major = 1
+        req[6..8].copy_from_slice(&2u16.to_le_bytes()); // client_minor = 2
+        self.stream.write_all(&req)?;
+
+        let reply = self.read_reply()?;
+        let server_major = u16::from_le_bytes(reply[8..10].try_into().unwrap());
+        let server_minor = u16::from_le_bytes(reply[10..12].try_into().unwrap());
+        let result = ((server_major, server_minor) >= (1, 2)).then_some(major);
+        self.xres_opcode = Some(result);
+        Ok(result)
+    }
+
+    /// Query the X server for the authenticated local client PID owning `xid`
+    /// via `XResQueryClientIds` (`X-Resource` v1.2).
+    pub(super) fn client_pid_for_xid(&mut self, xid: u32) -> io::Result<Option<u32>> {
+        if xid == 0 {
+            return Ok(None);
+        }
+        let Some(major) = self.xres_major_opcode()? else {
+            return Ok(None);
+        };
+        let mut req = [0u8; 16];
+        req[0] = major;
+        req[1] = XRES_OP_QUERY_CLIENT_IDS;
+        req[2..4].copy_from_slice(&4u16.to_le_bytes()); // 16 / 4 = 4 words
+        req[4..8].copy_from_slice(&1u32.to_le_bytes()); // num_specs = 1
+        req[8..12].copy_from_slice(&xid.to_le_bytes());
+        req[12..16].copy_from_slice(&XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID.to_le_bytes());
+        self.stream.write_all(&req)?;
+
+        let reply = self.read_reply()?;
+        let num_ids = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as usize;
+        let mut offset = 32usize;
+        for _ in 0..num_ids {
+            let Some(header_end) = offset.checked_add(12) else {
+                break;
+            };
+            let Some(header) = reply.get(offset..header_end) else {
+                break;
+            };
+            let mask = u32::from_le_bytes(header[4..8].try_into().unwrap());
+            let value_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+            offset = header_end;
+            let Some(value_end) = offset.checked_add(value_len) else {
+                break;
+            };
+            let Some(value) = reply.get(offset..value_end) else {
+                break;
+            };
+            if (mask & XRES_CLIENT_ID_MASK_LOCAL_CLIENT_PID) != 0 && value.len() >= 4 {
+                let pid = u32::from_le_bytes(value[..4].try_into().unwrap());
+                if i32::try_from(pid).is_ok_and(|p| p > 0) {
+                    return Ok(Some(pid));
+                }
+            }
+            let Some(next_offset) = offset.checked_add(pad4(value_len)) else {
+                break;
+            };
+            offset = next_offset;
+        }
+        Ok(None)
     }
 
     fn intern_atom(&mut self, name: &str, only_if_exists: bool) -> io::Result<u32> {
@@ -673,28 +807,25 @@ impl X11Connection {
         ))
     }
 
-    /// Resolve the PID of the active EWMH foreground window via
-    /// `_NET_ACTIVE_WINDOW` on the root window and `_NET_WM_PID` on that window.
-    pub(super) fn active_window_pid(&mut self) -> io::Result<Option<u32>> {
+    /// Resolve the server-authenticated PID of the active EWMH foreground window
+    /// via `_NET_ACTIVE_WINDOW` on the root window and `XResQueryClientIds`.
+    pub(super) fn active_window_pid(&mut self) -> io::Result<ActiveWindowPid> {
         let net_active_window = self.intern_atom("_NET_ACTIVE_WINDOW", true)?;
-        let net_wm_pid = self.intern_atom("_NET_WM_PID", true)?;
-        if net_active_window == 0 || net_wm_pid == 0 {
-            return Ok(None);
+        if net_active_window == 0 {
+            return Ok(ActiveWindowPid::Unknown);
         }
         let (fmt, raw_win) = self.get_property(self.root, net_active_window, ATOM_WINDOW, 1)?;
         if fmt != 32 || raw_win.len() < 4 {
-            return Ok(None);
+            return Ok(ActiveWindowPid::Unknown);
         }
         let win = u32::from_le_bytes(raw_win[..4].try_into().unwrap());
         if win == 0 {
-            return Ok(None);
+            return Ok(ActiveWindowPid::NoActiveWindow);
         }
-        let (pfmt, raw_pid) = self.get_property(win, net_wm_pid, ATOM_CARDINAL, 1)?;
-        if pfmt != 32 || raw_pid.len() < 4 {
-            return Ok(None);
+        match self.client_pid_for_xid(win)? {
+            Some(pid) => Ok(ActiveWindowPid::Pid(pid)),
+            None => Ok(ActiveWindowPid::Unknown),
         }
-        let pid = u32::from_le_bytes(raw_pid[..4].try_into().unwrap());
-        Ok((pid != 0).then_some(pid))
     }
 
     pub(super) fn close_matching_windows(
@@ -710,7 +841,6 @@ impl X11Connection {
         let net_wm_name = self.intern_atom("_NET_WM_NAME", true)?;
         let utf8_string = self.intern_atom("UTF8_STRING", true)?;
         let wm_name = self.intern_atom("WM_NAME", true)?;
-        let net_wm_pid = self.intern_atom("_NET_WM_PID", true)?;
 
         let (fmt, raw_windows) =
             self.get_property(self.root, net_client_list, ATOM_WINDOW, 4096)?;
@@ -724,14 +854,10 @@ impl X11Connection {
             if win == 0 {
                 continue;
             }
-            if net_wm_pid != 0
-                && let Ok((32, pid_bytes)) = self.get_property(win, net_wm_pid, ATOM_CARDINAL, 1)
-                && pid_bytes.len() >= 4
+            if let Ok(Some(pid)) = self.client_pid_for_xid(win)
+                && is_pid_protected(pid)
             {
-                let pid = u32::from_le_bytes(pid_bytes[..4].try_into().unwrap());
-                if is_pid_protected(pid) {
-                    continue;
-                }
+                continue;
             }
             let title = self.window_title(win, net_wm_name, utf8_string, wm_name);
             let Some(title) = title.filter(|t| !t.is_empty()) else {
