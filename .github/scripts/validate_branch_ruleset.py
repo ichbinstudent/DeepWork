@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Validate .github/rulesets/main.json against .github/workflows/ci.yml.
+"""Validate .github/rulesets/main.json against CI and CodeQL workflows.
 
 Ensures the branch ruleset JSON is well-formed, defines an active branch
-ruleset with strict required status checks enabled, and lists the exact set
-of check run contexts emitted by the CI workflow.
+ruleset with deletion protection, non-fast-forward protection, and strict
+required status checks enabled, and lists the exact set of check run contexts
+emitted by the required workflows.
 
 Usage:
     python3 .github/scripts/validate_branch_ruleset.py
     python3 .github/scripts/validate_branch_ruleset.py \
         --workflow .github/workflows/ci.yml \
+        --workflow .github/workflows/codeql.yml \
         --ruleset .github/rulesets/main.json
 """
 
@@ -259,6 +261,18 @@ def load_and_validate_ruleset(ruleset_path: Path) -> list[str]:
             f"Ruleset '{ruleset_path}': 'rules' must be a non-empty list."
         )
 
+    for required_rule_type in ("deletion", "non_fast_forward"):
+        matching_rules = [
+            rule
+            for rule in rules
+            if isinstance(rule, dict) and rule.get("type") == required_rule_type
+        ]
+        if len(matching_rules) != 1:
+            raise ValidationError(
+                f"Ruleset '{ruleset_path}': expected exactly 1 '{required_rule_type}' rule, "
+                f"found {len(matching_rules)}."
+            )
+
     status_rules = [
         rule
         for rule in rules
@@ -326,18 +340,29 @@ def load_and_validate_ruleset(ruleset_path: Path) -> list[str]:
     return contexts
 
 
+DEFAULT_WORKFLOWS = (
+    Path(".github/workflows/ci.yml"),
+    Path(".github/workflows/codeql.yml"),
+)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Validate a GitHub branch ruleset JSON file against a GitHub Actions "
-            "workflow's expected check run names."
+            "Validate a GitHub branch ruleset JSON file against GitHub Actions "
+            "workflows' expected check run names."
         )
     )
     parser.add_argument(
         "--workflow",
+        dest="workflows",
+        action="append",
         type=Path,
-        default=Path(".github/workflows/ci.yml"),
-        help="Path to the CI workflow YAML file (default: .github/workflows/ci.yml)",
+        default=None,
+        help=(
+            "Path to a workflow YAML file (repeatable; defaults to "
+            ".github/workflows/ci.yml and .github/workflows/codeql.yml)"
+        ),
     )
     parser.add_argument(
         "--ruleset",
@@ -350,9 +375,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    workflows = args.workflows if args.workflows else list(DEFAULT_WORKFLOWS)
+    workflows_label = ", ".join(str(wf) for wf in workflows)
 
     try:
-        expected_contexts = derive_expected_contexts(args.workflow)
+        expected_contexts: list[str] = []
+        seen_expected: set[str] = set()
+        for workflow_path in workflows:
+            for ctx in derive_expected_contexts(workflow_path):
+                if ctx in seen_expected:
+                    raise ValidationError(
+                        f"Workflows ({workflows_label}) produce duplicate check context '{ctx}'."
+                    )
+                seen_expected.add(ctx)
+                expected_contexts.append(ctx)
         configured_contexts = load_and_validate_ruleset(args.ruleset)
     except ValidationError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -367,19 +403,19 @@ def main(argv: list[str] | None = None) -> int:
     if missing or stale:
         print(
             f"error: required status checks in '{args.ruleset}' do not match "
-            f"'{args.workflow}':",
+            f"[{workflows_label}]:",
             file=sys.stderr,
         )
         if missing:
             print(
-                f"  Missing from '{args.ruleset}' (emitted by '{args.workflow}'):",
+                f"  Missing from '{args.ruleset}' (emitted by [{workflows_label}]):",
                 file=sys.stderr,
             )
             for ctx in missing:
                 print(f"    + {ctx}", file=sys.stderr)
         if stale:
             print(
-                f"  Stale in '{args.ruleset}' (not emitted by '{args.workflow}'):",
+                f"  Stale in '{args.ruleset}' (not emitted by [{workflows_label}]):",
                 file=sys.stderr,
             )
             for ctx in stale:
@@ -387,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"Validated '{args.ruleset}' against '{args.workflow}': "
+        f"Validated '{args.ruleset}' against [{workflows_label}]: "
         f"{len(configured_contexts)} required status checks match."
     )
     return 0
