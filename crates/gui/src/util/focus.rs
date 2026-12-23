@@ -235,15 +235,17 @@ pub fn present_alert_dialog_with_focus(
     }
 
     dialog.connect_closed(move |d| {
-        let resp = pending_resp
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| d.close_response().to_string());
+        let close_response = d.close_response().to_string();
+        let pending_resp = pending_resp.clone();
         let parent_weak = parent_weak.clone();
         let trigger_weak = trigger_weak.clone();
         let fallback_weaks = fallback_weaks.clone();
         let on_response = on_response.clone();
         gtk::glib::idle_add_local_once(move || {
+            // libadwaita closes the dialog before it emits `response`. When
+            // animations are off (GTK follows the Windows setting), `closed`
+            // runs right away, so only now is the response sure to be known.
+            let resp = pending_resp.borrow_mut().take().unwrap_or(close_response);
             on_response(&resp);
 
             let root_focus = parent_weak

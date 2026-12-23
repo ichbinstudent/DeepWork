@@ -85,6 +85,12 @@ impl CustomListRefreshGuard {
     }
 }
 
+/// A toast showing `msg` as is. Toasts read markup by default, which would
+/// blank messages naming a block like "R&D".
+pub(crate) fn plain_toast(msg: &str) -> adw::Toast {
+    adw::Toast::builder().title(msg).use_markup(false).build()
+}
+
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
@@ -161,7 +167,7 @@ impl Ctx {
     }
 
     fn show_toast(&self, msg: &str, priority: gtk::AccessibleAnnouncementPriority) {
-        let t = adw::Toast::new(msg);
+        let t = plain_toast(msg);
         t.set_timeout(4);
         self.toasts.add_toast(t);
         self.announce(msg, priority);
@@ -179,7 +185,7 @@ impl Ctx {
         button_label: &str,
         on_action: impl Fn() + 'static,
     ) -> adw::Toast {
-        let t = adw::Toast::new(msg);
+        let t = plain_toast(msg);
         t.set_timeout(6);
         t.set_button_label(Some(button_label));
         let ran = std::cell::Cell::new(false);

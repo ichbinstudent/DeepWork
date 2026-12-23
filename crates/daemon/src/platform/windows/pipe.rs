@@ -48,6 +48,21 @@ use crate::state::Daemon;
 /// instances, so nobody can pose as the service.
 const SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012008b;;;AU)";
 
+/// Like [`SDDL`], for the pipe of a sandbox or a test. Its server may run
+/// without administrator rights, and the pipe's owner needs full access to
+/// create the instance for the next client.
+const SANDBOX_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x0012008b;;;AU)";
+
+/// The security descriptor for the pipe at `path`. The service's own pipe
+/// never grants its owner anything extra.
+fn pipe_sddl(path: &Path) -> &'static str {
+    if is_service_pipe(&path.to_string_lossy()) {
+        SDDL
+    } else {
+        SANDBOX_SDDL
+    }
+}
+
 /// Maximum time to wait for a newly connected client's first byte before
 /// timing out and releasing its [`Pending`] slot.
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(3);
@@ -391,7 +406,7 @@ pub fn serve(
     let allowed = Arc::new(allowed);
     let pending_count = Arc::new(AtomicUsize::new(0));
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let sddl: Vec<u16> = SDDL.encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = pipe_sddl(path).encode_utf16().chain([0]).collect();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: valid NUL-terminated string and out pointer. The descriptor is
     // used for every pipe instance and lives as long as the process.

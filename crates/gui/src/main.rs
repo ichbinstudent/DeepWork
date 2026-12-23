@@ -787,15 +787,25 @@ fn main() -> glib::ExitCode {
     #[cfg(windows)]
     platform::windows::fine_timer();
     platform::apps::preload();
+    // A copy pointed at another service (a sandbox) is separate from the others.
+    let sandboxed = std::env::var_os("DEEPWORK_SOCKET").is_some();
     // One copy per user: a second one shows the first one's window instead.
     #[cfg(windows)]
     if std::env::var_os("DEEPWORK_DEBUG_SHOT").is_none()
+        && !sandboxed
         && std::env::var_os("DEEPWORK_DEBUG_FPS").is_none()
         && platform::windows::hand_over_to_running_copy(background)
     {
         return glib::ExitCode::SUCCESS;
     }
-    let adw_app = adw::Application::builder().application_id(APP_ID).build();
+    let adw_app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(if sandboxed {
+            gio::ApplicationFlags::NON_UNIQUE
+        } else {
+            gio::ApplicationFlags::empty()
+        })
+        .build();
     let app = Rc::new(App {
         app: adw_app.clone(),
         store: Rc::new(Store::new()),

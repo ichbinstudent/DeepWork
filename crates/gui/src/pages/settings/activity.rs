@@ -29,7 +29,7 @@ pub(super) struct ActivitySection {
 impl ActivitySection {
     pub(super) fn new(ctx: &Rc<Ctx>) -> Self {
         let group = adw::PreferencesGroup::builder()
-            .title("Activity & usage metering")
+            .title("Activity &amp; usage metering")
             .description(
                 "Controls how focus statistics and daily usage limits pause when you step away \
                  or switch windows.",

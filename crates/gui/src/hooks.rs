@@ -306,7 +306,10 @@ fn build_shell_command(command: &str) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new("cmd");
-    cmd.args(["/C", command]).creation_flags(CREATE_NO_WINDOW);
+    // cmd.exe doesn't know the \" that `args` would turn quotes into. With /S
+    // it takes off the outer quotes and runs the rest exactly as written.
+    cmd.raw_arg(format!("/S /C \"{command}\""))
+        .creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 

@@ -19,7 +19,7 @@ fn make_site_row(site: &str) -> (adw::ActionRow, gtk::Button) {
 /// Skips cleanly in headless environments without a display server.
 #[test]
 fn focus_preservation_and_transitions_gtk() {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !crate::util::tests::has_display() {
         return;
     }
     run_on_gtk_thread(|| {
