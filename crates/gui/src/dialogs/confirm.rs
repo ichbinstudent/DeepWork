@@ -147,13 +147,17 @@ pub(super) enum DialogPhase {
     Idle,
     ConfirmInFlight,
     ExtendInFlight,
+    RestartInFlight,
     Completed,
     Canceled,
 }
 
 impl DialogPhase {
     pub(super) fn is_busy(self) -> bool {
-        matches!(self, Self::ConfirmInFlight | Self::ExtendInFlight)
+        matches!(
+            self,
+            Self::ConfirmInFlight | Self::ExtendInFlight | Self::RestartInFlight
+        )
     }
 
     pub(super) fn should_cancel_on_close(self) -> bool {
@@ -173,6 +177,14 @@ impl DialogPhase {
             return false;
         }
         *self = Self::ExtendInFlight;
+        true
+    }
+
+    pub(super) fn begin_restart(&mut self) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = Self::RestartInFlight;
         true
     }
 
@@ -202,6 +214,7 @@ struct CooldownDialogController {
     detail: gtk::Label,
     confirm: gtk::Button,
     extend: gtk::Button,
+    restart: gtk::Button,
     keep: gtk::Button,
     error: FormError,
     confirm_label: String,
@@ -263,6 +276,12 @@ impl CooldownDialogController {
             &self.extend,
             view.show_extend && !busy,
             &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
+        );
+        set_timed_control_visible(&self.restart, view.show_restart, &[self.keep.upcast_ref()]);
+        set_timed_control_sensitive(
+            &self.restart,
+            view.show_restart && !busy,
+            &[self.keep.upcast_ref()],
         );
         self.ctx.announce_change(
             EXIT_COOLDOWN_ANNOUNCE_KEY,
@@ -330,6 +349,7 @@ impl CooldownDialogController {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         self.confirm.set_sensitive(false);
+        self.restart.set_sensitive(false);
         let ctrl = Rc::clone(self);
         let id = self.id.clone();
         self.ctx.store.run_and_refresh(
@@ -361,6 +381,32 @@ impl CooldownDialogController {
         );
     }
 
+    fn on_restart_clicked(self: &Rc<Self>, btn: &gtk::Button) {
+        if !self.update_phase(DialogPhase::begin_restart) {
+            return;
+        }
+        self.error.clear();
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        btn.set_sensitive(false);
+        self.confirm.set_sensitive(false);
+        self.extend.set_sensitive(false);
+        let needs_cancel = self.ctx.store.block(&self.id).is_some_and(|b| {
+            b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == self.action)
+        });
+        let ctrl = Rc::clone(self);
+        let id = self.id.clone();
+        let op = self.op.clone();
+        self.ctx.store.run_and_refresh(
+            move |c| {
+                if needs_cancel {
+                    c.cancel_exit(&id)?;
+                }
+                op(c)
+            },
+            move |res| ctrl.handle_action_result(res, Some(focus_guard), false),
+        );
+    }
+
     fn on_keep_clicked(&self) {
         if self.phase.get().should_cancel_on_close() {
             self.update_phase(DialogPhase::mark_canceled);
@@ -380,6 +426,7 @@ impl CooldownDialogController {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         self.extend.set_sensitive(false);
+        self.restart.set_sensitive(false);
         let ctrl = Rc::clone(self);
         let op = self.op.clone();
         self.ctx.store.run_and_refresh(
@@ -409,6 +456,11 @@ impl CooldownDialogController {
         let ctrl = Rc::clone(self);
         self.extend.connect_clicked(move |btn| {
             ctrl.on_extend_clicked(btn);
+        });
+
+        let ctrl = Rc::clone(self);
+        self.restart.connect_clicked(move |btn| {
+            ctrl.on_restart_clicked(btn);
         });
 
         let ctrl = Rc::clone(self);
@@ -475,6 +527,14 @@ pub fn confirm_action_with_cooldown(
     extend.add_css_class("pill");
     content.append(&extend);
 
+    let restart = gtk::Button::builder()
+        .label("Restart Cooldown")
+        .halign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    restart.add_css_class("pill");
+    content.append(&restart);
+
     let error = FormError::unbound();
     content.append(error.widget());
 
@@ -513,6 +573,7 @@ pub fn confirm_action_with_cooldown(
         detail,
         confirm,
         extend,
+        restart,
         keep,
         error,
         confirm_label: spec.confirm_label,

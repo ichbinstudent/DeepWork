@@ -81,7 +81,7 @@ fn undo_grace_transitions_from_active_to_warning_to_expired() {
 }
 
 #[test]
-fn dialog_phase_blocks_concurrent_confirm_and_extend() {
+fn dialog_phase_blocks_concurrent_confirm_extend_and_restart() {
     let mut phase = DialogPhase::Idle;
     assert!(!phase.is_busy());
     assert!(phase.should_cancel_on_close());
@@ -92,6 +92,7 @@ fn dialog_phase_blocks_concurrent_confirm_and_extend() {
     assert!(phase.should_cancel_on_close());
     assert!(!phase.begin_confirm());
     assert!(!phase.begin_extend());
+    assert!(!phase.begin_restart());
     assert_eq!(phase, DialogPhase::ConfirmInFlight);
 
     phase.finish_idle();
@@ -104,7 +105,21 @@ fn dialog_phase_blocks_concurrent_confirm_and_extend() {
     assert!(phase.should_cancel_on_close());
     assert!(!phase.begin_extend());
     assert!(!phase.begin_confirm());
+    assert!(!phase.begin_restart());
     assert_eq!(phase, DialogPhase::ExtendInFlight);
+
+    phase.finish_idle();
+    assert_eq!(phase, DialogPhase::Idle);
+    assert!(!phase.is_busy());
+
+    assert!(phase.begin_restart());
+    assert_eq!(phase, DialogPhase::RestartInFlight);
+    assert!(phase.is_busy());
+    assert!(phase.should_cancel_on_close());
+    assert!(!phase.begin_restart());
+    assert!(!phase.begin_confirm());
+    assert!(!phase.begin_extend());
+    assert_eq!(phase, DialogPhase::RestartInFlight);
 
     phase.finish_idle();
     assert_eq!(phase, DialogPhase::Idle);
@@ -121,6 +136,7 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
     assert!(!completed.should_cancel_on_close());
     assert!(!completed.begin_confirm());
     assert!(!completed.begin_extend());
+    assert!(!completed.begin_restart());
     completed.finish_idle();
     assert_eq!(completed, DialogPhase::Completed);
     completed.mark_canceled();
@@ -130,6 +146,7 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
         DialogPhase::Idle,
         DialogPhase::ConfirmInFlight,
         DialogPhase::ExtendInFlight,
+        DialogPhase::RestartInFlight,
     ] {
         let mut phase = start;
         assert!(phase.should_cancel_on_close());
@@ -139,6 +156,7 @@ fn dialog_phase_cancel_on_close_only_before_completion_or_cancel() {
         assert!(!phase.should_cancel_on_close());
         assert!(!phase.begin_confirm());
         assert!(!phase.begin_extend());
+        assert!(!phase.begin_restart());
         phase.finish_idle();
         assert_eq!(phase, DialogPhase::Canceled);
     }
