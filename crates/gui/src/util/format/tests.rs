@@ -290,3 +290,27 @@ fn live_line_formats_pomodoro_cycles_long_breaks_and_legacy_fallback() {
     };
     assert_eq!(live_line(&legacy, now), "Pomodoro break · back in 02:00");
 }
+
+#[test]
+fn live_line_transitions_cooldown_to_claimable_at_zero_before_poll() {
+    let now = 1_700_000_000.0;
+    let mut b = BlockStatus {
+        active: true,
+        window_end: Some(now + 1800.0),
+        cooldown_unlock_at: now + 60.0,
+        cooldown_claim_until: 0.0,
+        ..Default::default()
+    };
+
+    assert!(live_line(&b, now).contains("· cooldown 01:00"));
+    assert!(live_line(&b, now + 60.0).contains("· confirm unlock within 05:00"));
+
+    // After the derived claim window expires, cooldown suffix disappears.
+    let expired = now + 60.0 + deepwork_core::model::COOLDOWN_CLAIM_WINDOW;
+    assert!(!live_line(&b, expired).contains("cooldown"));
+    assert!(!live_line(&b, expired).contains("confirm unlock"));
+
+    // Explicit daemon-reported claim window takes precedence.
+    b.cooldown_claim_until = expired + 120.0;
+    assert!(live_line(&b, expired).contains("· confirm unlock within 02:00"));
+}

@@ -169,11 +169,44 @@ fn idle_timeout_and_foreground_metering_defaults_serde_and_validation() {
         .is_err()
     );
 
-    // Changing activity gating settings is never treated as weakening.
-    let changed = Settings {
+    // Strengthening activity gating settings (disabling idle pause, lengthening
+    // idle timeout, turning off foreground-only app metering) is NOT weakening.
+    let stricter = Settings {
         idle_timeout_minutes: 0,
         foreground_app_metering: false,
         ..defaults.clone()
     };
-    assert!(settings_weakening(&defaults, &changed).is_empty());
+    assert!(settings_weakening(&defaults, &stricter).is_empty());
+    let longer_idle = Settings {
+        idle_timeout_minutes: 10,
+        ..defaults.clone()
+    };
+    assert!(settings_weakening(&defaults, &longer_idle).is_empty());
+
+    // Enabling idle timeout from 0, shortening a positive idle timeout, or
+    // enabling foreground-only app metering ARE weakening.
+    let enabled_idle = Settings {
+        idle_timeout_minutes: 5,
+        ..stricter.clone()
+    };
+    assert_eq!(
+        settings_weakening(&stricter, &enabled_idle),
+        vec!["enable the idle timeout"]
+    );
+    let shorter_idle = Settings {
+        idle_timeout_minutes: 1,
+        ..defaults.clone()
+    };
+    assert_eq!(
+        settings_weakening(&defaults, &shorter_idle),
+        vec!["shorten the idle timeout"]
+    );
+    let enabled_foreground = Settings {
+        foreground_app_metering: true,
+        ..stricter.clone()
+    };
+    assert_eq!(
+        settings_weakening(&stricter, &enabled_foreground),
+        vec!["turn on foreground-only app metering"]
+    );
 }

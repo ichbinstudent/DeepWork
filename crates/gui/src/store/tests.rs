@@ -113,6 +113,33 @@ fn visibility_gates_ui_subscribers_but_not_tray() {
 }
 
 #[test]
+fn mini_timer_visibility_notifies_listeners_on_transitions() {
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-test.sock",
+    )));
+    let listener_calls = Rc::new(Cell::new(0usize));
+    {
+        let c = listener_calls.clone();
+        store.subscribe(move || c.set(c.get() + 1));
+    }
+
+    assert!(!store.mini_timer_visible());
+    store.set_mini_timer_visible(false);
+    assert_eq!(listener_calls.get(), 0);
+
+    store.set_mini_timer_visible(true);
+    assert!(store.mini_timer_visible());
+    assert_eq!(listener_calls.get(), 1);
+
+    store.set_mini_timer_visible(true);
+    assert_eq!(listener_calls.get(), 1);
+
+    store.set_mini_timer_visible(false);
+    assert!(!store.mini_timer_visible());
+    assert_eq!(listener_calls.get(), 2);
+}
+
+#[test]
 fn exposes_typed_error_while_offline_and_clears_on_success() {
     let store = Rc::new(Store::with_client(Client::new(
         "/nonexistent/deepwork-test.sock",

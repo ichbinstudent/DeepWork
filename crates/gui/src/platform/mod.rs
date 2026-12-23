@@ -73,5 +73,6 @@ pub enum Action {
     SkipNextSchedule(String),
     ResumeSchedule(String),
     ToggleTimer,
+    ToggleMiniTimer,
     Quit,
 }

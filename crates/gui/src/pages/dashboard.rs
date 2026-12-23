@@ -13,6 +13,7 @@ use adw::prelude::*;
 use deepwork_core::model::{LockKind, today_key};
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::{format_duration, format_time};
+use gtk::gio;
 
 use crate::a11y;
 use crate::backup;
@@ -24,8 +25,8 @@ use crate::starters::StarterSection;
 use crate::util::{
     AsyncFocusGuard, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
     icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
-    row_key, schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
-    text_button, text_button_labeled, usage_quota_label,
+    row_key, set_control_name, set_row_key, set_visible_with_fallback, text_button,
+    text_button_labeled, usage_quota_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
 use crate::window::Ctx;
@@ -37,7 +38,10 @@ use search::{SearchController, filter_blocks, should_show_search_empty};
 #[cfg(test)]
 pub(crate) use state::format_focus_subtitle;
 pub(crate) use state::{BreakRingTracker, block_matches_search};
-use state::{DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, derive_hero_state};
+use state::{
+    DashboardSig, EnforcingCountsCache, HeroAnnouncement, HeroState, ScheduleControlsState,
+    ScheduleMenuAction, derive_hero_state, derive_schedule_controls,
+};
 
 fn break_action_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> Option<gtk::Button> {
     let take_break_button = |tooltip: &str, accessible: &str| {
@@ -169,6 +173,72 @@ fn stop_or_unlock_button(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::Butto
     }
 }
 
+pub(super) fn build_schedule_menu_button(
+    state: &ScheduleControlsState,
+    on_action: impl Fn(ScheduleMenuAction) + 'static,
+) -> gtk::MenuButton {
+    let menu = gio::Menu::new();
+    let actions = gio::SimpleActionGroup::new();
+
+    let menu_btn = gtk::MenuButton::builder()
+        .label(state.button_label)
+        .tooltip_text(state.tooltip)
+        .valign(gtk::Align::Center)
+        .build();
+    menu_btn.add_css_class("flat");
+    a11y::set_label(&menu_btn, &state.accessible_label);
+    set_control_name(&menu_btn, "schedule-menu");
+
+    let on_action = Rc::new(on_action);
+    for item in &state.items {
+        let action_name = item.action.action_name();
+        menu.append(Some(item.label), Some(&format!("schedule.{action_name}")));
+
+        let action = gio::SimpleAction::new(action_name, None);
+        let (on_action, kind, btn_weak) = (on_action.clone(), item.action, menu_btn.downgrade());
+        action.connect_activate(move |_, _| {
+            if let Some(btn) = btn_weak.upgrade() {
+                btn.popdown();
+                let _ = btn.grab_focus();
+            }
+            on_action(kind);
+        });
+        actions.add_action(&action);
+    }
+
+    menu_btn.insert_action_group("schedule", Some(&actions));
+    menu_btn.set_menu_model(Some(&menu));
+    menu_btn
+}
+
+fn append_schedule_controls(
+    wrap_row: &WrappingActionRow,
+    ctx: &Rc<Ctx>,
+    b: &BlockStatus,
+    now: f64,
+) {
+    let Some(state) = derive_schedule_controls(b, now) else {
+        return;
+    };
+    if let Some(paused_text) = &state.paused_pill {
+        wrap_row.add_action(&pill(paused_text, "break"));
+    }
+    let (ctx, id) = (ctx.clone(), b.id.clone());
+    let menu_btn = build_schedule_menu_button(&state, move |action| {
+        let Some(block) = ctx.store.block(&id) else {
+            return;
+        };
+        match action {
+            ScheduleMenuAction::SkipNext => dialogs::skip_next_schedule(&ctx, &block),
+            ScheduleMenuAction::PauseSchedule | ScheduleMenuAction::ChangePause => {
+                dialogs::pause_schedule(&ctx, &block);
+            }
+            ScheduleMenuAction::ResumeSchedule => dialogs::resume_schedule(&ctx, &block),
+        }
+    });
+    wrap_row.add_action(&menu_btn);
+}
+
 fn active_row(
     ctx: &Rc<Ctx>,
     b: &BlockStatus,
@@ -179,6 +249,7 @@ fn active_row(
 
     let (text, class) = badge(b);
     wrap_row.add_action(&pill(text, class));
+    append_schedule_controls(&wrap_row, ctx, b, now);
     if let Some(btn) = break_action_button(ctx, b, now) {
         wrap_row.add_action(&btn);
     }
@@ -228,74 +299,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::ListBoxRow {
             wrap_row.add_action(&cancel);
         }
     }
-    if b.config.schedule_enabled && !b.config.schedule.is_empty() {
-        if let Some(paused_text) = schedule_paused_pill_text(b, now) {
-            wrap_row.add_action(&pill(&paused_text, "break"));
-            let resume = text_button_labeled(
-                "Resume schedule",
-                &["flat"],
-                &format!("Resume schedule for {}", b.config.name),
-            );
-            set_control_name(&resume, "resume-schedule");
-            {
-                let (ctx, id) = (ctx.clone(), b.id.clone());
-                resume.connect_clicked(move |_| {
-                    if let Some(b) = ctx.store.block(&id) {
-                        dialogs::resume_schedule(&ctx, &b);
-                    }
-                });
-            }
-            wrap_row.add_action(&resume);
-        } else {
-            let skip = text_button_labeled(
-                "Skip next",
-                &["flat"],
-                &format!("Skip next scheduled window for {}", b.config.name),
-            );
-            set_control_name(&skip, "skip-next");
-            if b.commitment_locked {
-                skip.set_tooltip_text(Some(if b.config.lock.is_strict() {
-                    "Committed — starts soon and can't be skipped"
-                } else {
-                    "Committed — unlock required to skip"
-                }));
-            }
-            {
-                let (ctx, id) = (ctx.clone(), b.id.clone());
-                skip.connect_clicked(move |_| {
-                    if let Some(b) = ctx.store.block(&id) {
-                        dialogs::skip_next_schedule(&ctx, &b);
-                    }
-                });
-            }
-            wrap_row.add_action(&skip);
-
-            let pause_tooltip = if b.commitment_locked {
-                if b.config.lock.is_strict() {
-                    "Committed — starts soon and can't be paused"
-                } else {
-                    "Committed — unlock required to pause schedule"
-                }
-            } else {
-                "Pause schedule"
-            };
-            let pause = icon_button_labeled(
-                "media-playback-pause-symbolic",
-                pause_tooltip,
-                &format!("Pause schedule for {}", b.config.name),
-            );
-            set_control_name(&pause, "pause-schedule");
-            {
-                let (ctx, id) = (ctx.clone(), b.id.clone());
-                pause.connect_clicked(move |_| {
-                    if let Some(b) = ctx.store.block(&id) {
-                        dialogs::pause_schedule(&ctx, &b);
-                    }
-                });
-            }
-            wrap_row.add_action(&pause);
-        }
-    }
+    append_schedule_controls(&wrap_row, ctx, b, now);
     let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
     set_control_name(&start, "start");
     {
@@ -700,6 +704,39 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     header.pack_start(&new_btn);
 
     let search = SearchController::new();
+    let mini_timer_btn = gtk::ToggleButton::builder()
+        .icon_name("preferences-system-time-symbolic")
+        .tooltip_text("Floating mini-timer")
+        .valign(gtk::Align::Center)
+        .active(ctx.store.mini_timer_visible())
+        .build();
+    mini_timer_btn.add_css_class("flat");
+    a11y::set_label(&mini_timer_btn, "Toggle floating mini-timer");
+    set_control_name(&mini_timer_btn, "mini-timer-toggle");
+    let syncing_mini_timer = Rc::new(std::cell::Cell::new(false));
+    {
+        let ctx = ctx.clone();
+        let syncing = syncing_mini_timer.clone();
+        mini_timer_btn.connect_toggled(move |_| {
+            if !syncing.get() {
+                ctx.toggle_mini_timer();
+            }
+        });
+    }
+    {
+        let btn = mini_timer_btn.clone();
+        let store = ctx.store.clone();
+        let syncing = syncing_mini_timer.clone();
+        ctx.store.subscribe_ui(move || {
+            let visible = store.mini_timer_visible();
+            if btn.is_active() != visible {
+                syncing.set(true);
+                btn.set_active(visible);
+                syncing.set(false);
+            }
+        });
+    }
+    header.pack_end(&mini_timer_btn);
     header.pack_end(&search.search_btn);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 28);

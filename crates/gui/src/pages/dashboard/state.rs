@@ -4,12 +4,15 @@
 use std::collections::BTreeSet;
 
 use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::{BlockStatus, Capabilities, Status};
+use deepwork_core::protocol::{BlockStatus, Capabilities, CooldownPhase, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
 use crate::pages::settings::browser_protection_display;
-use crate::util::{all_apps_but, all_websites_but, plural, short_duration, usage_quota_label};
+use crate::util::{
+    all_apps_but, all_websites_but, plural, schedule_paused_pill_text, short_duration,
+    usage_quota_label,
+};
 use crate::widgets::ring::{RingColor, RingMode};
 
 /// Case-insensitive substring match against a block's name, websites, apps,
@@ -123,12 +126,10 @@ pub(crate) fn format_focus_subtitle(what_text: &str, until: &str, ui_suffix: &st
 }
 
 pub(crate) fn cooldown_phase(b: &BlockStatus, now: f64) -> u8 {
-    if b.cooldown_claim_until > now {
-        2
-    } else if b.cooldown_unlock_at > now {
-        1
-    } else {
-        0
+    match b.cooldown_phase(now) {
+        CooldownPhase::Claimable { .. } => 2,
+        CooldownPhase::Pending { .. } => 1,
+        CooldownPhase::Idle => 0,
     }
 }
 
@@ -668,5 +669,99 @@ pub(crate) fn derive_readiness_card_state(
         browser_summary: bp.summary,
         browser_warnings: bp.warnings,
         show_https_filter_hint: caps.https_filter && !status.settings.https_filter,
+    }
+}
+
+/// Actions exposed by the Focus row schedule menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleMenuAction {
+    SkipNext,
+    PauseSchedule,
+    ChangePause,
+    ResumeSchedule,
+}
+
+impl ScheduleMenuAction {
+    pub(crate) const fn action_name(self) -> &'static str {
+        match self {
+            Self::SkipNext => "skip-next",
+            Self::PauseSchedule => "pause-schedule",
+            Self::ChangePause => "change-pause",
+            Self::ResumeSchedule => "resume-schedule",
+        }
+    }
+}
+
+/// A single labeled item in the Focus row schedule popover menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduleMenuItem {
+    pub action: ScheduleMenuAction,
+    pub label: &'static str,
+}
+
+/// Pure display state for the Focus row schedule status pill and menu button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduleControlsState {
+    pub paused_pill: Option<String>,
+    pub button_label: &'static str,
+    pub accessible_label: String,
+    pub tooltip: &'static str,
+    pub items: [ScheduleMenuItem; 2],
+}
+
+/// Derive the Focus row schedule controls for an idle or active block.
+///
+/// Returns `None` when the block does not have an enabled non-empty schedule.
+pub(crate) fn derive_schedule_controls(b: &BlockStatus, now: f64) -> Option<ScheduleControlsState> {
+    if !b.config.schedule_enabled || b.config.schedule.is_empty() {
+        return None;
+    }
+
+    let paused_pill = schedule_paused_pill_text(b, now);
+    let accessible_label = format!("Schedule for {}", b.config.name);
+
+    if paused_pill.is_some() {
+        Some(ScheduleControlsState {
+            paused_pill,
+            button_label: "Schedule",
+            accessible_label,
+            tooltip: "Schedule paused — change or resume",
+            items: [
+                ScheduleMenuItem {
+                    action: ScheduleMenuAction::ChangePause,
+                    label: "Change…",
+                },
+                ScheduleMenuItem {
+                    action: ScheduleMenuAction::ResumeSchedule,
+                    label: "Resume schedule",
+                },
+            ],
+        })
+    } else {
+        let tooltip = if b.commitment_locked {
+            if b.config.lock.is_strict() {
+                "Committed — starts soon and can't be paused or skipped"
+            } else {
+                "Committed — unlock required to pause or skip"
+            }
+        } else {
+            "Schedule actions"
+        };
+        Some(ScheduleControlsState {
+            paused_pill: None,
+            button_label: "Schedule",
+            accessible_label,
+            tooltip,
+            items: [
+                ScheduleMenuItem {
+                    action: ScheduleMenuAction::SkipNext,
+                    label: "Skip next",
+                },
+                ScheduleMenuItem {
+                    action: ScheduleMenuAction::PauseSchedule,
+                    label: "Pause schedule",
+                },
+            ],
+        })
     }
 }

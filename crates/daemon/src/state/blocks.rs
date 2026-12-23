@@ -3,7 +3,8 @@ use std::sync::Arc;
 use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, ExitCooldownAction, LockKind, WebsiteMode,
-    minute_of_week_in, pomodoro_weakened, validate_config_with_lists_at, weakening_reasons_with,
+    classify_usage_limit_meterability, minute_of_week_in, pomodoro_weakened,
+    validate_config_with_lists_at, weakening_reasons_with,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -313,35 +314,9 @@ impl Daemon {
         {
             return Ok(());
         }
-        let has_websites = !cfg.effective_websites_with(&self.p.custom_lists).is_empty()
-            || cfg.allowed_websites().is_some();
-        let has_apps = !cfg.effective_apps().is_empty() || cfg.allowed_apps().is_some();
-        if !self.caps.apps && !self.caps.https_filter {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "Automatic daily usage limits aren't available on {} yet",
-                    self.caps.os
-                ),
-            ));
-        }
-        if has_websites && !has_apps && !self.caps.https_filter {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "Automatic website usage limits require the HTTPS filter, which isn't available on {} yet",
-                    self.caps.os
-                ),
-            ));
-        }
-        if has_apps && !has_websites && !self.caps.apps {
-            return Err(RequestError::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "Automatic app usage limits aren't available on {} yet",
-                    self.caps.os
-                ),
-            ));
+        let meterability = classify_usage_limit_meterability(cfg, &self.p.custom_lists, &self.caps);
+        if let Some(reason) = meterability.unsupported_reason(&self.caps.os) {
+            return Err(RequestError::new(ErrorCode::Unsupported, reason));
         }
         Ok(())
     }
@@ -474,8 +449,8 @@ impl Daemon {
             let commitment_start =
                 self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
             let settings_locked = base_settings_locked || commitment_start.is_some();
-            let unlocked_active =
-                b.config.lock == LockKind::None && (in_window || b.usage_metering_protected(now));
+            let unlocked_active = b.config.lock == LockKind::None
+                && (in_window || b.usage_metering_protected_in(now, &zone));
             let mut reasons = if settings_locked || unlocked_active {
                 weakening_reasons_with(
                     &b.config,

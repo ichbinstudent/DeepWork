@@ -105,20 +105,19 @@ fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button
 
 /// Reuse a single registered `adw::Application` on the dedicated GTK test thread;
 /// registering multiple `adw::Application` instances in the same process fails on Windows.
-fn test_app() -> adw::Application {
+pub(crate) fn test_app() -> adw::Application {
     thread_local! {
-        static APP: std::cell::OnceCell<adw::Application> = const { std::cell::OnceCell::new() };
+        static APP: std::cell::LazyCell<adw::Application> = const {
+            std::cell::LazyCell::new(|| {
+                let app = adw::Application::builder()
+                    .flags(gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+                app.register(gio::Cancellable::NONE).unwrap();
+                app
+            })
+        };
     }
-    APP.with(|cell| {
-        cell.get_or_init(|| {
-            let app = adw::Application::builder()
-                .flags(gio::ApplicationFlags::NON_UNIQUE)
-                .build();
-            app.register(gio::Cancellable::NONE).unwrap();
-            app
-        })
-        .clone()
-    })
+    APP.with(|app| (**app).clone())
 }
 
 pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
@@ -4453,5 +4452,711 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
         .expect("add_window_title entry exists");
         assert!(add_entry.is_sensitive());
         ctx.blocks_nav.pop();
+    });
+}
+
+#[test]
+fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
+    run_on_gtk_thread(|| {
+        fn collect_widgets_by_type<T: IsA<gtk::Widget>>(root: &gtk::Widget, out: &mut Vec<T>) {
+            if let Some(w) = root.downcast_ref::<T>() {
+                out.push(w.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                collect_widgets_by_type(&c, out);
+                child = c.next_sibling();
+            }
+        }
+
+        let is_visible = |w: &gtk::Widget| w.property::<bool>("visible");
+
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let status = make_status(1, vec![]);
+        store.set_status(Ok(status), false);
+
+        ctx.go("focus");
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+
+        // 1. Verify section order: Daily usage limit is directly after Schedule,
+        //    and Breaks contains only Daily break allowance and Pomodoro breaks.
+        let mut groups: Vec<adw::PreferencesGroup> = Vec::new();
+        collect_widgets_by_type(root, &mut groups);
+        let titles: Vec<String> = groups.iter().map(|g| g.title().to_string()).collect();
+        let sched_idx = titles
+            .iter()
+            .position(|t| t == "Schedule")
+            .expect("Schedule group present");
+        let usage_idx = titles
+            .iter()
+            .position(|t| t == "Daily usage limit")
+            .expect("Daily usage limit group present");
+        let breaks_idx = titles
+            .iter()
+            .position(|t| t == "Breaks")
+            .expect("Breaks group present");
+        assert_eq!(
+            usage_idx,
+            sched_idx + 1,
+            "Daily usage limit should appear directly after Schedule, got {titles:?}"
+        );
+        assert!(breaks_idx > usage_idx);
+
+        let breaks_group = &groups[breaks_idx];
+        let mut breaks_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_switches);
+        assert!(
+            breaks_switches.is_empty(),
+            "Breaks group should not contain Daily usage limit switch"
+        );
+        let mut breaks_spins: Vec<adw::SpinRow> = Vec::new();
+        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_spins);
+        assert!(
+            breaks_spins
+                .iter()
+                .any(|s| s.title() == "Daily break allowance")
+        );
+        let mut breaks_expanders: Vec<adw::ExpanderRow> = Vec::new();
+        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_expanders);
+        assert!(
+            breaks_expanders
+                .iter()
+                .any(|e| e.title() == "Pomodoro breaks")
+        );
+
+        // Locate Daily usage limit switch and notice row.
+        let usage_group = &groups[usage_idx];
+        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let usage_switch = usage_switches
+            .into_iter()
+            .find(|s| s.title() == "Daily usage limit")
+            .expect("Daily usage limit switch exists");
+        let mut usage_rows: Vec<adw::ActionRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_rows);
+        let usage_notice = usage_rows
+            .into_iter()
+            .find(|r| {
+                r.upcast_ref::<gtk::Widget>() != usage_switch.upcast_ref::<gtk::Widget>()
+                    && r.title() != "Daily limit (minutes)"
+            })
+            .expect("usage notice row exists");
+
+        // 2. Empty new block -> switch disabled, guidance visible.
+        assert!(!usage_switch.is_sensitive());
+        assert!(!usage_switch.is_active());
+        assert!(is_visible(usage_notice.upcast_ref()));
+
+        // 3. Add URL path rule -> still disabled with URL path warning.
+        let add_site = find_entry_row_by_title(
+            root,
+            "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
+        )
+        .expect("add_site exists");
+        add_site.set_text("youtube.com/shorts");
+        add_site.emit_by_name::<()>("apply", &[]);
+        assert!(!usage_switch.is_sensitive());
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert!(
+            usage_notice
+                .subtitle()
+                .is_some_and(|s| s.contains("URL path and wildcard"))
+        );
+
+        // 4. Add window title -> still disabled, notice mentions both path and window title.
+        let add_title = find_entry_row_by_title(
+            root,
+            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
+        )
+        .expect("add_window_title exists");
+        add_title.set_text("*sports*");
+        add_title.emit_by_name::<()>("apply", &[]);
+        assert!(!usage_switch.is_sensitive());
+        assert!(
+            usage_notice
+                .subtitle()
+                .is_some_and(|s| s.contains("window title"))
+        );
+
+        // 5. Add bare domain -> switch immediately enabled, mixed notice shown.
+        add_site.set_text("reddit.com");
+        add_site.emit_by_name::<()>("apply", &[]);
+        assert!(usage_switch.is_sensitive());
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert!(usage_notice.subtitle().is_some_and(|s| {
+            s.contains("Whole websites count toward the daily limit")
+                && s.contains("activate only after the limit is reached")
+        }));
+
+        // Enable toggle, then remove bare domain -> toggle automatically turns off and disables.
+        usage_switch.set_active(true);
+        assert!(usage_switch.is_active());
+        let reddit_row = find_row_by_key(root, "reddit.com").expect("reddit.com row exists");
+        find_remove_button_in_row(&reddit_row)
+            .expect("remove button exists")
+            .emit_clicked();
+        assert!(!usage_switch.is_active());
+        assert!(!usage_switch.is_sensitive());
+
+        // 6. Add an app -> switch immediately enabled again, mixed notice names Apps.
+        let add_app =
+            find_entry_row_by_title(root, "Add by process name, e.g. steam").expect("add_app");
+        add_app.set_text("discord");
+        add_app.emit_by_name::<()>("apply", &[]);
+        assert!(usage_switch.is_sensitive());
+        assert!(
+            usage_notice
+                .subtitle()
+                .is_some_and(|s| s.contains("Apps count toward the daily limit"))
+        );
+        ctx.blocks_nav.pop();
+
+        // 7. Existing persisted block with active usage limit and path-only rule remains
+        //    editable without forcing the toggle off; locked block keeps switch insensitive.
+        let mut legacy = make_block("blk-legacy", "Legacy", false, false);
+        legacy.config.websites = vec!["youtube.com/shorts".into()];
+        legacy.config.usage_limit_enabled = true;
+        legacy.config.usage_limit_minutes = 30;
+        let status = make_status(2, vec![legacy.clone()]);
+        store.set_status(Ok(status), false);
+
+        crate::editor::open(&ctx, Some(&legacy));
+        let page = ctx.blocks_nav.visible_page().expect("legacy editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let usage_group =
+            find_preferences_group_by_title_prefix(root, "Daily usage limit").expect("usage group");
+        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let legacy_switch = &usage_switches[0];
+        assert!(legacy_switch.is_active());
+        assert!(legacy_switch.is_sensitive());
+        ctx.blocks_nav.pop();
+
+        legacy.settings_locked = true;
+        let status = make_status(3, vec![legacy.clone()]);
+        store.set_status(Ok(status), false);
+        crate::editor::open(&ctx, Some(&legacy));
+        let page = ctx.blocks_nav.visible_page().expect("locked editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let usage_group =
+            find_preferences_group_by_title_prefix(root, "Daily usage limit").expect("usage group");
+        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        assert!(usage_switches[0].is_active());
+        assert!(!usage_switches[0].is_sensitive());
+        ctx.blocks_nav.pop();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::model::EXIT_COOLDOWN_GRACE;
+    use deepwork_core::protocol::{ErrorCode, ExitCooldownAction, Request, Response};
+
+    run_on_gtk_thread(|| {
+        // Case 1: Expired ready window with non-zero local exit_cooldown_until ->
+        // shows Restart Cooldown, hides Extend 1 min, disables Stop Block;
+        // clicking Restart Cooldown sends CancelExit then StopBlock, transitions
+        // back to Counting, hides Restart Cooldown, and moves focus to Keep Running.
+        {
+            let mut initial = make_block("blk-restart", "Deep Focus", true, false);
+            initial.exit_cooldown_until = deepwork_core::now() - EXIT_COOLDOWN_GRACE - 5.0;
+            initial.exit_cooldown_action = Some(ExitCooldownAction::Stop);
+
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let calls_bg = calls.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::CancelExit { .. } => {
+                    calls_bg.lock().unwrap().push("cancel_exit");
+                    let mut b = state_bg.lock().unwrap();
+                    b.exit_cooldown_until = 0.0;
+                    b.exit_cooldown_action = None;
+                    Response::ok(())
+                }
+                Request::StopBlock { .. } => {
+                    calls_bg.lock().unwrap().push("stop_block");
+                    let mut b = state_bg.lock().unwrap();
+                    b.exit_cooldown_until = deepwork_core::now() + 30.0;
+                    b.exit_cooldown_action = Some(ExitCooldownAction::Stop);
+                    Response::refusal(Some(ErrorCode::Cooldown), "Cooldown required")
+                }
+                _ => Response::ok(()),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::confirm_stop(&ctx, &initial);
+            assert!(pump_until(
+                || ctx
+                    .window
+                    .visible_dialog()
+                    .is_some_and(|d| d.title() == "Stop block"),
+                Duration::from_secs(2)
+            ));
+            let dialog = ctx.window.visible_dialog().unwrap();
+            let root = dialog.upcast_ref::<gtk::Widget>();
+            let restart =
+                find_button_with_label(root, "Restart Cooldown").expect("Restart Cooldown button");
+            let extend = find_button_with_label(root, "Extend 1 min").expect("Extend 1 min button");
+            let confirm = find_button_with_label(root, "Stop Block").expect("Stop Block button");
+            let keep = find_button_with_label(root, "Keep Running").expect("Keep Running button");
+
+            assert!(restart.is_visible());
+            assert!(restart.is_sensitive());
+            assert!(restart.has_css_class("pill"));
+            assert!(!restart.has_css_class("destructive-action"));
+            assert!(!restart.has_css_class("suggested-action"));
+            assert!(!extend.is_visible());
+            assert!(!confirm.is_sensitive());
+            assert!(keep.has_css_class("suggested-action"));
+            assert_eq!(
+                dialog.default_widget().as_ref(),
+                Some(keep.upcast_ref::<gtk::Widget>())
+            );
+
+            assert!(restart.grab_focus());
+            restart.emit_clicked();
+
+            assert!(
+                pump_until(|| !restart.is_visible(), Duration::from_secs(2)),
+                "Restart Cooldown should hide once a fresh countdown begins"
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec!["cancel_exit", "stop_block"],
+                "restart should cancel stale local cooldown before re-arming"
+            );
+            assert!(!confirm.is_sensitive());
+            assert!(!extend.is_visible());
+            assert!(
+                crate::util::has_focus_within(&keep),
+                "keyboard focus should move to Keep Running when Restart Cooldown hides"
+            );
+
+            dialog.force_close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+
+        // Case 2: Unexpected RPC error keeps the dialog open with Restart Cooldown available
+        // for retry; subsequent Ok(()) (block no longer gated) closes the dialog and runs on_success.
+        {
+            let mut initial = make_block("blk-restart-err", "Deep Focus", true, false);
+            initial.exit_cooldown_until = deepwork_core::now() - EXIT_COOLDOWN_GRACE - 5.0;
+            initial.exit_cooldown_action = Some(ExitCooldownAction::Stop);
+
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let fail_next = Arc::new(AtomicBool::new(true));
+            let fail_bg = fail_next.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::CancelExit { .. } => {
+                    let mut b = state_bg.lock().unwrap();
+                    b.exit_cooldown_until = 0.0;
+                    b.exit_cooldown_action = None;
+                    Response::ok(())
+                }
+                Request::StopBlock { .. } => {
+                    if fail_bg.swap(false, Ordering::SeqCst) {
+                        Response::refusal(None, "Service temporarily busy")
+                    } else {
+                        state_bg.lock().unwrap().active = false;
+                        Response::ok(())
+                    }
+                }
+                _ => Response::ok(()),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            let succeeded = Rc::new(Cell::new(false));
+            let succeeded_cb = Rc::clone(&succeeded);
+            let id_op = initial.id.clone();
+            crate::dialogs::confirm_action_with_cooldown(
+                &ctx,
+                initial.id.clone(),
+                crate::dialogs::CooldownDialogSpec {
+                    action: ExitCooldownAction::Stop,
+                    window_title: "Stop block".into(),
+                    heading: "Stop “Deep Focus”?".into(),
+                    description: "Cooldown test".into(),
+                    confirm_label: "Stop Block".into(),
+                    ready_detail: "Ready to stop.".into(),
+                    destructive: true,
+                    arm_on_open: true,
+                },
+                Arc::new(move |c| c.stop_block(&id_op)),
+                move || succeeded_cb.set(true),
+            );
+            assert!(pump_until(
+                || ctx
+                    .window
+                    .visible_dialog()
+                    .is_some_and(|d| d.title() == "Stop block"),
+                Duration::from_secs(2)
+            ));
+            let dialog = ctx.window.visible_dialog().unwrap();
+            let root = dialog.upcast_ref::<gtk::Widget>();
+            let restart =
+                find_button_with_label(root, "Restart Cooldown").expect("Restart Cooldown button");
+
+            // First click fails with unexpected error -> stays open and retryable.
+            restart.emit_clicked();
+            assert!(
+                pump_until(
+                    || !fail_next.load(Ordering::SeqCst) && restart.is_sensitive(),
+                    Duration::from_secs(2)
+                ),
+                "Restart Cooldown should become sensitive again for retry after an unexpected error"
+            );
+            assert!(restart.is_visible());
+            assert!(ctx.window.visible_dialog().is_some());
+            assert!(!succeeded.get());
+
+            // Second click succeeds -> closes dialog and runs on_success.
+            restart.emit_clicked();
+            assert!(
+                pump_until(|| succeeded.get(), Duration::from_secs(2)),
+                "on_success should run when restart RPC completes cleanly"
+            );
+            assert!(pump_until(
+                || ctx.window.visible_dialog().is_none(),
+                Duration::from_secs(2)
+            ));
+
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response, UnlockScope};
+
+    run_on_gtk_thread(|| {
+        let now = deepwork_core::now();
+        let mut initial = make_locked_block("blk-cd-zero", "Deep Focus", LockKind::Cooldown, true);
+        initial.config.cooldown_minutes = 5;
+        // Simulate local time crossing cooldown_unlock_at before the next daemon poll sets cooldown_claim_until.
+        initial.cooldown_unlock_at = now - 1.0;
+        initial.cooldown_claim_until = 0.0;
+
+        let state = Arc::new(Mutex::new(initial.clone()));
+        let state_bg = state.clone();
+        let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen_requests.clone();
+        let daemon = MockUnlockDaemon::start(move |req| match req {
+            Request::Status { .. } => {
+                Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+            }
+            Request::Unlock { scope, .. } => {
+                seen_bg.lock().unwrap().push(format!("unlock:{scope:?}"));
+                let mut b = state_bg.lock().unwrap();
+                if scope == UnlockScope::Session {
+                    b.session_locked = false;
+                }
+                b.locked = b.session_locked || b.settings_locked;
+                b.cooldown_unlock_at = 0.0;
+                b.cooldown_claim_until = 0.0;
+                Response::ok(())
+            }
+            Request::RequestCooldownUnlock { .. } => {
+                seen_bg.lock().unwrap().push("request_cooldown".into());
+                Response::ok(deepwork_core::now() + 300.0)
+            }
+            _ => Response::err("unexpected request"),
+        });
+
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            daemon.sock_path.to_string_lossy().into_owned(),
+        )));
+        store.set_ui_visible(true);
+        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+        ctx.window.present();
+        assert!(pump_until(
+            || ctx.window.is_mapped(),
+            Duration::from_secs(2)
+        ));
+
+        crate::dialogs::unlock(&ctx, &initial);
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("cooldown unlock dialog should open");
+        let root = dialog.upcast_ref::<gtk::Widget>();
+
+        assert!(
+            find_button_with_label(root, "Start Cooldown").is_none(),
+            "dialog must not flash Start Cooldown after crossing cooldown_unlock_at"
+        );
+        let confirm_btn = find_button_with_label(root, "Confirm Session Unlock")
+            .expect("Confirm Session Unlock button should be rendered immediately");
+        assert!(confirm_btn.is_visible());
+
+        confirm_btn.emit_clicked();
+        assert!(
+            pump_until(
+                || ctx.window.visible_dialog().is_none(),
+                Duration::from_secs(2)
+            ),
+            "dialog should close after confirming unlock"
+        );
+        let reqs = seen_requests.lock().unwrap().clone();
+        assert_eq!(reqs, vec!["unlock:Session".to_string()]);
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response};
+
+    run_on_gtk_thread(|| {
+        // Case 1: Start Cooldown failure displays inline in FormError, keeps dialog open, emits no window toast.
+        {
+            let mut initial =
+                make_locked_block("blk-cd-start-err", "Deep Focus", LockKind::Cooldown, true);
+            initial.config.cooldown_minutes = 5;
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::RequestCooldownUnlock { .. } => {
+                    Response::err("Cannot start cooldown while frozen")
+                }
+                _ => Response::err("unexpected request"),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::unlock(&ctx, &initial);
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("cooldown unlock dialog should open");
+            let root = dialog.upcast_ref::<gtk::Widget>();
+
+            let mut form_error: Option<gtk::Box> = None;
+            walk_widgets(root, &mut |w| {
+                if form_error.is_none()
+                    && w.has_css_class("form-error")
+                    && let Some(b) = w.downcast_ref::<gtk::Box>()
+                {
+                    form_error = Some(b.clone());
+                }
+            });
+            let form_error = form_error.expect("inline form-error banner inside cooldown dialog");
+            assert!(!form_error.is_visible());
+
+            let start_btn =
+                find_button_with_label(root, "Start Cooldown").expect("Start Cooldown button");
+            assert!(pump_until(|| start_btn.is_mapped(), Duration::from_secs(2)));
+            let announced = crate::announce::capture_announcements(|| {
+                start_btn.emit_clicked();
+                assert!(
+                    pump_until(
+                        || form_error.is_visible() && start_btn.is_sensitive(),
+                        Duration::from_secs(2)
+                    ),
+                    "inline FormError should appear and Start Cooldown should re-enable"
+                );
+            });
+
+            assert!(
+                ctx.window.visible_dialog().is_some(),
+                "dialog must stay open on start cooldown error"
+            );
+            let mut err_texts = Vec::new();
+            walk_widgets(form_error.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                    err_texts.push(lbl.text().to_string());
+                }
+            });
+            assert!(
+                err_texts
+                    .iter()
+                    .any(|t| t.contains("Cannot start cooldown while frozen")),
+                "expected inline error text, got {err_texts:?}"
+            );
+            // Only the single inline FormError announcement should fire (no parent window toast announcement).
+            assert_eq!(
+                announced.len(),
+                1,
+                "expected only inline FormError announcement without parent toast, got {announced:?}"
+            );
+            assert_eq!(announced[0].message, "Cannot start cooldown while frozen");
+            assert_ne!(
+                announced[0].widget,
+                ctx.window.clone().upcast::<gtk::Widget>(),
+                "error must be announced by inline FormError, not a parent window toast"
+            );
+
+            dialog.close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+
+        // Case 2: Cancel Cooldown failure displays inline in FormError, keeps dialog open, emits no window toast.
+        {
+            let mut initial =
+                make_locked_block("blk-cd-cancel-err", "Deep Focus", LockKind::Cooldown, true);
+            initial.config.cooldown_minutes = 5;
+            initial.cooldown_unlock_at = deepwork_core::now() + 300.0;
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::CancelCooldownUnlock { .. } => {
+                    Response::err("Cannot cancel cooldown right now")
+                }
+                _ => Response::err("unexpected request"),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::unlock(&ctx, &initial);
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("cooldown unlock dialog should open");
+            let root = dialog.upcast_ref::<gtk::Widget>();
+
+            let mut form_error: Option<gtk::Box> = None;
+            walk_widgets(root, &mut |w| {
+                if form_error.is_none()
+                    && w.has_css_class("form-error")
+                    && let Some(b) = w.downcast_ref::<gtk::Box>()
+                {
+                    form_error = Some(b.clone());
+                }
+            });
+            let form_error = form_error.expect("inline form-error banner inside cooldown dialog");
+            assert!(!form_error.is_visible());
+
+            let cancel_btn =
+                find_button_with_label(root, "Cancel Cooldown").expect("Cancel Cooldown button");
+            assert!(pump_until(
+                || cancel_btn.is_mapped(),
+                Duration::from_secs(2)
+            ));
+            let announced = crate::announce::capture_announcements(|| {
+                cancel_btn.emit_clicked();
+                assert!(
+                    pump_until(
+                        || form_error.is_visible() && cancel_btn.is_sensitive(),
+                        Duration::from_secs(2)
+                    ),
+                    "inline FormError should appear and Cancel Cooldown should re-enable"
+                );
+            });
+
+            assert!(
+                ctx.window.visible_dialog().is_some(),
+                "dialog must stay open on cancel cooldown error"
+            );
+            let mut err_texts = Vec::new();
+            walk_widgets(form_error.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                    err_texts.push(lbl.text().to_string());
+                }
+            });
+            assert!(
+                err_texts
+                    .iter()
+                    .any(|t| t.contains("Cannot cancel cooldown right now")),
+                "expected inline error text, got {err_texts:?}"
+            );
+            assert_eq!(
+                announced.len(),
+                1,
+                "expected only inline FormError announcement without parent toast, got {announced:?}"
+            );
+            assert_eq!(announced[0].message, "Cannot cancel cooldown right now");
+            assert_ne!(
+                announced[0].widget,
+                ctx.window.clone().upcast::<gtk::Widget>(),
+                "error must be announced by inline FormError, not a parent window toast"
+            );
+
+            dialog.close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
     });
 }

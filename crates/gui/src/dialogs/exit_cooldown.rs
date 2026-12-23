@@ -32,8 +32,23 @@ pub(crate) struct ExitCooldownView {
     pub(crate) detail: String,
     pub(crate) can_stop: bool,
     pub(crate) show_extend: bool,
+    pub(crate) show_restart: bool,
     pub(crate) announcement: Option<String>,
     pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+}
+
+fn expired_exit_cooldown_view() -> ExitCooldownView {
+    const EXPIRED_MSG: &str = "Ready window expired. Select Restart Cooldown to start a new 30-second cooldown, or Keep Running.";
+    ExitCooldownView {
+        phase: ExitCooldownPhase::Expired,
+        countdown: "Expired".to_string(),
+        detail: EXPIRED_MSG.to_string(),
+        can_stop: false,
+        show_extend: false,
+        show_restart: true,
+        announcement: Some(EXPIRED_MSG.to_string()),
+        priority: gtk::AccessibleAnnouncementPriority::High,
+    }
 }
 
 pub(crate) fn format_grace_remaining(secs: u64) -> String {
@@ -87,6 +102,7 @@ pub(super) fn describe_exit_cooldown_for(
             detail: format!("Wait {wait_text} before confirming"),
             can_stop: false,
             show_extend: false,
+            show_restart: false,
             announcement: Some(format!(
                 "Exit cooldown started. Wait {wait_text} before confirming."
             )),
@@ -95,17 +111,7 @@ pub(super) fn describe_exit_cooldown_for(
     } else if exit_cooldown_until > 0.0 {
         let grace_left = exit_cooldown_until + EXIT_COOLDOWN_GRACE - now;
         if grace_left <= 0.0 {
-            ExitCooldownView {
-                phase: ExitCooldownPhase::Expired,
-                countdown: "Expired".to_string(),
-                detail: "Ready window expired. A new 30-second cooldown is required.".to_string(),
-                can_stop: false,
-                show_extend: false,
-                announcement: Some(
-                    "Ready window expired. A new 30-second cooldown is required.".to_string(),
-                ),
-                priority: gtk::AccessibleAnnouncementPriority::High,
-            }
+            expired_exit_cooldown_view()
         } else {
             let secs = grace_left.ceil().max(1.0) as u64;
             let remaining = format_grace_remaining(secs);
@@ -116,6 +122,7 @@ pub(super) fn describe_exit_cooldown_for(
                     detail: format!("{ready_detail} Window expires in {remaining}."),
                     can_stop: true,
                     show_extend: true,
+                    show_restart: false,
                     announcement: Some(format!(
                         "Ready window expires in {remaining}. Select {confirm_label} or Extend 1 min."
                     )),
@@ -128,6 +135,7 @@ pub(super) fn describe_exit_cooldown_for(
                     detail: format!("{ready_detail} Window expires in {remaining}."),
                     can_stop: true,
                     show_extend: true,
+                    show_restart: false,
                     announcement: Some(format!(
                         "{ready_detail} Window expires in {remaining}. You can select {confirm_label} or extend by 1 minute."
                     )),
@@ -136,17 +144,7 @@ pub(super) fn describe_exit_cooldown_for(
             }
         }
     } else if saw_cooldown {
-        ExitCooldownView {
-            phase: ExitCooldownPhase::Expired,
-            countdown: "Expired".to_string(),
-            detail: "Ready window expired. A new 30-second cooldown is required.".to_string(),
-            can_stop: false,
-            show_extend: false,
-            announcement: Some(
-                "Ready window expired. A new 30-second cooldown is required.".to_string(),
-            ),
-            priority: gtk::AccessibleAnnouncementPriority::High,
-        }
+        expired_exit_cooldown_view()
     } else {
         ExitCooldownView {
             phase: ExitCooldownPhase::Starting,
@@ -154,6 +152,7 @@ pub(super) fn describe_exit_cooldown_for(
             detail: "Starting exit cooldown…".to_string(),
             can_stop: false,
             show_extend: false,
+            show_restart: false,
             announcement: None,
             priority: gtk::AccessibleAnnouncementPriority::Medium,
         }

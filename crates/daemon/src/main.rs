@@ -937,8 +937,8 @@ pub(crate) fn steady_seconds() -> f64 {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn steady_seconds() -> f64 {
     use std::time::Instant;
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_secs_f64()
 }
 
 #[cfg(test)]

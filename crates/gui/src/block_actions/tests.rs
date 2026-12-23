@@ -126,7 +126,15 @@ fn stop_action_covers_undo_grace_unlocked_unlockable_cooldown_and_hard_locks() {
         StopAction::Unlock(UnlockActionState::Ready)
     );
 
+    // Crossing cooldown_unlock_at before the daemon updates cooldown_claim_until -> CooldownClaim.
     cd.cooldown_unlock_at = now;
+    assert_eq!(
+        stop_action(&cd, now),
+        StopAction::Unlock(UnlockActionState::CooldownClaim)
+    );
+
+    // Once the derived 5-minute claim window has elapsed -> Ready.
+    cd.cooldown_unlock_at = now - deepwork_core::model::COOLDOWN_CLAIM_WINDOW;
     assert_eq!(
         stop_action(&cd, now),
         StopAction::Unlock(UnlockActionState::Ready)

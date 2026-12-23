@@ -160,6 +160,7 @@ pub(super) fn render_lists(ed: &Rc<Editor>) {
         }
     });
     update_exceptions_visibility(ed);
+    ed.refresh_usage_limit();
 }
 
 pub(super) fn build_lists_group(ed: &Rc<Editor>) {

@@ -154,6 +154,14 @@ fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
         assert!(wrap_row.title.wraps());
         assert!(wrap_row.subtitle.wraps());
         assert!(wrap_row.subtitle.is_visible());
+        assert!(wrap_row.actions.hexpands());
+        assert_eq!(wrap_row.actions.align(), 1.0);
+        let outer = wrap_row
+            .row
+            .child()
+            .and_downcast::<adw::WrapBox>()
+            .expect("WrappingActionRow child should be adw::WrapBox");
+        assert_eq!(outer.align(), 0.0);
 
         let row_a11y = wrap_row
             .row

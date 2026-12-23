@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use deepwork_core::model::{
-    CustomList, MAX_CUSTOM_LISTS, MAX_WEBSITES, UnlockScope, custom_list_update_weakens_block,
-    new_custom_list_id, validate_custom_list,
+    CustomList, ExitCooldownAction, LockKind, MAX_CUSTOM_LISTS, MAX_WEBSITES,
+    custom_list_update_weakens_block, minute_of_week_in, new_custom_list_id, validate_custom_list,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -113,21 +113,32 @@ impl Daemon {
 
         self.check_total_websites_for_custom_list(Some(id), validated.websites.len())?;
 
-        // Check lock-weakening rules for every locked block that references this list.
+        // Check lock-weakening rules for every locked block that references this list,
+        // and collect active or usage-metering unlocked blocks weakened by the change.
         let mut candidate_lists = self.p.custom_lists.clone();
         candidate_lists[idx] = validated.clone();
         let existing_name = self.p.custom_lists[idx].name.clone();
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let mut weakened_unlocked = Vec::new();
         for b in &self.p.blocks {
             if !b.config.lists.iter().any(|l| l == id) {
                 continue;
             }
-            if self.block_locked_for(b, UnlockScope::Settings, now)
-                && custom_list_update_weakens_block(
-                    &b.config,
-                    &self.p.custom_lists,
-                    &candidate_lists,
-                )
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            let settings_locked =
+                self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
+            let unlocked_active = b.config.lock == LockKind::None
+                && (in_window || b.usage_metering_protected_in(now, &zone));
+            if !(settings_locked || unlocked_active) {
+                continue;
+            }
+            if !custom_list_update_weakens_block(&b.config, &self.p.custom_lists, &candidate_lists)
             {
+                continue;
+            }
+            if settings_locked {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -136,6 +147,22 @@ impl Daemon {
                         b.config.name
                     ),
                 ));
+            }
+            if unlocked_active {
+                weakened_unlocked.push(b.id.clone());
+            }
+        }
+        if !weakened_unlocked.is_empty() {
+            self.arm_or_check_update_exit_cooldowns(&weakened_unlocked, now)?;
+            for block_id in &weakened_unlocked {
+                if let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *block_id)
+                    && b.rt
+                        .exit_cooldowns
+                        .remove(&ExitCooldownAction::Update)
+                        .is_some()
+                {
+                    self.runtime_dirty = true;
+                }
             }
         }
 
@@ -158,10 +185,18 @@ impl Daemon {
             ));
         };
         let list_name = self.p.custom_lists[idx].name.clone();
+        let mut candidate_lists = self.p.custom_lists.clone();
+        candidate_lists.remove(idx);
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let mut weakened_unlocked = Vec::new();
         for b in &self.p.blocks {
-            if b.config.lists.iter().any(|l| l == id)
-                && self.block_locked_for(b, UnlockScope::Settings, now)
-            {
+            if !b.config.lists.iter().any(|l| l == id) {
+                continue;
+            }
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+            if self.block_settings_locked_at(b, now, mow, &zone, in_window, in_undo_grace) {
                 return Err(RequestError::new(
                     ErrorCode::Locked,
                     format!(
@@ -169,6 +204,30 @@ impl Daemon {
                         b.config.name
                     ),
                 ));
+            }
+            let unlocked_active = b.config.lock == LockKind::None
+                && (in_window || b.usage_metering_protected_in(now, &zone));
+            if unlocked_active
+                && custom_list_update_weakens_block(
+                    &b.config,
+                    &self.p.custom_lists,
+                    &candidate_lists,
+                )
+            {
+                weakened_unlocked.push(b.id.clone());
+            }
+        }
+        if !weakened_unlocked.is_empty() {
+            self.arm_or_check_update_exit_cooldowns(&weakened_unlocked, now)?;
+            for block_id in &weakened_unlocked {
+                if let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *block_id)
+                    && b.rt
+                        .exit_cooldowns
+                        .remove(&ExitCooldownAction::Update)
+                        .is_some()
+                {
+                    self.runtime_dirty = true;
+                }
             }
         }
 

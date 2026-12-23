@@ -60,7 +60,8 @@ fn push_csv_row(out: &mut String, fields: &[&str]) {
     out.push_str("\r\n");
 }
 
-/// Format daily statistics as RFC 4180 CSV.
+/// Format daily statistics as RFC 4180 CSV, neutralizing formula injection on
+/// string cells.
 pub(crate) fn format_daily_stats_csv(stats: &Stats, dates: Option<&[String]>) -> String {
     let mut out = String::new();
     push_csv_row(
@@ -83,11 +84,12 @@ pub(crate) fn format_daily_stats_csv(stats: &Stats, dates: Option<&[String]>) ->
         let focus_minutes = focus_seconds / 60.0;
         let blocked_apps = day.map(|d| d.blocked_apps).unwrap_or(0);
         let blocked_websites = day.map(|d| d.blocked_websites).unwrap_or(0);
+        let safe_date = neutralize_csv_formula(date);
         let fs = format!("{focus_seconds:.1}");
         let fm = format!("{focus_minutes:.2}");
         let ba = blocked_apps.to_string();
         let bw = blocked_websites.to_string();
-        push_csv_row(&mut out, &[date, &fs, &fm, &ba, &bw]);
+        push_csv_row(&mut out, &[safe_date.as_ref(), &fs, &fm, &ba, &bw]);
     }
     out
 }
@@ -107,7 +109,7 @@ fn format_iso_local(ts: f64) -> String {
 }
 
 /// Format session history records as RFC 4180 CSV, neutralizing formula
-/// injection on user-supplied `block_name` and `note` columns.
+/// injection on all string columns.
 pub(crate) fn format_sessions_csv(sessions: &[SessionRecord]) -> String {
     let mut out = String::new();
     push_csv_row(
@@ -125,6 +127,8 @@ pub(crate) fn format_sessions_csv(sessions: &[SessionRecord]) -> String {
         ],
     );
     for s in sessions {
+        let safe_id = neutralize_csv_formula(&s.id);
+        let safe_block_id = neutralize_csv_formula(&s.block_id);
         let safe_name = neutralize_csv_formula(&s.block_name);
         let safe_note = neutralize_csv_formula(&s.note);
         let start = format_iso_local(s.start_ts);
@@ -134,8 +138,8 @@ pub(crate) fn format_sessions_csv(sessions: &[SessionRecord]) -> String {
         push_csv_row(
             &mut out,
             &[
-                &s.id,
-                &s.block_id,
+                safe_id.as_ref(),
+                safe_block_id.as_ref(),
                 safe_name.as_ref(),
                 trigger_csv_str(s.trigger),
                 &start,

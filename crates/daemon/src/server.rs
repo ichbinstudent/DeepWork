@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use deepwork_core::model::{TimeZone, hash_password, pin_zone, system_zone, verify_password};
@@ -181,10 +181,8 @@ impl HashRateLimiter {
     }
 }
 
-fn hash_limiter() -> &'static HashRateLimiter {
-    static LIMITER: OnceLock<HashRateLimiter> = OnceLock::new();
-    LIMITER.get_or_init(|| HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL))
-}
+static LIMITER: LazyLock<HashRateLimiter> =
+    LazyLock::new(|| HashRateLimiter::new(HASH_BURST, HASH_REFILL_INTERVAL));
 
 struct VerifyGuard<'a> {
     daemon: &'a RwLock<Daemon>,
@@ -342,7 +340,7 @@ pub fn handle_conn_with_saver(
         Some(saver.as_ref()),
         caller,
         permitted,
-        hash_limiter(),
+        &LIMITER,
     );
 }
 
@@ -354,15 +352,7 @@ pub fn handle_conn(
     caller: Option<Caller>,
     permitted: bool,
 ) {
-    handle_conn_inner(
-        reader,
-        writer,
-        daemon,
-        None,
-        caller,
-        permitted,
-        hash_limiter(),
-    );
+    handle_conn_inner(reader, writer, daemon, None, caller, permitted, &LIMITER);
 }
 
 #[cfg(test)]

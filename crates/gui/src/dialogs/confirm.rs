@@ -147,13 +147,17 @@ pub(super) enum DialogPhase {
     Idle,
     ConfirmInFlight,
     ExtendInFlight,
+    RestartInFlight,
     Completed,
     Canceled,
 }
 
 impl DialogPhase {
     pub(super) fn is_busy(self) -> bool {
-        matches!(self, Self::ConfirmInFlight | Self::ExtendInFlight)
+        matches!(
+            self,
+            Self::ConfirmInFlight | Self::ExtendInFlight | Self::RestartInFlight
+        )
     }
 
     pub(super) fn should_cancel_on_close(self) -> bool {
@@ -176,6 +180,14 @@ impl DialogPhase {
         true
     }
 
+    pub(super) fn begin_restart(&mut self) -> bool {
+        if *self != Self::Idle {
+            return false;
+        }
+        *self = Self::RestartInFlight;
+        true
+    }
+
     pub(super) fn finish_success(&mut self) {
         *self = Self::Completed;
     }
@@ -195,13 +207,14 @@ impl DialogPhase {
 
 struct CooldownDialogController {
     ctx: Rc<Ctx>,
-    id: String,
+    ids: Vec<String>,
     action: ExitCooldownAction,
     dialog: adw::Dialog,
     countdown: gtk::Label,
     detail: gtk::Label,
     confirm: gtk::Button,
     extend: gtk::Button,
+    restart: gtk::Button,
     keep: gtk::Button,
     error: FormError,
     confirm_label: String,
@@ -221,21 +234,27 @@ impl CooldownDialogController {
     }
 
     fn refresh_ui(&self) {
-        let Some(b) = self.ctx.store.block(&self.id) else {
-            self.dialog.close();
-            return;
-        };
-        if !b.active {
+        let blocks: Vec<BlockStatus> = self
+            .ids
+            .iter()
+            .filter_map(|id| self.ctx.store.block(id))
+            .collect();
+        if blocks.is_empty()
+            || !blocks
+                .iter()
+                .any(|b| b.active || b.exit_cooldown_until > 0.0)
+        {
             self.dialog.close();
             return;
         }
-        let matching_until = if b.exit_cooldown_until > 0.0
-            && b.exit_cooldown_action.is_none_or(|a| a == self.action)
-        {
-            b.exit_cooldown_until
-        } else {
-            0.0
-        };
+        let matching_until = blocks
+            .iter()
+            .filter(|b| {
+                b.exit_cooldown_until > 0.0
+                    && b.exit_cooldown_action.is_none_or(|a| a == self.action)
+            })
+            .map(|b| b.exit_cooldown_until)
+            .fold(0.0_f64, f64::max);
         if matching_until > 0.0 {
             self.saw_cooldown.set(true);
         }
@@ -263,6 +282,12 @@ impl CooldownDialogController {
             &self.extend,
             view.show_extend && !busy,
             &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
+        );
+        set_timed_control_visible(&self.restart, view.show_restart, &[self.keep.upcast_ref()]);
+        set_timed_control_sensitive(
+            &self.restart,
+            view.show_restart && !busy,
+            &[self.keep.upcast_ref()],
         );
         self.ctx.announce_change(
             EXIT_COOLDOWN_ANNOUNCE_KEY,
@@ -330,10 +355,31 @@ impl CooldownDialogController {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         self.confirm.set_sensitive(false);
+        self.restart.set_sensitive(false);
         let ctrl = Rc::clone(self);
-        let id = self.id.clone();
+        let ids: Vec<String> = self
+            .ids
+            .iter()
+            .filter(|id| {
+                self.ctx
+                    .store
+                    .block(id)
+                    .is_some_and(|b| b.exit_cooldown_until > 0.0)
+            })
+            .cloned()
+            .collect();
+        let ids = if ids.is_empty() {
+            self.ids.clone()
+        } else {
+            ids
+        };
         self.ctx.store.run_and_refresh(
-            move |c| c.extend_exit(&id),
+            move |c| {
+                for id in &ids {
+                    c.extend_exit(id)?;
+                }
+                Ok(())
+            },
             move |res| {
                 ctrl.update_phase(DialogPhase::finish_idle);
                 match res {
@@ -361,13 +407,52 @@ impl CooldownDialogController {
         );
     }
 
+    fn on_restart_clicked(self: &Rc<Self>, btn: &gtk::Button) {
+        if !self.update_phase(DialogPhase::begin_restart) {
+            return;
+        }
+        self.error.clear();
+        let focus_guard = AsyncFocusGuard::capture(btn);
+        btn.set_sensitive(false);
+        self.confirm.set_sensitive(false);
+        self.extend.set_sensitive(false);
+        let cancel_ids: Vec<String> = self
+            .ids
+            .iter()
+            .filter(|id| {
+                self.ctx.store.block(id).is_some_and(|b| {
+                    b.exit_cooldown_until > 0.0
+                        && b.exit_cooldown_action.is_none_or(|a| a == self.action)
+                })
+            })
+            .cloned()
+            .collect();
+        let ctrl = Rc::clone(self);
+        let op = self.op.clone();
+        self.ctx.store.run_and_refresh(
+            move |c| {
+                for id in &cancel_ids {
+                    c.cancel_exit(id)?;
+                }
+                op(c)
+            },
+            move |res| ctrl.handle_action_result(res, Some(focus_guard), false),
+        );
+    }
+
     fn on_keep_clicked(&self) {
         if self.phase.get().should_cancel_on_close() {
             self.update_phase(DialogPhase::mark_canceled);
-            let id = self.id.clone();
-            self.ctx
-                .store
-                .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
+            let ids = self.ids.clone();
+            self.ctx.store.run_and_refresh(
+                move |c| {
+                    for id in &ids {
+                        let _ = c.cancel_exit(id);
+                    }
+                    Ok(())
+                },
+                |_| {},
+            );
         }
         self.dialog.close();
     }
@@ -380,6 +465,7 @@ impl CooldownDialogController {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         self.extend.set_sensitive(false);
+        self.restart.set_sensitive(false);
         let ctrl = Rc::clone(self);
         let op = self.op.clone();
         self.ctx.store.run_and_refresh(
@@ -393,10 +479,16 @@ impl CooldownDialogController {
             .clear_announcement_state(EXIT_COOLDOWN_ANNOUNCE_KEY);
         if self.phase.get().should_cancel_on_close() {
             self.update_phase(DialogPhase::mark_canceled);
-            let id = self.id.clone();
-            self.ctx
-                .store
-                .run_and_refresh(move |c| c.cancel_exit(&id), |_| {});
+            let ids = self.ids.clone();
+            self.ctx.store.run_and_refresh(
+                move |c| {
+                    for id in &ids {
+                        let _ = c.cancel_exit(id);
+                    }
+                    Ok(())
+                },
+                |_| {},
+            );
         }
     }
 
@@ -409,6 +501,11 @@ impl CooldownDialogController {
         let ctrl = Rc::clone(self);
         self.extend.connect_clicked(move |btn| {
             ctrl.on_extend_clicked(btn);
+        });
+
+        let ctrl = Rc::clone(self);
+        self.restart.connect_clicked(move |btn| {
+            ctrl.on_restart_clicked(btn);
         });
 
         let ctrl = Rc::clone(self);
@@ -434,6 +531,19 @@ impl CooldownDialogController {
 pub fn confirm_action_with_cooldown(
     ctx: &Rc<Ctx>,
     block_id: String,
+    spec: CooldownDialogSpec,
+    op: CooldownOp,
+    on_success: impl Fn() + 'static,
+) {
+    confirm_blocks_action_with_cooldown(ctx, vec![block_id], spec, op, on_success);
+}
+
+/// Confirm a cooldown-gated action that affects one or more active or
+/// usage-metering unlocked (`LockKind::None`) blocks (such as editing or
+/// deleting a shared custom list).
+pub(super) fn confirm_blocks_action_with_cooldown(
+    ctx: &Rc<Ctx>,
+    block_ids: Vec<String>,
     spec: CooldownDialogSpec,
     op: CooldownOp,
     on_success: impl Fn() + 'static,
@@ -475,6 +585,14 @@ pub fn confirm_action_with_cooldown(
     extend.add_css_class("pill");
     content.append(&extend);
 
+    let restart = gtk::Button::builder()
+        .label("Restart Cooldown")
+        .halign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    restart.add_css_class("pill");
+    content.append(&restart);
+
     let error = FormError::unbound();
     content.append(error.widget());
 
@@ -501,18 +619,21 @@ pub fn confirm_action_with_cooldown(
     content.append(&buttons);
 
     let dialog = dialog_shell(&spec.window_title, 420, &content);
-    let already_armed = ctx.store.block(&block_id).is_some_and(|b| {
-        b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == spec.action)
+    let already_armed = block_ids.iter().any(|block_id| {
+        ctx.store.block(block_id).is_some_and(|b| {
+            b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == spec.action)
+        })
     });
     let controller = Rc::new(CooldownDialogController {
         ctx: ctx.clone(),
-        id: block_id,
+        ids: block_ids,
         action: spec.action,
         dialog,
         countdown,
         detail,
         confirm,
         extend,
+        restart,
         keep,
         error,
         confirm_label: spec.confirm_label,

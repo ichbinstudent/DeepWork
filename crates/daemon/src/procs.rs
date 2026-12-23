@@ -79,7 +79,7 @@ fn is_case_sensitive_path(rule: &str) -> bool {
     rule.starts_with('/') && !cfg!(target_os = "macos")
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn matches(rule: &str, p: &Proc) -> bool {
     if let Some(needle) = rule.strip_prefix(CMD_PREFIX) {
         return !needle.is_empty() && p.cmdline.to_lowercase().contains(&needle.to_lowercase());
@@ -642,7 +642,7 @@ impl Killer {
     }
 
     /// Returns newly blocked `(app, block)` pairs worth reporting.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn enforce(&mut self, rules: &AppRules) -> Vec<(String, String)> {
         self.enforce_and_meter(rules, &MeterAppRules::default(), None)
             .0

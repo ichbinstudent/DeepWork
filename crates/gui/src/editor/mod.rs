@@ -23,6 +23,7 @@ mod hooks;
 mod lock;
 mod save;
 mod schedule;
+mod usage_limit;
 
 use banner::build_locked_banner;
 #[cfg(test)]
@@ -39,6 +40,7 @@ use lock::build_lock_group;
 pub(crate) use lock::needs_hardcore_confirm;
 use save::{build_actions_group, build_editor_page};
 use schedule::build_schedule_group;
+use usage_limit::{UsageLimitControls, build_usage_limit_group, refresh_usage_limit};
 
 struct Editor {
     ctx: Rc<Ctx>,
@@ -80,6 +82,7 @@ struct Editor {
     discard_dialog_open: Cell<bool>,
     importing: Cell<bool>,
     import_cancellable: RefCell<Option<gio::Cancellable>>,
+    usage_limit: UsageLimitControls,
 }
 
 impl Editor {
@@ -228,6 +231,7 @@ impl Editor {
             discard_dialog_open: Cell::new(false),
             importing: Cell::new(false),
             import_cancellable: RefCell::new(None),
+            usage_limit: UsageLimitControls::new(cfg, &ctx.store.capabilities()),
         });
         (ed, needs_app_scan)
     }
@@ -273,6 +277,10 @@ impl Editor {
         if let Some(id) = self.exceptions_announce_debounce.borrow_mut().take() {
             id.remove();
         }
+    }
+
+    pub(super) fn refresh_usage_limit(&self) {
+        refresh_usage_limit(self);
     }
 }
 
@@ -543,6 +551,8 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
 
     let (sched_group, sched_hint) = build_schedule_group(&ed);
     prefs.add(&sched_group);
+
+    prefs.add(&build_usage_limit_group(&ed));
 
     let (lock_group, password_error) = build_lock_group(&ed, &caps, &sched_hint);
     prefs.add(&lock_group);

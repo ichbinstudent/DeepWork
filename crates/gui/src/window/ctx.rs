@@ -102,6 +102,7 @@ pub struct Ctx {
     announcer: RefCell<Announcer>,
     refreshing_custom_lists: CustomListRefreshGuard,
     skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
+    toggle_mini_timer: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Ctx {
@@ -127,6 +128,7 @@ impl Ctx {
             announcer: RefCell::new(Announcer::new()),
             refreshing_custom_lists: CustomListRefreshGuard::default(),
             skip_next_freeze: RefCell::new(None),
+            toggle_mini_timer: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -434,6 +436,19 @@ impl Ctx {
     /// Invoke the Freeze page skip-next-freeze confirmation and cooldown flow.
     pub fn skip_next_freeze(&self) {
         let handler = self.skip_next_freeze.borrow().clone();
+        if let Some(f) = handler {
+            f();
+        }
+    }
+
+    /// Register the app-level callback that toggles the floating mini-timer window.
+    pub fn set_toggle_mini_timer(&self, handler: Rc<dyn Fn()>) {
+        *self.toggle_mini_timer.borrow_mut() = Some(handler);
+    }
+
+    /// Toggle the floating mini-timer window.
+    pub fn toggle_mini_timer(&self) {
+        let handler = self.toggle_mini_timer.borrow().clone();
         if let Some(f) = handler {
             f();
         }
