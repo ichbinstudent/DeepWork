@@ -404,6 +404,93 @@ fn strict_confirmation_prompt_requires_explicit_yes() {
 }
 
 #[test]
+fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
+    // Freeze prompts end with " [y/N] " (no colon).
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_freeze(15, false, true, &mut input, &mut out),
+        Ok(false)
+    );
+    let freeze_prompt = String::from_utf8(out).unwrap();
+    assert!(
+        freeze_prompt.ends_with(" [y/N] "),
+        "expected freeze prompt suffix ` [y/N] `, got: {freeze_prompt:?}"
+    );
+    assert!(!freeze_prompt.ends_with("[y/N]: "));
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_freeze_schedule_action(
+            "Skip next freeze?",
+            "skip the next freeze",
+            false,
+            true,
+            &mut input,
+            &mut out,
+        ),
+        Ok(false)
+    );
+    let schedule_action_prompt = String::from_utf8(out).unwrap();
+    assert_eq!(schedule_action_prompt, "Skip next freeze? [y/N] ");
+
+    // Strict start and schedule prompts end with " [y/N]: " (with colon) and accept
+    // case-insensitive y/yes replies.
+    let block = BlockStatus {
+        id: "b1".into(),
+        config: BlockConfig {
+            name: "StrictWork".into(),
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (reply, expected) in [
+        ("Y\n", true),
+        ("YES\r\n", true),
+        ("  Yes \n", true),
+        ("n\n", false),
+        ("\n", false),
+        ("nope\n", false),
+    ] {
+        let mut start_out = Vec::new();
+        let mut start_in = std::io::Cursor::new(reply.as_bytes());
+        assert_eq!(
+            confirm_strict_start(&block, 60, 1_700_000_000.0, &mut start_in, &mut start_out)
+                .unwrap(),
+            expected,
+            "unexpected strict start result for {reply:?}"
+        );
+        let start_prompt = String::from_utf8(start_out).unwrap();
+        assert!(
+            start_prompt.ends_with("Confirm start? [y/N]: "),
+            "expected strict start suffix, got: {start_prompt:?}"
+        );
+
+        let mut sched_out = Vec::new();
+        let mut sched_in = std::io::Cursor::new(reply.as_bytes());
+        assert_eq!(
+            confirm_strict_schedule(
+                &block,
+                1_700_000_000.0,
+                1_700_003_600.0,
+                &mut sched_in,
+                &mut sched_out,
+            )
+            .unwrap(),
+            expected,
+            "unexpected strict schedule result for {reply:?}"
+        );
+        let sched_prompt = String::from_utf8(sched_out).unwrap();
+        assert!(
+            sched_prompt.ends_with("Confirm schedule? [y/N]: "),
+            "expected strict schedule suffix, got: {sched_prompt:?}"
+        );
+    }
+}
+
+#[test]
 fn locked_exit_code_three_state_contract() {
     use deepwork_core::client::ClientError;
     use deepwork_core::protocol::Status;
