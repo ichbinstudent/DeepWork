@@ -169,8 +169,65 @@ pub(crate) fn filter_and_paginate<'a>(
     }
 }
 
-fn schedule_sites_announce(ed: &Rc<Editor>) {
-    if let Some(id) = ed.sites_announce_debounce.borrow_mut().take() {
+#[derive(Clone, Copy)]
+enum DomainListKind {
+    Sites,
+    Exceptions,
+}
+
+impl DomainListKind {
+    fn listbox(self, ed: &Editor) -> &gtk::ListBox {
+        match self {
+            Self::Sites => &ed.sites,
+            Self::Exceptions => &ed.exceptions,
+        }
+    }
+
+    fn group(self, ed: &Editor) -> &adw::PreferencesGroup {
+        match self {
+            Self::Sites => &ed.sites_group,
+            Self::Exceptions => &ed.exceptions_group,
+        }
+    }
+
+    fn search(self, ed: &Editor) -> &gtk::SearchEntry {
+        match self {
+            Self::Sites => &ed.sites_search,
+            Self::Exceptions => &ed.exceptions_search,
+        }
+    }
+
+    fn limit(self, ed: &Editor) -> &std::cell::Cell<usize> {
+        match self {
+            Self::Sites => &ed.sites_limit,
+            Self::Exceptions => &ed.exceptions_limit,
+        }
+    }
+
+    fn add_entry(self, ed: &Editor) -> &adw::EntryRow {
+        match self {
+            Self::Sites => &ed.add_site,
+            Self::Exceptions => &ed.add_exception,
+        }
+    }
+
+    fn debounce(self, ed: &Editor) -> &std::cell::RefCell<Option<glib::SourceId>> {
+        match self {
+            Self::Sites => &ed.sites_announce_debounce,
+            Self::Exceptions => &ed.exceptions_announce_debounce,
+        }
+    }
+
+    fn error(self, ed: &Editor) -> &crate::util::FormError {
+        match self {
+            Self::Sites => &ed.site_error,
+            Self::Exceptions => &ed.exception_error,
+        }
+    }
+}
+
+fn schedule_domain_announce(ed: &Rc<Editor>, kind: DomainListKind) {
+    if let Some(id) = kind.debounce(ed).borrow_mut().take() {
         id.remove();
     }
     let ed_weak = Rc::downgrade(ed);
@@ -178,63 +235,42 @@ fn schedule_sites_announce(ed: &Rc<Editor>) {
         let Some(ed) = ed_weak.upgrade() else {
             return;
         };
-        ed.sites_announce_debounce.borrow_mut().take();
-        let query = ed.sites_search.text();
-        let (matched, total, filtering, mode) = {
+        kind.debounce(&ed).borrow_mut().take();
+        let query = kind.search(&ed).text();
+        let (matched, total, filtering, singular, plural_noun) = {
             let draft = ed.draft.borrow();
-            let page = filter_and_paginate(&draft.config.websites, query.as_str(), 0);
+            let (items, singular, plural_noun) = match kind {
+                DomainListKind::Sites => {
+                    let (singular, plural_noun) = match draft.config.website_mode {
+                        WebsiteMode::Block => ("website", "websites"),
+                        WebsiteMode::Allow => ("allowed website", "allowed websites"),
+                    };
+                    (&draft.config.websites, singular, plural_noun)
+                }
+                DomainListKind::Exceptions => (
+                    &draft.config.website_exceptions,
+                    "website exception",
+                    "website exceptions",
+                ),
+            };
+            let page = filter_and_paginate(items, query.as_str(), 0);
             (
                 page.matched,
                 page.total,
                 page.filtering,
-                draft.config.website_mode,
+                singular,
+                plural_noun,
             )
         };
         if total == 0 {
             return;
         }
-        let (singular, plural_noun) = match mode {
-            WebsiteMode::Block => ("website", "websites"),
-            WebsiteMode::Allow => ("allowed website", "allowed websites"),
-        };
         let msg =
             format_domain_search_announcement(matched, total, singular, plural_noun, filtering);
         ed.ctx
             .announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
     });
-    *ed.sites_announce_debounce.borrow_mut() = Some(id);
-}
-
-fn schedule_exceptions_announce(ed: &Rc<Editor>) {
-    if let Some(id) = ed.exceptions_announce_debounce.borrow_mut().take() {
-        id.remove();
-    }
-    let ed_weak = Rc::downgrade(ed);
-    let id = glib::timeout_add_local_once(SEARCH_ANNOUNCE_DEBOUNCE, move || {
-        let Some(ed) = ed_weak.upgrade() else {
-            return;
-        };
-        ed.exceptions_announce_debounce.borrow_mut().take();
-        let query = ed.exceptions_search.text();
-        let (matched, total, filtering) = {
-            let draft = ed.draft.borrow();
-            let page = filter_and_paginate(&draft.config.website_exceptions, query.as_str(), 0);
-            (page.matched, page.total, page.filtering)
-        };
-        if total == 0 {
-            return;
-        }
-        let msg = format_domain_search_announcement(
-            matched,
-            total,
-            "website exception",
-            "website exceptions",
-            filtering,
-        );
-        ed.ctx
-            .announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
-    });
-    *ed.exceptions_announce_debounce.borrow_mut() = Some(id);
+    *kind.debounce(ed).borrow_mut() = Some(id);
 }
 
 fn platform_label(caps: &Capabilities) -> &str {
@@ -390,32 +426,44 @@ pub(super) fn update_exceptions_visibility(ed: &Editor) {
     }
 }
 
-fn render_sites(ed: &Rc<Editor>) {
-    let query = ed.sites_search.text().to_string();
-    let limit = ed.sites_limit.get().max(PAGE_SIZE);
-    let (
-        total,
-        matched,
-        remaining,
-        filtering,
-        mode,
-        can_add,
-        can_clear,
-        has_browser_scoped,
-        visible,
-    ) = {
+struct DomainListRenderSpec {
+    kind: DomainListKind,
+    title: &'static str,
+    empty_title: &'static str,
+    remove_label_prefix: &'static str,
+    show_more_nouns: (&'static str, &'static str),
+    can_clear: bool,
+}
+
+fn render_domain_list(ed: &Rc<Editor>, spec: DomainListRenderSpec) {
+    let kind = spec.kind;
+    let search = kind.search(ed);
+    let limit_cell = kind.limit(ed);
+    let query = search.text().to_string();
+    let limit = limit_cell.get().max(PAGE_SIZE);
+    let (total, matched, remaining, filtering, visible) = {
         let draft = ed.draft.borrow();
-        let has_browser_scoped = draft.has_browser_scoped_rules();
-        let page = filter_and_paginate(&draft.config.websites, &query, limit);
+        let items = match kind {
+            DomainListKind::Sites => &draft.config.websites,
+            DomainListKind::Exceptions => &draft.config.website_exceptions,
+        };
+        let page = filter_and_paginate(items, &query, limit);
         let visible: Vec<_> = page
             .visible
             .into_iter()
-            .map(|site| {
-                (
-                    site.to_string(),
-                    draft.removable_site(site),
-                    draft.browser_scoped_site_reason(site),
-                )
+            .map(|domain| {
+                let (removable, browser_reason) = match kind {
+                    DomainListKind::Sites => (
+                        draft.removable_site(domain),
+                        draft.browser_scoped_site_reason(domain),
+                    ),
+                    DomainListKind::Exceptions => (
+                        draft.removable_exception(domain),
+                        is_path_or_wildcard_rule(domain)
+                            .then_some("Path exception — enforced in supported browsers only"),
+                    ),
+                };
+                (domain.to_string(), removable, browser_reason)
             })
             .collect();
         (
@@ -423,57 +471,29 @@ fn render_sites(ed: &Rc<Editor>) {
             page.matched,
             page.remaining,
             page.filtering,
-            draft.config.website_mode,
-            draft.can_add_sites(),
-            !draft.locked || draft.original.website_mode == WebsiteMode::Allow,
-            has_browser_scoped,
             visible,
         )
     };
-    let caps = ed.ctx.store.capabilities();
-    let description = website_group_description_for_rules(mode, &caps, has_browser_scoped);
-    let (title, add_title, search_label, empty_title) = match mode {
-        WebsiteMode::Block => (
-            "Websites",
-            "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
-            "Search websites",
-            "No matching websites",
-        ),
-        WebsiteMode::Allow => (
-            "Allowed websites",
-            "Allow website or URL path, e.g. docs.rs or youtube.com/@mitocw",
-            "Search allowed websites",
-            "No matching allowed websites",
-        ),
-    };
-    if ed.sites_group.is_sensitive() {
-        ed.sites_group.set_description(Some(&description));
-    }
-    ed.add_site.set_title(add_title);
-    ed.add_site.set_sensitive(can_add);
-    ed.import_sites
-        .set_sensitive(can_add && !ed.importing.get());
-    ed.sites_search.set_placeholder_text(Some(search_label));
-    a11y::set_label(&ed.sites_search, search_label);
-    ed.sites_search.set_visible(total > 0);
+    search.set_visible(total > 0);
     if total == 0 {
-        ed.sites_limit.set(PAGE_SIZE);
-        if !ed.sites_search.text().is_empty() {
-            ed.sites_search.set_text("");
+        limit_cell.set(PAGE_SIZE);
+        if !search.text().is_empty() {
+            search.set_text("");
         }
     }
-    ed.sites_group
-        .set_title(&format_group_title(title, matched, total, filtering));
+    kind.group(ed)
+        .set_title(&format_group_title(spec.title, matched, total, filtering));
     update_exceptions_visibility(ed);
     let trimmed_query = query.trim().to_string();
+    let add_entry = kind.add_entry(ed);
     rebuild_listbox(
-        &ed.sites,
-        &[ed.sites_search.upcast_ref(), ed.add_site.upcast_ref()],
-        |sites_box| {
-            sites_box.set_visible(total > 0);
+        kind.listbox(ed),
+        &[search.upcast_ref(), add_entry.upcast_ref()],
+        |list_box| {
+            list_box.set_visible(total > 0);
             if total > 0 && filtering && visible.is_empty() {
                 let empty = adw::ActionRow::builder()
-                    .title(empty_title)
+                    .title(spec.empty_title)
                     .subtitle(format!(
                         "No entries match “{}”",
                         glib::markup_escape_text(&trimmed_query)
@@ -482,13 +502,13 @@ fn render_sites(ed: &Rc<Editor>) {
                     .build();
                 set_row_key(&empty, "__empty__");
                 empty.add_css_class("muted-text");
-                sites_box.append(&empty);
+                list_box.append(&empty);
             }
-            for (site, removable, browser_reason) in visible {
+            for (domain, removable, browser_reason) in visible {
                 let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&site).as_str())
+                    .title(glib::markup_escape_text(&domain).as_str())
                     .build();
-                set_row_key(&row, &site);
+                set_row_key(&row, &domain);
                 row.add_prefix(&decorative_icon("dw-globe-symbolic"));
                 if let Some(reason) = browser_reason {
                     row.set_subtitle(reason);
@@ -497,17 +517,24 @@ fn render_sites(ed: &Rc<Editor>) {
                 let rm = icon_button_labeled(
                     "user-trash-symbolic",
                     "Remove",
-                    &format!("Remove website {site}"),
+                    &format!("{} {domain}", spec.remove_label_prefix),
                 );
                 set_control_name(&rm, "remove");
                 rm.set_sensitive(removable);
                 let ed2 = ed.clone();
-                rm.connect_clicked(move |_| {
-                    ed2.draft.borrow_mut().remove_site(&site);
-                    render_sites(&ed2);
+                rm.connect_clicked(move |_| match kind {
+                    DomainListKind::Sites => {
+                        ed2.draft.borrow_mut().remove_site(&domain);
+                        render_sites(&ed2);
+                    }
+                    DomainListKind::Exceptions => {
+                        ed2.draft.borrow_mut().remove_exception(&domain);
+                        render_exceptions(&ed2);
+                        render_sites(&ed2);
+                    }
                 });
                 row.add_suffix(&rm);
-                sites_box.append(&row);
+                list_box.append(&row);
             }
             if remaining > 0 {
                 let more = adw::ButtonRow::builder()
@@ -515,29 +542,36 @@ fn render_sites(ed: &Rc<Editor>) {
                     .build();
                 set_row_key(&more, "__more__");
                 let ed2 = ed.clone();
+                let (singular, plural_noun) = spec.show_more_nouns;
                 more.connect_activated(move |row| {
                     let had_focus = has_focus_within(row);
                     let first_new_index = row.index();
-                    let next_limit = ed2.sites_limit.get().saturating_add(PAGE_SIZE);
-                    ed2.sites_limit.set(next_limit);
-                    render_sites(&ed2);
+                    let next_limit = kind.limit(&ed2).get().saturating_add(PAGE_SIZE);
+                    kind.limit(&ed2).set(next_limit);
+                    match kind {
+                        DomainListKind::Sites => render_sites(&ed2),
+                        DomainListKind::Exceptions => render_exceptions(&ed2),
+                    }
                     let shown = next_limit.min(matched);
                     ed2.ctx.announce(
-                        &format_show_more_announcement(shown, matched, "website", "websites"),
+                        &format_show_more_announcement(shown, matched, singular, plural_noun),
                         gtk::AccessibleAnnouncementPriority::Medium,
                     );
                     if had_focus {
                         focus_listbox(
-                            &ed2.sites,
+                            kind.listbox(&ed2),
                             None,
                             first_new_index,
-                            &[ed2.add_site.upcast_ref(), ed2.sites_search.upcast_ref()],
+                            &[
+                                kind.add_entry(&ed2).upcast_ref(),
+                                kind.search(&ed2).upcast_ref(),
+                            ],
                         );
                     }
                 });
-                sites_box.append(&more);
+                list_box.append(&more);
             }
-            if total > 10 && can_clear {
+            if matches!(kind, DomainListKind::Sites) && total > 10 && spec.can_clear {
                 let clear = adw::ButtonRow::builder()
                     .title("Remove All Websites")
                     .start_icon_name("edit-clear-all-symbolic")
@@ -571,118 +605,72 @@ fn render_sites(ed: &Rc<Editor>) {
                         }
                     });
                 });
-                sites_box.append(&clear);
+                list_box.append(&clear);
             }
         },
     );
 }
 
-fn render_exceptions(ed: &Rc<Editor>) {
-    let query = ed.exceptions_search.text().to_string();
-    let limit = ed.exceptions_limit.get().max(PAGE_SIZE);
-    let (total, matched, remaining, filtering, can_add, visible) = {
+fn render_sites(ed: &Rc<Editor>) {
+    let (mode, can_add, can_clear, has_browser_scoped) = {
         let draft = ed.draft.borrow();
-        let page = filter_and_paginate(&draft.config.website_exceptions, &query, limit);
-        let visible: Vec<_> = page
-            .visible
-            .into_iter()
-            .map(|site| (site.to_string(), draft.removable_exception(site)))
-            .collect();
         (
-            page.total,
-            page.matched,
-            page.remaining,
-            page.filtering,
-            draft.can_add_exceptions(),
-            visible,
+            draft.config.website_mode,
+            draft.can_add_sites(),
+            !draft.locked || draft.original.website_mode == WebsiteMode::Allow,
+            draft.has_browser_scoped_rules(),
         )
     };
-    ed.add_exception.set_sensitive(can_add);
-    ed.exceptions_search.set_visible(total > 0);
-    if total == 0 {
-        ed.exceptions_limit.set(PAGE_SIZE);
-        if !ed.exceptions_search.text().is_empty() {
-            ed.exceptions_search.set_text("");
-        }
+    let caps = ed.ctx.store.capabilities();
+    let description = website_group_description_for_rules(mode, &caps, has_browser_scoped);
+    let (title, add_title, search_label, empty_title) = match mode {
+        WebsiteMode::Block => (
+            "Websites",
+            "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
+            "Search websites",
+            "No matching websites",
+        ),
+        WebsiteMode::Allow => (
+            "Allowed websites",
+            "Allow website or URL path, e.g. docs.rs or youtube.com/@mitocw",
+            "Search allowed websites",
+            "No matching allowed websites",
+        ),
+    };
+    if ed.sites_group.is_sensitive() {
+        ed.sites_group.set_description(Some(&description));
     }
-    ed.exceptions_group.set_title(&format_group_title(
-        "Website exceptions",
-        matched,
-        total,
-        filtering,
-    ));
-    update_exceptions_visibility(ed);
-    let trimmed_query = query.trim().to_string();
-    rebuild_listbox(
-        &ed.exceptions,
-        &[
-            ed.exceptions_search.upcast_ref(),
-            ed.add_exception.upcast_ref(),
-        ],
-        |exceptions_box| {
-            exceptions_box.set_visible(total > 0);
-            if total > 0 && filtering && visible.is_empty() {
-                let empty = adw::ActionRow::builder()
-                    .title("No matching website exceptions")
-                    .subtitle(format!(
-                        "No entries match “{}”",
-                        glib::markup_escape_text(&trimmed_query)
-                    ))
-                    .activatable(false)
-                    .build();
-                set_row_key(&empty, "__empty__");
-                empty.add_css_class("muted-text");
-                exceptions_box.append(&empty);
-            }
-            for (site, removable) in visible {
-                let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&site).as_str())
-                    .build();
-                set_row_key(&row, &site);
-                row.add_prefix(&decorative_icon("dw-globe-symbolic"));
-                if is_path_or_wildcard_rule(&site) {
-                    row.set_subtitle("Path exception — enforced in supported browsers only");
-                    row.add_suffix(&pill("Browser-only", ""));
-                }
-                let rm = icon_button_labeled(
-                    "user-trash-symbolic",
-                    "Remove",
-                    &format!("Remove website exception {site}"),
-                );
-                set_control_name(&rm, "remove");
-                rm.set_sensitive(removable);
-                let ed2 = ed.clone();
-                rm.connect_clicked(move |_| {
-                    ed2.draft.borrow_mut().remove_exception(&site);
-                    render_exceptions(&ed2);
-                    render_sites(&ed2);
-                });
-                row.add_suffix(&rm);
-                exceptions_box.append(&row);
-            }
-            if remaining > 0 {
-                let more = adw::ButtonRow::builder()
-                    .title(format_show_more_label(remaining))
-                    .build();
-                set_row_key(&more, "__more__");
-                let ed2 = ed.clone();
-                more.connect_activated(move |_| {
-                    let next_limit = ed2.exceptions_limit.get().saturating_add(PAGE_SIZE);
-                    ed2.exceptions_limit.set(next_limit);
-                    render_exceptions(&ed2);
-                    let shown = next_limit.min(matched);
-                    ed2.ctx.announce(
-                        &format_show_more_announcement(
-                            shown,
-                            matched,
-                            "website exception",
-                            "website exceptions",
-                        ),
-                        gtk::AccessibleAnnouncementPriority::Medium,
-                    );
-                });
-                exceptions_box.append(&more);
-            }
+    ed.add_site.set_title(add_title);
+    ed.add_site.set_sensitive(can_add);
+    ed.import_sites
+        .set_sensitive(can_add && !ed.importing.get());
+    ed.sites_search.set_placeholder_text(Some(search_label));
+    a11y::set_label(&ed.sites_search, search_label);
+    render_domain_list(
+        ed,
+        DomainListRenderSpec {
+            kind: DomainListKind::Sites,
+            title,
+            empty_title,
+            remove_label_prefix: "Remove website",
+            show_more_nouns: ("website", "websites"),
+            can_clear,
+        },
+    );
+}
+
+fn render_exceptions(ed: &Rc<Editor>) {
+    let can_add = ed.draft.borrow().can_add_exceptions();
+    ed.add_exception.set_sensitive(can_add);
+    render_domain_list(
+        ed,
+        DomainListRenderSpec {
+            kind: DomainListKind::Exceptions,
+            title: "Website exceptions",
+            empty_title: "No matching website exceptions",
+            remove_label_prefix: "Remove website exception",
+            show_more_nouns: ("website exception", "website exceptions"),
+            can_clear: false,
         },
     );
 }
@@ -1167,48 +1155,49 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
     );
 }
 
-pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
-    let text = ed.add_site.text().to_string();
+fn commit_pending_domain(ed: &Rc<Editor>, kind: DomainListKind) -> bool {
+    let entry = kind.add_entry(ed);
+    let error = kind.error(ed);
+    let text = entry.text().to_string();
     if text.trim().is_empty() {
         return true;
     }
-    let res = ed.draft.borrow_mut().add_sites(&text);
+    let res = {
+        let mut draft = ed.draft.borrow_mut();
+        match kind {
+            DomainListKind::Sites => draft.add_sites(&text),
+            DomainListKind::Exceptions => draft.add_exceptions(&text),
+        }
+    };
     match res {
         Ok(()) => {
-            ed.add_site.set_text("");
-            ed.site_error.clear();
-            render_sites(ed);
+            entry.set_text("");
+            error.clear();
+            match kind {
+                DomainListKind::Sites => render_sites(ed),
+                DomainListKind::Exceptions => {
+                    render_exceptions(ed);
+                    render_sites(ed);
+                }
+            }
             true
         }
         Err(e) => {
-            ed.site_error.set_for(&ed.add_site, &e);
+            error.set_for(entry, &e);
             false
         }
     }
+}
+
+pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
+    commit_pending_domain(ed, DomainListKind::Sites)
 }
 
 pub(super) fn commit_pending_exception(ed: &Rc<Editor>) -> bool {
     if !ed.draft.borrow().should_show_exceptions() {
         return true;
     }
-    let text = ed.add_exception.text().to_string();
-    if text.trim().is_empty() {
-        return true;
-    }
-    let res = ed.draft.borrow_mut().add_exceptions(&text);
-    match res {
-        Ok(()) => {
-            ed.add_exception.set_text("");
-            ed.exception_error.clear();
-            render_exceptions(ed);
-            render_sites(ed);
-            true
-        }
-        Err(e) => {
-            ed.exception_error.set(&e);
-            false
-        }
-    }
+    commit_pending_domain(ed, DomainListKind::Exceptions)
 }
 
 pub(super) fn commit_pending_app(ed: &Rc<Editor>) -> bool {
@@ -1308,7 +1297,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
         sites_search.connect_search_changed(move |_| {
             ed.sites_limit.set(PAGE_SIZE);
             render_sites(&ed);
-            schedule_sites_announce(&ed);
+            schedule_domain_announce(&ed, DomainListKind::Sites);
         });
     }
     ed.sites_group.add(&ed.sites_search);
@@ -1338,7 +1327,7 @@ pub(super) fn build_website_group(ed: &Rc<Editor>, caps: &Capabilities) {
         exceptions_search.connect_search_changed(move |_| {
             ed.exceptions_limit.set(PAGE_SIZE);
             render_exceptions(&ed);
-            schedule_exceptions_announce(&ed);
+            schedule_domain_announce(&ed, DomainListKind::Exceptions);
         });
     }
     ed.exceptions_group.add(&ed.exceptions_search);
