@@ -439,16 +439,20 @@ fn unlock_cooldown(
     scope: UnlockScope,
     t: f64,
 ) -> Result<(), CliExit> {
-    if b.cooldown_claim_until > t {
-        client.unlock(&b.id, "", scope).map_err(CliExit::fail)?;
-        println!("{}", format_unlock_success(&b.config.name, scope));
-    } else if b.cooldown_unlock_at > t {
-        println!("{}", format_cooldown_pending(b, key, scope, t));
-    } else {
-        let unlock_at = client
-            .request_cooldown_unlock(&b.id)
-            .map_err(CliExit::fail)?;
-        println!("{}", format_cooldown_requested(b, key, scope, unlock_at));
+    match b.cooldown_phase(t) {
+        deepwork_core::protocol::CooldownPhase::Claimable { .. } => {
+            client.unlock(&b.id, "", scope).map_err(CliExit::fail)?;
+            println!("{}", format_unlock_success(&b.config.name, scope));
+        }
+        deepwork_core::protocol::CooldownPhase::Pending { .. } => {
+            println!("{}", format_cooldown_pending(b, key, scope, t));
+        }
+        deepwork_core::protocol::CooldownPhase::Idle => {
+            let unlock_at = client
+                .request_cooldown_unlock(&b.id)
+                .map_err(CliExit::fail)?;
+            println!("{}", format_cooldown_requested(b, key, scope, unlock_at));
+        }
     }
     Ok(())
 }

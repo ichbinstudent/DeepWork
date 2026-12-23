@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{BlockConfig, CustomList, LockKind, PomodoroDetail, PomodoroOverride, Settings};
+use crate::model::{
+    BlockConfig, COOLDOWN_CLAIM_WINDOW, CustomList, LockKind, PomodoroDetail, PomodoroOverride,
+    Settings,
+};
 pub use crate::model::{ExitCooldownAction, PomodoroPhase, UnlockScope};
 
 #[cfg(target_os = "linux")]
@@ -404,6 +407,48 @@ pub struct BlockStatus {
     /// Action kind for the pending exit cooldown (`None` = no active exit cooldown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_cooldown_action: Option<ExitCooldownAction>,
+}
+
+/// Derived cooldown unlock phase for a [`BlockStatus`] at a given timestamp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CooldownPhase {
+    /// No active cooldown countdown or claim window.
+    Idle,
+    /// Cooldown is counting down until `unlock_at`.
+    Pending { unlock_at: f64 },
+    /// Cooldown has finished and unlock may be confirmed until `claim_until`.
+    Claimable { claim_until: f64 },
+}
+
+impl BlockStatus {
+    /// Resolve the current cooldown unlock phase at timestamp `now`.
+    ///
+    /// When a prior status poll reported a pending `cooldown_unlock_at` with
+    /// `cooldown_claim_until == 0.0` and local time crosses `cooldown_unlock_at`
+    /// before the next daemon poll arrives, this derives the claim window as
+    /// `cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW` so clients transition
+    /// smoothly from [`CooldownPhase::Pending`] to [`CooldownPhase::Claimable`]
+    /// without flashing [`CooldownPhase::Idle`].
+    pub fn cooldown_phase(&self, now: f64) -> CooldownPhase {
+        if self.cooldown_claim_until > now {
+            CooldownPhase::Claimable {
+                claim_until: self.cooldown_claim_until,
+            }
+        } else if self.cooldown_unlock_at > now {
+            CooldownPhase::Pending {
+                unlock_at: self.cooldown_unlock_at,
+            }
+        } else if self.cooldown_unlock_at > 0.0 && self.cooldown_claim_until <= 0.0 {
+            let claim_until = self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
+            if now < claim_until {
+                CooldownPhase::Claimable { claim_until }
+            } else {
+                CooldownPhase::Idle
+            }
+        } else {
+            CooldownPhase::Idle
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1056,5 +1101,55 @@ mod tests {
         let json = serde_json::to_string(&rec).unwrap();
         let parsed: SessionRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, rec);
+    }
+
+    #[test]
+    fn block_status_cooldown_phase_handles_pending_claimable_and_expiry() {
+        let unlock_at = 1_700_000_600.0;
+        let expected_claim_until = unlock_at + COOLDOWN_CLAIM_WINDOW;
+
+        // No cooldown timestamps -> Idle.
+        let mut b = BlockStatus::default();
+        assert_eq!(b.cooldown_phase(unlock_at - 10.0), CooldownPhase::Idle);
+
+        // Prior poll before unlock_at: cooldown_claim_until is still 0.0.
+        b.cooldown_unlock_at = unlock_at;
+        b.cooldown_claim_until = 0.0;
+        assert_eq!(
+            b.cooldown_phase(unlock_at - 1.0),
+            CooldownPhase::Pending { unlock_at }
+        );
+
+        // Crossing unlock_at before the next daemon poll -> Claimable with derived deadline.
+        assert_eq!(
+            b.cooldown_phase(unlock_at),
+            CooldownPhase::Claimable {
+                claim_until: expected_claim_until,
+            }
+        );
+        assert_eq!(
+            b.cooldown_phase(expected_claim_until - 0.5),
+            CooldownPhase::Claimable {
+                claim_until: expected_claim_until,
+            }
+        );
+
+        // Once the derived claim window expires -> Idle.
+        assert_eq!(b.cooldown_phase(expected_claim_until), CooldownPhase::Idle);
+        assert_eq!(
+            b.cooldown_phase(expected_claim_until + 10.0),
+            CooldownPhase::Idle
+        );
+
+        // Explicit daemon-reported cooldown_claim_until (e.g. after extension) takes precedence.
+        let extended_claim_until = expected_claim_until + COOLDOWN_CLAIM_WINDOW;
+        b.cooldown_claim_until = extended_claim_until;
+        assert_eq!(
+            b.cooldown_phase(expected_claim_until + 10.0),
+            CooldownPhase::Claimable {
+                claim_until: extended_claim_until,
+            }
+        );
+        assert_eq!(b.cooldown_phase(extended_claim_until), CooldownPhase::Idle);
     }
 }

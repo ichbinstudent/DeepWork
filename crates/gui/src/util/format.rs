@@ -279,16 +279,19 @@ pub fn live_line(b: &BlockStatus, now: f64) -> String {
             " · undo for {}",
             format_clock(b.undo_grace_until - now)
         ));
-    } else if b.cooldown_claim_until > now {
-        s.push_str(&format!(
-            " · confirm unlock within {}",
-            format_clock(b.cooldown_claim_until - now)
-        ));
-    } else if b.cooldown_unlock_at > now {
-        s.push_str(&format!(
-            " · cooldown {}",
-            format_clock(b.cooldown_unlock_at - now)
-        ));
+    } else {
+        match b.cooldown_phase(now) {
+            deepwork_core::protocol::CooldownPhase::Claimable { claim_until } => {
+                s.push_str(&format!(
+                    " · confirm unlock within {}",
+                    format_clock(claim_until - now)
+                ));
+            }
+            deepwork_core::protocol::CooldownPhase::Pending { unlock_at } => {
+                s.push_str(&format!(" · cooldown {}", format_clock(unlock_at - now)));
+            }
+            deepwork_core::protocol::CooldownPhase::Idle => {}
+        }
     }
     s
 }
