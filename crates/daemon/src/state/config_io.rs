@@ -421,13 +421,21 @@ impl Daemon {
         if !(base_locked || commitment_start.is_some() || unlocked_active) {
             return Ok(());
         }
-        let reasons = weakening_reasons_with(
+        let mut reasons = weakening_reasons_with(
             &block.config,
             new_cfg,
             &self.p.custom_lists,
             &staging.custom_lists,
             false,
         );
+        if base_locked || commitment_start.is_some() {
+            if new_cfg.block_message != block.config.block_message {
+                reasons.push("change the block message");
+            }
+            if new_cfg.redirect_url != block.config.redirect_url {
+                reasons.push("change the redirect URL");
+            }
+        }
         if reasons.is_empty() {
             return Ok(());
         }

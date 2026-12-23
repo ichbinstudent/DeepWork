@@ -92,7 +92,9 @@ impl Daemon {
                 ),
             ));
         }
-        if let Some(b) = self.p.blocks.iter().find(|b| b.in_window(now)) {
+        if let Some(b) = self.p.blocks.iter().find(|b| {
+            self.block_window_at(b, now, mow).is_some() || b.usage_metering_protected_in(now, zone)
+        }) {
             return Err(RequestError::new(
                 ErrorCode::Locked,
                 format!(

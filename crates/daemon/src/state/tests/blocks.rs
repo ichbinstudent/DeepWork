@@ -2894,7 +2894,7 @@ fn locked_block_prevents_block_page_edits_while_global_settings_remain_editable(
     assert!(!r_redir.ok);
     assert_eq!(r_redir.error_code, Some(ErrorCode::Locked));
 
-    // Global settings block-page updates remain non-weakening and succeed while locked.
+    // Global settings block-page updates are also refused while a block is locked.
     let r_global = d.handle(
         Request::SetSettings {
             settings: Settings {
@@ -2906,7 +2906,8 @@ fn locked_block_prevents_block_page_edits_while_global_settings_remain_editable(
         },
         T + 3.0,
     );
-    assert!(r_global.ok, "{:?}", r_global.error);
+    assert!(!r_global.ok);
+    assert_eq!(r_global.error_code, Some(ErrorCode::Locked));
 }
 
 #[test]
@@ -4952,4 +4953,200 @@ fn shrinking_commitment_horizon_respects_one_off_sessions_none_lock_and_settings
     );
     assert!(r_unlocked.ok, "{:?}", r_unlocked.error);
     assert!(d_rand.p.settings.warning_minutes.is_empty());
+}
+
+#[test]
+fn metering_and_block_page_settings_guarded_when_locked_active_metering_or_frozen() {
+    let base_settings = Settings {
+        idle_timeout_minutes: 0,
+        foreground_app_metering: false,
+        block_message: "Stay focused".into(),
+        block_quotes: vec!["Deep work".into()],
+        redirect_url: "https://tasks.example.com".into(),
+        ..Settings::default()
+    };
+
+    let weakening_cases = |base: &Settings| {
+        vec![
+            (
+                "enable idle timeout",
+                Settings {
+                    idle_timeout_minutes: 5,
+                    ..base.clone()
+                },
+            ),
+            (
+                "enable foreground app metering",
+                Settings {
+                    foreground_app_metering: true,
+                    ..base.clone()
+                },
+            ),
+            (
+                "change block message",
+                Settings {
+                    block_message: "Different message".into(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "change block quotes",
+                Settings {
+                    block_quotes: vec!["Other quote".into()],
+                    ..base.clone()
+                },
+            ),
+            (
+                "change redirect URL",
+                Settings {
+                    redirect_url: "https://other.example.com".into(),
+                    ..base.clone()
+                },
+            ),
+        ]
+    };
+
+    let assert_all_weakening_rejected = |d: &mut Daemon, base: &Settings, now: f64, ctx: &str| {
+        for (label, candidate) in weakening_cases(base) {
+            let r = d.handle(
+                Request::SetSettings {
+                    settings: candidate,
+                },
+                now,
+            );
+            assert!(
+                !r.ok && r.error_code == Some(ErrorCode::Locked),
+                "{ctx}: expected {label} to be rejected as Locked, got {r:?}"
+            );
+        }
+    };
+
+    // 1. Locked block (protected with Strict lock).
+    let (mut d_locked, _) = daemon_with(
+        BlockConfig {
+            lock: LockKind::Strict,
+            protect_until: T + DAY,
+            ..sites()
+        },
+        None,
+    );
+    d_locked.p.settings = base_settings.clone();
+    assert_all_weakening_rejected(&mut d_locked, &base_settings, T, "locked block");
+
+    // 2. Active unlocked block.
+    let (mut d_active, id_active) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    d_active.p.settings = base_settings.clone();
+    assert!(
+        d_active
+            .handle(
+                Request::StartBlock {
+                    id: id_active,
+                    minutes: 30,
+                    pomodoro: None,
+                },
+                T,
+            )
+            .ok
+    );
+    assert_all_weakening_rejected(&mut d_active, &base_settings, T + 1.0, "active block");
+
+    // 3. Usage-metering-protected unlocked block (not yet exhausted / not in window).
+    let (mut d_metered, _) = daemon_with(
+        BlockConfig {
+            lock: LockKind::None,
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            ..sites()
+        },
+        None,
+    );
+    d_metered.p.settings = base_settings.clone();
+    let today = deepwork_core::model::today_key_in(T, &d_metered.effective_zone());
+    d_metered.p.blocks[0].rt.usage_used.insert(today, 60.0);
+    assert!(!d_metered.p.blocks[0].in_window(T));
+    assert!(d_metered.p.blocks[0].usage_metering_protected_in(T, &d_metered.effective_zone()));
+    assert_all_weakening_rejected(
+        &mut d_metered,
+        &base_settings,
+        T,
+        "usage-metering-protected block",
+    );
+
+    // Also verify shrinking a positive idle_timeout_minutes is rejected while
+    // strengthening (increasing timeout, setting to 0, turning off foreground
+    // metering) is allowed.
+    d_metered.p.settings.idle_timeout_minutes = 10;
+    d_metered.p.settings.foreground_app_metering = true;
+    let r_shrink = d_metered.handle(
+        Request::SetSettings {
+            settings: Settings {
+                idle_timeout_minutes: 3,
+                ..d_metered.p.settings.clone()
+            },
+        },
+        T,
+    );
+    assert!(!r_shrink.ok && r_shrink.error_code == Some(ErrorCode::Locked));
+
+    let r_longer = d_metered.handle(
+        Request::SetSettings {
+            settings: Settings {
+                idle_timeout_minutes: 20,
+                ..d_metered.p.settings.clone()
+            },
+        },
+        T,
+    );
+    assert!(r_longer.ok, "{:?}", r_longer.error);
+
+    let r_stricter = d_metered.handle(
+        Request::SetSettings {
+            settings: Settings {
+                idle_timeout_minutes: 0,
+                foreground_app_metering: false,
+                ..d_metered.p.settings.clone()
+            },
+        },
+        T,
+    );
+    assert!(r_stricter.ok, "{:?}", r_stricter.error);
+
+    // 4. Frozen daemon with no blocks.
+    let mut d_frozen = Daemon::new(
+        Persisted {
+            settings: base_settings.clone(),
+            ..Persisted::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(d_frozen.handle(Request::Freeze { minutes: 10 }, T).ok);
+    assert_all_weakening_rejected(&mut d_frozen, &base_settings, T + 1.0, "frozen");
+
+    // 5. Idle daemon (not locked, active, usage-metering-protected, or frozen)
+    // allows all metering and global block-page edits.
+    let mut d_idle = Daemon::new(
+        Persisted {
+            settings: base_settings.clone(),
+            ..Persisted::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    for (label, candidate) in weakening_cases(&base_settings) {
+        let r = d_idle.handle(
+            Request::SetSettings {
+                settings: candidate,
+            },
+            T,
+        );
+        assert!(r.ok, "idle daemon should allow {label}: {:?}", r.error);
+        d_idle.p.settings = base_settings.clone();
+    }
 }

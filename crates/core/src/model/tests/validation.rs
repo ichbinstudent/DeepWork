@@ -1466,7 +1466,8 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         .collect();
     assert!(validate_block_quotes(&too_many_quotes).is_err());
 
-    // Global block-page edits are non-weakening.
+    // Global block-page edits are treated as weakening so locked/active blocks
+    // cannot have their inherited block page or redirect changed.
     let old = Settings::default();
     let new = Settings {
         block_message: "New message".into(),
@@ -1474,7 +1475,22 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         redirect_url: "https://tasks.example.com".into(),
         ..Settings::default()
     };
-    assert!(settings_weakening(&old, &new).is_empty());
+    assert_eq!(
+        settings_weakening(&old, &new),
+        vec![
+            "change the block message",
+            "change the block quotes",
+            "change the redirect URL",
+        ]
+    );
+    assert_eq!(
+        settings_weakening(&new, &old),
+        vec![
+            "change the block message",
+            "change the block quotes",
+            "change the redirect URL",
+        ]
+    );
 }
 
 #[test]

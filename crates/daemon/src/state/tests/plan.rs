@@ -2144,6 +2144,8 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
     );
 
     // Setting a global block_message takes precedence over quotes for blocks without per-block text.
+    // Global block-page settings can only be changed when no block is active.
+    let t_after = T + 31.0 * 60.0;
     assert!(
         d.handle(
             Request::SetSettings {
@@ -2154,11 +2156,24 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
                     ..Settings::default()
                 },
             },
-            T + 2.0,
+            t_after,
         )
         .ok
     );
-    let plan2 = d.tick(T + 3.0, 0.0, 0.0);
+    for id in [&id0, &id1, &id2] {
+        assert!(
+            d.handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 30,
+                    pomodoro: None,
+                },
+                t_after,
+            )
+            .ok
+        );
+    }
+    let plan2 = d.tick(t_after + 1.0, 0.0, 0.0);
     assert_eq!(
         plan2.domain_meta["a.example"].message.as_deref(),
         Some("Global reminder")

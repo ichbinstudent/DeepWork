@@ -301,7 +301,8 @@ pub fn validate_settings(mut settings: Settings) -> Result<Settings, ValidationE
     Ok(settings)
 }
 
-/// Changes that make blocking easier to bypass (refused while locked).
+/// Changes that weaken blocking, slow usage metering, or alter global block
+/// pages (refused while locked, active, usage-metering-protected, or frozen).
 pub fn settings_weakening(old: &Settings, new: &Settings) -> Vec<&'static str> {
     let mut r = vec![];
     if old.block_doh && !new.block_doh {
@@ -309,6 +310,23 @@ pub fn settings_weakening(old: &Settings, new: &Settings) -> Vec<&'static str> {
     }
     if old.https_filter && !new.https_filter {
         r.push("turn off HTTPS filtering");
+    }
+    if old.idle_timeout_minutes == 0 && new.idle_timeout_minutes > 0 {
+        r.push("enable the idle timeout");
+    } else if new.idle_timeout_minutes > 0 && new.idle_timeout_minutes < old.idle_timeout_minutes {
+        r.push("shorten the idle timeout");
+    }
+    if !old.foreground_app_metering && new.foreground_app_metering {
+        r.push("turn on foreground-only app metering");
+    }
+    if old.block_message != new.block_message {
+        r.push("change the block message");
+    }
+    if old.block_quotes != new.block_quotes {
+        r.push("change the block quotes");
+    }
+    if old.redirect_url != new.redirect_url {
+        r.push("change the redirect URL");
     }
     r
 }
