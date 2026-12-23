@@ -434,3 +434,91 @@ fn shift_move_ranges_preserves_untouched_and_locked_sub_30_minute_ranges() {
     assert!(changed);
     assert_eq!(ranges, vec![[575, 590], [852, 867]]);
 }
+
+#[test]
+fn cell_rect_applies_hour_gap_and_row_y_offsets() {
+    let m = GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0);
+    let total_w = 520.0; // left = 40.0, cw = 10.0
+    let cw = m.cell_width(total_w);
+
+    for row in 0..7 {
+        let expected_y = m.top + row as f64 * (m.row_h + m.gap);
+        assert_eq!(m.row_y(row), expected_y);
+    }
+
+    // Even columns include the +1px hour-boundary offset.
+    let (even_x, even_y, even_w, even_h) = m.cell_rect(total_w, 2, 18);
+    assert_eq!(even_x, m.left + 18.0 * cw + 1.0);
+    assert_eq!(even_y, m.row_y(2));
+    assert_eq!(even_w, cw - 1.5);
+    assert_eq!(even_h, m.row_h);
+
+    // Odd columns sit directly on their half-hour boundary without the +1px offset.
+    let (odd_x, odd_y, odd_w, odd_h) = m.cell_rect(total_w, 2, 19);
+    assert_eq!(odd_x, m.left + 19.0 * cw);
+    assert_eq!(odd_y, m.row_y(2));
+    assert_eq!(odd_w, cw - 1.5);
+    assert_eq!(odd_h, m.row_h);
+}
+
+#[test]
+fn cell_rect_clamps_width_for_narrow_allocations() {
+    let m = GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0);
+    for total_w in [0.0, m.left, m.left + 24.0, m.left + 96.0] {
+        let (_, _, even_w, even_h) = m.cell_rect(total_w, 0, 0);
+        let (_, _, odd_w, odd_h) = m.cell_rect(total_w, 6, 47);
+        assert_eq!(even_w, 1.0);
+        assert_eq!(odd_w, 1.0);
+        assert_eq!(even_h, m.row_h);
+        assert_eq!(odd_h, m.row_h);
+    }
+}
+
+#[test]
+fn cell_rect_agrees_with_cell_at_in_grid_and_horizontal_scroll() {
+    let cases = [
+        (
+            GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0),
+            520.0,
+        ),
+        (
+            GridMetrics::from_label_extents(56.0, 28.0, 32.0, 24.0),
+            640.0,
+        ),
+    ];
+
+    for (m, total_w) in cases {
+        for row in 0..7 {
+            for col in 0..SLOTS_PER_DAY {
+                let (x, y, w, h) = m.cell_rect(total_w, row, col);
+                let center_x = x + w / 2.0;
+                let center_y = y + h / 2.0;
+                assert_eq!(
+                    m.cell_at_in_grid(total_w, center_x, center_y),
+                    Some((row, col))
+                );
+            }
+        }
+    }
+
+    // Verify horizontal_scroll_for_col keeps cell_rect + focus outline inside the viewport
+    // for both even and odd columns when scrolling right and left.
+    let m = GridMetrics::from_label_extents(28.0, 14.0, 16.0, 12.0);
+    let total_w = 520.0;
+    let page_size = 280.0;
+    let outline_pad = 1.0 + FOCUS_RING_WIDTH / 2.0;
+
+    for col in [24, 25] {
+        let (fx, _, fw, _) = m.cell_rect(total_w, 0, col);
+        let scroll = horizontal_scroll_for_col(m, total_w, col, 0.0, page_size);
+        assert!(fx - outline_pad >= scroll - 1e-6);
+        assert!(fx + fw + outline_pad <= scroll + page_size + 1e-6);
+    }
+
+    for col in [14, 15] {
+        let (fx, _, fw, _) = m.cell_rect(total_w, 0, col);
+        let scroll = horizontal_scroll_for_col(m, total_w, col, 200.0, page_size);
+        assert!(fx - outline_pad >= scroll - 1e-6);
+        assert!(fx + fw + outline_pad <= scroll + page_size + 1e-6);
+    }
+}
