@@ -72,13 +72,21 @@ fn update_stats_tracks_stats_dirty() {
 
 #[test]
 fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
+    use crate::platform::BlockedWebsiteCounts;
+
     let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
     assert!(!d.config_dirty);
     assert!(!d.runtime_dirty);
     assert!(!d.stats_dirty);
 
     // Zero counts are ignored and do not mark stats_dirty.
-    d.record_website_blocks(T, BTreeMap::from([("reddit.com".into(), 0)]));
+    d.record_website_blocks(
+        T,
+        BlockedWebsiteCounts {
+            domains: BTreeMap::from([("reddit.com".into(), 0)]),
+            overflow: 0,
+        },
+    );
     assert!(!d.config_dirty);
     assert!(!d.runtime_dirty);
     assert!(!d.stats_dirty);
@@ -89,7 +97,13 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
     for i in 0..MAX_STATS_WEBSITES_PER_DAY {
         batch.insert(format!("site-{i:03}.example"), 1);
     }
-    d.record_website_blocks(T, batch);
+    d.record_website_blocks(
+        T,
+        BlockedWebsiteCounts {
+            domains: batch,
+            overflow: 0,
+        },
+    );
     assert!(
         !d.config_dirty && !d.runtime_dirty,
         "website blocks should use stats_dirty, not config_dirty/runtime_dirty"
@@ -100,10 +114,13 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
     // Existing domain continues incrementing its per-domain tally.
     d.record_website_blocks(
         T,
-        BTreeMap::from([
-            ("overflow.example".into(), 5),
-            ("site-000.example".into(), 3),
-        ]),
+        BlockedWebsiteCounts {
+            domains: BTreeMap::from([
+                ("overflow.example".into(), 5),
+                ("site-000.example".into(), 3),
+            ]),
+            overflow: 0,
+        },
     );
     let day = &d.p.stats[&today_key(T)];
     assert_eq!(day.websites.len(), MAX_STATS_WEBSITES_PER_DAY);
@@ -117,6 +134,86 @@ fn website_blocks_are_counted_capped_and_mark_stats_dirty() {
     let reloaded_day = &reloaded.stats[&today_key(T)];
     assert_eq!(reloaded_day.blocked_websites, day.blocked_websites);
     assert_eq!(reloaded_day.websites, day.websites);
+}
+
+#[test]
+fn website_blocks_overflow_updates_totals_and_dirty_flag() {
+    use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
+
+    let mut d = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+
+    // Empty batch with overflow == 0 leaves stats_dirty false and creates no DayStats.
+    d.record_website_blocks(T, BlockedWebsiteCounts::default());
+    assert!(!d.stats_dirty);
+    assert!(d.p.stats.is_empty());
+
+    // Overflow-only batch increments day.blocked_websites and marks stats_dirty.
+    d.record_website_blocks(
+        T,
+        BlockedWebsiteCounts {
+            domains: BTreeMap::new(),
+            overflow: 42,
+        },
+    );
+    assert!(d.stats_dirty);
+    let day = &d.p.stats[&today_key(T)];
+    assert_eq!(day.blocked_websites, 42);
+    assert!(day.websites.is_empty());
+
+    // Batch representing 10,000 blocked allowlist hostnames (100 tracked + 9,900 overflow).
+    d.stats_dirty = false;
+    let domains: BTreeMap<String, u32> = (0..MAX_STATS_WEBSITES_PER_DAY)
+        .map(|i| (format!("site-{i:03}.example"), 1))
+        .collect();
+    d.record_website_blocks(
+        T,
+        BlockedWebsiteCounts {
+            domains,
+            overflow: 10_000 - MAX_STATS_WEBSITES_PER_DAY as u32,
+        },
+    );
+    assert!(d.stats_dirty);
+    let day = &d.p.stats[&today_key(T)];
+    assert_eq!(day.blocked_websites, 10_042);
+    assert_eq!(day.websites.len(), MAX_STATS_WEBSITES_PER_DAY);
+
+    // Attributed overflow increments per-block totals and open session count.
+    let (mut d_attr, id) = daemon_with(
+        BlockConfig {
+            name: "Allowlist".into(),
+            lock: LockKind::None,
+            ..sites()
+        },
+        None,
+    );
+    assert!(
+        d_attr
+            .handle(
+                Request::StartBlock {
+                    id: id.clone(),
+                    minutes: 30,
+                    pomodoro: None,
+                },
+                T,
+            )
+            .ok
+    );
+    d_attr.tick(T, 0.0, 0.0);
+    d_attr.stats_dirty = false;
+    d_attr.record_website_blocks_attributed(
+        T + 1.0,
+        AttributedBlockedWebsiteCounts {
+            domains: BTreeMap::from([(("docs.example".into(), Some(id.clone())), 2)]),
+            overflow: 500,
+            overflow_by_block: BTreeMap::from([(id.clone(), 500)]),
+        },
+    );
+    assert!(d_attr.stats_dirty);
+    let day = &d_attr.p.stats[&today_key(T + 1.0)];
+    assert_eq!(day.blocked_websites, 502);
+    assert_eq!(day.blocks[&id].blocked_websites, 502);
+    let session = d_attr.sessions.iter().find(|s| s.block_id == id).unwrap();
+    assert_eq!(session.blocked_count, 502);
 }
 
 #[test]

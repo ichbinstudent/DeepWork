@@ -14,7 +14,10 @@ use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus,
 
 use crate::browser::Policies;
 use crate::hosts;
-use crate::platform::{NetWant, Options, Platform, UserActivity, WindowClose};
+use crate::platform::{
+    AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, NetWant, Options, Platform, UserActivity,
+    WindowClose,
+};
 use crate::procs::Killer;
 use crate::state::{Plan, PlanAllowlist};
 use crate::webfilter::{AllowlistRule, BlockMeta, SiteBlockEvent, WebRules};
@@ -692,9 +695,16 @@ impl Enforcer {
             .unwrap_or_default()
     }
 
-    pub fn drain_blocked_websites_attributed(
-        &mut self,
-    ) -> std::collections::BTreeMap<(String, Option<String>), u32> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {
+        self.platform
+            .net
+            .as_mut()
+            .map(|n| n.drain_blocked_websites())
+            .unwrap_or_default()
+    }
+
+    pub fn drain_blocked_websites_attributed(&mut self) -> AttributedBlockedWebsiteCounts {
         self.platform
             .net
             .as_mut()

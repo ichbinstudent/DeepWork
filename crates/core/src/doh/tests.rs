@@ -15,3 +15,20 @@ fn entries_are_valid() {
         assert!(ip.parse::<std::net::Ipv6Addr>().is_ok(), "{a}");
     }
 }
+
+#[test]
+fn is_doh_host_matches_doh_hosts_only() {
+    for h in DOH_HOSTS {
+        assert!(is_doh_host(h), "expected DoH host: {h}");
+    }
+    for non_doh in [
+        "",
+        "example.com",
+        "reddit.com",
+        "docs.rs",
+        "dns.google.example",
+        "sub.cloudflare-dns.com",
+    ] {
+        assert!(!is_doh_host(non_doh), "unexpected DoH match: {non_doh}");
+    }
+}
