@@ -15,7 +15,7 @@ use super::lists::{
 };
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
-    pomodoro_rounds_minutes, start_pomodoro_override,
+    pomodoro_rounds_minutes, pomodoro_switch_lock_reason, start_pomodoro_override,
 };
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 use super::unlock::{
@@ -247,6 +247,52 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
     assert_eq!(
         start_pomodoro_override(&with_pomo, false, pomo),
         Some(PomodoroOverride::disabled())
+    );
+}
+
+#[test]
+fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
+    let unlocked = BlockStatus::default();
+    assert_eq!(pomodoro_switch_lock_reason(&unlocked, false, false), None);
+    assert_eq!(pomodoro_switch_lock_reason(&unlocked, true, false), None);
+
+    // Idle settings-locked block without saved Pomodoro breaks disables enabling breaks.
+    let settings_locked = BlockStatus {
+        settings_locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&settings_locked, false, false)
+        .expect("settings-locked idle block should disable enabling Pomodoro");
+    assert!(reason.contains("settings are protected"));
+    // When breaks are already on, disabling them remains allowed.
+    assert_eq!(
+        pomodoro_switch_lock_reason(&settings_locked, false, true),
+        None
+    );
+
+    // Idle commitment-locked block disables enabling breaks.
+    let commitment_locked = BlockStatus {
+        commitment_locked: true,
+        settings_locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&commitment_locked, false, false)
+        .expect("commitment-locked idle block should disable enabling Pomodoro");
+    assert!(reason.contains("committed schedule"));
+
+    // Extending an active locked block disables enabling breaks.
+    let active_locked = BlockStatus {
+        active: true,
+        locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&active_locked, true, false)
+        .expect("active locked block should disable enabling Pomodoro");
+    assert!(reason.contains("while running"));
+    // Extending an active locked block with breaks already on still allows turning them off.
+    assert_eq!(
+        pomodoro_switch_lock_reason(&active_locked, true, true),
+        None
     );
 }
 

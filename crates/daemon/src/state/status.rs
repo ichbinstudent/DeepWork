@@ -35,7 +35,8 @@ impl Daemon {
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
-        let pomodoro_detail = b.pomodoro_detail_for_window(now, window);
+        let non_manual_active = self.block_non_manual_window_active_at(b, now, mow, zone);
+        let pomodoro_detail = b.pomodoro_detail_for_window_scoped(now, window, non_manual_active);
         let pomodoro = pomodoro_detail.map(|d| (d.phase.is_break(), d.seconds_until_switch));
         let on_break = paused || pomodoro.is_some_and(|p| p.0);
         let enforcing = in_window && !on_break;

@@ -400,7 +400,7 @@ impl Daemon {
         boot: &str,
         zone: &TimeZone,
         mow: f64,
-    ) -> R<()> {
+    ) -> R<bool> {
         let b = self
             .p
             .blocks
@@ -421,21 +421,34 @@ impl Daemon {
         }
         let was_in_window = self.block_window_at(b, now, mow).is_some();
         let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
-        let prev_effective_pomo = b.effective_pomodoro(now);
-        if was_in_window
-            && b.locked_for_window(now, boot, was_in_window, in_undo_grace)
-            && let Some(ov) = pomodoro
-            && pomodoro_weakened(prev_effective_pomo, ov)
-        {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!(
-                    "“{}” is locked and can't add or lengthen breaks while running",
-                    b.config.name
-                ),
-            ));
+        let prev_effective_pomo = self.block_effective_pomodoro_at(b, now, mow, zone);
+        let weakens_pomo = pomodoro.is_some_and(|ov| {
+            pomodoro_weakened(prev_effective_pomo, ov)
+                || pomodoro_weakened(b.config.pomodoro_config(), ov)
+        });
+        if weakens_pomo {
+            let locked = b.locked_for_window(now, boot, was_in_window, in_undo_grace);
+            let commitment_locked = self
+                .commitment_locked_at(b, now, mow, zone, was_in_window, in_undo_grace)
+                .is_some();
+            if locked || commitment_locked {
+                let message = if was_in_window {
+                    format!(
+                        "“{}” is locked and can't add or lengthen breaks while running",
+                        b.config.name
+                    )
+                } else {
+                    format!(
+                        "“{}” is locked and can't add or lengthen breaks right now",
+                        b.config.name
+                    )
+                };
+                return Err(RequestError::new(ErrorCode::Locked, message));
+            }
         }
-        Ok(())
+        let unlocked_active = b.config.lock == LockKind::None
+            && (was_in_window || b.usage_metering_protected_in(now, zone));
+        Ok(unlocked_active && weakens_pomo)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,7 +472,7 @@ impl Daemon {
             (
                 self.block_window_at(b, now, mow).is_some(),
                 b.session_active(now),
-                b.effective_pomodoro(now),
+                self.block_effective_pomodoro_at(b, now, mow, zone),
             )
         };
         let compiled = self.compiled_schedules.get(id);
@@ -475,22 +488,24 @@ impl Daemon {
         if !was_session_active {
             b.rt.session_start = now;
         }
+        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
+        // Clear skip_until before computing undo grace and non-manual window state
+        // so a re-activated scheduled or usage window cannot inherit manual grace
+        // or a weakening manual Pomodoro override.
+        b.rt.skip_until = 0.0;
+        let non_manual_active = match compiled {
+            Some(c) => b.non_manual_window_active_at(now, c, mow, zone),
+            None => b.non_manual_window_active_in(now, zone),
+        };
         if let Some(ov) = pomodoro {
-            if was_in_window && ov != prev_effective_pomo {
+            b.rt.pomodoro_override = Some(ov);
+            let new_effective_pomo = b.effective_pomodoro_for_window(now, non_manual_active);
+            if was_in_window && new_effective_pomo != prev_effective_pomo {
                 b.rt.cycle_start = now;
             }
-            b.rt.pomodoro_override = Some(ov);
         } else if !was_session_active {
             b.rt.pomodoro_override = None;
         }
-        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
-        // Clear skip_until before computing undo grace so a re-activated
-        // scheduled or usage window cannot inherit a manual grace window.
-        b.rt.skip_until = 0.0;
-        let non_manual_active = match compiled {
-            Some(c) => b.sched_window_at(now, c, mow).is_some(),
-            None => b.sched_window_in(now, zone).is_some(),
-        } || b.usage_window_in(now, zone).is_some();
         if non_manual_active {
             b.rt.undo_grace_until = 0.0;
         } else if !was_in_window && b.config.lock.is_strict() {
@@ -526,7 +541,11 @@ impl Daemon {
         let boot = self.boot_id.clone();
         let zone = self.zone.clone().unwrap_or_else(current_zone);
         let mow = minute_of_week_in(now, &zone);
-        self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        let needs_exit_cooldown =
+            self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        if needs_exit_cooldown {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
         self.apply_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
         self.runtime_dirty = true;
         self.plan_dirty = true;
@@ -555,7 +574,7 @@ impl Daemon {
         let mow = minute_of_week_in(now, &zone);
         // Phase 1: validate every block before mutating any runtime state.
         for &id in &unique_ids {
-            self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
+            let _ = self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
         }
         // Phase 2: apply the shared start transition to all validated blocks.
         for &id in &unique_ids {
