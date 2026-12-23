@@ -44,6 +44,24 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.4.1" date="2026-12-23">
+      <description>
+        <p>
+          A feature, security, and performance update introducing the MV3 companion browser
+          extension, custom block pages and reusable website lists, Windows Freeze and Until-restart
+          locks, one-off sessions, floating mini-timer, global hotkeys, and extensive daemon,
+          accessibility, and hardening improvements.
+        </p>
+        <ul>
+          <li>MV3 companion browser extension for in-tab HTTPS/HTTP block pages and redirects without TLS interception</li>
+          <li>Custom block messages, rotating quotes, redirects, and reusable custom website lists with URL refresh</li>
+          <li>Windows Freeze screen locking, Until-restart locks, one-off scheduled sessions, and Pomodoro long breaks</li>
+          <li>Floating mini-timer window, native global hotkeys, per-block statistics with session history and CSV/JSON export, and Focus search</li>
+          <li>Foreground and OS-idle usage gating, epoll Linux proxy reactor, and background activity and session-guard workers</li>
+          <li>Hardened commitment horizons, usage-limit and freeze guards, X11 and Windows ownership checks, and WCAG 2.2 accessibility refinements</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-20">
       <description>
         <p>
