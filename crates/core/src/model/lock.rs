@@ -86,6 +86,13 @@ pub const DEFAULT_COOLDOWN_MINUTES: u32 = 15;
 /// Short claim window (seconds) after a cooldown countdown finishes during
 /// which the user must confirm unlock, or the block stays locked.
 pub const COOLDOWN_CLAIM_WINDOW: f64 = 5.0 * 60.0;
+/// Maximum number of times a ready cooldown unlock claim window may be extended
+/// before a fresh cooldown is required (preserves WCAG 2.2 Timing Adjustable).
+pub const COOLDOWN_CLAIM_MAX_EXTENSIONS: u32 = 10;
+/// Maximum total armed lifetime (seconds) of a ready cooldown unlock claim
+/// window from its initial maturity timestamp.
+pub const COOLDOWN_CLAIM_MAX_LIFETIME: f64 =
+    (COOLDOWN_CLAIM_MAX_EXTENSIONS as f64 + 1.0) * COOLDOWN_CLAIM_WINDOW;
 /// Short undo grace window (seconds) after starting a `Strict` or `Hardcore`
 /// session before irreversible lock state and Hardcore admin revocation arm.
 pub const STRICT_UNDO_GRACE: f64 = 60.0;
