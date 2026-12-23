@@ -1956,3 +1956,310 @@ fn import_merge_skips_unlocked_weakening_for_same_bundle_duplicates_and_refuses_
         r.error
     );
 }
+
+#[test]
+fn import_merge_guards_metering_and_block_page_settings_and_locked_block_pages() {
+    let base_settings = Settings {
+        idle_timeout_minutes: 5,
+        foreground_app_metering: false,
+        block_message: "Keep going".into(),
+        block_quotes: vec!["Focus".into()],
+        redirect_url: "https://tasks.example.com".into(),
+        ..Settings::default()
+    };
+
+    // 1. Usage-metering-protected unlocked block rejects weakening global
+    // settings via ImportConfig, while allowing stricter metering settings.
+    let (mut dm, _) = daemon_with(
+        BlockConfig {
+            name: "Metered".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            usage_limit_enabled: true,
+            usage_limit_minutes: 30,
+            ..Default::default()
+        },
+        None,
+    );
+    dm.p.settings = base_settings.clone();
+    let today = deepwork_core::model::today_key_in(T, &dm.effective_zone());
+    dm.p.blocks[0].rt.usage_used.insert(today, 30.0);
+
+    for (label, weak_settings) in [
+        (
+            "shorter idle timeout",
+            Settings {
+                idle_timeout_minutes: 2,
+                ..base_settings.clone()
+            },
+        ),
+        (
+            "enable foreground app metering",
+            Settings {
+                foreground_app_metering: true,
+                ..base_settings.clone()
+            },
+        ),
+        (
+            "global block message",
+            Settings {
+                block_message: "Changed".into(),
+                ..base_settings.clone()
+            },
+        ),
+        (
+            "global block quotes",
+            Settings {
+                block_quotes: vec!["Changed".into()],
+                ..base_settings.clone()
+            },
+        ),
+        (
+            "global redirect URL",
+            Settings {
+                redirect_url: "https://other.example.com".into(),
+                ..base_settings.clone()
+            },
+        ),
+    ] {
+        let r = dm.handle(
+            Request::ImportConfig {
+                bundle: ExportBundle {
+                    format_version: EXPORT_FORMAT_VERSION,
+                    settings: weak_settings,
+                    ..Default::default()
+                },
+                mode: ImportMode::Merge,
+                import_stats: false,
+            },
+            T,
+        );
+        assert!(
+            !r.ok && r.error_code == Some(ErrorCode::Locked),
+            "expected {label} import to be rejected as Locked, got {r:?}"
+        );
+    }
+
+    // Strengthening idle_timeout_minutes to 0 during merge succeeds.
+    let r_strict = dm.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                settings: Settings {
+                    idle_timeout_minutes: 0,
+                    ..base_settings.clone()
+                },
+                ..Default::default()
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(r_strict.ok, "{:?}", r_strict.error);
+    assert_eq!(dm.p.settings.idle_timeout_minutes, 0);
+
+    // 2. Frozen daemon rejects weakening metering/block-page settings via import.
+    let mut df = Daemon::new(
+        Persisted {
+            settings: base_settings.clone(),
+            ..Persisted::default()
+        },
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    assert!(df.handle(Request::Freeze { minutes: 10 }, T).ok);
+    let r_frozen = df.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                settings: Settings {
+                    block_message: "Bypassed".into(),
+                    ..base_settings.clone()
+                },
+                ..Default::default()
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 1.0,
+    );
+    assert!(!r_frozen.ok && r_frozen.error_code == Some(ErrorCode::Locked));
+
+    // 3. Locked block rejects per-block block_message and redirect_url edits
+    // during ImportMode::Merge.
+    let locked_cfg = BlockConfig {
+        name: "Locked".into(),
+        websites: vec!["reddit.com".into()],
+        lock: LockKind::Strict,
+        protect_until: T + DAY,
+        block_message: "Original".into(),
+        redirect_url: "https://original.example.com".into(),
+        ..Default::default()
+    };
+    let (mut dl, lid) = daemon_with(locked_cfg.clone(), None);
+    let r_msg = dl.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                blocks: vec![ExportBlock {
+                    id: Some(lid.clone()),
+                    config: BlockConfig {
+                        block_message: "Tampered".into(),
+                        ..locked_cfg.clone()
+                    },
+                    had_password: false,
+                }],
+                settings: dl.p.settings.clone(),
+                ..Default::default()
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(!r_msg.ok && r_msg.error_code == Some(ErrorCode::Locked));
+    assert!(
+        r_msg
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("change the block message"),
+        "{:?}",
+        r_msg.error
+    );
+
+    let r_redir = dl.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                blocks: vec![ExportBlock {
+                    id: Some(lid),
+                    config: BlockConfig {
+                        redirect_url: "https://tampered.example.com".into(),
+                        ..locked_cfg
+                    },
+                    had_password: false,
+                }],
+                settings: dl.p.settings.clone(),
+                ..Default::default()
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(!r_redir.ok && r_redir.error_code == Some(ErrorCode::Locked));
+    assert!(
+        r_redir
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("change the redirect URL"),
+        "{:?}",
+        r_redir.error
+    );
+
+    // 4. Commitment-locked block also rejects per-block block_message and
+    // redirect_url edits during ImportMode::Merge.
+    let now_mow = deepwork_core::model::minute_of_week(T) as u32;
+    let start_mow = (now_mow + 5) % WEEK_MINUTES;
+    let end_mow = (start_mow + 60) % WEEK_MINUTES;
+    let committed_schedule = if start_mow < end_mow {
+        vec![[start_mow, end_mow]]
+    } else {
+        vec![[start_mow, WEEK_MINUTES], [0, end_mow]]
+    };
+    let committed_cfg = BlockConfig {
+        name: "CommittedPage".into(),
+        websites: vec!["reddit.com".into()],
+        lock: LockKind::Strict,
+        schedule_enabled: true,
+        schedule: committed_schedule,
+        block_message: "Committed".into(),
+        redirect_url: "https://committed.example.com".into(),
+        ..Default::default()
+    };
+    let (mut dc, cid) = daemon_with(committed_cfg.clone(), None);
+    let r_comm = dc.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                blocks: vec![ExportBlock {
+                    id: Some(cid),
+                    config: BlockConfig {
+                        block_message: "Changed".into(),
+                        redirect_url: "https://changed.example.com".into(),
+                        ..committed_cfg
+                    },
+                    had_password: false,
+                }],
+                settings: dc.p.settings.clone(),
+                ..Default::default()
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T,
+    );
+    assert!(!r_comm.ok && r_comm.error_code == Some(ErrorCode::Locked));
+    assert!(
+        r_comm
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("change the block message"),
+        "{:?}",
+        r_comm.error
+    );
+
+    // 5. Unlocked active block allows per-block block_message and redirect_url
+    // edits during ImportMode::Merge (matching Daemon::update).
+    let unlocked_cfg = BlockConfig {
+        name: "UnlockedActive".into(),
+        websites: vec!["reddit.com".into()],
+        lock: LockKind::None,
+        block_message: "Before".into(),
+        redirect_url: "https://before.example.com".into(),
+        ..Default::default()
+    };
+    let (mut du, uid) = daemon_with(unlocked_cfg.clone(), None);
+    assert!(
+        du.handle(
+            Request::StartBlock {
+                id: uid.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let r_unlocked = du.handle(
+        Request::ImportConfig {
+            bundle: ExportBundle {
+                format_version: EXPORT_FORMAT_VERSION,
+                blocks: vec![ExportBlock {
+                    id: Some(uid),
+                    config: BlockConfig {
+                        block_message: "After".into(),
+                        redirect_url: "https://after.example.com".into(),
+                        ..unlocked_cfg
+                    },
+                    had_password: false,
+                }],
+                settings: du.p.settings.clone(),
+                ..Default::default()
+            },
+            mode: ImportMode::Merge,
+            import_stats: false,
+        },
+        T + 1.0,
+    );
+    assert!(r_unlocked.ok, "{:?}", r_unlocked.error);
+    assert_eq!(du.p.blocks[0].config.block_message, "After");
+    assert_eq!(
+        du.p.blocks[0].config.redirect_url,
+        "https://after.example.com"
+    );
+}
