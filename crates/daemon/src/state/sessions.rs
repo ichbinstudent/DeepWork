@@ -1,12 +1,18 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use deepwork_core::model::{DAY, today_key};
+use deepwork_core::model::{
+    DAY, EXIT_COOLDOWN_SECONDS, ExitCooldown, ExitCooldownAction, HARDCORE_BREAK, LockKind,
+    MAX_HARDCORE_SECONDS, MAX_ONE_OFF_SESSIONS, PomodoroOverride, STRICT_UNDO_GRACE, TimeZone,
+    current_zone, minute_of_week_in, normalize_one_off_sessions, pomodoro_weakened, today_key,
+};
 use deepwork_core::protocol::{
     BlockDayStats, DayStats, ErrorCode, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
     SessionTrigger, Stats,
 };
 
-use super::{Daemon, R, RequestError};
+use super::warnings::WarningKind;
+use super::{Daemon, MAX_SESSION_MINUTES, R, RequestError, seconds_text};
 
 /// Maximum number of session records retained on disk.
 pub(crate) const MAX_SESSION_HISTORY: usize = 1_000;
@@ -273,6 +279,497 @@ impl Daemon {
         let updated = rec.clone();
         self.sessions_dirty = true;
         Ok(updated)
+    }
+
+    pub(super) fn require_exit_cooldown(
+        &mut self,
+        id: &str,
+        action: ExitCooldownAction,
+        verb: &str,
+        now: f64,
+    ) -> R<()> {
+        let b = self.block_mut(id)?;
+        let metering_protected = b.usage_metering_protected(now)
+            && matches!(
+                action,
+                ExitCooldownAction::Update | ExitCooldownAction::Delete
+            );
+        if b.config.lock != LockKind::None || (!b.in_window(now) && !metering_protected) {
+            return Ok(());
+        }
+        let entry = b.rt.exit_cooldowns.get(&action).copied();
+        if entry.is_some_and(|cd| cd.is_ready(now)) {
+            b.rt.exit_cooldowns.remove(&action);
+            self.runtime_dirty = true;
+            return Ok(());
+        }
+        let name = b.config.name.clone();
+        let Some(active) = entry.filter(|cd| cd.is_valid(now)) else {
+            b.rt.exit_cooldowns
+                .insert(action, ExitCooldown::new(now + EXIT_COOLDOWN_SECONDS));
+            self.runtime_dirty = true;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "{verb} “{name}” requires a {}-second cooldown. Try again in {}.",
+                    EXIT_COOLDOWN_SECONDS as u64,
+                    seconds_text(EXIT_COOLDOWN_SECONDS)
+                ),
+            ));
+        };
+        let remaining = active.until - now;
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!(
+                "Cooldown active for “{name}”. Try again in {}.",
+                seconds_text(remaining)
+            ),
+        ))
+    }
+
+    pub(super) fn cancel_exit(&mut self, id: &str) -> R<()> {
+        let b = self.block_mut(id)?;
+        b.rt.exit_cooldowns.clear();
+        self.runtime_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        let b = self.block_mut(id)?;
+        let name = b.config.name.clone();
+        let mut cap_reached = false;
+        if b.config.lock == LockKind::None && (b.in_window(now) || b.usage_metering_protected(now))
+        {
+            let mut extended = false;
+            for cd in b.rt.exit_cooldowns.values_mut() {
+                if cd.can_extend(now) {
+                    cd.until = now;
+                    cd.extensions += 1;
+                    extended = true;
+                } else if cd.is_ready(now) {
+                    cap_reached = true;
+                }
+            }
+            if extended {
+                self.runtime_dirty = true;
+                return Ok(());
+            }
+        }
+        if cap_reached {
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!("Exit window for “{name}” can't be extended any further."),
+            ));
+        }
+        if let Some(until) =
+            b.rt.exit_cooldowns
+                .values()
+                .map(|cd| cd.until)
+                .filter(|&until| until > now)
+                .max_by(|a, b| a.total_cmp(b))
+        {
+            let remaining = until - now;
+            return Err(RequestError::new(
+                ErrorCode::Cooldown,
+                format!(
+                    "Cooldown active for “{name}”. Try again in {}.",
+                    seconds_text(remaining)
+                ),
+            ));
+        }
+        let before = b.rt.exit_cooldowns.len();
+        b.rt.exit_cooldowns.retain(|_, cd| cd.is_valid(now));
+        if b.rt.exit_cooldowns.len() != before {
+            self.runtime_dirty = true;
+        }
+        Err(RequestError::new(
+            ErrorCode::Cooldown,
+            format!("No ready exit window to extend for “{name}”."),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_start_block(
+        &self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+        boot: &str,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> R<()> {
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if b.config.lock == LockKind::Hardcore {
+            let start = self.block_window_at(b, now, mow).map_or(now, |w| w.0);
+            let end = now + minutes as f64 * 60.0;
+            self.check_hardcore_length(&b.config.name, start, end, now)?;
+        }
+        if self.block_blocks_nothing(b) {
+            return Err(format!(
+                "“{}” has nothing to block yet. Add a website or an app first.",
+                b.config.name
+            )
+            .into());
+        }
+        let was_in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+        let prev_effective_pomo = b.effective_pomodoro(now);
+        if was_in_window
+            && b.locked_for_window(now, boot, was_in_window, in_undo_grace)
+            && let Some(ov) = pomodoro
+            && pomodoro_weakened(prev_effective_pomo, ov)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!(
+                    "“{}” is locked and can't add or lengthen breaks while running",
+                    b.config.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_start_block(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+        boot: &str,
+        zone: &TimeZone,
+        mow: f64,
+    ) -> R<()> {
+        let (was_in_window, was_session_active, prev_effective_pomo) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            (
+                self.block_window_at(b, now, mow).is_some(),
+                b.session_active(now),
+                b.effective_pomodoro(now),
+            )
+        };
+        let compiled = self.compiled_schedules.get(id);
+        let b = self
+            .p
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if !was_in_window {
+            b.rt.cycle_start = now;
+        }
+        if !was_session_active {
+            b.rt.session_start = now;
+        }
+        if let Some(ov) = pomodoro {
+            if was_in_window && ov != prev_effective_pomo {
+                b.rt.cycle_start = now;
+            }
+            b.rt.pomodoro_override = Some(ov);
+        } else if !was_session_active {
+            b.rt.pomodoro_override = None;
+        }
+        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
+        // Clear skip_until before computing undo grace so a re-activated
+        // scheduled or usage window cannot inherit a manual grace window.
+        b.rt.skip_until = 0.0;
+        let non_manual_active = match compiled {
+            Some(c) => b.sched_window_at(now, c, mow).is_some(),
+            None => b.sched_window_in(now, zone).is_some(),
+        } || b.usage_window_in(now, zone).is_some();
+        if non_manual_active {
+            b.rt.undo_grace_until = 0.0;
+        } else if !was_in_window && b.config.lock.is_strict() {
+            let mut grace_until = (now + STRICT_UNDO_GRACE).min(b.rt.session_until);
+            let next_sched = match compiled {
+                Some(c) => b.next_sched_start_at(now, c, mow, zone),
+                None => b.next_sched_start_in(now, zone),
+            };
+            if let Some(next_start) = next_sched {
+                grace_until = grace_until.min(next_start);
+            }
+            b.rt.undo_grace_until = if grace_until > now { grace_until } else { 0.0 };
+        }
+        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.session_unlocked_until = 0.0;
+        b.rt.exit_cooldowns.clear();
+        b.rt.lock_boot_id = boot.to_string();
+        self.announced_cooldowns.remove(id);
+        Ok(())
+    }
+
+    pub(super) fn start(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        pomodoro: Option<PomodoroOverride>,
+        now: f64,
+    ) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        let pomodoro = pomodoro.map(PomodoroOverride::sanitized);
+        let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        self.apply_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn start_blocks(&mut self, ids: &[String], minutes: u32, now: f64) -> R<()> {
+        if minutes == 0 || minutes > MAX_SESSION_MINUTES {
+            return Err("Pick a duration between 1 minute and 30 days".into());
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.as_str());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Pick at least one block to start",
+            ));
+        }
+        let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        // Phase 1: validate every block before mutating any runtime state.
+        for &id in &unique_ids {
+            self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
+        }
+        // Phase 2: apply the shared start transition to all validated blocks.
+        for &id in &unique_ids {
+            self.apply_start_block(id, minutes, None, now, &boot, &zone, mow)?;
+        }
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn schedule_session(
+        &mut self,
+        id: &str,
+        start_ts: f64,
+        end_ts: f64,
+        now: f64,
+    ) -> R<()> {
+        if !start_ts.is_finite() || !end_ts.is_finite() || start_ts <= now {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Choose a start time in the future",
+            ));
+        }
+        if end_ts <= start_ts {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "End time must be after start time",
+            ));
+        }
+        let max_secs = MAX_SESSION_MINUTES as f64 * 60.0;
+        let duration = end_ts - start_ts;
+        if duration < 60.0 || duration > max_secs {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Pick a duration between 1 minute and 30 days",
+            ));
+        }
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if self.block_blocks_nothing(b) {
+            return Err(format!(
+                "“{}” has nothing to block yet. Add a website or an app first.",
+                b.config.name
+            )
+            .into());
+        }
+        let mut combined: Vec<[f64; 2]> = b
+            .config
+            .one_off_sessions
+            .iter()
+            .copied()
+            .filter(|s| s[1] > now)
+            .collect();
+        combined.push([start_ts, end_ts]);
+        let merged = normalize_one_off_sessions(&combined);
+        if merged.len() > MAX_ONE_OFF_SESSIONS {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!("A block can hold at most {MAX_ONE_OFF_SESSIONS} scheduled sessions"),
+            ));
+        }
+        if let Some(&[m_start, m_end]) = merged.iter().find(|&&[s, e]| s <= start_ts && e >= end_ts)
+        {
+            if m_end - m_start > max_secs {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    "Pick a duration between 1 minute and 30 days",
+                ));
+            }
+            if b.config.lock == LockKind::Hardcore {
+                let continues_active = m_start <= now + HARDCORE_BREAK
+                    || b.hardcore_until(now)
+                        .is_some_and(|until| m_start <= until + HARDCORE_BREAK);
+                if continues_active {
+                    let eff_start = b.window(now).map_or(m_start, |w| w.0.min(m_start));
+                    self.check_hardcore_length(&b.config.name, eff_start, m_end, now)?;
+                } else if m_end - m_start > MAX_HARDCORE_SECONDS {
+                    return Err(format!(
+                        "“{}” is hardcore, so a scheduled session can run for at most 7 days in one go.",
+                        b.config.name
+                    )
+                    .into());
+                }
+            }
+        }
+        let b = self.block_mut(id)?;
+        Arc::make_mut(&mut b.config).one_off_sessions = merged;
+        self.bump_config_version();
+        self.config_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn cancel_scheduled_session(&mut self, id: &str, start_ts: f64, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        if !start_ts.is_finite() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "Invalid scheduled session timestamp",
+            ));
+        }
+        let boot = self.boot_id.clone();
+        let b = self.block_mut(id)?;
+        if b.settings_locked(now, &boot) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("“{}” is locked. Unlock it first.", b.config.name),
+            ));
+        }
+        if b.config
+            .one_off_sessions
+            .iter()
+            .any(|&[s, e]| s <= now && e > now && (s - start_ts).abs() < 1.0)
+        {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                "That session has already started. Stop the block instead.",
+            ));
+        }
+        let Some(pos) = b
+            .config
+            .one_off_sessions
+            .iter()
+            .position(|&[s, _]| s > now && (s - start_ts).abs() < 1.0)
+        else {
+            return Err(RequestError::new(
+                ErrorCode::NotFound,
+                "No matching upcoming scheduled session",
+            ));
+        };
+        let removed_start = Arc::make_mut(&mut b.config).one_off_sessions.remove(pos)[0];
+        let target_sec = removed_start.round() as i64;
+        self.sent_warnings.retain(|k| {
+            !(k.block_id == id && k.kind == WarningKind::Schedule && k.target_sec == target_sec)
+        });
+        self.bump_config_version();
+        self.config_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn stop(&mut self, id: &str, now: f64) -> R<()> {
+        self.check_not_frozen(now)?;
+        let boot = self.boot_id.clone();
+        let zone = self.zone.clone().unwrap_or_else(current_zone);
+        let mow = minute_of_week_in(now, &zone);
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        let in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        if b.session_locked_for_window(now, &boot, in_window, in_undo_grace) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("“{}” is locked. Unlock it first.", b.config.name),
+            ));
+        }
+        self.require_exit_cooldown(id, ExitCooldownAction::Stop, "Stopping", now)?;
+        let compiled = self.compiled_schedules.get(id);
+        let b = self
+            .p
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if !in_undo_grace {
+            let sched = match compiled {
+                Some(c) => b.sched_window_at(now, c, mow),
+                None => b.sched_window_in(now, &zone),
+            };
+            if let Some((_, end)) = sched {
+                b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+            }
+            if let Some((_, end)) = b.usage_window_in(now, &zone) {
+                b.rt.skip_until = b.rt.skip_until.max(end.min(now + DAY));
+            }
+        }
+        let mut config_changed = false;
+        if b.config
+            .one_off_sessions
+            .iter()
+            .any(|&[s, e]| s <= now && e > now)
+        {
+            Arc::make_mut(&mut b.config)
+                .one_off_sessions
+                .retain(|&[s, e]| !(s <= now && e > now));
+            config_changed = true;
+        }
+        b.rt.session_until = 0.0;
+        b.rt.session_start = 0.0;
+        b.rt.pomodoro_override = None;
+        b.rt.undo_grace_until = 0.0;
+        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.session_unlocked_until = 0.0;
+        b.rt.exit_cooldowns.clear();
+        b.rt.pause_until = 0.0;
+        b.rt.pause_grant = 0.0;
+        b.rt.pause_key.clear();
+        b.rt.break_cooldown_until = 0.0;
+        self.sent_warnings.retain(|k| k.block_id != id);
+        self.announced_cooldowns.remove(id);
+        if config_changed {
+            self.bump_config_version();
+            self.config_dirty = true;
+        }
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+        Ok(())
     }
 }
 
