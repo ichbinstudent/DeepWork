@@ -1,6 +1,7 @@
 //! Shared model, rules and protocol for DeepWork.
 
 pub mod client;
+pub mod diagnostics;
 pub mod doh;
 pub mod import;
 pub mod lists;

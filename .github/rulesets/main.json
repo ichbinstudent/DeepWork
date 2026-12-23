@@ -37,6 +37,10 @@
             "integration_id": 15368
           },
           {
+            "context": "windows-gui-check",
+            "integration_id": 15368
+          },
+          {
             "context": "windows-app (x64, windows-latest, UCRT64)",
             "integration_id": 15368
           },

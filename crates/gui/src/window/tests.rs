@@ -522,6 +522,49 @@ fn offline_presentation_tailors_copy_and_command_visibility() {
 }
 
 #[test]
+fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let offline =
+            find_stack_page(ctx.window.upcast_ref(), "offline").expect("offline stack page");
+
+        let copy_cmd =
+            find_button_with_label(&offline, "Copy command").expect("Copy command button");
+        let cmd_row = copy_cmd
+            .parent()
+            .expect("Copy command button is inside cmd_row");
+        let copy_diag =
+            find_button_with_label(&offline, "Copy diagnostics").expect("Copy diagnostics button");
+        assert!(copy_diag.get_visible());
+
+        // ServiceNotRunning shows command row with START_SERVICE.
+        store.set_status(Err(ClientError::ServiceNotRunning), false);
+        assert!(cmd_row.get_visible());
+        assert!(copy_diag.get_visible());
+
+        // PermissionDenied shows command row with PERMISSION_CMD.
+        store.set_status(Err(ClientError::PermissionDenied), false);
+        assert!(cmd_row.get_visible());
+
+        // SpoofedService, Protocol, and Unavailable hide the entire command row.
+        for err in [
+            ClientError::SpoofedService,
+            ClientError::Protocol("bad json".into()),
+            ClientError::Unavailable("broken pipe".into()),
+        ] {
+            store.set_status(Err(err), false);
+            assert!(
+                !cmd_row.get_visible(),
+                "command row must be hidden when presentation.command is None"
+            );
+            assert!(copy_diag.get_visible());
+        }
+
+        ctx.window.destroy();
+    });
+}
+
+#[test]
 fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
     // Equal versions -> no banner.
     assert_eq!(version_mismatch_banner("0.4.0", "0.4.0"), None);
@@ -2479,6 +2522,275 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
 }
 
 #[test]
+fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+
+        let mut running_video = make_block("r1", "Video Sprint", true, false);
+        running_video.config.websites = vec!["youtube.com".into()];
+        let mut running_news = make_block("r2", "News Lock", true, false);
+        running_news.config.websites = vec!["news.ycombinator.com".into()];
+        let mut idle_video = make_block("i1", "Video Evening", false, false);
+        idle_video.config.websites = vec!["twitch.tv".into()];
+
+        store.set_status(
+            Ok(make_status(
+                1,
+                vec![
+                    running_video.clone(),
+                    running_news.clone(),
+                    idle_video.clone(),
+                ],
+            )),
+            false,
+        );
+        let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+        let focus_page = find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page");
+
+        let mut search_bar: Option<gtk::SearchBar> = None;
+        let mut search_entry: Option<gtk::SearchEntry> = None;
+        let mut search_btn: Option<gtk::ToggleButton> = None;
+        let mut running_group: Option<adw::PreferencesGroup> = None;
+        let mut others_group: Option<adw::PreferencesGroup> = None;
+        walk_widgets(&focus_page, &mut |w| {
+            if search_bar.is_none()
+                && let Some(bar) = w.downcast_ref::<gtk::SearchBar>()
+            {
+                search_bar = Some(bar.clone());
+            }
+            if search_entry.is_none()
+                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search_entry = Some(entry.clone());
+            }
+            if search_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
+                && btn.icon_name().as_deref() == Some("system-search-symbolic")
+            {
+                search_btn = Some(btn.clone());
+            }
+            if let Some(group) = w.downcast_ref::<adw::PreferencesGroup>() {
+                match group.title().as_str() {
+                    "Running now" => running_group = Some(group.clone()),
+                    "Your blocks" => others_group = Some(group.clone()),
+                    _ => {}
+                }
+            }
+        });
+        let search_bar = search_bar.expect("search bar");
+        let search_entry = search_entry.expect("search entry");
+        let search_btn = search_btn.expect("search btn");
+        let running_group = running_group.expect("Running now group");
+        let others_group = others_group.expect("Your blocks group");
+
+        // Search filters both Running now and Your blocks live.
+        WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
+        assert!(search_bar.is_search_mode());
+        search_entry.set_text("video");
+        assert!(running_group.get_visible());
+        assert!(others_group.get_visible());
+        assert!(find_row_by_key(&focus_page, "r1").is_some());
+        assert!(find_row_by_key(&focus_page, "r2").is_none());
+        assert!(find_row_by_key(&focus_page, "i1").is_some());
+
+        // Live countdown subtitles continue updating for visible running blocks.
+        let before_sub = {
+            let row = find_row_by_key(&focus_page, "r1").expect("r1 row");
+            let mut sub = String::new();
+            walk_widgets(row.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.has_css_class("subtitle")
+                {
+                    sub = lbl.label().to_string();
+                }
+            });
+            sub
+        };
+        let mut updated_video = running_video.clone();
+        updated_video.window_end = Some(deepwork_core::now() + 7200.0);
+        store.set_status(
+            Ok(make_status(
+                1,
+                vec![
+                    updated_video.clone(),
+                    running_news.clone(),
+                    idle_video.clone(),
+                ],
+            )),
+            false,
+        );
+        let after_sub = {
+            let row = find_row_by_key(&focus_page, "r1").expect("r1 row");
+            let mut sub = String::new();
+            walk_widgets(row.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.has_css_class("subtitle")
+                {
+                    sub = lbl.label().to_string();
+                }
+            });
+            sub
+        };
+        assert_ne!(before_sub, after_sub);
+
+        // Unmatched query hides both groups and shows a single "No blocks match" empty state.
+        search_entry.set_text("unmatched-xyz");
+        assert!(!running_group.get_visible());
+        assert!(!others_group.get_visible());
+        let mut has_no_blocks_match = false;
+        walk_widgets(&focus_page, &mut |w| {
+            if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                && lbl.label().contains("No blocks match “unmatched-xyz”")
+            {
+                has_no_blocks_match = true;
+            }
+        });
+        assert!(has_no_blocks_match);
+        let clear_btn =
+            find_button_with_label(&focus_page, "Clear search").expect("Clear search button");
+        assert!(clear_btn.get_visible());
+        clear_btn.emit_clicked();
+        assert!(!search_bar.is_search_mode());
+        assert!(running_group.get_visible());
+        assert!(others_group.get_visible());
+
+        // When ALL blocks are running, search_btn stays visible and Ctrl+F opens search.
+        store.set_status(Ok(make_status(2, vec![updated_video, running_news])), false);
+        assert!(search_btn.get_visible());
+        assert!(!others_group.get_visible());
+        WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
+        assert!(search_bar.is_search_mode());
+        search_entry.set_text("news");
+        assert!(find_row_by_key(&focus_page, "r1").is_none());
+        assert!(find_row_by_key(&focus_page, "r2").is_some());
+    });
+}
+
+#[test]
+fn start_session_select_all_scopes_to_visible_rows_and_reports_hidden_selections() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+
+        let mut work = make_block("b1", "Work", false, false);
+        work.config.websites = vec!["slack.com".into()];
+        let mut study = make_block("b2", "Study", false, false);
+        study.config.websites = vec!["slack.com".into()];
+        let mut social = make_block("b3", "Social", false, false);
+        social.config.websites = vec!["reddit.com".into()];
+        let blocks = vec![work, study, social];
+
+        store.set_status(Ok(make_status(1, blocks.clone())), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        crate::dialogs::start_session(&ctx, &blocks);
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("Start session dialog should be visible");
+        let dialog_widget = dialog.upcast_ref::<gtk::Widget>();
+
+        let mut filter_entry: Option<gtk::SearchEntry> = None;
+        let mut selection_label: Option<gtk::Label> = None;
+        let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+        walk_widgets(dialog_widget, &mut |w| {
+            if filter_entry.is_none()
+                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                filter_entry = Some(entry.clone());
+            }
+            if selection_label.is_none()
+                && let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                && lbl.label().contains("of 3 selected")
+            {
+                selection_label = Some(lbl.clone());
+            }
+            if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
+                && let Some(key) = row_key(row)
+            {
+                walk_widgets(row.upcast_ref(), &mut |rw| {
+                    if let Some(cb) = rw.downcast_ref::<gtk::CheckButton>() {
+                        checks.push((key.clone(), cb.clone()));
+                    }
+                });
+            }
+        });
+        let filter_entry = filter_entry.expect("filter entry");
+        let selection_label = selection_label.expect("selection label");
+        let select_all_btn =
+            find_button_with_label(dialog_widget, "Select all").expect("Select all button");
+        let clear_btn = find_button_with_label(dialog_widget, "Clear").expect("Clear button");
+
+        let is_checked = |id: &str| {
+            checks
+                .iter()
+                .find(|(k, _)| k == id)
+                .map(|(_, c)| c.is_active())
+                .unwrap()
+        };
+
+        assert_eq!(selection_label.label().as_str(), "0 of 3 selected");
+        assert!(select_all_btn.is_sensitive());
+        assert!(!clear_btn.is_sensitive());
+
+        // Filter to "slack" (matches Work and Study) and click Select all.
+        filter_entry.set_text("slack");
+        select_all_btn.emit_clicked();
+        assert!(is_checked("b1"));
+        assert!(is_checked("b2"));
+        assert!(!is_checked("b3"));
+        assert_eq!(selection_label.label().as_str(), "2 of 3 selected");
+        assert!(!select_all_btn.is_sensitive());
+        assert!(clear_btn.is_sensitive());
+
+        // Clearing the filter immediately re-enables Select all without toggling any checkbox.
+        filter_entry.set_text("");
+        assert!(select_all_btn.is_sensitive());
+        assert_eq!(selection_label.label().as_str(), "2 of 3 selected");
+
+        // Filtering out checked blocks shows hidden selected count; Clear still unchecks all.
+        filter_entry.set_text("reddit");
+        assert_eq!(
+            selection_label.label().as_str(),
+            "2 of 3 selected (2 hidden)"
+        );
+        assert!(select_all_btn.is_sensitive());
+        assert!(clear_btn.is_sensitive());
+
+        clear_btn.emit_clicked();
+        assert!(!is_checked("b1"));
+        assert!(!is_checked("b2"));
+        assert!(!is_checked("b3"));
+        assert_eq!(selection_label.label().as_str(), "0 of 3 selected");
+        assert!(select_all_btn.is_sensitive());
+        assert!(!clear_btn.is_sensitive());
+
+        dialog.close();
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+    });
+}
+
+#[test]
 fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
     run_on_gtk_thread(|| {
         let app = test_app();
@@ -3222,5 +3534,83 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             assert_eq!(alert.heading().as_deref(), Some(expected_heading));
             alert.force_close();
         }
+    });
+}
+
+#[test]
+fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removing_last_rule() {
+    run_on_gtk_thread(|| {
+        let is_group_visible = |g: &adw::PreferencesGroup| g.property::<bool>("visible");
+        let mut wayland_caps = Capabilities::all("Linux");
+        wayland_caps.window_titles = false;
+
+        // 1. Unsupported platform (Wayland) with no window title rules hides the group.
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let mut status = make_status(1, vec![]);
+        status.capabilities = wayland_caps;
+        store.set_status(Ok(status), false);
+
+        ctx.go("focus");
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let group = find_preferences_group_by_title_prefix(root, "Window titles")
+            .expect("window_titles_group exists");
+        assert!(!is_group_visible(&group));
+        ctx.blocks_nav.pop();
+
+        // 2. Unsupported platform with migrated rules shows the group, disables adding,
+        //    and hides the group once the last unlocked rule is removed.
+        let mut migrated = make_block("blk-migrated", "Focus", false, false);
+        migrated.config.window_titles = vec!["YouTube".into()];
+        let mut status = make_status(2, vec![migrated.clone()]);
+        status.capabilities = macos_caps();
+        store.set_status(Ok(status), false);
+
+        crate::editor::open(&ctx, Some(&migrated));
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let group = find_preferences_group_by_title_prefix(root, "Window titles")
+            .expect("window_titles_group exists");
+        assert!(is_group_visible(&group));
+        assert!(
+            group
+                .description()
+                .is_some_and(|d| d.contains("macOS") && d.contains("Existing rules are kept"))
+        );
+        let add_entry = find_entry_row_by_title(
+            root,
+            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
+        )
+        .expect("add_window_title entry exists");
+        assert!(!add_entry.is_sensitive());
+
+        let row = find_row_by_key(root, "YouTube").expect("migrated rule row exists");
+        find_remove_button_in_row(&row)
+            .expect("remove button exists")
+            .emit_clicked();
+        assert!(!is_group_visible(&group));
+        ctx.blocks_nav.pop();
+
+        // 3. Supported platform shows the group even when empty and explains substring/wildcard matching.
+        let status = make_status(3, vec![]);
+        store.set_status(Ok(status), false);
+
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let group = find_preferences_group_by_title_prefix(root, "Window titles")
+            .expect("window_titles_group exists");
+        assert!(is_group_visible(&group));
+        assert!(group.description().is_some_and(|d| {
+            d.contains("Plain text matches anywhere in a title") && d.contains('*')
+        }));
+        let add_entry = find_entry_row_by_title(
+            root,
+            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
+        )
+        .expect("add_window_title entry exists");
+        assert!(add_entry.is_sensitive());
+        ctx.blocks_nav.pop();
     });
 }

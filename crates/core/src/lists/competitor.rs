@@ -342,11 +342,15 @@ fn collect_cold_turkey_blocks(blocks_val: &Value, acc: &mut ImportAccumulator) -
     matched_any
 }
 
-fn try_parse_cold_turkey(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
-    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let value: Value = serde_json::from_slice(trimmed).ok()?;
-    let obj = value.as_object()?;
+pub(crate) const UNRECOGNIZED_IMPORT_FORMAT_MSG: &str = "Unrecognized file format: expected a DeepWork backup (.json), Cold Turkey blocklist (.ctb), or LeechBlock export (LeechBlockOptions.txt)";
 
+/// Extract a Cold Turkey Blocker export from an already-parsed JSON object.
+///
+/// Returns `None` if the object is a native DeepWork backup (contains
+/// `"format_version"`) or does not match Cold Turkey's block schema.
+pub(crate) fn try_parse_cold_turkey_object(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Result<CompetitorImport, String>> {
     // Never misidentify a native DeepWork ExportBundle (even a malformed one) as Cold Turkey.
     if obj.contains_key("format_version") {
         return None;
@@ -360,6 +364,13 @@ fn try_parse_cold_turkey(bytes: &[u8]) -> Option<Result<CompetitorImport, String
     }
 
     Some(acc.into_import(CompetitorFormat::ColdTurkey, "Cold Turkey"))
+}
+
+fn try_parse_cold_turkey(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let value: Value = serde_json::from_slice(trimmed).ok()?;
+    let obj = value.as_object()?;
+    try_parse_cold_turkey_object(obj)
 }
 
 #[derive(Default)]
@@ -474,7 +485,7 @@ fn build_leechblock_block(
     (Some(block), domain_count, exception_count, set_skipped)
 }
 
-fn try_parse_leechblock(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
+pub(crate) fn try_parse_leechblock(bytes: &[u8]) -> Option<Result<CompetitorImport, String>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let sets = parse_leechblock_sets(text)?;
@@ -500,9 +511,7 @@ pub fn parse_competitor_import(bytes: &[u8]) -> Result<CompetitorImport, String>
     if let Some(res) = try_parse_leechblock(bytes) {
         return res;
     }
-    Err(
-        "Unrecognized file format: expected a DeepWork backup (.json), Cold Turkey blocklist (.ctb), or LeechBlock export (LeechBlockOptions.txt)".to_string(),
-    )
+    Err(UNRECOGNIZED_IMPORT_FORMAT_MSG.to_string())
 }
 
 fn flatten_competitor_import(comp: CompetitorImport) -> ParsedDomainList {

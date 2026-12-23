@@ -3616,6 +3616,368 @@ fn one_off_session_lock_protection_warnings_and_clock_jump() {
 }
 
 #[test]
+fn one_off_session_commitment_horizon_enforces_locks_without_weekly_schedule() {
+    let now = 1_800_000_000.0;
+    let start_ts = now + 600.0;
+    let end_ts = start_ts + 3600.0;
+    let outside = start_ts - 301.0;
+    let boundary = start_ts - 300.0;
+    let inside = start_ts - 60.0;
+    let active = start_ts + 10.0;
+    let (pw, _) = test_password();
+
+    let locked_kinds = [
+        LockKind::Strict,
+        LockKind::Hardcore,
+        LockKind::Password,
+        LockKind::Cooldown,
+        LockKind::Restart,
+        LockKind::Random,
+    ];
+
+    for lock in locked_kinds {
+        let password = (lock == LockKind::Password).then_some(pw.as_str());
+        let (mut d, id) = daemon_with(
+            BlockConfig {
+                name: format!("OneOff-{lock:?}"),
+                websites: vec!["reddit.com".into()],
+                schedule_enabled: false,
+                lock,
+                cooldown_minutes: 5,
+                random_length: 24,
+                protect_until: 0.0,
+                ..Default::default()
+            },
+            password,
+        );
+        assert!(
+            d.handle(
+                Request::ScheduleSession {
+                    id: id.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+        );
+
+        // Outside the 5-minute commitment horizon: not committed, cancelling succeeds.
+        let st_out = d.status(outside);
+        assert!(!st_out.blocks[0].commitment_locked);
+        assert!(!st_out.blocks[0].settings_locked);
+        assert!(!st_out.blocks[0].locked);
+        let cancel_out = d.handle(
+            Request::CancelScheduledSession {
+                id: id.clone(),
+                start_ts,
+            },
+            outside,
+        );
+        assert!(cancel_out.ok, "{lock:?}: {:?}", cancel_out.error);
+        assert!(d.p.blocks[0].config.one_off_sessions.is_empty());
+
+        // Re-schedule and verify commitment lock inside the horizon.
+        assert!(
+            d.handle(
+                Request::ScheduleSession {
+                    id: id.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                outside,
+            )
+            .ok
+        );
+
+        let st_in = d.status(boundary);
+        assert!(st_in.blocks[0].commitment_locked, "{lock:?}");
+        assert!(st_in.blocks[0].settings_locked, "{lock:?}");
+        assert!(st_in.blocks[0].locked, "{lock:?}");
+        assert!(!st_in.blocks[0].active, "{lock:?}");
+        assert!(!st_in.blocks[0].enforcing, "{lock:?}");
+
+        assert_eq!(
+            d.handle(
+                Request::CancelScheduledSession {
+                    id: id.clone(),
+                    start_ts,
+                },
+                inside,
+            )
+            .error_code,
+            Some(ErrorCode::Locked),
+            "{lock:?} must reject CancelScheduledSession inside commitment horizon"
+        );
+        assert_eq!(
+            d.handle(Request::DeleteBlock { id: id.clone() }, inside)
+                .error_code,
+            Some(ErrorCode::Locked),
+            "{lock:?} must reject DeleteBlock inside commitment horizon"
+        );
+        let mut weaker = (*d.p.blocks[0].config).clone();
+        weaker.one_off_sessions.clear();
+        assert_eq!(
+            d.handle(
+                Request::UpdateBlock {
+                    id: id.clone(),
+                    config: weaker,
+                    password: None,
+                },
+                inside,
+            )
+            .error_code,
+            Some(ErrorCode::Locked),
+            "{lock:?} must reject weakening UpdateBlock inside commitment horizon"
+        );
+
+        // Once the one-off session starts, commitment_locked clears while active lock takes over.
+        let st_active = d.status(active);
+        assert!(!st_active.blocks[0].commitment_locked, "{lock:?}");
+        assert!(st_active.blocks[0].active, "{lock:?}");
+        assert!(st_active.blocks[0].settings_locked, "{lock:?}");
+        assert_eq!(
+            d.handle(
+                Request::CancelScheduledSession {
+                    id: id.clone(),
+                    start_ts,
+                },
+                active,
+            )
+            .error_code,
+            Some(ErrorCode::Locked),
+            "{lock:?} must reject CancelScheduledSession once active"
+        );
+    }
+}
+
+#[test]
+fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
+    let now = 1_800_000_000.0;
+    let start_ts = now + 900.0;
+    let end_ts = start_ts + 3600.0;
+    let inside = start_ts - 180.0;
+
+    // 1. LockKind::None is never commitment-locked and can cancel inside the horizon.
+    let (mut d_none, id_none) = daemon_with(
+        BlockConfig {
+            name: "NoLockOneOff".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d_none
+            .handle(
+                Request::ScheduleSession {
+                    id: id_none.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+    );
+    assert!(!d_none.status(inside).blocks[0].commitment_locked);
+    let r_none = d_none.handle(
+        Request::CancelScheduledSession {
+            id: id_none,
+            start_ts,
+        },
+        inside,
+    );
+    assert!(r_none.ok, "{:?}", r_none.error);
+
+    // 2. Random lock: refused inside horizon, succeeds after UnlockScope::Settings challenge.
+    let (mut d_rand, id_rand) = daemon_with(
+        BlockConfig {
+            name: "RandOneOff".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::Random,
+            random_length: 24,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d_rand
+            .handle(
+                Request::ScheduleSession {
+                    id: id_rand.clone(),
+                    start_ts,
+                    end_ts,
+                },
+                now,
+            )
+            .ok
+    );
+    assert_eq!(
+        d_rand
+            .handle(
+                Request::CancelScheduledSession {
+                    id: id_rand.clone(),
+                    start_ts,
+                },
+                inside,
+            )
+            .error_code,
+        Some(ErrorCode::Locked)
+    );
+    let ch = d_rand.handle(
+        Request::UnlockChallenge {
+            id: id_rand.clone(),
+            scope: UnlockScope::Settings,
+        },
+        inside,
+    );
+    assert!(ch.ok, "{:?}", ch.error);
+    let text = ch.data.as_str().unwrap().to_string();
+    let typed_at = inside + min_typing_seconds(text.chars().count()) + 1.0;
+    assert!(
+        d_rand
+            .handle(
+                Request::Unlock {
+                    id: id_rand.clone(),
+                    response: text,
+                    scope: UnlockScope::Settings,
+                },
+                typed_at,
+            )
+            .ok
+    );
+    assert!(!d_rand.status(typed_at).blocks[0].commitment_locked);
+    let r_rand = d_rand.handle(
+        Request::CancelScheduledSession {
+            id: id_rand,
+            start_ts,
+        },
+        typed_at,
+    );
+    assert!(r_rand.ok, "{:?}", r_rand.error);
+
+    // 3. Password lock: refused inside horizon, succeeds after UnlockScope::Settings unlock.
+    let (pw, _) = test_password();
+    let (mut d_pw, id_pw) = daemon_with(
+        BlockConfig {
+            name: "PwOneOff".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::Password,
+            ..Default::default()
+        },
+        Some(&pw),
+    );
+    assert!(
+        d_pw.handle(
+            Request::ScheduleSession {
+                id: id_pw.clone(),
+                start_ts,
+                end_ts,
+            },
+            now,
+        )
+        .ok
+    );
+    assert_eq!(
+        d_pw.handle(
+            Request::CancelScheduledSession {
+                id: id_pw.clone(),
+                start_ts,
+            },
+            inside,
+        )
+        .error_code,
+        Some(ErrorCode::Locked)
+    );
+    let step = d_pw.begin_unlock(&id_pw, &pw, UnlockScope::Settings, inside);
+    let hash = match step {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+    assert!(
+        d_pw.finish_password_unlock(&id_pw, &hash, true, UnlockScope::Settings, inside)
+            .ok
+    );
+    let r_pw = d_pw.handle(
+        Request::CancelScheduledSession {
+            id: id_pw,
+            start_ts,
+        },
+        inside,
+    );
+    assert!(r_pw.ok, "{:?}", r_pw.error);
+
+    // 4. Cooldown lock: refused inside horizon, succeeds after cooldown countdown and confirm.
+    let (mut d_cd, id_cd) = daemon_with(
+        BlockConfig {
+            name: "CdOneOff".into(),
+            websites: vec!["reddit.com".into()],
+            schedule_enabled: false,
+            lock: LockKind::Cooldown,
+            cooldown_minutes: 5,
+            ..Default::default()
+        },
+        None,
+    );
+    d_cd.p.settings.warning_minutes = vec![15, 5];
+    assert!(
+        d_cd.handle(
+            Request::ScheduleSession {
+                id: id_cd.clone(),
+                start_ts,
+                end_ts,
+            },
+            now,
+        )
+        .ok
+    );
+    let cd_start = start_ts - 600.0;
+    assert_eq!(
+        d_cd.handle(
+            Request::CancelScheduledSession {
+                id: id_cd.clone(),
+                start_ts,
+            },
+            cd_start,
+        )
+        .error_code,
+        Some(ErrorCode::Locked)
+    );
+    let req = d_cd.handle(
+        Request::RequestCooldownUnlock { id: id_cd.clone() },
+        cd_start,
+    );
+    assert!(req.ok, "{:?}", req.error);
+    let unlock_at = req.data.as_f64().unwrap();
+    d_cd.tick(cd_start + 60.0, 60.0, 60.0);
+    assert_eq!(d_cd.p.blocks[0].rt.cooldown_unlock_at, unlock_at);
+    let confirm_at = unlock_at + 1.0;
+    assert!(
+        d_cd.handle(
+            Request::Unlock {
+                id: id_cd.clone(),
+                response: String::new(),
+                scope: UnlockScope::Settings,
+            },
+            confirm_at,
+        )
+        .ok
+    );
+    let r_cd = d_cd.handle(
+        Request::CancelScheduledSession {
+            id: id_cd,
+            start_ts,
+        },
+        confirm_at,
+    );
+    assert!(r_cd.ok, "{:?}", r_cd.error);
+}
+
+#[test]
 fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_locks() {
     // 1. Live password update keeps the new hash and clears self.p.guesses.
     let (password, wrong) = test_password();
@@ -3876,4 +4238,64 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
         0.0
     );
     assert!(dl.runtime_dirty);
+}
+
+#[test]
+fn commitment_error_messages_match_lock_kind() {
+    use crate::state::blocks::{commitment_locked_error, commitment_weakening_error};
+
+    let now = T;
+    let start = T + 120.0;
+    let at = format_time(start);
+    let when = if at.is_empty() {
+        "in 2 minutes".to_string()
+    } else {
+        format!("at {at} (in 2 minutes)")
+    };
+
+    let cases = [
+        (
+            LockKind::Strict,
+            format!("“Focus” starts {when} and is committed, so it can't be paused."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. Wait until the scheduled window ends."
+            ),
+        ),
+        (
+            LockKind::Hardcore,
+            format!("“Focus” starts {when} and is committed, so it can't be paused."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. Wait until the scheduled window ends."
+            ),
+        ),
+        (
+            LockKind::Restart,
+            format!("“Focus” starts {when} and is committed until you restart your computer."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. It unlocks after you restart your computer."
+            ),
+        ),
+        (
+            LockKind::Random,
+            format!("“Focus” starts {when} and is committed. Unlock its settings first."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. Unlock its settings first."
+            ),
+        ),
+    ];
+
+    for (lock, expected_locked, expected_weakening) in cases {
+        let cfg = BlockConfig {
+            name: "Focus".into(),
+            lock,
+            ..Default::default()
+        };
+        let locked_err = commitment_locked_error(&cfg, "paused", start, now);
+        assert_eq!(locked_err.code, ErrorCode::Locked);
+        assert_eq!(locked_err.message, expected_locked);
+
+        let weakening_err = commitment_weakening_error(&cfg, &["disable the schedule"], start, now);
+        assert_eq!(weakening_err.code, ErrorCode::Locked);
+        assert_eq!(weakening_err.message, expected_weakening);
+    }
 }

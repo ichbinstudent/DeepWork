@@ -1,6 +1,6 @@
 use deepwork_core::model::{
-    ExitCooldownAction, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS, minute_of_week_in,
-    schedule_window_in,
+    Block, ExitCooldownAction, MAX_SCHEDULE_PAUSE_DAYS, MAX_SCHEDULE_PAUSE_SECONDS, TimeZone,
+    minute_of_week_in, schedule_window_in,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -9,6 +9,56 @@ use super::warnings::WarningKind;
 use super::{Daemon, R, RequestError};
 
 impl Daemon {
+    fn check_schedule_mutable(
+        &self,
+        id: &str,
+        commitment_action: &str,
+        now: f64,
+    ) -> R<(&Block, TimeZone, f64)> {
+        self.check_not_frozen(now)?;
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        if !b.config.schedule_enabled || b.config.schedule.is_empty() {
+            return Err(RequestError::new(
+                ErrorCode::InvalidInput,
+                format!("“{}” does not have an active schedule", b.config.name),
+            ));
+        }
+        let in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        if b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+            || b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+        {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                format!("“{}” is locked. Unlock it first.", b.config.name),
+            ));
+        }
+        if let Some(start) = self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
+        {
+            return Err(commitment_locked_error(
+                &b.config,
+                commitment_action,
+                start,
+                now,
+            ));
+        }
+        Ok((b, zone, mow))
+    }
+
+    fn mark_schedule_override_changed(&mut self, id: &str) {
+        self.sent_warnings
+            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
+        self.runtime_dirty = true;
+        self.plan_dirty = true;
+    }
+
     pub(super) fn pause_schedule(&mut self, id: &str, until: f64, now: f64) -> R<()> {
         if !until.is_finite() || until <= now {
             return Err(RequestError::new(
@@ -22,39 +72,7 @@ impl Daemon {
                 format!("Schedules can be paused for at most {MAX_SCHEDULE_PAUSE_DAYS} days"),
             ));
         }
-        self.check_not_frozen(now)?;
-        let boot = self.boot_id.clone();
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        {
-            let b = self
-                .p
-                .blocks
-                .iter()
-                .find(|b| b.id == id)
-                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
-            if !b.config.schedule_enabled || b.config.schedule.is_empty() {
-                return Err(RequestError::new(
-                    ErrorCode::InvalidInput,
-                    format!("“{}” does not have an active schedule", b.config.name),
-                ));
-            }
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-            if b.settings_locked_for_window(now, &boot, in_window, in_undo_grace)
-                || b.session_locked_for_window(now, &boot, in_window, in_undo_grace)
-            {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!("“{}” is locked. Unlock it first.", b.config.name),
-                ));
-            }
-            if let Some(start) =
-                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
-            {
-                return Err(commitment_locked_error(&b.config, "paused", start, now));
-            }
-        }
+        self.check_schedule_mutable(id, "paused", now)?;
         self.require_exit_cooldown(
             id,
             ExitCooldownAction::SchedulePause,
@@ -63,46 +81,13 @@ impl Daemon {
         )?;
         let b = self.block_mut(id)?;
         b.rt.schedule_paused_until = until;
-        self.sent_warnings
-            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
-        self.runtime_dirty = true;
-        self.plan_dirty = true;
+        self.mark_schedule_override_changed(id);
         Ok(())
     }
 
     pub(super) fn skip_next_schedule(&mut self, id: &str, now: f64) -> R<()> {
-        self.check_not_frozen(now)?;
-        let boot = self.boot_id.clone();
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
         let target_end = {
-            let b = self
-                .p
-                .blocks
-                .iter()
-                .find(|b| b.id == id)
-                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
-            if !b.config.schedule_enabled || b.config.schedule.is_empty() {
-                return Err(RequestError::new(
-                    ErrorCode::InvalidInput,
-                    format!("“{}” does not have an active schedule", b.config.name),
-                ));
-            }
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-            if b.settings_locked_for_window(now, &boot, in_window, in_undo_grace)
-                || b.session_locked_for_window(now, &boot, in_window, in_undo_grace)
-            {
-                return Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!("“{}” is locked. Unlock it first.", b.config.name),
-                ));
-            }
-            if let Some(start) =
-                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
-            {
-                return Err(commitment_locked_error(&b.config, "skipped", start, now));
-            }
+            let (b, zone, mow) = self.check_schedule_mutable(id, "skipped", now)?;
             let compiled = self.compiled_schedules.get(id);
             let current_sched = match compiled {
                 Some(c) => b.sched_window_at(now, c, mow),
@@ -158,10 +143,7 @@ impl Daemon {
         )?;
         let b = self.block_mut(id)?;
         b.rt.schedule_paused_until = b.rt.schedule_paused_until.max(target_end);
-        self.sent_warnings
-            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
-        self.runtime_dirty = true;
-        self.plan_dirty = true;
+        self.mark_schedule_override_changed(id);
         Ok(())
     }
 
@@ -169,10 +151,7 @@ impl Daemon {
         let b = self.block_mut(id)?;
         b.rt.schedule_paused_until = 0.0;
         b.rt.skip_until = 0.0;
-        self.sent_warnings
-            .retain(|k| !(k.block_id == id && k.kind == WarningKind::Schedule));
-        self.runtime_dirty = true;
-        self.plan_dirty = true;
+        self.mark_schedule_override_changed(id);
         Ok(())
     }
 }
