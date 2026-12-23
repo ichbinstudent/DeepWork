@@ -851,3 +851,235 @@ fn locked_usage_limit_fails_closed_when_input_unavailable_and_tracks_kernel_idle
     assert!(!st3.usage_metering);
     assert!((st3.usage_left - 590.0).abs() < 0.01);
 }
+
+#[test]
+fn rule_aware_usage_limit_validation_across_platforms() {
+    let linux_caps = Capabilities::all("Linux");
+    let mut win_caps = Capabilities::all("Windows");
+    win_caps.https_filter = false;
+    win_caps.usage_limit_websites = false;
+    let mut mac_caps = Capabilities::all("macOS");
+    mac_caps.apps = false;
+    mac_caps.https_filter = false;
+    mac_caps.usage_limit_apps = false;
+    mac_caps.usage_limit_websites = false;
+
+    let mut d_linux = Daemon::new(Persisted::default(), "boot-1".into(), linux_caps);
+    let mut d_win = Daemon::new(Persisted::default(), "boot-1".into(), win_caps);
+    let mut d_mac = Daemon::new(Persisted::default(), "boot-1".into(), mac_caps);
+
+    let cases_rejected_everywhere = [
+        (
+            "Empty",
+            BlockConfig {
+                name: "Empty".into(),
+                usage_limit_enabled: true,
+                usage_limit_minutes: 15,
+                ..Default::default()
+            },
+        ),
+        (
+            "PathOnly",
+            BlockConfig {
+                name: "PathOnly".into(),
+                websites: vec!["youtube.com/shorts".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 15,
+                ..Default::default()
+            },
+        ),
+        (
+            "WildcardOnly",
+            BlockConfig {
+                name: "WildcardOnly".into(),
+                websites: vec!["reddit.com/r/*/top".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 15,
+                ..Default::default()
+            },
+        ),
+        (
+            "WindowTitleOnly",
+            BlockConfig {
+                name: "WindowTitleOnly".into(),
+                window_titles: vec!["*sports*".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 15,
+                ..Default::default()
+            },
+        ),
+        (
+            "PathAndWindowTitle",
+            BlockConfig {
+                name: "PathAndWindowTitle".into(),
+                websites: vec!["youtube.com/shorts".into()],
+                window_titles: vec!["*sports*".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 15,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, cfg) in &cases_rejected_everywhere {
+        for (os_label, daemon) in [
+            ("Linux", &mut d_linux),
+            ("Windows", &mut d_win),
+            ("macOS", &mut d_mac),
+        ] {
+            let r = daemon.handle(
+                Request::CreateBlock {
+                    config: cfg.clone(),
+                    password: None,
+                },
+                T,
+            );
+            assert!(
+                !r.ok && r.error_code == Some(ErrorCode::Unsupported),
+                "{label} on {os_label} should fail with Unsupported, got ok={} code={:?} err={:?}",
+                r.ok,
+                r.error_code,
+                r.error
+            );
+        }
+    }
+
+    // Enabling usage limit on an existing path-only block via UpdateBlock also fails.
+    let create_path = d_linux.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "ExistingPath".into(),
+                websites: vec!["youtube.com/shorts".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(create_path.ok, "{:?}", create_path.error);
+    let path_id = create_path.data.as_str().unwrap().to_string();
+    let enable_r = d_linux.handle(
+        Request::UpdateBlock {
+            id: path_id,
+            config: BlockConfig {
+                name: "ExistingPath".into(),
+                websites: vec!["youtube.com/shorts".into()],
+                usage_limit_enabled: true,
+                usage_limit_minutes: 20,
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(!enable_r.ok);
+    assert_eq!(enable_r.error_code, Some(ErrorCode::Unsupported));
+
+    // Mixed bare domain + URL path: succeeds on Linux, rejected on Windows and macOS.
+    let mixed_web = BlockConfig {
+        name: "MixedWeb".into(),
+        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 20,
+        ..Default::default()
+    };
+    let r_linux = d_linux.handle(
+        Request::CreateBlock {
+            config: mixed_web.clone(),
+            password: None,
+        },
+        T,
+    );
+    assert!(r_linux.ok, "{:?}", r_linux.error);
+    for (os_label, daemon) in [("Windows", &mut d_win), ("macOS", &mut d_mac)] {
+        let r = daemon.handle(
+            Request::CreateBlock {
+                config: mixed_web.clone(),
+                password: None,
+            },
+            T,
+        );
+        assert!(
+            !r.ok && r.error_code == Some(ErrorCode::Unsupported),
+            "MixedWeb on {os_label} should be rejected"
+        );
+    }
+
+    // Mixed app + website + window title: succeeds on Linux and Windows, rejected on macOS.
+    let mixed_app_web = BlockConfig {
+        name: "MixedAppWeb".into(),
+        apps: vec!["discord".into()],
+        websites: vec!["youtube.com/shorts".into(), "reddit.com".into()],
+        window_titles: vec!["*sports*".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 20,
+        ..Default::default()
+    };
+    assert!(
+        d_linux
+            .handle(
+                Request::CreateBlock {
+                    config: mixed_app_web.clone(),
+                    password: None,
+                },
+                T,
+            )
+            .ok
+    );
+    assert!(
+        d_win
+            .handle(
+                Request::CreateBlock {
+                    config: mixed_app_web.clone(),
+                    password: None,
+                },
+                T,
+            )
+            .ok
+    );
+    let r_mac = d_mac.handle(
+        Request::CreateBlock {
+            config: mixed_app_web,
+            password: None,
+        },
+        T,
+    );
+    assert!(!r_mac.ok);
+    assert_eq!(r_mac.error_code, Some(ErrorCode::Unsupported));
+}
+
+#[test]
+fn persisted_block_with_existing_usage_limit_remains_editable_without_meterable_rules() {
+    let legacy = Block::new(BlockConfig {
+        name: "LegacyPathLimit".into(),
+        websites: vec!["youtube.com/shorts".into()],
+        usage_limit_enabled: true,
+        usage_limit_minutes: 30,
+        ..Default::default()
+    });
+    let id = legacy.id.clone();
+    let persisted = Persisted {
+        blocks: vec![legacy],
+        ..Default::default()
+    };
+    let mut d = Daemon::new(persisted, "boot-1".into(), Capabilities::all("Linux"));
+
+    let mut edited = (*d.p.blocks[0].config).clone();
+    edited.name = "LegacyPathLimit Renamed".into();
+    let r = d.handle(
+        Request::UpdateBlock {
+            id,
+            config: edited,
+            password: None,
+        },
+        T,
+    );
+    assert!(
+        r.ok,
+        "existing persisted usage limit should stay editable: {:?}",
+        r.error
+    );
+    assert_eq!(d.p.blocks[0].config.name, "LegacyPathLimit Renamed");
+    assert!(d.p.blocks[0].config.usage_limit_enabled);
+    assert_eq!(d.p.blocks[0].config.usage_limit_minutes, 30);
+}
