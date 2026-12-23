@@ -1089,3 +1089,336 @@ fn derive_readiness_card_state_gates_https_filter_hint_by_capability_and_setting
     assert!(!derive_readiness_card_state(false, &https_on, &linux_caps).show_https_filter_hint);
     assert!(!derive_readiness_card_state(false, &https_off, &windows_caps).show_https_filter_hint);
 }
+
+fn scheduled_block(id: &str, name: &str, active: bool) -> BlockStatus {
+    BlockStatus {
+        id: id.into(),
+        config: BlockConfig {
+            name: name.into(),
+            schedule_enabled: true,
+            schedule: vec![[9 * 60, 17 * 60]],
+            ..Default::default()
+        },
+        active,
+        enforcing: active,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn derive_schedule_controls_hides_unscheduled_blocks() {
+    use super::state::derive_schedule_controls;
+
+    let now = 1_800_000_000.0;
+
+    // Schedule disabled with slots -> None (both idle and active).
+    let mut disabled = scheduled_block("work", "Work", false);
+    disabled.config.schedule_enabled = false;
+    assert_eq!(derive_schedule_controls(&disabled, now), None);
+    disabled.active = true;
+    assert_eq!(derive_schedule_controls(&disabled, now), None);
+
+    // Schedule enabled with no slots -> None (both idle and active).
+    let mut empty = scheduled_block("work", "Work", false);
+    empty.config.schedule.clear();
+    assert_eq!(derive_schedule_controls(&empty, now), None);
+    empty.active = true;
+    assert_eq!(derive_schedule_controls(&empty, now), None);
+}
+
+#[test]
+fn derive_schedule_controls_exposes_skip_and_pause_when_unpaused() {
+    use deepwork_core::model::LockKind;
+
+    use super::state::{ScheduleMenuAction, derive_schedule_controls};
+
+    let now = 1_800_000_000.0;
+    for active in [false, true] {
+        let b = scheduled_block("work", "Deep Work", active);
+        let state = derive_schedule_controls(&b, now).expect("scheduled block should show menu");
+        assert_eq!(state.paused_pill, None);
+        assert_eq!(state.button_label, "Schedule");
+        assert_eq!(state.accessible_label, "Schedule for Deep Work");
+        assert_eq!(state.tooltip, "Schedule actions");
+        assert_eq!(state.items[0].action, ScheduleMenuAction::SkipNext);
+        assert_eq!(state.items[0].label, "Skip next");
+        assert_eq!(state.items[1].action, ScheduleMenuAction::PauseSchedule);
+        assert_eq!(state.items[1].label, "Pause schedule");
+    }
+
+    // Commitment-locked non-strict block explains unlock requirement.
+    let mut committed = scheduled_block("work", "Deep Work", false);
+    committed.commitment_locked = true;
+    committed.config.lock = LockKind::Random;
+    let state = derive_schedule_controls(&committed, now).expect("committed block");
+    assert_eq!(
+        state.tooltip,
+        "Committed — unlock required to pause or skip"
+    );
+
+    // Commitment-locked strict block explains it cannot be paused or skipped.
+    committed.config.lock = LockKind::Strict;
+    let strict_state = derive_schedule_controls(&committed, now).expect("strict committed block");
+    assert_eq!(
+        strict_state.tooltip,
+        "Committed — starts soon and can't be paused or skipped"
+    );
+}
+
+#[test]
+fn derive_schedule_controls_exposes_paused_pill_change_and_resume_when_paused() {
+    use super::state::{ScheduleMenuAction, derive_schedule_controls};
+
+    let now = 1_800_000_000.0;
+    for active in [false, true] {
+        let mut b = scheduled_block("work", "Deep Work", active);
+        b.schedule_paused_until = now + 7200.0;
+        let state = derive_schedule_controls(&b, now).expect("paused scheduled block");
+        let pill = state.paused_pill.expect("paused status pill");
+        assert!(pill.starts_with("Paused until "));
+        assert_eq!(state.button_label, "Schedule");
+        assert_eq!(state.accessible_label, "Schedule for Deep Work");
+        assert_eq!(state.items[0].action, ScheduleMenuAction::ChangePause);
+        assert_eq!(state.items[0].label, "Change…");
+        assert_eq!(state.items[1].action, ScheduleMenuAction::ResumeSchedule);
+        assert_eq!(state.items[1].label, "Resume schedule");
+    }
+}
+
+#[test]
+fn dashboard_sig_ignores_countdown_ticks_and_rebuilds_on_schedule_pause_changes() {
+    let now = 1_800_000_000.0;
+    let mut sig = DashboardSig::default();
+    let mut b = scheduled_block("work", "Deep Work", true);
+    b.window_end = Some(now + 1800.0);
+
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now));
+    // Live countdown tick advances `now` without changing structural state -> no rebuild.
+    assert!(!sig.changed(&status_with(1, vec![b.clone()]), now + 1.0));
+    assert!(!sig.changed(&status_with(1, vec![b.clone()]), now + 5.0));
+
+    // Pausing the schedule changes `schedule_paused_until_sec` -> rebuilds row.
+    b.schedule_paused_until = now + 3600.0;
+    assert!(sig.changed(&status_with(1, vec![b.clone()]), now + 6.0));
+    assert!(!sig.changed(&status_with(1, vec![b.clone()]), now + 7.0));
+
+    // Resuming the schedule clears `schedule_paused_until_sec` -> rebuilds row.
+    b.schedule_paused_until = 0.0;
+    assert!(sig.changed(&status_with(1, vec![b]), now + 8.0));
+}
+
+#[test]
+fn schedule_menu_button_exposes_labeled_actions_and_dispatches_callbacks() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use adw::prelude::*;
+
+    use crate::util::tests::{assert_accessible_label, run_on_gtk_thread};
+
+    use super::build_schedule_menu_button;
+    use super::state::{ScheduleMenuAction, derive_schedule_controls};
+
+    run_on_gtk_thread(|| {
+        let now = 1_800_000_000.0;
+
+        // Unpaused scheduled block -> Skip next & Pause schedule.
+        let unpaused = scheduled_block("work", "Deep Work", true);
+        let unpaused_state = derive_schedule_controls(&unpaused, now).unwrap();
+        let fired = Rc::new(RefCell::new(Vec::<ScheduleMenuAction>::new()));
+        let fired_cb = fired.clone();
+        let btn = build_schedule_menu_button(&unpaused_state, move |a| {
+            fired_cb.borrow_mut().push(a);
+        });
+
+        assert_eq!(btn.label().as_deref(), Some("Schedule"));
+        assert!(btn.has_css_class("flat"));
+        assert_eq!(btn.widget_name().as_str(), "dw-ctrl:schedule-menu");
+        assert_accessible_label(&btn, "Schedule for Deep Work");
+
+        let model = btn.menu_model().expect("schedule menu model");
+        assert_eq!(model.n_items(), 2);
+        assert_eq!(
+            model
+                .item_attribute_value(0, "label", None)
+                .and_then(|v| v.str().map(str::to_string)),
+            Some("Skip next".to_string())
+        );
+        assert_eq!(
+            model
+                .item_attribute_value(1, "label", None)
+                .and_then(|v| v.str().map(str::to_string)),
+            Some("Pause schedule".to_string())
+        );
+
+        assert!(btn.activate_action("schedule.skip-next", None).is_ok());
+        assert!(btn.activate_action("schedule.pause-schedule", None).is_ok());
+        assert_eq!(
+            *fired.borrow(),
+            vec![
+                ScheduleMenuAction::SkipNext,
+                ScheduleMenuAction::PauseSchedule
+            ]
+        );
+
+        // Paused scheduled block -> Change… & Resume schedule.
+        let mut paused = scheduled_block("work", "Deep Work", false);
+        paused.schedule_paused_until = now + 7200.0;
+        let paused_state = derive_schedule_controls(&paused, now).unwrap();
+        let paused_fired = Rc::new(RefCell::new(Vec::<ScheduleMenuAction>::new()));
+        let paused_fired_cb = paused_fired.clone();
+        let paused_btn = build_schedule_menu_button(&paused_state, move |a| {
+            paused_fired_cb.borrow_mut().push(a);
+        });
+
+        let paused_model = paused_btn.menu_model().expect("paused schedule menu model");
+        assert_eq!(paused_model.n_items(), 2);
+        assert_eq!(
+            paused_model
+                .item_attribute_value(0, "label", None)
+                .and_then(|v| v.str().map(str::to_string)),
+            Some("Change…".to_string())
+        );
+        assert_eq!(
+            paused_model
+                .item_attribute_value(1, "label", None)
+                .and_then(|v| v.str().map(str::to_string)),
+            Some("Resume schedule".to_string())
+        );
+
+        assert!(
+            paused_btn
+                .activate_action("schedule.change-pause", None)
+                .is_ok()
+        );
+        assert!(
+            paused_btn
+                .activate_action("schedule.resume-schedule", None)
+                .is_ok()
+        );
+        assert_eq!(
+            *paused_fired.borrow(),
+            vec![
+                ScheduleMenuAction::ChangePause,
+                ScheduleMenuAction::ResumeSchedule
+            ]
+        );
+    });
+}
+
+#[test]
+fn schedule_menu_focus_survives_rebuild_listbox_when_closed_and_open_gtk() {
+    use adw::prelude::*;
+
+    use crate::util::tests::{pump_events, run_on_gtk_thread};
+    use crate::util::{WrappingActionRow, dot, rebuild_listbox, set_row_key};
+
+    use super::build_schedule_menu_button;
+    use super::state::derive_schedule_controls;
+
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+
+        let now = 1_800_000_000.0;
+        let make_row = |id: &str, name: &str| -> (gtk::ListBoxRow, gtk::MenuButton) {
+            let block = scheduled_block(id, name, false);
+            let state = derive_schedule_controls(&block, now).unwrap();
+            let wrap = WrappingActionRow::new(name, Some("Scheduled"), true);
+            set_row_key(&wrap.row, id);
+            wrap.add_prefix(&dot("blue"));
+            let menu_btn = build_schedule_menu_button(&state, |_| {});
+            wrap.add_action(&menu_btn);
+            (wrap.row, menu_btn)
+        };
+
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        let fallback_btn = gtk::Button::with_label("Fallback");
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        root_box.append(&fallback_btn);
+        root_box.append(&list);
+
+        let win = adw::Window::builder()
+            .default_width(500)
+            .default_height(400)
+            .content(&root_box)
+            .build();
+        win.present();
+        pump_events();
+
+        let (r1, _m1) = make_row("work", "Work");
+        let (r2, m2) = make_row("social", "Social");
+        list.append(&r1);
+        list.append(&r2);
+        pump_events();
+
+        // 1. Focus on closed schedule menu button survives rebuild_listbox.
+        assert!(m2.grab_focus());
+        pump_events();
+
+        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+            let (ra, _) = make_row("work", "Work");
+            let (rb, _) = make_row("social", "Social");
+            l.append(&ra);
+            l.append(&rb);
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should remain set after closed rebuild");
+        let is_in_schedule_menu = focused.widget_name().as_str() == "dw-ctrl:schedule-menu"
+            || focused
+                .parent()
+                .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:schedule-menu");
+        assert!(
+            is_in_schedule_menu,
+            "focus should restore to schedule-menu button when popover was closed"
+        );
+
+        // 2. Focus inside an open schedule menu popover also restores cleanly across rebuild_listbox.
+        let rebuilt_row = list.row_at_index(1).expect("social row");
+        fn find_menu_button(w: &gtk::Widget) -> Option<gtk::MenuButton> {
+            if let Ok(btn) = w.clone().downcast::<gtk::MenuButton>() {
+                return Some(btn);
+            }
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                if let Some(found) = find_menu_button(&ch) {
+                    return Some(found);
+                }
+                c = ch.next_sibling();
+            }
+            None
+        }
+        let open_menu = find_menu_button(rebuilt_row.upcast_ref()).expect("schedule MenuButton");
+        open_menu.popup();
+        pump_events();
+
+        rebuild_listbox(&list, &[fallback_btn.upcast_ref()], |l| {
+            let (ra, _) = make_row("work", "Work");
+            let (rb, _) = make_row("social", "Social");
+            l.append(&ra);
+            l.append(&rb);
+        });
+        pump_events();
+
+        let focused = RootExt::focus(&win).expect("focus should remain set after open rebuild");
+        let is_in_schedule_menu = focused.widget_name().as_str() == "dw-ctrl:schedule-menu"
+            || focused
+                .parent()
+                .is_some_and(|p| p.widget_name().as_str() == "dw-ctrl:schedule-menu");
+        assert!(
+            is_in_schedule_menu,
+            "focus should restore to schedule-menu button when popover was open"
+        );
+
+        win.close();
+        pump_events();
+    });
+}

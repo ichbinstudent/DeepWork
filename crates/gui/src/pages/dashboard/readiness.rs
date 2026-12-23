@@ -6,6 +6,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::protocol::{Capabilities, Status};
 
+use crate::a11y;
 use crate::prefs;
 use crate::util::{
     decorative_icon, decorative_image, glib_escape, rebuild_listbox, set_row_key,
@@ -16,7 +17,7 @@ use crate::window::Ctx;
 use super::state::{ReadinessCardState, derive_readiness_card_state};
 
 pub(super) struct SetupReadinessCard {
-    group: adw::PreferencesGroup,
+    root: gtk::Box,
     browser_row: adw::ActionRow,
     browser_icon: gtk::Image,
     https_row: adw::ActionRow,
@@ -31,18 +32,41 @@ impl SetupReadinessCard {
         let dismissed = Rc::new(Cell::new(prefs::load_setup_checklist_dismissed()));
         let fallbacks: Rc<RefCell<Vec<gtk::Widget>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let group = adw::PreferencesGroup::builder()
-            .title("Protection readiness")
-            .description(
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .visible(!dismissed.get())
+            .build();
+
+        let title = a11y::heading_label("Protection readiness", 2, "heading");
+        title.set_xalign(0.0);
+        title.set_wrap(true);
+        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+
+        let description = gtk::Label::builder()
+            .label(
                 "Check browser policy status and optional network protections before your first \
                  session.",
             )
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(46)
+            .css_classes(["muted-text", "caption"])
             .build();
-        group.set_visible(!dismissed.get());
 
-        let actions = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
+        let text_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        text_box.append(&title);
+        text_box.append(&description);
+
+        let actions = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(6)
             .valign(gtk::Align::Center)
             .build();
 
@@ -56,20 +80,32 @@ impl SetupReadinessCard {
         {
             let dismissed = dismissed.clone();
             let fallbacks = fallbacks.clone();
-            let group_weak = group.downgrade();
+            let root_weak = root.downgrade();
             dismiss_btn.connect_clicked(move |_| {
                 dismissed.set(true);
                 prefs::save_setup_checklist_dismissed(true);
-                if let Some(group) = group_weak.upgrade() {
+                if let Some(root) = root_weak.upgrade() {
                     let fb = fallbacks.borrow();
                     let refs: Vec<&gtk::Widget> = fb.iter().collect();
-                    set_visible_with_fallback(&group, false, &refs);
+                    set_visible_with_fallback(&root, false, &refs);
                 }
             });
         }
         actions.append(&open_settings_btn);
         actions.append(&dismiss_btn);
-        group.set_header_suffix(Some(&actions));
+
+        let header = adw::WrapBox::builder()
+            .child_spacing(12)
+            .line_spacing(6)
+            .build();
+        header.append(&text_box);
+        header.append(&actions);
+        root.append(&header);
+
+        a11y::label_container(&root, gtk::AccessibleRole::Group, &title);
+        a11y::set_described_by(&root, &[description.upcast_ref()]);
+
+        let group = adw::PreferencesGroup::new();
 
         let browser_row = adw::ActionRow::builder()
             .title("Browser protection")
@@ -97,8 +133,10 @@ impl SetupReadinessCard {
         warnings_list.set_visible(false);
         group.add(&warnings_list);
 
+        root.append(&group);
+
         Self {
-            group,
+            root,
             browser_row,
             browser_icon,
             https_row,
@@ -109,8 +147,8 @@ impl SetupReadinessCard {
         }
     }
 
-    pub(super) fn widget(&self) -> &adw::PreferencesGroup {
-        &self.group
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.root
     }
 
     pub(super) fn set_focus_fallbacks(&self, fallbacks: Vec<gtk::Widget>) {
@@ -132,11 +170,11 @@ impl SetupReadinessCard {
         if !state.visible {
             let fb = self.fallbacks.borrow();
             let refs: Vec<&gtk::Widget> = fb.iter().collect();
-            set_visible_with_fallback(&self.group, false, &refs);
+            set_visible_with_fallback(&self.root, false, &refs);
             return;
         }
 
-        self.group.set_visible(true);
+        self.root.set_visible(true);
         self.browser_icon.set_icon_name(Some(state.browser_icon));
         self.browser_row
             .set_subtitle(&glib_escape(&state.browser_summary));
