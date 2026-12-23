@@ -522,10 +522,10 @@ impl Daemon {
         .is_some()
     }
 
-    /// If `b` uses a non-`None` lock, has an enabled schedule, is not yet in
-    /// its scheduled window (nor actively locked outside undo grace), and its
-    /// next scheduled window starts within the commitment horizon without an
-    /// active settings unlock grant, returns `Some(next_start)`.
+    /// If `b` uses a non-`None` lock, is not yet in a scheduled or one-off
+    /// window (nor actively locked outside undo grace), and its next scheduled
+    /// or one-off window starts within the commitment horizon without an active
+    /// settings unlock grant, returns `Some(next_start)`.
     pub(super) fn commitment_locked_at(
         &self,
         b: &Block,
@@ -536,10 +536,10 @@ impl Daemon {
         in_undo_grace: bool,
     ) -> Option<f64> {
         if b.config.lock == LockKind::None
-            || !b.config.schedule_enabled
             || b.rt.settings_unlocked_until > now
             || (in_window && !in_undo_grace)
             || self.in_sched_window_for(b, now, mow, zone)
+            || b.one_off_window(now).is_some()
         {
             return None;
         }

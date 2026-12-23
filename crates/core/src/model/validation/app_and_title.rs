@@ -107,13 +107,21 @@ pub fn normalize_window_title(raw: &str) -> Result<String, ValidationError> {
     Ok(normalized)
 }
 
-/// Case-insensitive wildcard matching for window titles (`*` matches zero or
-/// more characters).
+/// Case-insensitive matching for window titles.
+///
+/// Patterns without `*` match as a case-insensitive substring anywhere in
+/// `title`. Patterns containing `*` use full-string wildcard matching where
+/// `*` matches zero or more characters.
 pub fn window_title_matches(title: &str, pattern: &str) -> bool {
     if title.is_empty() || pattern.is_empty() {
         return false;
     }
-    let text: Vec<char> = title.to_lowercase().chars().collect();
-    let pat: Vec<char> = pattern.to_lowercase().chars().collect();
-    wildcard_matches(&text, &pat, '*')
+    let text = title.to_lowercase();
+    let pat = pattern.to_lowercase();
+    if !pat.contains('*') {
+        return text.contains(&pat);
+    }
+    let text_chars: Vec<char> = text.chars().collect();
+    let pat_chars: Vec<char> = pat.chars().collect();
+    wildcard_matches(&text_chars, &pat_chars, '*')
 }

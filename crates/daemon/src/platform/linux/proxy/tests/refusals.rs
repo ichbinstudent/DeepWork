@@ -1,3 +1,5 @@
+use deepwork_core::doh::DOH_HOSTS;
+
 use super::super::*;
 use super::{LOCAL, drain, http_relay, pair, shared};
 use crate::webfilter::AllowlistRule;
@@ -256,10 +258,13 @@ fn tls_and_http_blocks_record_normalized_domains_and_exclude_doh_and_errors() {
     let counts = shared.drain_blocked_counts();
     assert_eq!(
         counts,
-        BTreeMap::from([
-            ("reddit.com".to_string(), 1),
-            ("youtube.com".to_string(), 1)
-        ])
+        BlockedWebsiteCounts {
+            domains: BTreeMap::from([
+                ("reddit.com".to_string(), 1),
+                ("youtube.com".to_string(), 1)
+            ]),
+            overflow: 0,
+        }
     );
     // Draining resets the counts.
     assert!(shared.drain_blocked_counts().is_empty());
@@ -276,7 +281,10 @@ fn http_keepalive_later_blocked_request_records_normalized_domain() {
     assert_eq!(shared.refused.load(Ordering::Relaxed), 1);
     assert_eq!(
         shared.drain_blocked_counts(),
-        BTreeMap::from([("reddit.com".to_string(), 1)])
+        BlockedWebsiteCounts {
+            domains: BTreeMap::from([("reddit.com".to_string(), 1)]),
+            overflow: 0,
+        }
     );
 }
 
@@ -321,7 +329,10 @@ fn allowlist_excluded_domains_are_recorded_and_ip_literals_are_ignored() {
     assert_eq!(shared.refused.load(Ordering::Relaxed), 2);
     assert_eq!(
         shared.drain_blocked_counts(),
-        BTreeMap::from([("news.example".to_string(), 1)])
+        BlockedWebsiteCounts {
+            domains: BTreeMap::from([("news.example".to_string(), 1)]),
+            overflow: 0,
+        }
     );
 }
 
@@ -677,13 +688,16 @@ fn allowlist_http_tls_and_keepalive_refusals_include_metadata_and_throttle_by_ru
     // Per-hostname daily statistics still recorded every blocked host.
     assert_eq!(
         shared.drain_blocked_counts(),
-        BTreeMap::from([
-            ("docs.rs".into(), 1),
-            ("first.blocked.example".into(), 1),
-            ("reddit.com".into(), 1),
-            ("second.blocked.example".into(), 1),
-            ("third.blocked.example".into(), 1),
-        ])
+        BlockedWebsiteCounts {
+            domains: BTreeMap::from([
+                ("docs.rs".into(), 1),
+                ("first.blocked.example".into(), 1),
+                ("reddit.com".into(), 1),
+                ("second.blocked.example".into(), 1),
+                ("third.blocked.example".into(), 1),
+            ]),
+            overflow: 0,
+        }
     );
 }
 
@@ -763,4 +777,120 @@ fn http_proxy_redirects_to_unblocked_target_and_falls_back_on_blocked_target_and
         events[0].meta.as_ref().and_then(|m| m.message.as_deref()),
         Some("Back to tasks!")
     );
+}
+
+#[test]
+fn allowlist_flood_caps_blocked_counts_and_aggregates_overflow() {
+    let shared = Shared::new(vec![], 8);
+    let rules = WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![AllowlistRule {
+            id: "allow-1".into(),
+            domains: ["docs.rs".to_string()].into(),
+            meta: BlockMeta {
+                block_id: "allow-1".into(),
+                block_name: "Docs Only".into(),
+                ..BlockMeta::default()
+            },
+        }],
+    };
+
+    for i in 0..10_000usize {
+        shared.record_blocked_host(&format!("host-{i:05}.noise.example"), &rules, None);
+    }
+
+    // Existing key at the cap increments in place without adding to overflow.
+    shared.record_blocked_host("host-00000.noise.example", &rules, None);
+
+    // DoH hosts and IP literals are excluded from both domains and overflow even at the cap.
+    shared.record_blocked_host(DOH_HOSTS[0], &rules, None);
+    shared.record_blocked_host("127.0.0.1", &rules, None);
+    shared.record_blocked_host("2001:db8::1", &rules, None);
+
+    assert_eq!(
+        shared.blocked_counts.lock().unwrap().domains.len(),
+        MAX_BLOCKED_COUNT_DOMAINS
+    );
+
+    let drained = shared.drain_blocked_counts();
+    assert_eq!(drained.domains.len(), MAX_BLOCKED_COUNT_DOMAINS);
+    assert_eq!(drained.domains.get("host-00000.noise.example"), Some(&2));
+    assert_eq!(drained.overflow, 10_000 - MAX_BLOCKED_COUNT_DOMAINS as u32);
+    let total: u32 = drained.domains.values().copied().sum::<u32>() + drained.overflow;
+    assert_eq!(total, 10_001);
+    assert!(shared.drain_blocked_counts().is_empty());
+
+    // Attributed flood preserves per-block overflow totals as well.
+    for i in 0..10_000usize {
+        shared.record_blocked_host(
+            &format!("attr-{i:05}.noise.example"),
+            &rules,
+            Some("allow-1"),
+        );
+    }
+    let attributed = shared.drain_blocked_counts_attributed();
+    assert_eq!(attributed.domains.len(), MAX_BLOCKED_COUNT_DOMAINS);
+    assert_eq!(
+        attributed.overflow,
+        10_000 - MAX_BLOCKED_COUNT_DOMAINS as u32
+    );
+    assert_eq!(
+        attributed.overflow_by_block.get("allow-1"),
+        Some(&(10_000 - MAX_BLOCKED_COUNT_DOMAINS as u32))
+    );
+    assert!(shared.drain_blocked_counts_attributed().is_empty());
+}
+
+#[test]
+#[ignore]
+fn bench_blocked_counts_flood() {
+    use crate::state::{Daemon, Persisted};
+    use deepwork_core::protocol::Capabilities;
+    use std::time::Instant;
+
+    let rules = WebRules {
+        blocked: HashSet::new(),
+        allowlists: vec![AllowlistRule {
+            id: "allow-1".into(),
+            domains: ["docs.rs".to_string()].into(),
+            meta: BlockMeta {
+                block_id: "allow-1".into(),
+                block_name: "Docs Only".into(),
+                ..BlockMeta::default()
+            },
+        }],
+    };
+    let t = 1_700_000_000.0;
+    let _ = deepwork_core::model::today_key(t);
+
+    for u in [10_000usize, 50_000usize] {
+        let hosts: Vec<String> = (0..u)
+            .map(|i| format!("host-{i:06}.noise.example"))
+            .collect();
+        let shared = Shared::new(vec![], 8);
+
+        let t0 = Instant::now();
+        for h in &hosts {
+            shared.record_blocked_host(h, &rules, Some("allow-1"));
+        }
+        let record_dur = t0.elapsed();
+
+        let peak_entries = shared.blocked_counts.lock().unwrap().domains.len();
+
+        let t1 = Instant::now();
+        let drained = shared.drain_blocked_counts_attributed();
+        let drain_dur = t1.elapsed();
+
+        let mut daemon = Daemon::new(Persisted::default(), "b".into(), Capabilities::all("test"));
+        let t2 = Instant::now();
+        daemon.record_website_blocks_attributed(t, drained);
+        let tick_dur = t2.elapsed();
+
+        let day = daemon.p.stats.values().next().unwrap();
+        println!(
+            "AFTER U={u}: peak_entries={peak_entries} record={record_dur:?} drain={drain_dur:?} daemon_write_tick={tick_dur:?} day_total={} day_websites={}",
+            day.blocked_websites,
+            day.websites.len()
+        );
+    }
 }
