@@ -23,8 +23,13 @@ use super::procs::is_user_account;
 use crate::platform::{WindowClose, WindowGuard};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(500);
-/// Cache discovered `/proc` X11 targets briefly to avoid scanning `/proc` every tick.
+/// Cache discovered `/proc` X11 targets briefly when no displays are connected.
 const TARGET_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Longer `/proc` target refresh cadence while cached X11 connections remain healthy.
+const HEALTHY_TARGET_REFRESH_TTL: Duration = Duration::from_secs(30);
+/// Per-display reconnect backoff after a socket timeout so a hung X server
+/// cannot stall every 1 Hz enforcement tick.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 /// Maximum size of an `.Xauthority` file we are willing to read (64 KiB).
 const MAX_XAUTH_BYTES: u64 = 64 * 1024;
 
@@ -54,11 +59,21 @@ pub(super) struct X11Target {
     pub uid: Option<u32>,
 }
 
+/// Key identifying a cached X11 connection and its backoff state.
+type ConnectionKey = (Option<u32>, PathBuf);
+
 /// Linux X11 window-title enforcer and foreground-window inspector.
 pub struct X11WindowGuard {
     uid_min: u32,
     own_pid: u32,
     cached_targets: Option<(Instant, Vec<X11Target>)>,
+    connections: HashMap<ConnectionKey, X11Connection>,
+    reconnect_backoff: HashMap<ConnectionKey, Instant>,
+    socket_dir: PathBuf,
+    socket_timeout: Duration,
+    reconnect_backoff_duration: Duration,
+    #[cfg(test)]
+    test_targets: Option<Vec<X11Target>>,
 }
 
 impl X11WindowGuard {
@@ -67,22 +82,47 @@ impl X11WindowGuard {
             uid_min,
             own_pid: std::process::id(),
             cached_targets: None,
+            connections: HashMap::new(),
+            reconnect_backoff: HashMap::new(),
+            socket_dir: PathBuf::from("/tmp/.X11-unix"),
+            socket_timeout: SOCKET_TIMEOUT,
+            reconnect_backoff_duration: RECONNECT_BACKOFF,
+            #[cfg(test)]
+            test_targets: None,
         }
     }
 
     fn cached_or_discover_targets(&mut self) -> Vec<X11Target> {
         let now = Instant::now();
+        let ttl = if self.connections.is_empty() {
+            TARGET_CACHE_TTL
+        } else {
+            HEALTHY_TARGET_REFRESH_TTL
+        };
         if let Some((ts, targets)) = &self.cached_targets
-            && now.saturating_duration_since(*ts) < TARGET_CACHE_TTL
+            && now.saturating_duration_since(*ts) < ttl
         {
             return targets.clone();
         }
         let targets = self.discover_targets();
+        let active_keys: HashSet<ConnectionKey> = targets
+            .iter()
+            .filter_map(|t| {
+                display_socket_path_in(&self.socket_dir, &t.display).map(|p| (t.uid, p))
+            })
+            .collect();
+        self.connections.retain(|k, _| active_keys.contains(k));
+        self.reconnect_backoff
+            .retain(|k, until| active_keys.contains(k) && now < *until);
         self.cached_targets = Some((now, targets.clone()));
         targets
     }
 
     fn discover_targets(&self) -> Vec<X11Target> {
+        #[cfg(test)]
+        if let Some(targets) = &self.test_targets {
+            return targets.clone();
+        }
         let env_display = std::env::var("DISPLAY").ok();
         let env_wayland = std::env::var("WAYLAND_DISPLAY").ok();
         let env_session_type = std::env::var("XDG_SESSION_TYPE").ok();
@@ -100,30 +140,123 @@ impl X11WindowGuard {
         discover_proc_x11_targets(Path::new("/proc"), self.uid_min)
     }
 
-    fn is_pid_protected(&self, pid: u32) -> bool {
-        if pid <= 1 || pid == self.own_pid {
-            return true;
+    fn record_connection_failure(&mut self, key: ConnectionKey, err: &io::Error) {
+        self.connections.remove(&key);
+        self.cached_targets = None;
+        if is_timeout_error(err) {
+            self.reconnect_backoff
+                .insert(key, Instant::now() + self.reconnect_backoff_duration);
         }
-        let base = format!("/proc/{pid}");
-        let Ok(meta) = fs::metadata(&base) else {
-            return false;
-        };
-        if !is_user_account(meta.uid(), self.uid_min) {
-            return true;
-        }
-        if let Ok(comm) = fs::read_to_string(format!("{base}/comm"))
-            && is_protected_process(comm.trim())
-        {
-            return true;
-        }
-        if let Ok(exe) = fs::read_link(format!("{base}/exe"))
-            && let Some(name) = exe.file_name().and_then(|n| n.to_str())
-            && is_protected_process(name)
-        {
-            return true;
-        }
-        false
     }
+
+    /// Execute `op` against a persistent cached connection for `target`,
+    /// establishing one if needed. On any socket I/O or protocol error, the
+    /// cached connection is evicted and `cached_targets` is invalidated. If a
+    /// reused connection fails with a non-timeout error (e.g. X server restart),
+    /// one immediate reconnect is attempted; timeouts trigger per-display
+    /// backoff instead so the 1 Hz enforcement loop does not stall repeatedly.
+    fn with_connection<T>(
+        &mut self,
+        target: &X11Target,
+        mut op: impl FnMut(&mut X11Connection) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let Some(socket_path) = display_socket_path_in(&self.socket_dir, &target.display) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported X11 display",
+            ));
+        };
+        let key: ConnectionKey = (target.uid, socket_path.clone());
+
+        if let Some(mut conn) = self.connections.remove(&key) {
+            match op(&mut conn) {
+                Ok(val) => {
+                    self.connections.insert(key, conn);
+                    return Ok(val);
+                }
+                Err(err) => {
+                    self.record_connection_failure(key.clone(), &err);
+                    if is_timeout_error(&err) {
+                        return Err(err);
+                    }
+                    // Stale cached connection (e.g. X server restarted): attempt
+                    // one clean reconnect below.
+                }
+            }
+        } else if self
+            .reconnect_backoff
+            .get(&key)
+            .is_some_and(|&until| Instant::now() < until)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "X11 display in reconnect backoff",
+            ));
+        }
+
+        let auth = target
+            .xauthority
+            .as_deref()
+            .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
+        let mut conn = match X11Connection::connect_with_timeout(
+            &socket_path,
+            auth.as_ref(),
+            target.uid,
+            self.socket_timeout,
+        ) {
+            Ok(c) => {
+                self.reconnect_backoff.remove(&key);
+                c
+            }
+            Err(err) => {
+                self.record_connection_failure(key, &err);
+                return Err(err);
+            }
+        };
+
+        match op(&mut conn) {
+            Ok(val) => {
+                self.connections.insert(key, conn);
+                Ok(val)
+            }
+            Err(err) => {
+                self.record_connection_failure(key, &err);
+                Err(err)
+            }
+        }
+    }
+}
+
+fn is_timeout_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn is_pid_protected(pid: u32, own_pid: u32, uid_min: u32) -> bool {
+    if pid <= 1 || pid == own_pid {
+        return true;
+    }
+    let base = format!("/proc/{pid}");
+    let Ok(meta) = fs::metadata(&base) else {
+        return false;
+    };
+    if !is_user_account(meta.uid(), uid_min) {
+        return true;
+    }
+    if let Ok(comm) = fs::read_to_string(format!("{base}/comm"))
+        && is_protected_process(comm.trim())
+    {
+        return true;
+    }
+    if let Ok(exe) = fs::read_link(format!("{base}/exe"))
+        && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+        && is_protected_process(name)
+    {
+        return true;
+    }
+    false
 }
 
 impl WindowGuard for X11WindowGuard {
@@ -135,22 +268,13 @@ impl WindowGuard for X11WindowGuard {
         if rules.is_empty() {
             return Vec::new();
         }
+        let own_pid = self.own_pid;
+        let uid_min = self.uid_min;
         let mut closed = Vec::new();
         for target in self.cached_or_discover_targets() {
-            let Some(socket_path) = display_socket_path(&target.display) else {
-                continue;
-            };
-            let auth = target
-                .xauthority
-                .as_deref()
-                .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
-            let Ok(mut conn) = X11Connection::connect(&socket_path, auth.as_ref(), target.uid)
-            else {
-                continue;
-            };
-            if let Ok(mut matches) =
-                conn.close_matching_windows(rules, |pid| self.is_pid_protected(pid))
-            {
+            if let Ok(mut matches) = self.with_connection(&target, |conn| {
+                conn.close_matching_windows(rules, |pid| is_pid_protected(pid, own_pid, uid_min))
+            }) {
                 closed.append(&mut matches);
             }
         }
@@ -166,14 +290,43 @@ impl WindowGuard for X11WindowGuard {
         if targets.is_empty() {
             return None;
         }
-        collect_foreground_pids(targets.into_iter().filter_map(|target| {
-            let socket_path = display_socket_path(&target.display)?;
-            let auth = target
-                .xauthority
-                .as_deref()
-                .and_then(|p| read_xauthority_cookie(p, &target.display, target.uid));
-            Some((socket_path, auth, target.uid))
-        }))
+        let mut resolved_any = false;
+        let mut pids = HashSet::new();
+        for target in targets {
+            let Some(socket_path) = display_socket_path_in(&self.socket_dir, &target.display)
+            else {
+                continue;
+            };
+            let key: ConnectionKey = (target.uid, socket_path);
+            let had_conn = self.connections.contains_key(&key);
+            match self.with_connection(&target, X11Connection::active_window_pid) {
+                Ok(ActiveWindowPid::Pid(pid)) => {
+                    resolved_any = true;
+                    pids.insert(pid);
+                }
+                Ok(ActiveWindowPid::NoActiveWindow) => {
+                    resolved_any = true;
+                }
+                Ok(ActiveWindowPid::Unknown) => {
+                    // Fail closed: an active window exists whose PID could not be
+                    // authenticated (or EWMH/XRes unsupported), so fall back to
+                    // metering all running matching processes rather than pausing.
+                    return None;
+                }
+                Err(_) if had_conn => {
+                    // A previously established display failed mid-query; fail
+                    // closed rather than assuming no active window.
+                    return None;
+                }
+                Err(_) => {
+                    // Unreachable display or display in backoff: try remaining
+                    // targets; if none resolve, `resolved_any` stays false and
+                    // we still return `None` (fail closed).
+                    continue;
+                }
+            }
+        }
+        resolved_any.then_some(pids)
     }
 }
 
@@ -189,6 +342,7 @@ pub(super) enum ActiveWindowPid {
     Unknown,
 }
 
+#[cfg(test)]
 pub(super) fn collect_foreground_pids<I>(targets: I) -> Option<HashSet<u32>>
 where
     I: IntoIterator<Item = (PathBuf, Option<X11Auth>, Option<u32>)>,
@@ -248,9 +402,24 @@ pub(super) fn classify_env_session(
     None
 }
 
-/// Parse NUL-separated `KEY=VALUE` entries from a `/proc/<pid>/environ` buffer
-/// into an [`X11Target`] when the process belongs to a native X11 session.
-pub(super) fn parse_environ_x11_target(environ: &[u8]) -> Option<X11Target> {
+/// Single-pass classification of a `/proc/<pid>/environ` buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EnvironSession {
+    /// Wayland session that also exports an XWayland `DISPLAY`.
+    XWayland(String),
+    /// Native X11 session with optional explicit `XAUTHORITY` and fallback `HOME`.
+    NativeX11 {
+        display: String,
+        xauthority: Option<PathBuf>,
+        home: Option<PathBuf>,
+    },
+    /// No graphical X11 display, or Wayland without `DISPLAY`.
+    None,
+}
+
+/// Classify a `/proc/<pid>/environ` buffer in a single pass without performing
+/// any filesystem metadata lookups.
+pub(super) fn classify_environ(environ: &[u8]) -> EnvironSession {
     let mut display: Option<&str> = None;
     let mut wayland: Option<&str> = None;
     let mut session_type: Option<&str> = None;
@@ -274,15 +443,52 @@ pub(super) fn parse_environ_x11_target(environ: &[u8]) -> Option<X11Target> {
         }
     }
 
-    let xauth = xauthority
-        .filter(|p| !p.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.filter(|h| !h.trim().is_empty())
-                .map(|h| Path::new(h).join(".Xauthority"))
-                .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
-        });
-    classify_env_session(display, wayland, session_type, xauth).flatten()
+    let is_wayland = wayland.is_some_and(|v| !v.trim().is_empty())
+        || session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    let display = display.map(str::trim).filter(|v| !v.is_empty());
+
+    if is_wayland {
+        return match display {
+            Some(d) => EnvironSession::XWayland(d.to_string()),
+            None => EnvironSession::None,
+        };
+    }
+
+    let Some(d) = display else {
+        return EnvironSession::None;
+    };
+
+    EnvironSession::NativeX11 {
+        display: d.to_string(),
+        xauthority: xauthority
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from),
+        home: home.filter(|h| !h.trim().is_empty()).map(PathBuf::from),
+    }
+}
+
+/// Parse NUL-separated `KEY=VALUE` entries from a `/proc/<pid>/environ` buffer
+/// into an [`X11Target`] when the process belongs to a native X11 session.
+#[cfg(test)]
+pub(super) fn parse_environ_x11_target(environ: &[u8]) -> Option<X11Target> {
+    match classify_environ(environ) {
+        EnvironSession::NativeX11 {
+            display,
+            xauthority,
+            home,
+        } => {
+            let xauth = xauthority.or_else(|| {
+                home.map(|h| h.join(".Xauthority"))
+                    .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            });
+            Some(X11Target {
+                display,
+                xauthority: xauth,
+                uid: None,
+            })
+        }
+        EnvironSession::XWayland(_) | EnvironSession::None => None,
+    }
 }
 
 /// Scan `/proc` for active native X11 user sessions.
@@ -290,7 +496,8 @@ pub(super) fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
-    let mut by_uid_display: HashMap<(u32, String), Option<PathBuf>> = HashMap::new();
+    let mut by_uid_display: HashMap<(u32, String), (Option<PathBuf>, Vec<PathBuf>)> =
+        HashMap::new();
     let mut wayland_displays: HashSet<(u32, String)> = HashSet::new();
 
     for entry in entries.flatten() {
@@ -315,58 +522,72 @@ pub(super) fn discover_proc_x11_targets(proc_root: &Path, uid_min: u32) -> Vec<X
         // Track any DISPLAY that also appears alongside WAYLAND_DISPLAY for
         // the same UID so an XWayland display is never misclassified as native
         // X11, while preventing one user from suppressing another user's display.
-        if let Some(wl_disp) = xwayland_display(&environ) {
-            wayland_displays.insert((uid, wl_disp));
-            continue;
-        }
-        if let Some(target) = parse_environ_x11_target(&environ) {
-            let slot = by_uid_display.entry((uid, target.display)).or_insert(None);
-            if slot.is_none() && target.xauthority.is_some() {
-                *slot = target.xauthority;
+        match classify_environ(&environ) {
+            EnvironSession::XWayland(wl_disp) => {
+                wayland_displays.insert((uid, wl_disp));
             }
+            EnvironSession::NativeX11 {
+                display,
+                xauthority,
+                home,
+            } => {
+                let (slot, fallback_homes) = by_uid_display
+                    .entry((uid, display))
+                    .or_insert_with(|| (None, Vec::new()));
+                if slot.is_none() {
+                    if let Some(xauth) = xauthority {
+                        *slot = Some(xauth);
+                        fallback_homes.clear();
+                    } else if let Some(h) = home
+                        && !fallback_homes.contains(&h)
+                    {
+                        fallback_homes.push(h);
+                    }
+                }
+            }
+            EnvironSession::None => {}
         }
     }
 
     by_uid_display
         .into_iter()
         .filter(|(key, _)| !wayland_displays.contains(key))
-        .map(|((uid, display), xauthority)| X11Target {
-            display,
-            xauthority,
-            uid: Some(uid),
+        .map(|((uid, display), (explicit_xauth, fallback_homes))| {
+            let xauthority = explicit_xauth.or_else(|| {
+                fallback_homes.into_iter().find_map(|home| {
+                    let p = home.join(".Xauthority");
+                    fs::symlink_metadata(&p)
+                        .is_ok_and(|m| m.file_type().is_file())
+                        .then_some(p)
+                })
+            });
+            X11Target {
+                display,
+                xauthority,
+                uid: Some(uid),
+            }
         })
         .collect()
 }
 
+#[cfg(test)]
 fn xwayland_display(environ: &[u8]) -> Option<String> {
-    let mut display: Option<&str> = None;
-    let mut is_wayland = false;
-    for entry in environ.split(|&b| b == 0) {
-        let Ok(s) = std::str::from_utf8(entry) else {
-            continue;
-        };
-        let Some((k, v)) = s.split_once('=') else {
-            continue;
-        };
-        match k {
-            "DISPLAY" if !v.trim().is_empty() => display = Some(v.trim()),
-            "WAYLAND_DISPLAY" if !v.trim().is_empty() => is_wayland = true,
-            "XDG_SESSION_TYPE" if v.trim().eq_ignore_ascii_case("wayland") => is_wayland = true,
-            _ => {}
-        }
-    }
-    if is_wayland {
-        display.map(str::to_string)
-    } else {
-        None
+    match classify_environ(environ) {
+        EnvironSession::XWayland(d) => Some(d),
+        EnvironSession::NativeX11 { .. } | EnvironSession::None => None,
     }
 }
 
 /// Convert a local X11 `DISPLAY` string (e.g. `:0`, `:1.0`, `unix:0`) to its
 /// Unix domain socket path `/tmp/.X11-unix/X<n>`.
+#[cfg(test)]
 pub(super) fn display_socket_path(display: &str) -> Option<PathBuf> {
+    display_socket_path_in(Path::new("/tmp/.X11-unix"), display)
+}
+
+fn display_socket_path_in(socket_dir: &Path, display: &str) -> Option<PathBuf> {
     let num = display_number(display)?;
-    Some(PathBuf::from(format!("/tmp/.X11-unix/X{num}")))
+    Some(socket_dir.join(format!("X{num}")))
 }
 
 fn display_number(display: &str) -> Option<&str> {
@@ -496,22 +717,44 @@ fn socket_peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(cred.uid)
 }
 
+/// EWMH atoms interned once when establishing an [`X11Connection`].
+#[derive(Debug, Clone, Copy, Default)]
+struct EwmhAtoms {
+    net_active_window: u32,
+    net_client_list: u32,
+    net_close_window: u32,
+    net_wm_name: u32,
+    utf8_string: u32,
+    wm_name: u32,
+}
+
 /// Minimal synchronous X11 wire-protocol client over a Unix domain socket.
 pub(super) struct X11Connection {
     stream: UnixStream,
     root: u32,
+    atoms: EwmhAtoms,
     xres_opcode: Option<Option<u8>>,
 }
 
 impl X11Connection {
+    #[cfg(test)]
     pub(super) fn connect(
         socket_path: &Path,
         auth: Option<&X11Auth>,
         expected_uid: Option<u32>,
     ) -> io::Result<Self> {
+        Self::connect_with_timeout(socket_path, auth, expected_uid, SOCKET_TIMEOUT)
+    }
+
+    fn connect_with_timeout(
+        socket_path: &Path,
+        auth: Option<&X11Auth>,
+        expected_uid: Option<u32>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
         let mut stream = UnixStream::connect(socket_path)?;
-        stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
-        stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
 
         let peer_uid = socket_peer_uid(&stream)?;
         let allowed_uid = expected_uid.unwrap_or_else(current_euid);
@@ -589,11 +832,21 @@ impl X11Connection {
             .unwrap();
         let root = u32::from_le_bytes(root_bytes);
 
-        Ok(Self {
+        let mut conn = Self {
             stream,
             root,
+            atoms: EwmhAtoms::default(),
             xres_opcode: None,
-        })
+        };
+        conn.atoms = EwmhAtoms {
+            net_active_window: conn.intern_atom("_NET_ACTIVE_WINDOW", true)?,
+            net_client_list: conn.intern_atom("_NET_CLIENT_LIST", true)?,
+            net_close_window: conn.intern_atom("_NET_CLOSE_WINDOW", true)?,
+            net_wm_name: conn.intern_atom("_NET_WM_NAME", true)?,
+            utf8_string: conn.intern_atom("UTF8_STRING", true)?,
+            wm_name: conn.intern_atom("WM_NAME", true)?,
+        };
+        Ok(conn)
     }
 
     fn query_extension(&mut self, name: &str) -> io::Result<Option<u8>> {
@@ -810,7 +1063,7 @@ impl X11Connection {
     /// Resolve the server-authenticated PID of the active EWMH foreground window
     /// via `_NET_ACTIVE_WINDOW` on the root window and `XResQueryClientIds`.
     pub(super) fn active_window_pid(&mut self) -> io::Result<ActiveWindowPid> {
-        let net_active_window = self.intern_atom("_NET_ACTIVE_WINDOW", true)?;
+        let net_active_window = self.atoms.net_active_window;
         if net_active_window == 0 {
             return Ok(ActiveWindowPid::Unknown);
         }
@@ -833,14 +1086,11 @@ impl X11Connection {
         rules: &[(String, String)],
         is_pid_protected: impl Fn(u32) -> bool,
     ) -> io::Result<Vec<WindowClose>> {
-        let net_client_list = self.intern_atom("_NET_CLIENT_LIST", true)?;
-        let net_close_window = self.intern_atom("_NET_CLOSE_WINDOW", true)?;
+        let net_client_list = self.atoms.net_client_list;
+        let net_close_window = self.atoms.net_close_window;
         if net_client_list == 0 || net_close_window == 0 {
             return Ok(Vec::new());
         }
-        let net_wm_name = self.intern_atom("_NET_WM_NAME", true)?;
-        let utf8_string = self.intern_atom("UTF8_STRING", true)?;
-        let wm_name = self.intern_atom("WM_NAME", true)?;
 
         let (fmt, raw_windows) =
             self.get_property(self.root, net_client_list, ATOM_WINDOW, 4096)?;
@@ -854,51 +1104,46 @@ impl X11Connection {
             if win == 0 {
                 continue;
             }
-            if let Ok(Some(pid)) = self.client_pid_for_xid(win)
+            let Some(title) = self.window_title(win)?.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            let Some((pattern, block)) = rules
+                .iter()
+                .find(|(pat, _)| window_title_matches(&title, pat))
+            else {
+                continue;
+            };
+            if let Some(pid) = self.client_pid_for_xid(win)?
                 && is_pid_protected(pid)
             {
                 continue;
             }
-            let title = self.window_title(win, net_wm_name, utf8_string, wm_name);
-            let Some(title) = title.filter(|t| !t.is_empty()) else {
-                continue;
-            };
-            if let Some((pattern, block)) = rules
-                .iter()
-                .find(|(pat, _)| window_title_matches(&title, pat))
-                && self.send_close_window(win, net_close_window).is_ok()
-            {
-                closed.push(WindowClose {
-                    title,
-                    rule: pattern.clone(),
-                    block: block.clone(),
-                });
-            }
+            self.send_close_window(win, net_close_window)?;
+            closed.push(WindowClose {
+                title,
+                rule: pattern.clone(),
+                block: block.clone(),
+            });
         }
         Ok(closed)
     }
 
-    fn window_title(
-        &mut self,
-        win: u32,
-        net_wm_name: u32,
-        utf8_string: u32,
-        wm_name: u32,
-    ) -> Option<String> {
-        if net_wm_name != 0
-            && utf8_string != 0
-            && let Ok((8, bytes)) = self.get_property(win, net_wm_name, utf8_string, 256)
-            && !bytes.is_empty()
-        {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
+    fn window_title(&mut self, win: u32) -> io::Result<Option<String>> {
+        if self.atoms.net_wm_name != 0 && self.atoms.utf8_string != 0 {
+            let (fmt, bytes) =
+                self.get_property(win, self.atoms.net_wm_name, self.atoms.utf8_string, 256)?;
+            if fmt == 8 && !bytes.is_empty() {
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
         }
-        if wm_name != 0
-            && let Ok((8, bytes)) = self.get_property(win, wm_name, ATOM_ANY_PROPERTY_TYPE, 256)
-            && !bytes.is_empty()
-        {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        if self.atoms.wm_name != 0 {
+            let (fmt, bytes) =
+                self.get_property(win, self.atoms.wm_name, ATOM_ANY_PROPERTY_TYPE, 256)?;
+            if fmt == 8 && !bytes.is_empty() {
+                return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            }
         }
-        None
+        Ok(None)
     }
 }
 

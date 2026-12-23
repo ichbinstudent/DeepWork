@@ -404,6 +404,93 @@ fn strict_confirmation_prompt_requires_explicit_yes() {
 }
 
 #[test]
+fn confirmation_prompt_suffixes_and_case_insensitive_strict_replies() {
+    // Freeze prompts end with " [y/N] " (no colon).
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_freeze(15, false, true, &mut input, &mut out),
+        Ok(false)
+    );
+    let freeze_prompt = String::from_utf8(out).unwrap();
+    assert!(
+        freeze_prompt.ends_with(" [y/N] "),
+        "expected freeze prompt suffix ` [y/N] `, got: {freeze_prompt:?}"
+    );
+    assert!(!freeze_prompt.ends_with("[y/N]: "));
+
+    let mut out = Vec::new();
+    let mut input: &[u8] = b"n\n";
+    assert_eq!(
+        confirm_freeze_schedule_action(
+            "Skip next freeze?",
+            "skip the next freeze",
+            false,
+            true,
+            &mut input,
+            &mut out,
+        ),
+        Ok(false)
+    );
+    let schedule_action_prompt = String::from_utf8(out).unwrap();
+    assert_eq!(schedule_action_prompt, "Skip next freeze? [y/N] ");
+
+    // Strict start and schedule prompts end with " [y/N]: " (with colon) and accept
+    // case-insensitive y/yes replies.
+    let block = BlockStatus {
+        id: "b1".into(),
+        config: BlockConfig {
+            name: "StrictWork".into(),
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (reply, expected) in [
+        ("Y\n", true),
+        ("YES\r\n", true),
+        ("  Yes \n", true),
+        ("n\n", false),
+        ("\n", false),
+        ("nope\n", false),
+    ] {
+        let mut start_out = Vec::new();
+        let mut start_in = std::io::Cursor::new(reply.as_bytes());
+        assert_eq!(
+            confirm_strict_start(&block, 60, 1_700_000_000.0, &mut start_in, &mut start_out)
+                .unwrap(),
+            expected,
+            "unexpected strict start result for {reply:?}"
+        );
+        let start_prompt = String::from_utf8(start_out).unwrap();
+        assert!(
+            start_prompt.ends_with("Confirm start? [y/N]: "),
+            "expected strict start suffix, got: {start_prompt:?}"
+        );
+
+        let mut sched_out = Vec::new();
+        let mut sched_in = std::io::Cursor::new(reply.as_bytes());
+        assert_eq!(
+            confirm_strict_schedule(
+                &block,
+                1_700_000_000.0,
+                1_700_003_600.0,
+                &mut sched_in,
+                &mut sched_out,
+            )
+            .unwrap(),
+            expected,
+            "unexpected strict schedule result for {reply:?}"
+        );
+        let sched_prompt = String::from_utf8(sched_out).unwrap();
+        assert!(
+            sched_prompt.ends_with("Confirm schedule? [y/N]: "),
+            "expected strict schedule suffix, got: {sched_prompt:?}"
+        );
+    }
+}
+
+#[test]
 fn locked_exit_code_three_state_contract() {
     use deepwork_core::client::ClientError;
     use deepwork_core::protocol::Status;
@@ -2468,4 +2555,98 @@ fn events_follow_skips_history_and_reconnects_after_daemon_restart() {
     assert_eq!(streamed[1].seq, 1);
     assert_eq!(streamed[1].kind, "block_ended");
     assert_eq!(streamed[1].block_id.as_deref(), Some("b-restart"));
+}
+
+#[test]
+fn diagnostics_usage_and_offline_output() {
+    assert!(USAGE.contains("diagnostics"));
+    assert!(USAGE.contains("doctor"));
+
+    let missing_path = std::env::temp_dir().join(format!(
+        "deepworkctl-diag-missing-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing_path);
+    let client = Client::new(missing_path.to_string_lossy().into_owned());
+
+    let mut out = Vec::new();
+    let res = write_diagnostics(&client, || "stub log line".to_string(), &mut out);
+    assert_eq!(res, Ok(()));
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("DeepWork diagnostics"));
+    assert!(text.contains(&format!("OS: {}", std::env::consts::OS)));
+    assert!(text.contains(&format!("App version: {}", deepwork_core::VERSION)));
+    assert!(text.contains("Service version: unavailable"));
+    assert!(text.contains("Connection error:"));
+    assert!(text.contains("Recent service logs:\nstub log line"));
+
+    // Empty log collector output falls back to platform hint.
+    let mut out_fallback = Vec::new();
+    let res = write_diagnostics(&client, String::new, &mut out_fallback);
+    assert_eq!(res, Ok(()));
+    let fallback_text = String::from_utf8(out_fallback).unwrap();
+    assert!(fallback_text.contains(deepwork_core::diagnostics::platform_log_hint()));
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
+    use deepwork_core::protocol::{Capabilities, Request, Response};
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-diag-online-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let req: Request = serde_json::from_str(&line).unwrap();
+            let resp = match req {
+                Request::Status { .. } => {
+                    let mut block = sample_block("blk-private", "Secret Block Name");
+                    block.config.websites = vec!["private-site.example".into()];
+                    let status = Status {
+                        version: "0.4.2".into(),
+                        capabilities: Capabilities::all("Linux"),
+                        blocks: vec![block],
+                        ..Default::default()
+                    };
+                    Response::ok(serde_json::to_value(status).unwrap())
+                }
+                _ => Response::err("unexpected"),
+            };
+            let mut out = serde_json::to_vec(&resp).unwrap();
+            out.push(b'\n');
+            let _ = stream.write_all(&out);
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+    let mut out = Vec::new();
+    let res = write_diagnostics(&client, || "daemon started ok".to_string(), &mut out);
+    assert_eq!(res, Ok(()));
+    let _ = server.join();
+    let _ = std::fs::remove_file(&sock_path);
+
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("OS: Linux"));
+    assert!(text.contains("Service version: 0.4.2"));
+    assert!(!text.contains("Connection error:"));
+    assert!(text.contains("Recent service logs:\ndaemon started ok"));
+    assert!(!text.contains("Secret Block Name"));
+    assert!(!text.contains("private-site.example"));
+    assert!(!text.contains("blk-private"));
 }

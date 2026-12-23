@@ -6,9 +6,9 @@ use std::rc::Rc;
 use adw::prelude::*;
 use deepwork_core::model::{format_local_timestamp, today_key};
 use deepwork_core::protocol::{SessionRecord, SessionTrigger, Stats};
-use gtk::gio;
+use gtk::{gio, glib};
 
-use crate::util::present_alert_dialog_with_focus;
+use crate::util::{present_alert_dialog_with_focus, write_file_bytes_async};
 use crate::window::Ctx;
 
 /// Context describing the user's current active filter on the Statistics page.
@@ -364,11 +364,13 @@ fn export_daily_stats(ctx: &Rc<Ctx>, req: &ExportRequest, file: gio::File, defau
                     return;
                 }
             };
-            let payload = match format {
+            let file = file.clone();
+            let default_name = default_name.clone();
+            let csv_dates = csv_dates.clone();
+            spawn_format_and_write(&ctx2, file, default_name, move || match format {
                 ExportFormat::Csv => Ok(format_daily_stats_csv(&stats, csv_dates.as_deref())),
                 ExportFormat::Json => super::format_stats_json(&stats),
-            };
-            write_export_payload(&ctx2, &file, &default_name, payload);
+            });
         });
 }
 
@@ -429,11 +431,14 @@ fn fetch_all_sessions_and_write(mut job: SessionExportJob) {
                 if has_more && job.acc.len() < 1_000 {
                     fetch_all_sessions_and_write(job);
                 } else {
-                    let payload = match job.format {
-                        ExportFormat::Csv => Ok(format_sessions_csv(&job.acc)),
-                        ExportFormat::Json => format_sessions_json(&job.acc),
-                    };
-                    write_export_payload(&job.ctx, &job.file, &job.default_name, payload);
+                    let format = job.format;
+                    let sessions = job.acc;
+                    spawn_format_and_write(&job.ctx, job.file, job.default_name, move || {
+                        match format {
+                            ExportFormat::Csv => Ok(format_sessions_csv(&sessions)),
+                            ExportFormat::Json => format_sessions_json(&sessions),
+                        }
+                    });
                 }
             }
             Err(e) => {
@@ -447,38 +452,47 @@ fn fetch_all_sessions_and_write(mut job: SessionExportJob) {
     );
 }
 
-fn write_export_payload(
-    ctx: &Rc<Ctx>,
+async fn format_and_write_export_async<F>(
     file: &gio::File,
     default_name: &str,
-    payload: Result<String, serde_json::Error>,
-) {
-    let text = match payload {
-        Ok(text) => text,
-        Err(e) => {
-            let msg = crate::util::log_and_format_json_serialize_error(&e);
-            ctx.toast_error(&msg);
-            return;
-        }
+    format_fn: F,
+) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, serde_json::Error> + Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(format_fn());
+    });
+    let text = match rx.recv().await {
+        Ok(Ok(text)) => text,
+        Ok(Err(e)) => return Err(crate::util::log_and_format_json_serialize_error(&e)),
+        Err(_) => return Err("Couldn't format statistics for export.".into()),
     };
-    match file.replace_contents(
-        text.as_bytes(),
-        None,
-        false,
-        gio::FileCreateFlags::REPLACE_DESTINATION,
-        gio::Cancellable::NONE,
-    ) {
-        Ok(_) => {
+    match write_file_bytes_async(file, text.into_bytes()).await {
+        Ok(()) => {
             let name = file
                 .basename()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| default_name.to_string());
-            let msg = format!("Exported statistics to {name}");
-            ctx.toast(&msg);
+            Ok(format!("Exported statistics to {name}"))
         }
-        Err(e) => {
-            let msg = crate::util::log_and_format_file_save_error(&e);
-            ctx.toast_error(&msg);
-        }
+        Err(e) => Err(crate::util::log_and_format_file_save_error(&e)),
     }
 }
+
+fn spawn_format_and_write<F>(ctx: &Rc<Ctx>, file: gio::File, default_name: String, format_fn: F)
+where
+    F: FnOnce() -> Result<String, serde_json::Error> + Send + 'static,
+{
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        match format_and_write_export_async(&file, &default_name, format_fn).await {
+            Ok(msg) => ctx.toast(&msg),
+            Err(msg) => ctx.toast_error(&msg),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;

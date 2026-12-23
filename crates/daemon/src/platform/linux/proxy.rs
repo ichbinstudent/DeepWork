@@ -29,11 +29,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-use deepwork_core::doh::DOH_HOSTS;
+use deepwork_core::doh::is_doh_host;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use self::sites::{Names, ip_literal, is_name, local_network};
 use super::netfilter::FilterPorts;
+use crate::platform::{AttributedBlockedWebsiteCounts, BlockedWebsiteCounts};
 use crate::webfilter::{
     BlockMeta, HttpGate, SiteBlockEvent, Sites, Stop, WebRules, block_response, matched_domain,
     read_client_hello,
@@ -59,6 +60,10 @@ const REFUSAL_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_REFUSAL_EVENTS: usize = 64;
 /// Upper bound on tracked per-domain cooldown timestamps.
 const MAX_COOLDOWN_ENTRIES: usize = 512;
+/// Upper bound on distinct `(domain, block_id)` entries tracked per tick before
+/// excess refusals are aggregated into `overflow` (aligned with
+/// `state::MAX_STATS_WEBSITES_PER_DAY`).
+const MAX_BLOCKED_COUNT_DOMAINS: usize = crate::state::MAX_STATS_WEBSITES_PER_DAY;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -177,8 +182,9 @@ struct Shared {
     metered_activity: Mutex<HashMap<String, Instant>>,
     refused: AtomicU64,
     refusals: Mutex<RefusalTracker>,
-    /// Per-`(domain, block_id)` counts of matched blocklist refusals since the last drain.
-    blocked_counts: Mutex<BTreeMap<(String, Option<String>), u32>>,
+    /// Per-`(domain, block_id)` counts of matched blocklist refusals since the last drain,
+    /// bounded to [`MAX_BLOCKED_COUNT_DOMAINS`] entries with excess counts in `overflow`.
+    blocked_counts: Mutex<AttributedBlockedWebsiteCounts>,
     /// Our own listening ports (connections to them aren't relayed).
     ports: Vec<u16>,
     /// Connections being handled, and how many may be: in all, and per user
@@ -216,7 +222,7 @@ impl Shared {
             metered_activity: Mutex::new(HashMap::new()),
             refused: AtomicU64::new(0),
             refusals: Mutex::new(RefusalTracker::new(cooldown)),
-            blocked_counts: Mutex::new(BTreeMap::new()),
+            blocked_counts: Mutex::new(AttributedBlockedWebsiteCounts::default()),
             ports,
             slots: Mutex::new(Slots::default()),
             max,
@@ -332,19 +338,29 @@ impl Shared {
     }
 
     fn record_blocked(&self, domain: &str, block_id: Option<&str>) {
-        if DOH_HOSTS.contains(&domain) {
+        if is_doh_host(domain) {
             return;
         }
-        let key = (
-            domain.to_string(),
-            block_id.filter(|id| !id.is_empty()).map(str::to_string),
-        );
+        let normalized_block_id = block_id.filter(|id| !id.is_empty());
+        let key = (domain.to_string(), normalized_block_id.map(str::to_string));
         let mut counts = self
             .blocked_counts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = counts.entry(key).or_default();
-        *entry = entry.saturating_add(1);
+        if let Some(entry) = counts.domains.get_mut(&key) {
+            *entry = entry.saturating_add(1);
+        } else if counts.domains.len() < MAX_BLOCKED_COUNT_DOMAINS {
+            counts.domains.insert(key, 1);
+        } else {
+            counts.overflow = counts.overflow.saturating_add(1);
+            if let Some(bid) = normalized_block_id {
+                if let Some(entry) = counts.overflow_by_block.get_mut(bid) {
+                    *entry = entry.saturating_add(1);
+                } else if counts.overflow_by_block.len() < MAX_BLOCKED_COUNT_DOMAINS {
+                    counts.overflow_by_block.insert(bid.to_string(), 1);
+                }
+            }
+        }
     }
 
     fn record_blocked_host(&self, host: &str, rules: &WebRules, block_id: Option<&str>) {
@@ -358,7 +374,7 @@ impl Shared {
         }
     }
 
-    fn drain_blocked_counts_attributed(&self) -> BTreeMap<(String, Option<String>), u32> {
+    fn drain_blocked_counts_attributed(&self) -> AttributedBlockedWebsiteCounts {
         std::mem::take(
             &mut *self
                 .blocked_counts
@@ -367,13 +383,17 @@ impl Shared {
         )
     }
 
-    fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
-        let mut totals: BTreeMap<String, u32> = BTreeMap::new();
-        for ((domain, _), count) in self.drain_blocked_counts_attributed() {
-            let entry = totals.entry(domain).or_default();
+    fn drain_blocked_counts(&self) -> BlockedWebsiteCounts {
+        let attributed = self.drain_blocked_counts_attributed();
+        let mut domains: BTreeMap<String, u32> = BTreeMap::new();
+        for ((domain, _), count) in attributed.domains {
+            let entry = domains.entry(domain).or_default();
             *entry = entry.saturating_add(count);
         }
-        totals
+        BlockedWebsiteCounts {
+            domains,
+            overflow: attributed.overflow,
+        }
     }
 
     /// Connections one user may have: most, but never all, so others can
@@ -548,11 +568,11 @@ impl Proxy {
         self.shared.drain_refusals()
     }
 
-    pub fn drain_blocked_counts(&self) -> BTreeMap<String, u32> {
+    pub fn drain_blocked_counts(&self) -> BlockedWebsiteCounts {
         self.shared.drain_blocked_counts()
     }
 
-    pub fn drain_blocked_counts_attributed(&self) -> BTreeMap<(String, Option<String>), u32> {
+    pub fn drain_blocked_counts_attributed(&self) -> AttributedBlockedWebsiteCounts {
         self.shared.drain_blocked_counts_attributed()
     }
 

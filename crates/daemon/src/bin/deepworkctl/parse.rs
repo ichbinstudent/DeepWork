@@ -431,6 +431,19 @@ pub(crate) fn parse_freeze_cmd(args: &[&str]) -> Result<FreezeCmd, String> {
     }
 }
 
+fn prompt_yes_no(
+    prompt: &str,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> std::io::Result<bool> {
+    write!(writer, "{prompt}")?;
+    writer.flush()?;
+    let mut answer = String::new();
+    reader.read_line(&mut answer)?;
+    let trimmed = answer.trim();
+    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+}
+
 /// Prompt for confirmation before skipping or weakening a freeze schedule,
 /// unless `--yes` was passed.
 pub(crate) fn confirm_freeze_schedule_action(
@@ -449,12 +462,7 @@ pub(crate) fn confirm_freeze_schedule_action(
             "refusing to {action} without a terminal; pass --yes to confirm"
         ));
     }
-    write!(writer, "{prompt} [y/N] ").map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    reader.read_line(&mut answer).map_err(|e| e.to_string())?;
-    let trimmed = answer.trim();
-    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+    prompt_yes_no(&format!("{prompt} [y/N] "), reader, writer).map_err(|e| e.to_string())
 }
 
 /// Prompt for confirmation before starting a freeze, unless `--yes` was passed.
@@ -465,24 +473,12 @@ pub(crate) fn confirm_freeze(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
 ) -> Result<bool, String> {
-    if yes {
-        return Ok(true);
-    }
-    if !is_tty {
-        return Err("refusing to freeze without a terminal; pass --yes to confirm".into());
-    }
     let duration = format_duration(minutes as f64 * 60.0);
     let until = format_time(now() + minutes as f64 * 60.0);
-    write!(
-        writer,
-        "Freeze this computer for {duration} (until {until})? It will stay locked until the timer ends. [y/N] "
-    )
-    .map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    reader.read_line(&mut answer).map_err(|e| e.to_string())?;
-    let trimmed = answer.trim();
-    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+    let prompt = format!(
+        "Freeze this computer for {duration} (until {until})? It will stay locked until the timer ends."
+    );
+    confirm_freeze_schedule_action(&prompt, "freeze", yes, is_tty, reader, writer)
 }
 
 /// Parsed arguments for `deepworkctl start`.
@@ -707,12 +703,7 @@ pub(crate) fn confirm_strict_start(
             "You will have a 60-second undo grace window to stop it before the lock arms."
         );
     }
-    write!(writer, "Confirm start? [y/N]: ")?;
-    writer.flush()?;
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+    prompt_yes_no("Confirm start? [y/N]: ", reader, writer)
 }
 
 pub(crate) fn confirm_strict_schedule(
@@ -732,12 +723,7 @@ pub(crate) fn confirm_strict_schedule(
         format_time(end_ts),
     );
     let _ = writeln!(writer, "Lock rule: {}.", block.config.lock.description());
-    write!(writer, "Confirm schedule? [y/N]: ")?;
-    writer.flush()?;
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+    prompt_yes_no("Confirm schedule? [y/N]: ", reader, writer)
 }
 
 pub(crate) fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Result<&'a BlockStatus, String> {

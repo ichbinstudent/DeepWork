@@ -182,3 +182,9 @@
   background: color-mix(in srgb, currentColor 6%, transparent);
 }
 
+/* ---------- keyboard-focusable scroll regions ---------- */
+scrolledwindow:focus:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 80%, transparent);
+  outline-offset: -2px;
+}
+

@@ -81,7 +81,7 @@ fn starter_block_config_uses_unlocked_list_references() {
         let expected_lists: Vec<String> = t.lists.iter().map(|s| (*s).to_string()).collect();
         assert_eq!(cfg.lists, expected_lists);
         assert!(
-            !cfg.blocks_nothing(),
+            !cfg.blocks_nothing_with(&[]),
             "starter '{}' must block at least one website or app",
             t.id
         );

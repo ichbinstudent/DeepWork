@@ -14,9 +14,9 @@ use crate::a11y;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    AsyncFocusGuard, decorative_gicon, decorative_icon, focus_listbox, has_focus_within,
-    icon_button_labeled, pill, plural, present_alert_dialog_with_focus, rebuild_listbox,
-    set_control_name, set_row_key,
+    AsyncFocusGuard, ReadImportError, decorative_gicon, decorative_icon, focus_listbox,
+    has_focus_within, icon_button_labeled, pill, plural, present_alert_dialog_with_focus,
+    read_file_bounded_async, rebuild_listbox, set_control_name, set_row_key,
 };
 
 pub(crate) const PAGE_SIZE: usize = 100;
@@ -689,88 +689,13 @@ fn render_exceptions(ed: &Rc<Editor>) {
 /// Maximum file size accepted by `Import…` (32 MiB) so accidentally picking
 /// a huge binary file cannot exhaust memory.
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
-const READ_CHUNK_BYTES: usize = 64 * 1024;
-
-#[derive(Debug)]
-enum ReadImportError {
-    Cancelled,
-    TooLarge(usize),
-    Io(glib::Error),
-}
-
-fn classify_gio_error(err: glib::Error) -> ReadImportError {
-    if err.matches(gio::IOErrorEnum::Cancelled) {
-        ReadImportError::Cancelled
-    } else {
-        ReadImportError::Io(err)
-    }
-}
-
-async fn read_file_bounded_async(
-    file: &gio::File,
-    max_bytes: usize,
-    cancellable: &gio::Cancellable,
-) -> Result<Vec<u8>, ReadImportError> {
-    if cancellable.is_cancelled() {
-        return Err(ReadImportError::Cancelled);
-    }
-    let (tx, rx) = async_channel::bounded(1);
-    file.read_async(glib::Priority::DEFAULT, Some(cancellable), move |res| {
-        let _ = tx.send_blocking(res);
-    });
-    let stream = match rx.recv().await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(classify_gio_error(e)),
-        Err(_) => return Err(ReadImportError::Cancelled),
-    };
-
-    let mut buf = Vec::new();
-    loop {
-        if cancellable.is_cancelled() {
-            stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-            return Err(ReadImportError::Cancelled);
-        }
-        let remaining = max_bytes.saturating_sub(buf.len());
-        let chunk_len = READ_CHUNK_BYTES.min(remaining + 1);
-        let (tx, rx) = async_channel::bounded(1);
-        stream.read_bytes_async(
-            chunk_len,
-            glib::Priority::DEFAULT,
-            Some(cancellable),
-            move |res| {
-                let _ = tx.send_blocking(res);
-            },
-        );
-        let chunk = match rx.recv().await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => {
-                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-                return Err(classify_gio_error(e));
-            }
-            Err(_) => {
-                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-                return Err(ReadImportError::Cancelled);
-            }
-        };
-        if chunk.is_empty() {
-            break;
-        }
-        if buf.len() + chunk.len() > max_bytes {
-            stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-            return Err(ReadImportError::TooLarge(max_bytes));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-    Ok(buf)
-}
 
 async fn import_file_async(
     file: gio::File,
     max_bytes: usize,
     cancellable: gio::Cancellable,
 ) -> Result<lists::ParsedDomainList, ReadImportError> {
-    let bytes = read_file_bounded_async(&file, max_bytes, &cancellable).await?;
+    let bytes = read_file_bounded_async(&file, max_bytes, Some(&cancellable)).await?;
     if cancellable.is_cancelled() {
         return Err(ReadImportError::Cancelled);
     }
@@ -1344,10 +1269,14 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     render_apps(ed);
 }
 
+pub(crate) fn should_show_window_titles(caps: &Capabilities, rule_count: usize) -> bool {
+    caps.window_titles || rule_count > 0
+}
+
 fn window_title_group_description(caps: &Capabilities) -> String {
     if caps.window_titles {
-        "Windows whose title matches a pattern are asked to close while the block is on. \
-         Use * as a wildcard (case-insensitive)."
+        "Windows whose title matches are asked to close while the block is on. \
+         Plain text matches anywhere in a title (case-insensitive); use * for wildcard patterns."
             .to_string()
     } else if caps.os == "Linux" {
         "Blocking by window title isn't available on Wayland sessions yet (supported on \
@@ -1365,6 +1294,13 @@ fn window_title_group_description(caps: &Capabilities) -> String {
 pub(super) fn render_window_titles(ed: &Rc<Editor>) {
     let list = ed.draft.borrow().config.window_titles.clone();
     let caps = ed.ctx.store.capabilities();
+    let visible = should_show_window_titles(&caps, list.len());
+    if !visible {
+        if !ed.add_window_title.text().is_empty() {
+            ed.add_window_title.set_text("");
+        }
+        ed.window_title_error.clear();
+    }
     ed.window_titles_group
         .set_description(Some(&window_title_group_description(&caps)));
     ed.window_titles_group.set_title(&if list.is_empty() {
@@ -1375,9 +1311,14 @@ pub(super) fn render_window_titles(ed: &Rc<Editor>) {
     ed.add_window_title.set_sensitive(caps.window_titles);
     rebuild_listbox(
         &ed.window_titles,
-        &[ed.add_window_title.upcast_ref()],
+        &[
+            ed.add_window_title.upcast_ref(),
+            ed.add_app.upcast_ref(),
+            ed.add_site.upcast_ref(),
+        ],
         |titles_box| {
             titles_box.set_visible(!list.is_empty());
+            ed.window_titles_group.set_visible(visible);
             for pattern in list.iter().rev() {
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(pattern).as_str())

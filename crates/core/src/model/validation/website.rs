@@ -2,7 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasher, Hash};
 
-use super::{ValidationError, invalid, wildcard_matches};
+use super::{ValidationError, invalid};
 
 /// Whether `domain` equals `rule` or is a subdomain of `rule` (both lowercase
 /// bare hostnames).
@@ -215,6 +215,39 @@ pub fn website_rule_has_wildcard(rule: &str) -> bool {
     rule.contains('*')
 }
 
+/// Iterative two-pointer wildcard matcher with an implicit trailing `*`
+/// (returns `true` once `pattern` has been fully matched against a prefix of
+/// `text`).
+fn wildcard_prefix_matches(text: &[u8], pattern: &[u8]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi == pattern.len() {
+            return true;
+        }
+        if pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pattern[pi] == text[ti] {
+            ti += 1;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
 /// Prefix-aware wildcard check: returns true if `broader_path` (with implicit
 /// trailing `*`, matching Chromium URL filter and Firefox `WebsiteFilter`
 /// `*://host/path*` prefix semantics) matches `narrower_path`.
@@ -225,16 +258,7 @@ fn path_pattern_covers(narrower_path: &str, broader_path: &str) -> bool {
     if !broader_path.contains('*') {
         return narrower_path.starts_with(broader_path);
     }
-    // Append an implicit trailing `*` if not already present so
-    // `reddit.com/r/*/top` covers `reddit.com/r/all/top/week`.
-    let with_star;
-    let pattern = if broader_path.ends_with('*') {
-        broader_path
-    } else {
-        with_star = format!("{broader_path}*");
-        &with_star
-    };
-    wildcard_matches(narrower_path.as_bytes(), pattern.as_bytes(), b'*')
+    wildcard_prefix_matches(narrower_path.as_bytes(), broader_path.as_bytes())
 }
 
 /// Whether two normalized URL path patterns (each with implicit trailing `*`,

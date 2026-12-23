@@ -11,7 +11,8 @@ use super::{
     PAGE_SIZE, ReadImportError, allow_only_subtitle, filter_and_paginate, format_count,
     format_domain_search_announcement, format_group_title, format_import_summary_with_exceptions,
     format_show_more_announcement, format_show_more_label, import_file_async,
-    website_group_description, website_group_description_for_rules,
+    should_show_window_titles, website_group_description, website_group_description_for_rules,
+    window_title_group_description,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -382,4 +383,37 @@ fn filter_and_paginate_handles_pagination_search_and_20k_domains() {
     assert_eq!(none.matched, 0);
     assert!(none.visible.is_empty());
     assert_eq!(none.remaining, 0);
+}
+
+#[test]
+fn window_title_copy_explains_plain_substring_and_wildcards_and_visibility_hides_empty_unsupported()
+{
+    let supported = Capabilities::all("Linux");
+    let desc = window_title_group_description(&supported);
+    assert!(desc.contains("Plain text matches anywhere in a title"));
+    assert!(desc.contains("case-insensitive"));
+    assert!(desc.contains('*'));
+    assert!(should_show_window_titles(&supported, 0));
+    assert!(should_show_window_titles(&supported, 2));
+
+    let wayland = Capabilities {
+        window_titles: false,
+        ..Capabilities::all("Linux")
+    };
+    let wayland_desc = window_title_group_description(&wayland);
+    assert!(wayland_desc.contains("Wayland"));
+    assert!(wayland_desc.contains("Existing rules are kept"));
+    assert!(!should_show_window_titles(&wayland, 0));
+    assert!(should_show_window_titles(&wayland, 1));
+
+    let macos = Capabilities {
+        os: "macOS".into(),
+        window_titles: false,
+        ..Default::default()
+    };
+    let macos_desc = window_title_group_description(&macos);
+    assert!(macos_desc.contains("macOS"));
+    assert!(macos_desc.contains("Existing rules are kept"));
+    assert!(!should_show_window_titles(&macos, 0));
+    assert!(should_show_window_titles(&macos, 1));
 }
