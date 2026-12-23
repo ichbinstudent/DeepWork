@@ -14,8 +14,8 @@ use super::schedule::{
     next_schedule_start_in, schedule_window_in, today_key, today_key_in,
 };
 use super::validation::{
-    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, website_rule_covered_by,
-    website_rule_host,
+    domain_matches_set, is_bare_domain_rule, is_path_or_wildcard_rule, pomodoro_weakened,
+    website_rule_covered_by, website_rule_host,
 };
 
 /// What a block's own website rules mean.
@@ -881,24 +881,92 @@ impl Block {
         self.window(now).is_some()
     }
 
-    /// Active Pomodoro rhythm at `now`: the manual-session override while a
-    /// manual session is active, otherwise the saved [`BlockConfig`] rhythm.
-    pub fn effective_pomodoro(&self, now: f64) -> PomodoroOverride {
+    /// Whether any non-manual enforcement window (weekly schedule, one-off
+    /// session, or daily usage exhaustion) is active at `now`.
+    pub fn non_manual_window_active(&self, now: f64) -> bool {
+        self.non_manual_window_active_in(now, &current_zone())
+    }
+
+    /// [`Block::non_manual_window_active`] evaluated in `zone`.
+    pub fn non_manual_window_active_in(&self, now: f64, zone: &TimeZone) -> bool {
+        self.sched_window_in(now, zone).is_some()
+            || self.one_off_window(now).is_some()
+            || self.usage_window_in(now, zone).is_some()
+    }
+
+    /// [`Block::non_manual_window_active`] using a precomputed [`CompiledSchedule`],
+    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
+    pub fn non_manual_window_active_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        self.sched_window_at(now, compiled, mow).is_some()
+            || self.one_off_window(now).is_some()
+            || self.usage_window_in(now, zone).is_some()
+    }
+
+    /// Active Pomodoro rhythm at `now`, given whether a non-manual window
+    /// (weekly schedule, one-off session, or daily usage exhaustion) is active.
+    ///
+    /// A weakening manual-session override applies only when no non-manual
+    /// window is active; stricter overrides (such as disabling breaks) remain
+    /// allowed during overlapping windows.
+    pub fn effective_pomodoro_for_window(
+        &self,
+        now: f64,
+        non_manual_active: bool,
+    ) -> PomodoroOverride {
+        let base = self.config.pomodoro_config();
         if self.session_active(now)
             && let Some(ov) = self.rt.pomodoro_override
+            && (!non_manual_active || !pomodoro_weakened(base, ov))
         {
             ov
         } else {
-            self.config.pomodoro_config()
+            base
         }
+    }
+
+    /// Active Pomodoro rhythm at `now`: a weakening manual-session override
+    /// applies only when no scheduled, one-off, or daily-usage-exhausted window
+    /// is active; otherwise the saved [`BlockConfig`] rhythm applies.
+    pub fn effective_pomodoro(&self, now: f64) -> PomodoroOverride {
+        self.effective_pomodoro_for_window(now, self.non_manual_window_active(now))
+    }
+
+    /// [`Block::effective_pomodoro`] evaluated in `zone`.
+    pub fn effective_pomodoro_in(&self, now: f64, zone: &TimeZone) -> PomodoroOverride {
+        self.effective_pomodoro_for_window(now, self.non_manual_window_active_in(now, zone))
+    }
+
+    /// [`Block::effective_pomodoro`] using a precomputed [`CompiledSchedule`],
+    /// `mow = minute_of_week_in(now, zone)`, and `zone`.
+    pub fn effective_pomodoro_at(
+        &self,
+        now: f64,
+        compiled: &CompiledSchedule,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> PomodoroOverride {
+        self.effective_pomodoro_for_window(
+            now,
+            self.non_manual_window_active_at(now, compiled, mow, zone),
+        )
     }
 
     /// Detailed Pomodoro state when Pomodoro breaks are active at `now`.
     pub fn pomodoro_detail(&self, now: f64) -> Option<PomodoroDetail> {
-        if !self.effective_pomodoro(now).is_enabled() {
+        let non_manual_active = self.non_manual_window_active(now);
+        if !self
+            .effective_pomodoro_for_window(now, non_manual_active)
+            .is_enabled()
+        {
             return None;
         }
-        self.pomodoro_detail_for_window(now, self.window(now))
+        self.pomodoro_detail_for_window_scoped(now, self.window(now), non_manual_active)
     }
 
     /// [`Block::pomodoro_detail`] computed from an already-resolved active `window`.
@@ -907,7 +975,18 @@ impl Block {
         now: f64,
         window: Option<(f64, f64)>,
     ) -> Option<PomodoroDetail> {
-        let cfg = self.effective_pomodoro(now);
+        self.pomodoro_detail_for_window_scoped(now, window, self.non_manual_window_active(now))
+    }
+
+    /// [`Block::pomodoro_detail`] computed from an already-resolved active
+    /// `window` and `non_manual_active` flag.
+    pub fn pomodoro_detail_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> Option<PomodoroDetail> {
+        let cfg = self.effective_pomodoro_for_window(now, non_manual_active);
         if !cfg.is_enabled() {
             return None;
         }
@@ -1005,6 +1084,18 @@ impl Block {
             .map(|d| (d.phase.is_break(), d.seconds_until_switch))
     }
 
+    /// [`Block::pomodoro`] computed from an already-resolved active `window`
+    /// and `non_manual_active` flag.
+    pub fn pomodoro_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> Option<(bool, f64)> {
+        self.pomodoro_detail_for_window_scoped(now, window, non_manual_active)
+            .map(|d| (d.phase.is_break(), d.seconds_until_switch))
+    }
+
     pub fn paused(&self, now: f64) -> bool {
         self.rt.pause_until > now
     }
@@ -1018,6 +1109,20 @@ impl Block {
         self.paused(now) || self.pomodoro_for_window(now, window).is_some_and(|p| p.0)
     }
 
+    /// [`Block::on_break`] computed from an already-resolved active `window`
+    /// and `non_manual_active` flag.
+    pub fn on_break_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> bool {
+        self.paused(now)
+            || self
+                .pomodoro_for_window_scoped(now, window, non_manual_active)
+                .is_some_and(|p| p.0)
+    }
+
     pub fn enforcing(&self, now: f64) -> bool {
         self.in_window(now) && !self.on_break(now)
     }
@@ -1025,6 +1130,17 @@ impl Block {
     /// [`Block::enforcing`] computed from an already-resolved active `window`.
     pub fn enforcing_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
         window.is_some() && !self.on_break_for_window(now, window)
+    }
+
+    /// [`Block::enforcing`] computed from an already-resolved active `window`
+    /// and `non_manual_active` flag.
+    pub fn enforcing_for_window_scoped(
+        &self,
+        now: f64,
+        window: Option<(f64, f64)>,
+        non_manual_active: bool,
+    ) -> bool {
+        window.is_some() && !self.on_break_for_window_scoped(now, window, non_manual_active)
     }
 
     /// The "protect settings until" date is in force. It follows the lock

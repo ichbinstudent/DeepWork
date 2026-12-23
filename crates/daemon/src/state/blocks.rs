@@ -3,7 +3,7 @@ use std::sync::Arc;
 use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, ExitCooldownAction, LockKind, WebsiteMode,
-    minute_of_week_in, validate_config_with_lists_at, weakening_reasons_with,
+    minute_of_week_in, pomodoro_weakened, validate_config_with_lists_at, weakening_reasons_with,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -44,8 +44,18 @@ fn adjust_pomodoro_cycle_start(b: &mut Block, new: &BlockConfig, now: f64) -> bo
     let Some((start, _)) = b.window(now) else {
         return false;
     };
-    let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
-        || b.config.pomodoro_config() == new.pomodoro_config();
+    let non_manual_active = b.non_manual_window_active(now);
+    let old_effective = b.effective_pomodoro_for_window(now, non_manual_active);
+    let new_base = new.pomodoro_config();
+    let new_effective = if b.session_active(now)
+        && let Some(ov) = b.rt.pomodoro_override
+        && (!non_manual_active || !pomodoro_weakened(new_base, ov))
+    {
+        ov
+    } else {
+        new_base
+    };
+    let same = old_effective == new_effective;
     let next_cycle_start = if !same {
         now
     } else if (start..=now).contains(&b.rt.cycle_start) {
