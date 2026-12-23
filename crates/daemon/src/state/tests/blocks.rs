@@ -3614,3 +3614,266 @@ fn one_off_session_lock_protection_warnings_and_clock_jump() {
     assert!(cancel_ok.ok, "{:?}", cancel_ok.error);
     assert!(d.p.blocks[0].config.one_off_sessions.is_empty());
 }
+
+#[test]
+fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_locks() {
+    // 1. Live password update keeps the new hash and clears self.p.guesses.
+    let (password, wrong) = test_password();
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "PwBlock".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Password,
+            ..Default::default()
+        },
+        Some(&password),
+    );
+    let old_hash = d.p.blocks[0].password_hash.clone();
+    d.p.guesses.insert(id.clone(), (2, T + 60.0));
+    d.runtime_dirty = false;
+
+    let new_pw = format!("{wrong}-next-2026");
+    let r = d.handle(
+        Request::UpdateBlock {
+            id: id.clone(),
+            config: (*d.p.blocks[0].config).clone(),
+            password: Some(new_pw),
+        },
+        T + 1.0,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert!(!d.p.blocks[0].password_hash.is_empty());
+    assert_ne!(d.p.blocks[0].password_hash, old_hash);
+    assert!(!d.p.guesses.contains_key(&id));
+    assert!(d.runtime_dirty);
+
+    // 2. protect_boot_id refreshes only when protect_until changes to a future timestamp.
+    let mut dp = Daemon::new(
+        Persisted::default(),
+        "boot-new".into(),
+        Capabilities::all("test"),
+    );
+    let prot_id = dp
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Prot".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Restart,
+                    protect_until: T + DAY,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    dp.p.blocks[0].rt.protect_boot_id = "boot-old".into();
+    dp.runtime_dirty = false;
+
+    let mut same_prot = (*dp.p.blocks[0].config).clone();
+    same_prot.websites.push("x.com".into());
+    assert!(
+        dp.handle(
+            Request::UpdateBlock {
+                id: prot_id.clone(),
+                config: same_prot.clone(),
+                password: None,
+            },
+            T + 5.0,
+        )
+        .ok
+    );
+    assert_eq!(dp.p.blocks[0].rt.protect_boot_id, "boot-old");
+    assert!(!dp.runtime_dirty);
+
+    same_prot.protect_until = T + 2.0 * DAY;
+    assert!(
+        dp.handle(
+            Request::UpdateBlock {
+                id: prot_id,
+                config: same_prot,
+                password: None,
+            },
+            T + 10.0,
+        )
+        .ok
+    );
+    assert_eq!(dp.p.blocks[0].rt.protect_boot_id, "boot-new");
+    assert!(dp.runtime_dirty);
+
+    // 3. Pomodoro cycle_start preserves rhythm when unchanged and resets when changed.
+    let (mut dpomo, pomo_id) = daemon_with(
+        BlockConfig {
+            name: "Pomo".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            break_every: 25,
+            break_length: 5,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        dpomo
+            .handle(
+                Request::StartBlock {
+                    id: pomo_id.clone(),
+                    minutes: 60,
+                    pomodoro: None,
+                },
+                T,
+            )
+            .ok
+    );
+    assert_eq!(dpomo.p.blocks[0].rt.cycle_start, T);
+    dpomo.runtime_dirty = false;
+
+    let mut same_pomo = (*dpomo.p.blocks[0].config).clone();
+    same_pomo.websites.push("x.com".into());
+    assert!(
+        dpomo
+            .handle(
+                Request::UpdateBlock {
+                    id: pomo_id.clone(),
+                    config: same_pomo.clone(),
+                    password: None,
+                },
+                T + 120.0,
+            )
+            .ok
+    );
+    assert_eq!(dpomo.p.blocks[0].rt.cycle_start, T);
+    assert!(!dpomo.runtime_dirty);
+
+    same_pomo.break_every = 30;
+    assert!(
+        dpomo
+            .handle(
+                Request::UpdateBlock {
+                    id: pomo_id,
+                    config: same_pomo,
+                    password: None,
+                },
+                T + 180.0,
+            )
+            .ok
+    );
+    assert_eq!(dpomo.p.blocks[0].rt.cycle_start, T + 180.0);
+    assert!(dpomo.runtime_dirty);
+
+    // 4. Leaving Random and Cooldown locks invalidates stale challenges, backoff, and cooldowns.
+    let (mut dl, rand_id) = daemon_with(
+        BlockConfig {
+            name: "Rand".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Random,
+            random_length: 20,
+            ..Default::default()
+        },
+        None,
+    );
+    let cool_id = dl
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Cool".into(),
+                    websites: vec!["x.com".into()],
+                    lock: LockKind::Cooldown,
+                    cooldown_minutes: 5,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        dl.handle(
+            Request::StartBlock {
+                id: rand_id.clone(),
+                minutes: 10,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let after_grace = T + STRICT_UNDO_GRACE + 1.0;
+    assert!(
+        dl.handle(
+            Request::UnlockChallenge {
+                id: rand_id.clone(),
+                scope: UnlockScope::Session,
+            },
+            after_grace,
+        )
+        .ok
+    );
+    dl.random_backoff
+        .insert(rand_id.clone(), (1, after_grace + 30.0));
+    dl.p.blocks
+        .iter_mut()
+        .find(|b| b.id == cool_id)
+        .unwrap()
+        .rt
+        .cooldown_unlock_at = T + 300.0;
+    dl.announced_cooldowns
+        .insert(cool_id.clone(), (T + 300.0) as i64);
+
+    let after_session = T + 700.0;
+    assert!(
+        dl.handle(
+            Request::UpdateBlock {
+                id: rand_id.clone(),
+                config: BlockConfig {
+                    name: "Rand".into(),
+                    websites: vec!["reddit.com".into()],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            after_session,
+        )
+        .ok
+    );
+    assert!(!dl.challenges.contains_key(&rand_id));
+    assert!(!dl.random_backoff.contains_key(&rand_id));
+    assert!(!dl.challenge_requests.contains_key(&rand_id));
+
+    dl.runtime_dirty = false;
+    assert!(
+        dl.handle(
+            Request::UpdateBlock {
+                id: cool_id.clone(),
+                config: BlockConfig {
+                    name: "Cool".into(),
+                    websites: vec!["x.com".into()],
+                    lock: LockKind::Strict,
+                    ..Default::default()
+                },
+                password: None,
+            },
+            after_session,
+        )
+        .ok
+    );
+    assert!(!dl.announced_cooldowns.contains_key(&cool_id));
+    assert_eq!(
+        dl.p.blocks
+            .iter()
+            .find(|b| b.id == cool_id)
+            .unwrap()
+            .rt
+            .cooldown_unlock_at,
+        0.0
+    );
+    assert!(dl.runtime_dirty);
+}
