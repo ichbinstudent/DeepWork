@@ -14,7 +14,10 @@ use super::start::{
     pomodoro_rounds_minutes, start_pomodoro_override,
 };
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
-use super::unlock::format_after_unlock_toast;
+use super::unlock::{
+    ChallengeInputOutcome, evaluate_challenge_input, format_after_unlock_toast,
+    non_interactive_unlock_explanation,
+};
 use crate::window::CustomListRefreshGuard;
 
 #[test]
@@ -462,4 +465,222 @@ fn custom_list_refresh_guard_tracks_per_list_transitions() {
     assert!(guard.finish("list-b"));
     assert!(!guard.is_refreshing("list-a"));
     assert!(!guard.is_refreshing("list-b"));
+}
+
+#[test]
+fn non_interactive_unlock_explanation_covers_lock_kinds_and_contexts() {
+    let protect_until = 1_800_003_600.0;
+    let sched_start = 1_800_001_800.0;
+    let expected_until = deepwork_core::format_time(protect_until);
+    let expected_start = deepwork_core::format_time(sched_start);
+
+    let make = |lock: LockKind| BlockStatus {
+        id: "b1".into(),
+        config: BlockConfig {
+            name: "Deep Focus".into(),
+            lock,
+            protect_until,
+            ..Default::default()
+        },
+        active: true,
+        ..Default::default()
+    };
+
+    // Strict active session.
+    let (h, b) =
+        non_interactive_unlock_explanation(&make(LockKind::Strict), UnlockScope::Session).unwrap();
+    assert_eq!(h, "Strict lock");
+    assert_eq!(
+        b,
+        "“Deep Focus” can't be unlocked. It ends on its own when the time is up."
+    );
+
+    // Hardcore active session.
+    let (h, b) =
+        non_interactive_unlock_explanation(&make(LockKind::Hardcore), UnlockScope::Session)
+            .unwrap();
+    assert_eq!(h, "Hardcore lock");
+    assert_eq!(
+        b,
+        "“Deep Focus” can't be unlocked. It ends on its own when the time is up."
+    );
+
+    // Strict protected_only settings unlock.
+    let mut strict_prot = make(LockKind::Strict);
+    strict_prot.active = false;
+    strict_prot.protected = true;
+    let (h, b) = non_interactive_unlock_explanation(&strict_prot, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Strict lock");
+    assert_eq!(
+        b,
+        format!("“Deep Focus” is strict, so its settings stay protected until {expected_until}.")
+    );
+
+    // Hardcore commitment_only with and without next_sched_start.
+    let mut hardcore_commit = make(LockKind::Hardcore);
+    hardcore_commit.active = false;
+    hardcore_commit.commitment_locked = true;
+    hardcore_commit.next_sched_start = Some(sched_start);
+    let (h, b) =
+        non_interactive_unlock_explanation(&hardcore_commit, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Scheduled window committed");
+    assert_eq!(
+        b,
+        format!(
+            "“Deep Focus” starts soon ({expected_start}) and is locked in. Hardcore blocks can't be skipped, paused, or weakened once committed."
+        )
+    );
+
+    hardcore_commit.next_sched_start = None;
+    let (h, b) =
+        non_interactive_unlock_explanation(&hardcore_commit, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Scheduled window committed");
+    assert_eq!(
+        b,
+        "“Deep Focus” starts soon and is locked in. Hardcore blocks can't be skipped, paused, or weakened once committed."
+    );
+
+    // Strict commitment_only without next_sched_start uses "Strict" wording.
+    let mut strict_commit = make(LockKind::Strict);
+    strict_commit.active = false;
+    strict_commit.commitment_locked = true;
+    let (h, b) = non_interactive_unlock_explanation(&strict_commit, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Scheduled window committed");
+    assert!(b.contains("Strict blocks can't be skipped"));
+
+    // Restart: active, protected_only, commitment_only (with & without next_sched_start).
+    let (h, b) =
+        non_interactive_unlock_explanation(&make(LockKind::Restart), UnlockScope::Session).unwrap();
+    assert_eq!(h, "Unlocks after a restart");
+    assert_eq!(
+        b,
+        "“Deep Focus” unlocks after you restart your computer. Blocking stays on until then."
+    );
+
+    let mut restart_prot = make(LockKind::Restart);
+    restart_prot.active = false;
+    restart_prot.protected = true;
+    let (h, b) = non_interactive_unlock_explanation(&restart_prot, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Unlocks after a restart");
+    assert_eq!(
+        b,
+        format!(
+            "“Deep Focus” stays protected until you restart your computer (or until {expected_until})."
+        )
+    );
+
+    let mut restart_commit = make(LockKind::Restart);
+    restart_commit.active = false;
+    restart_commit.commitment_locked = true;
+    restart_commit.next_sched_start = Some(sched_start);
+    let (h, b) =
+        non_interactive_unlock_explanation(&restart_commit, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Unlocks after a restart");
+    assert_eq!(
+        b,
+        format!(
+            "“Deep Focus” starts soon ({expected_start}) and is committed until you restart your computer."
+        )
+    );
+
+    restart_commit.next_sched_start = None;
+    let (h, b) =
+        non_interactive_unlock_explanation(&restart_commit, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Unlocks after a restart");
+    assert_eq!(
+        b,
+        "“Deep Focus” starts soon and is committed until you restart your computer."
+    );
+
+    // LockKind::None when protected vs unprotected.
+    let mut none_prot = make(LockKind::None);
+    none_prot.protected = true;
+    let (h, b) = non_interactive_unlock_explanation(&none_prot, UnlockScope::Settings).unwrap();
+    assert_eq!(h, "Settings are protected");
+    assert_eq!(
+        b,
+        format!("“Deep Focus” is protected until {expected_until}.")
+    );
+
+    assert!(
+        non_interactive_unlock_explanation(&make(LockKind::None), UnlockScope::Session).is_none()
+    );
+
+    // Interactive locks return None so unlock_then opens their respective dialogs.
+    for lock in [LockKind::Random, LockKind::Password, LockKind::Cooldown] {
+        assert!(
+            non_interactive_unlock_explanation(&make(lock), UnlockScope::Session).is_none(),
+            "expected {lock:?} to be interactive"
+        );
+    }
+}
+
+#[test]
+fn evaluate_challenge_input_handles_paste_prefix_mismatch_and_completion() {
+    let challenge = "Ab3!z";
+
+    // Pasting multiple characters at once is rejected.
+    assert!(matches!(
+        evaluate_challenge_input("", "Ab", challenge),
+        ChallengeInputOutcome::PasteRejected { .. }
+    ));
+    assert!(matches!(
+        evaluate_challenge_input("A", "Ab3", challenge),
+        ChallengeInputOutcome::PasteRejected { .. }
+    ));
+
+    // Single matching character advances prefix without mismatch or readiness.
+    assert_eq!(
+        evaluate_challenge_input("", "A", challenge),
+        ChallengeInputOutcome::Evaluated {
+            correct: 1,
+            total: 5,
+            mismatch: None,
+            ready_to_submit: false,
+        }
+    );
+
+    // Mismatch reports 1-indexed first wrong character.
+    assert_eq!(
+        evaluate_challenge_input("Ab", "Abx", challenge),
+        ChallengeInputOutcome::Evaluated {
+            correct: 2,
+            total: 5,
+            mismatch: Some("Character 3 doesn't match the challenge text.".into()),
+            ready_to_submit: false,
+        }
+    );
+
+    // Deleting back to a valid prefix clears mismatch.
+    assert_eq!(
+        evaluate_challenge_input("Abx", "Ab", challenge),
+        ChallengeInputOutcome::Evaluated {
+            correct: 2,
+            total: 5,
+            mismatch: None,
+            ready_to_submit: false,
+        }
+    );
+
+    // Exact match enables submission.
+    assert_eq!(
+        evaluate_challenge_input("Ab3!", "Ab3!z", challenge),
+        ChallengeInputOutcome::Evaluated {
+            correct: 5,
+            total: 5,
+            mismatch: None,
+            ready_to_submit: true,
+        }
+    );
+
+    // Extra trailing character after full match disables submission and flags mismatch.
+    assert_eq!(
+        evaluate_challenge_input("Ab3!z", "Ab3!z?", challenge),
+        ChallengeInputOutcome::Evaluated {
+            correct: 5,
+            total: 5,
+            mismatch: Some("Character 6 doesn't match the challenge text.".into()),
+            ready_to_submit: false,
+        }
+    );
 }

@@ -12,6 +12,8 @@ use crate::a11y;
 use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
 use crate::window::Ctx;
 
+const PASTE_DISABLED_MSG: &str = "Pasting is disabled. Type one character at a time.";
+
 pub(crate) fn format_after_unlock_toast(scope: UnlockScope, name: &str) -> String {
     format!(
         "{} unlocked for “{name}” ({})",
@@ -20,11 +22,11 @@ pub(crate) fn format_after_unlock_toast(scope: UnlockScope, name: &str) -> Strin
     )
 }
 
-pub(super) fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
+fn after_unlock(ctx: &Rc<Ctx>, scope: UnlockScope, name: &str) {
     ctx.toast(&format_after_unlock_toast(scope, name));
 }
 
-pub(super) fn complete_unlock(
+fn complete_unlock(
     ctx: &Rc<Ctx>,
     dialog: &adw::Dialog,
     scope: UnlockScope,
@@ -47,14 +49,72 @@ fn block_paste(entry: &impl IsA<gtk::Widget>, on_paste: Rc<dyn Fn()>) {
     });
 }
 
-pub fn unlock(ctx: &Rc<Ctx>, block: &BlockStatus) {
-    unlock_then(ctx, block, UnlockScope::Session, Rc::new(|| {}));
+fn format_strict_explanation(
+    lock: LockKind,
+    name: &str,
+    protected_only: bool,
+    commitment_only: bool,
+    until: &str,
+    start_at: Option<&str>,
+) -> (&'static str, String) {
+    let heading = if commitment_only {
+        "Scheduled window committed"
+    } else if lock == LockKind::Hardcore {
+        "Hardcore lock"
+    } else {
+        "Strict lock"
+    };
+    let body = if protected_only {
+        format!("“{name}” is strict, so its settings stay protected until {until}.")
+    } else if commitment_only {
+        let kind = if lock == LockKind::Hardcore {
+            "Hardcore"
+        } else {
+            "Strict"
+        };
+        match start_at {
+            Some(start) => format!(
+                "“{name}” starts soon ({start}) and is locked in. {kind} blocks can't be skipped, paused, or weakened once committed."
+            ),
+            None => format!(
+                "“{name}” starts soon and is locked in. {kind} blocks can't be skipped, paused, or weakened once committed."
+            ),
+        }
+    } else {
+        format!("“{name}” can't be unlocked. It ends on its own when the time is up.")
+    };
+    (heading, body)
 }
 
-/// Unlock a running block's session or its protected settings, the way its lock
-/// type allows. `then` runs after a successful unlock.
-pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
-    let name = block.config.name.clone();
+fn format_restart_explanation(
+    name: &str,
+    protected_only: bool,
+    commitment_only: bool,
+    until: &str,
+    start_at: Option<&str>,
+) -> (&'static str, String) {
+    let body = if protected_only {
+        format!("“{name}” stays protected until you restart your computer (or until {until}).")
+    } else if commitment_only {
+        match start_at {
+            Some(start) => format!(
+                "“{name}” starts soon ({start}) and is committed until you restart your computer."
+            ),
+            None => {
+                format!("“{name}” starts soon and is committed until you restart your computer.")
+            }
+        }
+    } else {
+        format!("“{name}” unlocks after you restart your computer. Blocking stays on until then.")
+    };
+    ("Unlocks after a restart", body)
+}
+
+pub(super) fn non_interactive_unlock_explanation(
+    block: &BlockStatus,
+    scope: UnlockScope,
+) -> Option<(&'static str, String)> {
+    let name = &block.config.name;
     let protected_only = scope == UnlockScope::Settings && block.protected && !block.active;
     let commitment_only = scope == UnlockScope::Settings
         && block.commitment_locked
@@ -65,95 +125,101 @@ pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
         .next_sched_start
         .map(format_time)
         .filter(|s| !s.is_empty());
+
     match block.config.lock {
-        LockKind::Strict | LockKind::Hardcore => explain(
-            ctx,
-            if commitment_only {
-                "Scheduled window committed"
-            } else if block.config.lock == LockKind::Hardcore {
-                "Hardcore lock"
-            } else {
-                "Strict lock"
-            },
-            &if protected_only {
-                format!("“{name}” is strict, so its settings stay protected until {until}.")
-            } else if commitment_only {
-                let kind = if block.config.lock == LockKind::Hardcore {
-                    "Hardcore"
-                } else {
-                    "Strict"
-                };
-                match &start_at {
-                    Some(start) => format!(
-                        "“{name}” starts soon ({start}) and is locked in. {kind} blocks can't be skipped, paused, or weakened once committed."
-                    ),
-                    None => format!(
-                        "“{name}” starts soon and is locked in. {kind} blocks can't be skipped, paused, or weakened once committed."
-                    ),
-                }
-            } else {
-                format!("“{name}” can't be unlocked. It ends on its own when the time is up.")
-            },
-        ),
-        LockKind::Restart => explain(
-            ctx,
-            "Unlocks after a restart",
-            &if protected_only {
-                format!(
-                    "“{name}” stays protected until you restart your computer (or until {until})."
-                )
-            } else if commitment_only {
-                match &start_at {
-                    Some(start) => format!(
-                        "“{name}” starts soon ({start}) and is committed until you restart your computer."
-                    ),
-                    None => format!(
-                        "“{name}” starts soon and is committed until you restart your computer."
-                    ),
-                }
-            } else {
-                format!(
-                    "“{name}” unlocks after you restart your computer. Blocking stays on until then."
-                )
-            },
-        ),
-        LockKind::Random => unlock_random(ctx, block, scope, then),
-        LockKind::Password => unlock_password(ctx, block, scope, then),
-        LockKind::Cooldown => unlock_cooldown(ctx, block, scope, then),
-        LockKind::None if block.protected => explain(
-            ctx,
+        LockKind::Strict | LockKind::Hardcore => Some(format_strict_explanation(
+            block.config.lock,
+            name,
+            protected_only,
+            commitment_only,
+            &until,
+            start_at.as_deref(),
+        )),
+        LockKind::Restart => Some(format_restart_explanation(
+            name,
+            protected_only,
+            commitment_only,
+            &until,
+            start_at.as_deref(),
+        )),
+        LockKind::None if block.protected => Some((
             "Settings are protected",
-            &format!("“{name}” is protected until {until}."),
-        ),
-        LockKind::None => {}
+            format!("“{name}” is protected until {until}."),
+        )),
+        LockKind::Random | LockKind::Password | LockKind::Cooldown | LockKind::None => None,
     }
 }
 
-struct UnlockSubmit {
-    ctx: Rc<Ctx>,
-    dialog: adw::Dialog,
-    input: gtk::Widget,
-    error: FormError,
-    go: gtk::Button,
-    id: String,
-    name: String,
-    scope: UnlockScope,
-    in_flight: Rc<Cell<bool>>,
-    then: Rc<dyn Fn()>,
+pub fn unlock(ctx: &Rc<Ctx>, block: &BlockStatus) {
+    unlock_then(ctx, block, UnlockScope::Session, Rc::new(|| {}));
+}
+
+/// Unlock a running block's session or its protected settings, the way its lock
+/// type allows. `then` runs after a successful unlock.
+pub fn unlock_then(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: Rc<dyn Fn()>) {
+    if let Some((heading, body)) = non_interactive_unlock_explanation(block, scope) {
+        explain(ctx, heading, &body);
+        return;
+    }
+    match block.config.lock {
+        LockKind::Random => unlock_random(ctx, block, scope, then),
+        LockKind::Password => unlock_password(ctx, block, scope, then),
+        LockKind::Cooldown => unlock_cooldown(ctx, block, scope, then),
+        LockKind::Strict | LockKind::Hardcore | LockKind::Restart | LockKind::None => {}
+    }
+}
+
+pub(super) struct UnlockSubmit {
+    pub(super) ctx: Rc<Ctx>,
+    pub(super) dialog: adw::Dialog,
+    pub(super) input: Option<gtk::Widget>,
+    pub(super) error: FormError,
+    pub(super) go: gtk::Button,
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) scope: UnlockScope,
+    pub(super) in_flight: Rc<Cell<bool>>,
+    pub(super) then: Rc<dyn Fn()>,
 }
 
 impl UnlockSubmit {
-    fn run(&self, response: String, on_error: impl FnOnce(String, AsyncFocusGuard) + 'static) {
+    pub(super) fn run(
+        &self,
+        response: String,
+        on_error: impl FnOnce(String, AsyncFocusGuard) + 'static,
+    ) {
         if self.in_flight.get() {
             return;
         }
-        let focus_guard = AsyncFocusGuard::capture_any(
-            &[self.go.upcast_ref(), self.input.upcast_ref()],
-            &self.input,
-        );
+        let focus_guard = match &self.input {
+            Some(input) => {
+                AsyncFocusGuard::capture_any(&[self.go.upcast_ref(), input.upcast_ref()], input)
+            }
+            None => AsyncFocusGuard::capture(&self.go),
+        };
         self.in_flight.set(true);
         self.go.set_sensitive(false);
-        self.input.set_sensitive(false);
+        if let Some(input) = &self.input {
+            input.set_sensitive(false);
+        }
+        self.dispatch(response, focus_guard, on_error);
+    }
+
+    pub(super) fn run_prepared(
+        &self,
+        response: String,
+        focus_guard: AsyncFocusGuard,
+        on_error: impl FnOnce(String, AsyncFocusGuard) + 'static,
+    ) {
+        self.dispatch(response, focus_guard, on_error);
+    }
+
+    fn dispatch(
+        &self,
+        response: String,
+        focus_guard: AsyncFocusGuard,
+        on_error: impl FnOnce(String, AsyncFocusGuard) + 'static,
+    ) {
         let (ctx, dialog, error, id, name, scope, in_flight, then) = (
             self.ctx.clone(),
             self.dialog.clone(),
@@ -181,9 +247,178 @@ impl UnlockSubmit {
         );
     }
 
-    fn finish_error(&self) {
+    pub(super) fn finish_error(&self) {
         self.in_flight.set(false);
-        self.input.set_sensitive(true);
+        if let Some(input) = &self.input {
+            input.set_sensitive(true);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ChallengeInputOutcome {
+    PasteRejected {
+        message: &'static str,
+    },
+    Evaluated {
+        correct: usize,
+        total: usize,
+        mismatch: Option<String>,
+        ready_to_submit: bool,
+    },
+}
+
+pub(super) fn evaluate_challenge_input(
+    previous: &str,
+    next: &str,
+    challenge: &str,
+) -> ChallengeInputOutcome {
+    // Typing adds one character at a time; anything bigger is a paste or drop.
+    if next.chars().count() > previous.chars().count() + 1 {
+        return ChallengeInputOutcome::PasteRejected {
+            message: PASTE_DISABLED_MSG,
+        };
+    }
+    let total = challenge.chars().count();
+    let correct = challenge
+        .chars()
+        .zip(next.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mismatch = (next.chars().count() > correct).then(|| {
+        format!(
+            "Character {} doesn't match the challenge text.",
+            correct + 1
+        )
+    });
+    ChallengeInputOutcome::Evaluated {
+        correct,
+        total,
+        mismatch,
+        ready_to_submit: next == challenge,
+    }
+}
+
+struct RandomChallengeController {
+    shown: gtk::Label,
+    entry: gtk::Entry,
+    progress: gtk::Label,
+    submitter: UnlockSubmit,
+    current_challenge: RefCell<String>,
+    last: RefCell<String>,
+    guard: Cell<bool>,
+}
+
+impl RandomChallengeController {
+    fn reset_for_challenge(&self, challenge: String) {
+        let total = challenge.chars().count();
+        self.shown.set_label(&challenge);
+        *self.current_challenge.borrow_mut() = challenge;
+        self.guard.set(true);
+        self.last.borrow_mut().clear();
+        self.entry.set_text("");
+        self.guard.set(false);
+        self.progress.set_label(&format!("0 / {total} correct"));
+        self.submitter.go.set_sensitive(false);
+    }
+
+    fn on_entry_changed(&self, e: &gtk::Entry) {
+        if self.guard.get() {
+            return;
+        }
+        let text = e.text().to_string();
+        let outcome =
+            evaluate_challenge_input(&self.last.borrow(), &text, &self.current_challenge.borrow());
+        match outcome {
+            ChallengeInputOutcome::PasteRejected { message } => {
+                self.guard.set(true);
+                e.set_text(&self.last.borrow());
+                e.set_position(-1);
+                self.guard.set(false);
+                e.error_bell();
+                self.submitter.error.set(message);
+            }
+            ChallengeInputOutcome::Evaluated {
+                correct,
+                total,
+                mismatch,
+                ready_to_submit,
+            } => {
+                *self.last.borrow_mut() = text;
+                self.progress
+                    .set_label(&format!("{correct} / {total} correct"));
+                if let Some(msg) = mismatch {
+                    if !self.submitter.error.is_showing(&msg) {
+                        self.submitter.error.set(&msg);
+                    }
+                } else {
+                    self.submitter.error.clear();
+                }
+                self.submitter
+                    .go
+                    .set_sensitive(!self.submitter.in_flight.get() && ready_to_submit);
+            }
+        }
+    }
+
+    fn submit(self: &Rc<Self>) {
+        let response = self.entry.text().to_string();
+        let weak = Rc::downgrade(self);
+        self.submitter.run(response, move |err_msg, focus_guard| {
+            if let Some(ctrl) = weak.upgrade() {
+                ctrl.reload_challenge_on_error(err_msg, focus_guard);
+            }
+        });
+    }
+
+    fn reload_challenge_on_error(self: &Rc<Self>, err_msg: String, focus_guard: AsyncFocusGuard) {
+        let ctx = self.submitter.ctx.clone();
+        let id_refresh = self.submitter.id.clone();
+        let scope = self.submitter.scope;
+        let weak = Rc::downgrade(self);
+        ctx.store.run_and_refresh(
+            move |c| c.unlock_challenge(&id_refresh, scope),
+            move |refresh_res| {
+                let Some(ctrl) = weak.upgrade() else {
+                    return;
+                };
+                if let Ok(next_challenge) = refresh_res {
+                    ctrl.reset_for_challenge(next_challenge);
+                } else {
+                    ctrl.submitter.go.set_sensitive(
+                        ctrl.entry.text().as_str() == ctrl.current_challenge.borrow().as_str(),
+                    );
+                }
+                ctrl.submitter.finish_error();
+                ctrl.submitter.error.set(&err_msg);
+                focus_guard.restore();
+            },
+        );
+    }
+
+    fn attach_signals(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.entry.connect_changed(move |e| {
+            if let Some(ctrl) = weak.upgrade() {
+                ctrl.on_entry_changed(e);
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.submitter.go.connect_clicked(move |_| {
+            if let Some(ctrl) = weak.upgrade() {
+                ctrl.submit();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.entry.connect_activate(move |_| {
+            if let Some(ctrl) = weak.upgrade()
+                && ctrl.submitter.go.is_sensitive()
+            {
+                ctrl.submit();
+            }
+        });
     }
 }
 
@@ -223,7 +458,6 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     a11y::set_label(&entry, "Challenge text");
     entry.add_css_class("monospace");
     let entry_error = FormError::new(&entry);
-    const PASTE_DISABLED_MSG: &str = "Pasting is disabled. Type one character at a time.";
     {
         let entry_ref = entry.clone();
         let entry_error = entry_error.clone();
@@ -257,6 +491,17 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
     stack.set_visible_child_name("loading");
 
     let dialog = dialog_shell(scope.dialog_title(), 520, &stack);
+    let closed = Rc::new(Cell::new(false));
+    let controller_slot: Rc<RefCell<Option<Rc<RandomChallengeController>>>> =
+        Rc::new(RefCell::new(None));
+    {
+        let closed = closed.clone();
+        let controller_slot = controller_slot.clone();
+        dialog.connect_closed(move |_| {
+            closed.set(true);
+            controller_slot.borrow_mut().take();
+        });
+    }
     present_dialog_with_focus(&dialog, &ctx.window, None::<&gtk::Widget>);
 
     let id_rpc = block.id.clone();
@@ -270,143 +515,32 @@ fn unlock_random(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then: R
                 dialog.close();
                 return;
             };
-            let current_challenge = Rc::new(RefCell::new(challenge));
-            shown.set_label(&current_challenge.borrow());
-            progress.set_label(&format!(
-                "0 / {} correct",
-                current_challenge.borrow().chars().count()
-            ));
-            let last = Rc::new(RefCell::new(String::new()));
-            let guard = Rc::new(Cell::new(false));
-            let in_flight = Rc::new(Cell::new(false));
-            {
-                let (current_challenge, go, progress, last, guard, in_flight, entry_error) = (
-                    current_challenge.clone(),
-                    go.clone(),
-                    progress.clone(),
-                    last.clone(),
-                    guard.clone(),
-                    in_flight.clone(),
-                    entry_error.clone(),
-                );
-                entry.connect_changed(move |e| {
-                    if guard.get() {
-                        return;
-                    }
-                    let text = e.text().to_string();
-                    // Typing adds one character at a time; anything bigger is a paste or drop.
-                    if text.chars().count() > last.borrow().chars().count() + 1 {
-                        guard.set(true);
-                        e.set_text(&last.borrow());
-                        e.set_position(-1);
-                        guard.set(false);
-                        e.error_bell();
-                        entry_error.set(PASTE_DISABLED_MSG);
-                        return;
-                    }
-                    *last.borrow_mut() = text.clone();
-                    let challenge = current_challenge.borrow();
-                    let correct = challenge
-                        .chars()
-                        .zip(text.chars())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    progress.set_label(&format!(
-                        "{correct} / {} correct",
-                        challenge.chars().count()
-                    ));
-                    if text.chars().count() > correct {
-                        let msg = format!(
-                            "Character {} doesn't match the challenge text.",
-                            correct + 1
-                        );
-                        if !entry_error.is_showing(&msg) {
-                            entry_error.set(&msg);
-                        }
-                    } else {
-                        entry_error.clear();
-                    }
-                    go.set_sensitive(!in_flight.get() && text.as_str() == challenge.as_str());
-                });
+            if closed.get() {
+                return;
             }
-            let submitter = Rc::new(UnlockSubmit {
-                ctx: ctx2.clone(),
-                dialog: dialog.clone(),
-                input: entry.clone().upcast(),
-                error: entry_error.clone(),
-                go: go.clone(),
-                id: id.clone(),
-                name: name.clone(),
-                scope,
-                in_flight,
-                then: then.clone(),
+            let ctrl = Rc::new(RandomChallengeController {
+                shown,
+                entry: entry.clone(),
+                progress,
+                submitter: UnlockSubmit {
+                    ctx: ctx2,
+                    dialog,
+                    input: Some(entry.clone().upcast()),
+                    error: entry_error,
+                    go,
+                    id,
+                    name,
+                    scope,
+                    in_flight: Rc::new(Cell::new(false)),
+                    then,
+                },
+                current_challenge: RefCell::new(String::new()),
+                last: RefCell::new(String::new()),
+                guard: Cell::new(false),
             });
-            let submit: Rc<dyn Fn()> = {
-                let (submitter, shown, entry, progress, current_challenge, last, guard) = (
-                    submitter,
-                    shown.clone(),
-                    entry.clone(),
-                    progress.clone(),
-                    current_challenge.clone(),
-                    last.clone(),
-                    guard.clone(),
-                );
-                Rc::new(move || {
-                    let response = entry.text().to_string();
-                    let (submitter2, shown, entry, progress, current_challenge, last, guard) = (
-                        submitter.clone(),
-                        shown.clone(),
-                        entry.clone(),
-                        progress.clone(),
-                        current_challenge.clone(),
-                        last.clone(),
-                        guard.clone(),
-                    );
-                    submitter.run(response, move |err_msg, focus_guard| {
-                        let ctx = submitter2.ctx.clone();
-                        let id_refresh = submitter2.id.clone();
-                        let scope = submitter2.scope;
-                        ctx.store.run_and_refresh(
-                            move |c| c.unlock_challenge(&id_refresh, scope),
-                            move |refresh_res| {
-                                if let Ok(next_challenge) = refresh_res {
-                                    *current_challenge.borrow_mut() = next_challenge.clone();
-                                    shown.set_label(&next_challenge);
-                                    guard.set(true);
-                                    last.borrow_mut().clear();
-                                    entry.set_text("");
-                                    guard.set(false);
-                                    progress.set_label(&format!(
-                                        "0 / {} correct",
-                                        next_challenge.chars().count()
-                                    ));
-                                    submitter2.go.set_sensitive(false);
-                                } else {
-                                    submitter2.go.set_sensitive(
-                                        entry.text().as_str()
-                                            == current_challenge.borrow().as_str(),
-                                    );
-                                }
-                                submitter2.finish_error();
-                                submitter2.error.set(&err_msg);
-                                focus_guard.restore();
-                            },
-                        );
-                    });
-                })
-            };
-            {
-                let submit = submit.clone();
-                go.connect_clicked(move |_| submit());
-            }
-            {
-                let go = go.clone();
-                entry.connect_activate(move |_| {
-                    if go.is_sensitive() {
-                        submit();
-                    }
-                });
-            }
+            ctrl.reset_for_challenge(challenge);
+            ctrl.attach_signals();
+            *controller_slot.borrow_mut() = Some(ctrl);
             stack.set_visible_child_name("challenge");
             entry.grab_focus();
         },
@@ -440,7 +574,7 @@ fn unlock_password(ctx: &Rc<Ctx>, block: &BlockStatus, scope: UnlockScope, then:
     let submitter = Rc::new(UnlockSubmit {
         ctx: ctx.clone(),
         dialog: dialog.clone(),
-        input: pw.clone().upcast(),
+        input: Some(pw.clone().upcast()),
         error: pw_error,
         go: go.clone(),
         id: block.id.clone(),
