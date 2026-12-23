@@ -357,15 +357,10 @@ pub(super) fn next_schedule_start_from(
     CompiledSchedule::new(ranges).next_start_from_in(at, inclusive, zone)
 }
 
-/// Timestamp of the next scheduled window start strictly after `now`.
+/// Timestamp of the next scheduled window start strictly after `now` in `zone`.
 ///
 /// Ranges that touch across the Sunday→Monday wrap count as one window, so a
 /// continuous full-week schedule has no upcoming start (`None`).
-pub fn next_schedule_start(ranges: &[[u32; 2]], now: f64) -> Option<f64> {
-    next_schedule_start_in(ranges, now, &current_zone())
-}
-
-/// [`next_schedule_start`] in the given time zone.
 pub fn next_schedule_start_in(ranges: &[[u32; 2]], now: f64, zone: &TimeZone) -> Option<f64> {
     next_schedule_start_from(ranges, now, false, zone)
 }

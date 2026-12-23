@@ -82,11 +82,6 @@ impl FilterList {
     pub fn apps_for(&self, os: TargetOs) -> impl Iterator<Item = &'static AppRule> {
         self.apps.iter().filter(move |a| a.platforms.matches(os))
     }
-
-    /// Application rules targeting the current operating system.
-    pub fn apps_for_current_os(&self) -> impl Iterator<Item = &'static AppRule> {
-        self.apps_for(TargetOs::current())
-    }
 }
 
 const LINUX: Platforms = Platforms::LINUX;

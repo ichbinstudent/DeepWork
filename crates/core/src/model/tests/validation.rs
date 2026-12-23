@@ -384,18 +384,18 @@ fn linux_allow_only_rules_require_canonical_root_owned_paths() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
+fn resolve_linux_allow_rule_resolves_symlinks_and_validates() {
     use std::os::unix::fs::MetadataExt;
 
     // Canonical root-owned file resolves to itself (including with surrounding whitespace).
     let root_bin = std::fs::canonicalize("/bin/sh").unwrap();
     let root_bin_str = root_bin.to_str().unwrap();
     assert_eq!(
-        resolve_linux_allow_path(root_bin_str).unwrap(),
+        resolve_linux_allow_rule(root_bin_str).unwrap(),
         root_bin_str
     );
     assert_eq!(
-        resolve_linux_allow_path(&format!("  {root_bin_str}\t\n")).unwrap(),
+        resolve_linux_allow_rule(&format!("  {root_bin_str}\t\n")).unwrap(),
         root_bin_str
     );
 
@@ -406,37 +406,37 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&root_bin, &link).unwrap();
     let link_str = link.to_str().unwrap();
-    assert_eq!(resolve_linux_allow_path(link_str).unwrap(), root_bin_str);
+    assert_eq!(resolve_linux_allow_rule(link_str).unwrap(), root_bin_str);
     assert_eq!(
-        resolve_linux_allow_path(&format!("  {link_str}  ")).unwrap(),
+        resolve_linux_allow_rule(&format!("  {link_str}  ")).unwrap(),
         root_bin_str
     );
 
     // Rejects missing paths (with trimmed path interpolation), relative names, and directories.
     let missing = "/usr/bin/deepwork-definitely-missing-bin";
-    let err = resolve_linux_allow_path(missing).unwrap_err();
+    let err = resolve_linux_allow_rule(missing).unwrap_err();
     assert!(
         err.0.contains(&format!("“{missing}”"))
             && err.0.contains("does not exist or cannot be resolved"),
         "unexpected error: {}",
         err.0
     );
-    let err = resolve_linux_allow_path(&format!("  {missing}  ")).unwrap_err();
+    let err = resolve_linux_allow_rule(&format!("  {missing}  ")).unwrap_err();
     assert!(
         err.0.contains(&format!("“{missing}”"))
             && err.0.contains("does not exist or cannot be resolved"),
         "expected trimmed path in error, got: {}",
         err.0
     );
-    assert!(resolve_linux_allow_path("firefox").is_err());
-    assert!(resolve_linux_allow_path("./sh").is_err());
-    let err = resolve_linux_allow_path("/usr/bin").unwrap_err();
+    assert!(resolve_linux_allow_rule("firefox").is_err());
+    assert!(resolve_linux_allow_rule("./sh").is_err());
+    let err = resolve_linux_allow_rule("/usr/bin").unwrap_err();
     assert!(
         err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
         "unexpected error: {}",
         err.0
     );
-    let err = resolve_linux_allow_path("  /usr/bin  ").unwrap_err();
+    let err = resolve_linux_allow_rule("  /usr/bin  ").unwrap_err();
     assert!(
         err.0.contains("“/usr/bin”") && err.0.contains("is not a regular executable file"),
         "expected trimmed path in directory error, got: {}",
@@ -451,7 +451,7 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
     let _ = std::fs::remove_file(&newline_link);
     std::os::unix::fs::symlink(&newline_target, &newline_link).unwrap();
     let newline_link_str = newline_link.to_str().unwrap();
-    let err = resolve_linux_allow_path(&format!("  {newline_link_str}  ")).unwrap_err();
+    let err = resolve_linux_allow_rule(&format!("  {newline_link_str}  ")).unwrap_err();
     assert!(
         err.0.contains(&format!("“{newline_link_str}”"))
             && err
@@ -466,7 +466,7 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
     std::fs::write(&user_file, b"#!/bin/sh\n").unwrap();
     let user_canonical = std::fs::canonicalize(&user_file).unwrap();
     if std::fs::metadata(&user_canonical).unwrap().uid() != 0 {
-        let err = resolve_linux_allow_path(user_canonical.to_str().unwrap()).unwrap_err();
+        let err = resolve_linux_allow_rule(user_canonical.to_str().unwrap()).unwrap_err();
         assert!(
             err.0.contains("not owned by root"),
             "unexpected error: {}",
@@ -476,7 +476,7 @@ fn resolve_linux_allow_path_resolves_symlinks_and_validates() {
         let _ = std::fs::remove_file(&user_link);
         std::os::unix::fs::symlink(&user_canonical, &user_link).unwrap();
         let user_link_str = user_link.to_str().unwrap();
-        let err = resolve_linux_allow_path(&format!("  {user_link_str}  ")).unwrap_err();
+        let err = resolve_linux_allow_rule(&format!("  {user_link_str}  ")).unwrap_err();
         assert!(
             err.0.contains(&format!("“{user_link_str}”")) && err.0.contains("not owned by root"),
             "unexpected error: {}",
