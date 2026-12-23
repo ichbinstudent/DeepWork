@@ -4455,3 +4455,198 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
         ctx.blocks_nav.pop();
     });
 }
+
+#[test]
+fn editor_usage_limit_placed_beside_schedule_and_updates_live_with_rules() {
+    run_on_gtk_thread(|| {
+        fn collect_widgets_by_type<T: IsA<gtk::Widget>>(root: &gtk::Widget, out: &mut Vec<T>) {
+            if let Some(w) = root.downcast_ref::<T>() {
+                out.push(w.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                collect_widgets_by_type(&c, out);
+                child = c.next_sibling();
+            }
+        }
+
+        let is_visible = |w: &gtk::Widget| w.property::<bool>("visible");
+
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let status = make_status(1, vec![]);
+        store.set_status(Ok(status), false);
+
+        ctx.go("focus");
+        crate::editor::open(&ctx, None);
+        let page = ctx.blocks_nav.visible_page().expect("editor page pushed");
+        let root = page.upcast_ref::<gtk::Widget>();
+
+        // 1. Verify section order: Daily usage limit is directly after Schedule,
+        //    and Breaks contains only Daily break allowance and Pomodoro breaks.
+        let mut groups: Vec<adw::PreferencesGroup> = Vec::new();
+        collect_widgets_by_type(root, &mut groups);
+        let titles: Vec<String> = groups.iter().map(|g| g.title().to_string()).collect();
+        let sched_idx = titles
+            .iter()
+            .position(|t| t == "Schedule")
+            .expect("Schedule group present");
+        let usage_idx = titles
+            .iter()
+            .position(|t| t == "Daily usage limit")
+            .expect("Daily usage limit group present");
+        let breaks_idx = titles
+            .iter()
+            .position(|t| t == "Breaks")
+            .expect("Breaks group present");
+        assert_eq!(
+            usage_idx,
+            sched_idx + 1,
+            "Daily usage limit should appear directly after Schedule, got {titles:?}"
+        );
+        assert!(breaks_idx > usage_idx);
+
+        let breaks_group = &groups[breaks_idx];
+        let mut breaks_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_switches);
+        assert!(
+            breaks_switches.is_empty(),
+            "Breaks group should not contain Daily usage limit switch"
+        );
+        let mut breaks_spins: Vec<adw::SpinRow> = Vec::new();
+        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_spins);
+        assert!(
+            breaks_spins
+                .iter()
+                .any(|s| s.title() == "Daily break allowance")
+        );
+        let mut breaks_expanders: Vec<adw::ExpanderRow> = Vec::new();
+        collect_widgets_by_type(breaks_group.upcast_ref(), &mut breaks_expanders);
+        assert!(
+            breaks_expanders
+                .iter()
+                .any(|e| e.title() == "Pomodoro breaks")
+        );
+
+        // Locate Daily usage limit switch and notice row.
+        let usage_group = &groups[usage_idx];
+        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let usage_switch = usage_switches
+            .into_iter()
+            .find(|s| s.title() == "Daily usage limit")
+            .expect("Daily usage limit switch exists");
+        let mut usage_rows: Vec<adw::ActionRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_rows);
+        let usage_notice = usage_rows
+            .into_iter()
+            .find(|r| {
+                r.upcast_ref::<gtk::Widget>() != usage_switch.upcast_ref::<gtk::Widget>()
+                    && r.title() != "Daily limit (minutes)"
+            })
+            .expect("usage notice row exists");
+
+        // 2. Empty new block -> switch disabled, guidance visible.
+        assert!(!usage_switch.is_sensitive());
+        assert!(!usage_switch.is_active());
+        assert!(is_visible(usage_notice.upcast_ref()));
+
+        // 3. Add URL path rule -> still disabled with URL path warning.
+        let add_site = find_entry_row_by_title(
+            root,
+            "Add website or URL path, e.g. reddit.com or youtube.com/shorts",
+        )
+        .expect("add_site exists");
+        add_site.set_text("youtube.com/shorts");
+        add_site.emit_by_name::<()>("apply", &[]);
+        assert!(!usage_switch.is_sensitive());
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert!(
+            usage_notice
+                .subtitle()
+                .is_some_and(|s| s.contains("URL path and wildcard"))
+        );
+
+        // 4. Add window title -> still disabled, notice mentions both path and window title.
+        let add_title = find_entry_row_by_title(
+            root,
+            "Add keyword or wildcard pattern, e.g. YouTube or sports*",
+        )
+        .expect("add_window_title exists");
+        add_title.set_text("*sports*");
+        add_title.emit_by_name::<()>("apply", &[]);
+        assert!(!usage_switch.is_sensitive());
+        assert!(
+            usage_notice
+                .subtitle()
+                .is_some_and(|s| s.contains("window title"))
+        );
+
+        // 5. Add bare domain -> switch immediately enabled, mixed notice shown.
+        add_site.set_text("reddit.com");
+        add_site.emit_by_name::<()>("apply", &[]);
+        assert!(usage_switch.is_sensitive());
+        assert!(is_visible(usage_notice.upcast_ref()));
+        assert!(usage_notice.subtitle().is_some_and(|s| {
+            s.contains("Whole websites count toward the daily limit")
+                && s.contains("activate only after the limit is reached")
+        }));
+
+        // Enable toggle, then remove bare domain -> toggle automatically turns off and disables.
+        usage_switch.set_active(true);
+        assert!(usage_switch.is_active());
+        let reddit_row = find_row_by_key(root, "reddit.com").expect("reddit.com row exists");
+        find_remove_button_in_row(&reddit_row)
+            .expect("remove button exists")
+            .emit_clicked();
+        assert!(!usage_switch.is_active());
+        assert!(!usage_switch.is_sensitive());
+
+        // 6. Add an app -> switch immediately enabled again, mixed notice names Apps.
+        let add_app =
+            find_entry_row_by_title(root, "Add by process name, e.g. steam").expect("add_app");
+        add_app.set_text("discord");
+        add_app.emit_by_name::<()>("apply", &[]);
+        assert!(usage_switch.is_sensitive());
+        assert!(
+            usage_notice
+                .subtitle()
+                .is_some_and(|s| s.contains("Apps count toward the daily limit"))
+        );
+        ctx.blocks_nav.pop();
+
+        // 7. Existing persisted block with active usage limit and path-only rule remains
+        //    editable without forcing the toggle off; locked block keeps switch insensitive.
+        let mut legacy = make_block("blk-legacy", "Legacy", false, false);
+        legacy.config.websites = vec!["youtube.com/shorts".into()];
+        legacy.config.usage_limit_enabled = true;
+        legacy.config.usage_limit_minutes = 30;
+        let status = make_status(2, vec![legacy.clone()]);
+        store.set_status(Ok(status), false);
+
+        crate::editor::open(&ctx, Some(&legacy));
+        let page = ctx.blocks_nav.visible_page().expect("legacy editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let usage_group =
+            find_preferences_group_by_title_prefix(root, "Daily usage limit").expect("usage group");
+        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        let legacy_switch = &usage_switches[0];
+        assert!(legacy_switch.is_active());
+        assert!(legacy_switch.is_sensitive());
+        ctx.blocks_nav.pop();
+
+        legacy.settings_locked = true;
+        let status = make_status(3, vec![legacy.clone()]);
+        store.set_status(Ok(status), false);
+        crate::editor::open(&ctx, Some(&legacy));
+        let page = ctx.blocks_nav.visible_page().expect("locked editor page");
+        let root = page.upcast_ref::<gtk::Widget>();
+        let usage_group =
+            find_preferences_group_by_title_prefix(root, "Daily usage limit").expect("usage group");
+        let mut usage_switches: Vec<adw::SwitchRow> = Vec::new();
+        collect_widgets_by_type(usage_group.upcast_ref(), &mut usage_switches);
+        assert!(usage_switches[0].is_active());
+        assert!(!usage_switches[0].is_sensitive());
+        ctx.blocks_nav.pop();
+    });
+}

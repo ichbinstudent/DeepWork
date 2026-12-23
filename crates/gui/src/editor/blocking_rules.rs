@@ -575,6 +575,7 @@ fn render_sites(ed: &Rc<Editor>) {
             }
         },
     );
+    ed.refresh_usage_limit();
 }
 
 fn render_exceptions(ed: &Rc<Editor>) {
@@ -685,6 +686,7 @@ fn render_exceptions(ed: &Rc<Editor>) {
             }
         },
     );
+    ed.refresh_usage_limit();
 }
 
 /// Maximum file size accepted by `Import…` (32 MiB) so accidentally picking
@@ -1165,6 +1167,8 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
             }
         },
     );
+    drop(draft);
+    ed.refresh_usage_limit();
 }
 
 pub(super) fn commit_pending_site(ed: &Rc<Editor>) -> bool {
@@ -1556,6 +1560,7 @@ pub(super) fn render_window_titles(ed: &Rc<Editor>) {
             }
         },
     );
+    ed.refresh_usage_limit();
 }
 
 pub(super) fn commit_pending_window_title(ed: &Rc<Editor>) -> bool {

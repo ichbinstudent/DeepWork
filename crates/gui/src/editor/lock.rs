@@ -403,6 +403,7 @@ pub(super) fn build_lock_group(
             protect.set_sensitive(k != LockKind::None);
             let ts = ed.draft.borrow().config.protect_until;
             protect.update_subtitle(ts);
+            ed.refresh_usage_limit();
         });
     }
     {
