@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use deepwork_core::model::{Block, COOLDOWN_CLAIM_WINDOW, LockKind, UnlockScope, random_text};
 use deepwork_core::protocol::{ErrorCode, Response};
 
@@ -33,6 +35,16 @@ pub(super) struct RandomChallenge {
     attempts: u32,
     /// `true` once returned to a client via `UnlockChallenge`.
     delivered: bool,
+}
+
+pub(super) struct ChallengeContext {
+    pub(super) locked_for_scope: bool,
+    pub(super) lock: LockKind,
+    pub(super) random_len: usize,
+    pub(super) protected_only: bool,
+    pub(super) metering_only: bool,
+    pub(super) commitment_start: Option<f64>,
+    pub(super) until: String,
 }
 
 impl Daemon {
@@ -82,152 +94,104 @@ impl Daemon {
 
     pub(super) fn challenge(&mut self, id: &str, scope: UnlockScope, now: f64) -> R<String> {
         self.check_not_frozen(now)?;
-        let (
+        let ctx = self.resolve_challenge_context(id, scope, now)?;
+        if !ctx.locked_for_scope {
+            return Err("This block isn't locked".into());
+        }
+        match ctx.lock {
+            LockKind::Random => self.random_challenge(id, scope, ctx.random_len, now),
+            LockKind::Password => Ok(String::new()),
+            LockKind::Cooldown
+            | LockKind::Restart
+            | LockKind::Strict
+            | LockKind::Hardcore
+            | LockKind::None => Err(challenge_refusal(&ctx)),
+        }
+    }
+
+    fn resolve_challenge_context(
+        &self,
+        id: &str,
+        scope: UnlockScope,
+        now: f64,
+    ) -> R<ChallengeContext> {
+        let b = self
+            .p
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+        let zone = self.effective_zone();
+        let mow = deepwork_core::model::minute_of_week_in(now, &zone);
+        let in_window = self.block_window_at(b, now, mow).is_some();
+        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
+        let commitment_start =
+            self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
+        let locked_for_scope = match scope {
+            UnlockScope::Session => {
+                b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+            }
+            UnlockScope::Settings => {
+                b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
+                    || commitment_start.is_some()
+            }
+        };
+        let protected_only =
+            scope == UnlockScope::Settings && !in_window && b.protection_active(now, &self.boot_id);
+        let metering_only =
+            scope == UnlockScope::Settings && !in_window && b.usage_metering_protected(now);
+        Ok(ChallengeContext {
             locked_for_scope,
-            lock,
-            random_len,
+            lock: b.config.lock,
+            random_len: b.config.random_length.max(1) as usize,
             protected_only,
             metering_only,
             commitment_start,
-            until,
-        ) = {
-            let b = self
-                .p
-                .blocks
-                .iter()
-                .find(|b| b.id == id)
-                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
-            let zone = self.effective_zone();
-            let mow = deepwork_core::model::minute_of_week_in(now, &zone);
-            let in_window = self.block_window_at(b, now, mow).is_some();
-            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-            let commitment_start =
-                self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
-            let locked_for_scope = match scope {
-                UnlockScope::Session => {
-                    b.session_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
-                }
-                UnlockScope::Settings => {
-                    b.settings_locked_for_window(now, &self.boot_id, in_window, in_undo_grace)
-                        || commitment_start.is_some()
-                }
-            };
-            let protected_only = scope == UnlockScope::Settings
-                && !in_window
-                && b.protection_active(now, &self.boot_id);
-            let metering_only =
-                scope == UnlockScope::Settings && !in_window && b.usage_metering_protected(now);
-            (
-                locked_for_scope,
-                b.config.lock,
-                b.config.random_length.max(1) as usize,
-                protected_only,
-                metering_only,
-                commitment_start,
-                deepwork_core::format_time(b.config.protect_until),
-            )
-        };
-        if !locked_for_scope {
-            return Err("This block isn't locked".into());
-        }
-        match lock {
-            LockKind::Random => {
-                // If a previous failed unlock rotated the challenge, deliver it once
-                // without penalizing the client's automatic refresh.
-                if let Some(existing) = self.challenges.get_mut(id)
-                    && !existing.delivered
-                    && existing.scope == scope
-                    && now <= existing.expires_at
-                    && existing.text.chars().count() == random_len
-                {
-                    existing.delivered = true;
-                    existing.issued_at = now;
-                    existing.expires_at = now + RANDOM_CHALLENGE_TTL;
-                    return Ok(existing.text.clone());
-                }
+            until: deepwork_core::format_time(b.config.protect_until),
+        })
+    }
 
-                let has_active_delivered = self
-                    .challenges
-                    .get(id)
-                    .is_some_and(|c| c.delivered && c.scope == scope && now <= c.expires_at);
-                let recent = self.challenge_requests.entry(id.to_string()).or_default();
-                while recent
-                    .front()
-                    .is_some_and(|&ts| now - ts >= CHALLENGE_RATE_WINDOW)
-                {
-                    recent.pop_front();
-                }
-                if has_active_delivered
-                    && let Some(&last) = recent.back()
-                    && now - last < CHALLENGE_MIN_INTERVAL
-                {
-                    let wait = (CHALLENGE_MIN_INTERVAL - (now - last)).max(1.0);
-                    return Err(format!(
-                        "Please wait {} before requesting another challenge.",
-                        seconds_text(wait)
-                    )
-                    .into());
-                }
-                if recent.len() >= MAX_CHALLENGE_REQUESTS {
-                    let wait = (recent[0] + CHALLENGE_RATE_WINDOW - now).max(1.0);
-                    return Err(format!(
-                        "Too many challenge requests. Try again in {}.",
-                        seconds_text(wait)
-                    )
-                    .into());
-                }
-                recent.push_back(now);
-
-                let text = random_text(random_len);
-                self.challenges.insert(
-                    id.to_string(),
-                    RandomChallenge {
-                        scope,
-                        text: text.clone(),
-                        issued_at: now,
-                        expires_at: now + RANDOM_CHALLENGE_TTL,
-                        attempts: 0,
-                        delivered: true,
-                    },
-                );
-                Ok(text)
-            }
-            LockKind::Password => Ok(String::new()),
-            LockKind::Cooldown => Err(RequestError::new(
-                ErrorCode::Locked,
-                "This block uses a cooldown lock. Request a cooldown unlock and confirm after the timer finishes.",
-            )),
-            LockKind::Restart => Err(RequestError::new(
-                ErrorCode::Locked,
-                "This block unlocks after you restart your computer",
-            )),
-            LockKind::Strict | LockKind::Hardcore if protected_only => Err(RequestError::new(
-                ErrorCode::Locked,
-                format!("This block is strict. Its settings stay protected until {until}."),
-            )),
-            LockKind::Strict | LockKind::Hardcore if metering_only => Err(RequestError::new(
-                ErrorCode::Locked,
-                "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active.",
-            )),
-            LockKind::Strict | LockKind::Hardcore if commitment_start.is_some() => {
-                let start = deepwork_core::format_time(commitment_start.unwrap_or(now));
-                Err(RequestError::new(
-                    ErrorCode::Locked,
-                    format!(
-                        "This block is strict and starts soon (at {start}). It can't be skipped, paused, or weakened once committed."
-                    ),
-                ))
-            }
-            LockKind::Strict | LockKind::Hardcore => Err(RequestError::new(
-                ErrorCode::Locked,
-                "This block is strict. It ends when the time is up.",
-            )),
-            // Only possible for protections set before a lock was required.
-            LockKind::None => Err(RequestError::new(
-                ErrorCode::Locked,
-                format!("The settings are protected until {until}."),
-            )),
+    fn random_challenge(
+        &mut self,
+        id: &str,
+        scope: UnlockScope,
+        random_len: usize,
+        now: f64,
+    ) -> R<String> {
+        // If a previous failed unlock rotated the challenge, deliver it once
+        // without penalizing the client's automatic refresh.
+        if let Some(existing) = self.challenges.get_mut(id)
+            && !existing.delivered
+            && existing.scope == scope
+            && now <= existing.expires_at
+            && existing.text.chars().count() == random_len
+        {
+            existing.delivered = true;
+            existing.issued_at = now;
+            existing.expires_at = now + RANDOM_CHALLENGE_TTL;
+            return Ok(existing.text.clone());
         }
+
+        let has_active_delivered = self
+            .challenges
+            .get(id)
+            .is_some_and(|c| c.delivered && c.scope == scope && now <= c.expires_at);
+        let recent = self.challenge_requests.entry(id.to_string()).or_default();
+        check_challenge_rate_limit(recent, has_active_delivered, now)?;
+
+        let text = random_text(random_len);
+        self.challenges.insert(
+            id.to_string(),
+            RandomChallenge {
+                scope,
+                text: text.clone(),
+                issued_at: now,
+                expires_at: now + RANDOM_CHALLENGE_TTL,
+                attempts: 0,
+                delivered: true,
+            },
+        );
+        Ok(text)
     }
 
     /// Phase 1 of [`Request::Unlock`]: validate block state and guess backoff.
@@ -634,6 +598,92 @@ fn grant_unlock_grace(b: &mut Block, scope: UnlockScope, now: f64) {
         }
         UnlockScope::Settings => {
             b.rt.settings_unlocked_until = until;
+        }
+    }
+}
+
+pub(super) fn check_challenge_rate_limit(
+    recent: &mut VecDeque<f64>,
+    has_active_delivered: bool,
+    now: f64,
+) -> R<()> {
+    while recent
+        .front()
+        .is_some_and(|&ts| now - ts >= CHALLENGE_RATE_WINDOW)
+    {
+        recent.pop_front();
+    }
+    if has_active_delivered
+        && let Some(&last) = recent.back()
+        && now - last < CHALLENGE_MIN_INTERVAL
+    {
+        let wait = (CHALLENGE_MIN_INTERVAL - (now - last)).max(1.0);
+        return Err(format!(
+            "Please wait {} before requesting another challenge.",
+            seconds_text(wait)
+        )
+        .into());
+    }
+    if recent.len() >= MAX_CHALLENGE_REQUESTS {
+        let wait = (recent[0] + CHALLENGE_RATE_WINDOW - now).max(1.0);
+        return Err(format!(
+            "Too many challenge requests. Try again in {}.",
+            seconds_text(wait)
+        )
+        .into());
+    }
+    recent.push_back(now);
+    Ok(())
+}
+
+pub(super) fn strict_challenge_refusal(ctx: &ChallengeContext) -> RequestError {
+    if ctx.protected_only {
+        RequestError::new(
+            ErrorCode::Locked,
+            format!(
+                "This block is strict. Its settings stay protected until {}.",
+                ctx.until
+            ),
+        )
+    } else if ctx.metering_only {
+        RequestError::new(
+            ErrorCode::Locked,
+            "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active.",
+        )
+    } else if let Some(commitment_start) = ctx.commitment_start {
+        let start = deepwork_core::format_time(commitment_start);
+        RequestError::new(
+            ErrorCode::Locked,
+            format!(
+                "This block is strict and starts soon (at {start}). It can't be skipped, paused, or weakened once committed."
+            ),
+        )
+    } else {
+        RequestError::new(
+            ErrorCode::Locked,
+            "This block is strict. It ends when the time is up.",
+        )
+    }
+}
+
+fn challenge_refusal(ctx: &ChallengeContext) -> RequestError {
+    match ctx.lock {
+        LockKind::Cooldown => RequestError::new(
+            ErrorCode::Locked,
+            "This block uses a cooldown lock. Request a cooldown unlock and confirm after the timer finishes.",
+        ),
+        LockKind::Restart => RequestError::new(
+            ErrorCode::Locked,
+            "This block unlocks after you restart your computer",
+        ),
+        LockKind::Strict | LockKind::Hardcore => strict_challenge_refusal(ctx),
+        // Only possible for protections set before a lock was required.
+        LockKind::None => RequestError::new(
+            ErrorCode::Locked,
+            format!("The settings are protected until {}.", ctx.until),
+        ),
+        LockKind::Random | LockKind::Password => {
+            unreachable!("challenge_refusal only handles non-challenge lock kinds")
         }
     }
 }

@@ -2301,3 +2301,129 @@ fn extend_cooldown_unlock_rejects_early_expired_non_cooldown_and_frozen() {
     assert!(!frozen_resp.ok);
     assert_eq!(frozen_resp.error_code, Some(ErrorCode::Locked));
 }
+
+#[test]
+fn check_challenge_rate_limit_enforces_interval_cap_and_window_pruning() {
+    use crate::state::locks::{CHALLENGE_RATE_WINDOW, check_challenge_rate_limit};
+
+    let mut recent = VecDeque::new();
+
+    // First request is always allowed and recorded.
+    assert!(check_challenge_rate_limit(&mut recent, false, T).is_ok());
+    assert_eq!(recent.len(), 1);
+
+    // Rapid follow-up with an active delivered challenge is rejected without recording.
+    let rapid = check_challenge_rate_limit(&mut recent, true, T + 1.0)
+        .expect_err("expected min-interval rate limit");
+    assert!(
+        rapid.message.contains("Please wait"),
+        "unexpected rapid error: {}",
+        rapid.message
+    );
+    assert_eq!(recent.len(), 1);
+
+    // Rapid follow-up without an active delivered challenge bypasses min-interval gating.
+    assert!(check_challenge_rate_limit(&mut recent, false, T + 1.0).is_ok());
+    assert_eq!(recent.len(), 2);
+
+    // Fill up to MAX_CHALLENGE_REQUESTS within the sliding window.
+    let mut now = T + CHALLENGE_MIN_INTERVAL + 1.0;
+    while recent.len() < MAX_CHALLENGE_REQUESTS {
+        assert!(check_challenge_rate_limit(&mut recent, true, now).is_ok());
+        now += CHALLENGE_MIN_INTERVAL + 1.0;
+    }
+
+    // Next request inside the window hits the per-window cap without recording.
+    let capped = check_challenge_rate_limit(&mut recent, true, now)
+        .expect_err("expected per-window cap rate limit");
+    assert!(
+        capped.message.contains("Too many challenge requests"),
+        "unexpected cap error: {}",
+        capped.message
+    );
+    assert_eq!(recent.len(), MAX_CHALLENGE_REQUESTS);
+
+    // Once the earliest timestamp falls out of CHALLENGE_RATE_WINDOW, it is pruned and a new request succeeds.
+    let after_window = T + CHALLENGE_RATE_WINDOW;
+    assert!(check_challenge_rate_limit(&mut recent, true, after_window).is_ok());
+    assert!(
+        recent.front().is_some_and(|&ts| ts > T),
+        "expected expired timestamps to be pruned: {recent:?}"
+    );
+    assert_eq!(recent.back().copied(), Some(after_window));
+}
+
+#[test]
+fn strict_challenge_refusal_preserves_branch_priority() {
+    use crate::state::locks::{ChallengeContext, strict_challenge_refusal};
+
+    let commit_ts = T + 300.0;
+    let formatted_commit = format_time(commit_ts);
+    let until = format_time(T + 3600.0);
+
+    // 1. protected_only takes precedence over metering_only and commitment_start.
+    let protected = strict_challenge_refusal(&ChallengeContext {
+        locked_for_scope: true,
+        lock: LockKind::Strict,
+        random_len: 1,
+        protected_only: true,
+        metering_only: true,
+        commitment_start: Some(commit_ts),
+        until: until.clone(),
+    });
+    assert_eq!(protected.code, ErrorCode::Locked);
+    assert_eq!(
+        protected.message,
+        format!("This block is strict. Its settings stay protected until {until}.")
+    );
+
+    // 2. metering_only takes precedence over commitment_start.
+    let metering = strict_challenge_refusal(&ChallengeContext {
+        locked_for_scope: true,
+        lock: LockKind::Hardcore,
+        random_len: 1,
+        protected_only: false,
+        metering_only: true,
+        commitment_start: Some(commit_ts),
+        until: until.clone(),
+    });
+    assert_eq!(metering.code, ErrorCode::Locked);
+    assert_eq!(
+        metering.message,
+        "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active."
+    );
+
+    // 3. commitment_start takes precedence over the generic strict fallback.
+    let committed = strict_challenge_refusal(&ChallengeContext {
+        locked_for_scope: true,
+        lock: LockKind::Strict,
+        random_len: 1,
+        protected_only: false,
+        metering_only: false,
+        commitment_start: Some(commit_ts),
+        until: until.clone(),
+    });
+    assert_eq!(committed.code, ErrorCode::Locked);
+    assert_eq!(
+        committed.message,
+        format!(
+            "This block is strict and starts soon (at {formatted_commit}). It can't be skipped, paused, or weakened once committed."
+        )
+    );
+
+    // 4. Fallback message when none of the special flags are set.
+    let fallback = strict_challenge_refusal(&ChallengeContext {
+        locked_for_scope: true,
+        lock: LockKind::Hardcore,
+        random_len: 1,
+        protected_only: false,
+        metering_only: false,
+        commitment_start: None,
+        until,
+    });
+    assert_eq!(fallback.code, ErrorCode::Locked);
+    assert_eq!(
+        fallback.message,
+        "This block is strict. It ends when the time is up."
+    );
+}
