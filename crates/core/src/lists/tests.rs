@@ -364,6 +364,12 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
             .normalized,
         "https://blocklist.example.org:8443/list.txt?v=1"
     );
+    assert_eq!(
+        validate_remote_list_url("https://93.184.216.34/hosts.txt")
+            .unwrap()
+            .normalized,
+        "https://93.184.216.34/hosts.txt"
+    );
 
     for bad in [
         "",
@@ -376,11 +382,20 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
         "https://sub.localhost/hosts.txt",
         "https://printer.local/hosts.txt",
         "https://127.0.0.1/hosts.txt",
+        "https://10.0.0.1/hosts.txt",
+        "https://172.16.0.1/hosts.txt",
+        "https://192.168.1.1/hosts.txt",
+        "https://100.64.0.1/hosts.txt",
         "https://169.254.169.254/latest/meta-data",
         "https://0.0.0.0/hosts.txt",
         "https://[::1]/hosts.txt",
         "https://[fe80::1]/hosts.txt",
+        "https://[fc00::1]/hosts.txt",
+        "https://[fd00::1]/hosts.txt",
         "https://[::ffff:127.0.0.1]/hosts.txt",
+        "https://[::ffff:10.0.0.1]/hosts.txt",
+        "https://[::ffff:100.64.0.1]/hosts.txt",
+        "https://[::ffff:192.168.1.1]/hosts.txt",
         "https://example.com:99999/hosts.txt",
         "https:///no-host.txt",
     ] {
@@ -389,6 +404,12 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
             "expected URL to be rejected: {bad}"
         );
     }
+
+    let err = validate_remote_list_url("https://10.0.0.1/hosts.txt").unwrap_err();
+    assert!(
+        err.contains("private, loopback, or link-local"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -398,14 +419,36 @@ fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
     for ip in [
         "127.0.0.1",
         "127.255.0.1",
+        "10.0.0.1",
+        "10.255.255.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
         "169.254.169.254",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
         "0.0.0.0",
+        "0.1.2.3",
         "::1",
         "::",
         "fe80::1",
         "febf::1234",
+        "fc00::1",
+        "fd00::1",
+        "fdff::1",
+        "2001:db8::1",
         "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:100.64.0.1",
         "::ffff:169.254.1.1",
+        "::ffff:172.16.0.1",
+        "::ffff:192.168.1.1",
     ] {
         let addr: IpAddr = ip.parse().unwrap();
         assert!(is_forbidden_ip(addr), "expected forbidden IP: {ip}");
@@ -414,6 +457,12 @@ fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
     for ip in [
         "93.184.216.34",
         "1.1.1.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "198.17.255.255",
+        "198.20.0.0",
         "2606:2800:220:1:248:1893:25c8:1946",
     ] {
         let addr: IpAddr = ip.parse().unwrap();
