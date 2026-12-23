@@ -102,6 +102,77 @@ fn knows_whose_programs_are() {
 }
 
 #[test]
+fn verifies_protected_executable_ownership() {
+    let system_root = std::env::var("SystemRoot").unwrap();
+    let system_explorer = format!(r"{system_root}\explorer.exe");
+    assert!(is_verified_protected_exe(&system_explorer, None));
+
+    // A system-owned non-protected binary is only protected when paired with
+    // a protected Windows shell package family.
+    let system_ping = format!(r"{system_root}\System32\ping.exe");
+    assert!(!is_verified_protected_exe(&system_ping, None));
+    assert!(is_verified_protected_exe(
+        &system_ping,
+        Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
+    ));
+
+    // Missing or empty paths can never be verified as system-owned.
+    assert!(!is_verified_protected_exe(r"C:\no\such\explorer.exe", None));
+    assert!(!is_verified_protected_exe(
+        "",
+        Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
+    ));
+
+    // A temporary copy named explorer.exe is rejected unless owned by
+    // Windows/SYSTEM/Administrators (note: elevated test runners create files
+    // owned by Administrators).
+    let dir = std::env::temp_dir().join(format!("deepwork-fake-explorer-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_explorer = dir.join("explorer.exe");
+    std::fs::write(&fake_explorer, b"x").unwrap();
+    let fake_path = fake_explorer.to_string_lossy().into_owned();
+    let fake_is_system = belongs_to_system(&fake_path);
+    let fake_verified = is_verified_protected_exe(&fake_path, None);
+    let fake_pkg_verified =
+        is_verified_protected_exe(&fake_path, Some("Microsoft.Windows.Search_cw5n1h2txyewy"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(fake_verified, fake_is_system);
+    assert_eq!(fake_pkg_verified, fake_is_system);
+    if !fake_is_system {
+        assert!(!fake_verified);
+        assert!(!fake_pkg_verified);
+    }
+
+    // Deterministic ownership checks independent of test runner elevation.
+    assert!(!is_verified_protected_exe_with(
+        r"C:\Users\alice\AppData\Local\Temp\explorer.exe",
+        None,
+        |_| false,
+    ));
+    assert!(!is_verified_protected_exe_with(
+        r"C:\Users\alice\AppData\Local\Temp\app.exe",
+        Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
+        |_| false,
+    ));
+    assert!(is_verified_protected_exe_with(
+        r"C:\Windows\explorer.exe",
+        None,
+        |_| true,
+    ));
+    assert!(is_verified_protected_exe_with(
+        r"C:\Windows\SystemApps\SearchApp.exe",
+        Some("Microsoft.Windows.Search_cw5n1h2txyewy"),
+        |_| true,
+    ));
+    assert!(!is_verified_protected_exe_with(
+        r"C:\Windows\System32\notepad.exe",
+        None,
+        |_| true,
+    ));
+}
+
+#[test]
 fn closes_processes() {
     let mut child = Command::new("ping")
         .args(["-n", "60", "127.0.0.1"])

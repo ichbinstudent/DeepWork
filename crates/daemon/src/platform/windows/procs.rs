@@ -260,12 +260,9 @@ fn describe(process: &OwnedHandle, pid: u32, name: String, start: u64) -> Proc {
     }
     let exe = exe(process).unwrap_or_default();
     let cmdline = cmdline(process).unwrap_or_default();
-    // Only matters for names that are protected.
-    let file = exe.rsplit('\\').next().unwrap_or_default();
     let package = package_family(process);
-    let protected =
-        is_protected_process(file) || package.as_deref().is_some_and(is_protected_process);
-    let system_exe = protected && belongs_to_system(&exe);
+    // Only matters for names that are protected.
+    let system_exe = is_verified_protected_exe(&exe, package.as_deref());
     Proc {
         pid,
         privileged: false,
@@ -400,6 +397,22 @@ fn belongs_to_system(exe: &str) -> bool {
         .access_mode(READ_CONTROL)
         .open(exe)
         .is_ok_and(|f: File| owned_by_system(&f))
+}
+
+/// Whether `exe_path` (or its Store `package` family) names a protected
+/// process and the executable file belongs to Windows or the administrators.
+fn is_verified_protected_exe(exe_path: &str, package: Option<&str>) -> bool {
+    is_verified_protected_exe_with(exe_path, package, belongs_to_system)
+}
+
+fn is_verified_protected_exe_with(
+    exe_path: &str,
+    package: Option<&str>,
+    is_system_file: impl FnOnce(&str) -> bool,
+) -> bool {
+    let file = exe_path.rsplit('\\').next().unwrap_or_default();
+    let protected = is_protected_process(file) || package.is_some_and(is_protected_process);
+    protected && is_system_file(exe_path)
 }
 
 // ------------------------------------------------------------------ closing windows
@@ -1332,19 +1345,11 @@ fn is_window_pid_protected(pid: u32) -> bool {
     if !user(&handle).is_some_and(|sid| is_person(&sid)) {
         return true;
     }
-    if let Some(path) = exe(&handle) {
-        let file = path.rsplit('\\').next().unwrap_or_default();
-        if is_protected_process(file) {
-            return true;
-        }
-    }
-    if package_family(&handle)
-        .as_deref()
-        .is_some_and(is_protected_process)
-    {
-        return true;
-    }
-    false
+    let Some(path) = exe(&handle) else {
+        return false;
+    };
+    let package = package_family(&handle);
+    is_verified_protected_exe(&path, package.as_deref())
 }
 
 fn spawn_close_window_titles_in(
