@@ -247,10 +247,23 @@ struct ScheduleView {
     sched_switch: adw::SwitchRow,
     ranges_list: gtk::ListBox,
     add_range_btn: gtk::Button,
+    undo_toast: Rc<RefCell<Option<glib::WeakRef<adw::Toast>>>>,
 }
 
 impl ScheduleView {
+    fn dismiss_undo_toast(&self) {
+        if let Some(toast) = self
+            .undo_toast
+            .borrow_mut()
+            .take()
+            .and_then(|w| w.upgrade())
+        {
+            toast.dismiss();
+        }
+    }
+
     fn sync_schedule(&self, merged: &[[u32; 2]], sched_locked: bool, update_grid: bool) {
+        self.dismiss_undo_toast();
         if update_grid {
             self.grid.set_ranges(merged);
         }
@@ -268,6 +281,36 @@ impl ScheduleView {
                 (m, draft.schedule_locked())
             };
             view.sync_schedule(&merged, sched_locked, merged != ranges);
+        });
+
+        let view_partial = self.clone();
+        self.grid.connect_partial_modified(move |previous| {
+            view_partial.dismiss_undo_toast();
+            let view_undo = view_partial.clone();
+            let toast = view_partial.ed.ctx.toast_with_action(
+                "Updated exact time span",
+                "Undo",
+                move || {
+                    let (merged, sched_locked) = {
+                        let mut draft = view_undo.ed.draft.borrow_mut();
+                        let m = draft.set_schedule(previous.clone());
+                        (m, draft.schedule_locked())
+                    };
+                    view_undo.sync_schedule(&merged, sched_locked, true);
+                    view_undo.ed.ctx.announce(
+                        "Restored previous schedule",
+                        gtk::AccessibleAnnouncementPriority::Medium,
+                    );
+                },
+            );
+            *view_partial.undo_toast.borrow_mut() = Some(toast.downgrade());
+        });
+
+        let undo_toast = self.undo_toast.clone();
+        self.grid.widget.connect_unmap(move |_| {
+            if let Some(toast) = undo_toast.borrow_mut().take().and_then(|w| w.upgrade()) {
+                toast.dismiss();
+            }
         });
     }
 }
@@ -667,6 +710,7 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
         sched_switch,
         ranges_list: build_ranges_list(),
         add_range_btn,
+        undo_toast: Rc::default(),
     };
     view.connect_grid_changed();
 

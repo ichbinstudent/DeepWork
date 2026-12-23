@@ -137,13 +137,19 @@ fn normalized_ranges_roundtrip_through_slots() {
 
 #[test]
 fn slot_descriptions_include_day_time_state_and_lock() {
-    assert_eq!(describe_slot(0, 18, true, false), "Mon 09:00–09:30, active");
     assert_eq!(
-        describe_slot(0, 18, false, false),
-        "Mon 09:00–09:30, inactive"
+        describe_slot(0, 18, &[[540, 570]], &[]),
+        "Mon 09:00–09:30, active"
     );
+    assert_eq!(describe_slot(0, 18, &[], &[]), "Mon 09:00–09:30, inactive");
+    let fri_1630 = 4 * 1440 + 33 * SLOT_MIN;
     assert_eq!(
-        describe_slot(4, 33, true, true),
+        describe_slot(
+            4,
+            33,
+            &[[fri_1630, fri_1630 + 30]],
+            &[[fri_1630, fri_1630 + 30]]
+        ),
         "Fri 16:30–17:00, active, locked"
     );
     assert_eq!(
@@ -177,22 +183,22 @@ fn cell_at_in_grid_returns_none_outside_grid_cells() {
 
 #[test]
 fn hover_and_drag_readouts_format_days_times_and_mode() {
-    assert_eq!(format_hover_readout((2, 18)), "Wed 09:00–09:30");
-    assert_eq!(format_hover_readout((6, 47)), "Sun 23:30–24:00");
+    assert_eq!(format_hover_readout((2, 18), &[], &[]), "Wed 09:00–09:30");
+    assert_eq!(format_hover_readout((6, 47), &[], &[]), "Sun 23:30–24:00");
 
     // Single-day paint drag
     assert_eq!(
-        format_drag_readout((0, 18), (0, 22), true),
+        format_drag_readout((0, 18), (0, 22), true, &[]),
         "Paint: Mon 09:00–11:30"
     );
     // Multi-day erase drag in reverse direction
     assert_eq!(
-        format_drag_readout((4, 33), (2, 18), false),
+        format_drag_readout((4, 33), (2, 18), false, &[]),
         "Erase: Wed–Fri 09:00–17:00"
     );
     // Single-cell drag
     assert_eq!(
-        format_drag_readout((1, 20), (1, 20), true),
+        format_drag_readout((1, 20), (1, 20), true, &[]),
         "Paint: Tue 10:00–10:30"
     );
 }
@@ -255,10 +261,13 @@ fn horizontal_scroll_keeps_focused_cell_and_outline_in_viewport() {
 #[test]
 fn schedule_callout_shows_focus_cursor_when_no_drag_or_hover() {
     let cursor = (2, 18); // Wed 09:00–09:30
-    assert_eq!(resolve_schedule_callout(None, None, false, cursor), None);
+    assert_eq!(
+        resolve_schedule_callout(None, None, false, cursor, &[], &[]),
+        None
+    );
 
     let (target, label, anchor) =
-        resolve_schedule_callout(None, None, true, cursor).expect("focus callout");
+        resolve_schedule_callout(None, None, true, cursor, &[], &[]).expect("focus callout");
     assert_eq!(target, ScheduleCalloutTarget::Focus(cursor));
     assert_eq!(label, "Wed 09:00–09:30");
     assert_eq!(anchor, cursor);
@@ -266,15 +275,21 @@ fn schedule_callout_shows_focus_cursor_when_no_drag_or_hover() {
     // Hover takes priority over keyboard focus.
     let hover = (4, 20);
     let (target, label, anchor) =
-        resolve_schedule_callout(None, Some(hover), true, cursor).expect("hover callout");
+        resolve_schedule_callout(None, Some(hover), true, cursor, &[], &[]).expect("hover callout");
     assert_eq!(target, ScheduleCalloutTarget::Hover(hover));
     assert_eq!(label, "Fri 10:00–10:30");
     assert_eq!(anchor, hover);
 
     // Active drag takes priority over both hover and focus.
-    let (target, label, anchor) =
-        resolve_schedule_callout(Some(((0, 18), (0, 20), true)), Some(hover), true, cursor)
-            .expect("drag callout");
+    let (target, label, anchor) = resolve_schedule_callout(
+        Some(((0, 18), (0, 20), true)),
+        Some(hover),
+        true,
+        cursor,
+        &[],
+        &[],
+    )
+    .expect("drag callout");
     assert_eq!(target, ScheduleCalloutTarget::Drag((0, 18), (0, 20), true));
     assert_eq!(label, "Paint: Mon 09:00–10:30");
     assert_eq!(anchor, (0, 20));
@@ -373,11 +388,13 @@ fn erasing_grid_cells_preserves_untouched_and_partial_sub_30_minute_ranges() {
 
 #[test]
 fn erasing_cell_overlapping_locked_sub_30_minute_range_keeps_locked_minutes() {
-    // Mon 09:05–09:20 is locked; Mon 09:00–09:45 is active (unlocked 09:00–09:05 and 09:20–09:45).
+    // Mon 09:05–09:20 is locked; Mon 09:00–09:45 is active:
+    // col 18 (09:00–09:30) is full, col 19 (09:30–10:00) is partial (09:30–09:45).
     let fixed = vec![[545, 560]];
     let mut ranges = vec![[540, 585]];
 
-    // Drag-erase Mon 09:00–10:00 (cols 18..=19): removes all unlocked minutes, keeps locked 09:05–09:20.
+    // Multi-cell drag-erase across cols 18..=19 removes unlocked minutes from full col 18
+    // (keeping locked 09:05–09:20) while preserving partial col 19 (09:30–09:45).
     assert!(apply_rect_ranges(
         &mut ranges,
         &fixed,
@@ -385,20 +402,25 @@ fn erasing_cell_overlapping_locked_sub_30_minute_range_keeps_locked_minutes() {
         (0, 19),
         false
     ));
+    assert_eq!(ranges, vec![[545, 560], [570, 585]]);
+
+    // Explicitly toggling partial col 19 removes 09:30–09:45.
+    assert!(toggle_slot_ranges(&mut ranges, &fixed, (0, 19)));
     assert_eq!(ranges, vec![[545, 560]]);
 
-    // Toggling the same cell again is a no-op because only locked minutes remain.
+    // Toggling col 18 again is a no-op because only locked minutes remain.
     assert!(!toggle_slot_ranges(&mut ranges, &fixed, (0, 18)));
     assert_eq!(ranges, vec![[545, 560]]);
 }
 
 #[test]
 fn shift_move_ranges_preserves_untouched_and_locked_sub_30_minute_ranges() {
-    // Locked Mon 09:35–09:50; active also has untouched Mon 14:12–14:27.
+    // Locked Mon 09:35–09:50 (partial col 19); active also has untouched Mon 14:12–14:27.
     let fixed = vec![[575, 590]];
     let mut ranges = vec![[575, 590], [852, 867]];
 
-    // Start on Mon 09:00 (inactive) and Shift+Right twice to paint 09:00–10:30.
+    // Start on Mon 09:00 (empty col 18) and Shift+Right twice across 09:00–10:30:
+    // empty cols 18 and 20 are painted while partial col 19 (09:35–09:50) is preserved.
     let (cursor, anchor, changed) =
         apply_shift_move_ranges(&mut ranges, &fixed, (0, 18), None, 0, 1);
     assert_eq!(cursor, (0, 19));
@@ -414,10 +436,10 @@ fn shift_move_ranges_preserves_untouched_and_locked_sub_30_minute_ranges() {
         apply_shift_move_ranges(&mut ranges, &fixed, cursor, Some(anchor), 0, 1);
     assert_eq!(cursor, (0, 20));
     assert!(changed);
-    assert_eq!(ranges, vec![[540, 630], [852, 867]]);
+    assert_eq!(ranges, vec![[540, 570], [575, 590], [600, 630], [852, 867]]);
 
     // Now Shift+Right erase from Mon 09:00 across 09:00–10:30:
-    // unlocked minutes in 09:00–10:30 are removed, locked 09:35–09:50 and untouched 14:12–14:27 stay.
+    // full cols 18 and 20 are removed, partial locked 09:35–09:50 and untouched 14:12–14:27 stay.
     let (cursor, anchor, changed) =
         apply_shift_move_ranges(&mut ranges, &fixed, (0, 18), None, 0, 1);
     assert_eq!(
@@ -521,4 +543,161 @@ fn cell_rect_agrees_with_cell_at_in_grid_and_horizontal_scroll() {
         assert!(fx - outline_pad >= scroll - 1e-6);
         assert!(fx + fw + outline_pad <= scroll + page_size + 1e-6);
     }
+}
+
+#[test]
+fn sub_cell_interval_clipping_and_proportional_span_geometry() {
+    // Mon 09:15–09:45 spans the right half of col 18 and the left half of col 19.
+    let ranges = vec![[555, 585]];
+    assert_eq!(cell_intervals(&ranges, 0, 17), Vec::<[u32; 2]>::new());
+    assert_eq!(cell_coverage(&ranges, 0, 17), CellCoverage::Empty);
+
+    let col18 = cell_intervals(&ranges, 0, 18);
+    assert_eq!(col18, vec![[555, 570]]);
+    assert_eq!(
+        cell_coverage_from_intervals(&col18, 0, 18),
+        CellCoverage::Partial
+    );
+    let (x18, w18) = sub_interval_span(100.0, 20.0, 540, col18[0]);
+    assert!((x18 - 110.0).abs() < 1e-6);
+    assert!((w18 - 10.0).abs() < 1e-6);
+
+    let col19 = cell_intervals(&ranges, 0, 19);
+    assert_eq!(col19, vec![[570, 585]]);
+    assert_eq!(
+        cell_coverage_from_intervals(&col19, 0, 19),
+        CellCoverage::Partial
+    );
+    let (x19, w19) = sub_interval_span(120.0, 20.0, 570, col19[0]);
+    assert!((x19 - 120.0).abs() < 1e-6);
+    assert!((w19 - 10.0).abs() < 1e-6);
+
+    // Very short 1-minute intervals render with at least MIN_SUB_INTERVAL_WIDTH
+    // and stay strictly within [cell_x, cell_x + cell_w].
+    for iv in [[540, 541], [555, 556], [569, 570]] {
+        let (sx, sw) = sub_interval_span(100.0, 12.0, 540, iv);
+        assert!(sw >= MIN_SUB_INTERVAL_WIDTH - 1e-6);
+        assert!(sx >= 100.0 - 1e-6);
+        assert!(sx + sw <= 112.0 + 1e-6);
+    }
+
+    // Multiple sub-intervals in a single 30-minute cell stay sorted and distinct.
+    let multi = vec![[560, 565], [545, 550]];
+    assert_eq!(cell_intervals(&multi, 0, 18), vec![[545, 550], [560, 565]]);
+    assert_eq!(cell_coverage(&multi, 0, 18), CellCoverage::Partial);
+}
+
+#[test]
+fn partial_cell_callouts_and_screen_reader_readouts() {
+    // Mon 09:05–09:30 unlocked partial cell.
+    let ranges = vec![[545, 570]];
+    assert_eq!(
+        format_hover_readout((0, 18), &ranges, &[]),
+        "Mon 09:05–09:30"
+    );
+    assert_eq!(
+        describe_slot(0, 18, &ranges, &[]),
+        "Mon 09:05–09:30, partial"
+    );
+    let (_, focus_label, _) =
+        resolve_schedule_callout(None, None, true, (0, 18), &ranges, &[]).expect("focus callout");
+    assert_eq!(focus_label, "Mon 09:05–09:30");
+
+    // Mon 09:15–09:30 locked inside full 09:00–09:30 active cell.
+    let full_ranges = vec![[540, 570]];
+    let locked_right_half = vec![[555, 570]];
+    assert_eq!(
+        format_hover_readout((0, 18), &full_ranges, &locked_right_half),
+        "Mon 09:00–09:30 (locked 09:15–09:30)"
+    );
+    assert_eq!(
+        describe_slot(0, 18, &full_ranges, &locked_right_half),
+        "Mon 09:00–09:30, active, locked 09:15–09:30"
+    );
+
+    // Mon 09:15–09:30 active and fully locked.
+    assert_eq!(
+        format_hover_readout((0, 18), &locked_right_half, &locked_right_half),
+        "Mon 09:15–09:30 (locked)"
+    );
+    assert_eq!(
+        describe_slot(0, 18, &locked_right_half, &locked_right_half),
+        "Mon 09:15–09:30, partial, locked"
+    );
+
+    // Mon 09:05–09:30 active with 09:15–09:30 locked.
+    assert_eq!(
+        format_hover_readout((0, 18), &ranges, &locked_right_half),
+        "Mon 09:05–09:30 (locked 09:15–09:30)"
+    );
+    assert_eq!(
+        describe_slot(0, 18, &ranges, &locked_right_half),
+        "Mon 09:05–09:30, partial, locked 09:15–09:30"
+    );
+
+    // Single-cell erase drag on a partial cell shows exact span; multi-cell drag notes kept partials.
+    assert_eq!(
+        format_drag_readout((0, 18), (0, 18), false, &ranges),
+        "Erase: Mon 09:05–09:30"
+    );
+    assert_eq!(
+        format_drag_readout((0, 16), (0, 18), true, &ranges),
+        "Paint: Mon 08:00–09:30 · partial cells kept"
+    );
+}
+
+#[test]
+fn multi_cell_drag_preserves_partial_cells_for_paint_and_erase() {
+    // Mon 09:15–09:45 (col 18 partial 09:15–09:30, col 19 partial 09:30–09:45).
+    let mut ranges = vec![[555, 585]];
+    let fixed: Vec<[u32; 2]> = vec![];
+
+    // Drag-paint Mon 08:00–09:30 (cols 16..=18): paints empty cols 16–17 and preserves col 18.
+    let before = ranges.clone();
+    assert!(apply_rect_ranges(
+        &mut ranges,
+        &fixed,
+        (0, 16),
+        (0, 18),
+        true
+    ));
+    assert_eq!(ranges, vec![[480, 540], [555, 585]]);
+    assert!(!edit_modified_partial_boundary(&before, &ranges));
+
+    // Drag-erase Mon 08:00–10:00 (cols 16..=19): erases full cols 16–17 and preserves partial cols 18–19.
+    let before = ranges.clone();
+    assert!(apply_rect_ranges(
+        &mut ranges,
+        &fixed,
+        (0, 16),
+        (0, 19),
+        false
+    ));
+    assert_eq!(ranges, vec![[555, 585]]);
+    assert!(!edit_modified_partial_boundary(&before, &ranges));
+}
+
+#[test]
+fn single_cell_toggle_on_partial_cell_triggers_undo_and_retains_locked_sub_range() {
+    // Mon 09:05–09:30 active, with 09:15–09:30 locked.
+    let fixed = vec![[555, 570]];
+    let mut ranges = vec![[545, 570]];
+
+    // Explicit single-cell toggle removes unlocked 09:05–09:15, retains locked 09:15–09:30,
+    // and flags that a partial boundary was modified so an Undo toast is offered.
+    let before = ranges.clone();
+    assert!(toggle_slot_ranges(&mut ranges, &fixed, (0, 18)));
+    assert_eq!(ranges, vec![[555, 570]]);
+    assert!(edit_modified_partial_boundary(&before, &ranges));
+
+    // Restoring `before` merged with `fixed` recovers exact prior ranges while keeping locks.
+    let mut restored = before.clone();
+    restored.extend(fixed.iter().copied());
+    let restored = normalize_schedule(&restored);
+    assert_eq!(restored, vec![[545, 570]]);
+
+    // Toggling an unrelated empty cell does not flag partial-boundary modification.
+    let before_paint = ranges.clone();
+    assert!(toggle_slot_ranges(&mut ranges, &fixed, (0, 16)));
+    assert!(!edit_modified_partial_boundary(&before_paint, &ranges));
 }

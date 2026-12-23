@@ -26,6 +26,7 @@ use super::{
 
 pub const SLOT_MIN: u32 = 30;
 pub const SLOTS_PER_DAY: usize = (24 * 60 / SLOT_MIN) as usize;
+#[cfg(test)]
 pub const SLOTS: usize = 7 * SLOTS_PER_DAY;
 
 const HOUR_SCALE: f64 = 7.5 / 11.0;
@@ -37,6 +38,7 @@ const MIN_LEFT: f64 = 40.0;
 const MIN_TOP: f64 = 20.0;
 const MIN_ROW_H: f64 = 26.0;
 const GAP: f64 = 2.0;
+const MIN_SUB_INTERVAL_WIDTH: f64 = 2.5;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GridMetrics {
@@ -136,8 +138,16 @@ impl GridMetrics {
     }
 }
 
+#[cfg(test)]
 pub type Slots = [bool; SLOTS];
 pub(crate) type GridCell = (usize, usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CellCoverage {
+    Empty,
+    Partial,
+    Full,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShiftAnchor {
@@ -145,6 +155,94 @@ pub(crate) struct ShiftAnchor {
     pub paint: bool,
 }
 
+pub(crate) fn slot_bounds(row: usize, col: usize) -> (u32, u32) {
+    let start = row as u32 * 24 * 60 + col as u32 * SLOT_MIN;
+    (start, start + SLOT_MIN)
+}
+
+/// Clip `ranges` to the 30-minute window for `(row, col)` and return normalized sub-intervals.
+pub(crate) fn cell_intervals(ranges: &[[u32; 2]], row: usize, col: usize) -> Vec<[u32; 2]> {
+    let (slot_start, slot_end) = slot_bounds(row, col);
+    let mut clipped = Vec::new();
+    for r in ranges {
+        let lo = r[0].max(slot_start);
+        let hi = r[1].min(slot_end);
+        if hi > lo {
+            clipped.push([lo, hi]);
+        }
+    }
+    if clipped.len() > 1 {
+        normalize_schedule(&clipped)
+    } else {
+        clipped
+    }
+}
+
+pub(crate) fn cell_coverage_from_intervals(
+    intervals: &[[u32; 2]],
+    row: usize,
+    col: usize,
+) -> CellCoverage {
+    if intervals.is_empty() {
+        return CellCoverage::Empty;
+    }
+    let (slot_start, slot_end) = slot_bounds(row, col);
+    if intervals.len() == 1 && intervals[0] == [slot_start, slot_end] {
+        CellCoverage::Full
+    } else {
+        CellCoverage::Partial
+    }
+}
+
+pub(crate) fn cell_coverage(ranges: &[[u32; 2]], row: usize, col: usize) -> CellCoverage {
+    let intervals = cell_intervals(ranges, row, col);
+    cell_coverage_from_intervals(&intervals, row, col)
+}
+
+/// Map a clipped sub-interval `[lo, hi]` inside `[slot_start, slot_start + SLOT_MIN]`
+/// to a pixel span `(x, width)` inside `[cell_x, cell_x + cell_w]`, enforcing a minimum
+/// visible width for very short intervals (e.g. 1–2 minutes).
+pub(crate) fn sub_interval_span(
+    cell_x: f64,
+    cell_w: f64,
+    slot_start: u32,
+    interval: [u32; 2],
+) -> (f64, f64) {
+    let start_frac = (interval[0].saturating_sub(slot_start)) as f64 / SLOT_MIN as f64;
+    let end_frac = (interval[1].saturating_sub(slot_start)) as f64 / SLOT_MIN as f64;
+    let raw_x = cell_x + start_frac * cell_w;
+    let raw_w = ((end_frac - start_frac) * cell_w).max(0.0);
+    let min_w = MIN_SUB_INTERVAL_WIDTH.min(cell_w);
+    if raw_w < min_w {
+        let w = min_w;
+        let x = raw_x.clamp(cell_x, (cell_x + cell_w - w).max(cell_x));
+        (x, w)
+    } else {
+        (raw_x, raw_w.min(cell_x + cell_w - raw_x))
+    }
+}
+
+/// Returns `true` when an edit changed or removed at least one partially covered
+/// 30-minute cell's minute-precision intervals.
+pub(crate) fn edit_modified_partial_boundary(before: &[[u32; 2]], after: &[[u32; 2]]) -> bool {
+    if before == after {
+        return false;
+    }
+    for row in 0..7 {
+        for col in 0..SLOTS_PER_DAY {
+            let before_iv = cell_intervals(before, row, col);
+            if cell_coverage_from_intervals(&before_iv, row, col) == CellCoverage::Partial {
+                let after_iv = cell_intervals(after, row, col);
+                if before_iv != after_iv {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub fn slots_from_ranges(ranges: &[[u32; 2]]) -> Slots {
     let mut s = [false; SLOTS];
     for r in ranges {
@@ -174,6 +272,7 @@ pub fn ranges_from_slots(s: &Slots) -> Vec<[u32; 2]> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn slot_index(row: usize, col: usize) -> usize {
     row * SLOTS_PER_DAY + col
 }
@@ -276,17 +375,25 @@ pub(crate) fn apply_shift_move(
     (next, anchor, changed)
 }
 
-fn rect_intervals(a: GridCell, b: GridCell) -> Vec<[u32; 2]> {
+fn rect_intervals_respecting_partial(
+    ranges: &[[u32; 2]],
+    a: GridCell,
+    b: GridCell,
+) -> Vec<[u32; 2]> {
     let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
     let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
-    let mut intervals = Vec::with_capacity(r1 - r0 + 1);
+    let is_single_cell = a == b;
+    let mut intervals = Vec::new();
     for row in r0..=r1 {
-        let day_start = row as u32 * 24 * 60;
-        let start = day_start + c0 as u32 * SLOT_MIN;
-        let end = day_start + (c1 as u32 + 1) * SLOT_MIN;
-        intervals.push([start, end]);
+        for col in c0..=c1 {
+            if !is_single_cell && cell_coverage(ranges, row, col) == CellCoverage::Partial {
+                continue;
+            }
+            let (start, end) = slot_bounds(row, col);
+            intervals.push([start, end]);
+        }
     }
-    intervals
+    normalize_schedule(&intervals)
 }
 
 fn subtract_ranges(ranges: &[[u32; 2]], remove: &[[u32; 2]]) -> Vec<[u32; 2]> {
@@ -317,7 +424,7 @@ pub(crate) fn apply_rect_ranges(
     b: GridCell,
     paint: bool,
 ) -> bool {
-    let delta = rect_intervals(a, b);
+    let delta = rect_intervals_respecting_partial(ranges, a, b);
     let mut next = if paint {
         let mut merged = ranges.clone();
         merged.extend(delta);
@@ -339,8 +446,7 @@ pub(crate) fn toggle_slot_ranges(
     fixed_ranges: &[[u32; 2]],
     cursor: GridCell,
 ) -> bool {
-    let slots = slots_from_ranges(ranges);
-    let paint = !slots[slot_index(cursor.0, cursor.1)];
+    let paint = cell_coverage(ranges, cursor.0, cursor.1) == CellCoverage::Empty;
     apply_rect_ranges(ranges, fixed_ranges, cursor, cursor, paint)
 }
 
@@ -353,12 +459,9 @@ pub(crate) fn apply_shift_move_ranges(
     dc: isize,
 ) -> (GridCell, ShiftAnchor, bool) {
     let next = move_cursor(cursor, dr, dc);
-    let anchor = anchor.unwrap_or_else(|| {
-        let slots = slots_from_ranges(ranges);
-        ShiftAnchor {
-            pos: cursor,
-            paint: !slots[slot_index(cursor.0, cursor.1)],
-        }
+    let anchor = anchor.unwrap_or_else(|| ShiftAnchor {
+        pos: cursor,
+        paint: cell_coverage(ranges, cursor.0, cursor.1) == CellCoverage::Empty,
     });
     let changed = apply_rect_ranges(ranges, fixed_ranges, anchor.pos, next, anchor.paint);
     (next, anchor, changed)
@@ -374,6 +477,27 @@ pub(crate) fn format_slot_time(col: usize) -> String {
         end / 60,
         end % 60
     )
+}
+
+pub(crate) fn format_minute_interval(day: usize, interval: [u32; 2]) -> String {
+    let day_start = day as u32 * 24 * 60;
+    let start = interval[0].saturating_sub(day_start);
+    let end = interval[1].saturating_sub(day_start);
+    format!(
+        "{:02}:{:02}–{:02}:{:02}",
+        start / 60,
+        start % 60,
+        end / 60,
+        end % 60
+    )
+}
+
+pub(crate) fn format_cell_intervals(day: usize, intervals: &[[u32; 2]]) -> String {
+    intervals
+        .iter()
+        .map(|iv| format_minute_interval(day, *iv))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn format_slot_range(col_start: usize, col_end: usize) -> String {
@@ -392,11 +516,80 @@ pub(crate) fn format_slot_range(col_start: usize, col_end: usize) -> String {
     )
 }
 
-pub(crate) fn format_hover_readout(cell: GridCell) -> String {
-    format!("{} {}", DAY_NAMES[cell.0], format_slot_time(cell.1))
+pub(crate) fn format_hover_readout(
+    cell: GridCell,
+    ranges: &[[u32; 2]],
+    fixed_ranges: &[[u32; 2]],
+) -> String {
+    let day = DAY_NAMES[cell.0];
+    let active = cell_intervals(ranges, cell.0, cell.1);
+    let locked = cell_intervals(fixed_ranges, cell.0, cell.1);
+    let coverage = cell_coverage_from_intervals(&active, cell.0, cell.1);
+    match coverage {
+        CellCoverage::Empty => format!("{day} {}", format_slot_time(cell.1)),
+        CellCoverage::Full => {
+            let lock_cov = cell_coverage_from_intervals(&locked, cell.0, cell.1);
+            match lock_cov {
+                CellCoverage::Empty => format!("{day} {}", format_slot_time(cell.1)),
+                CellCoverage::Full => format!("{day} {} (locked)", format_slot_time(cell.1)),
+                CellCoverage::Partial => format!(
+                    "{day} {} (locked {})",
+                    format_slot_time(cell.1),
+                    format_cell_intervals(cell.0, &locked)
+                ),
+            }
+        }
+        CellCoverage::Partial => {
+            let active_str = format_cell_intervals(cell.0, &active);
+            if locked.is_empty() {
+                format!("{day} {active_str}")
+            } else if locked == active {
+                format!("{day} {active_str} (locked)")
+            } else {
+                format!(
+                    "{day} {active_str} (locked {})",
+                    format_cell_intervals(cell.0, &locked)
+                )
+            }
+        }
+    }
 }
 
-pub(crate) fn format_drag_readout(start: GridCell, current: GridCell, paint: bool) -> String {
+fn rect_has_partial_cell(ranges: &[[u32; 2]], a: GridCell, b: GridCell) -> bool {
+    let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
+    let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
+    for row in r0..=r1 {
+        for col in c0..=c1 {
+            if cell_coverage(ranges, row, col) == CellCoverage::Partial {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn format_drag_readout(
+    start: GridCell,
+    current: GridCell,
+    paint: bool,
+    ranges: &[[u32; 2]],
+) -> String {
+    let action = if paint { "Paint" } else { "Erase" };
+    if start == current {
+        let active = cell_intervals(ranges, start.0, start.1);
+        if cell_coverage_from_intervals(&active, start.0, start.1) == CellCoverage::Partial {
+            let span = format_cell_intervals(start.0, &active);
+            return if paint {
+                format!(
+                    "{action}: {} {} (replaces {span})",
+                    DAY_NAMES[start.0],
+                    format_slot_time(start.1)
+                )
+            } else {
+                format!("{action}: {} {span}", DAY_NAMES[start.0])
+            };
+        }
+    }
     let (r0, r1) = (start.0.min(current.0), start.0.max(current.0));
     let days = if r0 == r1 {
         DAY_NAMES[r0].to_string()
@@ -404,18 +597,52 @@ pub(crate) fn format_drag_readout(start: GridCell, current: GridCell, paint: boo
         format!("{}–{}", DAY_NAMES[r0], DAY_NAMES[r1])
     };
     let time = format_slot_range(start.1, current.1);
-    let action = if paint { "Paint" } else { "Erase" };
-    format!("{action}: {days} {time}")
+    if start != current && rect_has_partial_cell(ranges, start, current) {
+        format!("{action}: {days} {time} · partial cells kept")
+    } else {
+        format!("{action}: {days} {time}")
+    }
 }
 
-pub(crate) fn describe_slot(row: usize, col: usize, active: bool, locked: bool) -> String {
+pub(crate) fn describe_slot(
+    row: usize,
+    col: usize,
+    ranges: &[[u32; 2]],
+    fixed_ranges: &[[u32; 2]],
+) -> String {
     let day = DAY_NAMES[row];
-    let time = format_slot_time(col);
-    let state = if active { "active" } else { "inactive" };
-    if locked {
-        format!("{day} {time}, {state}, locked")
-    } else {
-        format!("{day} {time}, {state}")
+    let active = cell_intervals(ranges, row, col);
+    let locked = cell_intervals(fixed_ranges, row, col);
+    let coverage = cell_coverage_from_intervals(&active, row, col);
+    let lock_cov = cell_coverage_from_intervals(&locked, row, col);
+    match coverage {
+        CellCoverage::Empty => format!("{day} {}, inactive", format_slot_time(col)),
+        CellCoverage::Full => {
+            let time = format_slot_time(col);
+            match lock_cov {
+                CellCoverage::Empty => format!("{day} {time}, active"),
+                CellCoverage::Full => format!("{day} {time}, active, locked"),
+                CellCoverage::Partial => {
+                    format!(
+                        "{day} {time}, active, locked {}",
+                        format_cell_intervals(row, &locked)
+                    )
+                }
+            }
+        }
+        CellCoverage::Partial => {
+            let active_str = format_cell_intervals(row, &active);
+            if locked.is_empty() {
+                format!("{day} {active_str}, partial")
+            } else if locked == active {
+                format!("{day} {active_str}, partial, locked")
+            } else {
+                format!(
+                    "{day} {active_str}, partial, locked {}",
+                    format_cell_intervals(row, &locked)
+                )
+            }
+        }
     }
 }
 
@@ -442,23 +669,25 @@ pub(crate) fn resolve_schedule_callout(
     hover: Option<GridCell>,
     has_focus: bool,
     cursor: GridCell,
+    ranges: &[[u32; 2]],
+    fixed_ranges: &[[u32; 2]],
 ) -> Option<(ScheduleCalloutTarget, String, GridCell)> {
     if let Some((start, current, paint)) = drag {
         Some((
             ScheduleCalloutTarget::Drag(start, current, paint),
-            format_drag_readout(start, current, paint),
+            format_drag_readout(start, current, paint, ranges),
             current,
         ))
     } else if let Some(cell) = hover {
         Some((
             ScheduleCalloutTarget::Hover(cell),
-            format_hover_readout(cell),
+            format_hover_readout(cell, ranges, fixed_ranges),
             cell,
         ))
     } else if has_focus {
         Some((
             ScheduleCalloutTarget::Focus(cursor),
-            format_hover_readout(cursor),
+            format_hover_readout(cursor, ranges, fixed_ranges),
             cursor,
         ))
     } else {
@@ -491,15 +720,13 @@ pub struct ScheduleGrid {
     ranges: Rc<RefCell<Vec<[u32; 2]>>>,
     /// Exact minute ranges that can't be removed (block is locked).
     fixed_ranges: Rc<RefCell<Vec<[u32; 2]>>>,
-    slots: Rc<RefCell<Slots>>,
-    /// Slots that can't be removed (block is locked).
-    fixed: Rc<RefCell<Slots>>,
     drag: Rc<Cell<Option<Drag>>>,
     hover: Rc<Cell<Option<GridCell>>>,
     callout: Rc<RefCell<CalloutState<ScheduleCalloutTarget>>>,
     cursor: Rc<Cell<GridCell>>,
     shift_anchor: Rc<Cell<Option<ShiftAnchor>>>,
     on_change: Rc<RefCell<Option<ChangeFn>>>,
+    on_partial_modified: Rc<RefCell<Option<ChangeFn>>>,
 }
 
 fn in_rect(d: &Drag, row: usize, col: usize) -> bool {
@@ -536,13 +763,12 @@ fn ensure_cursor_visible(
 
 fn announce_slot(
     widget: &gtk::DrawingArea,
-    slots: &Slots,
-    fixed: &Slots,
+    ranges: &[[u32; 2]],
+    fixed_ranges: &[[u32; 2]],
     cursor: (usize, usize),
     suffix: Option<&str>,
 ) {
-    let idx = slot_index(cursor.0, cursor.1);
-    let mut msg = describe_slot(cursor.0, cursor.1, slots[idx], fixed[idx]);
+    let mut msg = describe_slot(cursor.0, cursor.1, ranges, fixed_ranges);
     if let Some(extra) = suffix {
         msg.push_str(", ");
         msg.push_str(extra);
@@ -578,91 +804,161 @@ fn draw_hour_labels(ctx: &DrawContext<'_>) {
     }
 }
 
+fn draw_lock_hatching(
+    ctx: &DrawContext<'_>,
+    cell_rect: (f64, f64, f64, f64),
+    slot_start: u32,
+    locked_intervals: &[[u32; 2]],
+) {
+    if locked_intervals.is_empty() {
+        return;
+    }
+    let (x, y, cell_w, cell_h) = cell_rect;
+    let cr = ctx.cr;
+    let _ = cr.save();
+    rounded_rect(cr, x, y, cell_w, cell_h, 3.0);
+    cr.clip();
+    set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
+    cr.set_line_width(1.25);
+    let step = 5.0;
+    for iv in locked_intervals {
+        let (lx, lw) = sub_interval_span(x, cell_w, slot_start, *iv);
+        let _ = cr.save();
+        cr.rectangle(lx, y, lw, cell_h);
+        cr.clip();
+        let mut offset = -cell_h;
+        while offset < cell_w + cell_h {
+            cr.move_to(x + offset, y + cell_h);
+            cr.line_to(x + offset + cell_h, y);
+            offset += step;
+        }
+        let _ = cr.stroke();
+        let _ = cr.restore();
+    }
+    let _ = cr.restore();
+}
+
 fn draw_slot_cell(
     ctx: &DrawContext<'_>,
     rect: (f64, f64, f64, f64),
-    on: bool,
-    is_fixed: bool,
+    slot_start: u32,
+    active_intervals: &[[u32; 2]],
+    locked_intervals: &[[u32; 2]],
+    coverage: CellCoverage,
     preview: bool,
 ) {
     let (x, y, cell_w, cell_h) = rect;
     let cr = ctx.cr;
-    if on {
-        set_source_opaque(cr, &ctx.accent);
-        rounded_rect(cr, x, y, cell_w, cell_h, 3.0);
-        let _ = cr.fill();
-
-        // Diagonal hatching distinguishes locked slots without relying on color alone.
-        if is_fixed {
-            let _ = cr.save();
+    match coverage {
+        CellCoverage::Full => {
+            set_source_opaque(cr, &ctx.accent);
             rounded_rect(cr, x, y, cell_w, cell_h, 3.0);
-            cr.clip();
-            set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
-            cr.set_line_width(1.25);
-            let step = 5.0;
-            let mut offset = -cell_h;
-            while offset < cell_w + cell_h {
-                cr.move_to(x + offset, y + cell_h);
-                cr.line_to(x + offset + cell_h, y);
-                offset += step;
-            }
-            let _ = cr.stroke();
-            let _ = cr.restore();
-        }
+            let _ = cr.fill();
 
-        if preview && cell_w > 2.0 {
-            set_source_alpha(cr, &ctx.fg, PREVIEW_BORDER_ALPHA);
-            cr.set_dash(&[3.0, 2.0], 0.0);
-            cr.set_line_width(1.5);
-            rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, cell_h - 1.5, 2.5);
-            let _ = cr.stroke();
-            cr.set_dash(&[], 0.0);
-        } else if cell_w > 1.5 {
-            set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
-            cr.set_line_width(1.25);
+            // Diagonal hatching distinguishes locked sub-intervals without relying on color alone.
+            draw_lock_hatching(ctx, rect, slot_start, locked_intervals);
+
+            if preview && cell_w > 2.0 {
+                set_source_alpha(cr, &ctx.fg, PREVIEW_BORDER_ALPHA);
+                cr.set_dash(&[3.0, 2.0], 0.0);
+                cr.set_line_width(1.5);
+                rounded_rect(cr, x + 0.75, y + 0.75, cell_w - 1.5, cell_h - 1.5, 2.5);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            } else if cell_w > 1.5 {
+                set_source_alpha(cr, &ctx.fg, FILLED_CELL_STROKE_ALPHA);
+                cr.set_line_width(1.25);
+                rounded_rect(
+                    cr,
+                    x + 0.5,
+                    y + 0.5,
+                    (cell_w - 1.0).max(0.5),
+                    cell_h - 1.0,
+                    2.5,
+                );
+                let _ = cr.stroke();
+            }
+        }
+        CellCoverage::Partial => {
+            // Draw the empty cell frame first so the 30-minute grid alignment stays clear.
+            set_source_alpha(cr, &ctx.fg, CELL_BORDER_ALPHA);
+            cr.set_line_width(1.0);
             rounded_rect(
                 cr,
                 x + 0.5,
                 y + 0.5,
-                (cell_w - 1.0).max(0.5),
+                (cell_w - 1.0).max(1.0),
                 cell_h - 1.0,
-                2.5,
+                3.0,
             );
             let _ = cr.stroke();
+
+            // Paint each active sub-interval proportionally, clipped to the rounded cell bounds.
+            let _ = cr.save();
+            rounded_rect(cr, x, y, cell_w, cell_h, 3.0);
+            cr.clip();
+            for iv in active_intervals {
+                let (sx, sw) = sub_interval_span(x, cell_w, slot_start, *iv);
+                set_source_opaque(cr, &ctx.accent);
+                rounded_rect(cr, sx, y, sw, cell_h, 1.5);
+                let _ = cr.fill();
+            }
+            let _ = cr.restore();
+
+            draw_lock_hatching(ctx, rect, slot_start, locked_intervals);
+
+            if preview && cell_w > 2.0 {
+                set_source_alpha(cr, &ctx.fg, ERASE_BORDER_ALPHA);
+                cr.set_dash(&[3.0, 2.0], 0.0);
+                cr.set_line_width(1.5);
+                rounded_rect(
+                    cr,
+                    x + 0.75,
+                    y + 0.75,
+                    (cell_w - 1.5).max(1.0),
+                    cell_h - 1.5,
+                    2.5,
+                );
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
         }
-    } else if preview {
-        set_source_alpha(cr, &ctx.fg, ERASE_BORDER_ALPHA);
-        cr.set_dash(&[3.0, 2.0], 0.0);
-        cr.set_line_width(1.5);
-        rounded_rect(
-            cr,
-            x + 0.75,
-            y + 0.75,
-            (cell_w - 1.5).max(1.0),
-            cell_h - 1.5,
-            2.5,
-        );
-        let _ = cr.stroke();
-        cr.set_dash(&[], 0.0);
-    } else {
-        set_source_alpha(cr, &ctx.fg, CELL_BORDER_ALPHA);
-        cr.set_line_width(1.0);
-        rounded_rect(
-            cr,
-            x + 0.5,
-            y + 0.5,
-            (cell_w - 1.0).max(1.0),
-            cell_h - 1.0,
-            3.0,
-        );
-        let _ = cr.stroke();
+        CellCoverage::Empty => {
+            if preview {
+                set_source_alpha(cr, &ctx.fg, ERASE_BORDER_ALPHA);
+                cr.set_dash(&[3.0, 2.0], 0.0);
+                cr.set_line_width(1.5);
+                rounded_rect(
+                    cr,
+                    x + 0.75,
+                    y + 0.75,
+                    (cell_w - 1.5).max(1.0),
+                    cell_h - 1.5,
+                    2.5,
+                );
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            } else {
+                set_source_alpha(cr, &ctx.fg, CELL_BORDER_ALPHA);
+                cr.set_line_width(1.0);
+                rounded_rect(
+                    cr,
+                    x + 0.5,
+                    y + 0.5,
+                    (cell_w - 1.0).max(1.0),
+                    cell_h - 1.0,
+                    3.0,
+                );
+                let _ = cr.stroke();
+            }
+        }
     }
 }
 
 fn draw_day_rows(
     ctx: &DrawContext<'_>,
-    slots: &Slots,
-    fixed: &Slots,
+    ranges: &[[u32; 2]],
+    fixed_ranges: &[[u32; 2]],
     drag: Option<Drag>,
     today: usize,
 ) {
@@ -689,17 +985,26 @@ fn draw_day_rows(
             d == today,
         );
         for c in 0..SLOTS_PER_DAY {
-            let idx = slot_index(d, c);
-            let is_fixed = fixed[idx];
-            let mut on = slots[idx];
+            let (slot_start, slot_end) = slot_bounds(d, c);
+            let mut active = cell_intervals(ranges, d, c);
+            let locked = cell_intervals(fixed_ranges, d, c);
+            let orig_coverage = cell_coverage_from_intervals(&active, d, c);
             let mut preview = false;
             if let Some(dr) = drag.filter(|dr| in_rect(dr, d, c)) {
-                let target = dr.paint || is_fixed;
-                preview = on != target;
-                on = target;
+                let is_single_cell = dr.start == dr.current;
+                if is_single_cell || orig_coverage != CellCoverage::Partial {
+                    let target = if dr.paint {
+                        vec![[slot_start, slot_end]]
+                    } else {
+                        locked.clone()
+                    };
+                    preview = active != target;
+                    active = target;
+                }
             }
+            let coverage = cell_coverage_from_intervals(&active, d, c);
             let rect = m.cell_rect(ctx.width, d, c);
-            draw_slot_cell(ctx, rect, on, is_fixed, preview);
+            draw_slot_cell(ctx, rect, slot_start, &active, &locked, coverage, preview);
         }
     }
 }
@@ -754,6 +1059,8 @@ fn draw_callout_pill(
     drag: Option<Drag>,
     hover_cell: Option<GridCell>,
     cursor: GridCell,
+    ranges: &[[u32; 2]],
+    fixed_ranges: &[[u32; 2]],
 ) {
     // Live hover, drag, or keyboard-focus time readout pill, clamped strictly inside widget bounds.
     let readout = resolve_schedule_callout(
@@ -761,6 +1068,8 @@ fn draw_callout_pill(
         hover_cell,
         ctx.area.has_focus(),
         cursor,
+        ranges,
+        fixed_ranges,
     );
     if let Some((target, label, (ar, ac))) = readout
         && callout.borrow().should_show(target)
@@ -808,11 +1117,14 @@ fn draw_callout_pill(
     }
 }
 
+struct RangeTransition {
+    before: Vec<[u32; 2]>,
+    after: Vec<[u32; 2]>,
+}
+
 struct KeyboardContext {
     ranges: Rc<RefCell<Vec<[u32; 2]>>>,
     fixed_ranges: Rc<RefCell<Vec<[u32; 2]>>>,
-    slots: Rc<RefCell<Slots>>,
-    fixed: Rc<RefCell<Slots>>,
     cursor: Rc<Cell<GridCell>>,
     shift_anchor: Rc<Cell<Option<ShiftAnchor>>>,
     callout: Rc<RefCell<CalloutState<ScheduleCalloutTarget>>>,
@@ -820,6 +1132,7 @@ struct KeyboardContext {
     area: gtk::DrawingArea,
     metrics: Rc<Cell<GridMetrics>>,
     on_change: Rc<RefCell<Option<ChangeFn>>>,
+    on_partial_modified: Rc<RefCell<Option<ChangeFn>>>,
 }
 
 impl KeyboardContext {
@@ -827,8 +1140,6 @@ impl KeyboardContext {
         Self {
             ranges: grid.ranges.clone(),
             fixed_ranges: grid.fixed_ranges.clone(),
-            slots: grid.slots.clone(),
-            fixed: grid.fixed.clone(),
             cursor: grid.cursor.clone(),
             shift_anchor: grid.shift_anchor.clone(),
             callout: grid.callout.clone(),
@@ -836,26 +1147,36 @@ impl KeyboardContext {
             area: grid.area.clone(),
             metrics: grid.metrics.clone(),
             on_change: grid.on_change.clone(),
+            on_partial_modified: grid.on_partial_modified.clone(),
         }
     }
 
     fn announce(&self, pos: GridCell, suffix: Option<&str>) {
         announce_slot(
             &self.area,
-            &self.slots.borrow(),
-            &self.fixed.borrow(),
+            &self.ranges.borrow(),
+            &self.fixed_ranges.borrow(),
             pos,
             suffix,
         );
     }
 
-    fn commit_ranges(&self, next_ranges: Vec<[u32; 2]>, announce_before_cb: Option<GridCell>) {
+    fn commit_ranges(
+        &self,
+        before_ranges: Vec<[u32; 2]>,
+        next_ranges: Vec<[u32; 2]>,
+        announce_before_cb: Option<GridCell>,
+    ) {
         update_accessible_label(&self.area, &next_ranges);
         if let Some(pos) = announce_before_cb {
             self.announce(pos, None);
         }
+        let partial_modified = edit_modified_partial_boundary(&before_ranges, &next_ranges);
         if let Some(f) = self.on_change.borrow().as_ref() {
             f(next_ranges);
+        }
+        if partial_modified && let Some(f) = self.on_partial_modified.borrow().as_ref() {
+            f(before_ranges);
         }
     }
 
@@ -864,7 +1185,7 @@ impl KeyboardContext {
         prev: GridCell,
         next: GridCell,
         anchor: Option<ShiftAnchor>,
-        changed_ranges: Option<Vec<[u32; 2]>>,
+        changed_ranges: Option<RangeTransition>,
     ) {
         self.cursor.set(next);
         self.shift_anchor.set(anchor);
@@ -875,8 +1196,8 @@ impl KeyboardContext {
         }
         ensure_cursor_visible(&self.widget, &self.area, self.metrics.get(), next.1);
         self.area.queue_draw();
-        if let Some(next_ranges) = changed_ranges {
-            self.commit_ranges(next_ranges, None);
+        if let Some(transition) = changed_ranges {
+            self.commit_ranges(transition.before, transition.after, None);
         }
         self.announce(next, None);
     }
@@ -884,8 +1205,9 @@ impl KeyboardContext {
     fn handle_arrow(&self, dr: isize, dc: isize, shift: bool) {
         let prev = self.cursor.get();
         if shift {
-            let (next, anchor, changed, next_ranges) = {
+            let (next, anchor, changed, before_ranges, next_ranges) = {
                 let mut r = self.ranges.borrow_mut();
+                let before = r.clone();
                 let (next, anchor, changed) = apply_shift_move_ranges(
                     &mut r,
                     &self.fixed_ranges.borrow(),
@@ -894,12 +1216,17 @@ impl KeyboardContext {
                     dr,
                     dc,
                 );
-                (next, anchor, changed, r.clone())
+                (next, anchor, changed, before, r.clone())
             };
-            if changed {
-                *self.slots.borrow_mut() = slots_from_ranges(&next_ranges);
-            }
-            self.commit_cursor(prev, next, Some(anchor), changed.then_some(next_ranges));
+            self.commit_cursor(
+                prev,
+                next,
+                Some(anchor),
+                changed.then_some(RangeTransition {
+                    before: before_ranges,
+                    after: next_ranges,
+                }),
+            );
         } else {
             let next = move_cursor(prev, dr, dc);
             self.commit_cursor(prev, next, None, None);
@@ -918,20 +1245,18 @@ impl KeyboardContext {
 
     fn toggle_current_slot(&self) {
         let pos = self.cursor.get();
-        let (changed, next_ranges) = {
+        let (changed, before_ranges, next_ranges) = {
             let mut r = self.ranges.borrow_mut();
+            let before = r.clone();
             let changed = toggle_slot_ranges(&mut r, &self.fixed_ranges.borrow(), pos);
-            (changed, r.clone())
+            (changed, before, r.clone())
         };
-        if changed {
-            *self.slots.borrow_mut() = slots_from_ranges(&next_ranges);
-        }
-        let active = self.slots.borrow()[slot_index(pos.0, pos.1)];
+        let active = cell_coverage(&next_ranges, pos.0, pos.1) != CellCoverage::Empty;
         self.shift_anchor
             .set(Some(ShiftAnchor { pos, paint: active }));
         self.area.queue_draw();
         if changed {
-            self.commit_ranges(next_ranges, Some(pos));
+            self.commit_ranges(before_ranges, next_ranges, Some(pos));
         } else {
             self.announce(pos, Some("cannot remove"));
         }
@@ -995,14 +1320,13 @@ impl ScheduleGrid {
             metrics: Rc::new(Cell::new(initial)),
             ranges: Rc::new(RefCell::new(Vec::new())),
             fixed_ranges: Rc::new(RefCell::new(Vec::new())),
-            slots: Rc::new(RefCell::new([false; SLOTS])),
-            fixed: Rc::new(RefCell::new([false; SLOTS])),
             drag: Rc::new(Cell::new(None)),
             hover: Rc::new(Cell::new(None)),
             callout: Rc::default(),
             cursor: Rc::new(Cell::new((0, 0))),
             shift_anchor: Rc::new(Cell::new(None)),
             on_change: Rc::default(),
+            on_partial_modified: Rc::default(),
         };
         grid.update_metrics();
         update_accessible_label(&grid.area, &[]);
@@ -1036,7 +1360,6 @@ impl ScheduleGrid {
 
     pub fn set_ranges(&self, ranges: &[[u32; 2]]) {
         let normalized = normalize_schedule(ranges);
-        *self.slots.borrow_mut() = slots_from_ranges(&normalized);
         update_accessible_label(&self.area, &normalized);
         *self.ranges.borrow_mut() = normalized;
         self.area.queue_draw();
@@ -1044,7 +1367,6 @@ impl ScheduleGrid {
 
     pub fn set_fixed(&self, ranges: &[[u32; 2]]) {
         let normalized = normalize_schedule(ranges);
-        *self.fixed.borrow_mut() = slots_from_ranges(&normalized);
         *self.fixed_ranges.borrow_mut() = normalized;
         self.area.queue_draw();
     }
@@ -1053,9 +1375,15 @@ impl ScheduleGrid {
         *self.on_change.borrow_mut() = Some(Box::new(f));
     }
 
+    /// Invoked with the exact schedule vector from before a grid edit whenever
+    /// that edit overwrites or removes a minute-precision boundary in a partial cell.
+    pub fn connect_partial_modified(&self, f: impl Fn(Vec<[u32; 2]>) + 'static) {
+        *self.on_partial_modified.borrow_mut() = Some(Box::new(f));
+    }
+
     fn setup_draw(&self) {
-        let slots = self.slots.clone();
-        let fixed = self.fixed.clone();
+        let ranges = self.ranges.clone();
+        let fixed_ranges = self.fixed_ranges.clone();
         let drag = self.drag.clone();
         let hover = self.hover.clone();
         let callout = self.callout.clone();
@@ -1073,8 +1401,8 @@ impl ScheduleGrid {
                 fg: area.color(),
                 accent: accent(),
             };
-            let slots = slots.borrow();
-            let fixed = fixed.borrow();
+            let ranges = ranges.borrow();
+            let fixed_ranges = fixed_ranges.borrow();
             let drag = drag.get();
             let hover_cell = hover.get();
             let cursor_pos = cursor.get();
@@ -1082,10 +1410,18 @@ impl ScheduleGrid {
             let today = (now_mow / 1440.0) as usize;
 
             draw_hour_labels(&ctx);
-            draw_day_rows(&ctx, &slots, &fixed, drag, today);
+            draw_day_rows(&ctx, &ranges, &fixed_ranges, drag, today);
             draw_now_marker(&ctx, now_mow, today);
             draw_cell_outlines(&ctx, cursor_pos, drag, hover_cell);
-            draw_callout_pill(&ctx, &callout, drag, hover_cell, cursor_pos);
+            draw_callout_pill(
+                &ctx,
+                &callout,
+                drag,
+                hover_cell,
+                cursor_pos,
+                &ranges,
+                &fixed_ranges,
+            );
         });
     }
 
@@ -1093,8 +1429,8 @@ impl ScheduleGrid {
         let gesture = gtk::GestureDrag::new();
         let origin = Rc::new(Cell::new((0.0, 0.0)));
         {
-            let (slots, drag, callout, origin, cursor, shift_anchor, area, metrics) = (
-                self.slots.clone(),
+            let (ranges, drag, callout, origin, cursor, shift_anchor, area, metrics) = (
+                self.ranges.clone(),
                 self.drag.clone(),
                 self.callout.clone(),
                 origin.clone(),
@@ -1109,7 +1445,7 @@ impl ScheduleGrid {
                 cursor.set(cell);
                 shift_anchor.set(None);
                 area.grab_focus();
-                let paint = !slots.borrow()[slot_index(cell.0, cell.1)];
+                let paint = cell_coverage(&ranges.borrow(), cell.0, cell.1) == CellCoverage::Empty;
                 drag.set(Some(Drag {
                     start: cell,
                     current: cell,
@@ -1156,28 +1492,41 @@ impl ScheduleGrid {
             });
         }
         {
-            let (ranges, fixed_ranges, slots, drag, callout, area, cb) = (
+            let (ranges, fixed_ranges, drag, callout, area, cb, on_partial_modified) = (
                 self.ranges.clone(),
                 self.fixed_ranges.clone(),
-                self.slots.clone(),
                 self.drag.clone(),
                 self.callout.clone(),
                 self.area.clone(),
                 self.on_change.clone(),
+                self.on_partial_modified.clone(),
             );
             gesture.connect_drag_end(move |_, _, _| {
                 let Some(d) = drag.take() else { return };
-                let next_ranges = {
+                let (changed, before_ranges, next_ranges) = {
                     let mut r = ranges.borrow_mut();
-                    apply_rect_ranges(&mut r, &fixed_ranges.borrow(), d.start, d.current, d.paint);
-                    r.clone()
+                    let before = r.clone();
+                    let changed = apply_rect_ranges(
+                        &mut r,
+                        &fixed_ranges.borrow(),
+                        d.start,
+                        d.current,
+                        d.paint,
+                    );
+                    (changed, before, r.clone())
                 };
-                *slots.borrow_mut() = slots_from_ranges(&next_ranges);
                 callout.borrow_mut().clear_visible();
                 update_accessible_label(&area, &next_ranges);
                 area.queue_draw();
-                if let Some(f) = cb.borrow().as_ref() {
-                    f(next_ranges);
+                if changed {
+                    let partial_modified =
+                        edit_modified_partial_boundary(&before_ranges, &next_ranges);
+                    if let Some(f) = cb.borrow().as_ref() {
+                        f(next_ranges);
+                    }
+                    if partial_modified && let Some(f) = on_partial_modified.borrow().as_ref() {
+                        f(before_ranges);
+                    }
                 }
             });
         }
@@ -1238,9 +1587,9 @@ impl ScheduleGrid {
     fn setup_focus(&self) {
         let controller = gtk::EventControllerFocus::new();
         {
-            let (slots, fixed, cursor, callout, widget, area, metrics) = (
-                self.slots.clone(),
-                self.fixed.clone(),
+            let (ranges, fixed_ranges, cursor, callout, widget, area, metrics) = (
+                self.ranges.clone(),
+                self.fixed_ranges.clone(),
                 self.cursor.clone(),
                 self.callout.clone(),
                 self.widget.clone(),
@@ -1252,7 +1601,7 @@ impl ScheduleGrid {
                 callout.borrow_mut().reset_dismissed();
                 ensure_cursor_visible(&widget, &area, metrics.get(), pos.1);
                 area.queue_draw();
-                announce_slot(&area, &slots.borrow(), &fixed.borrow(), pos, None);
+                announce_slot(&area, &ranges.borrow(), &fixed_ranges.borrow(), pos, None);
             });
         }
         {
