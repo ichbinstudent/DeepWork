@@ -119,6 +119,15 @@ fn open_debug_target(ctx: &Rc<Ctx>) {
             crate::dialogs::choose_lists(ctx, b.config.lists.clone(), vec![], |_| {})
         }
         (Ok("limits"), _) => crate::dialogs::blocking_limits(Some(&ctx.window)),
+        (Ok("shortcuts"), _) => {
+            let prefs = crate::prefs::load_global_shortcut();
+            let status = ctx.hotkeys.status();
+            let _ = crate::dialogs::present_shortcuts_window(
+                Some(ctx.window.upcast_ref()),
+                &prefs,
+                &status,
+            );
+        }
         _ => {}
     }
 }
@@ -272,10 +281,22 @@ fn try_debug_shot(
     started: Instant,
 ) -> glib::ControlFlow {
     let win = &ctx.window;
-    let target: gtk::Widget = win.clone().upcast();
+    let shot_win: gtk::Window =
+        if std::env::var("DEEPWORK_DEBUG_OPEN").as_deref() == Ok("shortcuts") {
+            gtk::Window::toplevels()
+                .into_iter()
+                .flatten()
+                .filter_map(|obj| obj.downcast::<gtk::ShortcutsWindow>().ok())
+                .map(Cast::upcast)
+                .next()
+                .unwrap_or_else(|| win.clone().upcast())
+        } else {
+            win.clone().upcast()
+        };
+    let target: gtk::Widget = shot_win.clone().upcast();
     let (w, h) = (target.width(), target.height());
     let node = snapshot_widget(&target, w, h);
-    let renderer = win.renderer();
+    let renderer = shot_win.renderer();
     let probe = DebugShotProbe {
         width: w,
         height: h,

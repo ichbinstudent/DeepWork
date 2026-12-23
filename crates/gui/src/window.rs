@@ -16,6 +16,7 @@ use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 #[cfg(test)]
 use gtk::gio;
 
+use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
 
@@ -37,7 +38,18 @@ use offline::{PERMISSION_CMD, START_SERVICE, offline_presentation};
 
 /// Build the main window. When `keep_running` is true, closing the window only
 /// hides it (the app lives on in the tray).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<bool>>) -> Rc<Ctx> {
+    build_with_hotkeys(app, store, HotkeyController::new(), keep_running)
+}
+
+/// Build the main window wired to a shared [`HotkeyController`].
+pub fn build_with_hotkeys(
+    app: &adw::Application,
+    store: Rc<Store>,
+    hotkeys: Rc<HotkeyController>,
+    keep_running: Rc<Cell<bool>>,
+) -> Rc<Ctx> {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("DeepWork")
@@ -50,6 +62,7 @@ pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<boo
     let (narrow, compact) = build_breakpoints(&window);
     let ctx = Ctx::new(
         store.clone(),
+        hotkeys,
         window.clone(),
         toasts.clone(),
         narrow,

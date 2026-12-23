@@ -1,6 +1,7 @@
 //! Windows: a notification-area icon, and one copy of the app per user.
 
 pub mod apps;
+pub mod hotkeys;
 mod start_apps;
 pub mod tray;
 

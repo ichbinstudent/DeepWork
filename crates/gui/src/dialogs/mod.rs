@@ -6,6 +6,7 @@ mod exit_cooldown;
 mod limits;
 mod lists;
 mod schedule_pause;
+mod shortcuts;
 mod start;
 mod take_break;
 mod timed;
@@ -38,6 +39,7 @@ pub use lists::{choose_lists, custom_list_refresh_button, edit_custom_list, refr
 pub use schedule_pause::{
     cancel_scheduled_session, pause_schedule, resume_schedule, skip_next_schedule,
 };
+pub use shortcuts::present_shortcuts_window;
 #[cfg(test)]
 pub(crate) use undo_grace::{UNDO_GRACE_ANNOUNCE_KEY, UndoGracePhase, describe_undo_grace};
 #[cfg(test)]
