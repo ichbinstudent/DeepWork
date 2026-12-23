@@ -522,6 +522,49 @@ fn offline_presentation_tailors_copy_and_command_visibility() {
 }
 
 #[test]
+fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let offline =
+            find_stack_page(ctx.window.upcast_ref(), "offline").expect("offline stack page");
+
+        let copy_cmd =
+            find_button_with_label(&offline, "Copy command").expect("Copy command button");
+        let cmd_row = copy_cmd
+            .parent()
+            .expect("Copy command button is inside cmd_row");
+        let copy_diag =
+            find_button_with_label(&offline, "Copy diagnostics").expect("Copy diagnostics button");
+        assert!(copy_diag.get_visible());
+
+        // ServiceNotRunning shows command row with START_SERVICE.
+        store.set_status(Err(ClientError::ServiceNotRunning), false);
+        assert!(cmd_row.get_visible());
+        assert!(copy_diag.get_visible());
+
+        // PermissionDenied shows command row with PERMISSION_CMD.
+        store.set_status(Err(ClientError::PermissionDenied), false);
+        assert!(cmd_row.get_visible());
+
+        // SpoofedService, Protocol, and Unavailable hide the entire command row.
+        for err in [
+            ClientError::SpoofedService,
+            ClientError::Protocol("bad json".into()),
+            ClientError::Unavailable("broken pipe".into()),
+        ] {
+            store.set_status(Err(err), false);
+            assert!(
+                !cmd_row.get_visible(),
+                "command row must be hidden when presentation.command is None"
+            );
+            assert!(copy_diag.get_visible());
+        }
+
+        ctx.window.destroy();
+    });
+}
+
+#[test]
 fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
     // Equal versions -> no banner.
     assert_eq!(version_mismatch_banner("0.4.0", "0.4.0"), None);
