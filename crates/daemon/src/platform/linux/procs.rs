@@ -1,10 +1,10 @@
 //! Reading processes from `/proc`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -856,11 +856,41 @@ fn verify_snap_sandbox(
     false
 }
 
+/// Maximum bytes read from a sandboxed process's `/.flatpak-info` file.
+const MAX_FLATPAK_INFO_BYTES: u64 = 64 * 1024;
+
+/// Opens `path` without following symlinks or blocking, verifies via `fstat`
+/// that it is a regular file no larger than `max_bytes`, and reads at most
+/// `max_bytes` of valid UTF-8.
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn verify_sandbox_from_proc(base: &str, cgroup: &str, exe: &ExeIdentity<'_>) -> Option<String> {
     let unit = app_unit_from_cgroup(cgroup)?;
     let app_id = app_id_from_cgroup(cgroup)?;
     if unit.starts_with("app-flatpak-") {
-        let flatpak_info = fs::read_to_string(format!("{base}/root/.flatpak-info")).ok()?;
+        if !is_valid_flatpak_app_id(&app_id) {
+            return None;
+        }
+        let flatpak_info_path = PathBuf::from(format!("{base}/root/.flatpak-info"));
+        let flatpak_info = read_regular_file_bounded(&flatpak_info_path, MAX_FLATPAK_INFO_BYTES)?;
         let mountinfo = fs::read_to_string(format!("{base}/mountinfo")).ok()?;
         let proc_root_app = PathBuf::from(format!("{base}/root/app"));
         verify_flatpak_sandbox(

@@ -1595,3 +1595,158 @@ fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn read_regular_file_bounded_handles_valid_oversized_and_invalid_utf8() {
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-bounded-read-regular-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let small_path = base.join(".flatpak-info");
+    let small_content = "[Application]\nname=org.mozilla.firefox\n";
+    fs::write(&small_path, small_content).unwrap();
+    assert_eq!(
+        read_regular_file_bounded(&small_path, MAX_FLATPAK_INFO_BYTES).as_deref(),
+        Some(small_content)
+    );
+
+    // Exact boundary length succeeds; one byte over fails.
+    let exact_path = base.join("exact");
+    let exact_content = "a".repeat(64);
+    fs::write(&exact_path, &exact_content).unwrap();
+    assert_eq!(
+        read_regular_file_bounded(&exact_path, 64).as_deref(),
+        Some(exact_content.as_str())
+    );
+    assert_eq!(read_regular_file_bounded(&exact_path, 63), None);
+
+    let oversized_path = base.join("oversized");
+    fs::write(
+        &oversized_path,
+        vec![b'x'; (MAX_FLATPAK_INFO_BYTES + 1) as usize],
+    )
+    .unwrap();
+    assert_eq!(
+        read_regular_file_bounded(&oversized_path, MAX_FLATPAK_INFO_BYTES),
+        None
+    );
+
+    let invalid_utf8_path = base.join("invalid-utf8");
+    fs::write(&invalid_utf8_path, [0xff, 0xfe, 0xfd]).unwrap();
+    assert_eq!(
+        read_regular_file_bounded(&invalid_utf8_path, MAX_FLATPAK_INFO_BYTES),
+        None
+    );
+
+    assert_eq!(
+        read_regular_file_bounded(&base.join("nonexistent"), MAX_FLATPAK_INFO_BYTES),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn read_regular_file_bounded_rejects_fifo_symlink_and_special_files() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-bounded-read-special-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Regular target + symlink to it: symlink must be rejected via O_NOFOLLOW.
+    let target_path = base.join("real-info");
+    fs::write(&target_path, "[Application]\nname=org.example.App\n").unwrap();
+    let link_path = base.join("link-info");
+    symlink(&target_path, &link_path).unwrap();
+    assert_eq!(
+        read_regular_file_bounded(&link_path, MAX_FLATPAK_INFO_BYTES),
+        None
+    );
+
+    // FIFO with no writer: must return None immediately without blocking.
+    let fifo_path = base.join("fifo-info");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+    let started = Instant::now();
+    assert_eq!(
+        read_regular_file_bounded(&fifo_path, MAX_FLATPAK_INFO_BYTES),
+        None
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "reading a FIFO should return immediately without blocking"
+    );
+
+    // Character device (/dev/zero) and directory must be rejected by S_ISREG.
+    let dev_zero = Path::new("/dev/zero");
+    if dev_zero.exists() {
+        assert_eq!(
+            read_regular_file_bounded(dev_zero, MAX_FLATPAK_INFO_BYTES),
+            None
+        );
+    }
+    assert_eq!(
+        read_regular_file_bounded(&base, MAX_FLATPAK_INFO_BYTES),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn verify_sandbox_from_proc_rejects_fifo_and_malformed_flatpak_app_id() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-verify-sandbox-fifo-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let root_dir = base.join("root");
+    fs::create_dir_all(&root_dir).unwrap();
+
+    let fifo_path = root_dir.join(".flatpak-info");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+    let exe = ExeIdentity {
+        path: "/app/bin/test",
+        system_exe: true,
+        dev: 0,
+        ino: 0,
+    };
+    let base_str = base.to_str().unwrap();
+
+    // Valid Flatpak app ID with FIFO at {base}/root/.flatpak-info must return None immediately.
+    let started = Instant::now();
+    let res = verify_sandbox_from_proc(
+        base_str,
+        "0::/user.slice/user-1000.slice/app-flatpak-org.example.Test-1.scope\n",
+        &exe,
+    );
+    assert_eq!(res, None);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "verify_sandbox_from_proc should not block on a FIFO .flatpak-info"
+    );
+
+    // Malformed Flatpak app ID must be rejected before opening .flatpak-info.
+    let malformed = verify_sandbox_from_proc(
+        base_str,
+        "0::/user.slice/user-1000.slice/app-flatpak-notvalid-1.scope\n",
+        &exe,
+    );
+    assert_eq!(malformed, None);
+
+    let _ = fs::remove_dir_all(&base);
+}
