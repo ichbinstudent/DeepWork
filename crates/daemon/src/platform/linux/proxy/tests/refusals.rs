@@ -72,6 +72,78 @@ fn tls_refuses_ech_when_blocking_and_allows_non_ech() {
 }
 
 #[test]
+fn tls_refuses_ech_when_metering_and_allows_non_ech_metered() {
+    use crate::webfilter::tests::{client_hello, client_hello_with_ech};
+
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dst = upstream_listener.local_addr().unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+
+    // ECH handshakes (whether 0xfe0d comes before or after server_name) are
+    // refused while website metering is active even when blocked is empty.
+    for ech_before_sni in [true, false] {
+        let shared = Arc::new(Shared::new(vec![], 4));
+        assert!(!shared.blocked().is_active());
+        shared.set_metered(HashMap::from([(
+            "b-metered".into(),
+            WebRules {
+                blocked: ["metered.example".into()].into(),
+                allowlists: vec![],
+            },
+        )]));
+        shared
+            .names
+            .has_with("outer-ech.example", LOCAL, |_| vec![LOCAL]);
+        let (browser, client) = pair();
+        let s = shared.clone();
+        let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+        let hello = client_hello_with_ech("outer-ech.example", ech_before_sni);
+        (&browser).write_all(&hello).unwrap();
+        assert!(drain(&browser).is_empty());
+        done.join().unwrap().unwrap();
+        assert_eq!(
+            shared.refused.load(Ordering::Relaxed),
+            1,
+            "ech_before_sni={ech_before_sni}"
+        );
+        assert_eq!(
+            upstream_listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    // Non-ECH handshakes for a metered site still relay and record usage.
+    upstream_listener.set_nonblocking(false).unwrap();
+    let shared = Arc::new(Shared::new(vec![], 4));
+    assert!(!shared.blocked().is_active());
+    shared.set_metered(HashMap::from([(
+        "b-metered".into(),
+        WebRules {
+            blocked: ["metered.example".into()].into(),
+            allowlists: vec![],
+        },
+    )]));
+    shared
+        .names
+        .has_with("metered.example", LOCAL, |_| vec![LOCAL]);
+    let (browser, client) = pair();
+    let s = shared.clone();
+    let done = std::thread::spawn(move || handle(client, Kind::Tls, dst, &s));
+    let hello = client_hello("metered.example");
+    (&browser).write_all(&hello).unwrap();
+    let (server, _) = upstream_listener.accept().unwrap();
+    let mut got = vec![0u8; hello.len()];
+    (&server).read_exact(&mut got).unwrap();
+    assert_eq!(got, hello);
+    assert_eq!(shared.refused.load(Ordering::Relaxed), 0);
+    let active = shared.active_metered_blocks_at(Instant::now(), USAGE_INACTIVITY_TIMEOUT);
+    assert!(active.contains("b-metered"));
+    let _ = browser.shutdown(Shutdown::Both);
+    let _ = server.shutdown(Shutdown::Both);
+    done.join().unwrap().unwrap();
+}
+
+#[test]
 fn blocked_tls_and_http_enqueue_throttled_refusals() {
     use crate::webfilter::tests::client_hello;
 
