@@ -305,50 +305,122 @@ pub(crate) fn parse_freeze_schedule_spec(spec: &str) -> Result<Vec<[u32; 2]>, St
     Ok(ranges)
 }
 
+#[derive(Clone, Copy)]
+struct TimedFlagConfig {
+    allow_yes: bool,
+    allow_at: bool,
+    allow_until: bool,
+    expected_flags: &'static str,
+    usage: &'static str,
+}
+
+struct ParsedTimedFlags<'a> {
+    yes: bool,
+    at: Option<String>,
+    until: Option<String>,
+    positional: Vec<&'a str>,
+}
+
+fn parse_time_flag_value<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    iter: &mut impl Iterator<Item = &'a str>,
+    slot: &mut Option<String>,
+    usage: &str,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(usage.into());
+    }
+    let val = match inline {
+        Some(v) => v,
+        None => iter
+            .next()
+            .ok_or_else(|| format!("{flag} requires a time (HH:MM or YYYY-MM-DDTHH:MM)"))?,
+    };
+    if val.is_empty() {
+        return Err(format!(
+            "{flag} requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+        ));
+    }
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
+fn parse_timed_flags<'a>(
+    args: &[&'a str],
+    cfg: TimedFlagConfig,
+) -> Result<ParsedTimedFlags<'a>, String> {
+    let mut yes = false;
+    let mut at: Option<String> = None;
+    let mut until: Option<String> = None;
+    let mut positional = Vec::new();
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if cfg.allow_yes && (arg == "--yes" || arg == "-y") {
+            yes = true;
+        } else if cfg.allow_at && arg == "--at" {
+            parse_time_flag_value("--at", None, &mut iter, &mut at, cfg.usage)?;
+        } else if cfg.allow_at
+            && let Some(val) = arg.strip_prefix("--at=")
+        {
+            parse_time_flag_value("--at", Some(val), &mut iter, &mut at, cfg.usage)?;
+        } else if cfg.allow_until && arg == "--until" {
+            parse_time_flag_value("--until", None, &mut iter, &mut until, cfg.usage)?;
+        } else if cfg.allow_until
+            && let Some(val) = arg.strip_prefix("--until=")
+        {
+            parse_time_flag_value("--until", Some(val), &mut iter, &mut until, cfg.usage)?;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "unknown flag “{arg}” (expected {})",
+                cfg.expected_flags
+            ));
+        } else {
+            positional.push(arg);
+        }
+    }
+    Ok(ParsedTimedFlags {
+        yes,
+        at,
+        until,
+        positional,
+    })
+}
+
+fn resolve_duration_arg(
+    positional: &[&str],
+    until: Option<String>,
+    usage: &str,
+) -> Result<DurationArg, String> {
+    match (positional, until) {
+        ([], Some(spec)) => Ok(DurationArg::Until(spec)),
+        ([_], Some(_)) => Err("specify either minutes or --until, not both".into()),
+        ([mins], None) => {
+            let m: u32 = mins
+                .parse()
+                .map_err(|_| "minutes must be a number".to_string())?;
+            Ok(DurationArg::Minutes(m))
+        }
+        _ => Err(usage.into()),
+    }
+}
+
 /// Parse arguments for `freeze [--yes] <min>` or `freeze [--yes] --until <HH:MM|YYYY-MM-DDTHH:MM>`.
 pub(crate) fn parse_freeze(args: &[&str]) -> Result<(DurationArg, bool), String> {
     const USAGE_MSG: &str =
         "usage: deepworkctl freeze [--yes] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>)";
-    let mut minutes: Option<u32> = None;
-    let mut until: Option<String> = None;
-    let mut yes = false;
-    let mut iter = args.iter().copied();
-    while let Some(a) = iter.next() {
-        if a == "--yes" || a == "-y" {
-            yes = true;
-        } else if a == "--until" {
-            if until.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            let val = iter
-                .next()
-                .ok_or_else(|| "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
-            until = Some(val.to_string());
-        } else if let Some(val) = a.strip_prefix("--until=") {
-            if until.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            if val.is_empty() {
-                return Err("--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
-            }
-            until = Some(val.to_string());
-        } else if a.starts_with('-') {
-            return Err(format!("unknown flag “{a}” (expected --yes or --until)"));
-        } else if minutes.is_some() {
-            return Err(USAGE_MSG.into());
-        } else {
-            minutes = Some(
-                a.parse()
-                    .map_err(|_| "minutes must be a number".to_string())?,
-            );
-        }
-    }
-    match (minutes, until) {
-        (Some(m), None) => Ok((DurationArg::Minutes(m), yes)),
-        (None, Some(u)) => Ok((DurationArg::Until(u), yes)),
-        (Some(_), Some(_)) => Err("specify either minutes or --until, not both".into()),
-        (None, None) => Err(USAGE_MSG.into()),
-    }
+    let parsed = parse_timed_flags(
+        args,
+        TimedFlagConfig {
+            allow_yes: true,
+            allow_at: false,
+            allow_until: true,
+            expected_flags: "--yes or --until",
+            usage: USAGE_MSG,
+        },
+    )?;
+    let target = resolve_duration_arg(&parsed.positional, parsed.until, USAGE_MSG)?;
+    Ok((target, parsed.yes))
 }
 
 /// Resolve a freeze target argument into minutes from `now`.
@@ -493,74 +565,25 @@ pub(crate) struct StartArgs<'a> {
 /// Parse `start` arguments: `<block> [--at <spec>] (<min> | --until <spec>) [--yes]`.
 pub(crate) fn parse_start<'a>(rest: &[&'a str]) -> Result<StartArgs<'a>, String> {
     const USAGE_MSG: &str = "usage: deepworkctl start <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]";
-    let mut yes = false;
-    let mut at: Option<String> = None;
-    let mut until: Option<String> = None;
-    let mut positional = Vec::new();
-    let mut iter = rest.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--yes" || arg == "-y" {
-            yes = true;
-        } else if arg == "--at" {
-            if at.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            let val = iter
-                .next()
-                .ok_or_else(|| "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
-            at = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--at=") {
-            if at.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            if val.is_empty() {
-                return Err("--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
-            }
-            at = Some(val.to_string());
-        } else if arg == "--until" {
-            if until.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            let val = iter
-                .next()
-                .ok_or_else(|| "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
-            until = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--until=") {
-            if until.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            if val.is_empty() {
-                return Err("--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
-            }
-            until = Some(val.to_string());
-        } else if arg.starts_with('-') {
-            return Err(format!(
-                "unknown flag “{arg}” (expected --yes, --at, or --until)"
-            ));
-        } else {
-            positional.push(arg);
-        }
-    }
-    let (key, target) = if let Some(spec) = until {
-        match positional.as_slice() {
-            [key] => (*key, DurationArg::Until(spec)),
-            [_, _] => return Err("specify either minutes or --until, not both".into()),
-            _ => return Err(USAGE_MSG.into()),
-        }
-    } else {
-        let [key, mins] = positional.as_slice() else {
-            return Err(USAGE_MSG.into());
-        };
-        let m: u32 = mins
-            .parse()
-            .map_err(|_| "minutes must be a number".to_string())?;
-        (*key, DurationArg::Minutes(m))
+    let parsed = parse_timed_flags(
+        rest,
+        TimedFlagConfig {
+            allow_yes: true,
+            allow_at: true,
+            allow_until: true,
+            expected_flags: "--yes, --at, or --until",
+            usage: USAGE_MSG,
+        },
+    )?;
+    let Some((&key, rest_pos)) = parsed.positional.split_first() else {
+        return Err(USAGE_MSG.into());
     };
+    let target = resolve_duration_arg(rest_pos, parsed.until, USAGE_MSG)?;
     Ok(StartArgs {
         key,
-        at,
+        at: parsed.at,
         target,
-        yes,
+        yes: parsed.yes,
     })
 }
 
@@ -592,42 +615,74 @@ pub(crate) fn resolve_scheduled_window(
     Ok((start_ts, end_ts))
 }
 
-/// Parse `cancel-scheduled` arguments: `<block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]`.
+/// Parsed arguments for `deepworkctl cancel-scheduled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CancelScheduledArgs<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) at: Option<String>,
+    pub(crate) yes: bool,
+}
+
+/// Parse `cancel-scheduled` arguments: `<block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]`.
 pub(crate) fn parse_cancel_scheduled<'a>(
     rest: &[&'a str],
-) -> Result<(&'a str, Option<String>), String> {
+) -> Result<CancelScheduledArgs<'a>, String> {
     const USAGE_MSG: &str =
-        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]";
-    let mut at: Option<String> = None;
-    let mut positional = Vec::new();
-    let mut iter = rest.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--at" {
-            if at.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            let val = iter
-                .next()
-                .ok_or_else(|| "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".to_string())?;
-            at = Some(val.to_string());
-        } else if let Some(val) = arg.strip_prefix("--at=") {
-            if at.is_some() {
-                return Err(USAGE_MSG.into());
-            }
-            if val.is_empty() {
-                return Err("--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)".into());
-            }
-            at = Some(val.to_string());
-        } else if arg.starts_with('-') {
-            return Err(format!("unknown flag “{arg}” (expected --at)"));
-        } else {
-            positional.push(arg);
-        }
-    }
-    let [key] = positional.as_slice() else {
+        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]";
+    let parsed = parse_timed_flags(
+        rest,
+        TimedFlagConfig {
+            allow_yes: true,
+            allow_at: true,
+            allow_until: false,
+            expected_flags: "--at or --yes",
+            usage: USAGE_MSG,
+        },
+    )?;
+    let [key] = parsed.positional.as_slice() else {
         return Err(USAGE_MSG.into());
     };
-    Ok((*key, at))
+    Ok(CancelScheduledArgs {
+        key,
+        at: parsed.at,
+        yes: parsed.yes,
+    })
+}
+
+/// Prompt for confirmation before cancelling a scheduled session, unless `--yes` was passed.
+pub(crate) fn confirm_cancel_scheduled(
+    block_name: &str,
+    start_ts: f64,
+    yes: bool,
+    is_tty: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<bool, String> {
+    let prompt = format!(
+        "Cancel scheduled session for “{block_name}” at {}?",
+        format_time(start_ts)
+    );
+    confirm_freeze_schedule_action(
+        &prompt,
+        "cancel a scheduled session",
+        yes,
+        is_tty,
+        reader,
+        writer,
+    )
+}
+
+/// Build the retry arguments shown by `report_cooldown` for `cancel-scheduled`.
+pub(crate) fn format_cancel_scheduled_retry_args(key: &str, at: Option<&str>, yes: bool) -> String {
+    let mut parts = vec![key.to_string()];
+    if let Some(spec) = at {
+        parts.push("--at".to_string());
+        parts.push(spec.to_string());
+    }
+    if yes {
+        parts.push("--yes".to_string());
+    }
+    parts.join(" ")
 }
 
 /// Resolve a block start target argument into minutes from `now`, guarding active block extensions.

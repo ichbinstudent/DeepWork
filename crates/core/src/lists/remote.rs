@@ -33,28 +33,47 @@ pub struct RemoteListFetch {
     pub bytes_read: usize,
 }
 
-/// Returns `true` if `ip` is a loopback, link-local, unspecified, broadcast, or
-/// multicast address that client-side URL fetches must refuse.
+/// Returns `true` if `ip` is a private, loopback, link-local, unspecified,
+/// broadcast, multicast, or other non-public address that client-side URL
+/// fetches must refuse.
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
             v4.is_loopback()
+                || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (b & 0xfe) == 18)
+                || a >= 240
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(mapped));
-            }
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ipv6_link_local(v6)
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ipv6_link_local(v6)
+                || is_ipv6_unique_local(v6)
+                || is_ipv6_documentation(v6)
         }
     }
 }
 
 fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_ipv6_unique_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_ipv6_documentation(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    segs[0] == 0x2001 && segs[1] == 0x0db8
 }
 
 fn is_forbidden_hostname(host: &str) -> bool {
@@ -69,7 +88,7 @@ fn is_forbidden_hostname(host: &str) -> bool {
 ///
 /// Requires an `https://` URL with a valid host, no embedded credentials, no
 /// whitespace or control characters, and refuses `localhost`, `.local`, and
-/// literal loopback/link-local IP addresses.
+/// literal private, loopback, or link-local IP addresses.
 pub fn validate_remote_list_url(raw: &str) -> Result<ParsedRemoteUrl, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -112,7 +131,7 @@ pub fn validate_remote_list_url(raw: &str) -> Result<ParsedRemoteUrl, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(format!(
-                "Refusing to fetch from loopback or link-local address “{ip}”"
+                "Refusing to fetch from private, loopback, or link-local address “{ip}”"
             ));
         }
     } else if !is_valid_hostname(&host) {
@@ -186,12 +205,13 @@ fn is_valid_hostname(host: &str) -> bool {
 }
 
 /// Resolve `parsed.host` and verify that none of the resolved IP addresses are
-/// loopback or link-local, returning the first safe IP to pin the request to.
+/// private, loopback, or link-local, returning the first safe IP to pin the
+/// request to.
 fn resolve_safe_ip(parsed: &ParsedRemoteUrl) -> Result<IpAddr, String> {
     if let Ok(ip) = parsed.host.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(format!(
-                "Refusing to fetch from loopback or link-local address “{ip}”"
+                "Refusing to fetch from private, loopback, or link-local address “{ip}”"
             ));
         }
         return Ok(ip);
@@ -207,7 +227,7 @@ fn resolve_safe_ip(parsed: &ParsedRemoteUrl) -> Result<IpAddr, String> {
     for &ip in &addrs {
         if is_forbidden_ip(ip) {
             return Err(format!(
-                "Refusing to fetch “{}”: resolved to loopback or link-local address {ip}",
+                "Refusing to fetch “{}”: resolved to private, loopback, or link-local address {ip}",
                 parsed.host
             ));
         }
@@ -256,7 +276,7 @@ pub fn fetch_remote_domain_list(url: &str) -> Result<RemoteListFetch, String> {
 
 /// Download raw bytes from a validated `https://` URL, following up to
 /// [`MAX_REDIRECTS`] `https://` redirects while validating every hop against
-/// loopback and link-local addresses.
+/// private, loopback, and link-local addresses.
 pub fn fetch_remote_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut current_url = url.to_string();
     for hop in 0..=MAX_REDIRECTS {
@@ -278,6 +298,7 @@ pub fn fetch_remote_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String
                 "--tlsv1.2",
                 "--max-redirs",
                 "0",
+                "--globoff",
                 "--connect-timeout",
                 "15",
                 "--max-time",

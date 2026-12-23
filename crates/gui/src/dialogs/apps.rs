@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -10,8 +11,12 @@ use super::{DEBOUNCE, loading_view};
 use crate::a11y;
 use crate::announce::{count_search_matches, format_search_announcement};
 use crate::apps::{self, AppEntry};
-use crate::util::{FormError, decorative_gicon, glib_escape, present_dialog_with_focus};
+use crate::util::{
+    FormError, decorative_gicon, glib_escape, present_dialog_with_focus, set_row_key,
+};
 use crate::window::Ctx;
+
+pub(crate) const APP_CHOOSER_PAGE_SIZE: usize = 50;
 
 type OnAppToggle = Rc<dyn Fn(&AppEntry, bool) -> Result<Vec<String>, String>>;
 
@@ -23,10 +28,15 @@ pub(crate) fn format_apps_loaded_announcement(count: usize, tab_label: &str) -> 
     }
 }
 
+struct CheckEntry {
+    rules: Rc<[String]>,
+    check: glib::WeakRef<gtk::CheckButton>,
+}
+
 struct PickerState {
-    selected: Vec<String>,
-    fixed: Vec<String>,
-    checks: Vec<(Vec<String>, glib::WeakRef<gtk::CheckButton>)>,
+    selected: HashSet<String>,
+    fixed: HashSet<String>,
+    checks_by_rule: HashMap<String, Vec<Rc<CheckEntry>>>,
 }
 
 struct PickerController {
@@ -40,35 +50,88 @@ impl PickerController {
         Self {
             syncing: Cell::new(false),
             state: RefCell::new(PickerState {
-                selected,
-                fixed,
-                checks: Vec::new(),
+                selected: selected
+                    .into_iter()
+                    .map(|r| r.to_ascii_lowercase())
+                    .collect(),
+                fixed: fixed.into_iter().map(|r| r.to_ascii_lowercase()).collect(),
+                checks_by_rule: HashMap::new(),
             }),
             error,
         }
     }
 
-    fn sync_checks(&self) {
+    fn is_locked_and_checked(&self, lower_rules: &[String]) -> (bool, bool) {
+        let st = self.state.borrow();
+        let locked = !lower_rules.is_empty() && lower_rules.iter().any(|r| st.fixed.contains(r));
+        let checked = locked
+            || (!lower_rules.is_empty() && lower_rules.iter().any(|r| st.selected.contains(r)));
+        (locked, checked)
+    }
+
+    fn register_check(&self, lower_rules: Vec<String>, check: &gtk::CheckButton) {
+        if lower_rules.is_empty() {
+            return;
+        }
+        let mut unique_rules = Vec::with_capacity(lower_rules.len());
+        for rule in lower_rules {
+            if !unique_rules.contains(&rule) {
+                unique_rules.push(rule);
+            }
+        }
+        let entry = Rc::new(CheckEntry {
+            rules: Rc::from(unique_rules.as_slice()),
+            check: check.downgrade(),
+        });
+        let mut st = self.state.borrow_mut();
+        for rule in unique_rules {
+            let bucket = st.checks_by_rule.entry(rule).or_default();
+            bucket.retain(|existing| existing.check.upgrade().is_some());
+            bucket.push(entry.clone());
+        }
+    }
+
+    fn update_selected_and_sync(&self, updated: Vec<String>) {
         let updates: Vec<(gtk::CheckButton, bool)> = {
-            let mut st = self.state.borrow_mut();
+            let mut st_guard = self.state.borrow_mut();
+            let st = &mut *st_guard;
+            let new_selected: HashSet<String> = updated
+                .into_iter()
+                .map(|r| r.to_ascii_lowercase())
+                .collect();
+            let changed: Vec<String> = st
+                .selected
+                .symmetric_difference(&new_selected)
+                .cloned()
+                .collect();
+            st.selected = new_selected;
             let mut out = Vec::new();
-            let fixed = st.fixed.clone();
-            let selected = st.selected.clone();
-            st.checks.retain(|(rules, weak)| {
-                let Some(check) = weak.upgrade() else {
-                    return false;
-                };
-                let locked = is_entry_matched(rules, &fixed);
-                let active = locked || is_entry_matched(rules, &selected);
-                if check.is_active() != active {
-                    out.push((check, active));
+            for rule in changed {
+                let mut empty = false;
+                if let Some(entries) = st.checks_by_rule.get_mut(&rule) {
+                    entries.retain(|entry| {
+                        let Some(check) = entry.check.upgrade() else {
+                            return false;
+                        };
+                        let locked = entry.rules.iter().any(|r| st.fixed.contains(r));
+                        let active = locked || entry.rules.iter().any(|r| st.selected.contains(r));
+                        if check.is_active() != active {
+                            out.push((check, active));
+                        }
+                        true
+                    });
+                    empty = entries.is_empty();
                 }
-                true
-            });
+                if empty {
+                    st.checks_by_rule.remove(&rule);
+                }
+            }
             out
         };
         for (check, active) in updates {
-            check.set_active(active);
+            if check.is_active() != active {
+                check.set_active(active);
+            }
         }
     }
 }
@@ -79,13 +142,6 @@ pub(crate) fn entry_effective_rules(entry: &AppEntry, mode: AppMode) -> Option<V
     } else {
         Some(entry.rules.clone())
     }
-}
-
-pub(crate) fn is_entry_matched(rules: &[String], target: &[String]) -> bool {
-    !rules.is_empty()
-        && rules
-            .iter()
-            .any(|r| target.iter().any(|t| t.eq_ignore_ascii_case(r)))
 }
 
 pub(crate) fn app_list_placeholder_text(query: &str, tab_label: &str) -> String {
@@ -128,6 +184,157 @@ fn format_allow_subtitle(rule: &str) -> String {
     }
 }
 
+struct AppListPager {
+    entries: Rc<Vec<AppEntry>>,
+    haystacks: Rc<Vec<String>>,
+    matching: Vec<usize>,
+    materialized: usize,
+    more_row: Option<adw::ButtonRow>,
+    list: gtk::ListBox,
+    mode: AppMode,
+    controller: Rc<PickerController>,
+    on_toggle: OnAppToggle,
+}
+
+fn build_chooser_row(
+    e: &AppEntry,
+    mode: AppMode,
+    controller: &Rc<PickerController>,
+    on_toggle: &OnAppToggle,
+) -> adw::ActionRow {
+    let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
+    let effective_rules = entry_effective_rules(e, mode);
+    let (subtitle, compatible) = if linux_allow {
+        match &e.allow_path {
+            Some(path) => (glib_escape(&format_allow_subtitle(path)), true),
+            None => (
+                glib_escape(
+                    "Requires a root-owned system executable, system Flatpak, or Snap for allow-only mode",
+                ),
+                false,
+            ),
+        }
+    } else {
+        (glib_escape(&e.detail), true)
+    };
+    let row = adw::ActionRow::builder()
+        .title(glib_escape(&e.name))
+        .subtitle(subtitle)
+        .activatable(compatible)
+        .build();
+    let icon_img = decorative_gicon(None, "application-x-executable-symbolic", 32);
+    row.add_prefix(&icon_img);
+    {
+        let loaded = Cell::new(false);
+        let e = e.clone();
+        let icon_img = icon_img.clone();
+        row.connect_map(move |_| {
+            if loaded.replace(true) {
+                return;
+            }
+            if let Some(gicon) = e.icon() {
+                icon_img.set_from_gicon(&gicon);
+            }
+        });
+    }
+    if let Some(rules) = effective_rules {
+        let lower_rules: Vec<String> = rules.into_iter().map(|r| r.to_ascii_lowercase()).collect();
+        let (locked, checked) = controller.is_locked_and_checked(&lower_rules);
+        let check = gtk::CheckButton::builder()
+            .active(checked)
+            .valign(gtk::Align::Center)
+            .build();
+        if locked {
+            check.set_sensitive(false);
+            row.set_tooltip_text(Some("The block is locked, so this app can't be removed"));
+        }
+        row.add_suffix(&check);
+        row.set_activatable_widget(Some(&check));
+        controller.register_check(lower_rules, &check);
+        let (e, controller, on_toggle) = (e.clone(), controller.clone(), on_toggle.clone());
+        check.connect_toggled(move |c| {
+            if controller.syncing.get() {
+                return;
+            }
+            controller.syncing.set(true);
+            let active = c.is_active();
+            match on_toggle(&e, active) {
+                Ok(updated) => {
+                    controller.error.clear();
+                    controller.update_selected_and_sync(updated);
+                }
+                Err(msg) => {
+                    if c.is_active() == active {
+                        c.set_active(!active);
+                    }
+                    controller.error.set(&msg);
+                }
+            }
+            controller.syncing.set(false);
+        });
+    } else {
+        row.set_sensitive(false);
+    }
+    row
+}
+
+fn append_next_page(pager: &Rc<RefCell<AppListPager>>) {
+    let mut p = pager.borrow_mut();
+    if p.materialized >= p.matching.len() {
+        return;
+    }
+    if let Some(row) = p.more_row.take() {
+        p.list.remove(&row);
+    }
+    let end = (p.materialized + APP_CHOOSER_PAGE_SIZE).min(p.matching.len());
+    for i in p.materialized..end {
+        let entry = &p.entries[p.matching[i]];
+        let row = build_chooser_row(entry, p.mode, &p.controller, &p.on_toggle);
+        p.list.append(&row);
+    }
+    p.materialized = end;
+    let remaining = p.matching.len() - p.materialized;
+    if remaining > 0 {
+        let next = remaining.min(APP_CHOOSER_PAGE_SIZE);
+        let more = adw::ButtonRow::builder()
+            .title(format!("Show {next} more ({remaining} remaining)"))
+            .build();
+        set_row_key(&more, "__more__");
+        let pager_weak = Rc::downgrade(pager);
+        more.connect_activated(move |_| {
+            if let Some(pager) = pager_weak.upgrade() {
+                append_next_page(&pager);
+            }
+        });
+        p.list.append(&more);
+        p.more_row = Some(more);
+    }
+}
+
+fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) {
+    {
+        let mut p_guard = pager.borrow_mut();
+        let p = &mut *p_guard;
+        let needle = query.to_lowercase();
+        p.matching.clear();
+        if needle.is_empty() {
+            p.matching.extend(0..p.entries.len());
+        } else {
+            for (idx, hay) in p.haystacks.iter().enumerate() {
+                if hay.contains(needle.as_str()) {
+                    p.matching.push(idx);
+                }
+            }
+        }
+        while let Some(row) = p.list.row_at_index(0) {
+            p.list.remove(&row);
+        }
+        p.materialized = 0;
+        p.more_row = None;
+    }
+    append_next_page(pager);
+}
+
 fn app_list(
     entries: &[AppEntry],
     names: Rc<Vec<String>>,
@@ -137,86 +344,11 @@ fn app_list(
     on_toggle: OnAppToggle,
     search: &gtk::SearchEntry,
 ) -> gtk::Widget {
-    let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .valign(gtk::Align::Start)
         .build();
     list.add_css_class("boxed-list");
-    for e in entries {
-        let effective_rules = entry_effective_rules(e, mode);
-        let (subtitle, compatible) = if linux_allow {
-            match &e.allow_path {
-                Some(path) => (glib_escape(&format_allow_subtitle(path)), true),
-                None => (
-                    glib_escape(
-                        "Requires a root-owned system executable, system Flatpak, or Snap for allow-only mode",
-                    ),
-                    false,
-                ),
-            }
-        } else {
-            (glib_escape(&e.detail), true)
-        };
-        let row = adw::ActionRow::builder()
-            .title(glib_escape(&e.name))
-            .subtitle(subtitle)
-            .activatable(compatible)
-            .build();
-        row.add_prefix(&decorative_gicon(
-            e.icon().as_ref(),
-            "application-x-executable-symbolic",
-            32,
-        ));
-        if let Some(rules) = effective_rules {
-            let (checked, locked) = {
-                let st = controller.state.borrow();
-                let locked = is_entry_matched(&rules, &st.fixed);
-                let checked = locked || is_entry_matched(&rules, &st.selected);
-                (checked, locked)
-            };
-            let check = gtk::CheckButton::builder()
-                .active(checked)
-                .valign(gtk::Align::Center)
-                .build();
-            if locked {
-                check.set_sensitive(false);
-                row.set_tooltip_text(Some("The block is locked, so this app can't be removed"));
-            }
-            row.add_suffix(&check);
-            row.set_activatable_widget(Some(&check));
-            controller
-                .state
-                .borrow_mut()
-                .checks
-                .push((rules, check.downgrade()));
-            let (e, controller, on_toggle) = (e.clone(), controller.clone(), on_toggle.clone());
-            check.connect_toggled(move |c| {
-                if controller.syncing.get() {
-                    return;
-                }
-                controller.syncing.set(true);
-                let active = c.is_active();
-                match on_toggle(&e, active) {
-                    Ok(updated) => {
-                        controller.error.clear();
-                        controller.state.borrow_mut().selected = updated;
-                        controller.sync_checks();
-                    }
-                    Err(msg) => {
-                        if c.is_active() == active {
-                            c.set_active(!active);
-                        }
-                        controller.error.set(&msg);
-                    }
-                }
-                controller.syncing.set(false);
-            });
-        } else {
-            row.set_sensitive(false);
-        }
-        list.append(&row);
-    }
 
     let initial_query = search.text();
     let placeholder = gtk::Label::builder()
@@ -227,26 +359,19 @@ fn app_list(
         .build();
     list.set_placeholder(Some(&placeholder));
 
-    let query = Rc::new(RefCell::new(initial_query.to_lowercase()));
-    {
-        let (q, names) = (query.clone(), names.clone());
-        list.set_filter_func(move |row| {
-            let q = q.borrow();
-            q.is_empty()
-                || names
-                    .get(row.index() as usize)
-                    .is_some_and(|n| n.contains(q.as_str()))
-        });
-    }
-    {
-        let list = list.clone();
-        search.connect_search_changed(move |s| {
-            let text = s.text();
-            placeholder.set_label(&app_list_placeholder_text(text.as_str(), tab_label));
-            *query.borrow_mut() = text.to_lowercase();
-            list.invalidate_filter();
-        });
-    }
+    let pager = Rc::new(RefCell::new(AppListPager {
+        entries: Rc::new(entries.to_vec()),
+        haystacks: names,
+        matching: Vec::with_capacity(entries.len()),
+        materialized: 0,
+        more_row: None,
+        list: list.clone(),
+        mode,
+        controller,
+        on_toggle,
+    }));
+    reset_filter_and_render(&pager, initial_query.as_str());
+
     let clamp = adw::Clamp::builder()
         .child(&list)
         .margin_top(12)
@@ -254,12 +379,32 @@ fn app_list(
         .margin_start(12)
         .margin_end(12)
         .build();
-    gtk::ScrolledWindow::builder()
+    let scrolled = gtk::ScrolledWindow::builder()
         .child(&clamp)
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
-        .build()
-        .upcast()
+        .build();
+    {
+        let pager = pager.clone();
+        scrolled.connect_edge_reached(move |_, pos| {
+            if pos == gtk::PositionType::Bottom {
+                append_next_page(&pager);
+            }
+        });
+    }
+    {
+        let pager = pager.clone();
+        let scrolled_weak = scrolled.downgrade();
+        search.connect_search_changed(move |s| {
+            let text = s.text();
+            placeholder.set_label(&app_list_placeholder_text(text.as_str(), tab_label));
+            if let Some(scrolled) = scrolled_weak.upgrade() {
+                scrolled.vadjustment().set_value(0.0);
+            }
+            reset_filter_and_render(&pager, text.as_str());
+        });
+    }
+    scrolled.upcast()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,6 +444,8 @@ fn build_choose_app_dialog(
         .title("Choose apps")
         .content_width(520)
         .content_height(640)
+        .width_request(280)
+        .height_request(240)
         .build();
     let error = FormError::unbound();
     let state = Rc::new(PickerController::new(selected, fixed, error.clone()));
@@ -478,6 +625,15 @@ fn build_choose_app_dialog(
         .stack(&stack)
         .policy(adw::ViewSwitcherPolicy::Wide)
         .build();
+    let compact_bp = adw::Breakpoint::new(
+        adw::BreakpointCondition::parse("max-width: 420sp").expect("condition"),
+    );
+    compact_bp.add_setter(
+        &switcher,
+        "policy",
+        Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
+    );
+    dialog.add_breakpoint(compact_bp);
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
     let search_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)

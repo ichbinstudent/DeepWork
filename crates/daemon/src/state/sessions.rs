@@ -7,8 +7,8 @@ use deepwork_core::model::{
     current_zone, minute_of_week_in, normalize_one_off_sessions, pomodoro_weakened, today_key,
 };
 use deepwork_core::protocol::{
-    BlockDayStats, DayStats, ErrorCode, MAX_SESSION_NOTE_CHARS, SessionHistoryPage, SessionRecord,
-    SessionTrigger, Stats,
+    BlockDayStats, DayStats, ErrorCode, FREEZE_SESSION_BLOCK_ID, MAX_SESSION_NOTE_CHARS,
+    SessionHistoryPage, SessionRecord, SessionTrigger, Stats,
 };
 
 use super::blocks::commitment_locked_error;
@@ -102,6 +102,48 @@ impl Daemon {
         if changed {
             self.prune_sessions(now);
             self.sessions_dirty = true;
+        }
+    }
+
+    /// Backfill missing `day.blocks[FREEZE_SESSION_BLOCK_ID]` entries from
+    /// persisted Freeze session records on daemon startup so historical Freeze
+    /// sessions immediately appear in per-block stats, streaks, and exports.
+    pub(super) fn backfill_freeze_block_stats(&mut self, now: f64) {
+        let cutoff = today_key(now - 400.0 * DAY);
+        let mut freeze_by_day: BTreeMap<String, f64> = BTreeMap::new();
+        for rec in &self.sessions {
+            if rec.block_id != FREEZE_SESSION_BLOCK_ID
+                || !rec.start_ts.is_finite()
+                || !rec.focus_seconds.is_finite()
+                || rec.focus_seconds <= 0.0
+            {
+                continue;
+            }
+            let date = today_key(rec.start_ts);
+            if date <= cutoff {
+                continue;
+            }
+            *freeze_by_day.entry(date).or_default() += rec.focus_seconds;
+        }
+        for (date, total_focus) in freeze_by_day {
+            let already_recorded = self
+                .p
+                .stats
+                .get(&date)
+                .and_then(|d| d.blocks.get(FREEZE_SESSION_BLOCK_ID))
+                .is_some_and(|b| b.focus_seconds > 0.0);
+            if already_recorded {
+                continue;
+            }
+            let day = self.p.stats.entry(date).or_default();
+            day.blocks
+                .entry(FREEZE_SESSION_BLOCK_ID.to_string())
+                .or_default()
+                .focus_seconds = total_focus;
+            if day.focus_seconds < total_focus {
+                day.focus_seconds = total_focus;
+            }
+            self.stats_dirty = true;
         }
     }
 
@@ -400,7 +442,7 @@ impl Daemon {
         boot: &str,
         zone: &TimeZone,
         mow: f64,
-    ) -> R<()> {
+    ) -> R<bool> {
         let b = self
             .p
             .blocks
@@ -421,21 +463,34 @@ impl Daemon {
         }
         let was_in_window = self.block_window_at(b, now, mow).is_some();
         let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
-        let prev_effective_pomo = b.effective_pomodoro(now);
-        if was_in_window
-            && b.locked_for_window(now, boot, was_in_window, in_undo_grace)
-            && let Some(ov) = pomodoro
-            && pomodoro_weakened(prev_effective_pomo, ov)
-        {
-            return Err(RequestError::new(
-                ErrorCode::Locked,
-                format!(
-                    "“{}” is locked and can't add or lengthen breaks while running",
-                    b.config.name
-                ),
-            ));
+        let prev_effective_pomo = self.block_effective_pomodoro_at(b, now, mow, zone);
+        let weakens_pomo = pomodoro.is_some_and(|ov| {
+            pomodoro_weakened(prev_effective_pomo, ov)
+                || pomodoro_weakened(b.config.pomodoro_config(), ov)
+        });
+        if weakens_pomo {
+            let locked = b.locked_for_window(now, boot, was_in_window, in_undo_grace);
+            let commitment_locked = self
+                .commitment_locked_at(b, now, mow, zone, was_in_window, in_undo_grace)
+                .is_some();
+            if locked || commitment_locked {
+                let message = if was_in_window {
+                    format!(
+                        "“{}” is locked and can't add or lengthen breaks while running",
+                        b.config.name
+                    )
+                } else {
+                    format!(
+                        "“{}” is locked and can't add or lengthen breaks right now",
+                        b.config.name
+                    )
+                };
+                return Err(RequestError::new(ErrorCode::Locked, message));
+            }
         }
-        Ok(())
+        let unlocked_active = b.config.lock == LockKind::None
+            && (was_in_window || b.usage_metering_protected_in(now, zone));
+        Ok(unlocked_active && weakens_pomo)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,7 +514,7 @@ impl Daemon {
             (
                 self.block_window_at(b, now, mow).is_some(),
                 b.session_active(now),
-                b.effective_pomodoro(now),
+                self.block_effective_pomodoro_at(b, now, mow, zone),
             )
         };
         let compiled = self.compiled_schedules.get(id);
@@ -475,22 +530,24 @@ impl Daemon {
         if !was_session_active {
             b.rt.session_start = now;
         }
+        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
+        // Clear skip_until before computing undo grace and non-manual window state
+        // so a re-activated scheduled or usage window cannot inherit manual grace
+        // or a weakening manual Pomodoro override.
+        b.rt.skip_until = 0.0;
+        let non_manual_active = match compiled {
+            Some(c) => b.non_manual_window_active_at(now, c, mow, zone),
+            None => b.non_manual_window_active_in(now, zone),
+        };
         if let Some(ov) = pomodoro {
-            if was_in_window && ov != prev_effective_pomo {
+            b.rt.pomodoro_override = Some(ov);
+            let new_effective_pomo = b.effective_pomodoro_for_window(now, non_manual_active);
+            if was_in_window && new_effective_pomo != prev_effective_pomo {
                 b.rt.cycle_start = now;
             }
-            b.rt.pomodoro_override = Some(ov);
         } else if !was_session_active {
             b.rt.pomodoro_override = None;
         }
-        b.rt.session_until = b.rt.session_until.max(now + minutes as f64 * 60.0);
-        // Clear skip_until before computing undo grace so a re-activated
-        // scheduled or usage window cannot inherit a manual grace window.
-        b.rt.skip_until = 0.0;
-        let non_manual_active = match compiled {
-            Some(c) => b.sched_window_at(now, c, mow).is_some(),
-            None => b.sched_window_in(now, zone).is_some(),
-        } || b.usage_window_in(now, zone).is_some();
         if non_manual_active {
             b.rt.undo_grace_until = 0.0;
         } else if !was_in_window && b.config.lock.is_strict() {
@@ -504,7 +561,7 @@ impl Daemon {
             }
             b.rt.undo_grace_until = if grace_until > now { grace_until } else { 0.0 };
         }
-        b.rt.clear_cooldown_unlock();
+        b.clear_cooldown_unlock();
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot.to_string();
@@ -526,7 +583,11 @@ impl Daemon {
         let boot = self.boot_id.clone();
         let zone = self.zone.clone().unwrap_or_else(current_zone);
         let mow = minute_of_week_in(now, &zone);
-        self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        let needs_exit_cooldown =
+            self.validate_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
+        if needs_exit_cooldown {
+            self.require_exit_cooldown(id, ExitCooldownAction::Update, "Weakening", now)?;
+        }
         self.apply_start_block(id, minutes, pomodoro, now, &boot, &zone, mow)?;
         self.runtime_dirty = true;
         self.plan_dirty = true;
@@ -555,7 +616,7 @@ impl Daemon {
         let mow = minute_of_week_in(now, &zone);
         // Phase 1: validate every block before mutating any runtime state.
         for &id in &unique_ids {
-            self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
+            let _ = self.validate_start_block(id, minutes, None, now, &boot, &zone, mow)?;
         }
         // Phase 2: apply the shared start transition to all validated blocks.
         for &id in &unique_ids {
@@ -647,6 +708,13 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         Arc::make_mut(&mut b.config).one_off_sessions = merged;
+        if b.rt.undo_grace_until > now
+            && let Some(next_start) = b.next_one_off_start(now)
+            && next_start < b.rt.undo_grace_until
+        {
+            b.rt.undo_grace_until = next_start;
+            self.runtime_dirty = true;
+        }
         self.bump_config_version();
         self.config_dirty = true;
         self.plan_dirty = true;
@@ -664,7 +732,7 @@ impl Daemon {
         let boot = self.boot_id.clone();
         let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
-        {
+        let pos = {
             let b = self
                 .p
                 .blocks
@@ -684,29 +752,36 @@ impl Daemon {
             {
                 return Err(commitment_locked_error(&b.config, "cancelled", start, now));
             }
-        }
-        let b = self.block_mut(id)?;
-        if b.config
-            .one_off_sessions
-            .iter()
-            .any(|&[s, e]| s <= now && e > now && (s - start_ts).abs() < 1.0)
-        {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                "That session has already started. Stop the block instead.",
-            ));
-        }
-        let Some(pos) = b
-            .config
-            .one_off_sessions
-            .iter()
-            .position(|&[s, _]| s > now && (s - start_ts).abs() < 1.0)
-        else {
-            return Err(RequestError::new(
-                ErrorCode::NotFound,
-                "No matching upcoming scheduled session",
-            ));
+            if b.config
+                .one_off_sessions
+                .iter()
+                .any(|&[s, e]| s <= now && e > now && (s - start_ts).abs() < 1.0)
+            {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    "That session has already started. Stop the block instead.",
+                ));
+            }
+            let Some(pos) = b
+                .config
+                .one_off_sessions
+                .iter()
+                .position(|&[s, _]| s > now && (s - start_ts).abs() < 1.0)
+            else {
+                return Err(RequestError::new(
+                    ErrorCode::NotFound,
+                    "No matching upcoming scheduled session",
+                ));
+            };
+            pos
         };
+        self.require_exit_cooldown(
+            id,
+            ExitCooldownAction::SchedulePause,
+            "Cancelling a scheduled session for",
+            now,
+        )?;
+        let b = self.block_mut(id)?;
         let removed_start = Arc::make_mut(&mut b.config).one_off_sessions.remove(pos)[0];
         let target_sec = removed_start.round() as i64;
         self.sent_warnings.retain(|k| {
@@ -772,7 +847,7 @@ impl Daemon {
         b.rt.session_start = 0.0;
         b.rt.pomodoro_override = None;
         b.rt.undo_grace_until = 0.0;
-        b.rt.clear_cooldown_unlock();
+        b.clear_cooldown_unlock();
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.pause_until = 0.0;

@@ -15,7 +15,7 @@ use super::lists::{
 };
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
-    pomodoro_rounds_minutes, start_pomodoro_override,
+    pomodoro_rounds_minutes, pomodoro_switch_lock_reason, start_pomodoro_override,
 };
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 use super::unlock::{
@@ -247,6 +247,52 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
     assert_eq!(
         start_pomodoro_override(&with_pomo, false, pomo),
         Some(PomodoroOverride::disabled())
+    );
+}
+
+#[test]
+fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
+    let unlocked = BlockStatus::default();
+    assert_eq!(pomodoro_switch_lock_reason(&unlocked, false, false), None);
+    assert_eq!(pomodoro_switch_lock_reason(&unlocked, true, false), None);
+
+    // Idle settings-locked block without saved Pomodoro breaks disables enabling breaks.
+    let settings_locked = BlockStatus {
+        settings_locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&settings_locked, false, false)
+        .expect("settings-locked idle block should disable enabling Pomodoro");
+    assert!(reason.contains("settings are protected"));
+    // When breaks are already on, disabling them remains allowed.
+    assert_eq!(
+        pomodoro_switch_lock_reason(&settings_locked, false, true),
+        None
+    );
+
+    // Idle commitment-locked block disables enabling breaks.
+    let commitment_locked = BlockStatus {
+        commitment_locked: true,
+        settings_locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&commitment_locked, false, false)
+        .expect("commitment-locked idle block should disable enabling Pomodoro");
+    assert!(reason.contains("committed schedule"));
+
+    // Extending an active locked block disables enabling breaks.
+    let active_locked = BlockStatus {
+        active: true,
+        locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&active_locked, true, false)
+        .expect("active locked block should disable enabling Pomodoro");
+    assert!(reason.contains("while running"));
+    // Extending an active locked block with breaks already on still allows turning them off.
+    assert_eq!(
+        pomodoro_switch_lock_reason(&active_locked, true, true),
+        None
     );
 }
 
@@ -1172,5 +1218,47 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
 
         win.destroy();
         pump_gtk_events();
+    });
+}
+
+#[test]
+fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        // Plain gtk::Box content gets wrapped in a single vertical ScrolledWindow.
+        let plain = super::vbox(12);
+        plain.append(&gtk::Label::new(Some("Body")));
+        let dialog = super::dialog_shell("Plain", 420, &plain);
+        let tv = dialog
+            .child()
+            .and_downcast::<adw::ToolbarView>()
+            .expect("dialog_shell child should be adw::ToolbarView");
+        let scroller = tv
+            .content()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("non-scrolled content should be wrapped in gtk::ScrolledWindow");
+        assert_eq!(scroller.hscrollbar_policy(), gtk::PolicyType::Never);
+        assert!(scroller.propagates_natural_height());
+
+        // Existing gtk::ScrolledWindow is mounted directly without nesting another ScrolledWindow.
+        let inner = super::vbox(12);
+        let existing_scroller = gtk::ScrolledWindow::builder()
+            .child(&inner)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .build();
+        let scrolled_dialog = super::dialog_shell("Scrolled", 480, &existing_scroller);
+        let scrolled_tv = scrolled_dialog
+            .child()
+            .and_downcast::<adw::ToolbarView>()
+            .expect("dialog_shell child should be adw::ToolbarView");
+        let mounted = scrolled_tv
+            .content()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("existing ScrolledWindow should be mounted directly");
+        assert_eq!(
+            mounted.upcast_ref::<gtk::Widget>(),
+            existing_scroller.upcast_ref::<gtk::Widget>(),
+            "dialog_shell must not nest a second ScrolledWindow"
+        );
     });
 }

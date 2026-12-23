@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::model::{normalize_app, normalize_domain};
+use crate::model::{AppMode, normalize_app_rule, normalize_domain_cow};
 
 #[test]
 fn builtin_lists_are_valid() {
@@ -15,13 +15,13 @@ fn builtin_lists_are_valid() {
         );
         let mut seen = BTreeSet::new();
         for w in l.websites {
-            assert_eq!(normalize_domain(w).as_deref(), Ok(*w), "{}: {w}", l.id);
+            assert_eq!(normalize_domain_cow(w).as_deref(), Ok(*w), "{}: {w}", l.id);
             assert!(seen.insert(*w), "{}: duplicate {w}", l.id);
         }
         let mut seen = BTreeSet::new();
         for a in l.apps {
             assert_eq!(
-                normalize_app(a.rule).as_deref(),
+                normalize_app_rule(a.rule, AppMode::Block).as_deref(),
                 Ok(a.rule),
                 "{}: {}",
                 l.id,
@@ -163,7 +163,15 @@ fn parse_domain_list_with_exceptions_supports_cold_turkey_and_leechblock() {
 +*.sub.allowed.org
 https://www.root-only.org/
 youtube.com/shorts
+reddit.com/r/*
+@@youtube.com/@mitocw
 +reddit.com/r/rust
+example.com/watch?v=123
+youtube.com/shorts#fragment
+chrome://settings
+file:///etc/hosts
+printer.local
+sub.localhost
 /regex.*pattern/
 *wildcard*
 plain.example.net # trailing comment
@@ -181,6 +189,9 @@ not a domain
             "tracker.example.com",
             "adblock.example",
             "root-only.org",
+            "youtube.com/shorts",
+            "reddit.com/r/*",
+            "example.com/watch?v=123",
             "plain.example.net",
         ]
     );
@@ -190,11 +201,102 @@ not a domain
             "docs.reddit.com",
             "allowed.example",
             "mail.google.com",
-            "sub.allowed.org"
+            "sub.allowed.org",
+            "youtube.com/@mitocw",
+            "reddit.com/r/rust",
         ]
     );
-    // Skipped: localhost, youtube.com/shorts, +reddit.com/r/rust, /regex.*pattern/, *wildcard*, not a domain
-    assert_eq!(parsed.skipped, 6);
+    // Skipped: localhost, youtube.com/shorts#fragment, chrome://settings, file:///etc/hosts,
+    // printer.local, sub.localhost, /regex.*pattern/, *wildcard*, not a domain
+    assert_eq!(parsed.skipped, 9);
+}
+
+#[test]
+fn parse_domain_list_with_exceptions_preserves_040_path_rules_with_zero_skipped() {
+    let text = "youtube.com/shorts\nreddit.com/r/*\n@@youtube.com/@mitocw\n";
+    let parsed = parse_domain_list_with_exceptions(text);
+    assert_eq!(parsed.domains, vec!["youtube.com/shorts", "reddit.com/r/*"]);
+    assert_eq!(parsed.exceptions, vec!["youtube.com/@mitocw"]);
+    assert_eq!(parsed.skipped, 0);
+}
+
+#[test]
+fn domain_list_parsers_preserve_bom_and_multi_token_allow_contracts() {
+    // Leading UTF-8 BOM: parse_domain_list preserves it (causing the BOM-prefixed
+    // first token to fail normalization), while parse_domain_list_with_exceptions strips it.
+    let bom_input = "\u{feff}first.example.com\nsecond.example.com\n";
+    let (plain_domains, plain_skipped) = parse_domain_list(bom_input);
+    assert_eq!(plain_domains, vec!["second.example.com"]);
+    assert_eq!(plain_skipped, 1);
+
+    let with_exc = parse_domain_list_with_exceptions(bom_input);
+    assert_eq!(
+        with_exc.domains,
+        vec!["first.example.com", "second.example.com"]
+    );
+    assert!(with_exc.exceptions.is_empty());
+    assert_eq!(with_exc.skipped, 0);
+
+    // Multi-token @@ lines: parse_domain_list skips any line starting with `@@`,
+    // whereas parse_domain_list_with_exceptions parses each token independently.
+    let allow_lines = "\
+@@allowed.example.com blocked.example.com
+@@first-allow.example.com @@second-allow.example.com
+plain-only.example.com$third-party
+";
+    let (plain_domains, plain_skipped) = parse_domain_list(allow_lines);
+    assert_eq!(plain_domains, vec!["plain-only.example.com"]);
+    assert_eq!(plain_skipped, 2);
+
+    let with_exc = parse_domain_list_with_exceptions(allow_lines);
+    assert_eq!(with_exc.domains, vec!["blocked.example.com"]);
+    assert_eq!(
+        with_exc.exceptions,
+        vec![
+            "allowed.example.com",
+            "first-allow.example.com",
+            "second-allow.example.com",
+        ]
+    );
+    // `plain-only.example.com$third-party` lacks `||` or `^`, so strict normalization rejects `$`.
+    assert_eq!(with_exc.skipped, 1);
+}
+
+#[test]
+fn domain_list_parsers_share_non_ascii_whitespace_placeholders_and_ip_prefixes() {
+    let text = "\
+\u{00A0}0.0.0.0\u{3000}nbsp.example.com\u{00A0}ideographic.example.com # comment
+127.0.0.1 localhost
+127.0.0.1 localhost.localdomain
+0.0.0.0 local
+0.0.0.0 broadcasthost
+0.0.0.0 0.0.0.0
+127.0.0.1 localhost valid-after-placeholder.example.com
+::1 ipv6-loopback.example.com
+:: ipv6-unspec.example.com
+192.168.1.1 lan-prefix.example.com
+fe80::1 link-local-prefix.example.com
+127.0.0.1
+fe80::1
+";
+    let expected_domains = vec![
+        "nbsp.example.com",
+        "ideographic.example.com",
+        "valid-after-placeholder.example.com",
+        "ipv6-loopback.example.com",
+        "ipv6-unspec.example.com",
+        "lan-prefix.example.com",
+        "link-local-prefix.example.com",
+    ];
+    // Skipped: 5 placeholder-only lines + 2 standalone IP-only lines = 7.
+    let (plain_domains, plain_skipped) = parse_domain_list(text);
+    assert_eq!(plain_domains, expected_domains);
+    assert_eq!(plain_skipped, 7);
+
+    let with_exc = parse_domain_list_with_exceptions(text);
+    assert_eq!(with_exc.domains, expected_domains);
+    assert!(with_exc.exceptions.is_empty());
+    assert_eq!(with_exc.skipped, 7);
 }
 
 #[test]
@@ -208,6 +310,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
             "@@docs.reddit.com",
             "youtube.com/shorts/*",
             "/.*gaming.*/",
+            "chrome://extensions",
             "reddit.com"
         ],
         "exceptions": [
@@ -215,29 +318,71 @@ fn parse_competitor_import_cold_turkey_single_block() {
             "@@docs.reddit.com",
             "reddit.com/r/rust"
         ],
-        "win": ["Discord", "Steam"],
-        "apps": ["C:\\Program Files\\Steam\\steam.exe"],
-        "schedule": [{"day": "mon", "start": "09:00"}]
+        "win": ["Discord", "Steam", "ab"],
+        "windowTitles": ["*YouTube*", "discord"],
+        "apps": ["C:\\Program Files\\Steam\\steam.exe", "deepwork-daemon"],
+        "schedule": [{"day": "mon", "start": "09:00"}],
+        "folders": ["C:\\Games"]
     }"#;
 
     let imported = parse_competitor_import(ctb).expect("Cold Turkey .ctb should parse");
     assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
-    assert_eq!(imported.imported_domains, 2);
-    assert_eq!(imported.imported_exceptions, 2);
-    // Skipped: youtube.com/shorts/*, /.*gaming.*/, reddit.com/r/rust, 2 win, 1 app, 1 schedule = 7
-    assert_eq!(imported.skipped_rules, 7);
+    assert_eq!(imported.imported_domains, 3);
+    assert_eq!(imported.imported_exceptions, 3);
+    assert_eq!(imported.imported_window_titles, 3);
+    assert_eq!(imported.imported_apps, 1);
+    assert_eq!(imported.imported_usage_limits, 0);
+    // Skipped: /.*gaming.*/, chrome://extensions, "ab" (short title), "deepwork-daemon" (protected app),
+    // 1 schedule, 1 folder = 6
+    assert_eq!(imported.skipped_rules, 6);
     assert_eq!(imported.bundle.format_version, EXPORT_FORMAT_VERSION);
     assert_eq!(imported.bundle.blocks.len(), 1);
     let block = &imported.bundle.blocks[0];
     assert_eq!(block.config.name, "Social & Video");
     assert_eq!(block.config.website_mode, WebsiteMode::Block);
-    assert_eq!(block.config.websites, vec!["reddit.com", "twitter.com"]);
+    assert_eq!(
+        block.config.websites,
+        vec!["reddit.com", "twitter.com", "youtube.com/shorts/*"]
+    );
     assert_eq!(
         block.config.website_exceptions,
-        vec!["docs.reddit.com", "mail.google.com"]
+        vec!["docs.reddit.com", "mail.google.com", "reddit.com/r/rust"]
     );
-    crate::model::validate_config_at(block.config.clone(), 0.0)
+    assert_eq!(
+        block.config.window_titles,
+        vec!["Discord", "Steam", "*YouTube*"]
+    );
+    assert_eq!(
+        block.config.apps,
+        vec!["C:\\Program Files\\Steam\\steam.exe"]
+    );
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
         .expect("imported Cold Turkey block must pass daemon validation");
+}
+
+#[test]
+fn parse_competitor_import_cold_turkey_apps_and_window_titles_only_block() {
+    let ctb = br#"{
+        "name": "Gaming Apps",
+        "windowTitles": ["*Steam*", "Epic Games"],
+        "apps": ["steam", "lutris"]
+    }"#;
+
+    let imported = parse_competitor_import(ctb)
+        .expect("Cold Turkey block with only apps/window titles should parse");
+    assert_eq!(imported.format, CompetitorFormat::ColdTurkey);
+    assert_eq!(imported.bundle.blocks.len(), 1);
+    assert_eq!(imported.imported_domains, 0);
+    assert_eq!(imported.imported_exceptions, 0);
+    assert_eq!(imported.imported_window_titles, 2);
+    assert_eq!(imported.imported_apps, 2);
+    assert_eq!(imported.skipped_rules, 0);
+    let block = &imported.bundle.blocks[0];
+    assert!(block.config.websites.is_empty());
+    assert_eq!(block.config.window_titles, vec!["*Steam*", "Epic Games"]);
+    assert_eq!(block.config.apps, vec!["steam", "lutris"]);
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
+        .expect("apps/window-titles-only block must pass daemon validation");
 }
 
 #[test]
@@ -274,7 +419,7 @@ fn parse_competitor_import_cold_turkey_multi_block_and_whitelist() {
 
 #[test]
 fn parse_competitor_import_leechblock_options() {
-    let options = b"\xEF\xBB\xBFnumSets=3\r\n\
+    let options = b"\xEF\xBB\xBFnumSets=5\r\n\
 setName1=Social Media\r\n\
 sites1=facebook.com *.reddit.com +developers.facebook.com +reddit.com/r/rust youtube.com/shorts/* *\r\n\
 times1=0900-1700\r\n\
@@ -283,35 +428,65 @@ regexpBlock1=.*shorts.*\r\n\
 setName2=Unused Set\r\n\
 sites2=\r\n\
 times2=0900-1700\r\n\
+limitMins2=15\r\n\
 setName3=\r\n\
 sites3=news.ycombinator.com +docs.ycombinator.com\r\n\
-regexpAllow3=^https://ok\\.example/\r\n";
+limitMins3=2000\r\n\
+limitPeriod3=86400\r\n\
+regexpAllow3=^https://ok\\.example/\r\n\
+setName4=Hourly Limit\r\n\
+sites4=twitch.tv\r\n\
+limitMins4=15\r\n\
+limitPeriod4=3600\r\n\
+setName5=Invalid Limit\r\n\
+sites5=vimeo.com\r\n\
+limitMins5=not-a-number\r\n";
 
     let imported = parse_competitor_import(options).expect("LeechBlockOptions.txt should parse");
     assert_eq!(imported.format, CompetitorFormat::LeechBlock);
-    assert_eq!(imported.bundle.blocks.len(), 2);
-    assert_eq!(imported.imported_domains, 3);
-    assert_eq!(imported.imported_exceptions, 2);
-    // Set 1 skipped: +reddit.com/r/rust, youtube.com/shorts/*, *, times1, limitMins1, regexpBlock1 = 6
+    assert_eq!(imported.bundle.blocks.len(), 4);
+    assert_eq!(imported.imported_domains, 6);
+    assert_eq!(imported.imported_exceptions, 3);
+    assert_eq!(imported.imported_usage_limits, 2);
+    // Set 1 skipped: *, times1, regexpBlock1 = 3
     // Set 2 unused (sites2 empty) -> 0
-    // Set 3 skipped: regexpAllow3 = 1
-    assert_eq!(imported.skipped_rules, 7);
+    // Set 3 skipped: regexpAllow3 = 1 (limitMins3=2000 with limitPeriod3=86400 clamped to 1440)
+    // Set 4 skipped: hourly limitPeriod4=3600 -> 1
+    // Set 5 skipped: invalid limitMins5 -> 1
+    assert_eq!(imported.skipped_rules, 6);
 
     let b1 = &imported.bundle.blocks[0];
     assert_eq!(b1.config.name, "Social Media");
-    assert_eq!(b1.config.websites, vec!["facebook.com", "reddit.com"]);
+    assert_eq!(
+        b1.config.websites,
+        vec!["facebook.com", "reddit.com", "youtube.com/shorts/*"]
+    );
     assert_eq!(
         b1.config.website_exceptions,
-        vec!["developers.facebook.com"]
+        vec!["developers.facebook.com", "reddit.com/r/rust"]
     );
+    assert!(b1.config.usage_limit_enabled);
+    assert_eq!(b1.config.usage_limit_minutes, 30);
 
     let b2 = &imported.bundle.blocks[1];
     assert_eq!(b2.config.name, "LeechBlock Set 3");
     assert_eq!(b2.config.websites, vec!["news.ycombinator.com"]);
     assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
+    assert!(b2.config.usage_limit_enabled);
+    assert_eq!(b2.config.usage_limit_minutes, 24 * 60);
+
+    let b3 = &imported.bundle.blocks[2];
+    assert_eq!(b3.config.name, "Hourly Limit");
+    assert!(!b3.config.usage_limit_enabled);
+    assert_eq!(b3.config.usage_limit_minutes, 0);
+
+    let b4 = &imported.bundle.blocks[3];
+    assert_eq!(b4.config.name, "Invalid Limit");
+    assert!(!b4.config.usage_limit_enabled);
+    assert_eq!(b4.config.usage_limit_minutes, 0);
 
     for b in &imported.bundle.blocks {
-        crate::model::validate_config_at(b.config.clone(), 0.0)
+        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0)
             .expect("imported LeechBlock block must pass daemon validation");
     }
 }
@@ -323,7 +498,7 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
     // Native ExportBundle (even malformed) must not be misidentified as Cold Turkey.
     assert!(parse_competitor_import(br#"{"format_version": 1, "web": ["a.com"]}"#).is_err());
     // Competitor export with only unsupported rules returns an error.
-    let only_unsupported = br#"{"name": "Empty", "web": ["youtube.com/shorts", "/regex/"]}"#;
+    let only_unsupported = br#"{"name": "Empty", "web": ["chrome://settings", "/regex/"]}"#;
     let err = parse_competitor_import(only_unsupported).unwrap_err();
     assert!(
         err.contains("2 unsupported rules skipped"),
@@ -333,12 +508,26 @@ fn parse_competitor_import_rejects_malformed_and_unknown_inputs() {
 
 #[test]
 fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
-    let ctb =
-        br#"{"name": "Social", "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts"]}"#;
+    let ctb = br#"{
+        "name": "Social",
+        "web": ["reddit.com", "@@docs.reddit.com", "youtube.com/shorts", "/regex/"],
+        "windowTitles": ["Discord"],
+        "apps": ["steam"]
+    }"#;
     let parsed = parse_website_import_bytes(ctb);
-    assert_eq!(parsed.domains, vec!["reddit.com"]);
+    assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
     assert_eq!(parsed.skipped, 1);
+    assert_eq!(parsed.ignored_window_titles, 1);
+    assert_eq!(parsed.ignored_apps, 1);
+    assert_eq!(parsed.ignored_usage_limits, 0);
+
+    let lb = b"setName1=Video\nsites1=youtube.com/shorts\nlimitMins1=20\n";
+    let parsed = parse_website_import_bytes(lb);
+    assert_eq!(parsed.domains, vec!["youtube.com/shorts"]);
+    assert!(parsed.exceptions.is_empty());
+    assert_eq!(parsed.skipped, 0);
+    assert_eq!(parsed.ignored_usage_limits, 1);
 
     let text = b"example.com\n+allowed.example.com\n@@other.example.com\n";
     let parsed = parse_website_import_bytes(text);
@@ -348,6 +537,9 @@ fn parse_website_import_bytes_flattens_ctb_and_falls_back_to_text() {
         vec!["allowed.example.com", "other.example.com"]
     );
     assert_eq!(parsed.skipped, 0);
+    assert_eq!(parsed.ignored_window_titles, 0);
+    assert_eq!(parsed.ignored_apps, 0);
+    assert_eq!(parsed.ignored_usage_limits, 0);
 }
 
 #[test]
@@ -364,6 +556,12 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
             .normalized,
         "https://blocklist.example.org:8443/list.txt?v=1"
     );
+    assert_eq!(
+        validate_remote_list_url("https://93.184.216.34/hosts.txt")
+            .unwrap()
+            .normalized,
+        "https://93.184.216.34/hosts.txt"
+    );
 
     for bad in [
         "",
@@ -376,11 +574,20 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
         "https://sub.localhost/hosts.txt",
         "https://printer.local/hosts.txt",
         "https://127.0.0.1/hosts.txt",
+        "https://10.0.0.1/hosts.txt",
+        "https://172.16.0.1/hosts.txt",
+        "https://192.168.1.1/hosts.txt",
+        "https://100.64.0.1/hosts.txt",
         "https://169.254.169.254/latest/meta-data",
         "https://0.0.0.0/hosts.txt",
         "https://[::1]/hosts.txt",
         "https://[fe80::1]/hosts.txt",
+        "https://[fc00::1]/hosts.txt",
+        "https://[fd00::1]/hosts.txt",
         "https://[::ffff:127.0.0.1]/hosts.txt",
+        "https://[::ffff:10.0.0.1]/hosts.txt",
+        "https://[::ffff:100.64.0.1]/hosts.txt",
+        "https://[::ffff:192.168.1.1]/hosts.txt",
         "https://example.com:99999/hosts.txt",
         "https:///no-host.txt",
     ] {
@@ -389,6 +596,12 @@ fn validate_remote_list_url_accepts_https_and_rejects_unsafe() {
             "expected URL to be rejected: {bad}"
         );
     }
+
+    let err = validate_remote_list_url("https://10.0.0.1/hosts.txt").unwrap_err();
+    assert!(
+        err.contains("private, loopback, or link-local"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -398,14 +611,36 @@ fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
     for ip in [
         "127.0.0.1",
         "127.255.0.1",
+        "10.0.0.1",
+        "10.255.255.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
         "169.254.169.254",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
         "0.0.0.0",
+        "0.1.2.3",
         "::1",
         "::",
         "fe80::1",
         "febf::1234",
+        "fc00::1",
+        "fd00::1",
+        "fdff::1",
+        "2001:db8::1",
         "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:100.64.0.1",
         "::ffff:169.254.1.1",
+        "::ffff:172.16.0.1",
+        "::ffff:192.168.1.1",
     ] {
         let addr: IpAddr = ip.parse().unwrap();
         assert!(is_forbidden_ip(addr), "expected forbidden IP: {ip}");
@@ -414,6 +649,12 @@ fn is_forbidden_ip_blocks_loopback_link_local_and_unspecified() {
     for ip in [
         "93.184.216.34",
         "1.1.1.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "198.17.255.255",
+        "198.20.0.0",
         "2606:2800:220:1:248:1893:25c8:1946",
     ] {
         let addr: IpAddr = ip.parse().unwrap();

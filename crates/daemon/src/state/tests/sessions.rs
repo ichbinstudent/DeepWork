@@ -454,3 +454,242 @@ fn session_history_enforces_1000_entry_cap_and_export_import_roundtrips() {
     assert_eq!(d2.sessions.len(), 1_000);
     assert_eq!(d2.p.stats[&key].blocks["b1"].blocked_websites, 3);
 }
+
+#[test]
+fn freeze_ticks_populate_day_blocks_without_double_counting_total_focus() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    let block_id = d
+        .handle(
+            Request::CreateBlock {
+                config: BlockConfig {
+                    name: "Work".into(),
+                    websites: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                password: None,
+            },
+            T,
+        )
+        .data
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Freeze alone for 20s (4 ticks of 5s).
+    assert!(d.handle(Request::Freeze { minutes: 5 }, T).ok);
+    d.tick(T, 0.0, 0.0);
+    for i in 1..=4 {
+        d.tick(T + i as f64 * 5.0, 5.0, 5.0);
+    }
+
+    let key = today_key(T);
+    let day = &d.p.stats[&key];
+    assert!((day.focus_seconds - 20.0).abs() < 0.01);
+    assert!(
+        (day.blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 20.0).abs() < 0.01,
+        "Freeze ticks must populate day.blocks[\"freeze\"]"
+    );
+
+    // 2. Start a regular block while still frozen for 15s (3 ticks of 5s).
+    // Total day.focus_seconds must advance by 15s (not 30s), while both
+    // block_id and FREEZE_SESSION_BLOCK_ID record 15s each.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: block_id.clone(),
+                minutes: 5,
+                pomodoro: None,
+            },
+            T + 25.0,
+        )
+        .ok
+    );
+    d.tick(T + 25.0, 0.0, 0.0);
+    for i in 1..=3 {
+        d.tick(T + 25.0 + i as f64 * 5.0, 5.0, 5.0);
+    }
+
+    let day = &d.p.stats[&key];
+    assert!(
+        (day.focus_seconds - 35.0).abs() < 0.01,
+        "Concurrent regular block + Freeze must not double-count day.focus_seconds"
+    );
+    assert!((day.blocks[&block_id].focus_seconds - 15.0).abs() < 0.01);
+    assert!((day.blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 35.0).abs() < 0.01);
+
+    // 3. query_stats filtered by Freeze returns non-zero Freeze totals.
+    let res = d.handle(
+        Request::Stats {
+            days: 14,
+            start_date: None,
+            end_date: None,
+            block_id: Some(FREEZE_SESSION_BLOCK_ID.into()),
+        },
+        T + 40.0,
+    );
+    assert!(res.ok);
+    let stats: Stats = serde_json::from_value(res.data).unwrap();
+    assert!((stats[&key].focus_seconds - 35.0).abs() < 0.01);
+}
+
+#[test]
+fn startup_backfills_missing_freeze_block_stats_from_sessions() {
+    let day1_ts = T - 2.0 * DAY;
+    let day2_ts = T - DAY;
+    let day3_ts = T;
+    let too_old_ts = T - 405.0 * DAY;
+
+    let day1 = today_key(day1_ts);
+    let day2 = today_key(day2_ts);
+    let day3 = today_key(day3_ts);
+    let too_old = today_key(too_old_ts);
+
+    let mut p = Persisted::default();
+    // Day 1: historical day with total focus_seconds already recorded (including a regular block)
+    // but missing day.blocks["freeze"].
+    p.stats.insert(
+        day1.clone(),
+        DayStats {
+            focus_seconds: 2_400.0,
+            blocks: BTreeMap::from([(
+                "work".into(),
+                deepwork_core::protocol::BlockDayStats {
+                    focus_seconds: 1_200.0,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    // Day 3: already has day.blocks["freeze"] recorded; backfill must leave it untouched.
+    p.stats.insert(
+        day3.clone(),
+        DayStats {
+            focus_seconds: 900.0,
+            blocks: BTreeMap::from([(
+                FREEZE_SESSION_BLOCK_ID.into(),
+                deepwork_core::protocol::BlockDayStats {
+                    focus_seconds: 900.0,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+
+    let sessions = vec![
+        // Two Freeze sessions on day 1 -> summed to 1200s.
+        SessionRecord {
+            id: "f1".into(),
+            block_id: FREEZE_SESSION_BLOCK_ID.into(),
+            block_name: "Freeze".into(),
+            trigger: SessionTrigger::Freeze,
+            start_ts: day1_ts,
+            end_ts: Some(day1_ts + 600.0),
+            focus_seconds: 600.0,
+            blocked_count: 0,
+            note: String::new(),
+        },
+        SessionRecord {
+            id: "f2".into(),
+            block_id: FREEZE_SESSION_BLOCK_ID.into(),
+            block_name: "Freeze".into(),
+            trigger: SessionTrigger::Freeze,
+            start_ts: day1_ts + 3600.0,
+            end_ts: Some(day1_ts + 4200.0),
+            focus_seconds: 600.0,
+            blocked_count: 0,
+            note: String::new(),
+        },
+        // Day 2: no DayStats entry existed yet.
+        SessionRecord {
+            id: "f3".into(),
+            block_id: FREEZE_SESSION_BLOCK_ID.into(),
+            block_name: "Freeze".into(),
+            trigger: SessionTrigger::Freeze,
+            start_ts: day2_ts,
+            end_ts: Some(day2_ts + 1800.0),
+            focus_seconds: 1800.0,
+            blocked_count: 0,
+            note: String::new(),
+        },
+        // Day 3: already recorded in day.blocks["freeze"] as 900s.
+        SessionRecord {
+            id: "f4".into(),
+            block_id: FREEZE_SESSION_BLOCK_ID.into(),
+            block_name: "Freeze".into(),
+            trigger: SessionTrigger::Freeze,
+            start_ts: day3_ts,
+            end_ts: Some(day3_ts + 300.0),
+            focus_seconds: 300.0,
+            blocked_count: 0,
+            note: String::new(),
+        },
+        // Too old (>400 days): must not be resurrected into stats.
+        SessionRecord {
+            id: "f-old".into(),
+            block_id: FREEZE_SESSION_BLOCK_ID.into(),
+            block_name: "Freeze".into(),
+            trigger: SessionTrigger::Freeze,
+            start_ts: too_old_ts,
+            end_ts: Some(too_old_ts + 600.0),
+            focus_seconds: 600.0,
+            blocked_count: 0,
+            note: String::new(),
+        },
+    ];
+
+    let mut d = Daemon::new_at_with_sessions(
+        p,
+        sessions.clone(),
+        "boot-2".into(),
+        Capabilities::all("test"),
+        T,
+    );
+    assert!(d.stats_dirty);
+
+    // Day 1: backfilled to 1200s without changing existing total focus_seconds (2400s).
+    assert!((d.p.stats[&day1].focus_seconds - 2_400.0).abs() < 0.01);
+    assert!(
+        (d.p.stats[&day1].blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 1_200.0).abs() < 0.01
+    );
+    // Day 2: created with 1800s.
+    assert!((d.p.stats[&day2].focus_seconds - 1_800.0).abs() < 0.01);
+    assert!(
+        (d.p.stats[&day2].blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 1_800.0).abs() < 0.01
+    );
+    // Day 3: untouched (still 900s).
+    assert!((d.p.stats[&day3].blocks[FREEZE_SESSION_BLOCK_ID].focus_seconds - 900.0).abs() < 0.01);
+    // Too old: omitted.
+    assert!(!d.p.stats.contains_key(&too_old));
+
+    // query_stats filtered by Freeze returns all three historical Freeze days.
+    let res = d.handle(
+        Request::Stats {
+            days: 14,
+            start_date: None,
+            end_date: None,
+            block_id: Some(FREEZE_SESSION_BLOCK_ID.into()),
+        },
+        T,
+    );
+    assert!(res.ok);
+    let stats: Stats = serde_json::from_value(res.data).unwrap();
+    assert!((stats[&day1].focus_seconds - 1_200.0).abs() < 0.01);
+    assert!((stats[&day2].focus_seconds - 1_800.0).abs() < 0.01);
+    assert!((stats[&day3].focus_seconds - 900.0).abs() < 0.01);
+
+    // Restarting again with the already-backfilled stats is a no-op (stats_dirty stays false).
+    let d2 = Daemon::new_at_with_sessions(
+        d.p.clone(),
+        sessions,
+        "boot-3".into(),
+        Capabilities::all("test"),
+        T,
+    );
+    assert!(!d2.stats_dirty);
+}

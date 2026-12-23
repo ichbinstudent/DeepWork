@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::protocol::{SessionRecord, Stats, Status};
 
 use crate::a11y;
+use crate::util::{FormError, set_visible_with_fallback};
 use crate::window::Ctx;
 
 use super::export::ExportFilterContext;
@@ -15,6 +16,10 @@ use super::{
     BlockOption, DateRangePreset, ResolvedDateRange, build_block_options, day_key,
     resolve_date_range,
 };
+
+pub(crate) fn is_end_date_error(msg: &str) -> bool {
+    msg.starts_with("End date")
+}
 
 #[derive(Clone)]
 pub(super) struct FilterBarSection {
@@ -26,7 +31,7 @@ pub(super) struct FilterBarSection {
     start_entry: gtk::Entry,
     end_entry: gtk::Entry,
     apply_custom_btn: gtk::Button,
-    range_error: gtk::Label,
+    range_error: FormError,
     block_options: Rc<RefCell<Vec<BlockOption>>>,
     selected_block_id: Rc<RefCell<Option<String>>>,
     selected_preset: Rc<Cell<DateRangePreset>>,
@@ -80,44 +85,80 @@ impl FilterBarSection {
         container.append(&filter_row);
 
         let custom_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
             .visible(false)
+            .build();
+        let custom_fields = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
+            .build();
+
+        let start_field = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        let start_label = gtk::Label::builder()
+            .label("Start date")
+            .xalign(0.0)
+            .css_classes(["caption", "muted-text"])
             .build();
         let start_entry = gtk::Entry::builder()
             .text(day_key(13, now_init))
             .placeholder_text("YYYY-MM-DD")
             .width_chars(12)
             .build();
-        a11y::set_label(&start_entry, "Start date (YYYY-MM-DD)");
-        let to_label = gtk::Label::builder()
-            .label("to")
-            .css_classes(["muted-text"])
+        start_label.set_mnemonic_widget(Some(&start_entry));
+        a11y::set_labelled_by(&start_entry, &[start_label.upcast_ref()]);
+        start_field.append(&start_label);
+        start_field.append(&start_entry);
+
+        let end_field = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        let end_label = gtk::Label::builder()
+            .label("End date")
+            .xalign(0.0)
+            .css_classes(["caption", "muted-text"])
             .build();
         let end_entry = gtk::Entry::builder()
             .text(day_key(0, now_init))
             .placeholder_text("YYYY-MM-DD")
             .width_chars(12)
             .build();
-        a11y::set_label(&end_entry, "End date (YYYY-MM-DD)");
+        end_label.set_mnemonic_widget(Some(&end_entry));
+        a11y::set_labelled_by(&end_entry, &[end_label.upcast_ref()]);
+        end_field.append(&end_label);
+        end_field.append(&end_entry);
+
         let apply_custom_btn = gtk::Button::builder()
             .label("Apply")
+            .valign(gtk::Align::End)
             .css_classes(["suggested-action"])
             .build();
-        custom_row.append(&start_entry);
-        custom_row.append(&to_label);
-        custom_row.append(&end_entry);
-        custom_row.append(&apply_custom_btn);
-        container.append(&custom_row);
+        custom_fields.append(&start_field);
+        custom_fields.append(&end_field);
+        custom_fields.append(&apply_custom_btn);
 
-        let range_error = gtk::Label::builder()
+        let format_hint = gtk::Label::builder()
+            .label("Format: YYYY-MM-DD")
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .css_classes(["error", "caption"])
-            .visible(false)
+            .css_classes(["caption", "muted-text"])
             .build();
-        container.append(&range_error);
+        a11y::set_described_by(&start_entry, &[format_hint.upcast_ref()]);
+        a11y::set_described_by(&end_entry, &[format_hint.upcast_ref()]);
+
+        custom_row.append(&custom_fields);
+        custom_row.append(&format_hint);
+        container.append(&custom_row);
+
+        let range_error = FormError::unbound();
+        range_error.clear_on_changed(&start_entry);
+        range_error.clear_on_changed(&end_entry);
+        container.append(range_error.widget());
 
         Self {
             container,
@@ -170,22 +211,31 @@ impl FilterBarSection {
 
     /// Resolve the active preset or custom date range, updating inline error state.
     pub(super) fn resolve_range(&self, now: f64) -> ResolvedDateRange {
+        let preset = self.selected_preset.get();
         let (c_start, c_end) = self.applied_custom.borrow().clone();
-        match resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now) {
+        match resolve_date_range(preset, &c_start, &c_end, now) {
             Ok(r) => {
-                self.range_error.set_visible(false);
+                if preset != DateRangePreset::Custom {
+                    self.range_error.clear();
+                }
                 r
             }
             Err(msg) => {
-                self.range_error.set_label(msg);
-                self.range_error.set_visible(true);
+                if !self.range_error.is_showing(msg) {
+                    let target = if is_end_date_error(msg) {
+                        &self.end_entry
+                    } else {
+                        &self.start_entry
+                    };
+                    self.range_error.set_for(target, msg);
+                }
                 resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap()
             }
         }
     }
 
     /// Build the filter context snapshot passed to the export dialog.
-    pub(super) fn export_context(&self, now: f64) -> ExportFilterContext {
+    pub(super) fn export_context(&self, now: f64, query: Option<String>) -> ExportFilterContext {
         let (c_start, c_end) = self.applied_custom.borrow().clone();
         let resolved = resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now)
             .unwrap_or_else(|_| resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap());
@@ -194,6 +244,7 @@ impl FilterBarSection {
             start_date: resolved.start_date,
             end_date: resolved.end_date,
             dates: resolved.dates,
+            query,
         }
     }
 
@@ -236,9 +287,13 @@ impl FilterBarSection {
             self.range_dropdown.connect_selected_notify(move |dd| {
                 let preset = DateRangePreset::from_index(dd.selected());
                 selected_preset.set(preset);
-                custom_row.set_visible(preset == DateRangePreset::Custom);
+                set_visible_with_fallback(
+                    &custom_row,
+                    preset == DateRangePreset::Custom,
+                    &[dd.upcast_ref()],
+                );
                 if preset != DateRangePreset::Custom {
-                    range_error.set_visible(false);
+                    range_error.clear();
                 }
                 on_change();
             });
@@ -253,13 +308,17 @@ impl FilterBarSection {
                 let e = end_entry.text().trim().to_string();
                 match resolve_date_range(DateRangePreset::Custom, &s, &e, deepwork_core::now()) {
                     Ok(_) => {
-                        range_error.set_visible(false);
+                        range_error.clear();
                         *applied_custom.borrow_mut() = (s, e);
                         on_change();
                     }
                     Err(msg) => {
-                        range_error.set_label(msg);
-                        range_error.set_visible(true);
+                        let target = if is_end_date_error(msg) {
+                            &end_entry
+                        } else {
+                            &start_entry
+                        };
+                        range_error.set_for(target, msg);
                     }
                 }
             });

@@ -25,6 +25,8 @@ impl HeroSection {
         icon.set_pixel_size(64);
         icon.set_halign(gtk::Align::Center);
         let title = a11y::heading_label("Freeze", 1, "title-1");
+        title.set_wrap(true);
+        title.set_justify(gtk::Justification::Center);
         title.set_halign(gtk::Align::Center);
         let desc = gtk::Label::builder()
             .label(DESCRIPTION)
@@ -35,6 +37,8 @@ impl HeroSection {
             .build();
         let countdown = gtk::Label::builder()
             .css_classes(["duration-big"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
             .halign(gtk::Align::Center)
             .visible(false)
             .build();

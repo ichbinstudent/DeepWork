@@ -17,6 +17,24 @@ use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
 use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
+    /// Whether OS user activity (idle/screen-lock state) is needed on this tick:
+    /// true when any block is enforcing, a freeze is active, or any usage-limited
+    /// block is active.
+    pub fn needs_user_activity(&self, now: f64) -> bool {
+        if self.p.blocks.iter().any(Block::usage_limit_active) {
+            return true;
+        }
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        if self.effective_frozen_until_at(now, mow) > now {
+            return true;
+        }
+        self.p
+            .blocks
+            .iter()
+            .any(|b| b.enforcing_for_window(now, self.block_window_at(b, now, mow)))
+    }
+
     /// Whether the user counts as active under the configured idle timeout.
     /// When the platform cannot report activity (`None`), defaults to active.
     pub fn is_user_active(&self, activity: Option<UserActivity>) -> bool {
@@ -135,9 +153,15 @@ impl Daemon {
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
-            if frozen && !b.rt.exit_cooldowns.is_empty() {
-                b.rt.exit_cooldowns.clear();
-                self.runtime_dirty = true;
+            if frozen {
+                if !b.rt.exit_cooldowns.is_empty() {
+                    b.rt.exit_cooldowns.clear();
+                    self.runtime_dirty = true;
+                }
+                if b.clear_cooldown_unlock() {
+                    timer_ctx.announced_cooldowns.remove(&b.id);
+                    self.runtime_dirty = true;
+                }
             }
             let in_undo_grace = compiled_schedules.get(&b.id).map_or_else(
                 || b.in_undo_grace_in(now, zone),
@@ -176,6 +200,12 @@ impl Daemon {
                     day.focus_seconds += dt;
                     for id in &active_ids {
                         day.blocks.entry(id.clone()).or_default().focus_seconds += dt;
+                    }
+                    if frozen {
+                        day.blocks
+                            .entry(FREEZE_SESSION_BLOCK_ID.to_string())
+                            .or_default()
+                            .focus_seconds += dt;
                     }
                 }
                 for id in &active_ids {
@@ -235,6 +265,9 @@ impl Daemon {
 
     pub fn record_site_blocks(&mut self, now: f64, blocks: Vec<SiteBlockEvent>) {
         for ev in blocks {
+            if self.was_rendered_by_extension(&ev.host, now) {
+                continue;
+            }
             let title = format!("{} is blocked", ev.host);
             let body = format_site_block_body(ev.meta.as_ref(), now);
             self.push_event(now, "site_blocked", title, body);
@@ -562,19 +595,19 @@ fn advance_cooldown_claim(
     flags: BlockLockFlags,
     ctx: &mut BlockTimerTickCtx<'_>,
 ) -> bool {
-    if b.rt.cooldown_unlock_at == 0.0 {
+    if b.rt.cooldown_unlock_at <= 0.0 {
         ctx.announced_cooldowns.remove(&b.id);
-        return false;
+        return b.clear_cooldown_unlock();
     }
     let still_locked = b.locked_for_window(ctx.now, ctx.boot, flags.in_window, flags.in_undo_grace)
         || flags.commitment_locked;
     if !still_locked || b.config.lock != LockKind::Cooldown {
-        b.rt.clear_cooldown_unlock();
+        b.clear_cooldown_unlock();
         ctx.announced_cooldowns.remove(&b.id);
         return true;
     }
     if ctx.now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-        b.rt.clear_cooldown_unlock();
+        b.clear_cooldown_unlock();
         ctx.announced_cooldowns.remove(&b.id);
         ctx.cooldown_events.push((
             "cooldown_expired",

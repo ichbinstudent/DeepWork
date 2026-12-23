@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blocked — DeepWork</title>
+  <link rel="stylesheet" href="block.css">
+</head>
+<body>
+  <main>
+    <div class="icon" aria-hidden="true">&#x1F6E1;</div>
+    <h1>Blocked by DeepWork</h1>
+    <div id="host" class="host">this site</div>
+    <dl id="card" class="card" hidden>
+      <div id="block-row" class="row">
+        <dt class="label">Active block</dt>
+        <dd id="block-name" class="val"></dd>
+      </div>
+      <div id="time-row" class="row" hidden>
+        <dt class="label">Unblocks</dt>
+        <dd id="unblock-time" class="val"></dd>
+      </div>
+    </dl>
+    <p id="break-hint" class="hint" hidden>
+      Need a short pause? A break is available in DeepWork.
+    </p>
+    <p id="quote" class="quote">
+      Stay focused &mdash; it&rsquo;ll still be there when your block ends.
+    </p>
+  </main>
+  <script type="module" src="block.js"></script>
+</body>
+</html>

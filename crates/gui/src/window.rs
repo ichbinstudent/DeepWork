@@ -252,4 +252,4 @@ fn connect_close_request(ctx: &Rc<Ctx>, keep_running: Rc<Cell<bool>>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -371,6 +371,21 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         fn kill_chunk(&self, _filter: &str) {}
     }
 
+    struct SlowLogindRunner(Duration);
+    impl LogindRunner for SlowLogindRunner {
+        fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
+            std::thread::sleep(self.0);
+            if args.first() == Some(&"list-sessions") {
+                Ok("1 1000 alice seat0 tty2\n".into())
+            } else {
+                Ok(
+                    "Type=wayland\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n"
+                        .into(),
+                )
+            }
+        }
+    }
+
     struct SlowSessionLocker(Duration);
     impl SessionLocker for SlowSessionLocker {
         fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
@@ -402,6 +417,12 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         fn lock_screen(&self) -> Result<(), String> {
             self.locks.fetch_add(1, Ordering::SeqCst);
             self.inner.lock_screen()
+        }
+        fn supports_idle_detection(&self) -> bool {
+            self.inner.supports_idle_detection()
+        }
+        fn user_activity(&self) -> Option<UserActivity> {
+            self.inner.user_activity()
         }
     }
 
@@ -451,6 +472,8 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
         1000,
         Box::new(SlowCutter(stall)),
         Box::new(SlowSessionLocker(stall)),
+        LOGIND_POLL_INTERVAL,
+        Box::new(SlowLogindRunner(stall)),
     );
 
     let platform = Platform {
@@ -482,9 +505,10 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
     };
 
     // Simulate 3 consecutive enforcement ticks while all background subprocesses
-    // are stalled for 400ms each (> 1200ms total synchronous work).
+    // are stalled for 400ms each (> 1600ms total synchronous work).
     for tick in 0..3 {
         let start = Instant::now();
+        let _activity = enforcer.user_activity();
         let _outcome = enforcer.apply(&plan);
         let _net_status = enforcer.net_status();
         let _hc_status = enforcer.hardcore_status();
@@ -513,6 +537,444 @@ fn enforcer_tick_stays_under_50ms_when_all_linux_subprocesses_stall() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_batched_show_session_blocks_identically_to_summarize() {
+    let now_usec = 700_000_000;
+
+    let batched = "\
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=x11
+State=active
+LockedHint=yes
+IdleHint=yes
+IdleSinceHintMonotonic=400000000
+
+Type=wayland
+State=active
+LockedHint=no
+IdleHint=yes
+IdleSinceHintMonotonic=650000000
+
+Type=x11
+State=online
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+";
+
+    let parsed = parse_sessions_output(batched);
+    let individual = vec![
+        SessionInfo::parse(
+            "Type=tty\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
+        ),
+        SessionInfo::parse(
+            "Type=x11\nState=active\nLockedHint=yes\nIdleHint=yes\nIdleSinceHintMonotonic=400000000\n",
+        ),
+        SessionInfo::parse(
+            "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=650000000\n",
+        ),
+        SessionInfo::parse(
+            "Type=x11\nState=online\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
+        ),
+    ];
+    assert_eq!(parsed, individual);
+    assert_eq!(
+        summarize_sessions_activity(&parsed, now_usec),
+        summarize_sessions_activity(&individual, now_usec)
+    );
+    assert_eq!(
+        summarize_sessions_activity(&parsed, now_usec),
+        Some(UserActivity {
+            locked: false,
+            idle_for: Some(Duration::from_secs(50)),
+        })
+    );
+
+    // Extra blank lines and locked-only graphical sessions.
+    let locked_only = "\n\nType=tty\nState=active\nLockedHint=no\n\n\nType=wayland\nState=active\nLockedHint=yes\nIdleHint=no\n\n";
+    let parsed_locked = parse_sessions_output(locked_only);
+    assert_eq!(parsed_locked.len(), 2);
+    assert_eq!(
+        summarize_sessions_activity(&parsed_locked, now_usec),
+        Some(UserActivity {
+            locked: true,
+            idle_for: None,
+        })
+    );
+
+    // Empty or whitespace-only output yields no sessions -> None.
+    assert!(parse_sessions_output("  \n\n  ").is_empty());
+    assert_eq!(summarize_sessions_activity(&[], now_usec), None);
+}
+
+struct RecordingLogindRunner {
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
+    listing: Result<String, String>,
+    show_output: Result<String, String>,
+}
+
+impl LogindRunner for RecordingLogindRunner {
+    fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(args.iter().map(|s| (*s).to_string()).collect());
+        if args.first() == Some(&"list-sessions") {
+            self.listing.clone()
+        } else {
+            self.show_output.clone()
+        }
+    }
+}
+
+#[test]
+fn query_logind_activity_batches_show_session_and_handles_vanished_sessions() {
+    let now_usec = 700_000_000;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = RecordingLogindRunner {
+        calls: Arc::clone(&calls),
+        listing: Ok(
+            "  1 1000 alice seat0 tty2\n  2 1000 alice - pts/0\n  3 1001 bob seat1 tty3\n  c1 1000 alice - pts/1\n"
+                .into(),
+        ),
+        // Simulate session "2" vanishing while sessions 1, 3, c1 are returned.
+        show_output: Ok(
+            "\
+Type=x11
+State=active
+LockedHint=yes
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=wayland
+State=active
+LockedHint=no
+IdleHint=yes
+IdleSinceHintMonotonic=620000000
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+"
+            .into(),
+        ),
+    };
+
+    let activity = query_logind_activity_at(&runner, now_usec);
+    assert_eq!(
+        activity,
+        Some(UserActivity {
+            locked: false,
+            idle_for: Some(Duration::from_secs(80)),
+        })
+    );
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "4 sessions must spawn at most 2 loginctl calls, got {}",
+        recorded.len()
+    );
+    assert_eq!(
+        recorded[0],
+        vec!["list-sessions", "--no-legend", "--no-pager"]
+    );
+    assert_eq!(
+        recorded[1],
+        vec![
+            "show-session",
+            "1",
+            "2",
+            "3",
+            "c1",
+            "-p",
+            "Type",
+            "-p",
+            "State",
+            "-p",
+            "LockedHint",
+            "-p",
+            "IdleHint",
+            "-p",
+            "IdleSinceHintMonotonic",
+            "--no-pager",
+        ]
+    );
+
+    // Empty session listing should not even spawn show-session (1 call total).
+    let empty_calls = Arc::new(Mutex::new(Vec::new()));
+    let empty_runner = RecordingLogindRunner {
+        calls: Arc::clone(&empty_calls),
+        listing: Ok("   \n".into()),
+        show_output: Err("should not be called".into()),
+    };
+    assert_eq!(query_logind_activity_at(&empty_runner, now_usec), None);
+    assert_eq!(empty_calls.lock().unwrap().len(), 1);
+
+    // Complete show-session failure returns None gracefully without panicking.
+    let err_calls = Arc::new(Mutex::new(Vec::new()));
+    let err_runner = RecordingLogindRunner {
+        calls: Arc::clone(&err_calls),
+        listing: Ok("1 1000 alice seat0 tty2\n".into()),
+        show_output: Err("loginctl failed (exit status: 1)".into()),
+    };
+    assert_eq!(query_logind_activity_at(&err_runner, now_usec), None);
+    assert_eq!(err_calls.lock().unwrap().len(), 2);
+}
+
+struct BlockingLogindRunner {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    active_polls: Arc<std::sync::atomic::AtomicUsize>,
+    max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
+    total_spawns: Arc<std::sync::atomic::AtomicUsize>,
+    total_polls: Arc<std::sync::atomic::AtomicUsize>,
+    listing: String,
+    show_output: String,
+}
+
+impl BlockingLogindRunner {
+    fn new(listing: impl Into<String>, show_output: impl Into<String>) -> Self {
+        Self {
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+            entered: Arc::new((Mutex::new(false), Condvar::new())),
+            active_polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            total_spawns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            total_polls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            listing: listing.into(),
+            show_output: show_output.into(),
+        }
+    }
+}
+
+impl LogindRunner for BlockingLogindRunner {
+    fn run_loginctl(&self, args: &[&str]) -> Result<String, String> {
+        use std::sync::atomic::Ordering;
+        self.total_spawns.fetch_add(1, Ordering::SeqCst);
+        if args.first() == Some(&"list-sessions") {
+            let cur = self.active_polls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            self.total_polls.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut e = self.entered.0.lock().unwrap();
+                *e = true;
+                self.entered.1.notify_all();
+            }
+            let mut open = self.gate.0.lock().unwrap();
+            while !*open {
+                open = self.gate.1.wait(open).unwrap();
+            }
+            self.active_polls.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.listing.clone())
+        } else {
+            Ok(self.show_output.clone())
+        }
+    }
+}
+
+#[test]
+fn user_activity_is_non_blocking_coalesces_polls_and_stops_cleanly() {
+    use std::sync::atomic::Ordering;
+
+    let listing = "\
+1 1000 alice seat0 tty2
+2 1000 alice - pts/0
+3 1000 alice - pts/1
+";
+    let show_output = "\
+Type=wayland
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+";
+    let runner = BlockingLogindRunner::new(listing, show_output);
+    let gate = Arc::clone(&runner.gate);
+    let entered = Arc::clone(&runner.entered);
+    let max_concurrent = Arc::clone(&runner.max_concurrent);
+    let total_polls = Arc::clone(&runner.total_polls);
+    let total_spawns = Arc::clone(&runner.total_spawns);
+
+    let sys = LinuxSystem::with_activity_runner(
+        "/tmp/hosts".into(),
+        LOGIND_POLL_INTERVAL,
+        Box::new(runner),
+    );
+    let live = Arc::clone(&sys.activity_worker.as_ref().unwrap().live_workers);
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+
+    // Initial call triggers background poll and returns None immediately.
+    let start = Instant::now();
+    assert_eq!(sys.user_activity(), None);
+    assert!(
+        start.elapsed() < Duration::from_millis(50),
+        "initial user_activity() must return immediately"
+    );
+
+    // Wait until the worker is blocked inside list-sessions.
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+
+    // Concurrent calls while blocked must return immediately and coalesce.
+    for _ in 0..8 {
+        let t = Instant::now();
+        assert_eq!(sys.user_activity(), None);
+        assert!(
+            t.elapsed() < Duration::from_millis(50),
+            "overlapping user_activity() must not block on stalled loginctl"
+        );
+    }
+
+    // Unblock worker and wait for the poll to finish.
+    {
+        let mut open = gate.0.lock().unwrap();
+        *open = true;
+        gate.1.notify_all();
+    }
+    sys.activity_worker.as_ref().unwrap().wait_idle();
+
+    assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        total_polls.load(Ordering::SeqCst),
+        1,
+        "overlapping triggers while busy must coalesce into one poll"
+    );
+    assert_eq!(
+        total_spawns.load(Ordering::SeqCst),
+        2,
+        "one poll across 3 sessions must spawn at most 2 loginctl processes"
+    );
+
+    // Cached snapshot is now returned immediately without triggering another poll.
+    let cached_start = Instant::now();
+    assert_eq!(
+        sys.user_activity(),
+        Some(UserActivity {
+            locked: false,
+            idle_for: Some(Duration::ZERO),
+        })
+    );
+    assert!(
+        cached_start.elapsed() < Duration::from_millis(1),
+        "cached user_activity() should complete in < 1ms"
+    );
+    assert_eq!(total_polls.load(Ordering::SeqCst), 1);
+
+    drop(sys);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn activity_worker_respects_poll_interval_and_bounds_spawns_across_ticks() {
+    use std::sync::atomic::Ordering;
+
+    // 5 simulated sessions (1 graphical + 4 SSH/TTY).
+    let listing = "\
+1 1000 alice seat0 tty2
+2 1000 alice - pts/0
+3 1000 alice - pts/1
+4 1000 alice - pts/2
+5 1000 alice - pts/3
+";
+    let show_output = "\
+Type=wayland
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+
+Type=tty
+State=active
+LockedHint=no
+IdleHint=no
+IdleSinceHintMonotonic=0
+";
+    let runner = BlockingLogindRunner::new(listing, show_output);
+    // Keep gate open so polls complete immediately in the background.
+    *runner.gate.0.lock().unwrap() = true;
+    let total_polls = Arc::clone(&runner.total_polls);
+    let total_spawns = Arc::clone(&runner.total_spawns);
+
+    // Use a scaled 50ms poll interval with 10ms ticks (equivalent to 5s interval at 1 Hz over 10s).
+    let sys = LinuxSystem::with_activity_runner(
+        "/tmp/hosts".into(),
+        Duration::from_millis(50),
+        Box::new(runner),
+    );
+
+    let mut max_call = Duration::ZERO;
+    for tick in 0..10 {
+        let t = Instant::now();
+        let _ = sys.user_activity();
+        let elapsed = t.elapsed();
+        max_call = max_call.max(elapsed);
+        if tick == 0 {
+            sys.activity_worker.as_ref().unwrap().wait_idle();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    sys.activity_worker.as_ref().unwrap().wait_idle();
+
+    assert!(
+        max_call < Duration::from_millis(1),
+        "steady-state user_activity() call took {max_call:?}, expected < 1ms"
+    );
+    let polls = total_polls.load(Ordering::SeqCst);
+    let spawns = total_spawns.load(Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&polls),
+        "expected ~2 polls across 10 scaled ticks, got {polls}"
+    );
+    assert_eq!(
+        spawns,
+        polls * 2,
+        "each poll across 5 sessions must spawn exactly 2 loginctl processes (got {spawns} for {polls} polls)"
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use deepwork_core::diagnostics::browser_state_label;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
-    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus, NetStatus, Status,
 };
 
 use crate::util::plural;
@@ -106,22 +106,22 @@ pub(super) fn firewall_status_display(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserRowDisplay {
-    pub(super) name: String,
-    pub(super) icon: &'static str,
-    pub(super) subtitle: String,
+pub(crate) struct BrowserRowDisplay {
+    pub(crate) name: String,
+    pub(crate) icon: &'static str,
+    pub(crate) subtitle: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserProtectionDisplay {
-    pub(super) icon: &'static str,
-    pub(super) summary: String,
-    pub(super) rows: Vec<BrowserRowDisplay>,
-    pub(super) warnings: Vec<(String, String)>,
-    pub(super) state_key: String,
-    pub(super) spoken: String,
-    pub(super) priority: gtk::AccessibleAnnouncementPriority,
-    pub(super) alert: bool,
+pub(crate) struct BrowserProtectionDisplay {
+    pub(crate) icon: &'static str,
+    pub(crate) summary: String,
+    pub(crate) rows: Vec<BrowserRowDisplay>,
+    pub(crate) warnings: Vec<(String, String)>,
+    pub(crate) state_key: String,
+    pub(crate) spoken: String,
+    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) alert: bool,
 }
 
 struct BrowserStatusSummary {
@@ -392,7 +392,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
     }
 }
 
-pub(super) fn browser_protection_display(
+pub(crate) fn browser_protection_display(
     bp: &BrowserPolicyStatus,
     caps: &Capabilities,
 ) -> BrowserProtectionDisplay {
@@ -508,5 +508,43 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
         idle_sensitive: caps.idle_detection,
         foreground_subtitle,
         foreground_sensitive: caps.foreground_metering,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExtensionStatusDisplay {
+    pub(super) icon: &'static str,
+    pub(super) subtitle: String,
+}
+
+pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatusDisplay {
+    if ext.connected {
+        let browsers = if ext.browsers.is_empty() {
+            "browser".to_string()
+        } else {
+            ext.browsers.join(", ")
+        };
+        let version_suffix = ext
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" (v{v})"))
+            .unwrap_or_default();
+        ExtensionStatusDisplay {
+            icon: "security-high-symbolic",
+            subtitle: format!(
+                "Connected ({browsers}){version_suffix} · Showing in-tab block pages and \
+                 redirects for HTTPS and HTTP sites"
+            ),
+        }
+    } else {
+        ExtensionStatusDisplay {
+            icon: "security-low-symbolic",
+            subtitle: "Not connected · Install the DeepWork Manifest V3 browser extension for \
+                       Chrome, Edge, Brave, or Firefox to show in-tab block pages and redirects \
+                       on HTTPS sites"
+                .to_string(),
+        }
     }
 }

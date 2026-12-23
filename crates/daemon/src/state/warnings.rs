@@ -1,4 +1,6 @@
-use deepwork_core::model::{Block, CompiledSchedule, MAX_WARNING_MINUTES, TimeZone};
+use deepwork_core::model::{
+    Block, CompiledSchedule, MAX_WARNING_MINUTES, TimeZone, minute_of_week_in,
+};
 
 use super::{Daemon, minutes_text};
 
@@ -146,7 +148,11 @@ fn next_enforcement_start(
     }
     if let Some((_, window_end)) = window {
         let paused = b.paused(now);
-        let pomo = b.pomodoro_for_window(now, window);
+        let non_manual_now = match compiled {
+            Some(c) => b.non_manual_window_active_at(now, c, mow, zone),
+            None => b.non_manual_window_active_in(now, zone),
+        };
+        let pomo = b.pomodoro_for_window_scoped(now, window, non_manual_now);
         let on_break = paused || pomo.is_some_and(|p| p.0);
         if !on_break {
             return None;
@@ -159,11 +165,20 @@ fn next_enforcement_start(
             (None, Some(b)) => b,
             (None, None) => return None,
         };
-        if resume_at < window_end
-            && let Some((true, secs)) = b.pomodoro_for_window(resume_at, window)
-            && secs > 0.0
-        {
-            resume_at += secs;
+        if resume_at < window_end {
+            let non_manual_resume = match compiled {
+                Some(c) => {
+                    let resume_mow = minute_of_week_in(resume_at, zone);
+                    b.non_manual_window_active_at(resume_at, c, resume_mow, zone)
+                }
+                None => b.non_manual_window_active_in(resume_at, zone),
+            };
+            if let Some((true, secs)) =
+                b.pomodoro_for_window_scoped(resume_at, window, non_manual_resume)
+                && secs > 0.0
+            {
+                resume_at += secs;
+            }
         }
         if resume_at < window_end {
             return Some((WarningKind::BreakEnd, resume_at));

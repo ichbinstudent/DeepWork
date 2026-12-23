@@ -118,7 +118,7 @@ impl System for WindowsSystem {
     }
 
     fn boot_id(&self) -> Option<String> {
-        session::boot_id()
+        session::boot_id().or_else(|| (!self.run).then(|| "win-sandbox-boot".to_string()))
     }
 }
 

@@ -205,6 +205,7 @@ impl Daemon {
         }
 
         let foreground_app_metering = self.p.settings.foreground_app_metering;
+        let (defer_chromium_url_filter, defer_firefox_url_filter) = self.extension_defer_flags(now);
         let needs_rebuild = self.plan_dirty
             || snap.enforcing_now != self.was_enforcing
             || snap.locked_now != self.was_locked
@@ -213,6 +214,8 @@ impl Daemon {
                 p.hardcore_until != hardcore_until
                     || p.block_tunnels != snap.block_tunnels
                     || p.foreground_app_metering != foreground_app_metering
+                    || p.defer_chromium_url_filter != defer_chromium_url_filter
+                    || p.defer_firefox_url_filter != defer_firefox_url_filter
             });
 
         self.was_enforcing = snap.enforcing_now;
@@ -230,6 +233,8 @@ impl Daemon {
             hardcore_until,
             frozen,
             foreground_app_metering,
+            defer_chromium_url_filter,
+            defer_firefox_url_filter,
             ..Plan::default()
         };
         let rules = self.populate_enforcing_targets(&mut plan, now, windows);
@@ -276,7 +281,9 @@ impl Daemon {
                 snap.locked_now.insert(b.id.clone());
             }
             let in_window = window.is_some();
-            let on_break = in_window && b.on_break_for_window(now, window);
+            let non_manual_active = self.block_non_manual_window_active_at(b, now, mow, zone);
+            let on_break =
+                in_window && b.on_break_for_window_scoped(now, window, non_manual_active);
             let was_active = self.was_active.contains(&b.id);
             let was_on_break = self.was_on_break.contains(&b.id);
             if in_window {
@@ -287,7 +294,7 @@ impl Daemon {
                         snap.transitions.push(Transition::BreakStarted {
                             id: b.id.clone(),
                             name: b.config.name.clone(),
-                            resume: break_resume_time(b, now, window),
+                            resume: break_resume_time(b, now, window, non_manual_active),
                         });
                     }
                 } else {
@@ -515,6 +522,7 @@ impl Daemon {
                         .iter()
                         .map(|site| website_rule_host(site).to_string())
                         .collect(),
+                    rules: allowed.iter().cloned().collect(),
                     meta: meta.clone(),
                 });
                 raw_allow_sets.push(allowed.iter().cloned().collect());
@@ -540,6 +548,14 @@ impl Daemon {
                             Some(existing) => existing.merge(&meta),
                             None => {
                                 plan.domain_meta.insert(site.to_string(), meta.clone());
+                            }
+                        }
+                    } else {
+                        match plan.browser_rule_meta.get_mut(site) {
+                            Some(existing) => existing.merge(&meta),
+                            None => {
+                                plan.browser_rule_meta
+                                    .insert(site.to_string(), meta.clone());
                             }
                         }
                     }
@@ -810,7 +826,14 @@ pub(super) fn demote_excepted_domains_to_browser(
         let mut suffix = host;
         loop {
             if let Some(domain) = plan.domains.take(suffix) {
-                plan.domain_meta.remove(&domain);
+                if let Some(meta) = plan.domain_meta.remove(&domain) {
+                    match plan.browser_rule_meta.get_mut(&domain) {
+                        Some(existing) => existing.merge(&meta),
+                        None => {
+                            plan.browser_rule_meta.insert(domain.clone(), meta);
+                        }
+                    }
+                }
                 // Promote domains with active path exceptions into the user-defined
                 // browser tier so they aren't evicted behind bulk filter lists.
                 user_defined_rules.insert(domain);

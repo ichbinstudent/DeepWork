@@ -7,6 +7,7 @@ mod breaks;
 mod clock;
 mod config_io;
 mod custom_lists;
+mod extension;
 mod hardcore;
 mod locks;
 mod plan;
@@ -19,12 +20,12 @@ mod tick;
 mod warnings;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use deepwork_core::model::{
     Block, CompiledSchedule, CustomList, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES,
-    Settings, TimeZone, UnlockScope, current_zone, fixed_zone, minute_of_week_in, today_key,
-    utc_offset,
+    PomodoroOverride, Settings, TimeZone, UnlockScope, current_zone, fixed_zone, minute_of_week_in,
+    today_key, utc_offset,
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
@@ -136,6 +137,8 @@ pub struct Persisted {
 pub struct PlanAllowlist {
     pub block_id: String,
     pub domains: BTreeSet<String>,
+    /// Exact allowed website rules (including paths/wildcards) for the browser extension.
+    pub rules: BTreeSet<String>,
     pub meta: BlockMeta,
 }
 
@@ -156,6 +159,9 @@ pub struct Plan {
     /// with user-defined rules prioritized ahead of bulk filter lists and
     /// respecting lock order within the 1000-entry browser cap.
     pub browser_priority: Vec<String>,
+    /// Active block metadata for non-bare (URL path/wildcard) rules in
+    /// [`Self::browser_priority`] for the companion browser extension.
+    pub browser_rule_meta: BTreeMap<String, BlockMeta>,
     /// Active URL path/wildcard exceptions in [`WebsiteMode::Block`] enforced
     /// via Chromium `URLAllowlist` and Firefox `WebsiteFilter.Exceptions`.
     /// Never includes exceptions that conflict with another active block's
@@ -188,6 +194,14 @@ pub struct Plan {
     pub block_tunnels: bool,
     /// Keep administrator rights away until this time (0 = not now).
     pub hardcore_until: f64,
+    /// Companion Chromium extension is actively heartbeating: keep DoH off in
+    /// Chromium enterprise policies but defer `URLBlocklist` so the extension
+    /// can render in-tab block pages and redirects.
+    pub defer_chromium_url_filter: bool,
+    /// Companion Firefox extension is actively heartbeating: keep DoH off in
+    /// Firefox `policies.json` but defer `WebsiteFilter` so the extension can
+    /// render in-tab block pages and redirects.
+    pub defer_firefox_url_filter: bool,
 }
 
 impl Plan {
@@ -277,6 +291,8 @@ pub struct Daemon {
     compiled_freeze_schedule: CompiledSchedule,
     /// Reusable scratch buffer holding each block's active window during a tick.
     tick_windows: Vec<Option<(f64, f64)>>,
+    /// Live heartbeat and recent block-render tracker for the companion browser extension.
+    extension: Mutex<extension::ExtensionTracker>,
 }
 
 #[derive(Debug)]
@@ -437,11 +453,13 @@ impl Daemon {
             compiled_schedules,
             compiled_freeze_schedule,
             tick_windows,
+            extension: Mutex::new(extension::ExtensionTracker::default()),
         };
         if daemon.sessions.iter().any(|s| s.end_ts.is_none()) {
             let recovery_ts = last_wall.unwrap_or(now);
             daemon.finalize_open_sessions(recovery_ts);
         }
+        daemon.backfill_freeze_block_stats(now);
         daemon
     }
 
@@ -482,6 +500,32 @@ impl Daemon {
         } else {
             b.in_undo_grace_in(now, zone)
         }
+    }
+
+    pub(super) fn block_non_manual_window_active_at(
+        &self,
+        b: &Block,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        match self.compiled_schedules.get(&b.id) {
+            Some(compiled) => b.non_manual_window_active_at(now, compiled, mow, zone),
+            None => b.non_manual_window_active_in(now, zone),
+        }
+    }
+
+    pub(super) fn block_effective_pomodoro_at(
+        &self,
+        b: &Block,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> PomodoroOverride {
+        b.effective_pomodoro_for_window(
+            now,
+            self.block_non_manual_window_active_at(b, now, mow, zone),
+        )
     }
 
     pub(super) fn next_sched_start_for(

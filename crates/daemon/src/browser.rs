@@ -32,6 +32,20 @@ pub struct ChromiumFlavor {
     pub markers: &'static [&'static str],
 }
 
+/// Per-browser-family policy options used to coordinate with the companion
+/// browser extension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyOptions {
+    /// Keep DNS-over-HTTPS disabled in Chromium policies, but omit
+    /// `URLBlocklist`/`URLAllowlist` so the connected companion extension can
+    /// intercept navigations and render in-tab block pages or redirects.
+    pub defer_chromium_url_filter: bool,
+    /// Keep DNS-over-HTTPS disabled in Firefox `policies.json`, but omit
+    /// `WebsiteFilter` so the connected companion extension can intercept
+    /// navigations and render in-tab block pages or redirects.
+    pub defer_firefox_url_filter: bool,
+}
+
 /// Chromium policies kept somewhere other than JSON files (the Windows
 /// registry), with the same contents as [`chromium_policy`].
 pub trait PolicyStore: Send {
@@ -44,6 +58,19 @@ pub trait PolicyStore: Send {
         allowed: Option<&[String]>,
         exceptions: &[String],
     ) -> std::io::Result<()>;
+
+    /// Like [`Self::apply`], with optional URL-filter deferral when the
+    /// companion browser extension is actively connected.
+    fn apply_with_options(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        defer_url_filter: bool,
+    ) -> std::io::Result<()> {
+        let _ = defer_url_filter;
+        self.apply(domains, allowed, exceptions)
+    }
 
     /// Human-readable names of browsers managed by this policy store.
     fn browser_names(&self) -> Vec<String> {
@@ -102,11 +129,31 @@ pub fn firefox_patterns(rule: &str) -> (String, String) {
 /// when website allowlist mode is active, and block-mode URL path `exceptions`.
 /// Chromium ignores entries beyond [`CHROMIUM_MAX_ENTRIES`], so rules added
 /// later can't push out those that were locked already.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn chromium_policy(
     domains: &[String],
     allowed: Option<&[String]>,
     exceptions: &[String],
 ) -> Value {
+    chromium_policy_with_options(domains, allowed, exceptions, false)
+}
+
+/// Like [`chromium_policy`], but when `defer_url_filter` is true (because the
+/// companion Chromium extension is actively connected), keeps DNS-over-HTTPS
+/// disabled while omitting `URLBlocklist` and `URLAllowlist` so the extension
+/// can intercept navigations and render in-tab block pages or redirects.
+pub fn chromium_policy_with_options(
+    domains: &[String],
+    allowed: Option<&[String]>,
+    exceptions: &[String],
+    defer_url_filter: bool,
+) -> Value {
+    if defer_url_filter {
+        return json!({
+            "DnsOverHttpsMode": "off",
+            "BuiltInDnsClientEnabled": false,
+        });
+    }
     match allowed {
         None => {
             let first: BTreeSet<&String> = domains.iter().take(CHROMIUM_MAX_ENTRIES).collect();
@@ -167,7 +214,31 @@ pub fn firefox_policy(
     allowed: Option<&[String]>,
     exceptions: &[String],
 ) -> Value {
-    build_firefox_policy(current, original, domains, allowed, exceptions).value
+    build_firefox_policy(current, original, domains, allowed, exceptions, false).value
+}
+
+/// Like [`firefox_policy`], but when `defer_url_filter` is true (because the
+/// companion Firefox extension is actively connected), keeps `DNSOverHTTPS`
+/// disabled while restoring `WebsiteFilter` to its original state so the
+/// extension can render in-tab block pages or redirects.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn firefox_policy_with_options(
+    current: &Value,
+    original: &Value,
+    domains: &[String],
+    allowed: Option<&[String]>,
+    exceptions: &[String],
+    defer_url_filter: bool,
+) -> Value {
+    build_firefox_policy(
+        current,
+        original,
+        domains,
+        allowed,
+        exceptions,
+        defer_url_filter,
+    )
+    .value
 }
 
 fn build_firefox_policy(
@@ -176,6 +247,7 @@ fn build_firefox_policy(
     domains: &[String],
     allowed: Option<&[String]>,
     exceptions: &[String],
+    defer_url_filter: bool,
 ) -> FirefoxPolicyOutput {
     let mut root = current.as_object().cloned().unwrap_or_default();
     let mut policies = root
@@ -191,6 +263,15 @@ fn build_firefox_policy(
                 None => policies.remove(name),
             };
         }
+    } else if defer_url_filter {
+        policies.insert(
+            "DNSOverHTTPS".into(),
+            json!({ "Enabled": false, "Locked": true }),
+        );
+        match original.pointer("/policies/WebsiteFilter") {
+            Some(v) => policies.insert("WebsiteFilter".into(), v.clone()),
+            None => policies.remove("WebsiteFilter"),
+        };
     } else {
         policies.insert(
             "DNSOverHTTPS".into(),
@@ -463,6 +544,7 @@ struct ChromiumCache {
     top_domains: Vec<String>,
     top_allowed: Option<Vec<String>>,
     top_exceptions: Vec<String>,
+    defer_url_filter: bool,
     serialized: Vec<u8>,
     flavor_stamps: HashMap<PathBuf, FileStamp>,
 }
@@ -479,6 +561,7 @@ struct FirefoxCache {
     last_domains: Option<Vec<String>>,
     last_allowed: Option<Option<Vec<String>>>,
     last_exceptions: Option<Vec<String>>,
+    last_defer_url_filter: Option<bool>,
     last_policy_path: Option<PathBuf>,
     last_policy_stamp: Option<FileStamp>,
     restart_required: bool,
@@ -727,21 +810,52 @@ impl Policies {
     /// Apply website policies (`domains` blocked, optional `allowed` for
     /// allowlist mode, and block-mode URL path `exceptions`). Empty `domains`
     /// and `None` `allowed` takes our policies out.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply(
         &self,
         domains: &[String],
         allowed: Option<&[String]>,
         exceptions: &[String],
     ) -> std::io::Result<()> {
+        self.apply_with_options(domains, allowed, exceptions, PolicyOptions::default())
+    }
+
+    /// Like [`Self::apply`], coordinating URL filter deferral with the
+    /// companion browser extension via `options`.
+    pub fn apply_with_options(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        options: PolicyOptions,
+    ) -> std::io::Result<()> {
         let inactive = domains.is_empty() && allowed.is_none();
         let chromium_slices = PolicySlices::for_chromium(domains, allowed, exceptions);
         let firefox_slices = PolicySlices::for_firefox(domains, allowed, exceptions);
 
-        let chromium_files =
-            self.reconcile_chromium_files(inactive, domains, allowed, exceptions, &chromium_slices);
-        let chromium_store = self.reconcile_chromium_store(inactive, domains, allowed, exceptions);
-        let firefox =
-            self.reconcile_firefox(inactive, domains, allowed, exceptions, &firefox_slices);
+        let chromium_files = self.reconcile_chromium_files(
+            inactive,
+            domains,
+            allowed,
+            exceptions,
+            &chromium_slices,
+            options.defer_chromium_url_filter,
+        );
+        let chromium_store = self.reconcile_chromium_store(
+            inactive,
+            domains,
+            allowed,
+            exceptions,
+            options.defer_chromium_url_filter,
+        );
+        let firefox = self.reconcile_firefox(
+            inactive,
+            domains,
+            allowed,
+            exceptions,
+            &firefox_slices,
+            options.defer_firefox_url_filter,
+        );
         let status = build_status(
             chromium_files,
             chromium_store,
@@ -766,6 +880,7 @@ impl Policies {
         allowed: Option<&[String]>,
         exceptions: &[String],
         slices: &PolicySlices<'_>,
+        defer_url_filter: bool,
     ) -> BackendOutcome {
         let mut outcome = BackendOutcome::default();
         if inactive {
@@ -794,7 +909,14 @@ impl Policies {
             }
             self.lock_cache().chromium = None;
         } else if !self.layout.chromium.is_empty() {
-            self.apply_chromium(domains, allowed, exceptions, slices, &mut outcome);
+            self.apply_chromium(
+                domains,
+                allowed,
+                exceptions,
+                slices,
+                defer_url_filter,
+                &mut outcome,
+            );
         }
         outcome
     }
@@ -805,6 +927,7 @@ impl Policies {
         domains: &[String],
         allowed: Option<&[String]>,
         exceptions: &[String],
+        defer_url_filter: bool,
     ) -> BackendOutcome {
         let mut outcome = BackendOutcome::default();
         let Some(store) = &self.layout.chromium_store else {
@@ -812,7 +935,9 @@ impl Policies {
         };
         outcome.detected = true;
         let names = store.browser_names();
-        let store_err = store.apply(domains, allowed, exceptions).err();
+        let store_err = store
+            .apply_with_options(domains, allowed, exceptions, defer_url_filter)
+            .err();
         if let Some(e) = &store_err {
             outcome.errors.push(format!("chromium policy store: {e}"));
         }
@@ -836,6 +961,7 @@ impl Policies {
         allowed: Option<&[String]>,
         exceptions: &[String],
         slices: &PolicySlices<'_>,
+        defer_url_filter: bool,
     ) -> BackendOutcome {
         let mut outcome = BackendOutcome::default();
         let Some((policy, markers)) = self.layout.firefox else {
@@ -896,7 +1022,14 @@ impl Policies {
             return outcome;
         }
 
-        match self.apply_firefox(policy, domains, allowed, exceptions, slices) {
+        match self.apply_firefox(
+            policy,
+            domains,
+            allowed,
+            exceptions,
+            slices,
+            defer_url_filter,
+        ) {
             Ok((restart_required, exceptions_suppressed)) => {
                 outcome.firefox_restart_required = restart_required;
                 outcome.firefox_exceptions_suppressed = exceptions_suppressed;
@@ -927,6 +1060,7 @@ impl Policies {
         allowed: Option<&[String]>,
         exceptions: &[String],
         slices: &PolicySlices<'_>,
+        defer_url_filter: bool,
         outcome: &mut BackendOutcome,
     ) {
         let mut guard = self.lock_cache();
@@ -936,6 +1070,7 @@ impl Policies {
             allowed,
             exceptions,
             slices,
+            defer_url_filter,
             outcome,
         ) else {
             return;
@@ -946,6 +1081,7 @@ impl Policies {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_chromium_cache<'a>(
         &self,
         slot: &'a mut Option<ChromiumCache>,
@@ -953,17 +1089,22 @@ impl Policies {
         allowed: Option<&[String]>,
         exceptions: &[String],
         slices: &PolicySlices<'_>,
+        defer_url_filter: bool,
         outcome: &mut BackendOutcome,
     ) -> Option<&'a mut ChromiumCache> {
         let same_top = slot.as_ref().is_some_and(|c| {
             c.top_domains.as_slice() == slices.domains
                 && c.top_allowed.as_deref() == slices.allowed
                 && c.top_exceptions.as_slice() == slices.exceptions
+                && c.defer_url_filter == defer_url_filter
         });
 
         if !same_top {
-            let serialized = match serde_json::to_string_pretty(&chromium_policy(
-                domains, allowed, exceptions,
+            let serialized = match serde_json::to_string_pretty(&chromium_policy_with_options(
+                domains,
+                allowed,
+                exceptions,
+                defer_url_filter,
             )) {
                 Ok(s) => s.into_bytes(),
                 Err(e) => {
@@ -987,6 +1128,7 @@ impl Policies {
                 top_domains: slices.domains.to_vec(),
                 top_allowed: slices.allowed.map(<[String]>::to_vec),
                 top_exceptions: slices.exceptions.to_vec(),
+                defer_url_filter,
                 serialized,
                 flavor_stamps: HashMap::new(),
             });
@@ -1064,6 +1206,7 @@ impl Policies {
         allowed: Option<&[String]>,
         exceptions: &[String],
         slices: &PolicySlices<'_>,
+        defer_url_filter: bool,
     ) -> std::io::Result<(bool, usize)> {
         let file = self.path(policy);
         let dir = file.parent().unwrap_or(Path::new("/"));
@@ -1074,6 +1217,7 @@ impl Policies {
         if ff.last_domains.as_deref() == Some(slices.domains)
             && ff.last_allowed.as_ref().map(|o| o.as_deref()) == Some(slices.allowed)
             && ff.last_exceptions.as_deref() == Some(slices.exceptions)
+            && ff.last_defer_url_filter == Some(defer_url_filter)
             && ff.last_policy_path.as_deref() == Some(file.as_path())
             && !is_untrusted_symlink(&file)
             && let Some(policy_stamp) = file_stamp(&file)
@@ -1100,7 +1244,14 @@ impl Policies {
         }
         let (_, original) = ff.load_backup(&backup, true)?;
         let current = current.map_or(Value::Null, |(_, v)| v);
-        let out = build_firefox_policy(&current, &original, domains, allowed, exceptions);
+        let out = build_firefox_policy(
+            &current,
+            &original,
+            domains,
+            allowed,
+            exceptions,
+            defer_url_filter,
+        );
         if out.value != current {
             fs::create_dir_all(dir)?;
             crate::write_atomic(
@@ -1114,6 +1265,7 @@ impl Policies {
         ff.last_domains = Some(slices.domains.to_vec());
         ff.last_allowed = Some(slices.allowed.map(<[String]>::to_vec));
         ff.last_exceptions = Some(slices.exceptions.to_vec());
+        ff.last_defer_url_filter = Some(defer_url_filter);
         ff.last_policy_path = Some(file.clone());
         ff.last_policy_stamp = file_stamp(&file);
         Ok((ff.restart_required, ff.exceptions_suppressed))
@@ -1129,6 +1281,7 @@ impl Policies {
         ff.last_domains = None;
         ff.last_allowed = None;
         ff.last_exceptions = None;
+        ff.last_defer_url_filter = None;
         ff.last_policy_path = None;
         ff.last_policy_stamp = None;
         ff.restart_required = false;

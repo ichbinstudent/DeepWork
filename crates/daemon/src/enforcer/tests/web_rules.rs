@@ -82,6 +82,7 @@ fn enforcer_forwards_allowlist_rules_and_updates_on_metadata_changes() {
         allow_domains: vec![PlanAllowlist {
             block_id: "block-allow-1".into(),
             domains: BTreeSet::from(["docs.rs".into()]),
+            rules: BTreeSet::from(["docs.rs".into()]),
             meta: meta_initial.clone(),
         }],
         https_filter: true,

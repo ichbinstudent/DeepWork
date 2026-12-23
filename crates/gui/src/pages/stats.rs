@@ -19,6 +19,9 @@ use crate::window::Ctx;
 
 mod export;
 mod filters;
+#[cfg(test)]
+pub(crate) mod history;
+#[cfg(not(test))]
 mod history;
 mod sections;
 
@@ -514,7 +517,22 @@ pub(crate) fn should_rebuild_stats(
     )
 }
 
-type HistoryReloadKey = (Option<String>, String, String, u64);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryReloadKey {
+    pub block_id: Option<String>,
+    pub start_date: String,
+    pub end_date: String,
+}
+
+impl HistoryReloadKey {
+    pub(crate) fn needs_reload(last: &mut Option<Self>, next: Self) -> bool {
+        if last.as_ref() == Some(&next) {
+            return false;
+        }
+        *last = Some(next);
+        true
+    }
+}
 
 fn spawn_installed_apps_scan(
     top_weak: gtk::glib::WeakRef<gtk::ListBox>,
@@ -664,14 +682,12 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
                 return;
             }
 
-            let hist_key = (
-                block_id_owned.clone(),
-                resolved.start_date.clone(),
-                resolved.end_date.clone(),
-                stats_version,
-            );
-            if last_history_key.borrow().as_ref() != Some(&hist_key) {
-                *last_history_key.borrow_mut() = Some(hist_key);
+            let hist_key = HistoryReloadKey {
+                block_id: block_id_owned.clone(),
+                start_date: resolved.start_date.clone(),
+                end_date: resolved.end_date.clone(),
+            };
+            if HistoryReloadKey::needs_reload(&mut last_history_key.borrow_mut(), hist_key) {
                 history_section.reload(
                     block_id_owned.clone(),
                     Some(resolved.start_date.clone()),
@@ -733,8 +749,13 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     {
         let ctx = ctx.clone();
         let filter_bar = filter_bar.clone();
-        export.connect_clicked(move |_| {
-            show_export_dialog(&ctx, filter_bar.export_context(deepwork_core::now()));
+        let history_section = history_section.clone();
+        export.connect_clicked(move |btn| {
+            show_export_dialog(
+                &ctx,
+                filter_bar.export_context(deepwork_core::now(), history_section.active_query()),
+                btn.upcast_ref(),
+            );
         });
     }
     wire_refresh_button(&refresh, ctx, last_history_key, last_render_key, update);
@@ -1483,6 +1504,157 @@ mod tests {
                 pattern: "*.json",
                 default_name: "deepwork-sessions-2026-12-16.json".into(),
             }
+        );
+    }
+
+    #[test]
+    fn history_reload_key_ignores_stats_version_and_reloads_on_filter_or_reset() {
+        let mut last_render = None;
+        let mut last_history = None;
+
+        let render_v1 = StatsRenderKey {
+            stats_version: 1,
+            today: "2026-12-16".into(),
+            https_filter_supported: true,
+            filtering_active: false,
+            can_open_settings: true,
+            installed_len: 0,
+            streak_goal: DEFAULT_STREAK_GOAL_MINUTES,
+            block_id: None,
+            start_date: "2026-12-03".into(),
+            end_date: "2026-12-16".into(),
+        };
+        let hist_initial = HistoryReloadKey {
+            block_id: None,
+            start_date: "2026-12-03".into(),
+            end_date: "2026-12-16".into(),
+        };
+
+        assert!(StatsRenderKey::needs_rebuild(
+            &mut last_render,
+            render_v1.clone()
+        ));
+        assert!(HistoryReloadKey::needs_reload(
+            &mut last_history,
+            hist_initial.clone()
+        ));
+
+        // 30-second background poll bumps stats_version: summary/charts rebuild,
+        // but Session History does NOT reload.
+        let mut render_v2 = render_v1;
+        render_v2.stats_version = 2;
+        assert!(StatsRenderKey::needs_rebuild(&mut last_render, render_v2));
+        assert!(!HistoryReloadKey::needs_reload(
+            &mut last_history,
+            hist_initial.clone()
+        ));
+
+        // Explicit manual Refresh clears last_history -> triggers reload.
+        last_history = None;
+        assert!(HistoryReloadKey::needs_reload(
+            &mut last_history,
+            hist_initial
+        ));
+
+        // Changing block filter or date range triggers reload.
+        let hist_freeze = HistoryReloadKey {
+            block_id: Some(FREEZE_SESSION_BLOCK_ID.into()),
+            start_date: "2026-12-03".into(),
+            end_date: "2026-12-16".into(),
+        };
+        assert!(HistoryReloadKey::needs_reload(
+            &mut last_history,
+            hist_freeze
+        ));
+    }
+
+    #[test]
+    fn session_export_params_forwards_search_query_for_current_filter_only() {
+        use export::{
+            ExportFilterContext, ExportScope, SessionExportParams, session_export_params,
+        };
+
+        let ctx = ExportFilterContext {
+            block_id: Some("work".into()),
+            start_date: "2026-12-01".into(),
+            end_date: "2026-12-16".into(),
+            dates: vec!["2026-12-16".into()],
+            query: Some("  rfc draft  ".into()),
+        };
+
+        assert_eq!(
+            session_export_params(ExportScope::CurrentFilter, &ctx),
+            SessionExportParams {
+                block_id: Some("work".into()),
+                start_date: Some("2026-12-01".into()),
+                end_date: Some("2026-12-16".into()),
+                query: Some("rfc draft".into()),
+            }
+        );
+        assert_eq!(
+            session_export_params(ExportScope::AllHistory, &ctx),
+            SessionExportParams {
+                block_id: None,
+                start_date: None,
+                end_date: None,
+                query: None,
+            }
+        );
+
+        let blank_query = ExportFilterContext {
+            query: Some("   ".into()),
+            ..ctx
+        };
+        assert_eq!(
+            session_export_params(ExportScope::CurrentFilter, &blank_query).query,
+            None
+        );
+    }
+
+    #[test]
+    fn custom_date_error_targets_matching_entry() {
+        assert!(!filters::is_end_date_error(
+            "Start date must use YYYY-MM-DD format"
+        ));
+        assert!(filters::is_end_date_error(
+            "End date must use YYYY-MM-DD format"
+        ));
+        assert!(!filters::is_end_date_error(
+            "Start date must be on or before end date"
+        ));
+        assert!(!filters::is_end_date_error(
+            "Date range cannot exceed 400 days"
+        ));
+        assert!(!filters::is_end_date_error("Invalid date range"));
+    }
+
+    #[test]
+    fn history_status_announcement_covers_empty_singular_and_plural() {
+        assert_eq!(
+            history::format_history_status_announcement(0, 0),
+            "No sessions match the current filter."
+        );
+        assert_eq!(
+            history::format_history_status_announcement(1, 1),
+            "Showing 1 of 1 session"
+        );
+        assert_eq!(
+            history::format_history_status_announcement(25, 42),
+            "Showing 25 of 42 sessions"
+        );
+    }
+
+    #[test]
+    fn note_button_labels_track_empty_and_non_empty_notes() {
+        assert_eq!(history::note_action_label(""), "Add note");
+        assert_eq!(history::note_action_label("Finished draft"), "Edit note");
+        assert_eq!(
+            history::format_note_button_a11y_label("", "Deep Work"),
+            "Add note for Deep Work"
+        );
+        assert_eq!(
+            history::format_note_button_a11y_label("Finished draft", "Deep Work"),
+            "Edit note for Deep Work"
         );
     }
 }

@@ -5,7 +5,8 @@ use deepwork_core::model::{
 #[cfg(test)]
 use deepwork_core::protocol::{BlockStatus, Status};
 use deepwork_core::protocol::{
-    BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus, StateRecoveryStatus,
+    BrowserPolicyStatus, Capabilities, ExtensionStatus, HardcoreStatus, NetStatus,
+    StateRecoveryStatus,
 };
 use serde::Serialize;
 
@@ -35,7 +36,8 @@ impl Daemon {
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
-        let pomodoro_detail = b.pomodoro_detail_for_window(now, window);
+        let non_manual_active = self.block_non_manual_window_active_at(b, now, mow, zone);
+        let pomodoro_detail = b.pomodoro_detail_for_window_scoped(now, window, non_manual_active);
         let pomodoro = pomodoro_detail.map(|d| (d.phase.is_break(), d.seconds_until_switch));
         let on_break = paused || pomodoro.is_some_and(|p| p.0);
         let enforcing = in_window && !on_break;
@@ -97,6 +99,7 @@ impl Daemon {
                 0.0
             },
             cooldown_claim_until: b.cooldown_claim_until(now).unwrap_or(0.0),
+            cooldown_can_extend: b.cooldown_can_extend(now),
             undo_grace_until: if in_undo_grace {
                 b.rt.undo_grace_until
             } else {
@@ -153,6 +156,7 @@ impl Daemon {
             settings: &self.p.settings,
             net: &self.net,
             browser_policies: &self.browser_policies,
+            extension: self.extension_status(now),
             hardcore: &self.hardcore,
             capabilities: &self.caps,
             config_version: self.config_version,
@@ -227,6 +231,8 @@ pub(super) struct BlockStatusWire<'a> {
     effective_app_count: usize,
     cooldown_unlock_at: f64,
     cooldown_claim_until: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cooldown_can_extend: bool,
     undo_grace_until: f64,
     exit_cooldown_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,6 +254,8 @@ pub(super) struct StatusWire<'a> {
     settings: &'a Settings,
     net: &'a NetStatus,
     browser_policies: &'a BrowserPolicyStatus,
+    #[serde(skip_serializing_if = "ExtensionStatus::is_default")]
+    extension: ExtensionStatus,
     hardcore: &'a HardcoreStatus,
     capabilities: &'a Capabilities,
     config_version: u64,
@@ -292,6 +300,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             effective_app_count,
             cooldown_unlock_at,
             cooldown_claim_until,
+            cooldown_can_extend,
             undo_grace_until,
             exit_cooldown_until,
             exit_cooldown_action,
@@ -328,6 +337,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             effective_app_count,
             cooldown_unlock_at,
             cooldown_claim_until,
+            cooldown_can_extend,
             undo_grace_until,
             exit_cooldown_until,
             exit_cooldown_action,
@@ -349,6 +359,7 @@ impl From<StatusWire<'_>> for Status {
             settings,
             net,
             browser_policies,
+            extension,
             hardcore,
             capabilities,
             config_version,
@@ -366,6 +377,7 @@ impl From<StatusWire<'_>> for Status {
             settings: settings.clone(),
             net: net.clone(),
             browser_policies: browser_policies.clone(),
+            extension,
             hardcore: hardcore.clone(),
             capabilities: capabilities.clone(),
             config_version,

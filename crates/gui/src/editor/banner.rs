@@ -16,7 +16,7 @@ pub(super) fn build_locked_banner(
     existing: Option<&BlockStatus>,
     cfg: &BlockConfig,
     locked: bool,
-) -> adw::Banner {
+) -> gtk::Revealer {
     let locked_hint = match (cfg.website_mode, cfg.app_mode) {
         (WebsiteMode::Block, AppMode::Block) => {
             "You can add lists, websites, apps and times, but not remove anything."
@@ -31,7 +31,7 @@ pub(super) fn build_locked_banner(
             "You can add lists and times, or remove allowed websites or apps, but not weaken the block."
         }
     };
-    let banner = adw::Banner::new(&match existing {
+    let message = match existing {
         Some(b) if b.settings_locked && !b.active && b.protected => format!(
             "Protected until {}. {locked_hint}",
             format_time(b.config.protect_until)
@@ -46,12 +46,31 @@ pub(super) fn build_locked_banner(
             }
         }
         _ => format!("This block is locked. {locked_hint}"),
-    });
-    banner.set_revealed(locked);
+    };
+
+    let bar = adw::WrapBox::builder()
+        .child_spacing(12)
+        .line_spacing(8)
+        .hexpand(true)
+        .css_classes(["locked-banner-bar"])
+        .build();
+    let label = gtk::Label::builder()
+        .label(&message)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    bar.append(&label);
+
     if let Some(b) = existing.filter(|b| b.settings_locked && is_unlockable_lock(b.config.lock)) {
-        banner.set_button_label(Some("Unlock…"));
+        let btn = gtk::Button::builder()
+            .label("Unlock…")
+            .valign(gtk::Align::Center)
+            .build();
         let (ctx, b, ed_unlock) = (ed.ctx.clone(), b.clone(), ed.clone());
-        banner.connect_button_clicked(move |_| {
+        btn.connect_clicked(move |_| {
             let ctx2 = ctx.clone();
             let id = b.id.clone();
             let ed2 = ed_unlock.clone();
@@ -81,6 +100,13 @@ pub(super) fn build_locked_banner(
             });
             dialogs::unlock_then(&ctx, &b, UnlockScope::Settings, reopen);
         });
+        bar.append(&btn);
     }
-    banner
+
+    gtk::Revealer::builder()
+        .reveal_child(locked)
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .css_classes(["locked-banner"])
+        .child(&bar)
+        .build()
 }
