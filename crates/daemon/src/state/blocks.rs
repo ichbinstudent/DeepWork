@@ -474,8 +474,8 @@ impl Daemon {
             let commitment_start =
                 self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace);
             let settings_locked = base_settings_locked || commitment_start.is_some();
-            let unlocked_active =
-                b.config.lock == LockKind::None && (in_window || b.usage_metering_protected(now));
+            let unlocked_active = b.config.lock == LockKind::None
+                && (in_window || b.usage_metering_protected_in(now, &zone));
             let mut reasons = if settings_locked || unlocked_active {
                 weakening_reasons_with(
                     &b.config,

@@ -259,7 +259,7 @@ impl Tray {
         let node = gio::DBusNodeInfo::for_xml(XML)?;
         let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
         let show_timer = load_show_timer();
-        let (initial_look, _) = compute(None, None, 0.0, Some(show_timer));
+        let (initial_look, _) = compute(None, None, 0.0, Some(show_timer), false);
         let tray = Rc::new(Tray {
             conn: conn.clone(),
             bus_name: bus_name.clone(),
@@ -449,6 +449,7 @@ impl Tray {
             error.as_ref(),
             deepwork_core::now(),
             Some(self.show_timer.get()),
+            store.mini_timer_visible(),
         );
         let old = self.look.replace(look.clone());
         let signals = look_change_signals(&old, &look);

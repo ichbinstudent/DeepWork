@@ -174,6 +174,8 @@ pub struct GuiPrefs {
     #[serde(default)]
     pub global_shortcut: GlobalShortcutPrefs,
     pub setup_checklist_dismissed: bool,
+    pub mini_timer_enabled: bool,
+    pub mini_timer_auto_show: bool,
 }
 
 impl Default for GuiPrefs {
@@ -185,6 +187,8 @@ impl Default for GuiPrefs {
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
             setup_checklist_dismissed: false,
+            mini_timer_enabled: false,
+            mini_timer_auto_show: false,
         }
     }
 }
@@ -256,6 +260,23 @@ pub fn load_setup_checklist_dismissed() -> bool {
 
 pub fn save_setup_checklist_dismissed(dismissed: bool) {
     update(|p| p.setup_checklist_dismissed = dismissed);
+}
+
+pub fn load_mini_timer_enabled() -> bool {
+    load().mini_timer_enabled
+}
+
+pub fn save_mini_timer_enabled(enabled: bool) {
+    update(|p| p.mini_timer_enabled = enabled);
+}
+
+pub fn load_mini_timer_auto_show() -> bool {
+    load().mini_timer_auto_show
+}
+
+#[allow(dead_code)]
+pub fn save_mini_timer_auto_show(auto_show: bool) {
+    update(|p| p.mini_timer_auto_show = auto_show);
 }
 
 pub fn last_duration_minutes() -> u32 {
@@ -419,6 +440,8 @@ mod tests {
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
             setup_checklist_dismissed: false,
+            mini_timer_enabled: false,
+            mini_timer_auto_show: false,
         };
         assert_eq!(prefs.last_start(), (Some("deep-work".into()), 45));
 
@@ -429,6 +452,8 @@ mod tests {
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
             setup_checklist_dismissed: false,
+            mini_timer_enabled: false,
+            mini_timer_auto_show: false,
         };
         assert_eq!(
             out_of_range.last_start(),
@@ -564,6 +589,38 @@ mod tests {
         assert!(updated.setup_checklist_dismissed);
         assert!(!updated.show_timer);
         assert_eq!(updated.last_duration_minutes, Some(30));
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn mini_timer_prefs_default_false_for_legacy_files_and_round_trip() {
+        let path = temp_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"show_timer":true,"last_duration_minutes":45}"#).unwrap();
+
+        let loaded = load_from(&path);
+        assert!(!loaded.mini_timer_enabled);
+        assert!(!loaded.mini_timer_auto_show);
+        assert!(loaded.show_timer);
+        assert_eq!(loaded.last_duration_minutes, Some(45));
+
+        update_at(&path, |p| {
+            p.mini_timer_enabled = true;
+            p.mini_timer_auto_show = true;
+        });
+        let updated = load_from(&path);
+        assert!(updated.mini_timer_enabled);
+        assert!(updated.mini_timer_auto_show);
+        assert!(updated.show_timer);
+        assert_eq!(updated.last_duration_minutes, Some(45));
+
+        update_at(&path, |p| {
+            p.mini_timer_enabled = false;
+        });
+        let toggled = load_from(&path);
+        assert!(!toggled.mini_timer_enabled);
+        assert!(toggled.mini_timer_auto_show);
 
         cleanup(&path);
     }

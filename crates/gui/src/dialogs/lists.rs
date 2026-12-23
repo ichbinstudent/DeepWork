@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::prelude::*;
 use deepwork_core::client::ClientError;
@@ -8,9 +9,10 @@ use deepwork_core::lists::{
     validate_remote_list_url,
 };
 use deepwork_core::model::{CustomList, MAX_WEBSITES};
-use deepwork_core::protocol::{BlockStatus, ErrorCode};
+use deepwork_core::protocol::{BlockStatus, ErrorCode, ExitCooldownAction};
 use gtk::glib;
 
+use super::confirm::{CooldownDialogSpec, confirm_blocks_action_with_cooldown};
 use super::{dialog_shell, explain};
 use crate::util::{
     AsyncFocusGuard, FormError, FormStatus, decorative_icon, glib_escape, icon_button_labeled,
@@ -200,6 +202,22 @@ pub(super) fn count_referencing_blocks(blocks: &[BlockStatus], list_id: &str) ->
         .count()
 }
 
+pub(super) fn armed_cooldown_block_ids_for_list(
+    blocks: &[BlockStatus],
+    list_id: &str,
+) -> Vec<String> {
+    blocks
+        .iter()
+        .filter(|b| {
+            b.config.lists.iter().any(|id| id == list_id)
+                && b.exit_cooldown_until > 0.0
+                && b.exit_cooldown_action
+                    .is_none_or(|a| a == ExitCooldownAction::Update)
+        })
+        .map(|b| b.id.clone())
+        .collect()
+}
+
 pub(super) fn delete_custom_list_confirmation(
     name: &str,
     affected_blocks: usize,
@@ -363,12 +381,62 @@ pub fn refresh_custom_list(ctx: &Rc<Ctx>, list: CustomList, on_done: impl Fn() +
                 let updated_for_rpc = updated.clone();
                 let ctx3 = ctx2.clone();
                 let finish2 = finish.clone();
+                let on_done2 = on_done.clone();
                 ctx2.store.run_and_refresh(
                     move |c| c.update_custom_list(&id, updated_for_rpc, false),
                     move |rpc_res| match rpc_res {
                         Ok(()) => {
                             finish2();
                             ctx3.toast(&format_refresh_toast(&name, count, truncated, skipped));
+                        }
+                        Err(ClientError::Refused {
+                            code: Some(ErrorCode::Cooldown),
+                            message,
+                        }) => {
+                            finish2();
+                            let block_ids = ctx3.store.status().map_or_else(Vec::new, |s| {
+                                armed_cooldown_block_ids_for_list(&s.blocks, &list.id)
+                            });
+                            if block_ids.is_empty() {
+                                explain(&ctx3, "Cooldown required", &message);
+                            } else {
+                                let id_op = list.id.clone();
+                                let updated_op = updated.clone();
+                                let ctx_done = ctx3.clone();
+                                let name_done = name.clone();
+                                let on_done3 = on_done2.clone();
+                                confirm_blocks_action_with_cooldown(
+                                    &ctx3,
+                                    block_ids,
+                                    CooldownDialogSpec {
+                                        action: ExitCooldownAction::Update,
+                                        window_title: "Refresh custom list".into(),
+                                        heading: format!("Refresh “{name}”?"),
+                                        description:
+                                            "Refreshing this custom list removes websites \
+                                                      from an active block, which requires a short \
+                                                      cooldown to help you stick with your focus \
+                                                      session. You can cancel at any time to keep \
+                                                      your current list."
+                                                .into(),
+                                        confirm_label: "Refresh List".into(),
+                                        ready_detail: "You can now refresh the custom list, or \
+                                                       keep your current websites."
+                                            .into(),
+                                        destructive: false,
+                                        arm_on_open: false,
+                                    },
+                                    Arc::new(move |c| {
+                                        c.update_custom_list(&id_op, updated_op.clone(), false)
+                                    }),
+                                    move || {
+                                        ctx_done.toast(&format_refresh_toast(
+                                            &name_done, count, truncated, skipped,
+                                        ));
+                                        on_done3();
+                                    },
+                                );
+                            }
                         }
                         Err(ClientError::Refused {
                             code: Some(ErrorCode::Locked),
@@ -587,6 +655,55 @@ fn submit_custom_list(
                         dialog2.close();
                         ctx2.toast(&format_save_custom_list_toast(false, &name, skipped));
                         on_saved2(id);
+                    }
+                    Err(ClientError::Refused {
+                        code: Some(ErrorCode::Cooldown),
+                        message,
+                    }) => {
+                        let block_ids = ctx2.store.status().map_or_else(Vec::new, |s| {
+                            armed_cooldown_block_ids_for_list(&s.blocks, &id)
+                        });
+                        if block_ids.is_empty() {
+                            save_error2.set(&message);
+                            focus_guard.restore();
+                        } else {
+                            let id_op = id.clone();
+                            let id_done = id.clone();
+                            let list_op = list_for_merge.clone();
+                            let dialog3 = dialog2.clone();
+                            let ctx_done = ctx2.clone();
+                            let name_done = name.clone();
+                            confirm_blocks_action_with_cooldown(
+                                &ctx2,
+                                block_ids,
+                                CooldownDialogSpec {
+                                    action: ExitCooldownAction::Update,
+                                    window_title: "Save custom list".into(),
+                                    heading: format!("Save changes to “{name}”?"),
+                                    description: "Removing websites from a custom list used by an \
+                                                  active block requires a short cooldown to help \
+                                                  you stick with your focus session. You can \
+                                                  cancel at any time to keep your current list."
+                                        .into(),
+                                    confirm_label: "Save List".into(),
+                                    ready_detail: "You can now save the custom list changes, or \
+                                                   keep your current websites."
+                                        .into(),
+                                    destructive: false,
+                                    arm_on_open: false,
+                                },
+                                Arc::new(move |c| {
+                                    c.update_custom_list(&id_op, list_op.clone(), false)
+                                }),
+                                move || {
+                                    dialog3.close();
+                                    ctx_done.toast(&format_save_custom_list_toast(
+                                        false, &name_done, skipped,
+                                    ));
+                                    on_saved2(id_done.clone());
+                                },
+                            );
+                        }
                     }
                     Err(ClientError::Refused {
                         code: Some(ErrorCode::Locked),
@@ -977,6 +1094,48 @@ impl ListPickerState {
                     state.remove_deleted_list(&list_id);
                     state.ctx.toast(&format!("Deleted “{list_name}”"));
                     state.rebuild_custom_rows();
+                }
+                Err(ClientError::Refused {
+                    code: Some(ErrorCode::Cooldown),
+                    message,
+                }) => {
+                    let block_ids = state.ctx.store.status().map_or_else(Vec::new, |s| {
+                        armed_cooldown_block_ids_for_list(&s.blocks, &list_id)
+                    });
+                    if block_ids.is_empty() {
+                        explain(&state.ctx, "Cooldown required", &message);
+                    } else {
+                        let id_op = list_id.clone();
+                        let id_done = list_id.clone();
+                        let name_done = list_name.clone();
+                        let state_done = state.clone();
+                        confirm_blocks_action_with_cooldown(
+                            &state.ctx,
+                            block_ids,
+                            CooldownDialogSpec {
+                                action: ExitCooldownAction::Update,
+                                window_title: "Delete custom list".into(),
+                                heading: format!("Delete “{list_name}”?"),
+                                description: "Deleting a custom list used by an active block \
+                                              requires a short cooldown to help you stick with \
+                                              your focus session. You can cancel at any time to \
+                                              keep blocking its websites."
+                                    .into(),
+                                confirm_label: "Delete List".into(),
+                                ready_detail: "You can now delete the custom list, or keep \
+                                               blocking its websites."
+                                    .into(),
+                                destructive: true,
+                                arm_on_open: false,
+                            },
+                            Arc::new(move |c| c.delete_custom_list(&id_op)),
+                            move || {
+                                state_done.remove_deleted_list(&id_done);
+                                state_done.ctx.toast(&format!("Deleted “{name_done}”"));
+                                state_done.rebuild_custom_rows();
+                            },
+                        );
+                    }
                 }
                 Err(e) => explain(&state.ctx, "Couldn't delete custom list", &e.to_string()),
             },

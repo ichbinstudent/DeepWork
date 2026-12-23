@@ -508,6 +508,7 @@ impl Daemon {
 
     /// Phase 3 of [`Request::Unlock`]: re-check block state and `password_hash`
     /// after off-lock verification, then update backoff state or unlock.
+    #[cfg(test)]
     pub fn finish_password_unlock(
         &mut self,
         id: &str,
@@ -520,8 +521,9 @@ impl Daemon {
         self.finish_password_unlock_synced(id, expected_hash, matched, scope, now)
     }
 
-    /// Same as [`Self::finish_password_unlock`], assuming the caller already
-    /// ran [`Self::sync_clock_and_zone`] for `now`.
+    /// Phase 3 of `Request::Unlock`: re-check block state and `password_hash`
+    /// after off-lock verification, then update backoff state or unlock,
+    /// assuming the caller already ran [`Self::sync_clock_and_zone`] for `now`.
     pub(crate) fn finish_password_unlock_synced(
         &mut self,
         id: &str,
