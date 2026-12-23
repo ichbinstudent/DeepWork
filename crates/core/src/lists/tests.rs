@@ -198,6 +198,85 @@ not a domain
 }
 
 #[test]
+fn domain_list_parsers_preserve_bom_and_multi_token_allow_contracts() {
+    // Leading UTF-8 BOM: parse_domain_list preserves it (causing the BOM-prefixed
+    // first token to fail normalization), while parse_domain_list_with_exceptions strips it.
+    let bom_input = "\u{feff}first.example.com\nsecond.example.com\n";
+    let (plain_domains, plain_skipped) = parse_domain_list(bom_input);
+    assert_eq!(plain_domains, vec!["second.example.com"]);
+    assert_eq!(plain_skipped, 1);
+
+    let with_exc = parse_domain_list_with_exceptions(bom_input);
+    assert_eq!(
+        with_exc.domains,
+        vec!["first.example.com", "second.example.com"]
+    );
+    assert!(with_exc.exceptions.is_empty());
+    assert_eq!(with_exc.skipped, 0);
+
+    // Multi-token @@ lines: parse_domain_list skips any line starting with `@@`,
+    // whereas parse_domain_list_with_exceptions parses each token independently.
+    let allow_lines = "\
+@@allowed.example.com blocked.example.com
+@@first-allow.example.com @@second-allow.example.com
+plain-only.example.com$third-party
+";
+    let (plain_domains, plain_skipped) = parse_domain_list(allow_lines);
+    assert_eq!(plain_domains, vec!["plain-only.example.com"]);
+    assert_eq!(plain_skipped, 2);
+
+    let with_exc = parse_domain_list_with_exceptions(allow_lines);
+    assert_eq!(with_exc.domains, vec!["blocked.example.com"]);
+    assert_eq!(
+        with_exc.exceptions,
+        vec![
+            "allowed.example.com",
+            "first-allow.example.com",
+            "second-allow.example.com",
+        ]
+    );
+    // `plain-only.example.com$third-party` lacks `||` or `^`, so strict normalization rejects `$`.
+    assert_eq!(with_exc.skipped, 1);
+}
+
+#[test]
+fn domain_list_parsers_share_non_ascii_whitespace_placeholders_and_ip_prefixes() {
+    let text = "\
+\u{00A0}0.0.0.0\u{3000}nbsp.example.com\u{00A0}ideographic.example.com # comment
+127.0.0.1 localhost
+127.0.0.1 localhost.localdomain
+0.0.0.0 local
+0.0.0.0 broadcasthost
+0.0.0.0 0.0.0.0
+127.0.0.1 localhost valid-after-placeholder.example.com
+::1 ipv6-loopback.example.com
+:: ipv6-unspec.example.com
+192.168.1.1 lan-prefix.example.com
+fe80::1 link-local-prefix.example.com
+127.0.0.1
+fe80::1
+";
+    let expected_domains = vec![
+        "nbsp.example.com",
+        "ideographic.example.com",
+        "valid-after-placeholder.example.com",
+        "ipv6-loopback.example.com",
+        "ipv6-unspec.example.com",
+        "lan-prefix.example.com",
+        "link-local-prefix.example.com",
+    ];
+    // Skipped: 5 placeholder-only lines + 2 standalone IP-only lines = 7.
+    let (plain_domains, plain_skipped) = parse_domain_list(text);
+    assert_eq!(plain_domains, expected_domains);
+    assert_eq!(plain_skipped, 7);
+
+    let with_exc = parse_domain_list_with_exceptions(text);
+    assert_eq!(with_exc.domains, expected_domains);
+    assert!(with_exc.exceptions.is_empty());
+    assert_eq!(with_exc.skipped, 7);
+}
+
+#[test]
 fn parse_competitor_import_cold_turkey_single_block() {
     let ctb = br#"{
         "name": "Social & Video",
