@@ -226,26 +226,44 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
     assert!(sys.supports_idle_detection());
 
-    // Simulate 300 seconds of inactivity.
-    let stale_ts = monotonic_micros().saturating_sub(300_000_000);
-    sys.input_monitor
-        .as_ref()
-        .unwrap()
-        .set_last_input_mono_usec_for_test(stale_ts);
+    // Backdate last input to 0 (always strictly before current CLOCK_MONOTONIC,
+    // even on freshly booted CI VMs with uptime < 300s) and verify both
+    // arbitrary 300s idle calculation via activity_at and live user_activity().
+    let baseline_mono = monotonic_micros();
+    let monitor_ref = sys.input_monitor.as_ref().unwrap();
+    monitor_ref.set_last_input_mono_usec_for_test(0);
+
+    let idle_300s = monitor_ref
+        .activity_at(300_000_000)
+        .expect("device is monitored");
+    assert!(
+        !idle_300s.locked,
+        "Linux input monitor must never set locked=true"
+    );
+    assert_eq!(idle_300s.idle_for, Some(Duration::from_secs(300)));
+
     let idle = sys.user_activity().expect("device is monitored");
     assert!(
         !idle.locked,
         "Linux input monitor must never set locked=true"
     );
-    assert!(idle.idle_for.unwrap() >= Duration::from_secs(299));
+    assert!(
+        idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
+        "live idle_for should reflect elapsed CLOCK_MONOTONIC since last input: {idle:?}"
+    );
 
     // Non-user events (EV_SYN, EV_LED) must NOT reset the idle timer.
     write_input_event(&write1, 0x00, 0, 0);
     write_input_event(&write1, 0x11, 0, 1);
     std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        monitor_ref.last_input_mono_usec_for_test(),
+        0,
+        "EV_SYN/EV_LED must not update last_input_mono_usec"
+    );
     let still_idle = sys.user_activity().unwrap();
     assert!(
-        still_idle.idle_for.unwrap() >= Duration::from_secs(299),
+        still_idle.idle_for.unwrap() >= Duration::from_micros(baseline_mono),
         "EV_SYN/EV_LED must not reset idle duration: {still_idle:?}"
     );
 
@@ -253,24 +271,25 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     write_input_event(&write1, input::EV_KEY, 30, 1);
     assert!(
         wait_until(Duration::from_secs(2), || {
-            sys.user_activity()
-                .and_then(|a| a.idle_for)
-                .is_some_and(|d| d < Duration::from_secs(5))
+            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+                && sys
+                    .user_activity()
+                    .and_then(|a| a.idle_for)
+                    .is_some_and(|d| d < Duration::from_secs(5))
         }),
         "EV_KEY should reset idle_for"
     );
 
     // Real pointer movement (EV_REL) also resets idle_for.
-    sys.input_monitor
-        .as_ref()
-        .unwrap()
-        .set_last_input_mono_usec_for_test(monotonic_micros().saturating_sub(300_000_000));
+    monitor_ref.set_last_input_mono_usec_for_test(0);
     write_input_event(&write1, input::EV_REL, 0, 4);
     assert!(
         wait_until(Duration::from_secs(2), || {
-            sys.user_activity()
-                .and_then(|a| a.idle_for)
-                .is_some_and(|d| d < Duration::from_secs(5))
+            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+                && sys
+                    .user_activity()
+                    .and_then(|a| a.idle_for)
+                    .is_some_and(|d| d < Duration::from_secs(5))
         }),
         "EV_REL should reset idle_for"
     );
@@ -285,30 +304,31 @@ fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and
     assert_eq!(sys.user_activity(), None);
 
     // Hot-plugging a new device restores monitoring and resets idle_for to 0.
+    monitor_ref.set_last_input_mono_usec_for_test(0);
     let (read2, write2) = make_test_pipe();
-    sys.input_monitor
-        .as_ref()
-        .unwrap()
-        .inject_fd_for_test(read2);
+    monitor_ref.inject_fd_for_test(read2);
     assert!(
         wait_until(Duration::from_secs(2), || sys.supports_idle_detection()),
         "hot-plugged device must restore idle detection"
+    );
+    assert!(
+        monitor_ref.last_input_mono_usec_for_test() >= baseline_mono,
+        "hot-plugging first device must refresh last_input_mono_usec"
     );
     let resumed = sys.user_activity().unwrap();
     assert!(!resumed.locked);
     assert!(resumed.idle_for.unwrap() < Duration::from_secs(5));
 
     // EV_ABS on the hot-plugged device also refreshes activity.
-    sys.input_monitor
-        .as_ref()
-        .unwrap()
-        .set_last_input_mono_usec_for_test(monotonic_micros().saturating_sub(300_000_000));
+    monitor_ref.set_last_input_mono_usec_for_test(0);
     write_input_event(&write2, input::EV_ABS, 0, 128);
     assert!(
         wait_until(Duration::from_secs(2), || {
-            sys.user_activity()
-                .and_then(|a| a.idle_for)
-                .is_some_and(|d| d < Duration::from_secs(5))
+            monitor_ref.last_input_mono_usec_for_test() >= baseline_mono
+                && sys
+                    .user_activity()
+                    .and_then(|a| a.idle_for)
+                    .is_some_and(|d| d < Duration::from_secs(5))
         }),
         "EV_ABS on hot-plugged device should reset idle_for"
     );

@@ -264,6 +264,11 @@ impl InputMonitor {
     }
 
     #[cfg(test)]
+    pub(super) fn last_input_mono_usec_for_test(&self) -> u64 {
+        self.shared.last_input_mono_usec.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn set_last_input_mono_usec_for_test(&self, usec: u64) {
         self.shared
             .last_input_mono_usec
