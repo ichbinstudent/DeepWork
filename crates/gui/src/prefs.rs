@@ -106,6 +106,7 @@ pub struct GuiPrefs {
     pub last_duration_minutes: Option<u32>,
     #[serde(default)]
     pub hooks: HooksPrefs,
+    pub setup_checklist_dismissed: bool,
 }
 
 impl Default for GuiPrefs {
@@ -115,6 +116,7 @@ impl Default for GuiPrefs {
             last_block_id: None,
             last_duration_minutes: None,
             hooks: HooksPrefs::default(),
+            setup_checklist_dismissed: false,
         }
     }
 }
@@ -178,6 +180,14 @@ pub fn load_show_timer() -> bool {
 #[cfg_attr(windows, allow(dead_code))]
 pub fn save_show_timer(on: bool) {
     update(|p| p.show_timer = on);
+}
+
+pub fn load_setup_checklist_dismissed() -> bool {
+    load().setup_checklist_dismissed
+}
+
+pub fn save_setup_checklist_dismissed(dismissed: bool) {
+    update(|p| p.setup_checklist_dismissed = dismissed);
 }
 
 pub fn last_duration_minutes() -> u32 {
@@ -328,6 +338,7 @@ mod tests {
             last_block_id: Some("deep-work".into()),
             last_duration_minutes: Some(45),
             hooks: HooksPrefs::default(),
+            setup_checklist_dismissed: false,
         };
         assert_eq!(prefs.last_start(), (Some("deep-work".into()), 45));
 
@@ -336,6 +347,7 @@ mod tests {
             last_block_id: Some("deep-work".into()),
             last_duration_minutes: Some(0),
             hooks: HooksPrefs::default(),
+            setup_checklist_dismissed: false,
         };
         assert_eq!(
             out_of_range.last_start(),
@@ -387,6 +399,28 @@ mod tests {
                 .and_then(|h| h.command_for("block_started")),
             Some("echo block-start")
         );
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn setup_checklist_dismissed_defaults_false_for_old_files_and_round_trips_true() {
+        let path = temp_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"show_timer":false,"last_duration_minutes":30}"#).unwrap();
+
+        let loaded = load_from(&path);
+        assert!(!loaded.setup_checklist_dismissed);
+        assert!(!loaded.show_timer);
+        assert_eq!(loaded.last_duration_minutes, Some(30));
+
+        update_at(&path, |p| {
+            p.setup_checklist_dismissed = true;
+        });
+        let updated = load_from(&path);
+        assert!(updated.setup_checklist_dismissed);
+        assert!(!updated.show_timer);
+        assert_eq!(updated.last_duration_minutes, Some(30));
 
         cleanup(&path);
     }

@@ -129,6 +129,97 @@ pub fn action_button_row(
     (row, button)
 }
 
+/// A `gtk::ListBoxRow` whose header (optional prefix + wrapping title/subtitle)
+/// and trailing action controls live in `adw::WrapBox` containers so pills and
+/// buttons wrap naturally onto additional lines at narrow widths or 200% text
+/// scaling without crushing titles or forcing horizontal overflow.
+#[derive(Clone)]
+pub struct WrappingActionRow {
+    pub row: gtk::ListBoxRow,
+    header_box: gtk::Box,
+    pub title: gtk::Label,
+    pub subtitle: gtk::Label,
+    pub actions: adw::WrapBox,
+}
+
+impl WrappingActionRow {
+    pub fn new(title_text: &str, subtitle_text: Option<&str>, activatable: bool) -> Self {
+        let title = gtk::Label::builder()
+            .label(title_text)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .css_classes(["title"])
+            .build();
+        let initial_sub = subtitle_text.unwrap_or("");
+        let subtitle = gtk::Label::builder()
+            .label(initial_sub)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .visible(!initial_sub.is_empty())
+            .css_classes(["subtitle", "muted-text", "caption"])
+            .build();
+        let text_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        text_box.append(&title);
+        text_box.append(&subtitle);
+
+        let header_box = gtk::Box::builder()
+            .spacing(12)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        header_box.append(&text_box);
+
+        let actions = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+
+        let outer = adw::WrapBox::builder()
+            .child_spacing(12)
+            .line_spacing(8)
+            .margin_top(10)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        outer.append(&header_box);
+        outer.append(&actions);
+
+        let row = gtk::ListBoxRow::builder()
+            .activatable(activatable)
+            .selectable(false)
+            .focusable(activatable)
+            .child(&outer)
+            .build();
+        crate::a11y::set_labelled_by(&row, &[title.upcast_ref()]);
+        crate::a11y::set_described_by(&row, &[subtitle.upcast_ref()]);
+
+        Self {
+            row,
+            header_box,
+            title,
+            subtitle,
+            actions,
+        }
+    }
+
+    pub fn add_prefix(&self, widget: &impl IsA<gtk::Widget>) {
+        self.header_box.prepend(widget);
+    }
+
+    pub fn add_action(&self, widget: &impl IsA<gtk::Widget>) {
+        self.actions.append(widget);
+    }
+}
+
 /// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
 #[derive(Clone)]
 pub struct WrapToggleGroup {

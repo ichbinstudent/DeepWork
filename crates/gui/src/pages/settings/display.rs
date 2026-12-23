@@ -106,22 +106,22 @@ pub(super) fn firewall_status_display(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserRowDisplay {
-    pub(super) name: String,
-    pub(super) icon: &'static str,
-    pub(super) subtitle: String,
+pub(crate) struct BrowserRowDisplay {
+    pub(crate) name: String,
+    pub(crate) icon: &'static str,
+    pub(crate) subtitle: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserProtectionDisplay {
-    pub(super) icon: &'static str,
-    pub(super) summary: String,
-    pub(super) rows: Vec<BrowserRowDisplay>,
-    pub(super) warnings: Vec<(String, String)>,
-    pub(super) state_key: String,
-    pub(super) spoken: String,
-    pub(super) priority: gtk::AccessibleAnnouncementPriority,
-    pub(super) alert: bool,
+pub(crate) struct BrowserProtectionDisplay {
+    pub(crate) icon: &'static str,
+    pub(crate) summary: String,
+    pub(crate) rows: Vec<BrowserRowDisplay>,
+    pub(crate) warnings: Vec<(String, String)>,
+    pub(crate) state_key: String,
+    pub(crate) spoken: String,
+    pub(crate) priority: gtk::AccessibleAnnouncementPriority,
+    pub(crate) alert: bool,
 }
 
 struct BrowserStatusSummary {
@@ -392,7 +392,7 @@ fn browser_status_summary(bp: &BrowserPolicyStatus, caps: &Capabilities) -> Brow
     }
 }
 
-pub(super) fn browser_protection_display(
+pub(crate) fn browser_protection_display(
     bp: &BrowserPolicyStatus,
     caps: &Capabilities,
 ) -> BrowserProtectionDisplay {

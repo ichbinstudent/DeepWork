@@ -24,11 +24,12 @@ use crate::format::{
     write_event, write_status, write_status_json,
 };
 use crate::parse::{
-    DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_freeze,
-    confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start, find, parse_add,
-    parse_break, parse_cancel_scheduled, parse_clone, parse_events_args, parse_export_args,
-    parse_freeze_cmd, parse_import_args, parse_pause_schedule, parse_start, parse_status_args,
-    resolve_freeze_minutes, resolve_scheduled_window, resolve_start_minutes, usage_exit,
+    DurationArg, EventsArgs, FreezeCmd, UsageOutput, build_clone_config, confirm_cancel_scheduled,
+    confirm_freeze, confirm_freeze_schedule_action, confirm_strict_schedule, confirm_strict_start,
+    find, format_cancel_scheduled_retry_args, parse_add, parse_break, parse_cancel_scheduled,
+    parse_clone, parse_events_args, parse_export_args, parse_freeze_cmd, parse_import_args,
+    parse_pause_schedule, parse_start, parse_status_args, resolve_freeze_minutes,
+    resolve_scheduled_window, resolve_start_minutes, usage_exit,
 };
 use crate::tty::{read_password_tty, read_random_tty};
 use crate::{CliExit, USAGE, locked_exit_code};
@@ -223,12 +224,12 @@ pub(crate) fn cmd_start(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
 }
 
 pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(), CliExit> {
-    let (key, at_spec) = parse_cancel_scheduled(rest).map_err(CliExit::fail)?;
+    let args = parse_cancel_scheduled(rest).map_err(CliExit::fail)?;
     let s = client.status().map_err(CliExit::fail)?;
-    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    let b = find(&s.blocks, args.key).map_err(CliExit::fail)?;
     let now_ts = if s.now > 0.0 { s.now } else { now() };
-    let start_ts = match at_spec {
-        Some(spec) => parse_until_spec_in(&spec, now_ts, &current_zone())
+    let start_ts = match args.at.as_deref() {
+        Some(spec) => parse_until_spec_in(spec, now_ts, &current_zone())
             .map(|(_, ts)| ts)
             .map_err(CliExit::fail)?,
         None => b
@@ -242,9 +243,24 @@ pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(),
                 ))
             })?,
     };
-    client
-        .cancel_scheduled_session(&b.id, start_ts)
-        .map_err(CliExit::fail)?;
+    if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+        confirm_cancel_scheduled(&b.config.name, start_ts, args.yes, is_tty, reader, stderr)
+    })? {
+        return Ok(());
+    }
+    match client.cancel_scheduled_session(&b.id, start_ts) {
+        Ok(()) => {}
+        Err(ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message,
+        }) => {
+            let retry_args =
+                format_cancel_scheduled_retry_args(args.key, args.at.as_deref(), args.yes);
+            report_cooldown(client, &b.id, &retry_args, "cancel-scheduled", &message);
+            return Err(CliExit::silent(1));
+        }
+        Err(e) => return Err(CliExit::fail(e)),
+    }
     println!(
         "Cancelled scheduled session for “{}” at {}",
         b.config.name,

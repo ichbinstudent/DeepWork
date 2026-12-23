@@ -276,7 +276,9 @@ impl Daemon {
                 snap.locked_now.insert(b.id.clone());
             }
             let in_window = window.is_some();
-            let on_break = in_window && b.on_break_for_window(now, window);
+            let non_manual_active = self.block_non_manual_window_active_at(b, now, mow, zone);
+            let on_break =
+                in_window && b.on_break_for_window_scoped(now, window, non_manual_active);
             let was_active = self.was_active.contains(&b.id);
             let was_on_break = self.was_on_break.contains(&b.id);
             if in_window {
@@ -287,7 +289,7 @@ impl Daemon {
                         snap.transitions.push(Transition::BreakStarted {
                             id: b.id.clone(),
                             name: b.config.name.clone(),
-                            resume: break_resume_time(b, now, window),
+                            resume: break_resume_time(b, now, window, non_manual_active),
                         });
                     }
                 } else {

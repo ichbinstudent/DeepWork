@@ -679,7 +679,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
         .find(|i| i.label == "Freeze computer")
         .expect("freeze submenu");
     assert!(sub.children[6].separator);
-    assert_eq!(sub.children[7].label, "Skip next scheduled freeze");
+    assert_eq!(sub.children[7].label, "Skip next scheduled freeze…");
     assert_eq!(sub.children[7].action, Some(Action::SkipNextFreeze));
 
     // Scheduled freeze already skipped: shows disabled info item instead of action.

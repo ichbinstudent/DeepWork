@@ -3978,6 +3978,182 @@ fn one_off_session_cancel_succeeds_for_none_lock_and_after_settings_unlock() {
 }
 
 #[test]
+fn cancel_scheduled_session_enforces_exit_cooldown_on_active_unlocked_blocks() {
+    let now = 1_800_000_000.0;
+    let future_start = now + 7200.0;
+    let future_end = future_start + 3600.0;
+
+    // 1. Active unlocked (LockKind::None) block: invalid requests must not arm a cooldown,
+    //    valid request arms 30s SchedulePause cooldown and succeeds when retried in grace window.
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "ActiveUnlocked".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::None,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            now,
+        )
+        .ok
+    );
+    assert!(
+        d.handle(
+            Request::ScheduleSession {
+                id: id.clone(),
+                start_ts: future_start,
+                end_ts: future_end,
+            },
+            now,
+        )
+        .ok
+    );
+
+    // Non-finite timestamp and missing session fail before arming exit cooldown.
+    let bad_ts = d.handle(
+        Request::CancelScheduledSession {
+            id: id.clone(),
+            start_ts: f64::NAN,
+        },
+        now + 1.0,
+    );
+    assert_eq!(bad_ts.error_code, Some(ErrorCode::InvalidInput));
+    assert!(d.p.blocks[0].rt.exit_cooldowns.is_empty());
+
+    let missing = d.handle(
+        Request::CancelScheduledSession {
+            id: id.clone(),
+            start_ts: future_start + 999.0,
+        },
+        now + 1.0,
+    );
+    assert_eq!(missing.error_code, Some(ErrorCode::NotFound));
+    assert!(d.p.blocks[0].rt.exit_cooldowns.is_empty());
+
+    // First valid cancel arms the 30-second SchedulePause cooldown.
+    let first = d.handle(
+        Request::CancelScheduledSession {
+            id: id.clone(),
+            start_ts: future_start,
+        },
+        now + 2.0,
+    );
+    assert!(!first.ok);
+    assert_eq!(first.error_code, Some(ErrorCode::Cooldown));
+    let cd = d.p.blocks[0]
+        .rt
+        .exit_cooldowns
+        .get(&ExitCooldownAction::SchedulePause)
+        .copied()
+        .expect("SchedulePause cooldown must be armed");
+    assert!((cd.until - (now + 2.0 + EXIT_COOLDOWN_SECONDS)).abs() < 0.01);
+    assert_eq!(d.p.blocks[0].config.one_off_sessions.len(), 1);
+
+    // Retry before cooldown expires is still refused.
+    let too_early = d.handle(
+        Request::CancelScheduledSession {
+            id: id.clone(),
+            start_ts: future_start,
+        },
+        now + 10.0,
+    );
+    assert!(!too_early.ok);
+    assert_eq!(too_early.error_code, Some(ErrorCode::Cooldown));
+    assert_eq!(d.p.blocks[0].config.one_off_sessions.len(), 1);
+
+    // Retry inside the ready grace window succeeds and removes the session.
+    let ready_at = now + 2.0 + EXIT_COOLDOWN_SECONDS + 1.0;
+    let second = d.handle(
+        Request::CancelScheduledSession {
+            id: id.clone(),
+            start_ts: future_start,
+        },
+        ready_at,
+    );
+    assert!(second.ok, "{:?}", second.error);
+    assert!(d.p.blocks[0].config.one_off_sessions.is_empty());
+    assert!(
+        !d.p.blocks[0]
+            .rt
+            .exit_cooldowns
+            .contains_key(&ExitCooldownAction::SchedulePause)
+    );
+
+    // 2. Active locked block (Password) after UnlockScope::Settings succeeds without exit cooldown.
+    let (pw, _) = test_password();
+    let (mut d_pw, id_pw) = daemon_with(
+        BlockConfig {
+            name: "ActiveLocked".into(),
+            websites: vec!["reddit.com".into()],
+            lock: LockKind::Password,
+            ..Default::default()
+        },
+        Some(&pw),
+    );
+    assert!(
+        d_pw.handle(
+            Request::StartBlock {
+                id: id_pw.clone(),
+                minutes: 30,
+                pomodoro: None,
+            },
+            now,
+        )
+        .ok
+    );
+    assert!(
+        d_pw.handle(
+            Request::ScheduleSession {
+                id: id_pw.clone(),
+                start_ts: future_start,
+                end_ts: future_end,
+            },
+            now,
+        )
+        .ok
+    );
+    // Locked attempt fails with Locked and does not arm exit cooldown.
+    let locked = d_pw.handle(
+        Request::CancelScheduledSession {
+            id: id_pw.clone(),
+            start_ts: future_start,
+        },
+        now + 1.0,
+    );
+    assert_eq!(locked.error_code, Some(ErrorCode::Locked));
+    assert!(d_pw.p.blocks[0].rt.exit_cooldowns.is_empty());
+
+    // Unlock settings, then cancel succeeds immediately without exit cooldown.
+    let step = d_pw.begin_unlock(&id_pw, &pw, UnlockScope::Settings, now + 2.0);
+    let hash = match step {
+        UnlockStep::VerifyPassword { hash } => hash,
+        UnlockStep::Done(r) => panic!("expected VerifyPassword, got {r:?}"),
+    };
+    assert!(
+        d_pw.finish_password_unlock(&id_pw, &hash, true, UnlockScope::Settings, now + 2.0)
+            .ok
+    );
+    let after_unlock = d_pw.handle(
+        Request::CancelScheduledSession {
+            id: id_pw,
+            start_ts: future_start,
+        },
+        now + 3.0,
+    );
+    assert!(after_unlock.ok, "{:?}", after_unlock.error);
+    assert!(d_pw.p.blocks[0].config.one_off_sessions.is_empty());
+    assert!(d_pw.p.blocks[0].rt.exit_cooldowns.is_empty());
+}
+
+#[test]
 fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_locks() {
     // 1. Live password update keeps the new hash and clears self.p.guesses.
     let (password, wrong) = test_password();

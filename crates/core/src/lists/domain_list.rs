@@ -37,115 +37,6 @@ impl Hasher for FastHasher {
     }
 }
 
-fn is_ip_token(tok: &str) -> bool {
-    matches!(tok, "0.0.0.0" | "127.0.0.1" | "::1" | "::") || tok.parse::<std::net::IpAddr>().is_ok()
-}
-
-fn process_line_tokens<'a, I: Iterator<Item = &'a str>>(
-    mut tokens: I,
-    seen: &mut HashSet<Cow<'a, str>, BuildHasherDefault<FastHasher>>,
-    out: &mut Vec<String>,
-) -> bool {
-    const SKIP: &[&str] = &[
-        "localhost",
-        "localhost.localdomain",
-        "local",
-        "broadcasthost",
-        "0.0.0.0",
-    ];
-    let Some(first) = tokens.next() else {
-        return false;
-    };
-    let second = tokens.next();
-    let skip_first = second.is_some() && is_ip_token(first);
-    let mut any = false;
-    for tok in (!skip_first)
-        .then_some(first)
-        .into_iter()
-        .chain(second)
-        .chain(tokens)
-    {
-        // "||example.com^$third-party" -> "example.com"
-        let t = match tok.find('$') {
-            Some(i) => &tok[..i],
-            None => tok,
-        }
-        .trim_start_matches("||")
-        .trim_end_matches('^');
-        if t.is_empty() || (matches!(t.as_bytes()[0], b'l' | b'b' | b'0') && SKIP.contains(&t)) {
-            continue;
-        }
-        if let Ok(d) = normalize_domain_cow(t) {
-            any = true;
-            match d {
-                Cow::Borrowed(s) => {
-                    if seen.insert(Cow::Borrowed(s)) {
-                        out.push(s.to_owned());
-                    }
-                }
-                Cow::Owned(s) => {
-                    if !seen.contains(s.as_str()) {
-                        seen.insert(Cow::Owned(s.clone()));
-                        out.push(s);
-                    }
-                }
-            }
-        }
-    }
-    any
-}
-
-/// Parse a domain list in any common format and return the valid, unique
-/// domains plus the number of non-empty lines that couldn't be used.
-///
-/// Understands plain domains, hosts files (`0.0.0.0 example.com`),
-/// adblock rules (`||example.com^`), wildcards and URLs. Comments starting
-/// with `#` or `!` are ignored.
-pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
-    let est_cap = text.len() / 48;
-    let mut seen: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
-        HashSet::with_capacity_and_hasher(est_cap, BuildHasherDefault::default());
-    let mut out = Vec::with_capacity(est_cap);
-    let mut skipped = 0;
-    for raw in text.lines() {
-        let before_comment = match raw.find('#') {
-            Some(i) => &raw[..i],
-            None => raw,
-        };
-        let is_ascii = before_comment.is_ascii();
-        let line = if is_ascii {
-            before_comment.trim_ascii()
-        } else {
-            before_comment.trim()
-        };
-        if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
-            continue;
-        }
-        // Allow-list rules ("@@||…") are not blocks.
-        if line.starts_with("@@") {
-            skipped += 1;
-            continue;
-        }
-        let any = if is_ascii {
-            process_line_tokens(line.split_ascii_whitespace(), &mut seen, &mut out)
-        } else {
-            process_line_tokens(line.split_whitespace(), &mut seen, &mut out)
-        };
-        if !any {
-            skipped += 1;
-        }
-    }
-    (out, skipped)
-}
-
-/// Result of parsing a domain list that may include website exceptions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParsedDomainList {
-    pub domains: Vec<String>,
-    pub exceptions: Vec<String>,
-    pub skipped: usize,
-}
-
 const SKIP_HOSTS: &[&str] = &[
     "localhost",
     "localhost.localdomain",
@@ -153,6 +44,15 @@ const SKIP_HOSTS: &[&str] = &[
     "broadcasthost",
     "0.0.0.0",
 ];
+
+#[inline]
+fn is_skip_host(host: &str) -> bool {
+    matches!(host.as_bytes().first(), Some(b'l' | b'b' | b'0')) && SKIP_HOSTS.contains(&host)
+}
+
+fn is_ip_token(tok: &str) -> bool {
+    matches!(tok, "0.0.0.0" | "127.0.0.1" | "::1" | "::") || tok.parse::<std::net::IpAddr>().is_ok()
+}
 
 fn insert_unique<'a>(
     d: Cow<'a, str>,
@@ -172,6 +72,122 @@ fn insert_unique<'a>(
             }
         }
     }
+}
+
+struct ScanOptions {
+    strip_bom: bool,
+    skip_allow_lines: bool,
+}
+
+fn scan_domain_tokens<'a, F>(mut tokens: impl Iterator<Item = &'a str>, mut on_token: F) -> bool
+where
+    F: FnMut(&'a str) -> bool,
+{
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let second = tokens.next();
+    let skip_first = second.is_some() && is_ip_token(first);
+    let mut any = false;
+    for tok in (!skip_first)
+        .then_some(first)
+        .into_iter()
+        .chain(second)
+        .chain(tokens)
+    {
+        if on_token(tok) {
+            any = true;
+        }
+    }
+    any
+}
+
+fn scan_domain_lines<'a, F>(text: &'a str, opts: ScanOptions, mut on_token: F) -> usize
+where
+    F: FnMut(&'a str) -> bool,
+{
+    let text = if opts.strip_bom {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else {
+        text
+    };
+    let mut skipped = 0;
+    for raw in text.lines() {
+        let before_comment = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let is_ascii = before_comment.is_ascii();
+        let line = if is_ascii {
+            before_comment.trim_ascii()
+        } else {
+            before_comment.trim()
+        };
+        if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        // Allow-list rules ("@@||…") are not blocks when line-level allow skipping is enabled.
+        if opts.skip_allow_lines && line.starts_with("@@") {
+            skipped += 1;
+            continue;
+        }
+        let any = if is_ascii {
+            scan_domain_tokens(line.split_ascii_whitespace(), &mut on_token)
+        } else {
+            scan_domain_tokens(line.split_whitespace(), &mut on_token)
+        };
+        if !any {
+            skipped += 1;
+        }
+    }
+    skipped
+}
+
+/// Parse a domain list in any common format and return the valid, unique
+/// domains plus the number of non-empty lines that couldn't be used.
+///
+/// Understands plain domains, hosts files (`0.0.0.0 example.com`),
+/// adblock rules (`||example.com^`), wildcards and URLs. Comments starting
+/// with `#` or `!` are ignored.
+pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
+    let est_cap = text.len() / 48;
+    let mut seen: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
+        HashSet::with_capacity_and_hasher(est_cap, BuildHasherDefault::default());
+    let mut out = Vec::with_capacity(est_cap);
+    let skipped = scan_domain_lines(
+        text,
+        ScanOptions {
+            strip_bom: false,
+            skip_allow_lines: true,
+        },
+        |tok| {
+            // "||example.com^$third-party" -> "example.com"
+            let t = match tok.find('$') {
+                Some(i) => &tok[..i],
+                None => tok,
+            }
+            .trim_start_matches("||")
+            .trim_end_matches('^');
+            if t.is_empty() || is_skip_host(t) {
+                return false;
+            }
+            if let Ok(d) = normalize_domain_cow(t) {
+                insert_unique(d, &mut seen, &mut out);
+                true
+            } else {
+                false
+            }
+        },
+    );
+    (out, skipped)
+}
+
+/// Result of parsing a domain list that may include website exceptions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedDomainList {
+    pub domains: Vec<String>,
+    pub exceptions: Vec<String>,
+    pub skipped: usize,
 }
 
 /// Normalize a single domain token while rejecting regexes, wildcards other than
@@ -239,49 +255,11 @@ pub(super) fn normalize_strict_domain<'a>(
         return None;
     }
 
-    if matches!(s.as_bytes()[0], b'l' | b'b' | b'0') && SKIP_HOSTS.contains(&s) {
+    if is_skip_host(s) {
         return None;
     }
 
     normalize_domain_cow(s).ok()
-}
-
-fn process_line_tokens_with_exceptions<'a, I: Iterator<Item = &'a str>>(
-    mut tokens: I,
-    seen_domains: &mut HashSet<Cow<'a, str>, BuildHasherDefault<FastHasher>>,
-    domains: &mut Vec<String>,
-    seen_exceptions: &mut HashSet<Cow<'a, str>, BuildHasherDefault<FastHasher>>,
-    exceptions: &mut Vec<String>,
-) -> bool {
-    let Some(first) = tokens.next() else {
-        return false;
-    };
-    let second = tokens.next();
-    let skip_first = second.is_some() && is_ip_token(first);
-    let mut any = false;
-    for tok in (!skip_first)
-        .then_some(first)
-        .into_iter()
-        .chain(second)
-        .chain(tokens)
-    {
-        let (is_exception, raw) = if let Some(rest) = tok.strip_prefix("@@") {
-            (true, rest)
-        } else if let Some(rest) = tok.strip_prefix('+') {
-            (true, rest)
-        } else {
-            (false, tok)
-        };
-        if let Some(d) = normalize_strict_domain(raw, true) {
-            any = true;
-            if is_exception {
-                insert_unique(d, seen_exceptions, exceptions);
-            } else {
-                insert_unique(d, seen_domains, domains);
-            }
-        }
-    }
-    any
 }
 
 /// Parse a domain list in any common format including Cold Turkey `@@`
@@ -294,7 +272,6 @@ fn process_line_tokens_with_exceptions<'a, I: Iterator<Item = &'a str>>(
 /// and `[Adblock ...]` headers are ignored. Unsupported rules such as
 /// regexes and non-root URL paths are skipped and counted in `skipped`.
 pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let est_cap = text.len() / 48;
     let mut seen_domains: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
         HashSet::with_capacity_and_hasher(est_cap, BuildHasherDefault::default());
@@ -302,43 +279,33 @@ pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
         HashSet::with_hasher(BuildHasherDefault::default());
     let mut domains = Vec::with_capacity(est_cap);
     let mut exceptions = Vec::new();
-    let mut skipped = 0;
 
-    for raw in text.lines() {
-        let before_comment = match raw.find('#') {
-            Some(i) => &raw[..i],
-            None => raw,
-        };
-        let is_ascii = before_comment.is_ascii();
-        let line = if is_ascii {
-            before_comment.trim_ascii()
-        } else {
-            before_comment.trim()
-        };
-        if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
-            continue;
-        }
-        let any = if is_ascii {
-            process_line_tokens_with_exceptions(
-                line.split_ascii_whitespace(),
-                &mut seen_domains,
-                &mut domains,
-                &mut seen_exceptions,
-                &mut exceptions,
-            )
-        } else {
-            process_line_tokens_with_exceptions(
-                line.split_whitespace(),
-                &mut seen_domains,
-                &mut domains,
-                &mut seen_exceptions,
-                &mut exceptions,
-            )
-        };
-        if !any {
-            skipped += 1;
-        }
-    }
+    let skipped = scan_domain_lines(
+        text,
+        ScanOptions {
+            strip_bom: true,
+            skip_allow_lines: false,
+        },
+        |tok| {
+            let (is_exception, raw) = if let Some(rest) = tok.strip_prefix("@@") {
+                (true, rest)
+            } else if let Some(rest) = tok.strip_prefix('+') {
+                (true, rest)
+            } else {
+                (false, tok)
+            };
+            if let Some(d) = normalize_strict_domain(raw, true) {
+                if is_exception {
+                    insert_unique(d, &mut seen_exceptions, &mut exceptions);
+                } else {
+                    insert_unique(d, &mut seen_domains, &mut domains);
+                }
+                true
+            } else {
+                false
+            }
+        },
+    );
 
     ParsedDomainList {
         domains,

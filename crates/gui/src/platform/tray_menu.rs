@@ -217,7 +217,7 @@ fn freeze_submenu(s: &Status, now: f64) -> Item {
             )));
         } else {
             children.push(Item::new(
-                "Skip next scheduled freeze",
+                "Skip next scheduled freeze…",
                 Action::SkipNextFreeze,
             ));
         }

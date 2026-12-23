@@ -56,7 +56,11 @@ impl ImmediateSection {
         let immediate_group = adw::PreferencesGroup::builder().title("Freeze now").build();
         immediate_group.add(&custom);
 
-        let until_preview = gtk::Label::builder().css_classes(["muted-text"]).build();
+        let until_preview = gtk::Label::builder()
+            .css_classes(["muted-text"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
         let until = UntilPicker::new(
             "Freeze until date",
             Some(until_preview.upcast_ref()),

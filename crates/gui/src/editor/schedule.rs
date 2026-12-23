@@ -13,8 +13,8 @@ use super::{Editor, boxed_list, group};
 use crate::a11y;
 use crate::dialogs;
 use crate::util::{
-    FormError, decorative_icon, icon_button, pill, rebuild_listbox, schedule_paused_pill_text,
-    set_control_name, set_row_key, text_button_labeled,
+    FormError, WrappingActionRow, decorative_icon, icon_button, pill, rebuild_listbox,
+    schedule_paused_pill_text, set_control_name, set_row_key, text_button_labeled,
 };
 use crate::widgets::schedule::ScheduleGrid;
 
@@ -697,15 +697,8 @@ pub(super) fn build_schedule_group(ed: &Rc<Editor>) -> (adw::PreferencesGroup, a
     (sched_group, sched_hint)
 }
 
-fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title("Temporary pause or skip")
-        .build();
-    let suffix_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> gtk::ListBoxRow {
+    let wrap_row = WrappingActionRow::new("Temporary pause or skip", None, false);
     let paused_pill = pill("", "break");
     let committed_pill = pill("Committed", "locked");
     let skip_btn = text_button_labeled("Skip next", &["flat"], "Skip next scheduled window");
@@ -715,12 +708,11 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
     let resume_btn = text_button_labeled("Resume", &["flat"], "Resume schedule");
     set_control_name(&resume_btn, "resume-schedule");
 
-    suffix_box.append(&paused_pill);
-    suffix_box.append(&committed_pill);
-    suffix_box.append(&skip_btn);
-    suffix_box.append(&pause_btn);
-    suffix_box.append(&resume_btn);
-    row.add_suffix(&suffix_box);
+    wrap_row.add_action(&paused_pill);
+    wrap_row.add_action(&committed_pill);
+    wrap_row.add_action(&skip_btn);
+    wrap_row.add_action(&pause_btn);
+    wrap_row.add_action(&resume_btn);
 
     {
         let (ctx, id) = (ed.ctx.clone(), block_id.to_string());
@@ -750,7 +742,9 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
     let sync = {
         let ctx_weak = Rc::downgrade(&ed.ctx);
         let id = block_id.to_string();
-        let row_weak = row.downgrade();
+        let row_weak = wrap_row.row.downgrade();
+        let title_weak = wrap_row.title.downgrade();
+        let subtitle_weak = wrap_row.subtitle.downgrade();
         let pill_weak = paused_pill.downgrade();
         let committed_weak = committed_pill.downgrade();
         let skip_weak = skip_btn.downgrade();
@@ -760,6 +754,8 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
             let (
                 Some(ctx),
                 Some(row),
+                Some(title),
+                Some(subtitle_lbl),
                 Some(paused_pill),
                 Some(committed_pill),
                 Some(skip_btn),
@@ -768,6 +764,8 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
             ) = (
                 ctx_weak.upgrade(),
                 row_weak.upgrade(),
+                title_weak.upgrade(),
+                subtitle_weak.upgrade(),
                 pill_weak.upgrade(),
                 committed_weak.upgrade(),
                 skip_weak.upgrade(),
@@ -796,12 +794,13 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 &format!("Resume schedule for {}", b.config.name),
             );
             if let Some(paused_text) = schedule_paused_pill_text(&b, now) {
-                row.set_title("Schedule paused");
+                title.set_label("Schedule paused");
                 let subtitle = match b.next_sched_start {
                     Some(next) => format!("Next window: {}", format_time(next)),
                     None => "Resumes automatically".to_string(),
                 };
-                row.set_subtitle(&subtitle);
+                subtitle_lbl.set_label(&subtitle);
+                subtitle_lbl.set_visible(true);
                 paused_pill.set_label(&paused_text);
                 paused_pill.set_visible(true);
                 committed_pill.set_visible(false);
@@ -812,7 +811,7 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 pause_btn.set_visible(true);
                 resume_btn.set_visible(true);
             } else if b.commitment_locked {
-                row.set_title("Schedule committed");
+                title.set_label("Schedule committed");
                 let detail = if b.config.lock.is_strict() {
                     "locked in until the window ends"
                 } else {
@@ -822,7 +821,8 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                     Some(next) => format!("Starts at {} — {detail}", format_time(next)),
                     None => format!("Starts soon — {detail}"),
                 };
-                row.set_subtitle(&subtitle);
+                subtitle_lbl.set_label(&subtitle);
+                subtitle_lbl.set_visible(true);
                 paused_pill.set_visible(false);
                 committed_pill.set_visible(true);
                 skip_btn.set_visible(true);
@@ -832,7 +832,7 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                 pause_btn.set_visible(true);
                 resume_btn.set_visible(false);
             } else {
-                row.set_title("Temporary pause or skip");
+                title.set_label("Temporary pause or skip");
                 let subtitle = match b.next_sched_start {
                     Some(next) => format!("Next scheduled window: {}", format_time(next)),
                     None => {
@@ -840,7 +840,8 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
                             .to_string()
                     }
                 };
-                row.set_subtitle(&subtitle);
+                subtitle_lbl.set_label(&subtitle);
+                subtitle_lbl.set_visible(true);
                 paused_pill.set_visible(false);
                 committed_pill.set_visible(false);
                 skip_btn.set_visible(true);
@@ -854,7 +855,7 @@ fn build_schedule_pause_row(ed: &Rc<Editor>, block_id: &str) -> adw::ActionRow {
     };
     sync();
     ed.ctx.store.subscribe_ui(sync);
-    row
+    wrap_row.row
 }
 
 #[cfg(test)]
