@@ -1085,6 +1085,29 @@ fn sync_app_rows_incremental(
     }
 }
 
+const LINUX_ALLOW_TOGGLE_FALLBACK_ERROR: &str = "This app can't be allowed on Linux. Only system-installed apps, system Flatpaks, and Snaps can be verified for allow-only mode.";
+
+fn apps_group_description(mode: AppMode, caps: &Capabilities) -> String {
+    match mode {
+        AppMode::Block => "Closed as soon as they start while the block is on.".to_string(),
+        AppMode::Allow if caps.app_allowlist => if cfg!(target_os = "linux") {
+            "Every other app is closed while the block is on. On Linux, only system-installed \
+             apps, system Flatpaks, and Snaps can be allowed; apps installed only for your \
+             user account cannot be added. Your desktop and system services keep running; \
+             apps of filter lists stay blocked."
+        } else {
+            "Every other app is closed while the block is on. Your desktop and system \
+             services keep running; apps of filter lists stay blocked."
+        }
+        .to_string(),
+        AppMode::Allow => format!(
+            "Blocking all apps except these isn't available on {} yet. \
+             Apps of filter lists are still blocked.",
+            caps.os
+        ),
+    }
+}
+
 pub(super) fn render_apps(ed: &Rc<Editor>) {
     let (list, mode, can_add) = {
         let draft = ed.draft.borrow();
@@ -1095,37 +1118,17 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
         )
     };
     let caps = ed.ctx.store.capabilities();
-    let (description, add) = match mode {
-        AppMode::Block => (
-            "Closed as soon as they start while the block is on.".to_string(),
-            "Add by process name, e.g. steam",
-        ),
-        AppMode::Allow if caps.app_allowlist => (
-            if cfg!(target_os = "linux") {
-                "Every other app is closed while the block is on. On Linux, allowed apps \
-                 must be root-owned system executables (symlinks resolve automatically), \
-                 system-installed Flatpaks (flatpak:<app-id>), or Snaps (snap:<pkg>_<app>); \
-                 user-installed apps cannot be added. Your desktop and system services keep \
-                 running; apps of filter lists stay blocked."
-            } else {
-                "Every other app is closed while the block is on. Your desktop and system \
-                 services keep running; apps of filter lists stay blocked."
-            }
-            .to_string(),
+    let description = apps_group_description(mode, &caps);
+    let add = match mode {
+        AppMode::Block => "Add by process name, e.g. steam",
+        AppMode::Allow if caps.app_allowlist => {
             if cfg!(target_os = "linux") {
                 "Allow by path or sandbox ID, e.g. /usr/bin/firefox, flatpak:org.mozilla.firefox"
             } else {
                 "Allow by process name, e.g. heptabase"
-            },
-        ),
-        AppMode::Allow => (
-            format!(
-                "Blocking all apps except these isn't available on {} yet. \
-                 Apps of filter lists are still blocked.",
-                caps.os
-            ),
-            "Allow by process name, e.g. heptabase",
-        ),
+            }
+        }
+        AppMode::Allow => "Allow by process name, e.g. heptabase",
     };
     if ed.apps_group.is_sensitive() {
         ed.apps_group.set_description(Some(&description));
@@ -1414,10 +1417,7 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
                                 Some(path) => {
                                     ed2.draft.borrow_mut().add_apps(std::slice::from_ref(path))
                                 }
-                                None => Err(
-                                    "Allow-only mode on Linux requires a root-owned system executable, system Flatpak, or Snap."
-                                        .into(),
-                                ),
+                                None => Err(LINUX_ALLOW_TOGGLE_FALLBACK_ERROR.into()),
                             }
                         } else {
                             ed2.draft.borrow_mut().add_apps(&entry.rules)

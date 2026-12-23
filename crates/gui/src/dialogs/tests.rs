@@ -3,7 +3,11 @@ use deepwork_core::lists::{LISTS, RemoteListFetch};
 use deepwork_core::model::{BlockConfig, CustomList, LockKind, MAX_WEBSITES, PomodoroOverride};
 use deepwork_core::protocol::{BlockStatus, ExitCooldownAction, UnlockScope};
 
-use super::apps::format_apps_loaded_announcement;
+use super::apps::{
+    LINUX_ALLOW_UNAVAILABLE_SUBTITLE, format_allow_apps_loaded_announcement,
+    format_allow_search_announcement, format_allow_subtitle, format_apps_loaded_announcement,
+    format_unavailable_section_title,
+};
 use super::confirm::DialogPhase;
 use super::lists::{
     CustomListFeedback, CustomListFormField, FetchedPreview, TruncatedDomains,
@@ -380,6 +384,80 @@ fn format_apps_loaded_announcement_handles_zero_one_and_many() {
     assert_eq!(
         format_apps_loaded_announcement(12, "installed"),
         "Loaded 12 installed apps"
+    );
+}
+
+#[test]
+fn format_allow_subtitles_and_announcements_avoid_raw_sandbox_prefixes_and_jargon() {
+    assert_eq!(
+        format_allow_subtitle("flatpak:org.mozilla.firefox"),
+        "Flatpak · org.mozilla.firefox"
+    );
+    assert_eq!(
+        format_allow_subtitle("snap:obsidian_obsidian"),
+        "Snap · obsidian"
+    );
+    assert_eq!(
+        format_allow_subtitle("snap:chromium_chromedriver"),
+        "Snap · chromium (chromedriver)"
+    );
+    assert_eq!(
+        format_allow_subtitle("/usr/bin/firefox"),
+        "/usr/bin/firefox"
+    );
+
+    for text in [
+        format_allow_subtitle("flatpak:org.mozilla.firefox"),
+        format_allow_subtitle("snap:obsidian_obsidian"),
+        LINUX_ALLOW_UNAVAILABLE_SUBTITLE.to_string(),
+    ] {
+        assert!(!text.contains("flatpak:"));
+        assert!(!text.contains("snap:"));
+        assert!(!text.to_ascii_lowercase().contains("root-owned"));
+        assert!(!text.to_ascii_lowercase().contains("executable"));
+    }
+
+    assert_eq!(
+        format_unavailable_section_title(3),
+        "Unavailable in allow-only mode (3)"
+    );
+
+    assert_eq!(
+        format_allow_apps_loaded_announcement(5, 0, "installed"),
+        "Loaded 5 installed apps"
+    );
+    assert_eq!(
+        format_allow_apps_loaded_announcement(0, 2, "installed"),
+        "No selectable installed apps found, 2 unavailable"
+    );
+    assert_eq!(
+        format_allow_apps_loaded_announcement(1, 3, "running"),
+        "Loaded 1 selectable running app, 3 unavailable"
+    );
+    assert_eq!(
+        format_allow_apps_loaded_announcement(4, 2, "installed"),
+        "Loaded 4 selectable installed apps, 2 unavailable"
+    );
+
+    assert_eq!(
+        format_allow_search_announcement(2, 0, "installed"),
+        "2 matching installed apps"
+    );
+    assert_eq!(
+        format_allow_search_announcement(0, 1, "installed"),
+        "No matching selectable installed apps, 1 unavailable app shown"
+    );
+    assert_eq!(
+        format_allow_search_announcement(0, 3, "installed"),
+        "No matching selectable installed apps, 3 unavailable apps shown"
+    );
+    assert_eq!(
+        format_allow_search_announcement(1, 2, "running"),
+        "1 matching running app, 2 unavailable"
+    );
+    assert_eq!(
+        format_allow_search_announcement(3, 1, "installed"),
+        "3 matching installed apps, 1 unavailable"
     );
 }
 

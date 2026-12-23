@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::{AppMode, FLATPAK_PREFIX, SNAP_PREFIX};
+use deepwork_core::model::{AppMode, FLATPAK_PREFIX, SNAP_PREFIX, parse_snap_app_id};
 use gtk::glib;
 
 use super::timers::DebounceTimer;
@@ -20,12 +20,52 @@ pub(crate) const APP_CHOOSER_PAGE_SIZE: usize = 50;
 
 type OnAppToggle = Rc<dyn Fn(&AppEntry, bool) -> Result<Vec<String>, String>>;
 
+pub(crate) const LINUX_ALLOW_UNAVAILABLE_SUBTITLE: &str =
+    "Only system-installed apps can be verified for allow-only mode";
+
 pub(crate) fn format_apps_loaded_announcement(count: usize, tab_label: &str) -> String {
     match count {
         0 => format!("No {tab_label} apps found"),
         1 => format!("Loaded 1 {tab_label} app"),
         n => format!("Loaded {n} {tab_label} apps"),
     }
+}
+
+pub(crate) fn format_allow_apps_loaded_announcement(
+    compatible: usize,
+    unavailable: usize,
+    tab_label: &str,
+) -> String {
+    if unavailable == 0 {
+        return format_apps_loaded_announcement(compatible, tab_label);
+    }
+    match compatible {
+        0 => format!("No selectable {tab_label} apps found, {unavailable} unavailable"),
+        1 => format!("Loaded 1 selectable {tab_label} app, {unavailable} unavailable"),
+        n => format!("Loaded {n} selectable {tab_label} apps, {unavailable} unavailable"),
+    }
+}
+
+pub(crate) fn format_allow_search_announcement(
+    compatible: usize,
+    unavailable: usize,
+    tab_label: &str,
+) -> String {
+    if unavailable == 0 {
+        return format_search_announcement(compatible, tab_label);
+    }
+    match compatible {
+        0 => match unavailable {
+            1 => format!("No matching selectable {tab_label} apps, 1 unavailable app shown"),
+            n => format!("No matching selectable {tab_label} apps, {n} unavailable apps shown"),
+        },
+        1 => format!("1 matching {tab_label} app, {unavailable} unavailable"),
+        n => format!("{n} matching {tab_label} apps, {unavailable} unavailable"),
+    }
+}
+
+pub(crate) fn format_unavailable_section_title(count: usize) -> String {
+    format!("Unavailable in allow-only mode ({count})")
 }
 
 struct CheckEntry {
@@ -152,6 +192,47 @@ pub(crate) fn app_list_placeholder_text(query: &str, tab_label: &str) -> String 
     }
 }
 
+fn app_list_placeholder_text_with_unavailable(
+    query: &str,
+    tab_label: &str,
+    unavailable_matches: usize,
+) -> String {
+    if unavailable_matches == 0 {
+        return app_list_placeholder_text(query, tab_label);
+    }
+    if query.is_empty() {
+        "No selectable apps found".to_string()
+    } else {
+        "No matching selectable apps".to_string()
+    }
+}
+
+#[derive(Clone)]
+struct TabSearchIndex {
+    compatible: Rc<Vec<String>>,
+    unavailable: Rc<Vec<String>>,
+}
+
+fn partition_entries_for_mode(
+    entries: &[AppEntry],
+    mode: AppMode,
+) -> (Vec<AppEntry>, Vec<AppEntry>) {
+    if cfg!(target_os = "linux") && mode == AppMode::Allow {
+        let mut compatible = Vec::with_capacity(entries.len());
+        let mut unavailable = Vec::new();
+        for entry in entries {
+            if entry.allow_path.is_some() {
+                compatible.push(entry.clone());
+            } else {
+                unavailable.push(entry.clone());
+            }
+        }
+        (compatible, unavailable)
+    } else {
+        (entries.to_vec(), Vec::new())
+    }
+}
+
 fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
     let linux_allow = cfg!(target_os = "linux") && mode == AppMode::Allow;
     Rc::new(
@@ -174,11 +255,15 @@ fn app_haystacks(entries: &[AppEntry], mode: AppMode) -> Rc<Vec<String>> {
     )
 }
 
-fn format_allow_subtitle(rule: &str) -> String {
-    if rule.starts_with(FLATPAK_PREFIX) {
-        format!("Flatpak · {rule}")
-    } else if rule.starts_with(SNAP_PREFIX) {
-        format!("Snap · {rule}")
+pub(crate) fn format_allow_subtitle(rule: &str) -> String {
+    if let Some(id) = rule.strip_prefix(FLATPAK_PREFIX) {
+        format!("Flatpak · {id}")
+    } else if let Some(id) = rule.strip_prefix(SNAP_PREFIX) {
+        match parse_snap_app_id(id) {
+            Some((pkg, app)) if pkg == app => format!("Snap · {pkg}"),
+            Some((pkg, app)) => format!("Snap · {pkg} ({app})"),
+            None => format!("Snap · {id}"),
+        }
     } else {
         rule.to_string()
     }
@@ -196,6 +281,33 @@ struct AppListPager {
     on_toggle: OnAppToggle,
 }
 
+struct UnavailableSectionState {
+    entries: Rc<Vec<AppEntry>>,
+    haystacks: Rc<Vec<String>>,
+    matching: Vec<usize>,
+    materialized: usize,
+    rows: Vec<gtk::Widget>,
+    more_row: Option<adw::ButtonRow>,
+    expander: adw::ExpanderRow,
+    container: gtk::ListBox,
+    mode: AppMode,
+    controller: Rc<PickerController>,
+    on_toggle: OnAppToggle,
+    user_expanded: bool,
+}
+
+impl UnavailableSectionState {
+    fn clear_rows(&mut self) {
+        for row in self.rows.drain(..) {
+            self.expander.remove(&row);
+        }
+        if let Some(more) = self.more_row.take() {
+            self.expander.remove(&more);
+        }
+        self.materialized = 0;
+    }
+}
+
 fn build_chooser_row(
     e: &AppEntry,
     mode: AppMode,
@@ -207,12 +319,7 @@ fn build_chooser_row(
     let (subtitle, compatible) = if linux_allow {
         match &e.allow_path {
             Some(path) => (glib_escape(&format_allow_subtitle(path)), true),
-            None => (
-                glib_escape(
-                    "Requires a root-owned system executable, system Flatpak, or Snap for allow-only mode",
-                ),
-                false,
-            ),
+            None => (glib_escape(LINUX_ALLOW_UNAVAILABLE_SUBTITLE), false),
         }
     } else {
         (glib_escape(&e.detail), true)
@@ -311,8 +418,8 @@ fn append_next_page(pager: &Rc<RefCell<AppListPager>>) {
     }
 }
 
-fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) {
-    {
+fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) -> usize {
+    let matched = {
         let mut p_guard = pager.borrow_mut();
         let p = &mut *p_guard;
         let needle = query.to_lowercase();
@@ -331,13 +438,91 @@ fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) {
         }
         p.materialized = 0;
         p.more_row = None;
-    }
+        p.matching.len()
+    };
     append_next_page(pager);
+    matched
 }
 
+fn append_next_unavailable_page(section: &Rc<RefCell<UnavailableSectionState>>) {
+    let mut s = section.borrow_mut();
+    if !s.expander.is_expanded() || s.materialized >= s.matching.len() {
+        return;
+    }
+    if let Some(more) = s.more_row.take() {
+        s.expander.remove(&more);
+    }
+    let end = (s.materialized + APP_CHOOSER_PAGE_SIZE).min(s.matching.len());
+    for i in s.materialized..end {
+        let entry = &s.entries[s.matching[i]];
+        let row = build_chooser_row(entry, s.mode, &s.controller, &s.on_toggle);
+        s.expander.add_row(&row);
+        s.rows.push(row.upcast());
+    }
+    s.materialized = end;
+    let remaining = s.matching.len() - s.materialized;
+    if remaining > 0 {
+        let next = remaining.min(APP_CHOOSER_PAGE_SIZE);
+        let more = adw::ButtonRow::builder()
+            .title(format!("Show {next} more ({remaining} remaining)"))
+            .build();
+        set_row_key(&more, "__more_unavailable__");
+        let section_weak = Rc::downgrade(section);
+        more.connect_activated(move |_| {
+            if let Some(section) = section_weak.upgrade() {
+                append_next_unavailable_page(&section);
+            }
+        });
+        s.expander.add_row(&more);
+        s.more_row = Some(more);
+    }
+}
+
+fn reset_unavailable_filter(
+    section: &Rc<RefCell<UnavailableSectionState>>,
+    programmatic_expand: &Rc<Cell<bool>>,
+    query: &str,
+    compatible_matches: usize,
+) -> usize {
+    let (count, target_expanded, expander) = {
+        let mut s_guard = section.borrow_mut();
+        let s = &mut *s_guard;
+        let needle = query.to_lowercase();
+        s.matching.clear();
+        if needle.is_empty() {
+            s.matching.extend(0..s.entries.len());
+        } else {
+            for (idx, hay) in s.haystacks.iter().enumerate() {
+                if hay.contains(needle.as_str()) {
+                    s.matching.push(idx);
+                }
+            }
+        }
+        s.clear_rows();
+        let count = s.matching.len();
+        s.container.set_visible(count > 0);
+        s.expander
+            .set_title(&glib_escape(&format_unavailable_section_title(count)));
+        let auto_expand = !needle.is_empty() && compatible_matches == 0 && count > 0;
+        let target_expanded = auto_expand || s.user_expanded;
+        (count, target_expanded, s.expander.clone())
+    };
+    if expander.is_expanded() != target_expanded {
+        programmatic_expand.set(true);
+        expander.set_expanded(target_expanded);
+        programmatic_expand.set(false);
+    }
+    if expander.is_expanded() {
+        append_next_unavailable_page(section);
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
 fn app_list(
-    entries: &[AppEntry],
-    names: Rc<Vec<String>>,
+    compatible_entries: Vec<AppEntry>,
+    unavailable_entries: Vec<AppEntry>,
+    index: TabSearchIndex,
     tab_label: &'static str,
     mode: AppMode,
     controller: Rc<PickerController>,
@@ -360,25 +545,94 @@ fn app_list(
     list.set_placeholder(Some(&placeholder));
 
     let pager = Rc::new(RefCell::new(AppListPager {
-        entries: Rc::new(entries.to_vec()),
-        haystacks: names,
-        matching: Vec::with_capacity(entries.len()),
+        matching: Vec::with_capacity(compatible_entries.len()),
+        entries: Rc::new(compatible_entries),
+        haystacks: index.compatible,
         materialized: 0,
         more_row: None,
         list: list.clone(),
         mode,
-        controller,
-        on_toggle,
+        controller: controller.clone(),
+        on_toggle: on_toggle.clone(),
     }));
-    reset_filter_and_render(&pager, initial_query.as_str());
+    let initial_compatible_matches = reset_filter_and_render(&pager, initial_query.as_str());
+
+    let unavailable_section = if !unavailable_entries.is_empty() {
+        let unavailable_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .valign(gtk::Align::Start)
+            .build();
+        unavailable_list.add_css_class("boxed-list");
+
+        let expander = adw::ExpanderRow::builder()
+            .title(glib_escape(&format_unavailable_section_title(
+                unavailable_entries.len(),
+            )))
+            .subtitle(glib_escape("Only system-installed apps can be verified"))
+            .expanded(false)
+            .build();
+        unavailable_list.append(&expander);
+
+        let programmatic_expand = Rc::new(Cell::new(false));
+        let section = Rc::new(RefCell::new(UnavailableSectionState {
+            matching: Vec::with_capacity(unavailable_entries.len()),
+            entries: Rc::new(unavailable_entries),
+            haystacks: index.unavailable,
+            materialized: 0,
+            rows: Vec::new(),
+            more_row: None,
+            expander: expander.clone(),
+            container: unavailable_list.clone(),
+            mode,
+            controller,
+            on_toggle,
+            user_expanded: false,
+        }));
+        {
+            let section = section.clone();
+            let programmatic_expand = programmatic_expand.clone();
+            expander.connect_expanded_notify(move |exp| {
+                if !programmatic_expand.get() {
+                    section.borrow_mut().user_expanded = exp.is_expanded();
+                }
+                if exp.is_expanded() {
+                    append_next_unavailable_page(&section);
+                }
+            });
+        }
+        let initial_unavailable_matches = reset_unavailable_filter(
+            &section,
+            &programmatic_expand,
+            initial_query.as_str(),
+            initial_compatible_matches,
+        );
+        placeholder.set_label(&app_list_placeholder_text_with_unavailable(
+            initial_query.as_str(),
+            tab_label,
+            initial_unavailable_matches,
+        ));
+        Some((unavailable_list, section, programmatic_expand))
+    } else {
+        None
+    };
 
     let clamp = adw::Clamp::builder()
-        .child(&list)
         .margin_top(12)
         .margin_bottom(24)
         .margin_start(12)
         .margin_end(12)
         .build();
+    if let Some((ref unavailable_list, _, _)) = unavailable_section {
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .build();
+        content.append(&list);
+        content.append(unavailable_list);
+        clamp.set_child(Some(&content));
+    } else {
+        clamp.set_child(Some(&list));
+    }
     let scrolled = gtk::ScrolledWindow::builder()
         .child(&clamp)
         .vexpand(true)
@@ -395,13 +649,27 @@ fn app_list(
     {
         let pager = pager.clone();
         let scrolled_weak = scrolled.downgrade();
+        let unavailable_pair = unavailable_section.map(|(_, s, p)| (s, p));
         search.connect_search_changed(move |s| {
             let text = s.text();
-            placeholder.set_label(&app_list_placeholder_text(text.as_str(), tab_label));
             if let Some(scrolled) = scrolled_weak.upgrade() {
                 scrolled.vadjustment().set_value(0.0);
             }
-            reset_filter_and_render(&pager, text.as_str());
+            let compatible_matches = reset_filter_and_render(&pager, text.as_str());
+            let unavailable_matches = match &unavailable_pair {
+                Some((section, programmatic_expand)) => reset_unavailable_filter(
+                    section,
+                    programmatic_expand,
+                    text.as_str(),
+                    compatible_matches,
+                ),
+                None => 0,
+            };
+            placeholder.set_label(&app_list_placeholder_text_with_unavailable(
+                text.as_str(),
+                tab_label,
+                unavailable_matches,
+            ));
         });
     }
     scrolled.upcast()
@@ -410,7 +678,7 @@ fn app_list(
 #[allow(clippy::too_many_arguments)]
 fn populate_app_bin(
     bin: &adw::Bin,
-    names: &Rc<RefCell<Option<Rc<Vec<String>>>>>,
+    names: &Rc<RefCell<Option<TabSearchIndex>>>,
     entries: &[AppEntry],
     tab_label: &'static str,
     mode: AppMode,
@@ -418,10 +686,21 @@ fn populate_app_bin(
     on_toggle: OnAppToggle,
     search: &gtk::SearchEntry,
 ) {
-    let haystacks = app_haystacks(entries, mode);
-    *names.borrow_mut() = Some(haystacks.clone());
+    let (compatible, unavailable) = partition_entries_for_mode(entries, mode);
+    let index = TabSearchIndex {
+        compatible: app_haystacks(&compatible, mode),
+        unavailable: app_haystacks(&unavailable, mode),
+    };
+    *names.borrow_mut() = Some(index.clone());
     bin.set_child(Some(&app_list(
-        entries, haystacks, tab_label, mode, controller, on_toggle, search,
+        compatible,
+        unavailable,
+        index,
+        tab_label,
+        mode,
+        controller,
+        on_toggle,
+        search,
     )));
 }
 
@@ -449,8 +728,8 @@ fn build_choose_app_dialog(
         .build();
     let error = FormError::unbound();
     let state = Rc::new(PickerController::new(selected, fixed, error.clone()));
-    let installed_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
-    let running_names: Rc<RefCell<Option<Rc<Vec<String>>>>> = Rc::default();
+    let installed_names: Rc<RefCell<Option<TabSearchIndex>>> = Rc::default();
+    let running_names: Rc<RefCell<Option<TabSearchIndex>>> = Rc::default();
     let debounce = DebounceTimer::new(&dialog, DEBOUNCE);
     let schedule_announce = {
         let (ctx, search, stack, installed_names, running_names, debounce) = (
@@ -471,15 +750,20 @@ fn build_choose_app_dialog(
             );
             debounce.schedule(move || {
                 let query = search.text();
-                let (haystacks, tab_label) = match stack.visible_child_name().as_deref() {
+                let (index, tab_label) = match stack.visible_child_name().as_deref() {
                     Some("running") => (running_names.borrow().clone(), "running"),
                     _ => (installed_names.borrow().clone(), "installed"),
                 };
-                let Some(haystacks) = haystacks else {
+                let Some(index) = index else {
                     return;
                 };
-                let count = count_search_matches(&haystacks, query.as_str());
-                let msg = format_search_announcement(count, tab_label);
+                let compatible_count = count_search_matches(&index.compatible, query.as_str());
+                let unavailable_count = count_search_matches(&index.unavailable, query.as_str());
+                let msg = format_allow_search_announcement(
+                    compatible_count,
+                    unavailable_count,
+                    tab_label,
+                );
                 ctx.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
             });
         }
@@ -597,12 +881,16 @@ fn build_choose_app_dialog(
                 if !search.text().is_empty() {
                     schedule_announce();
                 } else {
-                    let (count, tab_label) = if is_running_tab {
-                        (resolved_running.len(), "running")
+                    let (index, tab_label) = if is_running_tab {
+                        (running_names.borrow().clone(), "running")
                     } else {
-                        (resolved_installed.len(), "installed")
+                        (installed_names.borrow().clone(), "installed")
                     };
-                    let msg = format_apps_loaded_announcement(count, tab_label);
+                    let (compatible, unavailable) = index
+                        .map(|idx| (idx.compatible.len(), idx.unavailable.len()))
+                        .unwrap_or((0, 0));
+                    let msg =
+                        format_allow_apps_loaded_announcement(compatible, unavailable, tab_label);
                     ctx_load.announce(&msg, gtk::AccessibleAnnouncementPriority::Medium);
                 }
             }

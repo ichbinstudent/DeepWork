@@ -2,17 +2,18 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use deepwork_core::model::WebsiteMode;
+use deepwork_core::model::{AppMode, WebsiteMode};
 use deepwork_core::protocol::Capabilities;
 use gtk::gio::prelude::*;
 use gtk::{gio, glib};
 
 use super::{
-    IgnoredExceptionsReason, ImportFeedback, PAGE_SIZE, ReadImportError, allow_only_subtitle,
-    filter_and_paginate, format_count, format_domain_search_announcement, format_group_title,
-    format_import_feedback, format_import_summary_with_exceptions, format_show_more_announcement,
-    format_show_more_label, import_file_async, should_show_window_titles,
-    website_group_description, website_group_description_for_rules, window_title_group_description,
+    IgnoredExceptionsReason, ImportFeedback, LINUX_ALLOW_TOGGLE_FALLBACK_ERROR, PAGE_SIZE,
+    ReadImportError, allow_only_subtitle, apps_group_description, filter_and_paginate,
+    format_count, format_domain_search_announcement, format_group_title, format_import_feedback,
+    format_import_summary_with_exceptions, format_show_more_announcement, format_show_more_label,
+    import_file_async, should_show_window_titles, website_group_description,
+    website_group_description_for_rules, window_title_group_description,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -467,4 +468,23 @@ fn window_title_copy_explains_plain_substring_and_wildcards_and_visibility_hides
     assert!(macos_desc.contains("Existing rules are kept"));
     assert!(!should_show_window_titles(&macos, 0));
     assert!(should_show_window_titles(&macos, 1));
+}
+
+#[test]
+fn linux_allow_apps_copy_uses_plain_language_without_sandbox_syntax_or_jargon() {
+    let caps = Capabilities::all("Linux");
+    let desc = apps_group_description(AppMode::Allow, &caps);
+    for text in [desc.as_str(), LINUX_ALLOW_TOGGLE_FALLBACK_ERROR] {
+        assert!(!text.contains("flatpak:<app-id>"));
+        assert!(!text.contains("snap:<pkg>_<app>"));
+        assert!(!text.to_ascii_lowercase().contains("root-owned"));
+        assert!(!text.to_ascii_lowercase().contains("symlink"));
+        assert!(!text.to_ascii_lowercase().contains("executable"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert!(desc.contains("system-installed apps"));
+        assert!(desc.contains("system Flatpaks"));
+        assert!(desc.contains("Snaps"));
+    }
 }
