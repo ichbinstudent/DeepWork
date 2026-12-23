@@ -2130,6 +2130,8 @@ fn cooldown_ready_is_not_duplicated_across_clock_jump() {
 
 #[test]
 fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_events() {
+    use deepwork_core::model::{COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME};
+
     let (mut d, id) = daemon_with(
         BlockConfig {
             lock: LockKind::Cooldown,
@@ -2158,6 +2160,8 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         .as_f64()
         .unwrap();
     assert_eq!(unlock_at, req_t + 5.0 * 60.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 0);
 
     // Enter the claim window: emits exactly one cooldown_ready event.
     d.tick(unlock_at, 1.0, 1.0);
@@ -2169,16 +2173,18 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         1
     );
 
-    // Extend at least 10 consecutive times (12 here) without duplicating cooldown_ready
-    // or unlocking the block automatically.
+    // Extend up to COOLDOWN_CLAIM_MAX_EXTENSIONS (10) consecutive times without
+    // duplicating cooldown_ready or unlocking the block automatically.
     let mut now = unlock_at;
-    for _ in 0..12 {
+    for i in 1..=COOLDOWN_CLAIM_MAX_EXTENSIONS {
         now += 240.0;
         d.runtime_dirty = false;
         let resp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, now);
-        assert!(resp.ok, "extension failed at {now}: {:?}", resp.error);
+        assert!(resp.ok, "extension {i} failed at {now}: {:?}", resp.error);
         assert!(d.runtime_dirty);
         assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, now);
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, i);
         assert_eq!(d.announced_cooldowns.get(&id), Some(&(now.round() as i64)));
 
         let st = d.status(now);
@@ -2199,7 +2205,30 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         );
     }
 
-    // Explicit unlock still succeeds within the extended claim window.
+    // The 11th extension is rejected with Locked without modifying or clearing
+    // the active claim window from the 10th extension.
+    let eleventh_at = now + 10.0;
+    d.runtime_dirty = false;
+    let eleventh = d.handle(
+        Request::ExtendCooldownUnlock { id: id.clone() },
+        eleventh_at,
+    );
+    assert!(!eleventh.ok);
+    assert_eq!(eleventh.error_code, Some(ErrorCode::Locked));
+    assert!(!d.runtime_dirty);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, now);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, unlock_at);
+    assert_eq!(
+        d.p.blocks[0].rt.cooldown_unlock_extensions,
+        COOLDOWN_CLAIM_MAX_EXTENSIONS
+    );
+    assert_eq!(
+        d.status(eleventh_at).blocks[0].cooldown_claim_until,
+        now + COOLDOWN_CLAIM_WINDOW
+    );
+
+    // Explicit unlock still succeeds within the 10th extension's claim window
+    // and clears all cooldown unlock tracking metadata.
     let claim_t = now + COOLDOWN_CLAIM_WINDOW - 5.0;
     assert!(
         d.handle(
@@ -2213,6 +2242,83 @@ fn extend_cooldown_unlock_extends_claim_window_repeatedly_without_duplicate_even
         .ok
     );
     assert!(!d.status(claim_t).blocks[0].session_locked);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, 0);
+
+    // Restart the block and verify the lifetime cap also blocks extensions even
+    // when cooldown_unlock_extensions is below COOLDOWN_CLAIM_MAX_EXTENSIONS.
+    let t2 = claim_t + 10.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            t2,
+        )
+        .ok
+    );
+    let ready2 = t2 + 5.0 * 60.0;
+    d.p.blocks[0].rt.cooldown_unlock_at = ready2 + COOLDOWN_CLAIM_MAX_LIFETIME - 10.0;
+    d.p.blocks[0].rt.cooldown_unlock_first_ready_at = ready2;
+    d.p.blocks[0].rt.cooldown_unlock_extensions = 2;
+    let at_lifetime_cap = ready2 + COOLDOWN_CLAIM_MAX_LIFETIME;
+    let capped = d.handle(
+        Request::ExtendCooldownUnlock { id: id.clone() },
+        at_lifetime_cap,
+    );
+    assert!(!capped.ok);
+    assert_eq!(capped.error_code, Some(ErrorCode::Locked));
+    assert_eq!(
+        d.p.blocks[0].rt.cooldown_unlock_at,
+        ready2 + COOLDOWN_CLAIM_MAX_LIFETIME - 10.0
+    );
+    assert!(
+        d.handle(
+            Request::Unlock {
+                id: id.clone(),
+                response: String::new(),
+                scope: UnlockScope::Session,
+            },
+            at_lifetime_cap + 5.0,
+        )
+        .ok
+    );
+
+    // Legacy runtime state (cooldown_unlock_first_ready_at == 0.0) falls back to
+    // cooldown_unlock_at and still enforces the 10-extension cap.
+    let t3 = at_lifetime_cap + 20.0;
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id.clone(),
+                minutes: 120,
+                pomodoro: None,
+            },
+            t3,
+        )
+        .ok
+    );
+    let legacy_ready = t3 + 10.0;
+    d.p.blocks[0].rt.cooldown_unlock_at = legacy_ready;
+    d.p.blocks[0].rt.cooldown_unlock_first_ready_at = 0.0;
+    d.p.blocks[0].rt.cooldown_unlock_extensions = 0;
+    let mut legacy_now = legacy_ready;
+    for i in 1..=COOLDOWN_CLAIM_MAX_EXTENSIONS {
+        legacy_now += 10.0;
+        let resp = d.handle(Request::ExtendCooldownUnlock { id: id.clone() }, legacy_now);
+        assert!(resp.ok, "legacy extension {i} failed: {:?}", resp.error);
+        assert_eq!(
+            d.p.blocks[0].rt.cooldown_unlock_first_ready_at,
+            legacy_ready
+        );
+        assert_eq!(d.p.blocks[0].rt.cooldown_unlock_extensions, i);
+    }
+    let legacy_eleventh = d.handle(Request::ExtendCooldownUnlock { id }, legacy_now + 10.0);
+    assert!(!legacy_eleventh.ok);
+    assert_eq!(legacy_eleventh.error_code, Some(ErrorCode::Locked));
 }
 
 #[test]

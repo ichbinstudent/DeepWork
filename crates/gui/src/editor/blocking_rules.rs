@@ -1443,10 +1443,14 @@ pub(super) fn build_app_group(ed: &Rc<Editor>, caps: &Capabilities) {
     render_apps(ed);
 }
 
+pub(crate) fn should_show_window_titles(caps: &Capabilities, rule_count: usize) -> bool {
+    caps.window_titles || rule_count > 0
+}
+
 fn window_title_group_description(caps: &Capabilities) -> String {
     if caps.window_titles {
-        "Windows whose title matches a pattern are asked to close while the block is on. \
-         Use * as a wildcard (case-insensitive)."
+        "Windows whose title matches are asked to close while the block is on. \
+         Plain text matches anywhere in a title (case-insensitive); use * for wildcard patterns."
             .to_string()
     } else if caps.os == "Linux" {
         "Blocking by window title isn't available on Wayland sessions yet (supported on \
@@ -1464,6 +1468,13 @@ fn window_title_group_description(caps: &Capabilities) -> String {
 pub(super) fn render_window_titles(ed: &Rc<Editor>) {
     let list = ed.draft.borrow().config.window_titles.clone();
     let caps = ed.ctx.store.capabilities();
+    let visible = should_show_window_titles(&caps, list.len());
+    if !visible {
+        if !ed.add_window_title.text().is_empty() {
+            ed.add_window_title.set_text("");
+        }
+        ed.window_title_error.clear();
+    }
     ed.window_titles_group
         .set_description(Some(&window_title_group_description(&caps)));
     ed.window_titles_group.set_title(&if list.is_empty() {
@@ -1474,9 +1485,14 @@ pub(super) fn render_window_titles(ed: &Rc<Editor>) {
     ed.add_window_title.set_sensitive(caps.window_titles);
     rebuild_listbox(
         &ed.window_titles,
-        &[ed.add_window_title.upcast_ref()],
+        &[
+            ed.add_window_title.upcast_ref(),
+            ed.add_app.upcast_ref(),
+            ed.add_site.upcast_ref(),
+        ],
         |titles_box| {
             titles_box.set_visible(!list.is_empty());
+            ed.window_titles_group.set_visible(visible);
             for pattern in list.iter().rev() {
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(pattern).as_str())

@@ -217,7 +217,7 @@ fn allow_only_apps() {
             app_mode: AppMode::Allow,
             ..Default::default()
         }
-        .blocks_nothing()
+        .blocks_nothing_with(&[])
     );
 
     // Allowing fewer apps is stricter, allowing more is not.
@@ -996,7 +996,16 @@ fn window_title_wildcard_matching_is_case_insensitive() {
     assert!(!window_title_matches("Sports Illustrated", "*sports"));
 
     assert!(window_title_matches("Sports", "sports"));
-    assert!(!window_title_matches("My Sports", "sports"));
+    assert!(window_title_matches("My Sports", "sports"));
+    assert!(window_title_matches(
+        "Lofi Hip Hop - YouTube - Mozilla Firefox",
+        "YouTube"
+    ));
+    assert!(window_title_matches(
+        "Lofi Hip Hop - YouTube — Mozilla Firefox",
+        "youtube"
+    ));
+    assert!(!window_title_matches("GitHub - DeepWork", "YouTube"));
 
     assert!(window_title_matches(
         "Play Steam - Counter-Strike",
@@ -1008,6 +1017,7 @@ fn window_title_wildcard_matching_is_case_insensitive() {
     ));
 
     assert!(!window_title_matches("", "*sports*"));
+    assert!(!window_title_matches("", "YouTube"));
     assert!(!window_title_matches("Sports", ""));
 }
 

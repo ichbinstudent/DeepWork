@@ -543,12 +543,12 @@ fn advance_cooldown_claim(
     let still_locked = b.locked_for_window(ctx.now, ctx.boot, flags.in_window, flags.in_undo_grace)
         || flags.commitment_locked;
     if !still_locked || b.config.lock != LockKind::Cooldown {
-        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.clear_cooldown_unlock();
         ctx.announced_cooldowns.remove(&b.id);
         return true;
     }
     if ctx.now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.clear_cooldown_unlock();
         ctx.announced_cooldowns.remove(&b.id);
         ctx.cooldown_events.push((
             "cooldown_expired",

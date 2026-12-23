@@ -113,7 +113,7 @@ impl Editor {
             .build();
         let add_app = adw::EntryRow::builder().show_apply_button(true).build();
         let add_window_title = adw::EntryRow::builder()
-            .title("Add window title pattern, e.g. *sports*")
+            .title("Add keyword or wildcard pattern, e.g. YouTube or sports*")
             .show_apply_button(true)
             .build();
         let password = adw::PasswordEntryRow::builder()
@@ -237,11 +237,16 @@ impl Editor {
         } else {
             glib::GString::from("")
         };
+        let pending_window_title = if self.add_window_title.is_sensitive() {
+            self.add_window_title.text()
+        } else {
+            glib::GString::from("")
+        };
         draft.is_dirty(
             self.add_site.text().as_str(),
             pending_exception.as_str(),
             self.add_app.text().as_str(),
-            self.add_window_title.text().as_str(),
+            pending_window_title.as_str(),
             self.password.text().as_str(),
         ) || self.hooks.borrow().normalized() != self.original_hooks.normalized()
     }
