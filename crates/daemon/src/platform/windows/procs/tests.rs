@@ -47,12 +47,8 @@ fn formats_helper_command_lines() {
         r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-windows 10,20"#
     );
     assert_eq!(
-        format_helper_command_line(exe, &[CLOSE_WINDOW_TITLES, "deadbeef"]),
-        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-window-titles deadbeef"#
-    );
-    assert_eq!(
-        format_helper_command_line(exe, &[QUERY_SESSION_ACTIVITY]),
-        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --query-session-activity"#
+        format_helper_command_line(exe, &[SESSION_GUARD]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --session-guard"#
     );
     assert_eq!(
         format_helper_command_line(exe, &[]),

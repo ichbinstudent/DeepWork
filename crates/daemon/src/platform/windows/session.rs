@@ -215,7 +215,7 @@ pub(crate) fn session_flags_is_locked(level: u32, session_flags: i32) -> bool {
     level == 1 && session_flags == WTS_SESSIONSTATE_LOCK as i32
 }
 
-fn active_user_sessions() -> Result<Vec<u32>, String> {
+pub(crate) fn active_user_sessions() -> Result<Vec<u32>, String> {
     let mut ptr: *mut WTS_SESSION_INFOW = null_mut();
     let mut count: u32 = 0;
     // SAFETY: valid out pointers; buffer is freed by `WtsBuf`.
