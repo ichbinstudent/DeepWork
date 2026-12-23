@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use super::custom_list::CustomList;
 use super::lock::{
-    COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST,
-    LockKind, UnlockScope, random_text,
+    COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
+    DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_MAX_EXTENSIONS,
+    EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, UnlockScope,
+    random_text,
 };
 use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
@@ -616,6 +617,14 @@ pub struct BlockRuntime {
     /// Timestamp when a pending [`LockKind::Cooldown`] unlock finishes counting
     /// down and enters its claim window (`0.0` = no pending request).
     pub cooldown_unlock_at: f64,
+    /// Initial ready timestamp when the pending cooldown unlock was first armed,
+    /// used to bound total armed lifetime across claim-window extensions (`0.0`
+    /// when unarmed or loaded from a legacy runtime file).
+    #[serde(default)]
+    pub cooldown_first_ready_at: f64,
+    /// Number of times the current cooldown unlock claim window has been extended.
+    #[serde(default)]
+    pub cooldown_extensions: u32,
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
@@ -627,6 +636,41 @@ pub struct BlockRuntime {
     /// date (YYYY-MM-DD) -> seconds of active usage metered toward the daily usage limit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_used: BTreeMap<String, f64>,
+}
+
+impl BlockRuntime {
+    /// Clears all pending cooldown unlock state. Returns `true` if any cooldown
+    /// unlock field was previously set.
+    pub fn clear_cooldown_unlock(&mut self) -> bool {
+        let had = self.cooldown_unlock_at != 0.0
+            || self.cooldown_first_ready_at != 0.0
+            || self.cooldown_extensions != 0;
+        self.cooldown_unlock_at = 0.0;
+        self.cooldown_first_ready_at = 0.0;
+        self.cooldown_extensions = 0;
+        had
+    }
+
+    /// Effective initial ready timestamp for an armed cooldown unlock, falling
+    /// back to `cooldown_unlock_at` for legacy runtime files that predate
+    /// `cooldown_first_ready_at`.
+    pub fn cooldown_effective_first_ready_at(&self) -> f64 {
+        if self.cooldown_first_ready_at > 0.0 {
+            self.cooldown_first_ready_at
+        } else {
+            self.cooldown_unlock_at
+        }
+    }
+
+    /// Returns `true` if the active cooldown unlock claim window is open and
+    /// may still be extended within the extension count and total lifetime bounds.
+    pub fn can_extend_cooldown(&self, now: f64) -> bool {
+        self.cooldown_unlock_at > 0.0
+            && now >= self.cooldown_unlock_at
+            && now < self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+            && self.cooldown_extensions < COOLDOWN_CLAIM_MAX_EXTENSIONS
+            && now < self.cooldown_effective_first_ready_at() + COOLDOWN_CLAIM_MAX_LIFETIME
+    }
 }
 
 /// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.
@@ -1090,6 +1134,16 @@ impl Block {
         }
         let claim_end = self.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
         (now >= self.rt.cooldown_unlock_at && now < claim_end).then_some(claim_end)
+    }
+
+    /// Clears all pending cooldown unlock state on this block's runtime.
+    pub fn clear_cooldown_unlock(&mut self) -> bool {
+        self.rt.clear_cooldown_unlock()
+    }
+
+    /// Whether the active cooldown unlock claim window may still be extended.
+    pub fn cooldown_can_extend(&self, now: f64) -> bool {
+        self.config.lock == LockKind::Cooldown && self.rt.can_extend_cooldown(now)
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {

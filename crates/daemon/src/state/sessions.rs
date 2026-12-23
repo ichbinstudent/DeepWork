@@ -503,7 +503,7 @@ impl Daemon {
             }
             b.rt.undo_grace_until = if grace_until > now { grace_until } else { 0.0 };
         }
-        b.rt.cooldown_unlock_at = 0.0;
+        b.clear_cooldown_unlock();
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.lock_boot_id = boot.to_string();
@@ -754,7 +754,7 @@ impl Daemon {
         b.rt.session_start = 0.0;
         b.rt.pomodoro_override = None;
         b.rt.undo_grace_until = 0.0;
-        b.rt.cooldown_unlock_at = 0.0;
+        b.clear_cooldown_unlock();
         b.rt.session_unlocked_until = 0.0;
         b.rt.exit_cooldowns.clear();
         b.rt.pause_until = 0.0;

@@ -25,8 +25,7 @@ fn reset_block_lock_state(b: &mut Block, new: &BlockConfig, boot: String, now: f
         b.rt.exit_cooldowns.clear();
         runtime_changed = true;
     }
-    if new.lock != LockKind::Cooldown && b.rt.cooldown_unlock_at != 0.0 {
-        b.rt.cooldown_unlock_at = 0.0;
+    if new.lock != LockKind::Cooldown && b.clear_cooldown_unlock() {
         runtime_changed = true;
     }
     // (Re)starting or extending a protection ties a restart lock to this boot.

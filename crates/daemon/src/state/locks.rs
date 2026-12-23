@@ -377,7 +377,7 @@ impl Daemon {
             ));
         }
         if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-            b.rt.cooldown_unlock_at = 0.0;
+            b.clear_cooldown_unlock();
             self.announced_cooldowns.remove(id);
             self.runtime_dirty = true;
             return Err(RequestError::new(
@@ -386,7 +386,7 @@ impl Daemon {
             ));
         }
         grant_unlock_grace(b, scope, now);
-        b.rt.cooldown_unlock_at = 0.0;
+        b.clear_cooldown_unlock();
         self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         self.plan_dirty = true;
@@ -420,6 +420,8 @@ impl Daemon {
         }
         let unlock_at = now + b.config.cooldown_minutes as f64 * 60.0;
         b.rt.cooldown_unlock_at = unlock_at;
+        b.rt.cooldown_first_ready_at = unlock_at;
+        b.rt.cooldown_extensions = 0;
         self.runtime_dirty = true;
         Ok(unlock_at)
     }
@@ -429,7 +431,7 @@ impl Daemon {
         if b.config.lock != LockKind::Cooldown {
             return Err("This block doesn't use a cooldown lock".into());
         }
-        b.rt.cooldown_unlock_at = 0.0;
+        b.clear_cooldown_unlock();
         self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         Ok(())
@@ -454,8 +456,7 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         if !is_locked {
-            if b.rt.cooldown_unlock_at != 0.0 {
-                b.rt.cooldown_unlock_at = 0.0;
+            if b.clear_cooldown_unlock() {
                 self.announced_cooldowns.remove(id);
                 self.runtime_dirty = true;
             }
@@ -480,7 +481,7 @@ impl Daemon {
             ));
         }
         if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-            b.rt.cooldown_unlock_at = 0.0;
+            b.clear_cooldown_unlock();
             self.announced_cooldowns.remove(id);
             self.runtime_dirty = true;
             return Err(RequestError::new(
@@ -488,7 +489,17 @@ impl Daemon {
                 "The unlock claim window expired. Request a new cooldown to unlock.",
             ));
         }
+        if !b.rt.can_extend_cooldown(now) {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "The unlock claim window can't be extended any further. Confirm unlock now or request a new cooldown after it expires.",
+            ));
+        }
+        if b.rt.cooldown_first_ready_at <= 0.0 {
+            b.rt.cooldown_first_ready_at = b.rt.cooldown_unlock_at;
+        }
         b.rt.cooldown_unlock_at = now;
+        b.rt.cooldown_extensions += 1;
         self.announced_cooldowns
             .insert(id.to_string(), now.round() as i64);
         self.runtime_dirty = true;
