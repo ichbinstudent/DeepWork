@@ -616,6 +616,15 @@ pub struct BlockRuntime {
     /// Timestamp when a pending [`LockKind::Cooldown`] unlock finishes counting
     /// down and enters its claim window (`0.0` = no pending request).
     pub cooldown_unlock_at: f64,
+    /// Initial maturity timestamp when the current [`LockKind::Cooldown`] unlock
+    /// request first became ready, used to bound total armed lifetime across
+    /// claim-window extensions (`0.0` = unset / fallback to `cooldown_unlock_at`).
+    #[serde(default)]
+    pub cooldown_unlock_first_ready_at: f64,
+    /// Number of times the current [`LockKind::Cooldown`] unlock claim window has
+    /// been extended.
+    #[serde(default)]
+    pub cooldown_unlock_extensions: u32,
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
@@ -627,6 +636,22 @@ pub struct BlockRuntime {
     /// date (YYYY-MM-DD) -> seconds of active usage metered toward the daily usage limit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_used: BTreeMap<String, f64>,
+}
+
+impl BlockRuntime {
+    /// Returns `true` if any [`LockKind::Cooldown`] unlock state is currently set.
+    pub fn has_cooldown_unlock(&self) -> bool {
+        self.cooldown_unlock_at != 0.0
+            || self.cooldown_unlock_first_ready_at != 0.0
+            || self.cooldown_unlock_extensions != 0
+    }
+
+    /// Clears any pending or ready [`LockKind::Cooldown`] unlock state.
+    pub fn clear_cooldown_unlock(&mut self) {
+        self.cooldown_unlock_at = 0.0;
+        self.cooldown_unlock_first_ready_at = 0.0;
+        self.cooldown_unlock_extensions = 0;
+    }
 }
 
 /// Transparent `serde` helper for `Arc<T>` without enabling `serde/rc`.

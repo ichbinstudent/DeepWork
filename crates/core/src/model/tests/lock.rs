@@ -147,6 +147,8 @@ fn cooldown_config_validation_weakening_and_serde_defaults() {
     assert_eq!(old_cfg.cooldown_minutes, DEFAULT_COOLDOWN_MINUTES);
     let old_rt: BlockRuntime = serde_json::from_str(r#"{"session_until":100.0}"#).unwrap();
     assert_eq!(old_rt.cooldown_unlock_at, 0.0);
+    assert_eq!(old_rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(old_rt.cooldown_unlock_extensions, 0);
     assert_eq!(old_rt.undo_grace_until, 0.0);
 
     // Clamping cooldown_minutes to 5..=120.
