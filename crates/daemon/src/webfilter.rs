@@ -6,6 +6,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::HashSet;
+#[cfg(test)]
 use std::io::{self, Read};
 
 use deepwork_core::model::{redirect_url_host, validate_redirect_url};
@@ -124,8 +125,64 @@ pub struct ClientHelloInfo {
     pub has_ech: bool,
 }
 
+/// Incremental non-blocking TLS ClientHello reader.
+///
+/// Accumulates raw TLS record bytes across partial reads until either the
+/// complete ClientHello handshake message is parsed, a non-ClientHello record
+/// is seen, or `MAX_HELLO` is exceeded.
+#[derive(Default)]
+pub struct ClientHelloReader {
+    raw: Vec<u8>,
+    hs: Vec<u8>,
+    cursor: usize,
+}
+
+impl ClientHelloReader {
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<ClientHelloInfo> {
+        self.raw.extend_from_slice(chunk);
+        loop {
+            if self.raw.len().saturating_sub(self.cursor) < 5 {
+                return None;
+            }
+            if self.raw[self.cursor] != 0x16 {
+                return Some(ClientHelloInfo::default());
+            }
+            let len =
+                u16::from_be_bytes([self.raw[self.cursor + 3], self.raw[self.cursor + 4]]) as usize;
+            let record_end = self.cursor + 5 + len;
+            if self.raw.len() < record_end {
+                if self.raw.len() > MAX_HELLO {
+                    return Some(ClientHelloInfo::default());
+                }
+                return None;
+            }
+            self.hs
+                .extend_from_slice(&self.raw[self.cursor + 5..record_end]);
+            self.cursor = record_end;
+            if self.hs.len() >= 4 {
+                if self.hs[0] != 1 {
+                    return Some(ClientHelloInfo::default());
+                }
+                let need =
+                    4 + (u32::from_be_bytes([0, self.hs[1], self.hs[2], self.hs[3]]) as usize);
+                if self.hs.len() >= need {
+                    return Some(parse_client_hello(&self.hs[..need]));
+                }
+            }
+            if self.cursor > MAX_HELLO {
+                return Some(ClientHelloInfo::default());
+            }
+        }
+    }
+
+    pub fn into_raw(self) -> Vec<u8> {
+        self.raw
+    }
+}
+
 /// Read the complete ClientHello (possibly spread over several records).
 /// Returns everything read plus the parsed ClientHello metadata.
+#[cfg(test)]
 pub fn read_client_hello(r: &mut impl Read) -> io::Result<(Vec<u8>, ClientHelloInfo)> {
     let mut raw = Vec::new();
     let mut hs = Vec::new();

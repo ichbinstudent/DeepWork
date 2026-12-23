@@ -81,7 +81,7 @@ fn relays_end_when_their_site_is_blocked() {
     );
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
-    assert!(shared.relays().is_empty());
+    assert_eq!(shared.active_relays(), 0);
 }
 
 #[test]
@@ -129,16 +129,10 @@ fn relay_shares_sockets_without_duplicating_descriptors() {
     (&browser).read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"pong");
 
-    {
-        let relays = shared.relays();
-        assert_eq!(relays.len(), 1);
-        let relayed = relays.values().next().unwrap();
-        assert_eq!(relayed.sockets[0].as_raw_fd(), client_fd);
-        assert_eq!(relayed.sockets[1].as_raw_fd(), upstream_fd);
-        // Forward pump, reverse pump, and Relayed.sockets share the same Arcs.
-        assert_eq!(Arc::strong_count(&relayed.sockets[0]), 3);
-        assert_eq!(Arc::strong_count(&relayed.sockets[1]), 3);
-    }
+    // The epoll reactor owns client_fd and upstream_fd directly without duplicating descriptors.
+    assert_eq!(shared.active_relays(), 1);
+    assert!(std::fs::metadata(format!("/proc/self/fd/{client_fd}")).is_ok());
+    assert!(std::fs::metadata(format!("/proc/self/fd/{upstream_fd}")).is_ok());
 
     let proxy = Proxy {
         shared: shared.clone(),
@@ -157,7 +151,7 @@ fn relay_shares_sockets_without_duplicating_descriptors() {
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
     assert!(drain(&server).is_empty());
-    assert!(shared.relays().is_empty());
+    assert_eq!(shared.active_relays(), 0);
 }
 
 #[test]
@@ -204,5 +198,5 @@ fn relays_end_when_allowlist_excludes_their_site() {
     );
     done.join().unwrap();
     assert!(drain(&browser).is_empty());
-    assert!(shared.relays().is_empty());
+    assert_eq!(shared.active_relays(), 0);
 }
