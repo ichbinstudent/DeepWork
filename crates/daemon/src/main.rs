@@ -843,7 +843,7 @@ fn run_enforcement_loop(
             (plan, active)
         };
 
-        let outcome = enforcer.apply(&plan);
+        let outcome = enforcer.apply_shared(&plan);
         let website_blocks = enforcer.drain_blocked_websites_attributed();
 
         {
