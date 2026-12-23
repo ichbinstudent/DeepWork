@@ -592,17 +592,28 @@ pub(crate) fn resolve_scheduled_window(
     Ok((start_ts, end_ts))
 }
 
-/// Parse `cancel-scheduled` arguments: `<block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]`.
+/// Parsed arguments for `deepworkctl cancel-scheduled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CancelScheduledArgs<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) at: Option<String>,
+    pub(crate) yes: bool,
+}
+
+/// Parse `cancel-scheduled` arguments: `<block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]`.
 pub(crate) fn parse_cancel_scheduled<'a>(
     rest: &[&'a str],
-) -> Result<(&'a str, Option<String>), String> {
+) -> Result<CancelScheduledArgs<'a>, String> {
     const USAGE_MSG: &str =
-        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>]";
+        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]";
     let mut at: Option<String> = None;
+    let mut yes = false;
     let mut positional = Vec::new();
     let mut iter = rest.iter().copied();
     while let Some(arg) = iter.next() {
-        if arg == "--at" {
+        if arg == "--yes" || arg == "-y" {
+            yes = true;
+        } else if arg == "--at" {
             if at.is_some() {
                 return Err(USAGE_MSG.into());
             }
@@ -619,7 +630,7 @@ pub(crate) fn parse_cancel_scheduled<'a>(
             }
             at = Some(val.to_string());
         } else if arg.starts_with('-') {
-            return Err(format!("unknown flag “{arg}” (expected --at)"));
+            return Err(format!("unknown flag “{arg}” (expected --at or --yes)"));
         } else {
             positional.push(arg);
         }
@@ -627,7 +638,43 @@ pub(crate) fn parse_cancel_scheduled<'a>(
     let [key] = positional.as_slice() else {
         return Err(USAGE_MSG.into());
     };
-    Ok((*key, at))
+    Ok(CancelScheduledArgs { key, at, yes })
+}
+
+/// Prompt for confirmation before cancelling a scheduled session, unless `--yes` was passed.
+pub(crate) fn confirm_cancel_scheduled(
+    block_name: &str,
+    start_ts: f64,
+    yes: bool,
+    is_tty: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<bool, String> {
+    let prompt = format!(
+        "Cancel scheduled session for “{block_name}” at {}?",
+        format_time(start_ts)
+    );
+    confirm_freeze_schedule_action(
+        &prompt,
+        "cancel a scheduled session",
+        yes,
+        is_tty,
+        reader,
+        writer,
+    )
+}
+
+/// Build the retry arguments shown by `report_cooldown` for `cancel-scheduled`.
+pub(crate) fn format_cancel_scheduled_retry_args(key: &str, at: Option<&str>, yes: bool) -> String {
+    let mut parts = vec![key.to_string()];
+    if let Some(spec) = at {
+        parts.push("--at".to_string());
+        parts.push(spec.to_string());
+    }
+    if yes {
+        parts.push("--yes".to_string());
+    }
+    parts.join(" ")
 }
 
 /// Resolve a block start target argument into minutes from `now`, guarding active block extensions.

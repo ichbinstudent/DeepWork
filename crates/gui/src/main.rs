@@ -419,7 +419,10 @@ impl App {
             Action::Freeze(minutes) => {
                 dialogs::confirm_freeze(&self.show(Some("freeze")), minutes);
             }
-            Action::SkipNextFreeze => self.report(|c| c.skip_next_freeze().map(|_| ())),
+            Action::SkipNextFreeze => {
+                let ctx = self.show(Some("freeze"));
+                ctx.skip_next_freeze();
+            }
             Action::PauseSchedule(id) => {
                 with_block(&id, &|ctx, b| dialogs::pause_schedule(ctx, b));
             }
