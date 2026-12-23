@@ -140,3 +140,56 @@ fn action_button_row_avoids_duplicate_tab_stops_and_wires_single_activation() {
         pump_events();
     });
 }
+
+#[test]
+fn wrapping_action_row_exposes_a11y_relations_and_triggers_activation() {
+    run_on_gtk_thread(|| {
+        let wrap_row = WrappingActionRow::new("Social Media", Some("Idle · 12 websites"), true);
+        wrap_row.add_prefix(&dot("blue"));
+        let start_btn = text_button_labeled("Start", &[], "Start Social Media");
+        wrap_row.add_action(&start_btn);
+
+        assert!(wrap_row.row.is_activatable());
+        assert!(wrap_row.row.is_focusable());
+        assert!(wrap_row.title.wraps());
+        assert!(wrap_row.subtitle.wraps());
+        assert!(wrap_row.subtitle.is_visible());
+
+        let row_a11y = wrap_row
+            .row
+            .upcast_ref::<gtk::Widget>()
+            .upcast_ref::<gtk::Accessible>();
+        assert!(gtk::test_accessible_has_relation(
+            row_a11y,
+            gtk::AccessibleRelation::LabelledBy
+        ));
+        assert!(gtk::test_accessible_has_relation(
+            row_a11y,
+            gtk::AccessibleRelation::DescribedBy
+        ));
+
+        assert_eq!(wrap_row.title.label().as_str(), "Social Media");
+        assert_eq!(wrap_row.subtitle.label().as_str(), "Idle · 12 websites");
+
+        let list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        list.append(&wrap_row.row);
+
+        let activated = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        {
+            let activated = activated.clone();
+            list.connect_row_activated(move |_, _| {
+                activated.set(activated.get() + 1);
+            });
+        }
+        wrap_row.row.emit_activate();
+        assert_eq!(activated.get(), 1);
+
+        // Non-activatable rows remain non-focusable so keyboard focus lands on child actions.
+        let static_row = WrappingActionRow::new("Temporary pause or skip", None, false);
+        assert!(!static_row.row.is_activatable());
+        assert!(!static_row.row.is_focusable());
+        assert!(!static_row.subtitle.is_visible());
+    });
+}

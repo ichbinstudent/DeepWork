@@ -59,7 +59,19 @@ pub(super) fn dialog_shell(
 ) -> adw::Dialog {
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
-    tv.set_content(Some(content));
+    if content
+        .upcast_ref::<gtk::Widget>()
+        .is::<gtk::ScrolledWindow>()
+    {
+        tv.set_content(Some(content));
+    } else {
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(content)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .build();
+        tv.set_content(Some(&scroller));
+    }
     adw::Dialog::builder()
         .title(title)
         .content_width(width)

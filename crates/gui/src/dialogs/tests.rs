@@ -1174,3 +1174,45 @@ fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
         pump_gtk_events();
     });
 }
+
+#[test]
+fn dialog_shell_wraps_plain_content_once_and_preserves_existing_scroller() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        // Plain gtk::Box content gets wrapped in a single vertical ScrolledWindow.
+        let plain = super::vbox(12);
+        plain.append(&gtk::Label::new(Some("Body")));
+        let dialog = super::dialog_shell("Plain", 420, &plain);
+        let tv = dialog
+            .child()
+            .and_downcast::<adw::ToolbarView>()
+            .expect("dialog_shell child should be adw::ToolbarView");
+        let scroller = tv
+            .content()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("non-scrolled content should be wrapped in gtk::ScrolledWindow");
+        assert_eq!(scroller.hscrollbar_policy(), gtk::PolicyType::Never);
+        assert!(scroller.propagates_natural_height());
+
+        // Existing gtk::ScrolledWindow is mounted directly without nesting another ScrolledWindow.
+        let inner = super::vbox(12);
+        let existing_scroller = gtk::ScrolledWindow::builder()
+            .child(&inner)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .build();
+        let scrolled_dialog = super::dialog_shell("Scrolled", 480, &existing_scroller);
+        let scrolled_tv = scrolled_dialog
+            .child()
+            .and_downcast::<adw::ToolbarView>()
+            .expect("dialog_shell child should be adw::ToolbarView");
+        let mounted = scrolled_tv
+            .content()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("existing ScrolledWindow should be mounted directly");
+        assert_eq!(
+            mounted.upcast_ref::<gtk::Widget>(),
+            existing_scroller.upcast_ref::<gtk::Widget>(),
+            "dialog_shell must not nest a second ScrolledWindow"
+        );
+    });
+}

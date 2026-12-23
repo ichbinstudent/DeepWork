@@ -20,9 +20,9 @@ use crate::editor;
 use crate::prefs;
 use crate::starters::StarterSection;
 use crate::util::{
-    AsyncFocusGuard, badge, decorative_icon, decorative_lock_icon, dot, glib_escape, icon_button,
-    icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox, row_key,
-    schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
+    AsyncFocusGuard, WrappingActionRow, badge, decorative_icon, decorative_lock_icon, dot,
+    icon_button, icon_button_labeled, idle_block_summary, live_line, pill, rebuild_listbox,
+    row_key, schedule_paused_pill_text, set_control_name, set_row_key, set_visible_with_fallback,
     text_button, text_button_labeled, usage_quota_label,
 };
 use crate::widgets::ring::{COMPACT_MAX_DIAMETER, Ring};
@@ -171,94 +171,42 @@ fn active_row(
     b: &BlockStatus,
     now: f64,
 ) -> (gtk::ListBoxRow, gtk::Label, BlockStatus) {
-    let title = gtk::Label::builder()
-        .label(&b.config.name)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .css_classes(["title"])
-        .build();
-    let subtitle = gtk::Label::builder()
-        .label(live_line(b, now))
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["subtitle", "muted-text", "caption"])
-        .build();
-    let text_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
-        .valign(gtk::Align::Center)
-        .hexpand(true)
-        .build();
-    text_box.append(&title);
-    text_box.append(&subtitle);
-
-    let header_box = gtk::Box::builder()
-        .spacing(12)
-        .valign(gtk::Align::Center)
-        .hexpand(true)
-        .build();
-    header_box.append(&dot(&b.config.color));
-    header_box.append(&text_box);
-
-    let actions = adw::WrapBox::builder()
-        .child_spacing(6)
-        .line_spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+    let wrap_row = WrappingActionRow::new(&b.config.name, Some(&live_line(b, now)), true);
+    wrap_row.add_prefix(&dot(&b.config.color));
 
     let (text, class) = badge(b);
-    actions.append(&pill(text, class));
+    wrap_row.add_action(&pill(text, class));
     if let Some(btn) = break_action_button(ctx, b, now) {
-        actions.append(&btn);
+        wrap_row.add_action(&btn);
     }
-    actions.append(&add_time_button(ctx, b));
-    actions.append(&stop_or_unlock_button(ctx, b, now));
-    actions.append(&decorative_icon("go-next-symbolic"));
+    wrap_row.add_action(&add_time_button(ctx, b));
+    wrap_row.add_action(&stop_or_unlock_button(ctx, b, now));
+    wrap_row.add_action(&decorative_icon("go-next-symbolic"));
 
-    let outer = adw::WrapBox::builder()
-        .child_spacing(12)
-        .line_spacing(8)
-        .margin_top(10)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-    outer.append(&header_box);
-    outer.append(&actions);
-
-    let row = gtk::ListBoxRow::builder()
-        .activatable(true)
-        .child(&outer)
-        .build();
-    set_row_key(&row, &b.id);
-    (row, subtitle, b.clone())
+    set_row_key(&wrap_row.row, &b.id);
+    (wrap_row.row, wrap_row.subtitle, b.clone())
 }
 
-fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
+fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> gtk::ListBoxRow {
     let mut summary = idle_block_summary(b, now);
     if let Some(quota) = usage_quota_label(b) {
         summary.push_str(&format!(" · {quota}"));
     }
-    let row = adw::ActionRow::builder()
-        .title(glib_escape(&b.config.name))
-        .subtitle(glib_escape(&summary))
-        .activatable(true)
-        .build();
-    set_row_key(&row, &b.id);
-    row.add_prefix(&dot(&b.config.color));
+    let wrap_row = WrappingActionRow::new(&b.config.name, Some(&summary), true);
+    set_row_key(&wrap_row.row, &b.id);
+    wrap_row.add_prefix(&dot(&b.config.color));
     if b.usage_metering {
         let (text, class) = badge(b);
-        row.add_suffix(&pill(text, class));
+        wrap_row.add_action(&pill(text, class));
     }
     if b.commitment_locked {
-        row.add_suffix(&pill("Committed", "locked"));
+        wrap_row.add_action(&pill("Committed", "locked"));
     }
     if b.config.lock != LockKind::None {
-        row.add_suffix(&decorative_lock_icon(b.config.lock));
+        wrap_row.add_action(&decorative_lock_icon(b.config.lock));
     }
     if let Some(&[start_ts, _]) = b.upcoming_sessions.first() {
-        row.add_suffix(&pill(&format!("Starts {}", format_time(start_ts)), "break"));
+        wrap_row.add_action(&pill(&format!("Starts {}", format_time(start_ts)), "break"));
         if !b.settings_locked {
             let cancel = text_button_labeled(
                 "Cancel",
@@ -286,12 +234,12 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     );
                 });
             }
-            row.add_suffix(&cancel);
+            wrap_row.add_action(&cancel);
         }
     }
     if b.config.schedule_enabled && !b.config.schedule.is_empty() {
         if let Some(paused_text) = schedule_paused_pill_text(b, now) {
-            row.add_suffix(&pill(&paused_text, "break"));
+            wrap_row.add_action(&pill(&paused_text, "break"));
             let resume = text_button_labeled(
                 "Resume schedule",
                 &["flat"],
@@ -306,7 +254,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     }
                 });
             }
-            row.add_suffix(&resume);
+            wrap_row.add_action(&resume);
         } else {
             let skip = text_button_labeled(
                 "Skip next",
@@ -329,7 +277,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     }
                 });
             }
-            row.add_suffix(&skip);
+            wrap_row.add_action(&skip);
 
             let pause_tooltip = if b.commitment_locked {
                 if b.config.lock.is_strict() {
@@ -354,7 +302,7 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
                     }
                 });
             }
-            row.add_suffix(&pause);
+            wrap_row.add_action(&pause);
         }
     }
     let start = text_button_labeled("Start", &[], &format!("Start {}", b.config.name));
@@ -363,11 +311,9 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
         let (ctx, b) = (ctx.clone(), b.clone());
         start.connect_clicked(move |_| dialogs::start(&ctx, &b, None));
     }
-    row.add_suffix(&start);
-    row.add_suffix(&decorative_icon("go-next-symbolic"));
-    let (ctx, b) = (ctx.clone(), b.clone());
-    row.connect_activated(move |_| editor::open(&ctx, Some(&b)));
-    row
+    wrap_row.add_action(&start);
+    wrap_row.add_action(&decorative_icon("go-next-symbolic"));
+    wrap_row.row
 }
 
 struct HeroWidgets {
@@ -775,6 +721,16 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .selection_mode(gtk::SelectionMode::None)
         .build();
     others_list.add_css_class("boxed-list");
+    {
+        let ctx = ctx.clone();
+        others_list.connect_row_activated(move |_, row| {
+            if let Some(id) = row_key(row)
+                && let Some(b) = ctx.store.block(&id)
+            {
+                editor::open(&ctx, Some(&b));
+            }
+        });
+    }
 
     others.add(&others_list);
     content.append(&others);

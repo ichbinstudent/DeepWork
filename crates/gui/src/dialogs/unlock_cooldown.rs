@@ -456,6 +456,8 @@ pub(super) fn unlock_cooldown(
     let status_label = gtk::Label::builder().wrap(true).xalign(0.0).build();
     let timer_label = gtk::Label::builder()
         .css_classes(["duration-big", "numeric"])
+        .wrap(true)
+        .justify(gtk::Justification::Center)
         .halign(gtk::Align::Center)
         .build();
     let detail_label = gtk::Label::builder()
