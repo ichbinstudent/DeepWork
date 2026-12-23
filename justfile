@@ -114,8 +114,8 @@ namcap:
         echo "warning: 'namcap' not installed; skipping Arch PKGBUILD lint." >&2
     fi
 
-# Run all shell, workflow, Python, container pin, and branch ruleset lints (ci.yml: check)
-lint-scripts: shellcheck actionlint check-py check-ruleset check-containers
+# Run all shell, workflow, Python, branch ruleset, container pin, and Arch PKGBUILD lints (ci.yml: check)
+lint-scripts: shellcheck actionlint check-py check-ruleset check-containers namcap
 
 # Run the portable check suite (no GTK4/libadwaita, cargo-deny, or Linux metadata tools required)
 check-portable: fmt clippy-portable test-portable check-ps1 test-ps1
