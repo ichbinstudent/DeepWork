@@ -299,6 +299,8 @@ fn build_choose_app_dialog(
         .title("Choose apps")
         .content_width(520)
         .content_height(640)
+        .width_request(280)
+        .height_request(240)
         .build();
     let error = FormError::unbound();
     let state = Rc::new(PickerController::new(selected, fixed, error.clone()));
@@ -478,6 +480,15 @@ fn build_choose_app_dialog(
         .stack(&stack)
         .policy(adw::ViewSwitcherPolicy::Wide)
         .build();
+    let compact_bp = adw::Breakpoint::new(
+        adw::BreakpointCondition::parse("max-width: 420sp").expect("condition"),
+    );
+    compact_bp.add_setter(
+        &switcher,
+        "policy",
+        Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
+    );
+    dialog.add_breakpoint(compact_bp);
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
     let search_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)

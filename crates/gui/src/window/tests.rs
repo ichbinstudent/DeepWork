@@ -1659,9 +1659,10 @@ fn editor_duplicates_locked_block_into_unlocked_draft() {
                 name_text = Some(entry.text().to_string());
             }
             if banner_revealed.is_none()
-                && let Some(banner) = w.downcast_ref::<adw::Banner>()
+                && let Some(banner) = w.downcast_ref::<gtk::Revealer>()
+                && banner.has_css_class("locked-banner")
             {
-                banner_revealed = Some(banner.is_revealed());
+                banner_revealed = Some(banner.reveals_child());
             }
         });
         assert_eq!(name_text.as_deref(), Some("Work (Copy)"));
@@ -3436,20 +3437,22 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
         let name_entry = find_name_entry(editor_page.upcast_ref());
         name_entry.set_text("Deep Focus Draft");
 
-        let mut locked_banner: Option<adw::Banner> = None;
+        let mut locked_banner: Option<gtk::Revealer> = None;
         walk_widgets(editor_page.upcast_ref(), &mut |w| {
             if locked_banner.is_none()
-                && let Some(b) = w.downcast_ref::<adw::Banner>()
-                && b.button_label().as_deref() == Some("Unlock…")
+                && let Some(r) = w.downcast_ref::<gtk::Revealer>()
+                && r.has_css_class("locked-banner")
             {
-                locked_banner = Some(b.clone());
+                locked_banner = Some(r.clone());
             }
         });
-        let locked_banner = locked_banner.expect("locked banner with Unlock… button");
-        assert!(locked_banner.is_revealed());
+        let locked_banner = locked_banner.expect("locked banner revealer");
+        assert!(locked_banner.reveals_child());
+        let unlock_btn = find_button_with_label(locked_banner.upcast_ref(), "Unlock…")
+            .expect("locked banner Unlock… button");
 
         let announced = crate::announce::capture_announcements(|| {
-            locked_banner.emit_by_name::<()>("button-clicked", &[]);
+            unlock_btn.emit_clicked();
             let dialog = ctx
                 .window
                 .visible_dialog()
@@ -3474,8 +3477,9 @@ fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
 
         let mut reopened_banner_revealed = false;
         walk_widgets(reopened_page.upcast_ref(), &mut |w| {
-            if let Some(b) = w.downcast_ref::<adw::Banner>()
-                && b.is_revealed()
+            if let Some(r) = w.downcast_ref::<gtk::Revealer>()
+                && r.has_css_class("locked-banner")
+                && r.reveals_child()
             {
                 reopened_banner_revealed = true;
             }
