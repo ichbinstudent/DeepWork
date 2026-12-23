@@ -201,3 +201,63 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
         vec!["3 websites", "2 exceptions", "4 unsupported rules skipped",]
     );
 }
+
+#[test]
+fn decode_strips_utf8_bom_for_native_and_cold_turkey() {
+    let native_bom = b"\xEF\xBB\xBF  {\"format_version\":1,\"blocks\":[],\"settings\":{\"block_doh\":true,\"https_filter\":false}}";
+    let loaded = decode_import_bytes(native_bom).expect("BOM native backup should decode");
+    assert_eq!(loaded.format_version, 1);
+    assert!(loaded.competitor.is_none());
+
+    let ctb_bom = b"\xEF\xBB\xBF {\"name\":\"Social\",\"web\":[\"reddit.com\"]}";
+    let loaded = decode_import_bytes(ctb_bom).expect("BOM Cold Turkey should decode");
+    assert_eq!(loaded.blocks.len(), 1);
+    assert_eq!(loaded.blocks[0].config.websites, vec!["reddit.com"]);
+    assert_eq!(
+        loaded.competitor.map(|c| c.format),
+        Some(CompetitorFormat::ColdTurkey)
+    );
+}
+
+#[test]
+fn decode_preserves_malformed_format_version_errors_for_syntax_and_non_object() {
+    let truncated_native = br#"{"format_version":1,"blocks":["#;
+    let err = decode_import_bytes(truncated_native).unwrap_err();
+    assert!(matches!(err, ImportDecodeError::InvalidBackupJson(_)));
+
+    let array_with_format_version = br#"[{"format_version":1}]"#;
+    let err = decode_import_bytes(array_with_format_version).unwrap_err();
+    assert!(matches!(err, ImportDecodeError::InvalidBackupJson(_)));
+
+    let ctb_only_unsupported = br#"{"name":"Empty","web":["youtube.com/shorts","/regex/"]}"#;
+    let err = decode_import_bytes(ctb_only_unsupported).unwrap_err();
+    assert!(
+        matches!(err, ImportDecodeError::UnrecognizedFormat(ref msg) if msg.contains("2 unsupported rules skipped")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn decode_large_cold_turkey_payload_single_pass() {
+    let mut payload = String::from(r#"{"name":"Large","web":["#);
+    for i in 0..42_000 {
+        if i > 0 {
+            payload.push(',');
+        }
+        payload.push_str(&format!("\"site-{i:05}.example.com\""));
+    }
+    payload.push_str("]}");
+    assert!(
+        payload.len() >= 1024 * 1024 && payload.len() <= MAX_IPC_FRAME,
+        "unexpected fixture size: {}",
+        payload.len()
+    );
+
+    let loaded = decode_import_bytes(payload.as_bytes()).expect("large .ctb should decode");
+    assert_eq!(
+        loaded.competitor.map(|c| c.format),
+        Some(CompetitorFormat::ColdTurkey)
+    );
+    assert_eq!(loaded.blocks.len(), 1);
+    assert!(!loaded.blocks[0].config.websites.is_empty());
+}
