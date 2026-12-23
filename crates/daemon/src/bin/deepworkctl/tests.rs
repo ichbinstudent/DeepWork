@@ -91,13 +91,41 @@ fn freeze_arguments() {
         parse_freeze(&["--yes", "--until=2026-06-15T23:30"]),
         Ok((DurationArg::Until("2026-06-15T23:30".into()), true))
     );
+    assert_eq!(
+        parse_freeze(&["-y", "--yes", "15"]),
+        Ok((DurationArg::Minutes(15), true))
+    );
     assert!(parse_freeze(&[]).is_err());
     assert!(parse_freeze(&["--yes"]).is_err());
-    assert!(parse_freeze(&["abc"]).is_err());
+    assert_eq!(
+        parse_freeze(&["abc"]).unwrap_err(),
+        "minutes must be a number"
+    );
     assert!(parse_freeze(&["15", "20"]).is_err());
-    assert!(parse_freeze(&["15", "--until", "23:30"]).is_err());
-    assert!(parse_freeze(&["--until"]).is_err());
-    assert!(parse_freeze(&["--force", "15"]).is_err());
+    assert_eq!(
+        parse_freeze(&["15", "--until", "23:30"]).unwrap_err(),
+        "specify either minutes or --until, not both"
+    );
+    assert_eq!(
+        parse_freeze(&["--until"]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_freeze(&["--until="]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_freeze(&["--until", "23:00", "--until=23:30"]).unwrap_err(),
+        "usage: deepworkctl freeze [--yes] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>)"
+    );
+    assert_eq!(
+        parse_freeze(&["--force", "15"]).unwrap_err(),
+        "unknown flag “--force” (expected --yes or --until)"
+    );
+    assert_eq!(
+        parse_freeze(&["--at", "14:00", "15"]).unwrap_err(),
+        "unknown flag “--at” (expected --yes or --until)"
+    );
     assert!(USAGE.contains("freeze [--yes] <min>"));
     assert!(USAGE.contains("freeze [--yes] --until"));
 }
@@ -315,10 +343,40 @@ fn cooldown_add_and_start_flags() {
             yes: true,
         }
     );
+    assert_eq!(
+        parse_start(&["-y", "--yes", "Focus", "45"]).unwrap(),
+        StartArgs {
+            key: "Focus",
+            at: None,
+            target: DurationArg::Minutes(45),
+            yes: true,
+        }
+    );
     assert!(parse_start(&["Focus"]).is_err());
-    assert!(parse_start(&["Focus", "abc"]).is_err());
-    assert!(parse_start(&["Focus", "60", "--until", "17:00"]).is_err());
-    assert!(parse_start(&["Focus", "--until"]).is_err());
+    assert_eq!(
+        parse_start(&["Focus", "abc"]).unwrap_err(),
+        "minutes must be a number"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "60", "--until", "17:00"]).unwrap_err(),
+        "specify either minutes or --until, not both"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until"]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until="]).unwrap_err(),
+        "--until requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--until", "17:00", "--until=18:00"]).unwrap_err(),
+        "usage: deepworkctl start <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--force", "60"]).unwrap_err(),
+        "unknown flag “--force” (expected --yes, --at, or --until)"
+    );
 }
 
 #[test]
@@ -2263,8 +2321,18 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
             yes: true,
         }
     );
-    assert!(parse_start(&["Focus", "--at"]).is_err());
-    assert!(parse_start(&["Focus", "--at="]).is_err());
+    assert_eq!(
+        parse_start(&["Focus", "--at"]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--at="]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_start(&["Focus", "--at", "14:00", "--at=15:00", "60"]).unwrap_err(),
+        "usage: deepworkctl start <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] (<min> | --until <HH:MM|YYYY-MM-DDTHH:MM>) [--yes]"
+    );
 
     let zone = fixed_zone(0);
     // 2026-06-15 14:00:00 UTC
@@ -2331,9 +2399,34 @@ fn start_at_and_cancel_scheduled_cli_parsing_and_formatting() {
             yes: true,
         }
     );
-    assert!(parse_cancel_scheduled(&["Focus", "--at"]).is_err());
-    assert!(parse_cancel_scheduled(&["Focus", "--at="]).is_err());
-    assert!(parse_cancel_scheduled(&["Focus", "--force"]).is_err());
+    assert_eq!(
+        parse_cancel_scheduled(&["-y", "--yes", "Focus"]).unwrap(),
+        CancelScheduledArgs {
+            key: "Focus",
+            at: None,
+            yes: true,
+        }
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at"]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at="]).unwrap_err(),
+        "--at requires a time (HH:MM or YYYY-MM-DDTHH:MM)"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--at", "14:00", "--at=15:00"]).unwrap_err(),
+        "usage: deepworkctl cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--force"]).unwrap_err(),
+        "unknown flag “--force” (expected --at or --yes)"
+    );
+    assert_eq!(
+        parse_cancel_scheduled(&["Focus", "--until", "15:00"]).unwrap_err(),
+        "unknown flag “--until” (expected --at or --yes)"
+    );
     assert!(parse_cancel_scheduled(&["--yes"]).is_err());
     assert!(parse_cancel_scheduled(&[]).is_err());
     assert!(USAGE.contains("cancel-scheduled <block> [--at <HH:MM|YYYY-MM-DDTHH:MM>] [--yes]"));
