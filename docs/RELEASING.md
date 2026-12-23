@@ -67,7 +67,7 @@ skip the long manual checks except where the fix touches.
 DeepWork doesn't check for updates itself (it never contacts anything; see
 [PRIVACY.md](PRIVACY.md)). New versions are announced as GitHub releases: users can follow them
 with *Watch → Custom → Releases* on the repository, or the releases feed
-(`https://github.com/ichbinstudent/deepwork/releases.atom`). Package repositories and winget,
+(`https://github.com/ichbinstudent/DeepWork/releases.atom`). Package repositories and winget,
 once available, update DeepWork with the rest of the system.
 
 ## Still to set up

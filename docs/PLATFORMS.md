@@ -99,5 +99,5 @@ DeepWork follows [Semantic Versioning](https://semver.org).
   service refuses data written by a newer one.
 - Running locks stay locked through an update.
 - DeepWork doesn't check for updates itself. New versions are published as
-  [GitHub releases](https://github.com/ichbinstudent/deepwork/releases); follow them with
+  [GitHub releases](https://github.com/ichbinstudent/DeepWork/releases); follow them with
   *Watch → Custom → Releases*, or the releases feed.

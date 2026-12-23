@@ -53,6 +53,9 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 - **Firefox restart tracking and Linux launcher handling**: Track Firefox restarts via the process
   table and surface policy warnings in the GUI and CLI; unwrap Linux `Exec=env` launchers and
   group incompatible allow-only apps.
+- **Canonical repository links**: Updated website, issue tracker, and repository links across the
+  About dialog, documentation, and packaging/installer metadata to point to
+  `https://github.com/ichbinstudent/DeepWork`.
 
 ### Fixed
 
@@ -371,13 +374,13 @@ First release, in beta.
   (including a Microsoft Defender scan), but only lightly by hand on real PCs and desktops.
   Please report what doesn't work.
 - An administrator can always end a block by stopping the service; see the
-  [known limitations](https://github.com/ichbinstudent/deepwork/blob/main/docs/PLATFORMS.md#known-limitations).
+  [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/deepwork/compare/v0.4.1...HEAD
-[0.4.1]: https://github.com/ichbinstudent/deepwork/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/ichbinstudent/deepwork/compare/v0.3.1...v0.4.0
-[0.3.1]: https://github.com/ichbinstudent/deepwork/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/ichbinstudent/deepwork/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ichbinstudent/deepwork/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/ichbinstudent/deepwork/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/ichbinstudent/deepwork/releases/tag/v0.1.0
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/ichbinstudent/DeepWork/releases/tag/v0.1.0

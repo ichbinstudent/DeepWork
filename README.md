@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ichbinstudent/deepwork/actions/workflows/ci.yml"><img src="https://github.com/ichbinstudent/deepwork/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/ichbinstudent/DeepWork/actions/workflows/ci.yml"><img src="https://github.com/ichbinstudent/DeepWork/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
 </p>
 
@@ -131,7 +131,7 @@ confirmation and warns if you're in a group such as `docker` that can still get 
 install DeepWork and the system service together with pacman. Updates arrive
 alongside your regular system updates.
 
-The [releases](https://github.com/ichbinstudent/deepwork/releases) have packages for Debian and
+The [releases](https://github.com/ichbinstudent/DeepWork/releases) have packages for Debian and
 Ubuntu (`.deb`) and Fedora (`.rpm`), which pull in what DeepWork needs and set up the service:
 
 ```sh
@@ -169,8 +169,8 @@ Building needs Rust ≥ 1.92 (via [rustup](https://rustup.rs)) and the developme
 Then, as your normal user (not root):
 
 ```sh
-git clone https://github.com/ichbinstudent/deepwork.git
-cd deepwork
+git clone https://github.com/ichbinstudent/DeepWork.git
+cd DeepWork
 ./install.sh          # builds, then uses sudo to install into /usr/local and start the service
 ```
 

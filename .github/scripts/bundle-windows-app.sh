@@ -81,7 +81,7 @@ mkdir -p "$notices"
     echo "(exact versions are kept at https://repo.msys2.org/mingw/sources/)."
     echo "On request, the DeepWork project provides the corresponding source of"
     echo "these versions for at least three years after a release: ask at"
-    echo "https://github.com/ichbinstudent/deepwork/issues"
+    echo "https://github.com/ichbinstudent/DeepWork/issues"
     echo
 } >"$notices/PACKAGES.txt"
 # One pacman call each (pacman is slow, especially emulated on ARM).

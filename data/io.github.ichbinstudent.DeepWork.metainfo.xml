@@ -23,16 +23,16 @@
     </ul>
   </description>
   <launchable type="desktop-id">io.github.ichbinstudent.DeepWork.desktop</launchable>
-  <url type="homepage">https://github.com/ichbinstudent/deepwork</url>
-  <url type="bugtracker">https://github.com/ichbinstudent/deepwork/issues</url>
+  <url type="homepage">https://github.com/ichbinstudent/DeepWork</url>
+  <url type="bugtracker">https://github.com/ichbinstudent/DeepWork/issues</url>
   <screenshots>
     <screenshot type="default">
       <caption>A running, locked block</caption>
-      <image>https://raw.githubusercontent.com/ichbinstudent/deepwork/main/docs/screenshots/focus.png</image>
+      <image>https://raw.githubusercontent.com/ichbinstudent/DeepWork/main/docs/screenshots/focus.png</image>
     </screenshot>
     <screenshot>
       <caption>Editing a block</caption>
-      <image>https://raw.githubusercontent.com/ichbinstudent/deepwork/main/docs/screenshots/edit.png</image>
+      <image>https://raw.githubusercontent.com/ichbinstudent/DeepWork/main/docs/screenshots/edit.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1"/>

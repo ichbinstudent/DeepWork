@@ -9,7 +9,7 @@ section: utils
 priority: optional
 maintainer: ${MAINTAINER}
 vendor: DeepWork contributors
-homepage: https://github.com/ichbinstudent/deepwork
+homepage: https://github.com/ichbinstudent/DeepWork
 license: GPL-3.0-or-later
 changelog: ${STAGE}/changelog.yml
 description: |
