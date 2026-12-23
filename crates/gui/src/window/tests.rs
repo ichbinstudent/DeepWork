@@ -120,7 +120,7 @@ fn test_app() -> adw::Application {
     })
 }
 
-fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
+pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
     let app = test_app();
     let store = Rc::new(Store::with_client(Client::new(
         "/nonexistent/deepwork-gui-test.sock",
@@ -3222,5 +3222,136 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
             assert_eq!(alert.heading().as_deref(), Some(expected_heading));
             alert.force_close();
         }
+    });
+}
+
+#[test]
+fn stats_page_custom_date_range_error_uses_form_error_widget() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats page should exist in stack");
+
+        // Find the Date range dropdown and switch to Custom range (index 5).
+        let mut dropdowns = Vec::new();
+        walk_widgets(&stats_page, &mut |w| {
+            if let Some(dd) = w.downcast_ref::<gtk::DropDown>() {
+                dropdowns.push(dd.clone());
+            }
+        });
+        let range_dd = dropdowns
+            .into_iter()
+            .find(|dd| dd.selected() == 1)
+            .expect("expected date-range dropdown defaulting to Last 14 days");
+        range_dd.set_selected(5);
+
+        // Locate start_entry (first gtk::Entry in custom date row) and Apply button.
+        let mut entries = Vec::new();
+        walk_widgets(&stats_page, &mut |w| {
+            if let Some(entry) = w.downcast_ref::<gtk::Entry>() {
+                entries.push(entry.clone());
+            }
+        });
+        assert!(entries.len() >= 2, "expected start and end date entries");
+        let start_entry = &entries[0];
+        let apply_btn =
+            find_button_with_label(&stats_page, "Apply").expect("expected Apply button");
+
+        // Enter an invalid date and click Apply.
+        start_entry.set_text("not-a-date");
+        apply_btn.emit_clicked();
+
+        // FormError container (.form-error) should be visible and bound to start_entry.
+        let mut form_errors = Vec::new();
+        walk_widgets(&stats_page, &mut |w| {
+            if w.has_css_class("form-error") {
+                form_errors.push(w.clone());
+            }
+        });
+        assert!(
+            form_errors.iter().any(|w| w.get_visible()),
+            "expected FormError (.form-error) container to be visible on invalid custom date"
+        );
+        assert!(
+            start_entry.has_css_class("error"),
+            "expected start_entry to get .error class from FormError"
+        );
+        assert!(
+            gtk::test_accessible_has_relation(
+                start_entry
+                    .upcast_ref::<gtk::Widget>()
+                    .upcast_ref::<gtk::Accessible>(),
+                gtk::AccessibleRelation::ErrorMessage,
+            ),
+            "expected start_entry to expose AccessibleRelation::ErrorMessage"
+        );
+
+        // Switching back to a preset clears FormError.
+        range_dd.set_selected(1);
+        assert!(
+            !start_entry.has_css_class("error"),
+            "switching away from Custom range should clear FormError"
+        );
+        assert!(
+            form_errors.iter().all(|w| !w.get_visible()),
+            "switching away from Custom range should hide FormError container"
+        );
+    });
+}
+
+#[test]
+fn stats_page_stats_version_bump_updates_summary_tiles() {
+    use deepwork_core::model::today_key;
+    use deepwork_core::protocol::{DayStats, Stats};
+
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats page should exist in stack");
+
+        let today = today_key(deepwork_core::now());
+        let mut stats_v1 = Stats::new();
+        stats_v1.insert(
+            today.clone(),
+            DayStats {
+                focus_seconds: 1800.0, // 30m
+                ..Default::default()
+            },
+        );
+        store.set_stats(stats_v1);
+        let v1 = store.stats_version();
+
+        let has_label = |text: &str| {
+            let mut found = false;
+            walk_widgets(&stats_page, &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.label().as_str() == text
+                {
+                    found = true;
+                }
+            });
+            found
+        };
+        assert!(has_label("30m"), "expected initial 30m summary tile");
+
+        let mut stats_v2 = Stats::new();
+        stats_v2.insert(
+            today,
+            DayStats {
+                focus_seconds: 3600.0, // 1h 00m
+                ..Default::default()
+            },
+        );
+        store.set_stats(stats_v2);
+        assert!(
+            store.stats_version() > v1,
+            "stats_version should increment when focus_seconds changes"
+        );
+        assert!(
+            has_label("1h 00m"),
+            "expected summary tile to update to 1h 00m after stats_version bump"
+        );
     });
 }

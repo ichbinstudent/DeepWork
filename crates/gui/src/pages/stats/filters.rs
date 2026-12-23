@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::protocol::{SessionRecord, Stats, Status};
 
 use crate::a11y;
+use crate::util::FormError;
 use crate::window::Ctx;
 
 use super::export::ExportFilterContext;
@@ -26,7 +27,7 @@ pub(super) struct FilterBarSection {
     start_entry: gtk::Entry,
     end_entry: gtk::Entry,
     apply_custom_btn: gtk::Button,
-    range_error: gtk::Label,
+    range_error: FormError,
     block_options: Rc<RefCell<Vec<BlockOption>>>,
     selected_block_id: Rc<RefCell<Option<String>>>,
     selected_preset: Rc<Cell<DateRangePreset>>,
@@ -110,14 +111,10 @@ impl FilterBarSection {
         custom_row.append(&apply_custom_btn);
         container.append(&custom_row);
 
-        let range_error = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .css_classes(["error", "caption"])
-            .visible(false)
-            .build();
-        container.append(&range_error);
+        let range_error = FormError::new(&start_entry);
+        range_error.clear_on_changed(&start_entry);
+        range_error.clear_on_changed(&end_entry);
+        container.append(range_error.widget());
 
         Self {
             container,
@@ -173,19 +170,21 @@ impl FilterBarSection {
         let (c_start, c_end) = self.applied_custom.borrow().clone();
         match resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now) {
             Ok(r) => {
-                self.range_error.set_visible(false);
+                self.range_error.clear();
                 r
             }
             Err(msg) => {
-                self.range_error.set_label(msg);
-                self.range_error.set_visible(true);
+                if !self.range_error.is_showing(msg) {
+                    let target = range_error_target(msg, &self.start_entry, &self.end_entry);
+                    self.range_error.set_for(target, msg);
+                }
                 resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap()
             }
         }
     }
 
     /// Build the filter context snapshot passed to the export dialog.
-    pub(super) fn export_context(&self, now: f64) -> ExportFilterContext {
+    pub(super) fn export_context(&self, now: f64, query: Option<String>) -> ExportFilterContext {
         let (c_start, c_end) = self.applied_custom.borrow().clone();
         let resolved = resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now)
             .unwrap_or_else(|_| resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap());
@@ -194,6 +193,7 @@ impl FilterBarSection {
             start_date: resolved.start_date,
             end_date: resolved.end_date,
             dates: resolved.dates,
+            query,
         }
     }
 
@@ -238,7 +238,7 @@ impl FilterBarSection {
                 selected_preset.set(preset);
                 custom_row.set_visible(preset == DateRangePreset::Custom);
                 if preset != DateRangePreset::Custom {
-                    range_error.set_visible(false);
+                    range_error.clear();
                 }
                 on_change();
             });
@@ -253,13 +253,13 @@ impl FilterBarSection {
                 let e = end_entry.text().trim().to_string();
                 match resolve_date_range(DateRangePreset::Custom, &s, &e, deepwork_core::now()) {
                     Ok(_) => {
-                        range_error.set_visible(false);
+                        range_error.clear();
                         *applied_custom.borrow_mut() = (s, e);
                         on_change();
                     }
                     Err(msg) => {
-                        range_error.set_label(msg);
-                        range_error.set_visible(true);
+                        let target = range_error_target(msg, &start_entry, &end_entry);
+                        range_error.set_for(target, msg);
                     }
                 }
             });
@@ -273,5 +273,17 @@ impl FilterBarSection {
             }
             self.end_entry.connect_activate(move |_| apply());
         }
+    }
+}
+
+fn range_error_target<'a>(
+    msg: &str,
+    start_entry: &'a gtk::Entry,
+    end_entry: &'a gtk::Entry,
+) -> &'a gtk::Entry {
+    if msg.to_ascii_lowercase().contains("end date") {
+        end_entry
+    } else {
+        start_entry
     }
 }

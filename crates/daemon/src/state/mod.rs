@@ -442,6 +442,7 @@ impl Daemon {
             let recovery_ts = last_wall.unwrap_or(now);
             daemon.finalize_open_sessions(recovery_ts);
         }
+        daemon.backfill_freeze_block_stats(now);
         daemon
     }
 

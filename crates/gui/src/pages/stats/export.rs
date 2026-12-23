@@ -11,12 +11,13 @@ use gtk::gio;
 use crate::window::Ctx;
 
 /// Context describing the user's current active filter on the Statistics page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExportFilterContext {
     pub block_id: Option<String>,
     pub start_date: String,
     pub end_date: String,
     pub dates: Vec<String>,
+    pub query: Option<String>,
 }
 
 /// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`) by prefixing
@@ -167,7 +168,7 @@ pub(super) enum ExportFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExportScope {
+pub(super) enum ExportScope {
     CurrentFilter,
     AllHistory,
 }
@@ -369,6 +370,39 @@ fn export_daily_stats(ctx: &Rc<Ctx>, req: &ExportRequest, file: gio::File, defau
         });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionExportParams {
+    pub block_id: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub query: Option<String>,
+}
+
+pub(super) fn session_export_params(
+    scope: ExportScope,
+    filter: &ExportFilterContext,
+) -> SessionExportParams {
+    match scope {
+        ExportScope::CurrentFilter => SessionExportParams {
+            block_id: filter.block_id.clone(),
+            start_date: Some(filter.start_date.clone()),
+            end_date: Some(filter.end_date.clone()),
+            query: filter
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string),
+        },
+        ExportScope::AllHistory => SessionExportParams {
+            block_id: None,
+            start_date: None,
+            end_date: None,
+            query: None,
+        },
+    }
+}
+
 struct SessionExportJob {
     ctx: Rc<Ctx>,
     file: gio::File,
@@ -377,6 +411,7 @@ struct SessionExportJob {
     block_id: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
+    query: Option<String>,
     acc: Vec<SessionRecord>,
 }
 
@@ -386,22 +421,16 @@ fn export_session_history(
     file: gio::File,
     default_name: String,
 ) {
-    let (block_id, start_date, end_date) = match req.scope {
-        ExportScope::CurrentFilter => (
-            req.filter.block_id.clone(),
-            Some(req.filter.start_date.clone()),
-            Some(req.filter.end_date.clone()),
-        ),
-        ExportScope::AllHistory => (None, None, None),
-    };
+    let params = session_export_params(req.scope, &req.filter);
     fetch_all_sessions_and_write(SessionExportJob {
         ctx: ctx.clone(),
         file,
         default_name,
         format: req.format,
-        block_id,
-        start_date,
-        end_date,
+        block_id: params.block_id,
+        start_date: params.start_date,
+        end_date: params.end_date,
+        query: params.query,
         acc: Vec::new(),
     });
 }
@@ -412,13 +441,14 @@ fn fetch_all_sessions_and_write(mut job: SessionExportJob) {
     let block_id = job.block_id.clone();
     let start_date = job.start_date.clone();
     let end_date = job.end_date.clone();
+    let query = job.query.clone();
     store.fetch_session_history(
         200,
         offset,
         block_id,
         start_date,
         end_date,
-        None,
+        query,
         move |res| match res {
             Ok(page) => {
                 let has_more = page.has_more && !page.sessions.is_empty();
