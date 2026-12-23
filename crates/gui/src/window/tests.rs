@@ -4454,3 +4454,220 @@ fn editor_window_titles_group_hides_when_unsupported_and_empty_and_after_removin
         ctx.blocks_nav.pop();
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::model::EXIT_COOLDOWN_GRACE;
+    use deepwork_core::protocol::{ErrorCode, ExitCooldownAction, Request, Response};
+
+    run_on_gtk_thread(|| {
+        // Case 1: Expired ready window with non-zero local exit_cooldown_until ->
+        // shows Restart Cooldown, hides Extend 1 min, disables Stop Block;
+        // clicking Restart Cooldown sends CancelExit then StopBlock, transitions
+        // back to Counting, hides Restart Cooldown, and moves focus to Keep Running.
+        {
+            let mut initial = make_block("blk-restart", "Deep Focus", true, false);
+            initial.exit_cooldown_until = deepwork_core::now() - EXIT_COOLDOWN_GRACE - 5.0;
+            initial.exit_cooldown_action = Some(ExitCooldownAction::Stop);
+
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let calls_bg = calls.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::CancelExit { .. } => {
+                    calls_bg.lock().unwrap().push("cancel_exit");
+                    let mut b = state_bg.lock().unwrap();
+                    b.exit_cooldown_until = 0.0;
+                    b.exit_cooldown_action = None;
+                    Response::ok(())
+                }
+                Request::StopBlock { .. } => {
+                    calls_bg.lock().unwrap().push("stop_block");
+                    let mut b = state_bg.lock().unwrap();
+                    b.exit_cooldown_until = deepwork_core::now() + 30.0;
+                    b.exit_cooldown_action = Some(ExitCooldownAction::Stop);
+                    Response::refusal(Some(ErrorCode::Cooldown), "Cooldown required")
+                }
+                _ => Response::ok(()),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::confirm_stop(&ctx, &initial);
+            assert!(pump_until(
+                || ctx
+                    .window
+                    .visible_dialog()
+                    .is_some_and(|d| d.title() == "Stop block"),
+                Duration::from_secs(2)
+            ));
+            let dialog = ctx.window.visible_dialog().unwrap();
+            let root = dialog.upcast_ref::<gtk::Widget>();
+            let restart =
+                find_button_with_label(root, "Restart Cooldown").expect("Restart Cooldown button");
+            let extend = find_button_with_label(root, "Extend 1 min").expect("Extend 1 min button");
+            let confirm = find_button_with_label(root, "Stop Block").expect("Stop Block button");
+            let keep = find_button_with_label(root, "Keep Running").expect("Keep Running button");
+
+            assert!(restart.is_visible());
+            assert!(restart.is_sensitive());
+            assert!(restart.has_css_class("pill"));
+            assert!(!restart.has_css_class("destructive-action"));
+            assert!(!restart.has_css_class("suggested-action"));
+            assert!(!extend.is_visible());
+            assert!(!confirm.is_sensitive());
+            assert!(keep.has_css_class("suggested-action"));
+            assert_eq!(
+                dialog.default_widget().as_ref(),
+                Some(keep.upcast_ref::<gtk::Widget>())
+            );
+
+            assert!(restart.grab_focus());
+            restart.emit_clicked();
+
+            assert!(
+                pump_until(|| !restart.is_visible(), Duration::from_secs(2)),
+                "Restart Cooldown should hide once a fresh countdown begins"
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec!["cancel_exit", "stop_block"],
+                "restart should cancel stale local cooldown before re-arming"
+            );
+            assert!(!confirm.is_sensitive());
+            assert!(!extend.is_visible());
+            assert!(
+                crate::util::has_focus_within(&keep),
+                "keyboard focus should move to Keep Running when Restart Cooldown hides"
+            );
+
+            dialog.force_close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+
+        // Case 2: Unexpected RPC error keeps the dialog open with Restart Cooldown available
+        // for retry; subsequent Ok(()) (block no longer gated) closes the dialog and runs on_success.
+        {
+            let mut initial = make_block("blk-restart-err", "Deep Focus", true, false);
+            initial.exit_cooldown_until = deepwork_core::now() - EXIT_COOLDOWN_GRACE - 5.0;
+            initial.exit_cooldown_action = Some(ExitCooldownAction::Stop);
+
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let fail_next = Arc::new(AtomicBool::new(true));
+            let fail_bg = fail_next.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::CancelExit { .. } => {
+                    let mut b = state_bg.lock().unwrap();
+                    b.exit_cooldown_until = 0.0;
+                    b.exit_cooldown_action = None;
+                    Response::ok(())
+                }
+                Request::StopBlock { .. } => {
+                    if fail_bg.swap(false, Ordering::SeqCst) {
+                        Response::refusal(None, "Service temporarily busy")
+                    } else {
+                        state_bg.lock().unwrap().active = false;
+                        Response::ok(())
+                    }
+                }
+                _ => Response::ok(()),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            let succeeded = Rc::new(Cell::new(false));
+            let succeeded_cb = Rc::clone(&succeeded);
+            let id_op = initial.id.clone();
+            crate::dialogs::confirm_action_with_cooldown(
+                &ctx,
+                initial.id.clone(),
+                crate::dialogs::CooldownDialogSpec {
+                    action: ExitCooldownAction::Stop,
+                    window_title: "Stop block".into(),
+                    heading: "Stop “Deep Focus”?".into(),
+                    description: "Cooldown test".into(),
+                    confirm_label: "Stop Block".into(),
+                    ready_detail: "Ready to stop.".into(),
+                    destructive: true,
+                    arm_on_open: true,
+                },
+                Arc::new(move |c| c.stop_block(&id_op)),
+                move || succeeded_cb.set(true),
+            );
+            assert!(pump_until(
+                || ctx
+                    .window
+                    .visible_dialog()
+                    .is_some_and(|d| d.title() == "Stop block"),
+                Duration::from_secs(2)
+            ));
+            let dialog = ctx.window.visible_dialog().unwrap();
+            let root = dialog.upcast_ref::<gtk::Widget>();
+            let restart =
+                find_button_with_label(root, "Restart Cooldown").expect("Restart Cooldown button");
+
+            // First click fails with unexpected error -> stays open and retryable.
+            restart.emit_clicked();
+            assert!(
+                pump_until(
+                    || !fail_next.load(Ordering::SeqCst) && restart.is_sensitive(),
+                    Duration::from_secs(2)
+                ),
+                "Restart Cooldown should become sensitive again for retry after an unexpected error"
+            );
+            assert!(restart.is_visible());
+            assert!(ctx.window.visible_dialog().is_some());
+            assert!(!succeeded.get());
+
+            // Second click succeeds -> closes dialog and runs on_success.
+            restart.emit_clicked();
+            assert!(
+                pump_until(|| succeeded.get(), Duration::from_secs(2)),
+                "on_success should run when restart RPC completes cleanly"
+            );
+            assert!(pump_until(
+                || ctx.window.visible_dialog().is_none(),
+                Duration::from_secs(2)
+            ));
+
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+    });
+}
