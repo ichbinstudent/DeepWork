@@ -22,14 +22,15 @@ struct AutostartCache {
     ids: HashSet<String>,
 }
 
-/// Live executable identity and raw command line used to revalidate cached
-/// process entries across `execve(2)`.
+/// Live executable identity, mount namespace, and raw command line used to
+/// revalidate cached process entries across `execve(2)` and namespace changes.
 #[derive(PartialEq, Eq)]
 struct LiveExec {
     exe_link: PathBuf,
     exe_dev: u64,
     exe_ino: u64,
     exe_uid: u32,
+    mnt_ns: Option<u64>,
     cmdline: Vec<u8>,
 }
 
@@ -38,12 +39,14 @@ impl LiveExec {
         let exe_path = format!("{base}/exe");
         let exe_meta = fs::metadata(&exe_path).ok()?;
         let exe_link = fs::read_link(&exe_path).ok()?;
+        let mnt_ns = fs::metadata(format!("{base}/ns/mnt")).ok().map(|m| m.ino());
         let cmdline = fs::read(format!("{base}/cmdline")).unwrap_or_default();
         Some(Self {
             exe_link,
             exe_dev: exe_meta.dev(),
             exe_ino: exe_meta.ino(),
             exe_uid: exe_meta.uid(),
+            mnt_ns,
             cmdline,
         })
     }
@@ -325,6 +328,7 @@ struct MountInfoEntry<'a> {
     dev: &'a str,
     root: String,
     mount_point: String,
+    mount_options: &'a str,
     fs_type: &'a str,
     super_options: &'a str,
 }
@@ -346,6 +350,7 @@ fn parse_mountinfo(content: &str) -> Vec<MountInfoEntry<'_>> {
             dev: fields[2],
             root: unescape_mountinfo(fields[3]),
             mount_point: unescape_mountinfo(fields[4]),
+            mount_options: fields[5],
             fs_type: fields[sep + 1],
             super_options: fields.get(sep + 3).copied().unwrap_or(""),
         });
@@ -399,15 +404,126 @@ fn is_untrusted_fs(fs_type: &str) -> bool {
     ) || fs_type.starts_with("fuse.")
 }
 
+struct ExeIdentity<'a> {
+    path: &'a str,
+    system_exe: bool,
+    dev: u64,
+    ino: u64,
+}
+
+fn format_dev_id(dev: u64) -> String {
+    format!("{}:{}", libc::major(dev), libc::minor(dev))
+}
+
+fn is_mount_readonly(entry: &MountInfoEntry<'_>) -> bool {
+    entry.mount_options.split(',').any(|o| o == "ro")
+        || entry.super_options.split(',').any(|o| o == "ro")
+}
+
+fn has_readonly_flatpak_info_mount(entries: &[MountInfoEntry<'_>]) -> bool {
+    let covering = entries
+        .iter()
+        .rev()
+        .find(|e| e.mount_point == "/.flatpak-info")
+        .or_else(|| entries.iter().rev().find(|e| e.mount_point == "/"));
+    covering.is_some_and(is_mount_readonly)
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn verify_flatpak_mount_dir(
+    entries: &[MountInfoEntry<'_>],
+    mount_point: &str,
+    canonical_root: &Path,
+    canonical_root_str: &str,
+    root_dev_id: &str,
+    subdir: &str,
+    expected_uid: u32,
+) -> Option<PathBuf> {
+    let entry = entries
+        .iter()
+        .rev()
+        .find(|e| e.mount_point == mount_point)?;
+    if is_untrusted_fs(entry.fs_type) {
+        return None;
+    }
+    let expected_prefix = format!("{canonical_root_str}/{subdir}/");
+    let separate_fs_prefix = format!("/{subdir}/");
+    let effective_root = strip_btrfs_subvol(&entry.root, entry.super_options);
+    let rel = if let Some(r) = effective_root.strip_prefix(&expected_prefix) {
+        Some(r)
+    } else if entry.dev == root_dev_id {
+        effective_root.strip_prefix(&separate_fs_prefix)
+    } else {
+        None
+    }?;
+    if !is_safe_relative_path(rel) {
+        return None;
+    }
+    let base_dir = canonical_root.join(subdir);
+    let canonical_host = fs::canonicalize(base_dir.join(rel)).ok()?;
+    if !canonical_host.starts_with(&base_dir) {
+        return None;
+    }
+    let host_meta = fs::metadata(&canonical_host).ok()?;
+    if !host_meta.is_dir() || host_meta.uid() != expected_uid {
+        return None;
+    }
+    Some(canonical_host)
+}
+
+fn verify_exe_in_host_tree(
+    exe: &ExeIdentity<'_>,
+    mount_prefix: &str,
+    canonical_host_dir: &Path,
+    expected_uid: u32,
+) -> bool {
+    let rel = exe.path.strip_prefix(mount_prefix).or_else(|| {
+        canonical_host_dir
+            .to_str()
+            .and_then(|s| exe.path.strip_prefix(s))
+            .and_then(|r| r.strip_prefix('/'))
+    });
+    let Some(rel) = rel else {
+        return false;
+    };
+    if !is_safe_relative_path(rel) {
+        return false;
+    }
+    let Ok(canonical_exe) = fs::canonicalize(canonical_host_dir.join(rel)) else {
+        return false;
+    };
+    if !canonical_exe.starts_with(canonical_host_dir) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&canonical_exe) else {
+        return false;
+    };
+    meta.is_file() && meta.uid() == expected_uid && meta.dev() == exe.dev && meta.ino() == exe.ino
+}
+
 fn verify_flatpak_sandbox(
     app_id: &str,
+    exe: &ExeIdentity<'_>,
     flatpak_info: &str,
     mountinfo: &str,
     flatpak_root: &Path,
     proc_root_app: Option<&Path>,
     expected_uid: u32,
 ) -> bool {
-    if !is_valid_flatpak_app_id(app_id) || flatpak_info_app_name(flatpak_info) != Some(app_id) {
+    if !exe.system_exe
+        || !is_valid_flatpak_app_id(app_id)
+        || flatpak_info_app_name(flatpak_info) != Some(app_id)
+    {
+        return false;
+    }
+    let entries = parse_mountinfo(mountinfo);
+    if !has_readonly_flatpak_info_mount(&entries) {
         return false;
     }
     let Ok(canonical_root) = fs::canonicalize(flatpak_root) else {
@@ -422,62 +538,212 @@ fn verify_flatpak_sandbox(
     let Some(canonical_root_str) = canonical_root.to_str() else {
         return false;
     };
-    let expected_prefix = format!("{canonical_root_str}/app/{app_id}/");
-    let separate_fs_prefix = format!("/app/{app_id}/");
-    let root_dev_id = format!(
-        "{}:{}",
-        libc::major(root_meta.dev()),
-        libc::minor(root_meta.dev())
-    );
+    let root_dev_id = format_dev_id(root_meta.dev());
 
-    for entry in parse_mountinfo(mountinfo) {
-        if entry.mount_point != "/app" || is_untrusted_fs(entry.fs_type) {
-            continue;
-        }
-        let effective_root = strip_btrfs_subvol(&entry.root, entry.super_options);
-        let rel = if let Some(r) = effective_root.strip_prefix(&expected_prefix) {
-            Some(r)
-        } else if entry.dev == root_dev_id {
-            effective_root.strip_prefix(&separate_fs_prefix)
-        } else {
-            None
+    let Some(canonical_app_host) = verify_flatpak_mount_dir(
+        &entries,
+        "/app",
+        &canonical_root,
+        canonical_root_str,
+        &root_dev_id,
+        &format!("app/{app_id}"),
+        expected_uid,
+    ) else {
+        return false;
+    };
+    if let Some(proc_app) = proc_root_app {
+        let Ok(host_meta) = fs::metadata(&canonical_app_host) else {
+            return false;
         };
-        let Some(rel) = rel else {
-            continue;
+        let Ok(proc_meta) = fs::metadata(proc_app) else {
+            return false;
         };
-        if rel.is_empty()
-            || rel
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        if !proc_meta.is_dir()
+            || proc_meta.uid() != expected_uid
+            || proc_meta.dev() != host_meta.dev()
+            || proc_meta.ino() != host_meta.ino()
         {
+            return false;
+        }
+    }
+
+    if verify_exe_in_host_tree(exe, "/app/", &canonical_app_host, expected_uid) {
+        return true;
+    }
+
+    if let Some(canonical_usr_host) = verify_flatpak_mount_dir(
+        &entries,
+        "/usr",
+        &canonical_root,
+        canonical_root_str,
+        &root_dev_id,
+        "runtime",
+        expected_uid,
+    ) && verify_exe_in_host_tree(exe, "/usr/", &canonical_usr_host, expected_uid)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn unquote_yaml_scalar(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn extract_snap_command_paths(raw: &str) -> Vec<String> {
+    let cleaned = unquote_yaml_scalar(raw);
+    let mut out = Vec::new();
+    for (idx, token) in cleaned.split_whitespace().enumerate() {
+        let token = unquote_yaml_scalar(token);
+        let normalized = token
+            .strip_prefix("$SNAP/")
+            .or_else(|| token.strip_prefix("${SNAP}/"))
+            .or_else(|| (idx == 0).then(|| token.trim_start_matches('/')));
+        if let Some(rel) = normalized
+            && is_safe_relative_path(rel)
+        {
+            out.push(rel.to_string());
+        }
+    }
+    out
+}
+
+/// Parses `name:` and `apps:` command entries from a Snap `meta/snap.yaml`.
+fn parse_snap_yaml(content: &str) -> (Option<String>, HashMap<String, Vec<String>>) {
+    let mut snap_name = None;
+    let mut apps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut in_apps = false;
+    let mut app_indent: Option<usize> = None;
+    let mut current_app: Option<String> = None;
+    let mut in_command_chain = false;
+    let mut chain_indent: usize = 0;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let host_path = canonical_root.join("app").join(app_id).join(rel);
-        let Ok(canonical_host) = fs::canonicalize(&host_path) else {
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_apps = false;
+            current_app = None;
+            in_command_chain = false;
+            if let Some((key, val)) = trimmed.split_once(':') {
+                let key = key.trim();
+                let val = unquote_yaml_scalar(val);
+                if key == "name" && !val.is_empty() {
+                    snap_name = Some(val.to_string());
+                } else if key == "apps" && val.is_empty() {
+                    in_apps = true;
+                    app_indent = None;
+                }
+            }
+            continue;
+        }
+        if !in_apps {
+            continue;
+        }
+        let expected_app_indent = *app_indent.get_or_insert(indent);
+        if indent == expected_app_indent {
+            in_command_chain = false;
+            if let Some((key, _)) = trimmed.split_once(':') {
+                let app_key = unquote_yaml_scalar(key);
+                if !app_key.is_empty() {
+                    current_app = Some(app_key.to_string());
+                    apps.entry(app_key.to_string()).or_default();
+                } else {
+                    current_app = None;
+                }
+            }
+            continue;
+        }
+        if indent < expected_app_indent {
+            in_apps = false;
+            current_app = None;
+            in_command_chain = false;
+            continue;
+        }
+        let Some(ref app_name) = current_app else {
             continue;
         };
-        if !canonical_host.starts_with(&canonical_root) {
-            continue;
-        }
-        let Ok(host_meta) = fs::metadata(&canonical_host) else {
-            continue;
-        };
-        if !host_meta.is_dir() || host_meta.uid() != expected_uid {
-            continue;
-        }
-        if let Some(proc_app) = proc_root_app {
-            let Ok(proc_meta) = fs::metadata(proc_app) else {
-                continue;
-            };
-            if !proc_meta.is_dir()
-                || proc_meta.uid() != expected_uid
-                || proc_meta.dev() != host_meta.dev()
-                || proc_meta.ino() != host_meta.ino()
-            {
+        if in_command_chain && indent >= chain_indent {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let paths = extract_snap_command_paths(item);
+                if let Some(cmds) = apps.get_mut(app_name) {
+                    cmds.extend(paths);
+                }
                 continue;
             }
+            in_command_chain = false;
         }
-        return true;
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let key = key.trim();
+            if key == "command" {
+                let paths = extract_snap_command_paths(val);
+                if let Some(cmds) = apps.get_mut(app_name) {
+                    cmds.extend(paths);
+                }
+            } else if key == "command-chain" {
+                in_command_chain = true;
+                chain_indent = indent;
+            }
+        }
+    }
+    (snap_name, apps)
+}
+
+fn verify_snap_yaml(
+    canonical_rev: &Path,
+    pkg: &str,
+    app: &str,
+    exe_rel: Option<&str>,
+    expected_uid: u32,
+) -> bool {
+    let yaml_path = canonical_rev.join("meta/snap.yaml");
+    match fs::metadata(&yaml_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(meta) if !meta.is_file() || meta.uid() != expected_uid => return false,
+        Ok(_) => {}
+    }
+    let Ok(content) = fs::read_to_string(&yaml_path) else {
+        return false;
+    };
+    let (snap_name, apps) = parse_snap_yaml(&content);
+    if snap_name.as_deref().is_some_and(|n| n != pkg) {
+        return false;
+    }
+    let Some(app_cmds) = apps.get(app) else {
+        return false;
+    };
+    if let Some(rel) = exe_rel {
+        if app_cmds.iter().any(|c| c == rel) {
+            return true;
+        }
+        if apps
+            .iter()
+            .any(|(other_app, cmds)| other_app != app && cmds.iter().any(|c| c == rel))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_approved_snap_base_runtime_exe(path: &str) -> bool {
+    for prefix in ["/usr/bin/", "/bin/", "/usr/lib/snapd/"] {
+        if let Some(rel) = path.strip_prefix(prefix) {
+            return is_safe_relative_path(rel);
+        }
     }
     false
 }
@@ -485,13 +751,12 @@ fn verify_flatpak_sandbox(
 fn verify_snap_sandbox(
     pkg: &str,
     app: &str,
-    exe: &str,
-    system_exe: bool,
+    exe: &ExeIdentity<'_>,
     mountinfo: &str,
     snap_root: &Path,
     expected_uid: u32,
 ) -> bool {
-    if parse_snap_app_id(&format!("{pkg}_{app}")).is_none() {
+    if !exe.system_exe || parse_snap_app_id(&format!("{pkg}_{app}")).is_none() {
         return false;
     }
     let Ok(canonical_root) = fs::canonicalize(snap_root) else {
@@ -515,22 +780,25 @@ fn verify_snap_sandbox(
     }
 
     let entries = parse_mountinfo(mountinfo);
-    let has_squashfs_root = entries
+    let root_squashfs_dev = entries
         .iter()
-        .any(|e| e.mount_point == "/" && e.fs_type == "squashfs");
+        .rev()
+        .find(|e| e.mount_point == "/")
+        .filter(|e| e.fs_type == "squashfs" && is_mount_readonly(e))
+        .map(|e| e.dev);
     let snap_prefix_raw = format!("/snap/{pkg}/");
     let snap_prefix_canon = format!("{canonical_root_str}/{pkg}/");
-    let exe_in_snap =
-        system_exe && (exe.starts_with(&snap_prefix_raw) || exe.starts_with(&snap_prefix_canon));
-    // Require either a strict snap squashfs root mount or a root-owned binary
-    // executing directly from the snap's mount tree so a spoofed user scope on
-    // a host with snaps installed cannot inherit host mounts.
-    if !has_squashfs_root && !exe_in_snap {
-        return false;
+    let exe_dev_id = format_dev_id(exe.dev);
+
+    // Track the topmost mount per mount point so a later non-squashfs overmount
+    // cannot shadow an earlier squashfs mount.
+    let mut topmost_by_mp: HashMap<&str, &MountInfoEntry<'_>> = HashMap::new();
+    for entry in &entries {
+        topmost_by_mp.insert(entry.mount_point.as_str(), entry);
     }
 
-    for entry in entries {
-        if entry.fs_type != "squashfs" {
+    for entry in topmost_by_mp.values() {
+        if entry.fs_type != "squashfs" || !is_mount_readonly(entry) {
             continue;
         }
         let rev = entry
@@ -553,19 +821,42 @@ fn verify_snap_sandbox(
         let Ok(rev_meta) = fs::metadata(&canonical_rev) else {
             continue;
         };
-        if rev_meta.is_dir() && rev_meta.uid() == expected_uid {
+        if !rev_meta.is_dir() || rev_meta.uid() != expected_uid {
+            continue;
+        }
+
+        let rev_prefix_raw = format!("{snap_prefix_raw}{rev}/");
+        let rev_prefix_canon = format!("{snap_prefix_canon}{rev}/");
+        if let Some(rel) = exe
+            .path
+            .strip_prefix(&rev_prefix_raw)
+            .or_else(|| exe.path.strip_prefix(&rev_prefix_canon))
+        {
+            let prefix = if exe.path.starts_with(&rev_prefix_raw) {
+                &rev_prefix_raw
+            } else {
+                &rev_prefix_canon
+            };
+            if verify_exe_in_host_tree(exe, prefix, &canonical_rev, expected_uid)
+                && verify_snap_yaml(&canonical_rev, pkg, app, Some(rel), expected_uid)
+            {
+                return true;
+            }
+            continue;
+        }
+
+        if let Some(squashfs_root_dev) = root_squashfs_dev
+            && is_approved_snap_base_runtime_exe(exe.path)
+            && exe_dev_id == squashfs_root_dev
+            && verify_snap_yaml(&canonical_rev, pkg, app, None, expected_uid)
+        {
             return true;
         }
     }
     false
 }
 
-fn verify_sandbox_from_proc(
-    base: &str,
-    cgroup: &str,
-    exe: &str,
-    system_exe: bool,
-) -> Option<String> {
+fn verify_sandbox_from_proc(base: &str, cgroup: &str, exe: &ExeIdentity<'_>) -> Option<String> {
     let unit = app_unit_from_cgroup(cgroup)?;
     let app_id = app_id_from_cgroup(cgroup)?;
     if unit.starts_with("app-flatpak-") {
@@ -574,6 +865,7 @@ fn verify_sandbox_from_proc(
         let proc_root_app = PathBuf::from(format!("{base}/root/app"));
         verify_flatpak_sandbox(
             &app_id,
+            exe,
             &flatpak_info,
             &mountinfo,
             Path::new("/var/lib/flatpak"),
@@ -584,7 +876,7 @@ fn verify_sandbox_from_proc(
     } else if unit.starts_with("snap.") && unit.ends_with(".scope") {
         let (pkg, app) = parse_snap_app_id(&app_id)?;
         let mountinfo = fs::read_to_string(format!("{base}/mountinfo")).ok()?;
-        verify_snap_sandbox(pkg, app, exe, system_exe, &mountinfo, Path::new("/snap"), 0)
+        verify_snap_sandbox(pkg, app, exe, &mountinfo, Path::new("/snap"), 0)
             .then(|| format!("{SNAP_PREFIX}{pkg}_{app}"))
     } else {
         None
@@ -610,7 +902,13 @@ fn build_proc_details(
     let argv0 = String::from_utf8_lossy(exec.cmdline.split(|b| *b == 0).next().unwrap_or_default())
         .to_string();
     let cgroup = fs::read_to_string(format!("{base}/cgroup")).unwrap_or_default();
-    let verified_sandbox_id = verify_sandbox_from_proc(base, &cgroup, &exe, system_exe);
+    let exe_identity = ExeIdentity {
+        path: &exe,
+        system_exe,
+        dev: exec.exe_dev,
+        ino: exec.exe_ino,
+    };
+    let verified_sandbox_id = verify_sandbox_from_proc(base, &cgroup, &exe_identity);
     Proc {
         pid,
         ppid,
@@ -627,6 +925,7 @@ fn build_proc_details(
         app_id: app_id_from_cgroup(&cgroup),
         app_unit: app_unit_from_cgroup(&cgroup).map(str::to_string),
         verified_sandbox_id,
+        mnt_ns: exec.mnt_ns,
         start_time,
     }
 }
