@@ -682,7 +682,7 @@ fn write_json_with_backup<T: Serialize>(path: &Path, value: &T) -> io::Result<()
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn save_if_needed(
     path: &Path,
     daemon: &RwLock<Daemon>,

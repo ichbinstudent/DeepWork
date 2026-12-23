@@ -329,7 +329,7 @@ pub enum UnlockStep {
     /// Request finished (unlocked, refused, or non-password lock).
     Done(Response),
     /// Password verification must run outside the lock, then complete via
-    /// [`Daemon::finish_password_unlock`].
+    /// `Daemon::finish_password_unlock_synced`.
     VerifyPassword { hash: String },
 }
 

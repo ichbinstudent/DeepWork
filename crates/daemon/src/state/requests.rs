@@ -1,3 +1,4 @@
+#[cfg(test)]
 use deepwork_core::model::{hash_password, verify_password};
 use deepwork_core::protocol::{Request, Response};
 use serde::Serialize;
@@ -83,10 +84,10 @@ impl Daemon {
 
     /// Direct wire-level request handler for unit tests (hashes/verifies inline
     /// without holding an external lock). IPC connections must use
-    /// [`Self::handle_read_to_wire`], [`Self::handle_prehashed_to_wire`], and
-    /// [`Self::begin_unlock`] / [`Self::finish_password_unlock`] so PBKDF2 never
+    /// [`Self::handle_read_to_wire`], `Self::handle_prehashed_to_wire_synced`, and
+    /// `Self::begin_unlock_synced` / `Self::finish_password_unlock_synced` so PBKDF2 never
     /// runs under the lock.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn handle_to_wire(&mut self, req: Request, now: f64) -> Vec<u8> {
         match req {
             Request::Unlock {
@@ -123,6 +124,7 @@ impl Daemon {
     /// Dispatch a request whose password (if any) was already hashed outside the
     /// daemon lock, serializing the response directly to newline-delimited JSON
     /// bytes without building an intermediate `serde_json::Value`. Never invokes PBKDF2.
+    #[cfg(test)]
     pub fn handle_prehashed_to_wire(
         &mut self,
         req: Request,
@@ -133,8 +135,10 @@ impl Daemon {
         self.handle_prehashed_to_wire_synced(req, password_hash, now)
     }
 
-    /// Same as [`Self::handle_prehashed_to_wire`], assuming the caller already
-    /// ran [`Self::sync_clock_and_zone`] for `now`.
+    /// Dispatch a request whose password (if any) was already hashed outside the
+    /// daemon lock, serializing the response directly to newline-delimited JSON
+    /// bytes without building an intermediate `serde_json::Value`, assuming the
+    /// caller already ran [`Self::sync_clock_and_zone`] for `now`. Never invokes PBKDF2.
     pub(crate) fn handle_prehashed_to_wire_synced(
         &mut self,
         req: Request,
