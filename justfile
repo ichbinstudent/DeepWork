@@ -96,7 +96,7 @@ check-py:
     trap 'rm -rf "$tmp_cache"' EXIT HUP INT TERM
     PYTHONPYCACHEPREFIX="$tmp_cache" python3 -m py_compile .github/scripts/*.py
 
-# Validate .github/rulesets/main.json against .github/workflows/ci.yml (ci.yml: check -> Validate branch ruleset)
+# Validate .github/rulesets/main.json against .github/workflows/ci.yml and .github/workflows/codeql.yml (ci.yml: check -> Validate branch ruleset)
 check-ruleset:
     python3 .github/scripts/validate_branch_ruleset.py
 
