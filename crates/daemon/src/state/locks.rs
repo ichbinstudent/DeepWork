@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
 
-use deepwork_core::model::{Block, COOLDOWN_CLAIM_WINDOW, LockKind, UnlockScope, random_text};
+use deepwork_core::model::{
+    Block, COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
+    LockKind, UnlockScope, random_text,
+};
 use deepwork_core::protocol::{ErrorCode, Response};
 
 use super::{Daemon, R, RequestError, UnlockStep, min_typing_seconds, seconds_text, wrap};
@@ -377,7 +380,7 @@ impl Daemon {
             ));
         }
         if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-            b.rt.cooldown_unlock_at = 0.0;
+            b.rt.clear_cooldown_unlock();
             self.announced_cooldowns.remove(id);
             self.runtime_dirty = true;
             return Err(RequestError::new(
@@ -386,7 +389,7 @@ impl Daemon {
             ));
         }
         grant_unlock_grace(b, scope, now);
-        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.clear_cooldown_unlock();
         self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         self.plan_dirty = true;
@@ -420,6 +423,8 @@ impl Daemon {
         }
         let unlock_at = now + b.config.cooldown_minutes as f64 * 60.0;
         b.rt.cooldown_unlock_at = unlock_at;
+        b.rt.cooldown_unlock_first_ready_at = unlock_at;
+        b.rt.cooldown_unlock_extensions = 0;
         self.runtime_dirty = true;
         Ok(unlock_at)
     }
@@ -429,7 +434,7 @@ impl Daemon {
         if b.config.lock != LockKind::Cooldown {
             return Err("This block doesn't use a cooldown lock".into());
         }
-        b.rt.cooldown_unlock_at = 0.0;
+        b.rt.clear_cooldown_unlock();
         self.announced_cooldowns.remove(id);
         self.runtime_dirty = true;
         Ok(())
@@ -454,8 +459,8 @@ impl Daemon {
         }
         let b = self.block_mut(id)?;
         if !is_locked {
-            if b.rt.cooldown_unlock_at != 0.0 {
-                b.rt.cooldown_unlock_at = 0.0;
+            if b.rt.has_cooldown_unlock() {
+                b.rt.clear_cooldown_unlock();
                 self.announced_cooldowns.remove(id);
                 self.runtime_dirty = true;
             }
@@ -480,7 +485,7 @@ impl Daemon {
             ));
         }
         if now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-            b.rt.cooldown_unlock_at = 0.0;
+            b.rt.clear_cooldown_unlock();
             self.announced_cooldowns.remove(id);
             self.runtime_dirty = true;
             return Err(RequestError::new(
@@ -488,6 +493,21 @@ impl Daemon {
                 "The unlock claim window expired. Request a new cooldown to unlock.",
             ));
         }
+        let first_ready = if b.rt.cooldown_unlock_first_ready_at > 0.0 {
+            b.rt.cooldown_unlock_first_ready_at
+        } else {
+            b.rt.cooldown_unlock_at
+        };
+        if b.rt.cooldown_unlock_extensions >= COOLDOWN_CLAIM_MAX_EXTENSIONS
+            || now >= first_ready + COOLDOWN_CLAIM_MAX_LIFETIME
+        {
+            return Err(RequestError::new(
+                ErrorCode::Locked,
+                "The unlock claim window can't be extended any further.",
+            ));
+        }
+        b.rt.cooldown_unlock_first_ready_at = first_ready;
+        b.rt.cooldown_unlock_extensions += 1;
         b.rt.cooldown_unlock_at = now;
         self.announced_cooldowns
             .insert(id.to_string(), now.round() as i64);
