@@ -14,9 +14,9 @@ use crate::a11y;
 use crate::apps;
 use crate::dialogs;
 use crate::util::{
-    AsyncFocusGuard, decorative_gicon, decorative_icon, focus_listbox, has_focus_within,
-    icon_button_labeled, pill, plural, present_alert_dialog_with_focus, rebuild_listbox,
-    set_control_name, set_row_key,
+    AsyncFocusGuard, ReadImportError, decorative_gicon, decorative_icon, focus_listbox,
+    has_focus_within, icon_button_labeled, pill, plural, present_alert_dialog_with_focus,
+    read_file_bounded_async, rebuild_listbox, set_control_name, set_row_key,
 };
 
 pub(crate) const PAGE_SIZE: usize = 100;
@@ -689,88 +689,13 @@ fn render_exceptions(ed: &Rc<Editor>) {
 /// Maximum file size accepted by `Import…` (32 MiB) so accidentally picking
 /// a huge binary file cannot exhaust memory.
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
-const READ_CHUNK_BYTES: usize = 64 * 1024;
-
-#[derive(Debug)]
-enum ReadImportError {
-    Cancelled,
-    TooLarge(usize),
-    Io(glib::Error),
-}
-
-fn classify_gio_error(err: glib::Error) -> ReadImportError {
-    if err.matches(gio::IOErrorEnum::Cancelled) {
-        ReadImportError::Cancelled
-    } else {
-        ReadImportError::Io(err)
-    }
-}
-
-async fn read_file_bounded_async(
-    file: &gio::File,
-    max_bytes: usize,
-    cancellable: &gio::Cancellable,
-) -> Result<Vec<u8>, ReadImportError> {
-    if cancellable.is_cancelled() {
-        return Err(ReadImportError::Cancelled);
-    }
-    let (tx, rx) = async_channel::bounded(1);
-    file.read_async(glib::Priority::DEFAULT, Some(cancellable), move |res| {
-        let _ = tx.send_blocking(res);
-    });
-    let stream = match rx.recv().await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(classify_gio_error(e)),
-        Err(_) => return Err(ReadImportError::Cancelled),
-    };
-
-    let mut buf = Vec::new();
-    loop {
-        if cancellable.is_cancelled() {
-            stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-            return Err(ReadImportError::Cancelled);
-        }
-        let remaining = max_bytes.saturating_sub(buf.len());
-        let chunk_len = READ_CHUNK_BYTES.min(remaining + 1);
-        let (tx, rx) = async_channel::bounded(1);
-        stream.read_bytes_async(
-            chunk_len,
-            glib::Priority::DEFAULT,
-            Some(cancellable),
-            move |res| {
-                let _ = tx.send_blocking(res);
-            },
-        );
-        let chunk = match rx.recv().await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => {
-                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-                return Err(classify_gio_error(e));
-            }
-            Err(_) => {
-                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-                return Err(ReadImportError::Cancelled);
-            }
-        };
-        if chunk.is_empty() {
-            break;
-        }
-        if buf.len() + chunk.len() > max_bytes {
-            stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-            return Err(ReadImportError::TooLarge(max_bytes));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| {});
-    Ok(buf)
-}
 
 async fn import_file_async(
     file: gio::File,
     max_bytes: usize,
     cancellable: gio::Cancellable,
 ) -> Result<lists::ParsedDomainList, ReadImportError> {
-    let bytes = read_file_bounded_async(&file, max_bytes, &cancellable).await?;
+    let bytes = read_file_bounded_async(&file, max_bytes, Some(&cancellable)).await?;
     if cancellable.is_cancelled() {
         return Err(ReadImportError::Cancelled);
     }

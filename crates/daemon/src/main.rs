@@ -827,7 +827,15 @@ fn run_enforcement_loop(
         let mono = steady_seconds();
         let mono_dt = prev_mono.map(|p| (mono - p).max(0.0)).unwrap_or(0.0);
         prev_mono = Some(mono);
-        let activity = enforcer.user_activity();
+        let needs_activity = {
+            let d = daemon.read().unwrap_or_else(|e| e.into_inner());
+            d.needs_user_activity(wall)
+        };
+        let activity = if needs_activity {
+            enforcer.user_activity()
+        } else {
+            None
+        };
         let (plan, user_active) = {
             let mut d = daemon.write().unwrap_or_else(|e| e.into_inner());
             let active = d.is_user_active(activity);
@@ -835,7 +843,7 @@ fn run_enforcement_loop(
             (plan, active)
         };
 
-        let outcome = enforcer.apply(&plan);
+        let outcome = enforcer.apply_shared(&plan);
         let website_blocks = enforcer.drain_blocked_websites_attributed();
 
         {

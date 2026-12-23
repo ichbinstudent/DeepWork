@@ -4,8 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::client::ClientError;
 use deepwork_core::model::MAX_SESSION_MINUTES;
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use deepwork_core::until::{LocalDateTimeTarget, default_until_target, target_to_minutes};
 use deepwork_core::{format_duration, format_time};
 
@@ -14,8 +15,8 @@ use crate::announce::format_duration_announcement;
 use crate::dialogs::timers::DebounceTimer;
 use crate::dialogs::{DEBOUNCE, big_button, bind_spin_activate, dialog_shell, vbox};
 use crate::util::{
-    AsyncFocusGuard, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig, WrapToggleGroup,
-    present_dialog_with_focus,
+    AsyncFocusGuard, FormError, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig,
+    WrapToggleGroup, present_dialog_with_focus,
 };
 use crate::window::Ctx;
 
@@ -124,6 +125,7 @@ struct SingleBlockDialog {
     later_picker: UntilPicker,
     later_end_mode: Cell<u32>,
     pomo: PomodoroSection,
+    submit_error: FormError,
     go: gtk::Button,
     debounce: DebounceTimer,
     in_flight: Cell<bool>,
@@ -159,6 +161,7 @@ impl SingleBlockDialog {
     }
 
     fn on_mode_changed(&self, next_mode: u32) {
+        self.submit_error.clear();
         self.timer.set_mode(next_mode);
         self.sync_mode_visibility();
         let now = deepwork_core::now();
@@ -181,6 +184,7 @@ impl SingleBlockDialog {
     }
 
     fn on_later_end_mode_changed(&self, next_end_mode: u32) {
+        self.submit_error.clear();
         self.later_end_mode.set(next_end_mode);
         self.sync_mode_visibility();
         if next_end_mode == LATER_END_UNTIL
@@ -298,6 +302,7 @@ impl SingleBlockDialog {
         if self.in_flight.get() {
             return;
         }
+        self.submit_error.clear();
         let focus_guard = AsyncFocusGuard::capture(btn);
         let current = self.current_block();
         if self.timer.mode() == MODE_LATER {
@@ -400,10 +405,10 @@ impl SingleBlockDialog {
                 let id_rpc = ctrl.block.id.clone();
                 let ctrl_done = ctrl.clone();
                 let focus_done = focus_guard.clone();
-                ctrl.ctx.act(
+                ctrl.ctx.store.run_and_refresh(
                     move |c| c.start_block(&id_rpc, minutes, pomo_override),
-                    move |res| {
-                        if res.is_some() {
+                    move |res| match res {
+                        Ok(()) => {
                             ctrl_done.in_flight.set(false);
                             if let Some(chosen) = pref_minutes {
                                 crate::prefs::save_last_start(&ctrl_done.block.id, chosen);
@@ -420,7 +425,21 @@ impl SingleBlockDialog {
                                 "“{}” is on until {until}",
                                 ctrl_done.block.config.name
                             ));
-                        } else {
+                        }
+                        Err(
+                            e @ ClientError::Refused {
+                                code: Some(ErrorCode::Cooldown),
+                                ..
+                            },
+                        ) => {
+                            let msg = crate::util::log_and_format_client_error(&e);
+                            ctrl_done.submit_error.set(&msg);
+                            ctrl_done.finish_failed(&focus_done);
+                        }
+                        Err(e) => {
+                            let msg = crate::util::log_and_format_client_error(&e);
+                            ctrl_done.submit_error.set(&msg);
+                            ctrl_done.ctx.toast_error(&msg);
                             ctrl_done.finish_failed(&focus_done);
                         }
                     },
@@ -547,6 +566,9 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
     content.append(pomo.group());
     content.append(&build_single_block_lock_group(block, extending));
 
+    let submit_error = FormError::unbound();
+    content.append(submit_error.widget());
+
     let go = big_button(
         if extending {
             "Add time"
@@ -569,6 +591,7 @@ pub fn start(ctx: &Rc<Ctx>, block: &BlockStatus, initial_minutes: Option<u32>) {
         later_picker,
         later_end_mode: Cell::new(LATER_END_DURATION),
         pomo,
+        submit_error,
         go,
         debounce,
         in_flight: Cell::new(false),

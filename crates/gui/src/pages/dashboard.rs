@@ -30,7 +30,7 @@ use crate::window::Ctx;
 
 use focus::{ReturnFocusTargets, attach_return_focus_handler};
 use quick_start::{QuickStartController, build_start_session_button};
-use search::{SearchController, filter_idle_blocks, should_show_search_empty};
+use search::{SearchController, filter_blocks, should_show_search_empty};
 #[cfg(test)]
 pub(crate) use state::format_focus_subtitle;
 pub(crate) use state::{BreakRingTracker, block_matches_search};
@@ -503,32 +503,85 @@ struct ListWidgets {
     create_btn: gtk::Button,
     new_btn: gtk::Button,
     starters: StarterSection,
+    live_rows: RefCell<Vec<(gtk::Label, String)>>,
 }
 
 impl ListWidgets {
-    fn rebuild_idle(&self, ctx: &Rc<Ctx>, idle: &[&BlockStatus], now: f64) {
+    fn rebuild_filtered(
+        &self,
+        ctx: &Rc<Ctx>,
+        active: &[&BlockStatus],
+        idle: &[&BlockStatus],
+        now: f64,
+    ) {
+        let running_fallbacks: [&gtk::Widget; 4] = [
+            self.search.search_entry.upcast_ref(),
+            self.others_list.upcast_ref(),
+            self.create_btn.upcast_ref(),
+            self.new_btn.upcast_ref(),
+        ];
         let idle_fallbacks: [&gtk::Widget; 4] = [
             self.search.search_entry.upcast_ref(),
             self.running_list.upcast_ref(),
             self.create_btn.upcast_ref(),
             self.new_btn.upcast_ref(),
         ];
+        let empty_fallbacks: [&gtk::Widget; 5] = [
+            self.search.search_entry.upcast_ref(),
+            self.running_list.upcast_ref(),
+            self.others_list.upcast_ref(),
+            self.create_btn.upcast_ref(),
+            self.new_btn.upcast_ref(),
+        ];
+
         let query = self.search.query();
         let trimmed = query.trim();
-        let filtered_idle = filter_idle_blocks(idle, &query);
+        let filtered_active = filter_blocks(active, &query);
+        let filtered_idle = filter_blocks(idle, &query);
 
-        let has_idle = !idle.is_empty();
-        let show_empty = should_show_search_empty(has_idle, &query, filtered_idle.len());
+        let has_blocks = !active.is_empty() || !idle.is_empty();
+        let show_empty = should_show_search_empty(
+            has_blocks,
+            &query,
+            filtered_active.len() + filtered_idle.len(),
+        );
 
+        let mut live_rows = self.live_rows.borrow_mut();
+        live_rows.clear();
+        rebuild_listbox(&self.running_list, &running_fallbacks, |list| {
+            for b in &filtered_active {
+                let (row, subtitle, b) = active_row(ctx, b, now);
+                list.append(&row);
+                live_rows.push((subtitle, b.id));
+            }
+            self.running.set_visible(!filtered_active.is_empty());
+        });
+        drop(live_rows);
+
+        let others_visible = !filtered_idle.is_empty();
         rebuild_listbox(&self.others_list, &idle_fallbacks, |list| {
             for b in &filtered_idle {
                 list.append(&idle_row(ctx, b, now));
             }
-            self.others_list.set_visible(!filtered_idle.is_empty());
+            self.others_list.set_visible(others_visible);
+            if others_visible {
+                self.others.set_visible(true);
+            }
         });
+        if !others_visible {
+            set_visible_with_fallback(&self.others, false, &idle_fallbacks);
+        }
+
         self.search
-            .sync_empty_state(show_empty, trimmed, &idle_fallbacks);
-        self.others.set_visible(has_idle);
+            .sync_empty_state(show_empty, trimmed, &empty_fallbacks);
+    }
+
+    fn update_live_subtitles(&self, status: &Status, now: f64) {
+        for (subtitle, id) in self.live_rows.borrow().iter() {
+            if let Some(b) = status.blocks.iter().find(|b| b.id == *id) {
+                subtitle.set_label(&live_line(b, now));
+            }
+        }
     }
 
     fn rebuild(
@@ -538,40 +591,25 @@ impl ListWidgets {
         active: &[&BlockStatus],
         idle: &[&BlockStatus],
         now: f64,
-        live_rows: &mut Vec<(gtk::Label, String)>,
     ) {
-        let running_fallbacks: [&gtk::Widget; 3] = [
-            self.others_list.upcast_ref(),
-            self.create_btn.upcast_ref(),
-            self.new_btn.upcast_ref(),
-        ];
         if status.blocks.is_empty() {
             self.create_btn.set_visible(true);
             self.starters.sync(true, &ctx.store.capabilities());
         }
-        live_rows.clear();
-        rebuild_listbox(&self.running_list, &running_fallbacks, |list| {
-            for b in active {
-                let (row, subtitle, b) = active_row(ctx, b, now);
-                list.append(&row);
-                live_rows.push((subtitle, b.id));
-            }
-            self.running.set_visible(!active.is_empty());
-        });
 
-        let has_idle = !idle.is_empty();
+        let has_blocks = !status.blocks.is_empty();
         let header_fallbacks: [&gtk::Widget; 4] = [
             self.others_list.upcast_ref(),
             self.running_list.upcast_ref(),
             self.create_btn.upcast_ref(),
             self.new_btn.upcast_ref(),
         ];
-        self.search.sync_availability(has_idle, &header_fallbacks);
+        self.search.sync_availability(has_blocks, &header_fallbacks);
         set_visible_with_fallback(&self.start_session_btn, idle.len() >= 2, &header_fallbacks);
 
-        self.rebuild_idle(ctx, idle, now);
+        self.rebuild_filtered(ctx, active, idle, now);
 
-        if !status.blocks.is_empty() {
+        if has_blocks {
             let empty_hide_fallbacks: [&gtk::Widget; 3] = [
                 self.running_list.upcast_ref(),
                 self.others_list.upcast_ref(),
@@ -593,7 +631,6 @@ struct DashboardUpdater {
     last_start_cache: RefCell<(Option<String>, u32)>,
     counts_cache: RefCell<EnforcingCountsCache>,
     break_tracker: RefCell<BreakRingTracker>,
-    live_rows: RefCell<Vec<(gtk::Label, String)>>,
 }
 
 impl DashboardUpdater {
@@ -612,7 +649,6 @@ impl DashboardUpdater {
             last_start_cache: RefCell::new(prefs::last_start()),
             counts_cache: RefCell::new(EnforcingCountsCache::default()),
             break_tracker: RefCell::new(BreakRingTracker::default()),
-            live_rows: RefCell::default(),
         }
     }
 
@@ -626,15 +662,9 @@ impl DashboardUpdater {
 
         if self.sig.borrow_mut().changed(&s, now) {
             *self.last_start_cache.borrow_mut() = prefs::last_start();
-            let mut rows = self.live_rows.borrow_mut();
-            self.lists
-                .rebuild(&self.ctx, &s, &active, &idle, now, &mut rows);
+            self.lists.rebuild(&self.ctx, &s, &active, &idle, now);
         }
-        for (subtitle, id) in self.live_rows.borrow().iter() {
-            if let Some(b) = s.blocks.iter().find(|b| b.id == *id) {
-                subtitle.set_label(&live_line(b, now));
-            }
-        }
+        self.lists.update_live_subtitles(&s, now);
 
         let frozen = s.frozen_until > now;
         let (last_id, last_minutes) = self.last_start_cache.borrow().clone();
@@ -713,6 +743,8 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(starters.widget());
 
     // ---------------------------------------------------------------- lists
+    content.append(&search.search_bar);
+
     let running = adw::PreferencesGroup::builder()
         .title("Running now")
         .build();
@@ -744,12 +776,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         .build();
     others_list.add_css_class("boxed-list");
 
-    let others_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    others_body.append(&search.search_bar);
-    others_body.append(&others_list);
-    others_body.append(&search.search_empty);
-    others.add(&others_body);
+    others.add(&others_list);
     content.append(&others);
+    content.append(&search.search_empty);
 
     starters.set_focus_fallbacks(vec![
         running_list.clone().upcast(),
@@ -778,6 +807,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
         create_btn,
         new_btn,
         starters,
+        live_rows: RefCell::default(),
     });
 
     {
@@ -788,7 +818,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             &list_widgets.running_list,
             &list_widgets.create_btn,
             &list_widgets.new_btn,
-            move |ctx, idle, now| lw_search.rebuild_idle(ctx, idle, now),
+            move |ctx, active, idle, now| lw_search.rebuild_filtered(ctx, active, idle, now),
         );
     }
 

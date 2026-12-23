@@ -940,43 +940,56 @@ fn enforce_and_meter_filters_by_foreground_pid_and_app_unit_while_blocking_backg
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_allow_only_verified_flatpak_and_snap_rules() {
-    let mk =
-        |pid, ppid, exe: &str, system_exe, app_id: &str, unit: &str, verified: Option<&str>| Proc {
-            pid,
-            ppid,
-            comm: basename(exe).into(),
-            exe: exe.into(),
-            system_exe,
-            argv0: exe.into(),
-            cmdline: exe.into(),
-            app_id: Some(app_id.into()),
-            app_unit: Some(unit.into()),
-            verified_sandbox_id: verified.map(str::to_string),
-            start_time: 1,
-            ..Default::default()
-        };
+    let mk = |pid,
+              ppid,
+              exe: &str,
+              system_exe,
+              app_id: &str,
+              unit: &str,
+              verified: Option<&str>,
+              mnt_ns: Option<u64>| Proc {
+        pid,
+        ppid,
+        comm: basename(exe).into(),
+        exe: exe.into(),
+        system_exe,
+        argv0: exe.into(),
+        cmdline: exe.into(),
+        app_id: Some(app_id.into()),
+        app_unit: Some(unit.into()),
+        verified_sandbox_id: verified.map(str::to_string),
+        mnt_ns,
+        start_time: 1,
+        ..Default::default()
+    };
+
+    const FP_NS: u64 = 4026532001;
+    const SNAP_NS: u64 = 4026532002;
+    const HOST_NS: u64 = 4026531840;
 
     let processes = vec![
-        // 1. Verified system Flatpak app + child process in the same app unit.
+        // 1. Verified system Flatpak app + child process in the same mount namespace.
         mk(
             100,
             2,
             "/app/lib/firefox/firefox",
-            false,
+            true,
             "org.mozilla.firefox",
             "app-flatpak-org.mozilla.firefox-100.scope",
             Some("flatpak:org.mozilla.firefox"),
+            Some(FP_NS),
         ),
         mk(
             101,
             100,
             "/app/lib/firefox/web-content",
-            false,
+            true,
             "org.mozilla.firefox",
             "app-flatpak-org.mozilla.firefox-100.scope",
             None,
+            Some(FP_NS),
         ),
-        // 2. Verified Snap app + child process in the same snap scope.
+        // 2. Verified Snap app + child process in the same mount namespace.
         mk(
             200,
             2,
@@ -985,6 +998,7 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
             "obsidian_obsidian",
             "snap.obsidian.obsidian-200.scope",
             Some("snap:obsidian_obsidian"),
+            Some(SNAP_NS),
         ),
         mk(
             201,
@@ -994,6 +1008,7 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
             "obsidian_obsidian",
             "snap.obsidian.obsidian-200.scope",
             None,
+            Some(SNAP_NS),
         ),
         // 3. Spoofed Flatpak scope (same app_id, no verified_sandbox_id) -> must be closed.
         mk(
@@ -1004,6 +1019,7 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
             "org.mozilla.firefox",
             "app-flatpak-org.mozilla.firefox-300.scope",
             None,
+            Some(HOST_NS),
         ),
         // 4. Spoofed Snap scope (same app_id, no verified_sandbox_id) -> must be closed.
         mk(
@@ -1014,16 +1030,18 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
             "obsidian_obsidian",
             "snap.obsidian.obsidian-301.scope",
             None,
+            Some(HOST_NS),
         ),
         // 5. Verified Flatpak app that is NOT in the allowlist -> must be closed.
         mk(
             302,
             2,
             "/app/bin/discord",
-            false,
+            true,
             "com.discordapp.Discord",
             "app-flatpak-com.discordapp.Discord-302.scope",
             Some("flatpak:com.discordapp.Discord"),
+            Some(4026532003),
         ),
         // 6. Existing canonical root-owned path rule still works alongside sandbox rules.
         mk(
@@ -1034,6 +1052,7 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
             "Alacritty",
             "app-gnome-Alacritty-400.scope",
             None,
+            Some(HOST_NS),
         ),
     ];
 
@@ -1053,6 +1072,164 @@ fn linux_allow_only_verified_flatpak_and_snap_rules() {
     k.enforce(&rules);
     let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
     assert_eq!(closed, vec![300, 301, 302]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_sandbox_scope_rejects_unverified_siblings_and_mnt_ns_escapes() {
+    let mk = |pid,
+              ppid,
+              exe: &str,
+              system_exe,
+              app_id: &str,
+              unit: &str,
+              verified: Option<&str>,
+              mnt_ns: Option<u64>| Proc {
+        pid,
+        ppid,
+        comm: basename(exe).into(),
+        exe: exe.into(),
+        system_exe,
+        argv0: exe.into(),
+        cmdline: exe.into(),
+        app_id: Some(app_id.into()),
+        app_unit: Some(unit.into()),
+        verified_sandbox_id: verified.map(str::to_string),
+        mnt_ns,
+        start_time: 1,
+        ..Default::default()
+    };
+
+    const FP_NS: u64 = 4026532100;
+    const SNAP_NS: u64 = 4026532200;
+    const HOST_NS: u64 = 4026531840;
+    const SPOOF_NS: u64 = 4026539999;
+
+    let processes = vec![
+        // Legitimate verified Flatpak parent + grandchild chain in the same mount namespace.
+        mk(
+            1000,
+            2,
+            "/app/lib/firefox/firefox",
+            true,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-1000.scope",
+            Some("flatpak:org.mozilla.firefox"),
+            Some(FP_NS),
+        ),
+        mk(
+            1001,
+            1000,
+            "/usr/bin/python3",
+            true,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-1000.scope",
+            None,
+            Some(FP_NS),
+        ),
+        mk(
+            1002,
+            1001,
+            "/usr/bin/python3",
+            true,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-1000.scope",
+            None,
+            Some(FP_NS),
+        ),
+        // Unverified sibling in the SAME Flatpak scope (different parent) -> MUST BE TERMINATED.
+        mk(
+            5001,
+            2,
+            "/home/user/blocked-marker",
+            false,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-1000.scope",
+            None,
+            Some(HOST_NS),
+        ),
+        // Unverified child of verified Flatpak parent in a DIFFERENT mount namespace -> MUST BE TERMINATED.
+        mk(
+            5002,
+            1000,
+            "/home/user/blocked-marker",
+            false,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-1000.scope",
+            None,
+            Some(SPOOF_NS),
+        ),
+        // Unverified child of verified Flatpak parent with missing mnt_ns -> MUST BE TERMINATED.
+        mk(
+            5003,
+            1000,
+            "/home/user/blocked-marker",
+            false,
+            "org.mozilla.firefox",
+            "app-flatpak-org.mozilla.firefox-1000.scope",
+            None,
+            None,
+        ),
+        // Legitimate verified Snap parent + child in the same mount namespace.
+        mk(
+            2000,
+            2,
+            "/snap/obsidian/42/obsidian",
+            true,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-2000.scope",
+            Some("snap:obsidian_obsidian"),
+            Some(SNAP_NS),
+        ),
+        mk(
+            2001,
+            2000,
+            "/usr/bin/env",
+            true,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-2000.scope",
+            None,
+            Some(SNAP_NS),
+        ),
+        // Unverified sibling in the SAME Snap scope -> MUST BE TERMINATED.
+        mk(
+            6001,
+            2,
+            "/home/user/blocked-marker",
+            false,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-2000.scope",
+            None,
+            Some(HOST_NS),
+        ),
+        // Child of verified Snap parent in a DIFFERENT mount namespace -> MUST BE TERMINATED.
+        mk(
+            6002,
+            2000,
+            "/usr/bin/game",
+            true,
+            "obsidian_obsidian",
+            "snap.obsidian.obsidian-2000.scope",
+            None,
+            Some(HOST_NS),
+        ),
+    ];
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let mut k = fake_killer(Fake(processes, log.clone()));
+    let rules = AppRules {
+        allow_only: vec![(
+            vec![
+                "flatpak:org.mozilla.firefox".to_string(),
+                "snap:obsidian_obsidian".to_string(),
+            ],
+            "Focus".to_string(),
+        )],
+        ..Default::default()
+    };
+    k.enforce(&rules);
+    let closed: Vec<u32> = log.lock().unwrap().iter().map(|(pid, _)| *pid).collect();
+    assert_eq!(closed, vec![5001, 5002, 5003, 6001, 6002]);
 }
 
 #[test]

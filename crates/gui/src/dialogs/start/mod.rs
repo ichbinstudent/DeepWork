@@ -17,7 +17,7 @@ pub use confirm::{confirm_strict_start, confirm_strict_start_blocks};
 #[allow(unused_imports)]
 pub(super) use pomodoro::{
     DEFAULT_SESSION_POMODORO, format_pomodoro_rhythm, pomodoro_rounds_minutes,
-    start_pomodoro_override,
+    pomodoro_switch_lock_reason, start_pomodoro_override,
 };
 pub use session::start_session;
 pub use single_block::{effective_minutes, start};

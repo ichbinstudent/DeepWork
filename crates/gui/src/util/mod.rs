@@ -1,5 +1,6 @@
 //! Small widget helpers.
 
+mod file_io;
 mod focus;
 mod format;
 mod forms;
@@ -7,6 +8,7 @@ mod lists;
 mod until;
 mod widgets;
 
+pub use file_io::{ReadImportError, read_file_bounded_async, write_file_bytes_async};
 pub use focus::{
     AsyncFocusGuard, has_focus_within, present_alert_dialog_with_focus, present_dialog_with_focus,
     set_banner_revealed_with_fallback, set_sensitive_with_fallback, set_visible_with_fallback,
