@@ -2174,3 +2174,173 @@ fn import_replace_and_merge_honor_pinned_timezone() {
     );
     assert!(r_merge_ok.ok, "{:?}", r_merge_ok.error);
 }
+
+#[test]
+fn import_rejects_invalid_stats_date_keys_and_block_ids() {
+    use deepwork_core::protocol::BlockDayStats;
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+    d.p.stats.insert(
+        "2026-01-10".into(),
+        DayStats {
+            focus_seconds: 120.0,
+            ..Default::default()
+        },
+    );
+    let orig_stats = d.p.stats.clone();
+
+    for bad_date in [
+        "=1+1",
+        "+2026-01-01",
+        "-0001-01-01",
+        "2026-02-30",
+        "2026-1-1",
+        " 2026-01-01",
+    ] {
+        let bundle = ExportBundle {
+            format_version: EXPORT_FORMAT_VERSION,
+            stats: Some(BTreeMap::from([(
+                bad_date.into(),
+                DayStats {
+                    focus_seconds: 60.0,
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let r = d.handle(
+            Request::ImportConfig {
+                bundle,
+                mode: ImportMode::Replace,
+                import_stats: true,
+            },
+            T,
+        );
+        assert!(!r.ok, "expected rejection for stats date key {bad_date:?}");
+        assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+        assert_eq!(d.p.stats, orig_stats);
+    }
+
+    // Invalid per-block stats key (formula-prefixed) is also rejected atomically.
+    let bad_block_stats = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        stats: Some(BTreeMap::from([(
+            "2026-01-11".into(),
+            DayStats {
+                focus_seconds: 60.0,
+                blocks: BTreeMap::from([(
+                    "=1+1".into(),
+                    BlockDayStats {
+                        focus_seconds: 60.0,
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        )])),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: bad_block_stats,
+            mode: ImportMode::Replace,
+            import_stats: true,
+        },
+        T,
+    );
+    assert!(!r.ok);
+    assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+    assert_eq!(d.p.stats, orig_stats);
+}
+
+#[test]
+fn import_rejects_invalid_session_ids_and_allows_safe_ids() {
+    use deepwork_core::protocol::{FREEZE_SESSION_BLOCK_ID, SessionRecord, SessionTrigger};
+
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+    );
+
+    let make_rec = |id: &str, block_id: &str| SessionRecord {
+        id: id.into(),
+        block_id: block_id.into(),
+        block_name: "Work".into(),
+        trigger: SessionTrigger::Manual,
+        start_ts: T - 600.0,
+        end_ts: Some(T - 60.0),
+        focus_seconds: 540.0,
+        blocked_count: 1,
+        note: String::new(),
+    };
+
+    let long_id = "a".repeat(129);
+    for (bad_id, bad_block_id) in [
+        ("=1+1", "b1"),
+        ("+1+1", "b1"),
+        ("-1+1", "b1"),
+        ("@cmd", "b1"),
+        ("bad id", "b1"),
+        ("", "b1"),
+        (long_id.as_str(), "b1"),
+        ("000019c5a1b20-000001", "=1+1"),
+        ("000019c5a1b20-000001", "+1+1"),
+        ("000019c5a1b20-000001", "-1+1"),
+        ("000019c5a1b20-000001", ""),
+        ("000019c5a1b20-000001", "bad/block"),
+    ] {
+        let bundle = ExportBundle {
+            format_version: EXPORT_FORMAT_VERSION,
+            sessions: Some(vec![make_rec(bad_id, bad_block_id)]),
+            ..Default::default()
+        };
+        let r = d.handle(
+            Request::ImportConfig {
+                bundle,
+                mode: ImportMode::Replace,
+                import_stats: true,
+            },
+            T,
+        );
+        assert!(
+            !r.ok,
+            "expected rejection for session id={bad_id:?}, block_id={bad_block_id:?}"
+        );
+        assert_eq!(r.error_code, Some(ErrorCode::InvalidInput));
+        assert!(d.sessions.is_empty());
+    }
+
+    // Valid daemon-generated session IDs, UUID/slug block IDs, and FREEZE_SESSION_BLOCK_ID succeed.
+    let valid_bundle = ExportBundle {
+        format_version: EXPORT_FORMAT_VERSION,
+        stats: Some(BTreeMap::from([(
+            "2026-01-12".into(),
+            DayStats {
+                focus_seconds: 540.0,
+                ..Default::default()
+            },
+        )])),
+        sessions: Some(vec![
+            make_rec("000019c5a1b20-000001", "ab12cd34ef56"),
+            make_rec("000019c5a1b20-000002", FREEZE_SESSION_BLOCK_ID),
+            make_rec("sess_3", "__freeze__"),
+        ]),
+        ..Default::default()
+    };
+    let r = d.handle(
+        Request::ImportConfig {
+            bundle: valid_bundle,
+            mode: ImportMode::Replace,
+            import_stats: true,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(d.sessions.len(), 3);
+    assert!(d.p.stats.contains_key("2026-01-12"));
+}
