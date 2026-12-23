@@ -889,7 +889,7 @@ fn spawn_instrumented_mock_x11_server(
                 .collect(),
         };
 
-        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
             let mut s = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -923,7 +923,12 @@ fn spawn_instrumented_mock_x11_server(
                 continue;
             }
 
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // Drain all already-buffered requests (including fire-and-forget
+            // SendEvent messages) before exiting on `stop`, so a client that
+            // writes a request, drops the socket, and immediately sets `stop`
+            // never races with the server thread. Only check `stop` when the
+            // socket is idle (WouldBlock / TimedOut).
+            loop {
                 let mut head = [0u8; 4];
                 match s.read_exact(&mut head) {
                     Ok(()) => {}
@@ -933,6 +938,9 @@ fn spawn_instrumented_mock_x11_server(
                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                         ) =>
                     {
+                        if stop.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         continue;
                     }
                     Err(_) => break,
@@ -1080,7 +1088,7 @@ fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
     }
 
     drop(guard);
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, std::sync::atomic::Ordering::Release);
     server.join().unwrap();
 
     let m = metrics.lock().unwrap();
@@ -1174,7 +1182,7 @@ fn title_first_skips_pid_queries_for_non_matching_windows_but_protects_matching(
         .unwrap();
 
     drop(conn);
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, std::sync::atomic::Ordering::Release);
     server.join().unwrap();
 
     assert_eq!(closed.len(), 1);
@@ -1230,7 +1238,7 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
     assert_eq!(guard.connections.len(), 1);
 
     // Shut down server 1 and replace the socket with server 2.
-    stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop1.store(true, std::sync::atomic::Ordering::Release);
     server1.join().unwrap();
     let _ = fs::remove_file(&sock_path);
 
@@ -1262,7 +1270,7 @@ fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
     assert_eq!(closed[0].title, "Sports Stream");
 
     drop(guard);
-    stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop2.store(true, std::sync::atomic::Ordering::Release);
     server2.join().unwrap();
 
     assert_eq!(metrics1.lock().unwrap().accept_count, 1);
@@ -1344,7 +1352,7 @@ fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
     assert_eq!(guard.foreground_pids(), Some(HashSet::from([5555])));
 
     drop(guard);
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, std::sync::atomic::Ordering::Release);
     healthy_server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
