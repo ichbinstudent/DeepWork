@@ -201,6 +201,12 @@ impl Daemon {
                     for id in &active_ids {
                         day.blocks.entry(id.clone()).or_default().focus_seconds += dt;
                     }
+                    if frozen {
+                        day.blocks
+                            .entry(FREEZE_SESSION_BLOCK_ID.to_string())
+                            .or_default()
+                            .focus_seconds += dt;
+                    }
                 }
                 for id in &active_ids {
                     self.add_session_focus(id, dt);

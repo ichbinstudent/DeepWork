@@ -180,6 +180,30 @@ pub(crate) fn format_bar_callout(bar: &Bar) -> String {
     format!("{date} · {}", short_duration(secs))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BarLayout {
+    pub slot: f64,
+    pub bar_w: f64,
+}
+
+impl BarLayout {
+    pub(crate) fn compute(plot_width: f64, bar_count: usize) -> Option<Self> {
+        if bar_count == 0 || !plot_width.is_finite() || plot_width <= 0.0 {
+            return None;
+        }
+        let slot = plot_width / bar_count as f64;
+        // Keep non-zero bars visible on dense ranges (e.g. 365/400 days at narrow
+        // widths) while ensuring bars never exceed the plot area.
+        let bar_w = (slot * 0.56).clamp(1.0_f64.min(plot_width), 36.0);
+        Some(Self { slot, bar_w })
+    }
+
+    pub(crate) fn bar_x(self, left: f64, right: f64, index: usize) -> f64 {
+        let raw_x = left + self.slot * index as f64 + (self.slot - self.bar_w) / 2.0;
+        raw_x.clamp(left, (right - self.bar_w).max(left))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_test_bar(
     left: f64,
@@ -191,15 +215,15 @@ pub(crate) fn hit_test_bar(
     x: f64,
     y: f64,
 ) -> Option<usize> {
-    if bar_count == 0 || width <= left || height <= top + bottom {
+    if height <= top + bottom {
         return None;
     }
+    let layout = BarLayout::compute(width - left, bar_count)?;
     let plot_bottom = height - bottom;
     if x < left || x > width || y < top || y > plot_bottom {
         return None;
     }
-    let slot = ((width - left) / bar_count as f64).max(1.0);
-    let idx = ((x - left) / slot).floor() as isize;
+    let idx = ((x - left) / layout.slot).floor() as isize;
     if idx < 0 {
         None
     } else {
@@ -330,23 +354,29 @@ impl BarChart {
                         );
                     }
 
-                    let slot = ((w - left) / bars.len() as f64).max(1.0);
-                    let bar_w = (slot * 0.56).min(36.0);
+                    let Some(layout) = BarLayout::compute(w - left, bars.len()) else {
+                        call.borrow_mut().clear_visible();
+                        return;
+                    };
+                    let slot = layout.slot;
+                    let bar_w = layout.bar_w;
                     let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
                     let last_idx = bars.len() - 1;
                     let hovered_idx = hov.get().filter(|&idx| idx < bars.len());
 
                     // Subtle column highlight behind the hovered bar so even 0m days give clear feedback.
                     if let Some(hi) = hovered_idx {
-                        let col_x = left + slot * hi as f64;
+                        let col_w = (slot - 2.0).max(1.0).min(w - left);
+                        let col_x =
+                            (left + slot * hi as f64 + 1.0).clamp(left, (w - col_w).max(left));
                         set_source_alpha(cr, &fg, 0.08);
-                        rounded_rect(cr, col_x + 1.0, top, (slot - 2.0).max(1.0), plot_h, 6.0);
+                        rounded_rect(cr, col_x, top, col_w, plot_h, 6.0_f64.min(col_w / 2.0));
                         let _ = cr.fill();
                     }
 
                     let mut hovered_trigger: Option<(f64, CalloutRect)> = None;
                     for (i, b) in bars.iter().enumerate() {
-                        let x = left + slot * i as f64 + (slot - bar_w) / 2.0;
+                        let x = layout.bar_x(left, w, i);
                         let bh =
                             (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
                         let is_hovered = hovered_idx == Some(i);
@@ -715,5 +745,53 @@ mod tests {
             resolve_bar_hover(Some(3), &callout, Some(1), 65.0, 40.0),
             Some(1)
         );
+    }
+
+    #[test]
+    fn dense_365_and_400_day_bars_stay_in_bounds_and_hit_test_final_bar() {
+        let left = 40.0;
+        let plot_width = 300.0;
+        let width = left + plot_width;
+
+        for bar_count in [365usize, 400usize] {
+            let layout = BarLayout::compute(plot_width, bar_count).unwrap();
+            assert!(
+                layout.slot < 1.0,
+                "slot must scale proportionally below 1px for {bar_count} bars in {plot_width}px"
+            );
+            assert!(
+                layout.bar_w >= 1.0,
+                "non-zero bars must retain at least 1px visible width"
+            );
+            for i in 0..bar_count {
+                let x = layout.bar_x(left, width, i);
+                assert!(
+                    x >= left && x + layout.bar_w <= width + 1e-9,
+                    "bar {i}/{bar_count} ({x}..{}) must stay inside [{left}, {width}]",
+                    x + layout.bar_w
+                );
+            }
+            assert_eq!(
+                hit_test_bar(left, 10.0, 24.0, width, 220.0, bar_count, left, 100.0),
+                Some(0)
+            );
+            assert_eq!(
+                hit_test_bar(
+                    left,
+                    10.0,
+                    24.0,
+                    width,
+                    220.0,
+                    bar_count,
+                    width - 0.5,
+                    100.0
+                ),
+                Some(bar_count - 1)
+            );
+            assert_eq!(
+                hit_test_bar(left, 10.0, 24.0, width, 220.0, bar_count, width, 100.0),
+                Some(bar_count - 1)
+            );
+        }
     }
 }

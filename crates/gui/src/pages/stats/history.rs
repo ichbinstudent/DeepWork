@@ -1,6 +1,7 @@
 //! Searchable, paginated Session History section with inline note editing.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -16,6 +17,7 @@ use crate::util::{
 use crate::window::Ctx;
 
 const PAGE_SIZE: u32 = 25;
+const MAX_PAGE_LIMIT: usize = 200;
 
 pub(crate) fn format_trigger_label(trigger: SessionTrigger) -> &'static str {
     match trigger {
@@ -47,7 +49,7 @@ pub(crate) fn format_session_time(start_ts: f64, end_ts: Option<f64>) -> String 
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct HistoryFilter {
     block_id: Option<String>,
     start_date: Option<String>,
@@ -62,16 +64,11 @@ struct HistoryState {
     has_more: bool,
     request_gen: u64,
     loading: bool,
+    /// Active unsaved note drafts keyed by session ID while an inline editor is open.
+    open_note_drafts: HashMap<String, String>,
 }
 
 type SessionsLoadedCallback = Rc<RefCell<Option<Box<dyn Fn(&[SessionRecord])>>>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FetchOrigin {
-    Reload,
-    Search,
-    LoadMore,
-}
 
 pub(crate) fn format_history_status_announcement(shown: usize, total: usize) -> String {
     if shown == 0 {
@@ -163,6 +160,7 @@ impl SessionHistorySection {
                 has_more: false,
                 request_gen: 0,
                 loading: false,
+                open_note_drafts: HashMap::new(),
             })),
             search_timer: Rc::new(RefCell::new(None)),
             on_sessions_loaded: Rc::new(RefCell::new(None)),
@@ -186,7 +184,7 @@ impl SessionHistorySection {
                             st.filter.query = query;
                             st.filter.clone()
                         };
-                        sec2.fetch_page(filter, false, FetchOrigin::Search);
+                        sec2.fetch_page(filter, false);
                     },
                 );
                 *sec.search_timer.borrow_mut() = Some(id);
@@ -197,7 +195,7 @@ impl SessionHistorySection {
             let sec = section.clone();
             load_more.connect_clicked(move |_| {
                 let filter = sec.state.borrow().filter.clone();
-                sec.fetch_page(filter, true, FetchOrigin::LoadMore);
+                sec.fetch_page(filter, true);
             });
         }
 
@@ -206,6 +204,13 @@ impl SessionHistorySection {
 
     pub(super) fn widget(&self) -> &adw::PreferencesGroup {
         &self.group
+    }
+
+    /// Currently active search query from the Session History search box.
+    pub(super) fn active_query(&self) -> Option<String> {
+        let text = self.search.text();
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     /// Register a callback invoked whenever session records are loaded, so the
@@ -220,17 +225,113 @@ impl SessionHistorySection {
         start_date: Option<String>,
         end_date: Option<String>,
     ) {
-        let filter = {
+        let (filter, target_count) = {
             let mut st = self.state.borrow_mut();
+            let same_filter = st.filter.block_id == block_id
+                && st.filter.start_date == start_date
+                && st.filter.end_date == end_date;
             st.filter.block_id = block_id;
             st.filter.start_date = start_date;
             st.filter.end_date = end_date;
-            st.filter.clone()
+            let target_count = if same_filter {
+                st.sessions.len().max(PAGE_SIZE as usize)
+            } else {
+                PAGE_SIZE as usize
+            };
+            (st.filter.clone(), target_count)
         };
-        self.fetch_page(filter, false, FetchOrigin::Reload);
+        self.fetch_refresh(filter, target_count);
     }
 
-    fn fetch_page(&self, filter: HistoryFilter, append: bool, origin: FetchOrigin) {
+    fn fetch_refresh(&self, filter: HistoryFilter, target_count: usize) {
+        let req_gen = {
+            let mut st = self.state.borrow_mut();
+            st.request_gen = st.request_gen.wrapping_add(1);
+            st.loading = true;
+            st.request_gen
+        };
+        let load_more_focus = AsyncFocusGuard::capture(&self.load_more);
+        self.load_more.set_sensitive(false);
+        self.fetch_refresh_chunk(
+            filter,
+            req_gen,
+            target_count.max(PAGE_SIZE as usize),
+            Vec::new(),
+            load_more_focus,
+        );
+    }
+
+    fn fetch_refresh_chunk(
+        &self,
+        filter: HistoryFilter,
+        req_gen: u64,
+        target_count: usize,
+        mut acc: Vec<SessionRecord>,
+        load_more_focus: AsyncFocusGuard,
+    ) {
+        let offset = acc.len() as u32;
+        let limit = (target_count.saturating_sub(acc.len())).clamp(1, MAX_PAGE_LIMIT) as u32;
+        let sec = self.clone();
+        self.ctx.store.fetch_session_history(
+            limit,
+            offset,
+            filter.block_id.clone(),
+            filter.start_date.clone(),
+            filter.end_date.clone(),
+            filter.query.clone(),
+            move |res| match res {
+                Ok(page) => {
+                    if sec.state.borrow().request_gen != req_gen {
+                        return;
+                    }
+                    let has_more_server = page.has_more && !page.sessions.is_empty();
+                    acc.extend(page.sessions);
+                    if has_more_server && acc.len() < target_count {
+                        sec.fetch_refresh_chunk(
+                            filter,
+                            req_gen,
+                            target_count,
+                            acc,
+                            load_more_focus,
+                        );
+                        return;
+                    }
+                    {
+                        let mut st = sec.state.borrow_mut();
+                        if st.request_gen != req_gen {
+                            return;
+                        }
+                        st.loading = false;
+                        st.sessions = acc;
+                        st.total = page.total;
+                        st.has_more = page.has_more;
+                    }
+                    sec.render(false, Some(&load_more_focus));
+                    if let Some(cb) = sec.on_sessions_loaded.borrow().as_ref() {
+                        cb(&sec.state.borrow().sessions);
+                    }
+                }
+                Err(e) => {
+                    {
+                        let mut st = sec.state.borrow_mut();
+                        if st.request_gen != req_gen {
+                            return;
+                        }
+                        st.loading = false;
+                    }
+                    sec.load_more.set_sensitive(true);
+                    load_more_focus.restore();
+                    let msg = format!(
+                        "Couldn't load session history. {}",
+                        crate::util::log_and_format_client_error(&e)
+                    );
+                    sec.ctx.toast_error(&msg);
+                }
+            },
+        );
+    }
+
+    fn fetch_page(&self, filter: HistoryFilter, append: bool) {
         let (req_gen, offset) = {
             let mut st = self.state.borrow_mut();
             if append && st.loading {
@@ -280,8 +381,7 @@ impl SessionHistorySection {
                         }
                     }
                 }
-                let announce = fetch_ok && origin != FetchOrigin::Reload;
-                sec.render(announce, Some(&load_more_focus));
+                sec.render(fetch_ok, Some(&load_more_focus));
                 if let Some(cb) = sec.on_sessions_loaded.borrow().as_ref() {
                     cb(&sec.state.borrow().sessions);
                 }
@@ -290,20 +390,26 @@ impl SessionHistorySection {
     }
 
     fn render(&self, announce_status: bool, load_more_focus: Option<&AsyncFocusGuard>) {
-        let st = self.state.borrow();
-        let empty = st.sessions.is_empty();
-        let shown = st.sessions.len();
-        let total = st.total;
-        let has_more = st.has_more;
+        let (sessions, total, has_more, open_drafts) = {
+            let st = self.state.borrow();
+            (
+                st.sessions.clone(),
+                st.total,
+                st.has_more,
+                st.open_note_drafts.clone(),
+            )
+        };
+        let empty = sessions.is_empty();
+        let shown = sessions.len();
         let search_ref = self.search.upcast_ref::<gtk::Widget>();
 
         rebuild_listbox(&self.list, &[search_ref], |list| {
             list.set_visible(!empty);
-            for rec in &st.sessions {
-                list.append(&self.build_row(rec));
+            for rec in &sessions {
+                let open_draft = open_drafts.get(&rec.id).map(String::as_str);
+                list.append(&self.build_row(rec, open_draft));
             }
         });
-        drop(st);
 
         self.empty_label.set_visible(empty);
         let load_more_fallbacks = [self.list.upcast_ref::<gtk::Widget>(), search_ref];
@@ -330,7 +436,7 @@ impl SessionHistorySection {
         }
     }
 
-    fn build_row(&self, rec: &SessionRecord) -> gtk::ListBoxRow {
+    fn build_row(&self, rec: &SessionRecord, open_draft: Option<&str>) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::builder()
             .activatable(false)
             .selectable(false)
@@ -364,7 +470,8 @@ impl SessionHistorySection {
             .build();
         outer.append(&note_label);
 
-        let (editor_box, entry, save_btn, cancel_btn) = build_note_editor(rec, display_name);
+        let (editor_box, entry, save_btn, cancel_btn) =
+            build_note_editor(rec, display_name, open_draft);
         outer.append(&editor_box);
 
         let controller = NoteEditorController {
@@ -499,15 +606,18 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (gtk::Box, gtk::
 fn build_note_editor(
     rec: &SessionRecord,
     display_name: &str,
+    open_draft: Option<&str>,
 ) -> (gtk::Box, gtk::Entry, gtk::Button, gtk::Button) {
-    // Inline note editor (hidden until the user clicks Edit/Add note).
+    // Inline note editor (hidden until the user clicks Edit/Add note, or restored if open).
+    let is_open = open_draft.is_some();
+    let initial_text = open_draft.unwrap_or(&rec.note);
     let editor_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
-        .visible(false)
+        .visible(is_open)
         .build();
     let entry = gtk::Entry::builder()
-        .text(&rec.note)
+        .text(initial_text)
         .placeholder_text("Add a note about this session…")
         .max_length(MAX_SESSION_NOTE_CHARS as i32)
         .hexpand(true)
@@ -546,12 +656,27 @@ impl NoteEditorController {
         {
             let ctrl = self.clone();
             self.edit_btn.connect_clicked(move |_| {
-                let show = !ctrl.editor_box.is_visible();
+                let show = !ctrl.editor_box.get_visible();
                 if show {
-                    ctrl.entry.set_text(&ctrl.current_note.borrow());
+                    let initial = ctrl
+                        .state
+                        .borrow()
+                        .open_note_drafts
+                        .get(&ctrl.session_id)
+                        .cloned()
+                        .unwrap_or_else(|| ctrl.current_note.borrow().clone());
+                    ctrl.state
+                        .borrow_mut()
+                        .open_note_drafts
+                        .insert(ctrl.session_id.clone(), initial.clone());
+                    ctrl.entry.set_text(&initial);
                     ctrl.editor_box.set_visible(true);
                     ctrl.entry.grab_focus();
                 } else {
+                    ctrl.state
+                        .borrow_mut()
+                        .open_note_drafts
+                        .remove(&ctrl.session_id);
                     set_visible_with_fallback(
                         &ctrl.editor_box,
                         false,
@@ -562,9 +687,24 @@ impl NoteEditorController {
         }
         {
             let ctrl = self.clone();
+            self.entry.connect_changed(move |entry| {
+                if ctrl.editor_box.get_visible() {
+                    ctrl.state
+                        .borrow_mut()
+                        .open_note_drafts
+                        .insert(ctrl.session_id.clone(), entry.text().to_string());
+                }
+            });
+        }
+        {
+            let ctrl = self.clone();
             self.cancel_btn.connect_clicked(move |_| {
-                ctrl.entry.set_text(&ctrl.current_note.borrow());
+                ctrl.state
+                    .borrow_mut()
+                    .open_note_drafts
+                    .remove(&ctrl.session_id);
                 set_visible_with_fallback(&ctrl.editor_box, false, &[ctrl.edit_btn.upcast_ref()]);
+                ctrl.entry.set_text(&ctrl.current_note.borrow());
             });
         }
         {
@@ -617,14 +757,12 @@ impl NoteEditorController {
         match res {
             Ok(()) => {
                 *self.current_note.borrow_mut() = new_note.clone();
-                if let Some(s) = self
-                    .state
-                    .borrow_mut()
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.id == self.session_id)
                 {
-                    s.note = new_note.clone();
+                    let mut st = self.state.borrow_mut();
+                    st.open_note_drafts.remove(&self.session_id);
+                    if let Some(s) = st.sessions.iter_mut().find(|s| s.id == self.session_id) {
+                        s.note = new_note.clone();
+                    }
                 }
                 self.note_label.set_label(&new_note);
                 self.note_label.set_visible(!new_note.is_empty());
@@ -650,5 +788,112 @@ impl NoteEditorController {
                 self.ctx.toast_error(&msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::tests::run_on_gtk_thread;
+    use crate::window::tests::build_test_ctx;
+
+    fn sample_session(id: &str, note: &str) -> SessionRecord {
+        SessionRecord {
+            id: id.into(),
+            block_id: "work".into(),
+            block_name: "Deep Work".into(),
+            trigger: SessionTrigger::Manual,
+            start_ts: 1_797_422_400.0,
+            end_ts: Some(1_797_424_200.0),
+            focus_seconds: 1800.0,
+            blocked_count: 0,
+            note: note.into(),
+        }
+    }
+
+    fn walk(root: &gtk::Widget, visit: &mut impl FnMut(&gtk::Widget)) {
+        visit(root);
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            walk(&c, visit);
+            child = c.next_sibling();
+        }
+    }
+
+    #[test]
+    fn open_inline_note_draft_and_active_query_survive_rerender() {
+        run_on_gtk_thread(|| {
+            let (_app, _store, ctx) = build_test_ctx(vec![]);
+            let section = SessionHistorySection::new(&ctx);
+
+            // Seed two sessions and render.
+            {
+                let mut st = section.state.borrow_mut();
+                st.sessions = vec![
+                    sample_session("s1", "initial note"),
+                    sample_session("s2", ""),
+                ];
+                st.total = 2;
+            }
+            section.render(false, None);
+
+            // Open the first row's inline note editor and type an unsaved draft.
+            let first_row = section
+                .list
+                .row_at_index(0)
+                .expect("expected first session row");
+            let mut edit_btn: Option<gtk::Button> = None;
+            let mut note_entry: Option<gtk::Entry> = None;
+            walk(first_row.upcast_ref(), &mut |w| {
+                if edit_btn.is_none()
+                    && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                    && btn.icon_name().as_deref() == Some("document-edit-symbolic")
+                {
+                    edit_btn = Some(btn.clone());
+                }
+                if note_entry.is_none()
+                    && let Some(entry) = w.downcast_ref::<gtk::Entry>()
+                {
+                    note_entry = Some(entry.clone());
+                }
+            });
+            let edit_btn = edit_btn.expect("expected edit note button");
+            let note_entry = note_entry.expect("expected inline note entry");
+            edit_btn.emit_clicked();
+            note_entry.set_text("unsaved reflection draft");
+
+            // Simulate a refresh re-rendering the list with updated session data.
+            section.render(false, None);
+
+            let refreshed_row = section
+                .list
+                .row_at_index(0)
+                .expect("expected refreshed first session row");
+            let mut refreshed_entry: Option<gtk::Entry> = None;
+            walk(refreshed_row.upcast_ref(), &mut |w| {
+                if refreshed_entry.is_none()
+                    && let Some(entry) = w.downcast_ref::<gtk::Entry>()
+                {
+                    refreshed_entry = Some(entry.clone());
+                }
+            });
+            let refreshed_entry = refreshed_entry.expect("expected inline note entry after render");
+            assert!(
+                refreshed_entry.parent().is_some_and(|p| p.get_visible()),
+                "inline note editor must remain open after refresh re-render"
+            );
+            assert_eq!(
+                refreshed_entry.text().as_str(),
+                "unsaved reflection draft",
+                "unsaved inline note draft must be preserved across refresh re-render"
+            );
+
+            // Verify active_query reflects trimmed search box text.
+            assert_eq!(section.active_query(), None);
+            section.search.set_text("  reflection  ");
+            assert_eq!(section.active_query().as_deref(), Some("reflection"));
+            section.search.set_text("   ");
+            assert_eq!(section.active_query(), None);
+        });
     }
 }
