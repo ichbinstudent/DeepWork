@@ -40,6 +40,7 @@ fn make_status(
         settings: Default::default(),
         net: NetStatus::default(),
         browser_policies: Default::default(),
+        extension: Default::default(),
         hardcore: HardcoreStatus::default(),
         capabilities: Capabilities::all("Linux"),
         config_version,
