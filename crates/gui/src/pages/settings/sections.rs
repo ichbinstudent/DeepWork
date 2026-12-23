@@ -3,12 +3,16 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
+use deepwork_core::diagnostics::{
+    collect_recent_logs, format_diagnostic_report, format_diagnostics,
+};
+use gtk::{gio, glib};
 
 use crate::backup;
 use crate::util::{action_button_row, decorative_icon};
 use crate::window::Ctx;
 
-use super::display::{LIMITS, format_diagnostics};
+use super::display::LIMITS;
 
 /// Build the "Backup and transfer" preferences group.
 pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
@@ -39,7 +43,7 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     }
     let (import_row, import_btn) = action_button_row(
         "Import configuration",
-        "Merge or replace blocks and settings from a JSON backup",
+        "Import a DeepWork JSON backup, Cold Turkey .ctb export, or LeechBlock .txt file",
         "Import…",
         &[],
         "Import configuration",
@@ -70,6 +74,77 @@ pub fn limits_group(title: Option<&str>) -> adw::PreferencesGroup {
     limits
 }
 
+fn text_report_filters() -> gio::ListStore {
+    let text = gtk::FileFilter::new();
+    text.set_name(Some("Text files"));
+    text.add_mime_type("text/plain");
+    text.add_pattern("*.txt");
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&text);
+    filters.append(&all);
+    filters
+}
+
+fn save_diagnostic_report_dialog(ctx: &Rc<Ctx>, trigger: &gtk::Button) {
+    let dialog = gtk::FileDialog::builder()
+        .title("Save Diagnostic Report")
+        .modal(true)
+        .initial_name("deepwork-diagnostics.txt")
+        .filters(&text_report_filters())
+        .build();
+    let ctx = ctx.clone();
+    let trigger = trigger.clone();
+    dialog.save(
+        Some(&ctx.window.clone()),
+        gio::Cancellable::NONE,
+        move |res| {
+            let Ok(file) = res else { return };
+            let status = ctx.store.status().map(|s| (*s).clone());
+            let caps = ctx.store.capabilities();
+            let err = ctx.store.error();
+            let (tx, rx) = async_channel::bounded::<String>(1);
+            trigger.set_sensitive(false);
+            std::thread::spawn(move || {
+                let logs = collect_recent_logs();
+                let report = format_diagnostic_report(
+                    status.as_ref(),
+                    &caps,
+                    err.as_ref(),
+                    deepwork_core::VERSION,
+                    Some(&logs),
+                );
+                let _ = tx.send_blocking(report);
+            });
+            let ctx2 = ctx.clone();
+            let trigger2 = trigger.clone();
+            glib::spawn_future_local(async move {
+                let report = rx.recv().await;
+                trigger2.set_sensitive(true);
+                let Ok(report) = report else { return };
+                let bytes = format!("{report}\n").into_bytes();
+                if let Err(e) = file.replace_contents(
+                    &bytes,
+                    None,
+                    false,
+                    gio::FileCreateFlags::REPLACE_DESTINATION,
+                    gio::Cancellable::NONE,
+                ) {
+                    ctx2.toast_error(&format!("Couldn't save diagnostic report: {e}"));
+                    return;
+                }
+                let name = file
+                    .basename()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "deepwork-diagnostics.txt".into());
+                ctx2.toast(&format!("Saved diagnostic report to {name}"));
+            });
+        },
+    );
+}
+
 /// Build the "Help" preferences group (diagnostics export and troubleshooting guide).
 pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     let help = adw::PreferencesGroup::builder().title("Help").build();
@@ -85,7 +160,13 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         copy_diag_btn.connect_clicked(move |_| {
             let status = ctx.store.status();
             let caps = ctx.store.capabilities();
-            let report = format_diagnostics(status.as_deref(), &caps, deepwork_core::VERSION);
+            let err = ctx.store.error();
+            let report = format_diagnostics(
+                status.as_deref(),
+                &caps,
+                err.as_ref(),
+                deepwork_core::VERSION,
+            );
             gtk::prelude::WidgetExt::display(&ctx.window)
                 .clipboard()
                 .set_text(&report);
@@ -93,6 +174,21 @@ pub(super) fn help_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
         });
     }
     help.add(&copy_diag_row);
+
+    let (save_diag_row, save_diag_btn) = action_button_row(
+        "Save diagnostic report…",
+        "Save sanitized system status and recent service logs to a text file",
+        "Save…",
+        &[],
+        "Save diagnostic report",
+    );
+    {
+        let ctx = ctx.clone();
+        save_diag_btn.connect_clicked(move |btn| {
+            save_diagnostic_report_dialog(&ctx, btn);
+        });
+    }
+    help.add(&save_diag_row);
 
     let troubleshooting = adw::ActionRow::builder()
         .title("Troubleshooting guide")

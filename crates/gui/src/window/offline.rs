@@ -131,6 +131,7 @@ pub(super) struct OfflinePage {
     pub(super) root: gtk::Widget,
     pub(super) retry_btn: gtk::Button,
     status_page: adw::StatusPage,
+    cmd_row: gtk::Box,
     cmd: gtk::Label,
     retry_status: gtk::Label,
 }
@@ -143,9 +144,10 @@ impl OfflinePage {
             .set_description(Some(&presentation.description));
         if let Some(command) = presentation.command {
             self.cmd.set_label(command);
-            self.cmd.set_visible(true);
+            self.cmd_row.set_visible(true);
         } else {
-            self.cmd.set_visible(false);
+            self.cmd.set_label("");
+            self.cmd_row.set_visible(false);
         }
     }
 
@@ -162,15 +164,62 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .build();
     retry.add_css_class("pill");
     retry.add_css_class("suggested-action");
+    let copy_diag = gtk::Button::builder()
+        .label("Copy diagnostics")
+        .halign(gtk::Align::Center)
+        .build();
+    copy_diag.add_css_class("pill");
     let cmd = gtk::Label::builder()
         .label(START_SERVICE)
         .selectable(true)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .css_classes(["monospace", "card"])
-        .margin_bottom(12)
         .build();
     cmd.set_margin_start(8);
+    let copy_cmd = gtk::Button::builder()
+        .label("Copy command")
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let ctx = ctx.clone();
+        let cmd = cmd.clone();
+        copy_cmd.connect_clicked(move |_| {
+            let text = cmd.label();
+            if !text.is_empty() {
+                gtk::prelude::WidgetExt::display(&ctx.window)
+                    .clipboard()
+                    .set_text(text.as_str());
+                ctx.toast("Command copied to clipboard");
+            }
+        });
+    }
+    let cmd_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .margin_bottom(12)
+        .build();
+    cmd_row.append(&cmd);
+    cmd_row.append(&copy_cmd);
+    {
+        let ctx = ctx.clone();
+        copy_diag.connect_clicked(move |_| {
+            let status = ctx.store.status();
+            let caps = ctx.store.capabilities();
+            let err = ctx.store.error();
+            let report = deepwork_core::diagnostics::format_diagnostics(
+                status.as_deref(),
+                &caps,
+                err.as_ref(),
+                deepwork_core::VERSION,
+            );
+            gtk::prelude::WidgetExt::display(&ctx.window)
+                .clipboard()
+                .set_text(&report);
+            ctx.toast("Diagnostics copied to clipboard");
+        });
+    }
     let retry_status = gtk::Label::builder()
         .wrap(true)
         .justify(gtk::Justification::Center)
@@ -187,8 +236,9 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         .spacing(12)
         .halign(gtk::Align::Center)
         .build();
-    inner.append(&cmd);
+    inner.append(&cmd_row);
     inner.append(&retry);
+    inner.append(&copy_diag);
     inner.append(&retry_status);
     inner.append(&guide);
     let initial = offline_presentation(None);
@@ -207,6 +257,7 @@ pub(super) fn offline_page(ctx: &Rc<Ctx>) -> OfflinePage {
         root: tv.upcast(),
         retry_btn: retry,
         status_page: status,
+        cmd_row,
         cmd,
         retry_status,
     }

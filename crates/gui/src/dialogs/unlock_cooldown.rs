@@ -80,33 +80,49 @@ pub(crate) fn describe_unlock_cooldown(
         );
         let detail = format!("Claim window ends at {}", format_time(claim_until));
         let confirm_label = scope.confirm_action_label();
+        let show_extend = block.cooldown_can_extend;
         if claim_left <= UNLOCK_COOLDOWN_WARNING_SECONDS {
+            let announcement = if show_extend {
+                format!(
+                    "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label} or Extend 5 min."
+                )
+            } else {
+                format!(
+                    "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label}."
+                )
+            };
             UnlockCooldownView {
                 phase: UnlockCooldownPhase::ClaimWarning,
                 status,
                 timer: Some(format_clock(claim_left)),
                 detail,
                 primary_label: Some(confirm_label),
-                show_extend: true,
+                show_extend,
                 show_cancel: true,
-                announcement: Some(format!(
-                    "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label} or Extend 5 min."
-                )),
+                announcement: Some(announcement),
                 priority: gtk::AccessibleAnnouncementPriority::High,
             }
         } else {
+            let announcement = if show_extend {
+                format!(
+                    "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {} or extend by 5 minutes.",
+                    scope.target_phrase(),
+                )
+            } else {
+                format!(
+                    "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {}.",
+                    scope.target_phrase(),
+                )
+            };
             UnlockCooldownView {
                 phase: UnlockCooldownPhase::ClaimReady,
                 status,
                 timer: Some(format_clock(claim_left)),
                 detail,
                 primary_label: Some(confirm_label),
-                show_extend: true,
+                show_extend,
                 show_cancel: true,
-                announcement: Some(format!(
-                    "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {} or extend by 5 minutes.",
-                    scope.target_phrase(),
-                )),
+                announcement: Some(announcement),
                 priority: gtk::AccessibleAnnouncementPriority::Medium,
             }
         }

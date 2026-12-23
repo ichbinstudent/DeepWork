@@ -1,8 +1,11 @@
+use std::collections::BTreeSet;
+
 use deepwork_core::model::{BlockConfig, LockKind, MAX_SESSION_MINUTES};
 use deepwork_core::protocol::BlockStatus;
 use deepwork_core::until::{LocalDateTimeTarget, default_until_target};
 
 use super::confirm::describe_session_lock;
+use super::session::summarize_checklist_selection;
 use super::single_block::{LaterEndSpec, LaterWindowErrorTarget, resolve_later_window};
 
 fn make_block(id: &str, name: &str, lock: LockKind) -> BlockStatus {
@@ -159,4 +162,62 @@ fn describe_session_lock_selects_expected_summary_and_precedence() {
     assert_eq!(hardcore_sel.icon_name, "changes-prevent-symbolic");
     assert!(hardcore_sel.subtitle.contains("Games &lt;All&gt;"));
     assert!(!hardcore_sel.subtitle.contains("Video"));
+}
+
+#[test]
+fn summarize_checklist_selection_tracks_visible_unchecked_and_hidden_selected() {
+    let mut work = make_block("b1", "Work", LockKind::None);
+    work.config.websites = vec!["slack.com".into()];
+    let mut study = make_block("b2", "Study", LockKind::None);
+    study.config.websites = vec!["slack.com".into()];
+    let mut social = make_block("b3", "Social", LockKind::None);
+    social.config.websites = vec!["reddit.com".into()];
+    let blocks = [work, study, social];
+
+    let mut selected = BTreeSet::new();
+
+    // Unfiltered, none selected.
+    let s0 = summarize_checklist_selection(&blocks, &selected, "");
+    assert_eq!(s0.label(), "0 of 3 selected");
+    assert!(s0.can_select_all());
+    assert!(!s0.can_clear());
+
+    // Filtered to "slack" (matches Work and Study), none selected.
+    let s1 = summarize_checklist_selection(&blocks, &selected, "slack");
+    assert_eq!(s1.label(), "0 of 3 selected");
+    assert!(s1.can_select_all());
+    assert!(!s1.can_clear());
+
+    // Selecting only the visible rows disables Select all while filter is active.
+    selected.insert("b1".into());
+    selected.insert("b2".into());
+    let s2 = summarize_checklist_selection(&blocks, &selected, "slack");
+    assert_eq!(s2.label(), "2 of 3 selected");
+    assert!(!s2.can_select_all());
+    assert!(s2.can_clear());
+
+    // Clearing the filter immediately re-enables Select all because Social is unchecked.
+    let s3 = summarize_checklist_selection(&blocks, &selected, "");
+    assert_eq!(s3.label(), "2 of 3 selected");
+    assert!(s3.can_select_all());
+    assert!(s3.can_clear());
+
+    // Filtering to "reddit" hides Work and Study while leaving Social unchecked.
+    let s4 = summarize_checklist_selection(&blocks, &selected, "reddit");
+    assert_eq!(s4.label(), "2 of 3 selected (2 hidden)");
+    assert!(s4.can_select_all());
+    assert!(s4.can_clear());
+
+    // Selecting Social as well leaves no unchecked visible rows and reports 2 hidden.
+    selected.insert("b3".into());
+    let s5 = summarize_checklist_selection(&blocks, &selected, "reddit");
+    assert_eq!(s5.label(), "3 of 3 selected (2 hidden)");
+    assert!(!s5.can_select_all());
+    assert!(s5.can_clear());
+
+    // Filtering to an unmatched query disables Select all but keeps Clear enabled.
+    let s6 = summarize_checklist_selection(&blocks, &selected, "zzzz");
+    assert_eq!(s6.label(), "3 of 3 selected (3 hidden)");
+    assert!(!s6.can_select_all());
+    assert!(s6.can_clear());
 }

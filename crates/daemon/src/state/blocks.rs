@@ -3,7 +3,7 @@ use std::sync::Arc;
 use deepwork_core::format_time;
 use deepwork_core::model::{
     AppMode, Block, BlockConfig, CompiledSchedule, ExitCooldownAction, LockKind, WebsiteMode,
-    minute_of_week_in, validate_config_with_lists_at, weakening_reasons_with,
+    minute_of_week_in, pomodoro_weakened, validate_config_with_lists_at, weakening_reasons_with,
 };
 use deepwork_core::protocol::ErrorCode;
 
@@ -25,8 +25,7 @@ fn reset_block_lock_state(b: &mut Block, new: &BlockConfig, boot: String, now: f
         b.rt.exit_cooldowns.clear();
         runtime_changed = true;
     }
-    if new.lock != LockKind::Cooldown && b.rt.has_cooldown_unlock() {
-        b.rt.clear_cooldown_unlock();
+    if new.lock != LockKind::Cooldown && b.clear_cooldown_unlock() {
         runtime_changed = true;
     }
     // (Re)starting or extending a protection ties a restart lock to this boot.
@@ -44,8 +43,18 @@ fn adjust_pomodoro_cycle_start(b: &mut Block, new: &BlockConfig, now: f64) -> bo
     let Some((start, _)) = b.window(now) else {
         return false;
     };
-    let same = b.session_active(now) && b.rt.pomodoro_override.is_some()
-        || b.config.pomodoro_config() == new.pomodoro_config();
+    let non_manual_active = b.non_manual_window_active(now);
+    let old_effective = b.effective_pomodoro_for_window(now, non_manual_active);
+    let new_base = new.pomodoro_config();
+    let new_effective = if b.session_active(now)
+        && let Some(ov) = b.rt.pomodoro_override
+        && (!non_manual_active || !pomodoro_weakened(new_base, ov))
+    {
+        ov
+    } else {
+        new_base
+    };
+    let same = old_effective == new_effective;
     let next_cycle_start = if !same {
         now
     } else if (start..=now).contains(&b.rt.cycle_start) {
@@ -116,36 +125,49 @@ pub(super) fn locked_weakening_error(cfg: &BlockConfig, reasons: &[&str]) -> Req
     )
 }
 
+fn format_commitment_when(start: f64, now: f64) -> String {
+    let at = format_time(start);
+    let in_text = seconds_text((start - now).max(1.0));
+    if at.is_empty() {
+        format!("in {in_text}")
+    } else {
+        format!("at {at} (in {in_text})")
+    }
+}
+
+fn select_commitment_lock_message<'a>(
+    lock: LockKind,
+    strict: &'a str,
+    restart: &'a str,
+    unlockable: &'a str,
+) -> &'a str {
+    if lock.is_strict() {
+        strict
+    } else if lock == LockKind::Restart {
+        restart
+    } else {
+        unlockable
+    }
+}
+
 pub(super) fn commitment_locked_error(
     cfg: &BlockConfig,
     action: &str,
     start: f64,
     now: f64,
 ) -> RequestError {
-    let at = format_time(start);
-    let in_text = seconds_text((start - now).max(1.0));
-    let when = if at.is_empty() {
-        format!("in {in_text}")
-    } else {
-        format!("at {at} (in {in_text})")
-    };
-    let msg = if cfg.lock.is_strict() {
-        format!(
-            "“{}” starts {when} and is committed, so it can't be {action}.",
-            cfg.name
-        )
-    } else if cfg.lock == LockKind::Restart {
-        format!(
-            "“{}” starts {when} and is committed until you restart your computer.",
-            cfg.name
-        )
-    } else {
-        format!(
-            "“{}” starts {when} and is committed. Unlock its settings first.",
-            cfg.name
-        )
-    };
-    RequestError::new(ErrorCode::Locked, msg)
+    let when = format_commitment_when(start, now);
+    let strict_tail = format!(", so it can't be {action}.");
+    let tail = select_commitment_lock_message(
+        cfg.lock,
+        &strict_tail,
+        " until you restart your computer.",
+        ". Unlock its settings first.",
+    );
+    RequestError::new(
+        ErrorCode::Locked,
+        format!("“{}” starts {when} and is committed{tail}", cfg.name),
+    )
 }
 
 pub(super) fn commitment_weakening_error(
@@ -154,20 +176,13 @@ pub(super) fn commitment_weakening_error(
     start: f64,
     now: f64,
 ) -> RequestError {
-    let at = format_time(start);
-    let in_text = seconds_text((start - now).max(1.0));
-    let when = if at.is_empty() {
-        format!("in {in_text}")
-    } else {
-        format!("at {at} (in {in_text})")
-    };
-    let suffix = if cfg.lock.is_strict() {
-        "Wait until the scheduled window ends."
-    } else if cfg.lock == LockKind::Restart {
-        "It unlocks after you restart your computer."
-    } else {
-        "Unlock its settings first."
-    };
+    let when = format_commitment_when(start, now);
+    let suffix = select_commitment_lock_message(
+        cfg.lock,
+        "Wait until the scheduled window ends.",
+        "It unlocks after you restart your computer.",
+        "Unlock its settings first.",
+    );
     RequestError::new(
         ErrorCode::Locked,
         format!(

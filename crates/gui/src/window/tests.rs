@@ -522,6 +522,49 @@ fn offline_presentation_tailors_copy_and_command_visibility() {
 }
 
 #[test]
+fn offline_page_hides_command_row_when_no_command_and_shows_copy_controls() {
+    run_on_gtk_thread(|| {
+        let (_app, store, ctx) = build_test_ctx(vec![]);
+        let offline =
+            find_stack_page(ctx.window.upcast_ref(), "offline").expect("offline stack page");
+
+        let copy_cmd =
+            find_button_with_label(&offline, "Copy command").expect("Copy command button");
+        let cmd_row = copy_cmd
+            .parent()
+            .expect("Copy command button is inside cmd_row");
+        let copy_diag =
+            find_button_with_label(&offline, "Copy diagnostics").expect("Copy diagnostics button");
+        assert!(copy_diag.get_visible());
+
+        // ServiceNotRunning shows command row with START_SERVICE.
+        store.set_status(Err(ClientError::ServiceNotRunning), false);
+        assert!(cmd_row.get_visible());
+        assert!(copy_diag.get_visible());
+
+        // PermissionDenied shows command row with PERMISSION_CMD.
+        store.set_status(Err(ClientError::PermissionDenied), false);
+        assert!(cmd_row.get_visible());
+
+        // SpoofedService, Protocol, and Unavailable hide the entire command row.
+        for err in [
+            ClientError::SpoofedService,
+            ClientError::Protocol("bad json".into()),
+            ClientError::Unavailable("broken pipe".into()),
+        ] {
+            store.set_status(Err(err), false);
+            assert!(
+                !cmd_row.get_visible(),
+                "command row must be hidden when presentation.command is None"
+            );
+            assert!(copy_diag.get_visible());
+        }
+
+        ctx.window.destroy();
+    });
+}
+
+#[test]
 fn version_mismatch_banner_handles_direction_equality_and_unparseable() {
     // Equal versions -> no banner.
     assert_eq!(version_mismatch_banner("0.4.0", "0.4.0"), None);
@@ -2479,6 +2522,275 @@ fn focus_search_filters_idle_blocks_shows_empty_state_and_preserves_query_on_pol
 }
 
 #[test]
+fn focus_search_filters_running_and_idle_blocks_and_stays_available_when_all_run() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+
+        let mut running_video = make_block("r1", "Video Sprint", true, false);
+        running_video.config.websites = vec!["youtube.com".into()];
+        let mut running_news = make_block("r2", "News Lock", true, false);
+        running_news.config.websites = vec!["news.ycombinator.com".into()];
+        let mut idle_video = make_block("i1", "Video Evening", false, false);
+        idle_video.config.websites = vec!["twitch.tv".into()];
+
+        store.set_status(
+            Ok(make_status(
+                1,
+                vec![
+                    running_video.clone(),
+                    running_news.clone(),
+                    idle_video.clone(),
+                ],
+            )),
+            false,
+        );
+        let ctx = build(&app, store.clone(), Rc::new(Cell::new(false)));
+        let focus_page = find_stack_page(ctx.window.upcast_ref(), "focus").expect("focus page");
+
+        let mut search_bar: Option<gtk::SearchBar> = None;
+        let mut search_entry: Option<gtk::SearchEntry> = None;
+        let mut search_btn: Option<gtk::ToggleButton> = None;
+        let mut running_group: Option<adw::PreferencesGroup> = None;
+        let mut others_group: Option<adw::PreferencesGroup> = None;
+        walk_widgets(&focus_page, &mut |w| {
+            if search_bar.is_none()
+                && let Some(bar) = w.downcast_ref::<gtk::SearchBar>()
+            {
+                search_bar = Some(bar.clone());
+            }
+            if search_entry.is_none()
+                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                search_entry = Some(entry.clone());
+            }
+            if search_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::ToggleButton>()
+                && btn.icon_name().as_deref() == Some("system-search-symbolic")
+            {
+                search_btn = Some(btn.clone());
+            }
+            if let Some(group) = w.downcast_ref::<adw::PreferencesGroup>() {
+                match group.title().as_str() {
+                    "Running now" => running_group = Some(group.clone()),
+                    "Your blocks" => others_group = Some(group.clone()),
+                    _ => {}
+                }
+            }
+        });
+        let search_bar = search_bar.expect("search bar");
+        let search_entry = search_entry.expect("search entry");
+        let search_btn = search_btn.expect("search btn");
+        let running_group = running_group.expect("Running now group");
+        let others_group = others_group.expect("Your blocks group");
+
+        // Search filters both Running now and Your blocks live.
+        WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
+        assert!(search_bar.is_search_mode());
+        search_entry.set_text("video");
+        assert!(running_group.get_visible());
+        assert!(others_group.get_visible());
+        assert!(find_row_by_key(&focus_page, "r1").is_some());
+        assert!(find_row_by_key(&focus_page, "r2").is_none());
+        assert!(find_row_by_key(&focus_page, "i1").is_some());
+
+        // Live countdown subtitles continue updating for visible running blocks.
+        let before_sub = {
+            let row = find_row_by_key(&focus_page, "r1").expect("r1 row");
+            let mut sub = String::new();
+            walk_widgets(row.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.has_css_class("subtitle")
+                {
+                    sub = lbl.label().to_string();
+                }
+            });
+            sub
+        };
+        let mut updated_video = running_video.clone();
+        updated_video.window_end = Some(deepwork_core::now() + 7200.0);
+        store.set_status(
+            Ok(make_status(
+                1,
+                vec![
+                    updated_video.clone(),
+                    running_news.clone(),
+                    idle_video.clone(),
+                ],
+            )),
+            false,
+        );
+        let after_sub = {
+            let row = find_row_by_key(&focus_page, "r1").expect("r1 row");
+            let mut sub = String::new();
+            walk_widgets(row.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                    && lbl.has_css_class("subtitle")
+                {
+                    sub = lbl.label().to_string();
+                }
+            });
+            sub
+        };
+        assert_ne!(before_sub, after_sub);
+
+        // Unmatched query hides both groups and shows a single "No blocks match" empty state.
+        search_entry.set_text("unmatched-xyz");
+        assert!(!running_group.get_visible());
+        assert!(!others_group.get_visible());
+        let mut has_no_blocks_match = false;
+        walk_widgets(&focus_page, &mut |w| {
+            if let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                && lbl.label().contains("No blocks match “unmatched-xyz”")
+            {
+                has_no_blocks_match = true;
+            }
+        });
+        assert!(has_no_blocks_match);
+        let clear_btn =
+            find_button_with_label(&focus_page, "Clear search").expect("Clear search button");
+        assert!(clear_btn.get_visible());
+        clear_btn.emit_clicked();
+        assert!(!search_bar.is_search_mode());
+        assert!(running_group.get_visible());
+        assert!(others_group.get_visible());
+
+        // When ALL blocks are running, search_btn stays visible and Ctrl+F opens search.
+        store.set_status(Ok(make_status(2, vec![updated_video, running_news])), false);
+        assert!(search_btn.get_visible());
+        assert!(!others_group.get_visible());
+        WidgetExt::activate_action(&ctx.window, "win.focus-search", None).unwrap();
+        assert!(search_bar.is_search_mode());
+        search_entry.set_text("news");
+        assert!(find_row_by_key(&focus_page, "r1").is_none());
+        assert!(find_row_by_key(&focus_page, "r2").is_some());
+    });
+}
+
+#[test]
+fn start_session_select_all_scopes_to_visible_rows_and_reports_hidden_selections() {
+    run_on_gtk_thread(|| {
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            "/nonexistent/deepwork-test.sock",
+        )));
+        store.set_ui_visible(true);
+
+        let mut work = make_block("b1", "Work", false, false);
+        work.config.websites = vec!["slack.com".into()];
+        let mut study = make_block("b2", "Study", false, false);
+        study.config.websites = vec!["slack.com".into()];
+        let mut social = make_block("b3", "Social", false, false);
+        social.config.websites = vec!["reddit.com".into()];
+        let blocks = vec![work, study, social];
+
+        store.set_status(Ok(make_status(1, blocks.clone())), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+
+        ctx.window.present();
+        let main_ctx = gtk::glib::MainContext::default();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        crate::dialogs::start_session(&ctx, &blocks);
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("Start session dialog should be visible");
+        let dialog_widget = dialog.upcast_ref::<gtk::Widget>();
+
+        let mut filter_entry: Option<gtk::SearchEntry> = None;
+        let mut selection_label: Option<gtk::Label> = None;
+        let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+        walk_widgets(dialog_widget, &mut |w| {
+            if filter_entry.is_none()
+                && let Some(entry) = w.downcast_ref::<gtk::SearchEntry>()
+            {
+                filter_entry = Some(entry.clone());
+            }
+            if selection_label.is_none()
+                && let Some(lbl) = w.downcast_ref::<gtk::Label>()
+                && lbl.label().contains("of 3 selected")
+            {
+                selection_label = Some(lbl.clone());
+            }
+            if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>()
+                && let Some(key) = row_key(row)
+            {
+                walk_widgets(row.upcast_ref(), &mut |rw| {
+                    if let Some(cb) = rw.downcast_ref::<gtk::CheckButton>() {
+                        checks.push((key.clone(), cb.clone()));
+                    }
+                });
+            }
+        });
+        let filter_entry = filter_entry.expect("filter entry");
+        let selection_label = selection_label.expect("selection label");
+        let select_all_btn =
+            find_button_with_label(dialog_widget, "Select all").expect("Select all button");
+        let clear_btn = find_button_with_label(dialog_widget, "Clear").expect("Clear button");
+
+        let is_checked = |id: &str| {
+            checks
+                .iter()
+                .find(|(k, _)| k == id)
+                .map(|(_, c)| c.is_active())
+                .unwrap()
+        };
+
+        assert_eq!(selection_label.label().as_str(), "0 of 3 selected");
+        assert!(select_all_btn.is_sensitive());
+        assert!(!clear_btn.is_sensitive());
+
+        // Filter to "slack" (matches Work and Study) and click Select all.
+        filter_entry.set_text("slack");
+        select_all_btn.emit_clicked();
+        assert!(is_checked("b1"));
+        assert!(is_checked("b2"));
+        assert!(!is_checked("b3"));
+        assert_eq!(selection_label.label().as_str(), "2 of 3 selected");
+        assert!(!select_all_btn.is_sensitive());
+        assert!(clear_btn.is_sensitive());
+
+        // Clearing the filter immediately re-enables Select all without toggling any checkbox.
+        filter_entry.set_text("");
+        assert!(select_all_btn.is_sensitive());
+        assert_eq!(selection_label.label().as_str(), "2 of 3 selected");
+
+        // Filtering out checked blocks shows hidden selected count; Clear still unchecks all.
+        filter_entry.set_text("reddit");
+        assert_eq!(
+            selection_label.label().as_str(),
+            "2 of 3 selected (2 hidden)"
+        );
+        assert!(select_all_btn.is_sensitive());
+        assert!(clear_btn.is_sensitive());
+
+        clear_btn.emit_clicked();
+        assert!(!is_checked("b1"));
+        assert!(!is_checked("b2"));
+        assert!(!is_checked("b3"));
+        assert_eq!(selection_label.label().as_str(), "0 of 3 selected");
+        assert!(select_all_btn.is_sensitive());
+        assert!(!clear_btn.is_sensitive());
+
+        dialog.close();
+        ctx.window.close();
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+    });
+}
+
+#[test]
 fn toast_and_toast_error_emit_single_announcements_with_expected_priority() {
     run_on_gtk_thread(|| {
         let app = test_app();
@@ -2698,7 +3010,6 @@ impl Drop for MockUnlockDaemon {
     }
 }
 
-#[cfg(unix)]
 fn pump_until(mut cond: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
     let main_ctx = gtk::glib::MainContext::default();
     let deadline = std::time::Instant::now() + timeout;
@@ -3353,6 +3664,316 @@ fn stats_page_stats_version_bump_updates_summary_tiles() {
             has_label("1h 00m"),
             "expected summary tile to update to 1h 00m after stats_version bump"
         );
+    });
+}
+
+#[test]
+fn stats_custom_date_range_labels_hint_and_form_error() {
+    run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats stack page should exist");
+
+        let mut range_dropdown = None;
+        walk_widgets(&stats_page, &mut |w| {
+            if range_dropdown.is_none()
+                && let Some(dd) = w.downcast_ref::<gtk::DropDown>()
+                && let Some(model) = dd.model().and_downcast::<gtk::StringList>()
+                && model.string(5).as_deref() == Some("Custom range")
+            {
+                range_dropdown = Some(dd.clone());
+            }
+        });
+        let range_dropdown = range_dropdown.expect("date range dropdown should exist");
+        range_dropdown.set_selected(5);
+
+        let mut start_label = None;
+        let mut end_label = None;
+        let mut format_hint = None;
+        let mut entries = Vec::new();
+        let mut form_error_box = None;
+        walk_widgets(&stats_page, &mut |w| {
+            if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                match lbl.label().as_str() {
+                    "Start date" => start_label = Some(lbl.clone()),
+                    "End date" => end_label = Some(lbl.clone()),
+                    "Format: YYYY-MM-DD" => format_hint = Some(lbl.clone()),
+                    _ => {}
+                }
+            } else if let Some(entry) = w.downcast_ref::<gtk::Entry>()
+                && entry.placeholder_text().as_deref() == Some("YYYY-MM-DD")
+            {
+                entries.push(entry.clone());
+            } else if let Some(b) = w.downcast_ref::<gtk::Box>()
+                && b.has_css_class("form-error")
+            {
+                form_error_box = Some(b.clone());
+            }
+        });
+
+        let start_label = start_label.expect("visible Start date label should exist");
+        let end_label = end_label.expect("visible End date label should exist");
+        let format_hint = format_hint.expect("visible Format: YYYY-MM-DD hint should exist");
+        assert!(start_label.get_visible());
+        assert!(end_label.get_visible());
+        assert!(format_hint.get_visible());
+        assert_eq!(entries.len(), 2, "expected start and end date entries");
+        let start_entry = &entries[0];
+        let end_entry = &entries[1];
+        assert!(!start_entry.text().is_empty(), "start date is pre-filled");
+        assert!(!end_entry.text().is_empty(), "end date is pre-filled");
+        for entry in [start_entry, end_entry] {
+            let acc = entry.upcast_ref::<gtk::Accessible>();
+            assert!(gtk::test_accessible_has_relation(
+                acc,
+                gtk::AccessibleRelation::LabelledBy
+            ));
+            assert!(gtk::test_accessible_has_relation(
+                acc,
+                gtk::AccessibleRelation::DescribedBy
+            ));
+        }
+
+        let apply_btn = find_button_with_label(&stats_page, "Apply")
+            .expect("Apply button should exist in custom date range");
+        let form_error_box = form_error_box.expect("FormError container should exist");
+        assert!(!form_error_box.get_visible());
+
+        // Invalid end date marks end_entry invalid and links ErrorMessage.
+        end_entry.set_text("not-a-date");
+        apply_btn.emit_clicked();
+        assert!(form_error_box.get_visible());
+        assert!(end_entry.has_css_class("error"));
+        assert!(!start_entry.has_css_class("error"));
+        assert!(gtk::test_accessible_has_state(
+            end_entry.upcast_ref::<gtk::Accessible>(),
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(gtk::test_accessible_has_relation(
+            end_entry.upcast_ref::<gtk::Accessible>(),
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+
+        // Editing end_entry automatically clears FormError.
+        end_entry.set_text("2026-12-16");
+        assert!(!form_error_box.get_visible());
+        assert!(!end_entry.has_css_class("error"));
+
+        // Invalid start date marks start_entry invalid; switching preset clears it.
+        start_entry.set_text("bad-start");
+        apply_btn.emit_clicked();
+        assert!(form_error_box.get_visible());
+        assert!(start_entry.has_css_class("error"));
+        assert!(!end_entry.has_css_class("error"));
+
+        range_dropdown.set_selected(1);
+        assert!(!form_error_box.get_visible());
+        assert!(!start_entry.has_css_class("error"));
+    });
+}
+
+#[test]
+fn stats_export_dialog_restores_focus_to_export_button() {
+    use std::time::Duration;
+
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        ctx.go("stats");
+        ctx.window.present();
+        pump_until(|| ctx.window.is_visible(), Duration::from_secs(1));
+
+        let stats_page = find_stack_page(ctx.window.upcast_ref(), "stats")
+            .expect("stats stack page should exist");
+        let mut export_btn = None;
+        walk_widgets(&stats_page, &mut |w| {
+            if export_btn.is_none()
+                && let Some(btn) = w.downcast_ref::<gtk::Button>()
+                && btn.tooltip_text().as_deref() == Some("Export")
+            {
+                export_btn = Some(btn.clone());
+            }
+        });
+        let export_btn = export_btn.expect("Export button should exist in stats header");
+        assert!(export_btn.grab_focus());
+        pump_until(
+            || crate::util::has_focus_within(&export_btn),
+            Duration::from_secs(1),
+        );
+
+        export_btn.emit_clicked();
+        let alert = ctx
+            .window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .expect("Export Statistics AlertDialog should be presented");
+        assert_eq!(alert.heading().as_deref(), Some("Export Statistics"));
+
+        alert.force_close();
+        pump_until(
+            || ctx.window.visible_dialog().is_none() && crate::util::has_focus_within(&export_btn),
+            Duration::from_secs(2),
+        );
+        assert!(
+            crate::util::has_focus_within(&export_btn),
+            "closing Export dialog should restore focus to the Export button"
+        );
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+    });
+}
+
+#[test]
+fn stats_history_focus_preservation_and_note_editor_a11y() {
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{SessionRecord, SessionTrigger};
+
+    use crate::pages::stats::history::SessionHistorySection;
+    use crate::util::AsyncFocusGuard;
+    use crate::util::tests::assert_accessible_label;
+
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = build_test_ctx(vec![]);
+        let history = SessionHistorySection::new_for_test(&ctx);
+        ctx.window.set_content(Some(history.test_widget()));
+        ctx.window.present();
+        pump_until(|| ctx.window.is_visible(), Duration::from_secs(1));
+
+        let make_rec = |id: &str, name: &str, note: &str| SessionRecord {
+            id: id.into(),
+            block_id: format!("blk-{id}"),
+            block_name: name.into(),
+            trigger: SessionTrigger::Manual,
+            start_ts: 1_797_422_400.0,
+            end_ts: Some(1_797_424_200.0),
+            focus_seconds: 1800.0,
+            blocked_count: 1,
+            note: note.into(),
+        };
+
+        history.apply_test_page(
+            vec![
+                make_rec("s1", "Deep Work", ""),
+                make_rec("s2", "Writing", "Drafted intro"),
+            ],
+            3,
+            true,
+            false,
+            None,
+        );
+        pump_until(
+            || history.test_load_more().is_visible(),
+            Duration::from_secs(1),
+        );
+
+        // Verify row keys and edit-note button accessible labels.
+        let row1 = find_row_by_key(history.test_list().upcast_ref(), "s1")
+            .expect("row s1 should be tagged with set_row_key");
+        let mut edit_btn_1 = None;
+        let mut cancel_btn_1 = None;
+        let mut entry_1 = None;
+        walk_widgets(row1.upcast_ref(), &mut |w| {
+            if w.widget_name().as_str() == "dw-ctrl:edit-note"
+                && let Some(b) = w.downcast_ref::<gtk::Button>()
+            {
+                edit_btn_1 = Some(b.clone());
+            } else if let Some(b) = w.downcast_ref::<gtk::Button>()
+                && b.label().as_deref() == Some("Cancel")
+            {
+                cancel_btn_1 = Some(b.clone());
+            } else if let Some(e) = w.downcast_ref::<gtk::Entry>() {
+                entry_1 = Some(e.clone());
+            }
+        });
+        let edit_btn_1 = edit_btn_1.expect("edit_btn should be tagged with dw-ctrl:edit-note");
+        let cancel_btn_1 = cancel_btn_1.expect("Cancel button should exist in inline editor");
+        let entry_1 = entry_1.expect("Note entry should exist in inline editor");
+        assert_eq!(edit_btn_1.tooltip_text().as_deref(), Some("Add note"));
+        assert_accessible_label(&edit_btn_1, "Add note for Deep Work");
+
+        // Opening inline editor focuses entry; Cancel hides it and returns focus to edit_btn.
+        edit_btn_1.emit_clicked();
+        pump_until(
+            || crate::util::has_focus_within(&entry_1),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(&entry_1));
+
+        cancel_btn_1.emit_clicked();
+        pump_until(
+            || crate::util::has_focus_within(&edit_btn_1),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(&edit_btn_1));
+
+        // Load more focus preservation: stays on load_more when has_more remains true.
+        let load_more = history.test_load_more();
+        assert!(load_more.grab_focus());
+        pump_until(
+            || crate::util::has_focus_within(load_more),
+            Duration::from_secs(1),
+        );
+        let guard = AsyncFocusGuard::capture(load_more);
+        load_more.set_sensitive(false);
+        history.apply_test_page(
+            vec![
+                make_rec("s1", "Deep Work", ""),
+                make_rec("s2", "Writing", "Drafted intro"),
+            ],
+            3,
+            true,
+            true,
+            Some(&guard),
+        );
+        pump_until(
+            || crate::util::has_focus_within(load_more),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(load_more));
+
+        // When pagination ends (has_more = false), focus moves into the list instead of dropping.
+        let guard = AsyncFocusGuard::capture(load_more);
+        load_more.set_sensitive(false);
+        history.apply_test_page(
+            vec![
+                make_rec("s1", "Deep Work", ""),
+                make_rec("s2", "Writing", "Drafted intro"),
+            ],
+            2,
+            false,
+            true,
+            Some(&guard),
+        );
+        pump_until(
+            || crate::util::has_focus_within(history.test_list()),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(history.test_list()));
+
+        // Rebuilding to an empty list moves focus to the search entry.
+        history.apply_test_page(vec![], 0, false, true, None);
+        pump_until(
+            || crate::util::has_focus_within(history.test_search()),
+            Duration::from_secs(1),
+        );
+        assert!(crate::util::has_focus_within(history.test_search()));
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
     });
 }
 
