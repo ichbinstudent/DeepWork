@@ -515,11 +515,8 @@ fn mock_x11_server_resolves_active_window_pid_via_xres_and_ignores_spoofed_wm_pi
 
     // When no X11 targets exist (e.g. Wayland / headless), X11WindowGuard
     // reports unavailable and falls back cleanly with None.
-    let mut guard = X11WindowGuard {
-        uid_min: u32::MAX,
-        own_pid: std::process::id(),
-        cached_targets: Some((Instant::now(), Vec::new())),
-    };
+    let mut guard = X11WindowGuard::new(u32::MAX);
+    guard.cached_targets = Some((Instant::now(), Vec::new()));
     assert_eq!(guard.foreground_pids(), None);
 
     let _ = fs::remove_dir_all(&dir);
@@ -808,4 +805,691 @@ fn x11_connect_refuses_to_send_cookie_on_peer_uid_mismatch() {
             let _ = fs::remove_dir_all(&dir);
         },
     );
+}
+
+#[derive(Default)]
+struct MockX11Metrics {
+    accept_count: usize,
+    intern_atom_counts: HashMap<String, usize>,
+    query_extension_count: usize,
+    xres_query_version_count: usize,
+    xres_client_id_queries: Vec<u32>,
+    get_property_count: usize,
+    closed_windows: Vec<u32>,
+}
+
+struct MockWindow {
+    xid: u32,
+    title: String,
+    pid: u32,
+}
+
+fn spawn_instrumented_mock_x11_server(
+    sock_path: &Path,
+    active_window: u32,
+    windows: Vec<MockWindow>,
+    metrics: Arc<Mutex<MockX11Metrics>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    thread::spawn(move || {
+        const ROOT: u32 = 0x100;
+        const ATOM_ACTIVE_WINDOW: u32 = 200;
+        const ATOM_CLIENT_LIST: u32 = 201;
+        const ATOM_CLOSE_WINDOW: u32 = 202;
+        const ATOM_NET_WM_NAME: u32 = 203;
+        const ATOM_UTF8_STRING: u32 = 204;
+        const ATOM_WM_NAME: u32 = 205;
+        const XRES_MAJOR: u8 = 148;
+
+        let atoms: HashMap<&str, u32> = HashMap::from([
+            ("_NET_ACTIVE_WINDOW", ATOM_ACTIVE_WINDOW),
+            ("_NET_CLIENT_LIST", ATOM_CLIENT_LIST),
+            ("_NET_CLOSE_WINDOW", ATOM_CLOSE_WINDOW),
+            ("_NET_WM_NAME", ATOM_NET_WM_NAME),
+            ("UTF8_STRING", ATOM_UTF8_STRING),
+            ("WM_NAME", ATOM_WM_NAME),
+        ]);
+        let xres = MockXResConfig {
+            present: true,
+            major_opcode: XRES_MAJOR,
+            version: (1, 2),
+            client_ids: windows
+                .iter()
+                .map(|w| (w.xid, xres_pid_entries(w.pid)))
+                .collect(),
+        };
+
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut s = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            metrics.lock().unwrap().accept_count += 1;
+
+            let mut init = [0u8; 12];
+            if s.read_exact(&mut init).is_err() {
+                continue;
+            }
+            let name_len = usize::from(u16::from_le_bytes([init[6], init[7]]));
+            let data_len = usize::from(u16::from_le_bytes([init[8], init[9]]));
+            let mut auth_buf = vec![0u8; pad4(name_len) + pad4(data_len)];
+            if !auth_buf.is_empty() && s.read_exact(&mut auth_buf).is_err() {
+                continue;
+            }
+
+            let mut setup = vec![0u8; 8 + 32 + 4];
+            setup[0] = 1;
+            let words = ((setup.len() - 8) / 4) as u16;
+            setup[6..8].copy_from_slice(&words.to_le_bytes());
+            setup[8 + 20] = 1;
+            setup[8 + 32..8 + 36].copy_from_slice(&ROOT.to_le_bytes());
+            if s.write_all(&setup).is_err() {
+                continue;
+            }
+
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut head = [0u8; 4];
+                match s.read_exact(&mut head) {
+                    Ok(()) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+                let opcode = head[0];
+                let minor = head[1];
+                let req_words = usize::from(u16::from_le_bytes([head[2], head[3]]));
+                let mut rest = vec![0u8; req_words * 4 - 4];
+                if s.read_exact(&mut rest).is_err() {
+                    break;
+                }
+                match opcode {
+                    OPCODE_INTERN_ATOM => {
+                        let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                        let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                        *metrics
+                            .lock()
+                            .unwrap()
+                            .intern_atom_counts
+                            .entry(name.to_string())
+                            .or_insert(0) += 1;
+                        let atom = atoms.get(name).copied().unwrap_or(0);
+                        let mut reply = [0u8; 32];
+                        reply[0] = 1;
+                        reply[8..12].copy_from_slice(&atom.to_le_bytes());
+                        if s.write_all(&reply).is_err() {
+                            break;
+                        }
+                    }
+                    OPCODE_QUERY_EXTENSION => {
+                        metrics.lock().unwrap().query_extension_count += 1;
+                        let nlen = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                        let name = std::str::from_utf8(&rest[4..4 + nlen]).unwrap_or("");
+                        let mut reply = [0u8; 32];
+                        reply[0] = 1;
+                        if name == XRES_EXTENSION_NAME {
+                            reply[8] = 1;
+                            reply[9] = XRES_MAJOR;
+                        }
+                        if s.write_all(&reply).is_err() {
+                            break;
+                        }
+                    }
+                    OPCODE_GET_PROPERTY => {
+                        metrics.lock().unwrap().get_property_count += 1;
+                        let win = u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                        let prop = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                        let (fmt, val_len, data): (u8, u32, Vec<u8>) = match (win, prop) {
+                            (ROOT, ATOM_ACTIVE_WINDOW) => {
+                                (32, 1, active_window.to_le_bytes().to_vec())
+                            }
+                            (ROOT, ATOM_CLIENT_LIST) => {
+                                let mut bytes = Vec::with_capacity(windows.len() * 4);
+                                for w in &windows {
+                                    bytes.extend_from_slice(&w.xid.to_le_bytes());
+                                }
+                                (32, windows.len() as u32, bytes)
+                            }
+                            (w_id, ATOM_NET_WM_NAME) => {
+                                if let Some(w) = windows.iter().find(|w| w.xid == w_id) {
+                                    let b = w.title.as_bytes();
+                                    (8, b.len() as u32, b.to_vec())
+                                } else {
+                                    (0, 0, Vec::new())
+                                }
+                            }
+                            _ => (0, 0, Vec::new()),
+                        };
+                        let padded = pad4(data.len());
+                        let mut reply = vec![0u8; 32 + padded];
+                        reply[0] = 1;
+                        reply[1] = fmt;
+                        reply[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+                        reply[16..20].copy_from_slice(&val_len.to_le_bytes());
+                        reply[32..32 + data.len()].copy_from_slice(&data);
+                        if s.write_all(&reply).is_err() {
+                            break;
+                        }
+                    }
+                    OPCODE_SEND_EVENT => {
+                        let ev = &rest[8..40];
+                        let target_win = u32::from_le_bytes(ev[4..8].try_into().unwrap());
+                        metrics.lock().unwrap().closed_windows.push(target_win);
+                    }
+                    op if op == XRES_MAJOR => {
+                        if minor == XRES_OP_QUERY_VERSION {
+                            metrics.lock().unwrap().xres_query_version_count += 1;
+                        } else if minor == XRES_OP_QUERY_CLIENT_IDS {
+                            let xid = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+                            metrics.lock().unwrap().xres_client_id_queries.push(xid);
+                        }
+                        handle_mock_xres_request(&mut s, &xres, minor, &rest);
+                    }
+                    other => panic!("unexpected X11 opcode {other}"),
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn persistent_connection_reuses_socket_and_caches_atoms_across_ticks() {
+    let dir =
+        std::env::temp_dir().join(format!("deepwork-x11-persist-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("X50");
+
+    let metrics = Arc::new(Mutex::new(MockX11Metrics::default()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let windows = vec![
+        MockWindow {
+            xid: 0x301,
+            title: "Rust Docs - Firefox".into(),
+            pid: 4242,
+        },
+        MockWindow {
+            xid: 0x302,
+            title: "ESPN Sports Live - Firefox".into(),
+            pid: 4243,
+        },
+    ];
+    let server = spawn_instrumented_mock_x11_server(
+        &sock_path,
+        0x301,
+        windows,
+        Arc::clone(&metrics),
+        Arc::clone(&stop),
+    );
+
+    let mut guard = X11WindowGuard::new(0);
+    guard.socket_dir = dir.clone();
+    guard.test_targets = Some(vec![X11Target {
+        display: ":50".into(),
+        xauthority: None,
+        uid: None,
+    }]);
+
+    let rules = vec![("*sports*".to_string(), "Focus".to_string())];
+    for _ in 0..5 {
+        assert_eq!(guard.foreground_pids(), Some(HashSet::from([4242])));
+        let closed = guard.close_matching(&rules);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].title, "ESPN Sports Live - Firefox");
+    }
+
+    drop(guard);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+
+    let m = metrics.lock().unwrap();
+    assert_eq!(
+        m.accept_count, 1,
+        "consecutive foreground_pids and close_matching calls must reuse one UnixStream"
+    );
+    assert_eq!(m.query_extension_count, 1);
+    assert_eq!(m.xres_query_version_count, 1);
+    for atom in [
+        "_NET_ACTIVE_WINDOW",
+        "_NET_CLIENT_LIST",
+        "_NET_CLOSE_WINDOW",
+        "_NET_WM_NAME",
+        "UTF8_STRING",
+        "WM_NAME",
+    ] {
+        assert_eq!(
+            m.intern_atom_counts.get(atom).copied().unwrap_or(0),
+            1,
+            "atom {atom} should be interned exactly once per connection"
+        );
+    }
+    assert_eq!(
+        m.intern_atom_counts
+            .get("_NET_WM_PID")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "_NET_WM_PID must never be interned"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn title_first_skips_pid_queries_for_non_matching_windows_but_protects_matching() {
+    let dir = std::env::temp_dir().join(format!(
+        "deepwork-x11-title-first-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("X51");
+
+    const WIN_DOCS: u32 = 0x401;
+    const WIN_NOTES: u32 = 0x402;
+    const WIN_PROTECTED: u32 = 0x403;
+    const WIN_SPORTS: u32 = 0x404;
+
+    let metrics = Arc::new(Mutex::new(MockX11Metrics::default()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let windows = vec![
+        MockWindow {
+            xid: WIN_DOCS,
+            title: "Rust Docs - Firefox".into(),
+            pid: 2001,
+        },
+        MockWindow {
+            xid: WIN_NOTES,
+            title: "Meeting Notes".into(),
+            pid: 2002,
+        },
+        MockWindow {
+            xid: WIN_PROTECTED,
+            title: "DeepWork - *sports* settings".into(),
+            pid: 9999,
+        },
+        MockWindow {
+            xid: WIN_SPORTS,
+            title: "ESPN Sports Live - Firefox".into(),
+            pid: 2003,
+        },
+    ];
+    let server = spawn_instrumented_mock_x11_server(
+        &sock_path,
+        WIN_DOCS,
+        windows,
+        Arc::clone(&metrics),
+        Arc::clone(&stop),
+    );
+
+    let mut conn = X11Connection::connect(&sock_path, None, None).unwrap();
+    let rules = vec![("*sports*".to_string(), "Focus".to_string())];
+    let checked_pids: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let closed = conn
+        .close_matching_windows(&rules, |pid| {
+            checked_pids.lock().unwrap().push(pid);
+            pid == 9999
+        })
+        .unwrap();
+
+    drop(conn);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].title, "ESPN Sports Live - Firefox");
+    assert_eq!(
+        *checked_pids.lock().unwrap(),
+        vec![9999, 2003],
+        "is_pid_protected must only be called for title-matching windows"
+    );
+
+    let m = metrics.lock().unwrap();
+    assert_eq!(
+        m.xres_client_id_queries,
+        vec![WIN_PROTECTED, WIN_SPORTS],
+        "non-matching windows must not trigger XRes PID queries"
+    );
+    assert_eq!(m.closed_windows, vec![WIN_SPORTS]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn evicts_stale_connection_and_reconnects_cleanly_on_server_restart() {
+    let dir = std::env::temp_dir().join(format!("deepwork-x11-evict-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("X52");
+
+    // Server instance 1
+    let metrics1 = Arc::new(Mutex::new(MockX11Metrics::default()));
+    let stop1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server1 = spawn_instrumented_mock_x11_server(
+        &sock_path,
+        0x501,
+        vec![MockWindow {
+            xid: 0x501,
+            title: "Editor".into(),
+            pid: 1111,
+        }],
+        Arc::clone(&metrics1),
+        Arc::clone(&stop1),
+    );
+
+    let mut guard = X11WindowGuard::new(0);
+    guard.socket_dir = dir.clone();
+    guard.test_targets = Some(vec![X11Target {
+        display: ":52".into(),
+        xauthority: None,
+        uid: None,
+    }]);
+
+    assert_eq!(guard.foreground_pids(), Some(HashSet::from([1111])));
+    assert_eq!(guard.connections.len(), 1);
+
+    // Shut down server 1 and replace the socket with server 2.
+    stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+    server1.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    let metrics2 = Arc::new(Mutex::new(MockX11Metrics::default()));
+    let stop2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server2 = spawn_instrumented_mock_x11_server(
+        &sock_path,
+        0x502,
+        vec![MockWindow {
+            xid: 0x502,
+            title: "Sports Stream".into(),
+            pid: 2222,
+        }],
+        Arc::clone(&metrics2),
+        Arc::clone(&stop2),
+    );
+
+    // Next call detects the closed server 1 socket, evicts the stale connection,
+    // invalidates cached_targets, and reconnects cleanly to server 2.
+    assert_eq!(guard.foreground_pids(), Some(HashSet::from([2222])));
+    assert!(
+        guard.cached_targets.is_none(),
+        "stale connection eviction should invalidate cached_targets"
+    );
+
+    // Follow-up close_matching reuses server 2's newly established connection.
+    let closed = guard.close_matching(&[("*sports*".into(), "Focus".into())]);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].title, "Sports Stream");
+
+    drop(guard);
+    stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+    server2.join().unwrap();
+
+    assert_eq!(metrics1.lock().unwrap().accept_count, 1);
+    assert_eq!(metrics2.lock().unwrap().accept_count, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timeout_evicts_connection_and_backs_off_without_stalling_subsequent_ticks() {
+    let dir =
+        std::env::temp_dir().join(format!("deepwork-x11-backoff-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("X53");
+
+    // Hung server accepts a connection and never writes a reply.
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let release_hung = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_hung_srv = Arc::clone(&release_hung);
+    let hung_server = thread::spawn(move || {
+        let (_s, _) = listener.accept().unwrap();
+        while !release_hung_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let mut guard = X11WindowGuard::new(0);
+    guard.socket_dir = dir.clone();
+    guard.socket_timeout = Duration::from_millis(80);
+    guard.reconnect_backoff_duration = Duration::from_millis(250);
+    guard.test_targets = Some(vec![X11Target {
+        display: ":53".into(),
+        xauthority: None,
+        uid: None,
+    }]);
+
+    // First call hits the socket timeout, evicts, and sets backoff.
+    assert_eq!(guard.foreground_pids(), None);
+    assert!(guard.connections.is_empty());
+    assert!(guard.cached_targets.is_none());
+
+    // Subsequent calls within the backoff window must return immediately without
+    // blocking on the hung socket.
+    let start = Instant::now();
+    assert_eq!(guard.foreground_pids(), None);
+    assert!(
+        guard
+            .close_matching(&[("*sports*".into(), "Focus".into())])
+            .is_empty()
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(40),
+        "calls during timeout backoff must not block on the hung X11 socket (took {:?})",
+        start.elapsed()
+    );
+
+    // Tear down hung server and start a healthy server; after backoff expires,
+    // X11WindowGuard reconnects automatically.
+    release_hung.store(true, std::sync::atomic::Ordering::Relaxed);
+    hung_server.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    let metrics = Arc::new(Mutex::new(MockX11Metrics::default()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let healthy_server = spawn_instrumented_mock_x11_server(
+        &sock_path,
+        0x601,
+        vec![MockWindow {
+            xid: 0x601,
+            title: "Recovered".into(),
+            pid: 5555,
+        }],
+        Arc::clone(&metrics),
+        Arc::clone(&stop),
+    );
+
+    thread::sleep(Duration::from_millis(270));
+    assert_eq!(guard.foreground_pids(), Some(HashSet::from([5555])));
+
+    drop(guard);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    healthy_server.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_pass_classify_environ_and_deduplicated_home_xauthority() {
+    assert_eq!(
+        classify_environ(
+            b"DISPLAY=:1\0XDG_SESSION_TYPE=x11\0XAUTHORITY=/run/xauth\0HOME=/home/u\0"
+        ),
+        EnvironSession::NativeX11 {
+            display: ":1".into(),
+            xauthority: Some(PathBuf::from("/run/xauth")),
+            home: Some(PathBuf::from("/home/u")),
+        }
+    );
+    assert_eq!(
+        classify_environ(b"DISPLAY=:2\0HOME=/home/u\0"),
+        EnvironSession::NativeX11 {
+            display: ":2".into(),
+            xauthority: None,
+            home: Some(PathBuf::from("/home/u")),
+        }
+    );
+    assert_eq!(
+        classify_environ(b"DISPLAY=:0\0WAYLAND_DISPLAY=wayland-0\0XDG_SESSION_TYPE=wayland\0"),
+        EnvironSession::XWayland(":0".into())
+    );
+    assert_eq!(
+        classify_environ(b"DISPLAY=:0\0XDG_SESSION_TYPE=wayland\0"),
+        EnvironSession::XWayland(":0".into())
+    );
+    assert_eq!(
+        classify_environ(b"WAYLAND_DISPLAY=wayland-0\0"),
+        EnvironSession::None
+    );
+    assert_eq!(classify_environ(b"HOME=/home/u\0"), EnvironSession::None);
+
+    run_as_user(
+        "single_pass_classify_environ_and_deduplicated_home_xauthority",
+        || {
+            let uid = current_euid();
+            let dir = std::env::temp_dir().join(format!(
+                "deepwork-x11-single-pass-test-{}-{}",
+                std::process::id(),
+                uid
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let proc_dir = dir.join("proc");
+            let home_dir = dir.join("home");
+            fs::create_dir_all(&home_dir).unwrap();
+            let home_xauth = home_dir.join(".Xauthority");
+            fs::write(&home_xauth, b"dummy").unwrap();
+
+            for pid in ["200", "201", "202", "203", "204"] {
+                fs::create_dir_all(proc_dir.join(pid)).unwrap();
+            }
+
+            // Two processes on :10 sharing the same HOME fallback without explicit XAUTHORITY.
+            let env_home = format!("DISPLAY=:10\0HOME={}\0", home_dir.display());
+            fs::write(proc_dir.join("200/environ"), &env_home).unwrap();
+            fs::write(proc_dir.join("201/environ"), &env_home).unwrap();
+
+            // Display :11 has one process with HOME only and one with explicit XAUTHORITY.
+            fs::write(
+                proc_dir.join("202/environ"),
+                format!("DISPLAY=:11\0HOME={}\0", home_dir.display()),
+            )
+            .unwrap();
+            fs::write(
+                proc_dir.join("203/environ"),
+                b"DISPLAY=:11\0XAUTHORITY=/tmp/explicit.xauth\0",
+            )
+            .unwrap();
+
+            // Display :20 is XWayland and must be excluded.
+            fs::write(
+                proc_dir.join("204/environ"),
+                format!(
+                    "DISPLAY=:20\0WAYLAND_DISPLAY=wayland-0\0HOME={}\0",
+                    home_dir.display()
+                ),
+            )
+            .unwrap();
+
+            let mut targets = discover_proc_x11_targets(&proc_dir, 0);
+            targets.sort_by(|a, b| a.display.cmp(&b.display));
+            assert_eq!(
+                targets,
+                vec![
+                    X11Target {
+                        display: ":10".into(),
+                        xauthority: Some(home_xauth),
+                        uid: Some(uid),
+                    },
+                    X11Target {
+                        display: ":11".into(),
+                        xauthority: Some(PathBuf::from("/tmp/explicit.xauth")),
+                        uid: Some(uid),
+                    },
+                ]
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+#[test]
+fn steady_state_round_trips_stay_bounded_across_ten_ticks() {
+    let dir = std::env::temp_dir().join(format!("deepwork-x11-bench-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("X54");
+
+    let mut windows = Vec::with_capacity(10);
+    for i in 0..9u32 {
+        windows.push(MockWindow {
+            xid: 0x700 + i,
+            title: format!("Work Document {i}"),
+            pid: 3000 + i,
+        });
+    }
+    windows.push(MockWindow {
+        xid: 0x709,
+        title: "ESPN Sports Live".into(),
+        pid: 3009,
+    });
+
+    let metrics = Arc::new(Mutex::new(MockX11Metrics::default()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = spawn_instrumented_mock_x11_server(
+        &sock_path,
+        0x700,
+        windows,
+        Arc::clone(&metrics),
+        Arc::clone(&stop),
+    );
+
+    let mut guard = X11WindowGuard::new(0);
+    guard.socket_dir = dir.clone();
+    guard.test_targets = Some(vec![X11Target {
+        display: ":54".into(),
+        xauthority: None,
+        uid: None,
+    }]);
+    let rules = vec![("*sports*".to_string(), "Focus".to_string())];
+
+    for _ in 0..10 {
+        assert_eq!(guard.foreground_pids(), Some(HashSet::from([3000])));
+        let closed = guard.close_matching(&rules);
+        assert_eq!(closed.len(), 1);
+    }
+
+    drop(guard);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+
+    let m = metrics.lock().unwrap();
+    let total_interns: usize = m.intern_atom_counts.values().sum();
+    // Over 10 ticks (10 windows, 1 matching, 9 non-matching):
+    // - 1 socket connection (vs 20 before)
+    // - 6 InternAtom total (vs 60 before)
+    // - 1 QueryExtension + 1 XResQueryVersion (vs 20 + 20 before)
+    // - 20 XResQueryClientIds = 1 active + 1 matching per tick (vs 110 before)
+    // - 120 GetProperty = 1 active + 1 client_list + 10 titles per tick
+    assert_eq!(m.accept_count, 1);
+    assert_eq!(total_interns, 6);
+    assert_eq!(m.query_extension_count, 1);
+    assert_eq!(m.xres_query_version_count, 1);
+    assert_eq!(m.xres_client_id_queries.len(), 20);
+    assert_eq!(m.get_property_count, 120);
+
+    let _ = fs::remove_dir_all(&dir);
 }
