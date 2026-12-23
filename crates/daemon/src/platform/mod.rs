@@ -26,6 +26,8 @@ use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(windows, test))]
+pub mod session_guard;
 #[cfg(unix)]
 pub mod unix_ipc;
 #[cfg(windows)]

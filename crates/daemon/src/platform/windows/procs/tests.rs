@@ -1,8 +1,6 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
-
-use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
 
 use super::*;
 
@@ -49,12 +47,8 @@ fn formats_helper_command_lines() {
         r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-windows 10,20"#
     );
     assert_eq!(
-        format_helper_command_line(exe, &[CLOSE_WINDOW_TITLES, "deadbeef"]),
-        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-window-titles deadbeef"#
-    );
-    assert_eq!(
-        format_helper_command_line(exe, &[QUERY_SESSION_ACTIVITY]),
-        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --query-session-activity"#
+        format_helper_command_line(exe, &[SESSION_GUARD]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --session-guard"#
     );
     assert_eq!(
         format_helper_command_line(exe, &[]),
@@ -200,117 +194,4 @@ fn closes_processes() {
         assert!(Instant::now() < deadline, "still running");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-#[test]
-fn read_helper_stdout_times_out_and_terminates_stalled_child() {
-    let (read_pipe, write_pipe) = create_overlapped_stdout_pipe().unwrap();
-    // `findstr` blocks waiting for stdin without writing anything to stdout.
-    let mut child = Command::new("findstr")
-        .arg("deepwork_never_matches")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(write_pipe))
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _stdin = child.stdin.take();
-    let helper_handle = open(child.id(), PROCESS_TERMINATE | PROCESS_SYNCHRONIZE).unwrap();
-
-    let mut guard = WindowsWindowGuard::new();
-    assert!(guard.in_flight.insert(42));
-
-    let started = Instant::now();
-    let raw = {
-        let _done = SessionDoneGuard {
-            session: 42,
-            done_tx: guard.done_tx.clone(),
-        };
-        read_helper_stdout_with_timeout(
-            read_pipe,
-            &helper_handle,
-            1 << 16,
-            Duration::from_millis(300),
-        )
-    };
-    let elapsed = started.elapsed();
-
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "stalled helper read took too long: {elapsed:?}"
-    );
-    assert!(raw.is_empty(), "expected empty stdout, got {raw:?}");
-
-    let exit_deadline = Instant::now() + Duration::from_secs(2);
-    while child.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < exit_deadline,
-            "stalled child was not terminated"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let _ = guard.close_matching(&[]);
-    assert!(
-        guard.in_flight.is_empty(),
-        "in-flight session tracking should clear after helper finishes"
-    );
-}
-
-#[test]
-fn read_helper_stdout_reads_normal_output_until_eof() {
-    let (read_pipe, write_pipe) = create_overlapped_stdout_pipe().unwrap();
-    // Pass separate quote-free arguments so Rust's Windows command-line
-    // escaping does not inject backslashes that `cmd.exe`'s `echo` prints
-    // verbatim.
-    let mut child = Command::new("cmd")
-        .args(["/C", "echo", "deepwork-helper-ok"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(write_pipe))
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let helper_handle = open(child.id(), PROCESS_TERMINATE | PROCESS_SYNCHRONIZE).unwrap();
-
-    let raw =
-        read_helper_stdout_with_timeout(read_pipe, &helper_handle, 1 << 16, Duration::from_secs(5));
-    let out = String::from_utf8_lossy(&raw);
-    assert_eq!(
-        out.trim(),
-        "deepwork-helper-ok",
-        "unexpected stdout: {out:?}"
-    );
-    let status = child.wait().unwrap();
-    assert!(status.success(), "child exited with {status}");
-}
-
-#[test]
-fn session_done_guard_clears_in_flight_on_drop_and_panic() {
-    let mut guard = WindowsWindowGuard::new();
-    assert!(guard.in_flight.insert(7));
-    assert!(guard.activity_in_flight.insert(9));
-
-    {
-        let _done = SessionDoneGuard {
-            session: 7,
-            done_tx: guard.done_tx.clone(),
-        };
-    }
-
-    let activity_done_tx = guard.activity_done_tx.clone();
-    let panicked = std::panic::catch_unwind(move || {
-        let _done = SessionDoneGuard {
-            session: 9,
-            done_tx: activity_done_tx,
-        };
-        panic!("simulated worker panic");
-    });
-    assert!(panicked.is_err());
-
-    let _ = guard.close_matching(&[]);
-    assert!(guard.in_flight.is_empty());
-
-    while let Ok(session) = guard.activity_done_rx.try_recv() {
-        guard.activity_in_flight.remove(&session);
-    }
-    assert!(guard.activity_in_flight.is_empty());
 }

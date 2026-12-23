@@ -176,6 +176,9 @@ function ServiceUp {
     }
     $false
 }
+function Get-DaemonProcesses {
+    @(Get-CimInstance Win32_Process -Filter "Name='deepwork-daemon.exe'" -ErrorAction SilentlyContinue)
+}
 function Wait-DefenderReady([int]$TimeoutSeconds = 60) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $startAttempted = $false
@@ -479,14 +482,56 @@ if (-not $Fast) {
     Remove-Item Env:DEEPWORK_DEBUG_FPS, Env:DEEPWORK_COARSE_TIMER -ErrorAction SilentlyContinue
 }
 
-# A crashed (or killed) service comes back by itself.
-$daemonPids = @(Get-Process -Name deepwork-daemon | ForEach-Object Id)
-Stop-Process -Id $daemonPids -Force
-Wait-Until {
-    @(Get-Process -Name deepwork-daemon -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $daemonPids }).Count -eq 0
-} 5 | Out-Null
+# A crashed (or killed) service comes back by itself, and its persistent
+# --session-guard helper(s) exit with it (via Job Object / stdin EOF) and
+# respawn under the new service process.
+$beforeProcs = Get-DaemonProcesses
+$beforePids = @($beforeProcs | ForEach-Object ProcessId)
+$beforeServicePids = @($beforeProcs | Where-Object { $_.SessionId -eq 0 -and $_.CommandLine -match '(^|\s)--service(\s|$)' } | ForEach-Object ProcessId)
+Check ($beforeServicePids.Count -eq 1) 'one service process before simulated crash'
+Stop-Process -Id $beforeServicePids -Force
+$oldExited = Wait-Until {
+    @(Get-DaemonProcesses | Where-Object { $_.ProcessId -in $beforePids }).Count -eq 0
+} 10
+if (-not $oldExited) {
+    Get-DaemonProcesses | Format-Table ProcessId, ParentProcessId, SessionId, CommandLine -AutoSize | Out-String | Write-Host
+}
+Check $oldExited 'old service and --session-guard helper(s) exit after crash'
 Check (ServiceUp) 'the service restarts after being killed'
-Check (@(Get-Process deepwork-daemon).Count -eq 1) 'only one service process'
+$restartedSvc = Get-CimInstance Win32_Service -Filter "Name='DeepWork'"
+$afterProcs = Get-DaemonProcesses
+$serviceProcs = @($afterProcs | Where-Object { $_.SessionId -eq 0 -and $_.CommandLine -match '(^|\s)--service(\s|$)' })
+$guardProcs = @($afterProcs | Where-Object { $_.SessionId -ne 0 -and $_.CommandLine -match '(^|\s)--session-guard(\s|$)' })
+$knownPids = @($serviceProcs | ForEach-Object ProcessId) + @($guardProcs | ForEach-Object ProcessId)
+$unexpectedProcs = @($afterProcs | Where-Object { $_.ProcessId -notin $knownPids })
+if ($serviceProcs.Count -ne 1 -or $unexpectedProcs.Count -ne 0) {
+    $afterProcs | Format-Table ProcessId, ParentProcessId, SessionId, CommandLine -AutoSize | Out-String | Write-Host
+}
+Check ($serviceProcs.Count -eq 1 -and $serviceProcs[0].ProcessId -eq $restartedSvc.ProcessId) 'only one service process (Session 0)'
+Check ($unexpectedProcs.Count -eq 0) 'no unexpected deepwork-daemon processes'
+$servicePid = $serviceProcs[0].ProcessId
+$mySession = (Get-Process -Id $PID).SessionId
+if ($mySession -ne 0) {
+    $guardReady = Wait-Until {
+        @(Get-DaemonProcesses | Where-Object {
+            $_.SessionId -eq $mySession -and
+            $_.ParentProcessId -eq $servicePid -and
+            $_.CommandLine -match '(^|\s)--session-guard(\s|$)'
+        }).Count -eq 1
+    } 10
+    $afterProcs = Get-DaemonProcesses
+    $guardProcs = @($afterProcs | Where-Object { $_.SessionId -ne 0 -and $_.CommandLine -match '(^|\s)--session-guard(\s|$)' })
+    if (-not $guardReady) {
+        $afterProcs | Format-Table ProcessId, ParentProcessId, SessionId, CommandLine -AutoSize | Out-String | Write-Host
+    }
+    Check $guardReady "one --session-guard helper running in session $mySession for the restarted service"
+}
+$uniqueGuardSessions = @($guardProcs | Select-Object -ExpandProperty SessionId -Unique)
+$allGuardsOwnedByService = (@($guardProcs | Where-Object { $_.ParentProcessId -ne $servicePid }).Count -eq 0)
+if (-not $allGuardsOwnedByService -or $uniqueGuardSessions.Count -ne $guardProcs.Count) {
+    $afterProcs | Format-Table ProcessId, ParentProcessId, SessionId, CommandLine -AutoSize | Out-String | Write-Host
+}
+Check ($allGuardsOwnedByService -and $uniqueGuardSessions.Count -eq $guardProcs.Count) 'at most one --session-guard helper per user session, owned by the service'
 
 Complete-BlockExit $appsExit
 $after = Start-Pinger 'blockme'
@@ -532,6 +577,11 @@ function Stop-DeepWork {
     $false
 }
 Check (Stop-DeepWork) 'the service stops'
+$stoppedCleanly = Wait-Until { (Get-DaemonProcesses).Count -eq 0 } 10
+if (-not $stoppedCleanly) {
+    Get-DaemonProcesses | Format-Table ProcessId, ParentProcessId, SessionId, CommandLine -AutoSize | Out-String | Write-Host
+}
+Check $stoppedCleanly 'service and --session-guard processes exit cleanly on stop'
 Remove-Item "$data\state\config.json"
 Remove-Item "$data\state\runtime.json"
 Remove-Item "$data\state\config.json.bak" -ErrorAction SilentlyContinue
@@ -544,6 +594,11 @@ Uninstall @('/PURGE=1') | Out-Null
 Check (-not (Test-Path $ctl)) 'programs removed'
 Check (-not (Test-Path $data)) 'data removed (/PURGE=1)'
 Check (-not (Get-Service DeepWork -ErrorAction SilentlyContinue)) 'service removed'
+$noLingeringDaemons = Wait-Until { (Get-DaemonProcesses).Count -eq 0 } 5
+if (-not $noLingeringDaemons) {
+    Get-DaemonProcesses | Format-Table ProcessId, ParentProcessId, SessionId, CommandLine -AutoSize | Out-String | Write-Host
+}
+Check $noLingeringDaemons 'no deepwork-daemon or --session-guard processes left after uninstall'
 Check (-not (Test-Path $uninstallKey)) 'Settings > Apps entry removed'
 Check (-not (Test-Path (Join-Path $programs 'DeepWork.lnk'))) 'Start menu shortcut removed'
 Check (-not (Test-Path (Join-Path $programs 'StartUp\DeepWork.lnk'))) 'sign-in shortcut removed'
