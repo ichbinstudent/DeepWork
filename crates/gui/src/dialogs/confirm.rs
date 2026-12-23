@@ -416,16 +416,23 @@ impl CooldownDialogController {
         btn.set_sensitive(false);
         self.confirm.set_sensitive(false);
         self.extend.set_sensitive(false);
-        let needs_cancel = self.ctx.store.block(&self.id).is_some_and(|b| {
-            b.exit_cooldown_until > 0.0 && b.exit_cooldown_action.is_none_or(|a| a == self.action)
-        });
+        let cancel_ids: Vec<String> = self
+            .ids
+            .iter()
+            .filter(|id| {
+                self.ctx.store.block(id).is_some_and(|b| {
+                    b.exit_cooldown_until > 0.0
+                        && b.exit_cooldown_action.is_none_or(|a| a == self.action)
+                })
+            })
+            .cloned()
+            .collect();
         let ctrl = Rc::clone(self);
-        let id = self.id.clone();
         let op = self.op.clone();
         self.ctx.store.run_and_refresh(
             move |c| {
-                if needs_cancel {
-                    c.cancel_exit(&id)?;
+                for id in &cancel_ids {
+                    c.cancel_exit(id)?;
                 }
                 op(c)
             },

@@ -609,6 +609,7 @@ fn render_domain_list(ed: &Rc<Editor>, spec: DomainListRenderSpec) {
             }
         },
     );
+    ed.refresh_usage_limit();
 }
 
 fn render_sites(ed: &Rc<Editor>) {
@@ -1153,6 +1154,8 @@ pub(super) fn render_apps(ed: &Rc<Editor>) {
             }
         },
     );
+    drop(draft);
+    ed.refresh_usage_limit();
 }
 
 fn commit_pending_domain(ed: &Rc<Editor>, kind: DomainListKind) -> bool {
@@ -1545,6 +1548,7 @@ pub(super) fn render_window_titles(ed: &Rc<Editor>) {
             }
         },
     );
+    ed.refresh_usage_limit();
 }
 
 pub(super) fn commit_pending_window_title(ed: &Rc<Editor>) -> bool {

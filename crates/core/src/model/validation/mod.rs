@@ -3,6 +3,7 @@ mod block_page;
 mod config;
 mod linux_allow;
 mod protected;
+mod usage_limit;
 mod weakening;
 mod website;
 
@@ -11,6 +12,7 @@ pub use block_page::*;
 pub use config::*;
 pub use linux_allow::*;
 pub use protected::*;
+pub use usage_limit::*;
 pub use weakening::*;
 pub use website::*;
 
