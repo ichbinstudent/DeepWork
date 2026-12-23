@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::model::{normalize_app, normalize_domain};
+use crate::model::{AppMode, normalize_app_rule, normalize_domain_cow};
 
 #[test]
 fn builtin_lists_are_valid() {
@@ -15,13 +15,13 @@ fn builtin_lists_are_valid() {
         );
         let mut seen = BTreeSet::new();
         for w in l.websites {
-            assert_eq!(normalize_domain(w).as_deref(), Ok(*w), "{}: {w}", l.id);
+            assert_eq!(normalize_domain_cow(w).as_deref(), Ok(*w), "{}: {w}", l.id);
             assert!(seen.insert(*w), "{}: duplicate {w}", l.id);
         }
         let mut seen = BTreeSet::new();
         for a in l.apps {
             assert_eq!(
-                normalize_app(a.rule).as_deref(),
+                normalize_app_rule(a.rule, AppMode::Block).as_deref(),
                 Ok(a.rule),
                 "{}: {}",
                 l.id,
@@ -236,7 +236,7 @@ fn parse_competitor_import_cold_turkey_single_block() {
         block.config.website_exceptions,
         vec!["docs.reddit.com", "mail.google.com"]
     );
-    crate::model::validate_config_at(block.config.clone(), 0.0)
+    crate::model::validate_config_with_lists_at(block.config.clone(), &[], 0.0)
         .expect("imported Cold Turkey block must pass daemon validation");
 }
 
@@ -311,7 +311,7 @@ regexpAllow3=^https://ok\\.example/\r\n";
     assert_eq!(b2.config.website_exceptions, vec!["docs.ycombinator.com"]);
 
     for b in &imported.bundle.blocks {
-        crate::model::validate_config_at(b.config.clone(), 0.0)
+        crate::model::validate_config_with_lists_at(b.config.clone(), &[], 0.0)
             .expect("imported LeechBlock block must pass daemon validation");
     }
 }

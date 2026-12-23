@@ -43,16 +43,6 @@ fn normalize_dedup_capped(
     Ok(out)
 }
 
-/// Validate and normalize a config coming from a client.
-pub fn validate_config(c: BlockConfig) -> Result<BlockConfig, ValidationError> {
-    validate_config_at(c, crate::now())
-}
-
-/// Validate and normalize a config relative to `now` (unix seconds).
-pub fn validate_config_at(c: BlockConfig, now: f64) -> Result<BlockConfig, ValidationError> {
-    validate_config_with_lists_at(c, &[], now)
-}
-
 /// Validate and normalize a config relative to `now` (unix seconds), accepting
 /// both built-in filter list IDs and known [`CustomList`] IDs.
 pub fn validate_config_with_lists_at(
