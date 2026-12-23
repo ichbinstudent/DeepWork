@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{MON, block, ts};
+use super::{MON, block, ts, validate_config, validate_config_at, weakening_reasons};
 
 #[test]
 fn skip_suppresses_schedule() {

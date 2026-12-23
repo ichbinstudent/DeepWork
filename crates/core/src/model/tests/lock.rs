@@ -1,5 +1,5 @@
 use super::super::*;
-use super::block;
+use super::{block, validate_config_at, weakening_reasons};
 
 #[test]
 fn manual_session_and_locks() {

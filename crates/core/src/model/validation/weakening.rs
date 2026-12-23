@@ -221,21 +221,13 @@ fn check_limits_and_protection_weakening(
     }
 }
 
-/// Explain why replacing `old` with `new` would make a block less strict.
+/// Explain why replacing `old` with `new` would make a block less strict,
+/// resolving reusable custom lists against `old_custom_lists` and
+/// `new_custom_lists`.
 ///
 /// Adding websites/apps/schedule time, lengthening the random text or
 /// extending the protection date are all allowed while a block is locked;
 /// nothing else is. `new` must already be validated.
-pub fn weakening_reasons(
-    old: &BlockConfig,
-    new: &BlockConfig,
-    password_change: bool,
-) -> Vec<&'static str> {
-    weakening_reasons_with(old, new, &[], &[], password_change)
-}
-
-/// Like [`weakening_reasons`], resolving reusable custom lists against
-/// `old_custom_lists` and `new_custom_lists`.
 pub fn weakening_reasons_with(
     old: &BlockConfig,
     new: &BlockConfig,

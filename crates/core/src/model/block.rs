@@ -126,7 +126,7 @@ impl PomodoroOverride {
         self.is_enabled() && self.long_break_length > 0 && self.long_break_every > 0
     }
 
-    /// Clamp fields to the same safe bounds enforced by [`validate_config_at`].
+    /// Clamp fields to the same safe bounds enforced by [`super::validate_config_with_lists_at`].
     pub fn sanitized(self) -> Self {
         Self {
             break_every: self.break_every.min(MAX_POMODORO_MINUTES),
