@@ -971,3 +971,98 @@ fn quick_start_requires_dialog_for_active_or_locked_blocks_only() {
     block.config.lock = LockKind::Strict;
     assert!(quick_start_requires_dialog(&block));
 }
+
+#[test]
+fn derive_readiness_card_state_respects_dismissed_flag_and_browser_warnings() {
+    use deepwork_core::model::Settings;
+    use deepwork_core::protocol::{
+        BrowserEnforcementState, BrowserEntry, BrowserPolicyStatus, Capabilities,
+    };
+
+    use super::state::derive_readiness_card_state;
+
+    let caps = Capabilities {
+        os: "Linux".into(),
+        browser_policies: true,
+        https_filter: true,
+        ..Default::default()
+    };
+
+    // Dismissed card stays hidden even when warnings or hints exist.
+    let mut restart_status = Status {
+        settings: Settings {
+            https_filter: false,
+            ..Default::default()
+        },
+        browser_policies: BrowserPolicyStatus {
+            browsers: vec![BrowserEntry {
+                name: "Firefox".into(),
+                state: BrowserEnforcementState::RestartRequired,
+            }],
+            firefox_restart_required: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let dismissed = derive_readiness_card_state(true, &restart_status, &caps);
+    assert!(!dismissed.visible);
+
+    // Active card surfaces Firefox restart warning and Linux HTTPS filter hint.
+    let restart_card = derive_readiness_card_state(false, &restart_status, &caps);
+    assert!(restart_card.visible);
+    assert_eq!(restart_card.browser_icon, "dialog-warning-symbolic");
+    assert!(restart_card.browser_summary.contains("Restart Firefox"));
+    assert_eq!(restart_card.browser_warnings.len(), 1);
+    assert_eq!(restart_card.browser_warnings[0].0, "Restart Firefox");
+    assert!(restart_card.show_https_filter_hint);
+
+    // Non-admin Firefox folder warning is surfaced clearly.
+    restart_status.browser_policies.firefox_restart_required = false;
+    restart_status.browser_policies.firefox_skipped_non_admin = true;
+    let non_admin = derive_readiness_card_state(false, &restart_status, &caps);
+    assert!(non_admin.visible);
+    assert_eq!(non_admin.browser_icon, "dialog-warning-symbolic");
+    assert!(non_admin.browser_summary.contains("non-administrators"));
+    assert_eq!(non_admin.browser_warnings.len(), 1);
+    assert_eq!(non_admin.browser_warnings[0].0, "Firefox skipped");
+}
+
+#[test]
+fn derive_readiness_card_state_gates_https_filter_hint_by_capability_and_setting() {
+    use deepwork_core::model::Settings;
+    use deepwork_core::protocol::Capabilities;
+
+    use super::state::derive_readiness_card_state;
+
+    let linux_caps = Capabilities {
+        os: "Linux".into(),
+        browser_policies: true,
+        https_filter: true,
+        ..Default::default()
+    };
+    let windows_caps = Capabilities {
+        os: "Windows".into(),
+        browser_policies: true,
+        https_filter: false,
+        ..Default::default()
+    };
+
+    let https_off = Status {
+        settings: Settings {
+            https_filter: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let https_on = Status {
+        settings: Settings {
+            https_filter: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    assert!(derive_readiness_card_state(false, &https_off, &linux_caps).show_https_filter_hint);
+    assert!(!derive_readiness_card_state(false, &https_on, &linux_caps).show_https_filter_hint);
+    assert!(!derive_readiness_card_state(false, &https_off, &windows_caps).show_https_filter_hint);
+}
