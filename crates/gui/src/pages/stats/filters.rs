@@ -1,0 +1,277 @@
+//! Block and date-range filter controls for the Statistics page.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use deepwork_core::protocol::{SessionRecord, Stats, Status};
+
+use crate::a11y;
+use crate::window::Ctx;
+
+use super::export::ExportFilterContext;
+use super::{
+    BlockOption, DateRangePreset, ResolvedDateRange, build_block_options, day_key,
+    resolve_date_range,
+};
+
+#[derive(Clone)]
+pub(super) struct FilterBarSection {
+    container: gtk::Box,
+    block_model: gtk::StringList,
+    block_dropdown: gtk::DropDown,
+    range_dropdown: gtk::DropDown,
+    custom_row: gtk::Box,
+    start_entry: gtk::Entry,
+    end_entry: gtk::Entry,
+    apply_custom_btn: gtk::Button,
+    range_error: gtk::Label,
+    block_options: Rc<RefCell<Vec<BlockOption>>>,
+    selected_block_id: Rc<RefCell<Option<String>>>,
+    selected_preset: Rc<Cell<DateRangePreset>>,
+    applied_custom: Rc<RefCell<(String, String)>>,
+    session_names: Rc<RefCell<BTreeMap<String, String>>>,
+    syncing_blocks: Rc<Cell<bool>>,
+}
+
+impl FilterBarSection {
+    pub(super) fn new(ctx: &Rc<Ctx>, now_init: f64) -> Self {
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let filter_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .build();
+
+        let block_model = gtk::StringList::new(&["All blocks"]);
+        let block_dropdown = gtk::DropDown::builder()
+            .model(&block_model)
+            .selected(0)
+            .hexpand(true)
+            .build();
+        a11y::set_label(&block_dropdown, "Filter by block");
+
+        let range_model = gtk::StringList::new(&[
+            "Last 7 days",
+            "Last 14 days",
+            "Last 30 days",
+            "Last 90 days",
+            "Last 365 days",
+            "Custom range",
+        ]);
+        let range_dropdown = gtk::DropDown::builder()
+            .model(&range_model)
+            .selected(1) // Default: Last 14 days
+            .build();
+        a11y::set_label(&range_dropdown, "Date range");
+
+        filter_row.append(&block_dropdown);
+        filter_row.append(&range_dropdown);
+        ctx.narrow.add_setter(
+            &filter_row,
+            "orientation",
+            Some(&gtk::Orientation::Vertical.to_value()),
+        );
+        ctx.compact.add_setter(
+            &filter_row,
+            "orientation",
+            Some(&gtk::Orientation::Vertical.to_value()),
+        );
+        container.append(&filter_row);
+
+        let custom_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .visible(false)
+            .build();
+        let start_entry = gtk::Entry::builder()
+            .text(day_key(13, now_init))
+            .placeholder_text("YYYY-MM-DD")
+            .width_chars(12)
+            .build();
+        a11y::set_label(&start_entry, "Start date (YYYY-MM-DD)");
+        let to_label = gtk::Label::builder()
+            .label("to")
+            .css_classes(["muted-text"])
+            .build();
+        let end_entry = gtk::Entry::builder()
+            .text(day_key(0, now_init))
+            .placeholder_text("YYYY-MM-DD")
+            .width_chars(12)
+            .build();
+        a11y::set_label(&end_entry, "End date (YYYY-MM-DD)");
+        let apply_custom_btn = gtk::Button::builder()
+            .label("Apply")
+            .css_classes(["suggested-action"])
+            .build();
+        custom_row.append(&start_entry);
+        custom_row.append(&to_label);
+        custom_row.append(&end_entry);
+        custom_row.append(&apply_custom_btn);
+        container.append(&custom_row);
+
+        let range_error = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .css_classes(["error", "caption"])
+            .visible(false)
+            .build();
+        container.append(&range_error);
+
+        Self {
+            container,
+            block_model,
+            block_dropdown,
+            range_dropdown,
+            custom_row,
+            start_entry,
+            end_entry,
+            apply_custom_btn,
+            range_error,
+            block_options: Rc::new(RefCell::new(vec![BlockOption {
+                id: None,
+                label: "All blocks".into(),
+            }])),
+            selected_block_id: Rc::new(RefCell::new(None)),
+            selected_preset: Rc::new(Cell::new(DateRangePreset::Days14)),
+            applied_custom: Rc::new(RefCell::new((day_key(13, now_init), day_key(0, now_init)))),
+            session_names: Rc::default(),
+            syncing_blocks: Rc::new(Cell::new(false)),
+        }
+    }
+
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.container
+    }
+
+    pub(super) fn selected_block_id(&self) -> Option<String> {
+        self.selected_block_id.borrow().clone()
+    }
+
+    /// Sync block dropdown options if active blocks or historical IDs changed.
+    pub(super) fn sync_blocks(&self, status: Option<&Status>, stats: &Stats) {
+        let new_opts = build_block_options(status, stats, &self.session_names.borrow());
+        if *self.block_options.borrow() != new_opts {
+            self.syncing_blocks.set(true);
+            let cur_id = self.selected_block_id.borrow().clone();
+            let labels: Vec<&str> = new_opts.iter().map(|o| o.label.as_str()).collect();
+            let n = self.block_model.n_items();
+            self.block_model.splice(0, n, &labels);
+            let sel_idx = new_opts.iter().position(|o| o.id == cur_id).unwrap_or(0);
+            if sel_idx == 0 && cur_id.is_some() {
+                *self.selected_block_id.borrow_mut() = None;
+            }
+            self.block_dropdown.set_selected(sel_idx as u32);
+            *self.block_options.borrow_mut() = new_opts;
+            self.syncing_blocks.set(false);
+        }
+    }
+
+    /// Resolve the active preset or custom date range, updating inline error state.
+    pub(super) fn resolve_range(&self, now: f64) -> ResolvedDateRange {
+        let (c_start, c_end) = self.applied_custom.borrow().clone();
+        match resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now) {
+            Ok(r) => {
+                self.range_error.set_visible(false);
+                r
+            }
+            Err(msg) => {
+                self.range_error.set_label(msg);
+                self.range_error.set_visible(true);
+                resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap()
+            }
+        }
+    }
+
+    /// Build the filter context snapshot passed to the export dialog.
+    pub(super) fn export_context(&self, now: f64) -> ExportFilterContext {
+        let (c_start, c_end) = self.applied_custom.borrow().clone();
+        let resolved = resolve_date_range(self.selected_preset.get(), &c_start, &c_end, now)
+            .unwrap_or_else(|_| resolve_date_range(DateRangePreset::Days14, "", "", now).unwrap());
+        ExportFilterContext {
+            block_id: self.selected_block_id.borrow().clone(),
+            start_date: resolved.start_date,
+            end_date: resolved.end_date,
+            dates: resolved.dates,
+        }
+    }
+
+    /// Learn deleted block names from loaded session history records.
+    /// Returns `true` if any previously unseen block name was recorded.
+    pub(super) fn record_session_names(&self, sessions: &[SessionRecord]) -> bool {
+        let mut changed = false;
+        let mut map = self.session_names.borrow_mut();
+        for s in sessions {
+            if !s.block_name.trim().is_empty() && !map.contains_key(&s.block_id) {
+                map.insert(s.block_id.clone(), s.block_name.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Wire block dropdown, date-range dropdown, and custom date controls.
+    pub(super) fn connect_changed(&self, on_change: Rc<dyn Fn()>) {
+        {
+            let block_options = self.block_options.clone();
+            let selected_block_id = self.selected_block_id.clone();
+            let syncing_blocks = self.syncing_blocks.clone();
+            let on_change = on_change.clone();
+            self.block_dropdown.connect_selected_notify(move |dd| {
+                if syncing_blocks.get() {
+                    return;
+                }
+                let idx = dd.selected() as usize;
+                let next_id = block_options.borrow().get(idx).and_then(|o| o.id.clone());
+                *selected_block_id.borrow_mut() = next_id;
+                on_change();
+            });
+        }
+        {
+            let selected_preset = self.selected_preset.clone();
+            let custom_row = self.custom_row.clone();
+            let range_error = self.range_error.clone();
+            let on_change = on_change.clone();
+            self.range_dropdown.connect_selected_notify(move |dd| {
+                let preset = DateRangePreset::from_index(dd.selected());
+                selected_preset.set(preset);
+                custom_row.set_visible(preset == DateRangePreset::Custom);
+                if preset != DateRangePreset::Custom {
+                    range_error.set_visible(false);
+                }
+                on_change();
+            });
+        }
+        {
+            let start_entry = self.start_entry.clone();
+            let end_entry = self.end_entry.clone();
+            let applied_custom = self.applied_custom.clone();
+            let range_error = self.range_error.clone();
+            let apply = Rc::new(move || {
+                let s = start_entry.text().trim().to_string();
+                let e = end_entry.text().trim().to_string();
+                match resolve_date_range(DateRangePreset::Custom, &s, &e, deepwork_core::now()) {
+                    Ok(_) => {
+                        range_error.set_visible(false);
+                        *applied_custom.borrow_mut() = (s, e);
+                        on_change();
+                    }
+                    Err(msg) => {
+                        range_error.set_label(msg);
+                        range_error.set_visible(true);
+                    }
+                }
+            });
+            {
+                let apply = apply.clone();
+                self.apply_custom_btn.connect_clicked(move |_| apply());
+            }
+            {
+                let apply = apply.clone();
+                self.start_entry.connect_activate(move |_| apply());
+            }
+            self.end_entry.connect_activate(move |_| apply());
+        }
+    }
+}
