@@ -2753,3 +2753,172 @@ fn diagnostics_online_includes_status_logs_and_excludes_blocks() {
     assert!(!text.contains("private-site.example"));
     assert!(!text.contains("blk-private"));
 }
+
+#[test]
+fn format_list_cooldown_lines_includes_countdown_and_merge_tip() {
+    use crate::custom_lists::format_list_cooldown_lines;
+    use deepwork_core::model::ExitCooldownAction;
+
+    let mut b1 = sample_block("blk-1", "Focus A");
+    b1.config.lists = vec!["custom:news".into()];
+    b1.exit_cooldown_until = 1_060.0;
+    b1.exit_cooldown_action = Some(ExitCooldownAction::Update);
+
+    let mut b2 = sample_block("blk-2", "Focus B");
+    b2.config.lists = vec!["custom:news".into()];
+    b2.exit_cooldown_until = 1_090.0;
+    b2.exit_cooldown_action = Some(ExitCooldownAction::Update);
+
+    let edit_lines = format_list_cooldown_lines(
+        &[b1.clone(), b2.clone()],
+        "custom:news",
+        "deepworkctl list edit News ...",
+        "Weakening “Focus A” requires a 60-second cooldown.",
+        true,
+        1_000.0,
+    );
+    assert_eq!(edit_lines.len(), 3);
+    assert!(edit_lines[0].contains("Weakening “Focus A”"));
+    assert!(edit_lines[1].contains("Exit ready at"));
+    assert!(edit_lines[1].contains("Run `deepworkctl list edit News ...` again then to confirm."));
+    assert!(edit_lines[2].contains("--merge"));
+
+    let delete_lines = format_list_cooldown_lines(
+        &[b1, b2],
+        "custom:news",
+        "deepworkctl list delete News",
+        "Weakening “Focus A” requires a 60-second cooldown.",
+        false,
+        1_000.0,
+    );
+    assert_eq!(delete_lines.len(), 2);
+    assert!(delete_lines[1].contains("Run `deepworkctl list delete News` again then to confirm."));
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_list_commands_handle_cooldown_refusal() {
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use crate::custom_lists::submit_list_refresh;
+    use deepwork_core::model::{CustomList, ExitCooldownAction};
+    use deepwork_core::protocol::{Request, Response, Status};
+
+    let sock_path = std::env::temp_dir().join(format!(
+        "deepworkctl-list-cooldown-{}-{:?}-{}.sock",
+        std::process::id(),
+        thread::current().id(),
+        now().to_bits(),
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(&line).unwrap();
+                        let resp = match req {
+                            Request::Status { .. } => {
+                                let mut blk = sample_block("blk-1", "Focus");
+                                blk.active = true;
+                                blk.config.lists = vec!["custom:news".into()];
+                                blk.exit_cooldown_until = now() + 60.0;
+                                blk.exit_cooldown_action = Some(ExitCooldownAction::Update);
+                                Response::ok(Status {
+                                    version: "test".into(),
+                                    now: now(),
+                                    blocks: vec![blk],
+                                    custom_lists: vec![CustomList {
+                                        id: "custom:news".into(),
+                                        name: "News".into(),
+                                        websites: vec![
+                                            "news.ycombinator.com".into(),
+                                            "lobste.rs".into(),
+                                        ],
+                                        source_url: Some("https://example.com/news.txt".into()),
+                                        last_refreshed: None,
+                                    }],
+                                    ..Default::default()
+                                })
+                            }
+                            Request::UpdateCustomList { .. } | Request::DeleteCustomList { .. } => {
+                                Response::refusal(
+                                    ErrorCode::Cooldown,
+                                    "Weakening “Focus” requires a 60-second cooldown.",
+                                )
+                            }
+                            _ => Response::err("unexpected request"),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                        line.clear();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = Client::new(sock_path.to_string_lossy().into_owned());
+
+    // `list edit` handles ErrorCode::Cooldown via silent exit 1 (after printing cooldown report).
+    assert_eq!(
+        run(&client, &["list", "edit", "News", "--remove", "lobste.rs"]),
+        Err(CliExit::silent(1))
+    );
+
+    // `list delete` handles ErrorCode::Cooldown via silent exit 1.
+    assert_eq!(
+        run(&client, &["list", "delete", "News"]),
+        Err(CliExit::silent(1))
+    );
+
+    // `list refresh` submission handles ErrorCode::Cooldown via silent exit 1.
+    let existing = CustomList {
+        id: "custom:news".into(),
+        name: "News".into(),
+        websites: vec!["news.ycombinator.com".into(), "lobste.rs".into()],
+        source_url: Some("https://example.com/news.txt".into()),
+        last_refreshed: None,
+    };
+    let updated = CustomList {
+        websites: vec!["news.ycombinator.com".into()],
+        ..existing.clone()
+    };
+    assert_eq!(
+        submit_list_refresh(
+            &client,
+            "News",
+            &existing,
+            updated,
+            "https://example.com/news.txt",
+            1,
+            0,
+            false,
+        ),
+        Err(CliExit::silent(1))
+    );
+
+    drop(client);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+}

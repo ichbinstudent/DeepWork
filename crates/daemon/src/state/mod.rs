@@ -558,14 +558,6 @@ impl Daemon {
         (remaining > 0.0 && remaining <= horizon).then_some(next_start)
     }
 
-    pub(super) fn commitment_locked(&self, b: &Block, now: f64) -> Option<f64> {
-        let zone = self.effective_zone();
-        let mow = minute_of_week_in(now, &zone);
-        let in_window = self.block_window_at(b, now, mow).is_some();
-        let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, &zone);
-        self.commitment_locked_at(b, now, mow, &zone, in_window, in_undo_grace)
-    }
-
     pub(super) fn block_settings_locked_at(
         &self,
         b: &Block,

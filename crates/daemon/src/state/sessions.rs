@@ -289,13 +289,25 @@ impl Daemon {
         verb: &str,
         now: f64,
     ) -> R<()> {
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let (in_window, metering_protected) = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let metering_protected = b.usage_metering_protected_in(now, &zone)
+                && matches!(
+                    action,
+                    ExitCooldownAction::Update | ExitCooldownAction::Delete
+                );
+            (in_window, metering_protected)
+        };
         let b = self.block_mut(id)?;
-        let metering_protected = b.usage_metering_protected(now)
-            && matches!(
-                action,
-                ExitCooldownAction::Update | ExitCooldownAction::Delete
-            );
-        if b.config.lock != LockKind::None || (!b.in_window(now) && !metering_protected) {
+        if b.config.lock != LockKind::None || (!in_window && !metering_protected) {
             return Ok(());
         }
         let entry = b.rt.exit_cooldowns.get(&action).copied();
@@ -328,6 +340,74 @@ impl Daemon {
         ))
     }
 
+    /// Arm or verify `ExitCooldownAction::Update` cooldowns for all affected
+    /// active or usage-metering unlocked blocks in `ids` in a single pass.
+    ///
+    /// Arms every unarmed affected block before returning the first
+    /// `ErrorCode::Cooldown` error so shared-list or multi-block operations do
+    /// not require sequential 60-second waits. Callers are responsible for
+    /// clearing ready cooldowns before committing changes.
+    pub(super) fn arm_or_check_update_exit_cooldowns(&mut self, ids: &[String], now: f64) -> R<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let mut first_err: Option<RequestError> = None;
+        for id in ids {
+            let active_or_metering = self.p.blocks.iter().find(|b| b.id == *id).is_some_and(|b| {
+                b.config.lock == LockKind::None
+                    && (self.block_window_at(b, now, mow).is_some()
+                        || b.usage_metering_protected_in(now, &zone))
+            });
+            if !active_or_metering {
+                continue;
+            }
+            let Some(b) = self.p.blocks.iter_mut().find(|b| b.id == *id) else {
+                continue;
+            };
+            let entry =
+                b.rt.exit_cooldowns
+                    .get(&ExitCooldownAction::Update)
+                    .copied();
+            if entry.is_some_and(|cd| cd.is_ready(now)) {
+                continue;
+            }
+            let name = b.config.name.clone();
+            let err = if let Some(active) = entry.filter(|cd| cd.is_valid(now)) {
+                let remaining = active.until - now;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Cooldown active for “{name}”. Try again in {}.",
+                        seconds_text(remaining)
+                    ),
+                )
+            } else {
+                b.rt.exit_cooldowns.insert(
+                    ExitCooldownAction::Update,
+                    ExitCooldown::new(now + EXIT_COOLDOWN_SECONDS),
+                );
+                self.runtime_dirty = true;
+                RequestError::new(
+                    ErrorCode::Cooldown,
+                    format!(
+                        "Weakening “{name}” requires a {}-second cooldown. Try again in {}.",
+                        EXIT_COOLDOWN_SECONDS as u64,
+                        seconds_text(EXIT_COOLDOWN_SECONDS)
+                    ),
+                )
+            };
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(super) fn cancel_exit(&mut self, id: &str) -> R<()> {
         let b = self.block_mut(id)?;
         b.rt.exit_cooldowns.clear();
@@ -337,11 +417,23 @@ impl Daemon {
 
     pub(super) fn extend_exit(&mut self, id: &str, now: f64) -> R<()> {
         self.check_not_frozen(now)?;
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        let active_or_metering = {
+            let b = self
+                .p
+                .blocks
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| RequestError::new(ErrorCode::NotFound, "No such block"))?;
+            b.config.lock == LockKind::None
+                && (self.block_window_at(b, now, mow).is_some()
+                    || b.usage_metering_protected_in(now, &zone))
+        };
         let b = self.block_mut(id)?;
         let name = b.config.name.clone();
         let mut cap_reached = false;
-        if b.config.lock == LockKind::None && (b.in_window(now) || b.usage_metering_protected(now))
-        {
+        if active_or_metering {
             let mut extended = false;
             for cd in b.rt.exit_cooldowns.values_mut() {
                 if cd.can_extend(now) {

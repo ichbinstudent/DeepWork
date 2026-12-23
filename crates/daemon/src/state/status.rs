@@ -41,7 +41,7 @@ impl Daemon {
         let on_break = paused || pomodoro.is_some_and(|p| p.0);
         let enforcing = in_window && !on_break;
         let (effective_website_count, effective_app_count) = self.block_counts_for(b);
-        let exit_cooldown = active_exit_cooldown_for_window(b, now, in_window);
+        let exit_cooldown = active_exit_cooldown_for_window(b, now, in_window, zone);
         let suppressed_until = b.schedule_suppressed_until();
         let schedule_paused_until = if b.config.schedule_enabled && suppressed_until > now {
             suppressed_until
@@ -168,8 +168,9 @@ fn active_exit_cooldown_for_window(
     b: &Block,
     now: f64,
     in_window: bool,
+    zone: &TimeZone,
 ) -> Option<(ExitCooldownAction, f64)> {
-    if !in_window && !b.usage_metering_protected(now) {
+    if !in_window && !b.usage_metering_protected_in(now, zone) {
         return None;
     }
     b.rt.exit_cooldowns
