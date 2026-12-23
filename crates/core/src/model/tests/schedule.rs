@@ -455,3 +455,23 @@ fn split_schedule_ranges_handles_overnight_wraparound_and_validation() {
     assert!((w_start - sun_2200).abs() < 1e-6);
     assert!((w_end - mon_0700).abs() < 1e-6);
 }
+
+#[test]
+fn is_valid_date_key_enforces_canonical_yyyy_mm_dd() {
+    assert!(is_valid_date_key("2026-01-01"));
+    assert!(is_valid_date_key("2024-02-29")); // leap year
+    assert!(is_valid_date_key("1999-12-31"));
+
+    assert!(!is_valid_date_key(""));
+    assert!(!is_valid_date_key("=1+1"));
+    assert!(!is_valid_date_key("+1+1"));
+    assert!(!is_valid_date_key("-0001-01-01"));
+    assert!(!is_valid_date_key("+002026-01-01"));
+    assert!(!is_valid_date_key("2026-2-01"));
+    assert!(!is_valid_date_key("2026-02-1"));
+    assert!(!is_valid_date_key(" 2026-01-01"));
+    assert!(!is_valid_date_key("2026-01-01 "));
+    assert!(!is_valid_date_key("2026-02-29")); // non-leap year
+    assert!(!is_valid_date_key("2026-13-01"));
+    assert!(!is_valid_date_key("2026-01-01T00:00:00"));
+}
