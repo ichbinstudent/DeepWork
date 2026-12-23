@@ -333,7 +333,7 @@ impl Daemon {
             return self.stage_matched_block_update(staging, idx, new_cfg, now);
         }
 
-        self.check_supported(&new_cfg, None, None, None, None, None)?;
+        self.check_supported(&new_cfg, None)?;
         let mut b = Block::new(new_cfg);
         if b.config.protect_until > now {
             b.rt.protect_boot_id = self.boot_id.clone();
@@ -352,14 +352,7 @@ impl Daemon {
     ) -> R<()> {
         {
             let existing = &staging.blocks[idx].config;
-            self.check_supported(
-                &new_cfg,
-                Some(existing.lock),
-                Some(existing.website_mode),
-                Some(existing.app_mode),
-                Some(existing.usage_limit_enabled),
-                Some(existing.window_titles.as_slice()),
-            )?;
+            self.check_supported(&new_cfg, Some(existing))?;
             if **existing == new_cfg {
                 staging.report.blocks_skipped += 1;
                 return Ok(());
