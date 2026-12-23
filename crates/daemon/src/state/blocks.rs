@@ -116,36 +116,49 @@ pub(super) fn locked_weakening_error(cfg: &BlockConfig, reasons: &[&str]) -> Req
     )
 }
 
+fn format_commitment_when(start: f64, now: f64) -> String {
+    let at = format_time(start);
+    let in_text = seconds_text((start - now).max(1.0));
+    if at.is_empty() {
+        format!("in {in_text}")
+    } else {
+        format!("at {at} (in {in_text})")
+    }
+}
+
+fn select_commitment_lock_message<'a>(
+    lock: LockKind,
+    strict: &'a str,
+    restart: &'a str,
+    unlockable: &'a str,
+) -> &'a str {
+    if lock.is_strict() {
+        strict
+    } else if lock == LockKind::Restart {
+        restart
+    } else {
+        unlockable
+    }
+}
+
 pub(super) fn commitment_locked_error(
     cfg: &BlockConfig,
     action: &str,
     start: f64,
     now: f64,
 ) -> RequestError {
-    let at = format_time(start);
-    let in_text = seconds_text((start - now).max(1.0));
-    let when = if at.is_empty() {
-        format!("in {in_text}")
-    } else {
-        format!("at {at} (in {in_text})")
-    };
-    let msg = if cfg.lock.is_strict() {
-        format!(
-            "“{}” starts {when} and is committed, so it can't be {action}.",
-            cfg.name
-        )
-    } else if cfg.lock == LockKind::Restart {
-        format!(
-            "“{}” starts {when} and is committed until you restart your computer.",
-            cfg.name
-        )
-    } else {
-        format!(
-            "“{}” starts {when} and is committed. Unlock its settings first.",
-            cfg.name
-        )
-    };
-    RequestError::new(ErrorCode::Locked, msg)
+    let when = format_commitment_when(start, now);
+    let strict_tail = format!(", so it can't be {action}.");
+    let tail = select_commitment_lock_message(
+        cfg.lock,
+        &strict_tail,
+        " until you restart your computer.",
+        ". Unlock its settings first.",
+    );
+    RequestError::new(
+        ErrorCode::Locked,
+        format!("“{}” starts {when} and is committed{tail}", cfg.name),
+    )
 }
 
 pub(super) fn commitment_weakening_error(
@@ -154,20 +167,13 @@ pub(super) fn commitment_weakening_error(
     start: f64,
     now: f64,
 ) -> RequestError {
-    let at = format_time(start);
-    let in_text = seconds_text((start - now).max(1.0));
-    let when = if at.is_empty() {
-        format!("in {in_text}")
-    } else {
-        format!("at {at} (in {in_text})")
-    };
-    let suffix = if cfg.lock.is_strict() {
-        "Wait until the scheduled window ends."
-    } else if cfg.lock == LockKind::Restart {
-        "It unlocks after you restart your computer."
-    } else {
-        "Unlock its settings first."
-    };
+    let when = format_commitment_when(start, now);
+    let suffix = select_commitment_lock_message(
+        cfg.lock,
+        "Wait until the scheduled window ends.",
+        "It unlocks after you restart your computer.",
+        "Unlock its settings first.",
+    );
     RequestError::new(
         ErrorCode::Locked,
         format!(
