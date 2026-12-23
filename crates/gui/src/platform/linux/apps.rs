@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use adw::prelude::*;
 use deepwork_core::model::{
@@ -39,11 +39,7 @@ pub struct RunningProcess {
 #[cfg(test)]
 type AppCache = GenericAppCache<CachedApp>;
 
-static APPS: OnceLock<SyncedAppCache<CachedApp>> = OnceLock::new();
-
-fn cache() -> &'static SyncedAppCache<CachedApp> {
-    APPS.get_or_init(SyncedAppCache::new)
-}
+static APPS: LazyLock<SyncedAppCache<CachedApp>> = LazyLock::new(SyncedAppCache::new);
 
 fn scan_installed_uncached() -> Vec<CachedApp> {
     gio_apps::installed_raw(rules_for)
@@ -51,24 +47,24 @@ fn scan_installed_uncached() -> Vec<CachedApp> {
 
 /// Start reading the installed apps on a background thread.
 pub fn preload() {
-    cache().preload(scan_installed_uncached);
+    APPS.preload(scan_installed_uncached);
 }
 
 /// Whether the installed-apps cache has been populated at least once.
 pub fn is_cached() -> bool {
-    cache().is_cached()
+    APPS.is_cached()
 }
 
 /// Return cached installed apps without blocking if already populated
 /// (triggering a guarded background refresh if stale), or `None` when cold.
 pub fn cached_installed() -> Option<InstalledSnapshot> {
-    cache().cached_installed(preload)
+    APPS.cached_installed(preload)
 }
 
 /// Return cached installed apps (triggering a background refresh if stale),
 /// or scan once and populate the cache if it is still empty.
 pub fn scan_installed() -> InstalledSnapshot {
-    cache().scan_installed(scan_installed_uncached, preload)
+    APPS.scan_installed(scan_installed_uncached, preload)
 }
 
 pub fn resolve_installed(scanned: InstalledSnapshot) -> Vec<AppEntry> {

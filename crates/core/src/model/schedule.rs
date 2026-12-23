@@ -161,6 +161,15 @@ pub fn weekday_index_for_date_key(date_key: &str) -> Option<usize> {
     Some(date.weekday().to_monday_zero_offset() as usize)
 }
 
+/// Return `true` if `date_key` is a canonical `"YYYY-MM-DD"` calendar date.
+pub fn is_valid_date_key(date_key: &str) -> bool {
+    date_key.len() == 10
+        && date_key.as_bytes()[0].is_ascii_digit()
+        && date_key
+            .parse::<jiff::civil::Date>()
+            .is_ok_and(|parsed| parsed.year() >= 0 && parsed.to_string() == date_key)
+}
+
 /// Format a unix timestamp (seconds) in the local system timezone using a
 /// `strftime` format string.
 pub fn format_local_timestamp(ts: f64, fmt: &str) -> String {

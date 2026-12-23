@@ -1492,3 +1492,147 @@ fn validates_custom_block_messages_quotes_and_redirect_urls() {
         ]
     );
 }
+
+#[test]
+fn classify_usage_limit_meterability_covers_rules_and_platforms() {
+    use crate::protocol::Capabilities;
+
+    let linux = Capabilities::all("Linux");
+    let mut windows = Capabilities::all("Windows");
+    windows.https_filter = false;
+    windows.usage_limit_websites = false;
+    let mut macos = Capabilities::all("macOS");
+    macos.apps = false;
+    macos.https_filter = false;
+    macos.usage_limit_apps = false;
+    macos.usage_limit_websites = false;
+
+    // Empty block: zero meterable rules on every platform.
+    let empty = BlockConfig::default();
+    let m_empty = classify_usage_limit_meterability(&empty, &[], &linux);
+    assert!(!m_empty.has_meterable_rules());
+    assert!(!m_empty.has_any_rules());
+    assert!(m_empty.unsupported_reason("Linux").is_some());
+    assert!(m_empty.mixed_notice("Linux").is_none());
+
+    // URL path-only and wildcard-only rules: never meterable.
+    let path_only = BlockConfig {
+        websites: vec!["youtube.com/shorts".into(), "reddit.com/r/*/top".into()],
+        ..Default::default()
+    };
+    let m_path = classify_usage_limit_meterability(&path_only, &[], &linux);
+    assert!(!m_path.has_meterable_rules());
+    assert!(m_path.has_path_or_wildcard_rules);
+    assert!(!m_path.has_bare_domain_rules);
+    let reason = m_path.unsupported_reason("Linux").unwrap();
+    assert!(reason.contains("URL path and wildcard"), "{reason}");
+
+    // Window-title-only block: never meterable.
+    let title_only = BlockConfig {
+        window_titles: vec!["*sports*".into()],
+        ..Default::default()
+    };
+    let m_title = classify_usage_limit_meterability(&title_only, &[], &linux);
+    assert!(!m_title.has_meterable_rules());
+    assert!(m_title.has_window_title_rules);
+    let reason = m_title.unsupported_reason("Linux").unwrap();
+    assert!(reason.contains("Window title"), "{reason}");
+
+    // Bare domain + URL path on Linux: meterable & mixed.
+    let mixed_web = BlockConfig {
+        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
+        ..Default::default()
+    };
+    let m_mixed_linux = classify_usage_limit_meterability(&mixed_web, &[], &linux);
+    assert!(m_mixed_linux.has_meterable_rules());
+    assert!(m_mixed_linux.meters_websites());
+    assert!(!m_mixed_linux.meters_apps());
+    assert!(m_mixed_linux.is_mixed());
+    let notice = m_mixed_linux.mixed_notice("Linux").unwrap();
+    assert!(notice.contains("Whole websites count"), "{notice}");
+    assert!(notice.contains("URL path and wildcard"), "{notice}");
+
+    // Same mixed web block on Windows: zero meterable rules.
+    let m_mixed_win = classify_usage_limit_meterability(&mixed_web, &[], &windows);
+    assert!(!m_mixed_win.has_meterable_rules());
+    assert!(m_mixed_win.unsupported_reason("Windows").is_some());
+
+    // Mixed app + bare domain on Windows: app is metered, website is unmetered.
+    let mixed_app_web = BlockConfig {
+        apps: vec!["discord".into()],
+        websites: vec!["reddit.com".into()],
+        ..Default::default()
+    };
+    let m_win = classify_usage_limit_meterability(&mixed_app_web, &[], &windows);
+    assert!(m_win.has_meterable_rules());
+    assert!(m_win.meters_apps());
+    assert!(!m_win.meters_websites());
+    assert!(m_win.is_mixed());
+    let notice = m_win.mixed_notice("Windows").unwrap();
+    assert!(notice.contains("Apps count"), "{notice}");
+    assert!(
+        notice.contains("Websites (not metered on Windows)"),
+        "{notice}"
+    );
+
+    // Same mixed app + bare domain on Linux: both metered, not mixed.
+    let m_linux = classify_usage_limit_meterability(&mixed_app_web, &[], &linux);
+    assert!(m_linux.has_meterable_rules());
+    assert!(m_linux.meters_apps());
+    assert!(m_linux.meters_websites());
+    assert!(!m_linux.is_mixed());
+    assert!(m_linux.mixed_notice("Linux").is_none());
+
+    // macOS: neither apps nor websites are meterable.
+    let m_mac = classify_usage_limit_meterability(&mixed_app_web, &[], &macos);
+    assert!(!m_mac.has_meterable_rules());
+    assert!(
+        m_mac
+            .unsupported_reason("macOS")
+            .unwrap()
+            .contains("aren't available on macOS yet")
+    );
+
+    // Website exception removing the only bare domain leaves only path rule -> unmeterable.
+    let excepted = BlockConfig {
+        websites: vec!["reddit.com".into(), "youtube.com/shorts".into()],
+        website_exceptions: vec!["reddit.com".into()],
+        ..Default::default()
+    };
+    let m_exc = classify_usage_limit_meterability(&excepted, &[], &linux);
+    assert!(!m_exc.has_bare_domain_rules);
+    assert!(m_exc.has_path_or_wildcard_rules);
+    assert!(!m_exc.has_meterable_rules());
+
+    // Custom list containing only path rules vs bare domains.
+    let custom_path = CustomList {
+        id: "custom-paths".into(),
+        name: "Paths".into(),
+        websites: vec!["youtube.com/shorts".into()],
+        source_url: None,
+        last_refreshed: None,
+    };
+    let custom_bare = CustomList {
+        id: "custom-bare".into(),
+        name: "Bare".into(),
+        websites: vec!["example.com".into()],
+        source_url: None,
+        last_refreshed: None,
+    };
+    let path_list_cfg = BlockConfig {
+        lists: vec!["custom-paths".into()],
+        ..Default::default()
+    };
+    assert!(
+        !classify_usage_limit_meterability(&path_list_cfg, &[custom_path], &linux)
+            .has_meterable_rules()
+    );
+    let bare_list_cfg = BlockConfig {
+        lists: vec!["custom-bare".into()],
+        ..Default::default()
+    };
+    assert!(
+        classify_usage_limit_meterability(&bare_list_cfg, &[custom_bare], &linux)
+            .has_meterable_rules()
+    );
+}

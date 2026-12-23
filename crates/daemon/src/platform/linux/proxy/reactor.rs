@@ -1558,7 +1558,7 @@ impl Reactor {
         let raw = reader.into_raw();
 
         let blocked = shared.blocked();
-        if info.has_ech && blocked.is_active() {
+        if info.has_ech && (blocked.is_active() || !shared.metered().is_empty()) {
             shared.refused.fetch_add(1, Ordering::Relaxed);
             self.close_conn(conn_id, Some(shared), true);
             return;

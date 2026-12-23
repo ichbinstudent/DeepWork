@@ -1264,26 +1264,45 @@ mod tests {
         assert_eq!(csv_escape_field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_escape_field("line1\nline2"), "\"line1\nline2\"");
 
-        let sessions = vec![SessionRecord {
-            id: "1".into(),
-            block_id: "b1".into(),
-            block_name: "=EVIL(\"x\")".into(),
-            trigger: SessionTrigger::Manual,
-            start_ts: SAMPLE_NOW,
-            end_ts: Some(SAMPLE_NOW + 1800.0),
-            focus_seconds: 1800.0,
-            blocked_count: 3,
-            note: "+note, with \"quotes\"".into(),
-        }];
+        let sessions = vec![
+            SessionRecord {
+                id: "1".into(),
+                block_id: "b1".into(),
+                block_name: "=EVIL(\"x\")".into(),
+                trigger: SessionTrigger::Manual,
+                start_ts: SAMPLE_NOW,
+                end_ts: Some(SAMPLE_NOW + 1800.0),
+                focus_seconds: 1800.0,
+                blocked_count: 3,
+                note: "+note, with \"quotes\"".into(),
+            },
+            SessionRecord {
+                id: "=1+1".into(),
+                block_id: "+1+1".into(),
+                block_name: "Safe".into(),
+                trigger: SessionTrigger::Freeze,
+                start_ts: SAMPLE_NOW,
+                end_ts: Some(SAMPLE_NOW + 60.0),
+                focus_seconds: 60.0,
+                blocked_count: 0,
+                note: String::new(),
+            },
+        ];
         let csv = format_sessions_csv(&sessions);
         assert!(csv.starts_with("id,block_id,block_name,trigger,start_time,end_time,focus_seconds,blocked_count,note\r\n"));
         assert!(csv.contains("\"'=EVIL(\"\"x\"\")\""));
         assert!(csv.contains("\"'+note, with \"\"quotes\"\"\""));
+        assert!(csv.contains("\r\n'=1+1,'+1+1,Safe,freeze,"));
 
         let mut stats = Stats::new();
         stats.insert("2026-12-16".into(), day_with_focus(900.0));
+        stats.insert("=1+1".into(), day_with_focus(60.0));
         let daily_csv = format_daily_stats_csv(&stats, Some(&["2026-12-16".into()]));
         assert!(daily_csv.contains("2026-12-16,900.0,15.00,0,0\r\n"));
+        let all_daily_csv = format_daily_stats_csv(&stats, None);
+        assert!(all_daily_csv.contains("\r\n'=1+1,60.0,1.00,0,0\r\n"));
+        let filtered_formula_csv = format_daily_stats_csv(&stats, Some(&["=1+1".into()]));
+        assert!(filtered_formula_csv.contains("\r\n'=1+1,60.0,1.00,0,0\r\n"));
     }
 
     #[test]

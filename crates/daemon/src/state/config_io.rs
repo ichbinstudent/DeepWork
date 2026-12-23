@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use deepwork_core::model::{
     Block, BlockConfig, CompiledSchedule, CustomList, ExitCooldownAction, LockKind,
-    MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES, custom_list_update_weakens_block, minute_of_week_in,
-    new_custom_list_id, schedule_minutes, validate_config_with_lists_at, validate_custom_list,
-    validate_settings, weakening_reasons_with,
+    MAX_CUSTOM_LISTS, Settings, WEEK_MINUTES, custom_list_update_weakens_block, is_valid_date_key,
+    minute_of_week_in, new_custom_list_id, schedule_minutes, validate_config_with_lists_at,
+    validate_custom_list, validate_settings, weakening_reasons_with,
 };
 use deepwork_core::protocol::{
     EXPORT_FORMAT_VERSION, ErrorCode, ExportBlock, ExportBundle, ImportMode, ImportReport,
@@ -17,6 +17,24 @@ use super::blocks::{
 };
 use super::sessions::{merge_block_day_stats, prune_sessions_vec};
 use super::{Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, MAX_TOTAL_WEBSITES, R, RequestError};
+
+const MAX_IMPORT_ID_LEN: usize = 128;
+
+/// Validate an imported session or block identifier.
+///
+/// Matches daemon-generated IDs (`next_session_id`, `Block::new`), UUIDs,
+/// slugs, and `FREEZE_SESSION_BLOCK_ID` while rejecting empty strings,
+/// whitespace, control characters, and formula-prefixed values (such as
+/// leading `=`, `+`, `-`, `@`).
+fn is_valid_import_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_IMPORT_ID_LEN
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
 
 #[derive(Default)]
 struct ImportStaging {
@@ -539,6 +557,12 @@ impl Daemon {
             return Ok(None);
         };
         for (date, day) in &imported {
+            if !is_valid_date_key(date) {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    format!("Invalid stats date key “{date}” (expected YYYY-MM-DD)"),
+                ));
+            }
             if !day.focus_seconds.is_finite() || day.focus_seconds < 0.0 {
                 return Err(RequestError::new(
                     ErrorCode::InvalidInput,
@@ -546,6 +570,12 @@ impl Daemon {
                 ));
             }
             for (bid, bday) in &day.blocks {
+                if !is_valid_import_id(bid) {
+                    return Err(RequestError::new(
+                        ErrorCode::InvalidInput,
+                        format!("Invalid block ID “{bid}” in stats for “{date}”"),
+                    ));
+                }
                 if !bday.focus_seconds.is_finite() || bday.focus_seconds < 0.0 {
                     return Err(RequestError::new(
                         ErrorCode::InvalidInput,
@@ -605,7 +635,8 @@ impl Daemon {
         };
         let mut sanitized = Vec::with_capacity(imported.len());
         for mut rec in imported {
-            if rec.id.trim().is_empty()
+            if !is_valid_import_id(&rec.id)
+                || !is_valid_import_id(&rec.block_id)
                 || !rec.start_ts.is_finite()
                 || rec.start_ts < 0.0
                 || !rec.focus_seconds.is_finite()

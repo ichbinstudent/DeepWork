@@ -93,18 +93,18 @@ fn format_grace_or_cooldown_badge(b: &BlockStatus, now: f64) -> Option<String> {
             " (undo grace: {}s)",
             (b.undo_grace_until - now).ceil() as u64
         ))
-    } else if b.cooldown_claim_until > now {
-        Some(format!(
-            " (cooldown ready: {} to confirm)",
-            format_duration(b.cooldown_claim_until - now)
-        ))
-    } else if b.cooldown_unlock_at > now {
-        Some(format!(
-            " (cooldown: {} left)",
-            format_duration(b.cooldown_unlock_at - now)
-        ))
     } else {
-        None
+        match b.cooldown_phase(now) {
+            deepwork_core::protocol::CooldownPhase::Claimable { claim_until } => Some(format!(
+                " (cooldown ready: {} to confirm)",
+                format_duration(claim_until - now)
+            )),
+            deepwork_core::protocol::CooldownPhase::Pending { unlock_at } => Some(format!(
+                " (cooldown: {} left)",
+                format_duration(unlock_at - now)
+            )),
+            deepwork_core::protocol::CooldownPhase::Idle => None,
+        }
     }
 }
 

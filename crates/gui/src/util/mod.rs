@@ -20,16 +20,11 @@ pub use format::{
     log_and_format_json_serialize_error, plural, schedule_paused_pill_text, short_duration,
     usage_quota_label,
 };
-// Preserved as public `crate::util` exports even though current callers go through wrappers.
-#[allow(unused_imports)]
-pub use format::{block_summary, format_client_error, list_summary_for};
 pub use forms::{FormError, FormStatus};
 pub use lists::{
     focus_listbox, rebuild_listbox, row_key, set_control_name, set_row_key, signature,
 };
 pub use until::{MODE_CHOICES, MODE_DURATION, MODE_UNTIL, UntilPicker, UntilPickerConfig};
-#[allow(unused_imports)]
-pub use widgets::color_rgba_for_theme;
 pub use widgets::{
     WrapToggleGroup, WrappingActionRow, action_button_row, color_rgba, decorative_gicon,
     decorative_icon, decorative_image, decorative_lock_icon, dot, icon_button, icon_button_labeled,

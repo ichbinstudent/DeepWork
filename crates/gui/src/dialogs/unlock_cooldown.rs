@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use deepwork_core::protocol::{BlockStatus, UnlockScope};
+use deepwork_core::protocol::{BlockStatus, CooldownPhase, UnlockScope};
 use deepwork_core::{format_clock, format_time};
 
 use super::exit_cooldown::format_grace_remaining;
@@ -64,95 +64,95 @@ pub(crate) fn describe_unlock_cooldown(
     saw_claim_window: bool,
 ) -> UnlockCooldownView {
     let name = &block.config.name;
-    if block.cooldown_claim_until > now {
-        let claim_until = block.cooldown_claim_until;
-        let claim_left = claim_until - now;
-        let remaining = format_grace_remaining(claim_left.ceil().max(1.0) as u64);
-        let cancel_note = if block.active {
-            "or cancel to stay focused."
-        } else {
-            "or cancel to keep settings locked."
-        };
-        let status = format!(
-            "The cooldown for “{name}” has finished. Confirm now to unlock {} for {}, {cancel_note}",
-            scope.target_phrase(),
-            scope.grace_label(),
-        );
-        let detail = format!("Claim window ends at {}", format_time(claim_until));
-        let confirm_label = scope.confirm_action_label();
-        let show_extend = block.cooldown_can_extend;
-        if claim_left <= UNLOCK_COOLDOWN_WARNING_SECONDS {
-            let announcement = if show_extend {
-                format!(
-                    "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label} or Extend 5 min."
-                )
+    match block.cooldown_phase(now) {
+        CooldownPhase::Claimable { claim_until } => {
+            let claim_left = claim_until - now;
+            let remaining = format_grace_remaining(claim_left.ceil().max(1.0) as u64);
+            let cancel_note = if block.active {
+                "or cancel to stay focused."
             } else {
-                format!(
-                    "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label}."
-                )
+                "or cancel to keep settings locked."
             };
-            UnlockCooldownView {
-                phase: UnlockCooldownPhase::ClaimWarning,
-                status,
-                timer: Some(format_clock(claim_left)),
-                detail,
-                primary_label: Some(confirm_label),
-                show_extend,
-                show_cancel: true,
-                announcement: Some(announcement),
-                priority: gtk::AccessibleAnnouncementPriority::High,
+            let status = format!(
+                "The cooldown for “{name}” has finished. Confirm now to unlock {} for {}, {cancel_note}",
+                scope.target_phrase(),
+                scope.grace_label(),
+            );
+            let detail = format!("Claim window ends at {}", format_time(claim_until));
+            let confirm_label = scope.confirm_action_label();
+            let show_extend = block.cooldown_can_extend;
+            if claim_left <= UNLOCK_COOLDOWN_WARNING_SECONDS {
+                let announcement = if show_extend {
+                    format!(
+                        "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label} or Extend 5 min."
+                    )
+                } else {
+                    format!(
+                        "Unlock claim window for “{name}” expires in {remaining}. Select {confirm_label}."
+                    )
+                };
+                UnlockCooldownView {
+                    phase: UnlockCooldownPhase::ClaimWarning,
+                    status,
+                    timer: Some(format_clock(claim_left)),
+                    detail,
+                    primary_label: Some(confirm_label),
+                    show_extend,
+                    show_cancel: true,
+                    announcement: Some(announcement),
+                    priority: gtk::AccessibleAnnouncementPriority::High,
+                }
+            } else {
+                let announcement = if show_extend {
+                    format!(
+                        "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {} or extend by 5 minutes.",
+                        scope.target_phrase(),
+                    )
+                } else {
+                    format!(
+                        "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {}.",
+                        scope.target_phrase(),
+                    )
+                };
+                UnlockCooldownView {
+                    phase: UnlockCooldownPhase::ClaimReady,
+                    status,
+                    timer: Some(format_clock(claim_left)),
+                    detail,
+                    primary_label: Some(confirm_label),
+                    show_extend,
+                    show_cancel: true,
+                    announcement: Some(announcement),
+                    priority: gtk::AccessibleAnnouncementPriority::Medium,
+                }
             }
-        } else {
-            let announcement = if show_extend {
-                format!(
-                    "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {} or extend by 5 minutes.",
-                    scope.target_phrase(),
-                )
+        }
+        CooldownPhase::Pending { unlock_at } => {
+            let wait_note = if block.active {
+                format!("Blocking stays active while the cooldown counts down for “{name}”.")
             } else {
-                format!(
-                    "Cooldown finished for “{name}”. You have {remaining} to confirm unlocking {}.",
-                    scope.target_phrase(),
-                )
+                format!("Settings stay locked while the cooldown counts down for “{name}”.")
             };
+            let ready_at = format_time(unlock_at);
             UnlockCooldownView {
-                phase: UnlockCooldownPhase::ClaimReady,
-                status,
-                timer: Some(format_clock(claim_left)),
-                detail,
-                primary_label: Some(confirm_label),
-                show_extend,
+                phase: UnlockCooldownPhase::Counting,
+                status: format!(
+                    "{wait_note} When it finishes, you will have 5 minutes to confirm unlocking {} for {}.",
+                    scope.target_phrase(),
+                    scope.grace_label(),
+                ),
+                timer: Some(format_clock(unlock_at - now)),
+                detail: format!("Ready to unlock at {ready_at}"),
+                primary_label: None,
+                show_extend: false,
                 show_cancel: true,
-                announcement: Some(announcement),
+                announcement: Some(format!(
+                    "Cooldown started for “{name}”. Ready to unlock at {ready_at}."
+                )),
                 priority: gtk::AccessibleAnnouncementPriority::Medium,
             }
         }
-    } else if block.cooldown_unlock_at > now {
-        let unlock_at = block.cooldown_unlock_at;
-        let wait_note = if block.active {
-            format!("Blocking stays active while the cooldown counts down for “{name}”.")
-        } else {
-            format!("Settings stay locked while the cooldown counts down for “{name}”.")
-        };
-        let ready_at = format_time(unlock_at);
-        UnlockCooldownView {
-            phase: UnlockCooldownPhase::Counting,
-            status: format!(
-                "{wait_note} When it finishes, you will have 5 minutes to confirm unlocking {} for {}.",
-                scope.target_phrase(),
-                scope.grace_label(),
-            ),
-            timer: Some(format_clock(unlock_at - now)),
-            detail: format!("Ready to unlock at {ready_at}"),
-            primary_label: None,
-            show_extend: false,
-            show_cancel: true,
-            announcement: Some(format!(
-                "Cooldown started for “{name}”. Ready to unlock at {ready_at}."
-            )),
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
-        }
-    } else if saw_claim_window {
-        UnlockCooldownView {
+        CooldownPhase::Idle if saw_claim_window => UnlockCooldownView {
             phase: UnlockCooldownPhase::Expired,
             status: format!(
                 "The 5-minute claim window for “{name}” expired. Start a new {}-minute cooldown to unlock {} for {}.",
@@ -172,31 +172,32 @@ pub(crate) fn describe_unlock_cooldown(
                 "Unlock claim window expired for “{name}”. Start a new cooldown to unlock."
             )),
             priority: gtk::AccessibleAnnouncementPriority::High,
-        }
-    } else {
-        let wait_note = if block.active {
-            "Full blocking stays active until the timer finishes"
-        } else {
-            "Settings stay locked until the timer finishes"
-        };
-        UnlockCooldownView {
-            phase: UnlockCooldownPhase::Idle,
-            status: format!(
-                "To unlock {} for “{name}” for {}, start a {}-minute cooldown. {wait_note}, then you must confirm within 5 minutes.",
-                scope.target_phrase(),
-                scope.grace_label(),
-                block.config.cooldown_minutes
-            ),
-            timer: None,
-            detail: format!(
-                "Would be ready at {}",
-                format_time(now + block.config.cooldown_minutes as f64 * 60.0)
-            ),
-            primary_label: Some("Start Cooldown"),
-            show_extend: false,
-            show_cancel: false,
-            announcement: None,
-            priority: gtk::AccessibleAnnouncementPriority::Medium,
+        },
+        CooldownPhase::Idle => {
+            let wait_note = if block.active {
+                "Full blocking stays active until the timer finishes"
+            } else {
+                "Settings stay locked until the timer finishes"
+            };
+            UnlockCooldownView {
+                phase: UnlockCooldownPhase::Idle,
+                status: format!(
+                    "To unlock {} for “{name}” for {}, start a {}-minute cooldown. {wait_note}, then you must confirm within 5 minutes.",
+                    scope.target_phrase(),
+                    scope.grace_label(),
+                    block.config.cooldown_minutes
+                ),
+                timer: None,
+                detail: format!(
+                    "Would be ready at {}",
+                    format_time(now + block.config.cooldown_minutes as f64 * 60.0)
+                ),
+                primary_label: Some("Start Cooldown"),
+                show_extend: false,
+                show_cancel: false,
+                announcement: None,
+                priority: gtk::AccessibleAnnouncementPriority::Medium,
+            }
         }
     }
 }
@@ -236,10 +237,10 @@ impl CooldownDialogController {
             return;
         }
         let now = deepwork_core::now();
-        if b.cooldown_claim_until > now {
-            self.saw_claim_window.set(true);
-        } else if b.cooldown_unlock_at > now {
-            self.saw_claim_window.set(false);
+        match b.cooldown_phase(now) {
+            CooldownPhase::Claimable { .. } => self.saw_claim_window.set(true),
+            CooldownPhase::Pending { .. } => self.saw_claim_window.set(false),
+            CooldownPhase::Idle => {}
         }
         let view = describe_unlock_cooldown(&b, self.scope, now, self.saw_claim_window.get());
         self.apply_view(&view);
@@ -334,11 +335,12 @@ impl CooldownDialogController {
             return;
         };
         let now = deepwork_core::now();
-        let in_claim = self
+        let block = self
             .ctx
             .store
             .block(&self.id)
-            .is_some_and(|b| b.cooldown_claim_until > now);
+            .unwrap_or_else(|| self.fallback_block.clone());
+        let in_claim = matches!(block.cooldown_phase(now), CooldownPhase::Claimable { .. });
         let weak = Rc::downgrade(self);
         if in_claim {
             self.unlock_submit()
@@ -353,15 +355,30 @@ impl CooldownDialogController {
                 });
         } else {
             let id_rpc = self.id.clone();
-            self.ctx.act(
+            self.ctx.store.run_and_refresh(
                 move |c| c.request_cooldown_unlock(&id_rpc),
-                move |_| {
-                    if let Some(ctrl) = weak.upgrade() {
-                        ctrl.in_flight.set(false);
-                        ctrl.refresh();
-                        if !focus_guard.restore() {
-                            focus_guard.restore_to(&ctrl.cancel_btn);
+                move |res| {
+                    let Some(ctrl) = weak.upgrade() else {
+                        return;
+                    };
+                    ctrl.in_flight.set(false);
+                    match res {
+                        Ok(_) => {
+                            ctrl.error.clear();
+                            ctrl.refresh();
                         }
+                        Err(e) => {
+                            let err_msg = log_and_format_client_error(&e);
+                            ctrl.refresh();
+                            if ctrl.primary_btn.is_visible() {
+                                ctrl.error.set_for(&ctrl.primary_btn, &err_msg);
+                            } else {
+                                ctrl.error.set_for(&ctrl.cancel_btn, &err_msg);
+                            }
+                        }
+                    }
+                    if !focus_guard.restore() {
+                        focus_guard.restore_to(&ctrl.cancel_btn);
                     }
                 },
             );
@@ -397,7 +414,13 @@ impl CooldownDialogController {
                     Err(e) => {
                         let err_msg = log_and_format_client_error(&e);
                         ctrl.refresh();
-                        ctrl.error.set(&err_msg);
+                        if ctrl.extend_btn.is_visible() {
+                            ctrl.error.set_for(&ctrl.extend_btn, &err_msg);
+                        } else if ctrl.primary_btn.is_visible() {
+                            ctrl.error.set_for(&ctrl.primary_btn, &err_msg);
+                        } else {
+                            ctrl.error.set_for(&ctrl.cancel_btn, &err_msg);
+                        }
                     }
                 }
                 if !focus_guard.restore() && !focus_guard.restore_to(&ctrl.primary_btn) {
@@ -413,19 +436,31 @@ impl CooldownDialogController {
         };
         let id_rpc = self.id.clone();
         let weak = Rc::downgrade(self);
-        self.ctx.act(
+        self.ctx.store.run_and_refresh(
             move |c| c.cancel_cooldown_unlock(&id_rpc),
             move |res| {
                 let Some(ctrl) = weak.upgrade() else {
                     return;
                 };
                 ctrl.in_flight.set(false);
-                if res.is_some() {
-                    ctrl.ctx.toast("Cooldown canceled");
-                    ctrl.dialog.close();
-                } else {
-                    ctrl.refresh();
-                    focus_guard.restore();
+                match res {
+                    Ok(()) => {
+                        ctrl.error.clear();
+                        ctrl.ctx.toast("Cooldown canceled");
+                        ctrl.dialog.close();
+                    }
+                    Err(e) => {
+                        let err_msg = log_and_format_client_error(&e);
+                        ctrl.refresh();
+                        if ctrl.cancel_btn.is_visible() {
+                            ctrl.error.set_for(&ctrl.cancel_btn, &err_msg);
+                        } else {
+                            ctrl.error.set_for(&ctrl.primary_btn, &err_msg);
+                        }
+                        if !focus_guard.restore() {
+                            focus_guard.restore_to(&ctrl.primary_btn);
+                        }
+                    }
                 }
             },
         );
