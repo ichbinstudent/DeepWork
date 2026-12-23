@@ -187,7 +187,7 @@ impl PolicyStore for RegistryPolicies {
         exceptions: &[String],
         defer_url_filter: bool,
     ) -> io::Result<()> {
-        let changed = self.write(domains, allowed, exceptions, defer_url_filter)?;
+        let changed = self.write_with_options(domains, allowed, exceptions, defer_url_filter)?;
         if changed && matches!(self.hive, Hive::Machine) {
             announce_policy_change();
         }
@@ -418,7 +418,17 @@ impl RegistryPolicies {
         true
     }
 
+    #[cfg(test)]
     fn write(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+    ) -> io::Result<bool> {
+        self.write_with_options(domains, allowed, exceptions, false)
+    }
+
+    fn write_with_options(
         &self,
         domains: &[String],
         allowed: Option<&[String]>,

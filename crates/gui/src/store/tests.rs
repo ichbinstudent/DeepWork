@@ -304,6 +304,7 @@ mod unix_tests {
             freeze_exit_cooldown_until: 0.0,
             net: NetStatus::default(),
             browser_policies: Default::default(),
+            extension: Default::default(),
             hardcore: HardcoreStatus::default(),
             capabilities: Capabilities::all("Linux"),
             version: version.to_string(),

@@ -45,6 +45,7 @@ fn make_status(config_version: u64, blocks: Vec<BlockStatus>) -> Status {
         settings: Default::default(),
         net: NetStatus::default(),
         browser_policies: Default::default(),
+        extension: Default::default(),
         hardcore: HardcoreStatus::default(),
         capabilities: Capabilities::all("Linux"),
         config_version,
