@@ -2604,3 +2604,623 @@ fn choose_app_toggle_error_displays_inline_banner_and_announces_high() {
         }
     });
 }
+
+#[cfg(unix)]
+struct MockUnlockDaemon {
+    sock_path: std::path::PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl MockUnlockDaemon {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(deepwork_core::protocol::Request) -> deepwork_core::protocol::Response
+            + Send
+            + 'static,
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let sock_path = std::env::temp_dir().join(format!(
+            "dw-gui-unlock-test-{}-{seq}.sock",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock unlock socket");
+        listener.set_nonblocking(true).expect("set_nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            let req: deepwork_core::protocol::Request =
+                                serde_json::from_str(&line).unwrap();
+                            let resp = handler(req);
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            let _ = stream.write_all(&out);
+                            line.clear();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            sock_path,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MockUnlockDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+#[cfg(unix)]
+fn pump_until(mut cond: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
+    let main_ctx = gtk::glib::MainContext::default();
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        while main_ctx.pending() {
+            main_ctx.iteration(false);
+        }
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    while main_ctx.pending() {
+        main_ctx.iteration(false);
+    }
+    cond()
+}
+
+#[cfg(unix)]
+fn make_locked_block(id: &str, name: &str, lock: LockKind, active: bool) -> BlockStatus {
+    let mut b = make_block(id, name, active, true);
+    b.config.lock = lock;
+    b.session_locked = active;
+    b.settings_locked = true;
+    b
+}
+
+#[cfg(unix)]
+fn submit_password_unlock(dialog: &adw::Dialog, button_label: &str) {
+    let mut pw: Option<adw::PasswordEntryRow> = None;
+    walk_widgets(dialog.upcast_ref(), &mut |w| {
+        if pw.is_none()
+            && let Some(entry) = w.downcast_ref::<adw::PasswordEntryRow>()
+        {
+            pw = Some(entry.clone());
+        }
+    });
+    let pw = pw.expect("password entry in unlock dialog");
+    pw.set_text("secret");
+    let go =
+        find_button_with_label(dialog.upcast_ref(), button_label).expect("unlock submit button");
+    go.emit_clicked();
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_unlock_emits_non_blocking_toast_without_alert_dialog() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response, UnlockScope};
+
+    run_on_gtk_thread(|| {
+        let initial = make_locked_block("blk-pw", "Deep Focus", LockKind::Password, true);
+        let state = Arc::new(Mutex::new(initial.clone()));
+        let state_bg = state.clone();
+        let daemon = MockUnlockDaemon::start(move |req| match req {
+            Request::Status { .. } => {
+                Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+            }
+            Request::Unlock { scope, .. } => {
+                let mut b = state_bg.lock().unwrap();
+                match scope {
+                    UnlockScope::Session => b.session_locked = false,
+                    UnlockScope::Settings => b.settings_locked = false,
+                }
+                b.locked = b.session_locked || b.settings_locked;
+                Response::ok(())
+            }
+            _ => Response::err("unexpected request"),
+        });
+
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            daemon.sock_path.to_string_lossy().into_owned(),
+        )));
+        store.set_ui_visible(true);
+        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+        ctx.window.present();
+        assert!(pump_until(
+            || ctx.window.is_mapped(),
+            Duration::from_secs(2)
+        ));
+
+        let announced = crate::announce::capture_announcements(|| {
+            crate::dialogs::unlock(&ctx, &initial);
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("password unlock dialog should open");
+            assert!(dialog.downcast_ref::<adw::AlertDialog>().is_none());
+            submit_password_unlock(&dialog, "Unlock Session");
+            assert!(
+                pump_until(
+                    || ctx.window.visible_dialog().is_none(),
+                    Duration::from_secs(2)
+                ),
+                "unlock dialog should close without presenting a blocking AlertDialog"
+            );
+        });
+
+        assert!(ctx.window.visible_dialog().is_none());
+        let unlock_announcements: Vec<_> = announced
+            .iter()
+            .filter(|a| a.message == "Session unlocked for “Deep Focus” (5 minutes)")
+            .collect();
+        assert_eq!(
+            unlock_announcements.len(),
+            1,
+            "expected exactly one session unlock toast announcement, got: {announced:?}"
+        );
+        assert_eq!(
+            unlock_announcements[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn pause_schedule_unlock_opens_pause_dialog_for_password_and_cooldown() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response, UnlockScope};
+
+    run_on_gtk_thread(|| {
+        for (lock, button_label) in [
+            (LockKind::Password, "Unlock Settings"),
+            (LockKind::Cooldown, "Confirm Settings Unlock"),
+        ] {
+            let mut initial = make_locked_block("blk-pause", "Deep Focus", lock, false);
+            if lock == LockKind::Cooldown {
+                initial.config.cooldown_minutes = 5;
+                initial.cooldown_claim_until = deepwork_core::now() + 240.0;
+            }
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::Unlock { scope, .. } => {
+                    let mut b = state_bg.lock().unwrap();
+                    match scope {
+                        UnlockScope::Session => b.session_locked = false,
+                        UnlockScope::Settings => b.settings_locked = false,
+                    }
+                    b.locked = b.session_locked || b.settings_locked;
+                    b.cooldown_claim_until = 0.0;
+                    Response::ok(())
+                }
+                _ => Response::err("unexpected request"),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            let announced = crate::announce::capture_announcements(|| {
+                crate::dialogs::pause_schedule(&ctx, &initial);
+                let unlock_dialog = ctx
+                    .window
+                    .visible_dialog()
+                    .expect("unlock dialog should open before pause_schedule");
+                if lock == LockKind::Password {
+                    submit_password_unlock(&unlock_dialog, button_label);
+                } else {
+                    let btn = find_button_with_label(unlock_dialog.upcast_ref(), button_label)
+                        .expect("cooldown confirm button");
+                    btn.emit_clicked();
+                }
+                assert!(
+                    pump_until(
+                        || ctx
+                            .window
+                            .visible_dialog()
+                            .is_some_and(|d| d.title() == "Pause schedule"),
+                        Duration::from_secs(2)
+                    ),
+                    "pause_schedule should open Pause schedule dialog after {lock:?} unlock"
+                );
+            });
+
+            let visible = ctx
+                .window
+                .visible_dialog()
+                .expect("Pause schedule dialog should remain visible");
+            assert!(
+                visible.downcast_ref::<adw::AlertDialog>().is_none(),
+                "no blocking AlertDialog should stack over Pause schedule for {lock:?}"
+            );
+            assert_eq!(visible.title(), "Pause schedule");
+            assert!(
+                announced.iter().any(|a| {
+                    a.message == "Settings unlocked for “Deep Focus” (15 minutes)"
+                        && a.priority == gtk::AccessibleAnnouncementPriority::Medium
+                }),
+                "expected polite settings unlock toast announcement for {lock:?}, got: {announced:?}"
+            );
+
+            visible.force_close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn skip_next_schedule_unlock_avoids_alert_and_preserves_outcome_toast_order() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{ErrorCode, Request, Response, UnlockScope};
+
+    run_on_gtk_thread(|| {
+        // Case 1: skip_next_schedule succeeds immediately -> unlock toast precedes skip toast and
+        // no AlertDialog is shown.
+        {
+            let initial = make_locked_block("blk-skip", "Deep Focus", LockKind::Password, false);
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let skipped = Arc::new(AtomicBool::new(false));
+            let skipped_bg = skipped.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::Unlock { scope, .. } => {
+                    let mut b = state_bg.lock().unwrap();
+                    match scope {
+                        UnlockScope::Session => b.session_locked = false,
+                        UnlockScope::Settings => b.settings_locked = false,
+                    }
+                    b.locked = b.session_locked || b.settings_locked;
+                    Response::ok(())
+                }
+                Request::SkipNextSchedule { .. } => {
+                    skipped_bg.store(true, Ordering::SeqCst);
+                    Response::ok(())
+                }
+                _ => Response::err("unexpected request"),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            let announced = crate::announce::capture_announcements(|| {
+                crate::dialogs::skip_next_schedule(&ctx, &initial);
+                let dialog = ctx
+                    .window
+                    .visible_dialog()
+                    .expect("unlock dialog should open before skip_next_schedule");
+                submit_password_unlock(&dialog, "Unlock Settings");
+                assert!(
+                    pump_until(|| skipped.load(Ordering::SeqCst), Duration::from_secs(2)),
+                    "skip_next_schedule RPC should execute after unlock"
+                );
+                pump_until(
+                    || ctx.window.visible_dialog().is_none(),
+                    Duration::from_secs(1),
+                );
+                // Give the skip RPC callback a moment to emit its outcome toast on the main loop.
+                let _ = pump_until(|| false, Duration::from_millis(50));
+            });
+
+            assert!(ctx.window.visible_dialog().is_none());
+            let messages: Vec<&str> = announced.iter().map(|a| a.message.as_str()).collect();
+            let unlock_idx = messages
+                .iter()
+                .position(|m| *m == "Settings unlocked for “Deep Focus” (15 minutes)")
+                .expect("unlock toast announcement should be emitted");
+            let skip_idx = messages
+                .iter()
+                .position(|m| *m == "Skipped next scheduled window for “Deep Focus”")
+                .expect("skip outcome toast announcement should be emitted");
+            assert!(
+                unlock_idx < skip_idx,
+                "unlock toast must precede skip outcome toast so it does not clobber the result: {messages:?}"
+            );
+
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+
+        // Case 2: skip_next_schedule requires exit cooldown -> confirm_action_with_cooldown opens
+        // with no blocking AlertDialog stacked over it.
+        {
+            let initial = make_locked_block("blk-skip-cd", "Deep Focus", LockKind::Password, true);
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::Unlock { scope, .. } => {
+                    let mut b = state_bg.lock().unwrap();
+                    match scope {
+                        UnlockScope::Session => b.session_locked = false,
+                        UnlockScope::Settings => b.settings_locked = false,
+                    }
+                    b.locked = b.session_locked || b.settings_locked;
+                    Response::ok(())
+                }
+                Request::SkipNextSchedule { .. } => {
+                    Response::refusal(Some(ErrorCode::Cooldown), "Cooldown required")
+                }
+                _ => Response::ok(()),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::skip_next_schedule(&ctx, &initial);
+            let unlock_dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("unlock dialog should open");
+            submit_password_unlock(&unlock_dialog, "Unlock Settings");
+            assert!(
+                pump_until(
+                    || ctx
+                        .window
+                        .visible_dialog()
+                        .is_some_and(|d| d.title() == "Skip next window"),
+                    Duration::from_secs(2)
+                ),
+                "confirm_action_with_cooldown should open after unlock"
+            );
+            let visible = ctx.window.visible_dialog().unwrap();
+            assert!(visible.downcast_ref::<adw::AlertDialog>().is_none());
+            assert_eq!(visible.title(), "Skip next window");
+
+            visible.force_close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_banner_unlock_reopens_editor_with_preserved_draft_and_no_alert() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response, UnlockScope};
+
+    run_on_gtk_thread(|| {
+        let initial = make_locked_block("blk-ed", "Deep Focus", LockKind::Password, false);
+        let state = Arc::new(Mutex::new(initial.clone()));
+        let state_bg = state.clone();
+        let daemon = MockUnlockDaemon::start(move |req| match req {
+            Request::Status { .. } => {
+                Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+            }
+            Request::Unlock { scope, .. } => {
+                let mut b = state_bg.lock().unwrap();
+                match scope {
+                    UnlockScope::Session => b.session_locked = false,
+                    UnlockScope::Settings => b.settings_locked = false,
+                }
+                b.locked = b.session_locked || b.settings_locked;
+                Response::ok(())
+            }
+            _ => Response::err("unexpected request"),
+        });
+
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            daemon.sock_path.to_string_lossy().into_owned(),
+        )));
+        store.set_ui_visible(true);
+        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+        ctx.window.present();
+        assert!(pump_until(
+            || ctx.window.is_mapped(),
+            Duration::from_secs(2)
+        ));
+
+        crate::editor::open(&ctx, Some(&initial));
+        let editor_page = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("editor page should be visible");
+        let name_entry = find_name_entry(editor_page.upcast_ref());
+        name_entry.set_text("Deep Focus Draft");
+
+        let mut locked_banner: Option<adw::Banner> = None;
+        walk_widgets(editor_page.upcast_ref(), &mut |w| {
+            if locked_banner.is_none()
+                && let Some(b) = w.downcast_ref::<adw::Banner>()
+                && b.button_label().as_deref() == Some("Unlock…")
+            {
+                locked_banner = Some(b.clone());
+            }
+        });
+        let locked_banner = locked_banner.expect("locked banner with Unlock… button");
+        assert!(locked_banner.is_revealed());
+
+        let announced = crate::announce::capture_announcements(|| {
+            locked_banner.emit_by_name::<()>("button-clicked", &[]);
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("password unlock dialog should open from banner");
+            submit_password_unlock(&dialog, "Unlock Settings");
+            assert!(
+                pump_until(
+                    || ctx.window.visible_dialog().is_none(),
+                    Duration::from_secs(2)
+                ),
+                "unlock dialog should close without presenting an AlertDialog over reopened editor"
+            );
+        });
+
+        assert!(ctx.window.visible_dialog().is_none());
+        let reopened_page = ctx
+            .blocks_nav
+            .visible_page()
+            .expect("reopened editor page should be visible");
+        let reopened_name = find_name_entry(reopened_page.upcast_ref());
+        assert_eq!(reopened_name.text().as_str(), "Deep Focus Draft");
+
+        let mut reopened_banner_revealed = false;
+        walk_widgets(reopened_page.upcast_ref(), &mut |w| {
+            if let Some(b) = w.downcast_ref::<adw::Banner>()
+                && b.is_revealed()
+            {
+                reopened_banner_revealed = true;
+            }
+        });
+        assert!(
+            !reopened_banner_revealed,
+            "reopened editor should be unlocked"
+        );
+        assert!(
+            announced.iter().any(|a| {
+                a.message == "Settings unlocked for “Deep Focus” (15 minutes)"
+                    && a.priority == gtk::AccessibleAnnouncementPriority::Medium
+            }),
+            "expected polite settings unlock toast announcement, got: {announced:?}"
+        );
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+    });
+}
+
+#[test]
+fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
+    use deepwork_core::protocol::UnlockScope;
+
+    run_on_gtk_thread(|| {
+        let now = deepwork_core::now();
+        let cases = [
+            (LockKind::Strict, false, "Strict lock"),
+            (LockKind::Hardcore, false, "Hardcore lock"),
+            (LockKind::Restart, false, "Unlocks after a restart"),
+            (LockKind::None, true, "Settings are protected"),
+        ];
+        for (lock, protected, expected_heading) in cases {
+            let mut b = make_block("blk-nonunlock", "Deep Focus", !protected, true);
+            b.config.lock = lock;
+            b.protected = protected;
+            if protected {
+                b.config.protect_until = now + 3600.0;
+            }
+            let (_app, _store, ctx) = build_test_ctx(vec![b.clone()]);
+            let scope = if protected {
+                UnlockScope::Settings
+            } else {
+                UnlockScope::Session
+            };
+            crate::dialogs::unlock_then(&ctx, &b, scope, Rc::new(|| {}));
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("non-unlockable lock should present explain AlertDialog");
+            let alert = dialog
+                .downcast::<adw::AlertDialog>()
+                .expect("non-unlockable lock dialog should remain an AlertDialog");
+            assert_eq!(alert.heading().as_deref(), Some(expected_heading));
+            alert.force_close();
+        }
+    });
+}

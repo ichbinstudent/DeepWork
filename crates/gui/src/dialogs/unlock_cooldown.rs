@@ -9,7 +9,7 @@ use deepwork_core::{format_clock, format_time};
 use super::exit_cooldown::format_grace_remaining;
 use super::timed::{MIN_EXPIRY_WARNING_SECONDS, set_timed_control_visible, timed_status_region};
 use super::timers::attach_periodic_timer;
-use super::unlock::after_unlock;
+use super::unlock::complete_unlock;
 use super::{big_button, dialog_shell, vbox};
 use crate::util::{
     AsyncFocusGuard, FormError, log_and_format_client_error, present_dialog_with_focus,
@@ -387,9 +387,7 @@ pub(super) fn unlock_cooldown(
                         match res {
                             Ok(_) => {
                                 error.clear();
-                                dialog.close();
-                                then();
-                                after_unlock(&ctx2, scope, &name);
+                                complete_unlock(&ctx2, &dialog, scope, &name, then.as_ref());
                             }
                             Err(e) => {
                                 let err_msg = log_and_format_client_error(&e);

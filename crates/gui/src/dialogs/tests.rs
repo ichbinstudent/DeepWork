@@ -1,6 +1,6 @@
 use adw::prelude::*;
 use deepwork_core::model::{BlockConfig, LockKind, MAX_WEBSITES, PomodoroOverride};
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, UnlockScope};
 
 use super::apps::format_apps_loaded_announcement;
 use super::confirm::DialogPhase;
@@ -14,6 +14,7 @@ use super::start::{
     pomodoro_rounds_minutes, start_pomodoro_override,
 };
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
+use super::unlock::format_after_unlock_toast;
 use crate::window::CustomListRefreshGuard;
 
 #[test]
@@ -309,6 +310,21 @@ fn format_apps_loaded_announcement_handles_zero_one_and_many() {
         format_apps_loaded_announcement(12, "installed"),
         "Loaded 12 installed apps"
     );
+}
+
+#[test]
+fn format_after_unlock_toast_includes_scope_block_name_and_grace() {
+    let session = format_after_unlock_toast(UnlockScope::Session, "Deep Focus");
+    assert_eq!(session, "Session unlocked for “Deep Focus” (5 minutes)");
+    assert!(session.contains(UnlockScope::Session.label()));
+    assert!(session.contains(UnlockScope::Session.grace_label()));
+    assert!(session.contains("Deep Focus"));
+
+    let settings = format_after_unlock_toast(UnlockScope::Settings, "Deep Focus");
+    assert_eq!(settings, "Settings unlocked for “Deep Focus” (15 minutes)");
+    assert!(settings.contains(UnlockScope::Settings.label()));
+    assert!(settings.contains(UnlockScope::Settings.grace_label()));
+    assert!(settings.contains("Deep Focus"));
 }
 
 #[test]
