@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{MON, block, ts};
+use super::{MON, block, ts, validate_config, validate_config_at, weakening_reasons};
 
 #[test]
 fn skip_suppresses_schedule() {
@@ -661,6 +661,90 @@ fn pomodoro_override_applies_only_while_manual_session_is_active() {
         b.pomodoro_detail_for_window(start + 61.0 * 60.0, Some((start, start + 120.0 * 60.0)))
             .is_none()
     );
+}
+
+#[test]
+fn weakening_pomodoro_override_is_ignored_during_non_manual_windows() {
+    let start = 1_800_000_000.0;
+    let mow = minute_of_week(start) as u32;
+    let extreme_ov = PomodoroOverride {
+        break_every: 1,
+        break_length: 1440,
+        long_break_length: 0,
+        long_break_every: 0,
+    };
+
+    // 1. Overlapping weekly schedule suppresses a weakening override.
+    let mut weekly = Block::new(BlockConfig {
+        schedule: vec![[mow + 10, mow + 120]],
+        schedule_enabled: true,
+        ..Default::default()
+    });
+    weekly.rt.session_start = start;
+    weekly.rt.session_until = start + 180.0 * 60.0;
+    weekly.rt.cycle_start = start;
+    weekly.rt.pomodoro_override = Some(extreme_ov);
+    // Before schedule starts (manual-only): weakening override is active.
+    assert!(weekly.on_break(start + 2.0 * 60.0));
+    assert!(!(weekly.in_window(start + 2.0 * 60.0) && !weekly.on_break(start + 2.0 * 60.0)));
+    // Once weekly schedule starts: falls back to saved BlockConfig (no breaks).
+    assert_eq!(
+        weekly.effective_pomodoro(start + 15.0 * 60.0),
+        PomodoroOverride::disabled()
+    );
+    assert!(!weekly.on_break(start + 15.0 * 60.0));
+    assert!(weekly.in_window(start + 15.0 * 60.0) && !weekly.on_break(start + 15.0 * 60.0));
+
+    // 2. Overlapping one-off session suppresses a weakening override.
+    let mut one_off = Block::new(BlockConfig {
+        one_off_sessions: vec![[start + 10.0 * 60.0, start + 90.0 * 60.0]],
+        ..Default::default()
+    });
+    one_off.rt.session_start = start;
+    one_off.rt.session_until = start + 180.0 * 60.0;
+    one_off.rt.cycle_start = start;
+    one_off.rt.pomodoro_override = Some(extreme_ov);
+    assert!(one_off.on_break(start + 2.0 * 60.0));
+    assert!(!one_off.on_break(start + 15.0 * 60.0));
+    assert!(one_off.in_window(start + 15.0 * 60.0) && !one_off.on_break(start + 15.0 * 60.0));
+
+    // 3. Overlapping daily-usage-exhausted window suppresses a weakening override.
+    let mut usage = Block::new(BlockConfig {
+        usage_limit_enabled: true,
+        usage_limit_minutes: 10,
+        ..Default::default()
+    });
+    usage.rt.session_start = start;
+    usage.rt.session_until = start + 180.0 * 60.0;
+    usage.rt.cycle_start = start;
+    usage.rt.pomodoro_override = Some(extreme_ov);
+    usage.rt.usage_used.insert(today_key(start), 10.0 * 60.0);
+    assert_eq!(
+        usage.effective_pomodoro(start + 2.0 * 60.0),
+        PomodoroOverride::disabled()
+    );
+    assert!(!usage.on_break(start + 2.0 * 60.0));
+    assert!(usage.in_window(start + 2.0 * 60.0) && !usage.on_break(start + 2.0 * 60.0));
+
+    // 4. Stricter override (disabling breaks on a Pomodoro-configured block)
+    // remains allowed during an overlapping non-manual window.
+    let mut stricter = Block::new(BlockConfig {
+        break_every: 25,
+        break_length: 5,
+        schedule: vec![[mow, mow + 120]],
+        schedule_enabled: true,
+        ..Default::default()
+    });
+    stricter.rt.session_start = start;
+    stricter.rt.session_until = start + 60.0 * 60.0;
+    stricter.rt.cycle_start = start;
+    stricter.rt.pomodoro_override = Some(PomodoroOverride::disabled());
+    assert_eq!(
+        stricter.effective_pomodoro(start + 26.0 * 60.0),
+        PomodoroOverride::disabled()
+    );
+    assert!(!stricter.on_break(start + 26.0 * 60.0));
+    assert!(stricter.in_window(start + 26.0 * 60.0) && !stricter.on_break(start + 26.0 * 60.0));
 }
 
 #[test]

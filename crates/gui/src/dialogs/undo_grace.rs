@@ -118,6 +118,8 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     content.append(&desc);
 
     let countdown = gtk::Label::builder()
+        .wrap(true)
+        .justify(gtk::Justification::Center)
         .css_classes(["duration-big", "numeric"])
         .build();
     let detail = gtk::Label::builder()
@@ -132,9 +134,10 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let error = FormError::unbound();
     content.append(error.widget());
 
-    let buttons = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
+    let buttons = adw::WrapBox::builder()
+        .child_spacing(12)
+        .line_spacing(8)
+        .align(0.5)
         .halign(gtk::Align::Center)
         .margin_top(6)
         .build();

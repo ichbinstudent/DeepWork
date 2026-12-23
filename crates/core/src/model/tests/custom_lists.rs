@@ -70,7 +70,7 @@ fn custom_lists_resolve_in_block_validation_and_effective_websites() {
     };
 
     // Without custom lists, validation rejects the unknown list id.
-    assert!(validate_config_at(cfg.clone(), 0.0).is_err());
+    assert!(validate_config_with_lists_at(cfg.clone(), &[], 0.0).is_err());
 
     // With custom lists, validation succeeds and resolves effective websites.
     let valid = validate_config_with_lists_at(cfg, &custom, 0.0).unwrap();

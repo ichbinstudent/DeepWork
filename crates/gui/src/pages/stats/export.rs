@@ -8,7 +8,7 @@ use deepwork_core::model::{format_local_timestamp, today_key};
 use deepwork_core::protocol::{SessionRecord, SessionTrigger, Stats};
 use gtk::{gio, glib};
 
-use crate::util::write_file_bytes_async;
+use crate::util::{present_alert_dialog_with_focus, write_file_bytes_async};
 use crate::window::Ctx;
 
 /// Context describing the user's current active filter on the Statistics page.
@@ -240,7 +240,11 @@ fn build_file_dialog(
 
 /// Present the Export Statistics dialog letting the user choose data type,
 /// format (CSV or JSON), and scope (current filter or all history).
-pub(super) fn show_export_dialog(ctx: &Rc<Ctx>, filter: ExportFilterContext) {
+pub(super) fn show_export_dialog(
+    ctx: &Rc<Ctx>,
+    filter: ExportFilterContext,
+    fallback_focus: &gtk::Widget,
+) {
     let dialog = adw::AlertDialog::builder()
         .heading("Export Statistics")
         .body("Choose what to export and the file format.")
@@ -280,7 +284,7 @@ pub(super) fn show_export_dialog(ctx: &Rc<Ctx>, filter: ExportFilterContext) {
     dialog.set_extra_child(Some(&group));
 
     let ctx_c = ctx.clone();
-    dialog.connect_response(None, move |_, response| {
+    present_alert_dialog_with_focus(&dialog, &ctx.window, &[fallback_focus], move |response| {
         if response != "export" {
             return;
         }
@@ -304,8 +308,6 @@ pub(super) fn show_export_dialog(ctx: &Rc<Ctx>, filter: ExportFilterContext) {
         };
         open_save_dialog(&ctx_c, req);
     });
-
-    dialog.present(Some(&ctx.window));
 }
 
 fn open_save_dialog(ctx: &Rc<Ctx>, req: ExportRequest) {

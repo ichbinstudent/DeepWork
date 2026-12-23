@@ -43,7 +43,7 @@ pub(super) fn backup_group(ctx: &Rc<Ctx>) -> adw::PreferencesGroup {
     }
     let (import_row, import_btn) = action_button_row(
         "Import configuration",
-        "Merge or replace blocks and settings from a JSON backup",
+        "Import a DeepWork JSON backup, Cold Turkey .ctb export, or LeechBlock .txt file",
         "Import…",
         &[],
         "Import configuration",

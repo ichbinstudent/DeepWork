@@ -1,10 +1,10 @@
 use super::*;
-use crate::model::normalize_domain;
+use crate::model::normalize_domain_cow;
 
 #[test]
 fn entries_are_valid() {
     for h in DOH_HOSTS {
-        assert_eq!(normalize_domain(h).as_deref(), Ok(*h), "{h}");
+        assert_eq!(normalize_domain_cow(h).as_deref(), Ok(*h), "{h}");
     }
     for a in DOH_IPV4 {
         let ip = a.split('/').next().unwrap();

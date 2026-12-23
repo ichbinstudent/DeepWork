@@ -390,9 +390,10 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
         false
     ));
 
-    // ClaimReady: Medium priority, shows Unlock + Extend 5 min + Cancel.
+    // ClaimReady: Medium priority, shows Unlock + Extend 5 min + Cancel when extendable.
     let unlock_at = block.cooldown_unlock_at;
     block.cooldown_claim_until = unlock_at + COOLDOWN_CLAIM_WINDOW;
+    block.cooldown_can_extend = true;
     let v_ready1 = describe_unlock_cooldown(&block, UnlockScope::Session, unlock_at + 1.0, true);
     assert_eq!(v_ready1.phase, UnlockCooldownPhase::ClaimReady);
     assert_eq!(
@@ -402,7 +403,12 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
     assert!(v_ready1.primary_label.is_some());
     assert!(v_ready1.show_extend);
     assert!(v_ready1.show_cancel);
-    assert!(v_ready1.announcement.is_some());
+    assert!(
+        v_ready1
+            .announcement
+            .as_deref()
+            .is_some_and(|a| a.contains("extend by 5 minutes"))
+    );
     assert!(announcer.check_change(
         UNLOCK_COOLDOWN_ANNOUNCE_KEY,
         v_ready1.phase.state_key(),
@@ -431,7 +437,12 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
     assert_eq!(v_warn1.phase, UnlockCooldownPhase::ClaimWarning);
     assert_eq!(v_warn1.priority, gtk::AccessibleAnnouncementPriority::High);
     assert!(v_warn1.show_extend);
-    assert!(v_warn1.announcement.is_some());
+    assert!(
+        v_warn1
+            .announcement
+            .as_deref()
+            .is_some_and(|a| a.contains("Extend 5 min"))
+    );
     assert!(announcer.check_change(
         UNLOCK_COOLDOWN_ANNOUNCE_KEY,
         v_warn1.phase.state_key(),
@@ -450,10 +461,44 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
         false
     ));
 
+    // Once the extension budget is exhausted (cooldown_can_extend = false),
+    // hide Extend 5 min and omit extend prompts from announcements in both phases.
+    block.cooldown_can_extend = false;
+    let v_ready_capped =
+        describe_unlock_cooldown(&block, UnlockScope::Session, unlock_at + 1.0, true);
+    assert_eq!(v_ready_capped.phase, UnlockCooldownPhase::ClaimReady);
+    assert!(v_ready_capped.primary_label.is_some());
+    assert!(!v_ready_capped.show_extend);
+    assert!(v_ready_capped.show_cancel);
+    assert!(
+        v_ready_capped
+            .announcement
+            .as_deref()
+            .is_some_and(|a| !a.contains("extend") && !a.contains("Extend"))
+    );
+
+    let v_warn_capped = describe_unlock_cooldown(
+        &block,
+        UnlockScope::Session,
+        block.cooldown_claim_until - UNLOCK_COOLDOWN_WARNING_SECONDS,
+        true,
+    );
+    assert_eq!(v_warn_capped.phase, UnlockCooldownPhase::ClaimWarning);
+    assert!(v_warn_capped.primary_label.is_some());
+    assert!(!v_warn_capped.show_extend);
+    assert!(v_warn_capped.show_cancel);
+    assert!(
+        v_warn_capped
+            .announcement
+            .as_deref()
+            .is_some_and(|a| !a.contains("extend") && !a.contains("Extend"))
+    );
+
     // Expired: High priority, hides Extend and Cancel, restores Start Cooldown.
     let after_exp = block.cooldown_claim_until + 1.0;
     block.cooldown_unlock_at = 0.0;
     block.cooldown_claim_until = 0.0;
+    block.cooldown_can_extend = false;
     let v_exp = describe_unlock_cooldown(&block, UnlockScope::Session, after_exp, true);
     assert_eq!(v_exp.phase, UnlockCooldownPhase::Expired);
     assert_eq!(v_exp.priority, gtk::AccessibleAnnouncementPriority::High);

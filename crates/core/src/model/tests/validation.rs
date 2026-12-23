@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::super::*;
+use super::{
+    normalize_app, normalize_domain, validate_config, validate_config_at, weakening_reasons,
+};
 
 /// Whatever is accepted as a website or app can't break out of the
 /// hosts file, a policy file or the registry.

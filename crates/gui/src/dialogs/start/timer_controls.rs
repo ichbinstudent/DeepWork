@@ -66,8 +66,16 @@ impl TimerControls {
         );
         mode_toggles.set_active(Some(MODE_DURATION));
 
-        let big = gtk::Label::builder().css_classes(["duration-big"]).build();
-        let ends = gtk::Label::builder().css_classes(["muted-text"]).build();
+        let big = gtk::Label::builder()
+            .css_classes(["duration-big"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
+        let ends = gtk::Label::builder()
+            .css_classes(["muted-text"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
         let big_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .build();
