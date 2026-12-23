@@ -3225,6 +3225,7 @@ fn non_unlockable_locks_keep_blocking_explain_alert_dialog() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "benchmark"]
 fn bench_app_chooser_and_rule_sync() {
@@ -3531,6 +3532,7 @@ fn choose_app_paginates_500_entries_defers_icons_and_preserves_sync() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn editor_choose_app_updates_app_rows_incrementally() {
     run_on_gtk_thread(|| {
