@@ -57,6 +57,15 @@ struct EnforcingWebsiteRules {
     active_path_exceptions: Vec<String>,
 }
 
+struct CollectedEnforcingTargets<'a> {
+    all_denied: BTreeSet<String>,
+    user_defined_rules: HashSet<String>,
+    raw_allow_sets: Vec<BTreeSet<String>>,
+    hardcore_domains: HashSet<&'static str>,
+    candidate_path_exceptions: BTreeSet<String>,
+    active_block_configs: Vec<&'a BlockConfig>,
+}
+
 impl Daemon {
     pub(super) fn build_plan(
         &mut self,
@@ -304,6 +313,38 @@ impl Daemon {
         now: f64,
         windows: &[Option<(f64, f64)>],
     ) -> EnforcingWebsiteRules {
+        let CollectedEnforcingTargets {
+            all_denied,
+            mut user_defined_rules,
+            raw_allow_sets,
+            hardcore_domains,
+            candidate_path_exceptions,
+            active_block_configs,
+        } = self.collect_enforcing_block_targets(plan, now, windows);
+
+        let active_path_exceptions = resolve_active_path_exceptions(
+            candidate_path_exceptions,
+            &hardcore_domains,
+            &active_block_configs,
+            &self.p.custom_lists,
+        );
+
+        demote_excepted_domains_to_browser(plan, &active_path_exceptions, &mut user_defined_rules);
+
+        EnforcingWebsiteRules {
+            all_denied,
+            user_defined_rules,
+            raw_allow_sets,
+            active_path_exceptions,
+        }
+    }
+
+    fn collect_enforcing_block_targets<'a>(
+        &'a self,
+        plan: &mut Plan,
+        now: f64,
+        windows: &[Option<(f64, f64)>],
+    ) -> CollectedEnforcingTargets<'a> {
         let mut all_denied: BTreeSet<String> = BTreeSet::new();
         let mut user_defined_rules: HashSet<String> = HashSet::new();
         let mut raw_allow_sets: Vec<BTreeSet<String>> = Vec::new();
@@ -393,69 +434,13 @@ impl Daemon {
                 },
             );
         }
-        // Resolve active path/wildcard exceptions:
-        // 1. Hardcore blocks' HARDCORE_LIST domains are immune to path exceptions.
-        // 2. An exception only takes effect if some active block denies it and no
-        //    active block denies it unconditionally (without an exception covering it).
-        let mut active_path_exceptions: Vec<String> = Vec::new();
-        for ex in candidate_path_exceptions {
-            let ex_host = website_rule_host(&ex);
-            if !hardcore_domains.is_empty() && domain_matches_set(ex_host, &hardcore_domains) {
-                continue;
-            }
-            let mut denied_by_any = false;
-            let mut unconditionally_denied = false;
-            for cfg in &active_block_configs {
-                if cfg.website_mode != WebsiteMode::Block {
-                    continue;
-                }
-                let block_denies_ex = block_effective_denies_rule(cfg, &self.p.custom_lists, &ex);
-                if !block_denies_ex {
-                    continue;
-                }
-                denied_by_any = true;
-                let block_excepts_ex = cfg
-                    .website_exceptions
-                    .iter()
-                    .any(|b_ex| website_rule_covered_by(&ex, b_ex));
-                if !block_excepts_ex {
-                    unconditionally_denied = true;
-                    break;
-                }
-            }
-            if denied_by_any && !unconditionally_denied {
-                active_path_exceptions.push(ex);
-            }
-        }
-
-        // Bare domains with an active path exception must NOT be blocked in
-        // `/etc/hosts` or the Linux SNI proxy; they are enforced at the browser
-        // policy layer alongside their path exceptions.
-        if !active_path_exceptions.is_empty() {
-            let excepted_hosts: Vec<&str> = active_path_exceptions
-                .iter()
-                .map(|ex| website_rule_host(ex))
-                .collect();
-            let domains_with_path_ex: Vec<String> = plan
-                .domains
-                .iter()
-                .filter(|d| excepted_hosts.iter().any(|eh| domain_matches(eh, d)))
-                .cloned()
-                .collect();
-            for d in domains_with_path_ex {
-                plan.domains.remove(&d);
-                plan.domain_meta.remove(&d);
-                // Promote domains with active path exceptions into the user-defined
-                // browser tier so they aren't evicted behind bulk filter lists.
-                user_defined_rules.insert(d);
-            }
-        }
-
-        EnforcingWebsiteRules {
+        CollectedEnforcingTargets {
             all_denied,
             user_defined_rules,
             raw_allow_sets,
-            active_path_exceptions,
+            hardcore_domains,
+            candidate_path_exceptions,
+            active_block_configs,
         }
     }
 
@@ -618,6 +603,79 @@ impl Daemon {
             );
             b.settings_locked_for_window(now, boot_id, in_window, in_undo_grace)
         });
+    }
+}
+
+/// Resolve active path/wildcard exceptions across enforcing blocks:
+/// 1. Hardcore blocks' `HARDCORE_LIST` domains are immune to path exceptions.
+/// 2. An exception only takes effect if some active block denies it and no
+///    active block denies it unconditionally (without an exception covering it).
+pub(super) fn resolve_active_path_exceptions(
+    candidate_path_exceptions: BTreeSet<String>,
+    hardcore_domains: &HashSet<&'static str>,
+    active_block_configs: &[&BlockConfig],
+    custom_lists: &[deepwork_core::model::CustomList],
+) -> Vec<String> {
+    let mut active_path_exceptions: Vec<String> = Vec::new();
+    for ex in candidate_path_exceptions {
+        let ex_host = website_rule_host(&ex);
+        if !hardcore_domains.is_empty() && domain_matches_set(ex_host, hardcore_domains) {
+            continue;
+        }
+        let mut denied_by_any = false;
+        let mut unconditionally_denied = false;
+        for cfg in active_block_configs {
+            if cfg.website_mode != WebsiteMode::Block {
+                continue;
+            }
+            if !block_effective_denies_rule(cfg, custom_lists, &ex) {
+                continue;
+            }
+            denied_by_any = true;
+            let block_excepts_ex = cfg
+                .website_exceptions
+                .iter()
+                .any(|b_ex| website_rule_covered_by(&ex, b_ex));
+            if !block_excepts_ex {
+                unconditionally_denied = true;
+                break;
+            }
+        }
+        if denied_by_any && !unconditionally_denied {
+            active_path_exceptions.push(ex);
+        }
+    }
+    active_path_exceptions
+}
+
+/// Demote bare domains with active path exceptions from network-layer blocking
+/// (`/etc/hosts` and the Linux SNI proxy) to browser-policy enforcement,
+/// removing their network metadata and promoting them into `user_defined_rules`
+/// so they are not evicted behind bulk filter lists.
+pub(super) fn demote_excepted_domains_to_browser(
+    plan: &mut Plan,
+    active_path_exceptions: &[String],
+    user_defined_rules: &mut HashSet<String>,
+) {
+    if active_path_exceptions.is_empty() {
+        return;
+    }
+    let excepted_hosts: Vec<&str> = active_path_exceptions
+        .iter()
+        .map(|ex| website_rule_host(ex))
+        .collect();
+    let domains_with_path_ex: Vec<String> = plan
+        .domains
+        .iter()
+        .filter(|d| excepted_hosts.iter().any(|eh| domain_matches(eh, d)))
+        .cloned()
+        .collect();
+    for d in domains_with_path_ex {
+        plan.domains.remove(&d);
+        plan.domain_meta.remove(&d);
+        // Promote domains with active path exceptions into the user-defined
+        // browser tier so they aren't evicted behind bulk filter lists.
+        user_defined_rules.insert(d);
     }
 }
 

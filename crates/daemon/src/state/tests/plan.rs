@@ -2168,3 +2168,146 @@ fn plan_resolves_per_block_message_redirect_global_defaults_and_rotating_quotes(
         Some("Finish the PR")
     );
 }
+
+#[test]
+fn resolve_active_path_exceptions_rejects_unconditional_cross_block_denial() {
+    let with_exception = BlockConfig {
+        name: "Study".into(),
+        websites: vec!["youtube.com".into(), "reddit.com".into()],
+        website_exceptions: vec!["youtube.com/@mitocw".into(), "reddit.com/r/rust".into()],
+        ..Default::default()
+    };
+    let unconditional = BlockConfig {
+        name: "Strict".into(),
+        websites: vec!["youtube.com".into()],
+        ..Default::default()
+    };
+
+    let candidates = BTreeSet::from([
+        "youtube.com/@mitocw".to_string(),
+        "reddit.com/r/rust".to_string(),
+        "unblocked.example/path".to_string(),
+    ]);
+    let active = crate::state::plan::resolve_active_path_exceptions(
+        candidates,
+        &HashSet::new(),
+        &[&with_exception, &unconditional],
+        &[],
+    );
+
+    // youtube.com/@mitocw is rejected because Strict denies youtube.com unconditionally;
+    // unblocked.example/path is rejected because no active block denies it;
+    // reddit.com/r/rust remains active.
+    assert_eq!(active, vec!["reddit.com/r/rust"]);
+}
+
+#[test]
+fn plan_keeps_domain_and_meta_when_other_active_block_denies_unconditionally() {
+    let mut d = Daemon::new(
+        Persisted::default(),
+        "boot".into(),
+        Capabilities::all("Linux"),
+    );
+
+    let r1 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Study".into(),
+                websites: vec!["youtube.com".into()],
+                website_exceptions: vec!["youtube.com/@mitocw".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r1.ok, "create failed: {:?}", r1.error);
+    let id1: String = serde_json::from_value(r1.data).unwrap();
+
+    let r2 = d.handle(
+        Request::CreateBlock {
+            config: BlockConfig {
+                name: "Hard Focus".into(),
+                websites: vec!["youtube.com".into()],
+                ..Default::default()
+            },
+            password: None,
+        },
+        T,
+    );
+    assert!(r2.ok, "create failed: {:?}", r2.error);
+    let id2: String = serde_json::from_value(r2.data).unwrap();
+
+    // Start only Study first: youtube.com is demoted from network domains and domain_meta.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id1,
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+    let plan_single = d.tick(T + 1.0, 1.0, 1.0);
+    assert!(!plan_single.domains.contains("youtube.com"));
+    assert!(!plan_single.domain_meta.contains_key("youtube.com"));
+    assert_eq!(plan_single.browser_exceptions, vec!["youtube.com/@mitocw"]);
+
+    // Now start Hard Focus, which denies youtube.com unconditionally:
+    // the exception is dropped and youtube.com returns to network domains + domain_meta.
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id: id2,
+                minutes: 60,
+                pomodoro: None,
+            },
+            T + 2.0,
+        )
+        .ok
+    );
+    let plan_both = d.tick(T + 3.0, 1.0, 1.0);
+    assert!(plan_both.domains.contains("youtube.com"));
+    assert!(plan_both.domain_meta.contains_key("youtube.com"));
+    assert!(plan_both.browser_exceptions.is_empty());
+}
+
+#[test]
+fn demote_excepted_domains_to_browser_removes_domain_meta_and_promotes_rule() {
+    let mut plan = Plan::default();
+    plan.domains.insert("youtube.com".into());
+    plan.domains.insert("news.ycombinator.com".into());
+    plan.domain_meta.insert(
+        "youtube.com".into(),
+        BlockMeta {
+            block_id: "b1".into(),
+            block_name: "Focus".into(),
+            ..BlockMeta::default()
+        },
+    );
+    plan.domain_meta.insert(
+        "news.ycombinator.com".into(),
+        BlockMeta {
+            block_id: "b1".into(),
+            block_name: "Focus".into(),
+            ..BlockMeta::default()
+        },
+    );
+    let mut user_defined_rules = HashSet::new();
+
+    crate::state::plan::demote_excepted_domains_to_browser(
+        &mut plan,
+        &["youtube.com/@mitocw".to_string()],
+        &mut user_defined_rules,
+    );
+
+    assert!(!plan.domains.contains("youtube.com"));
+    assert!(!plan.domain_meta.contains_key("youtube.com"));
+    assert!(user_defined_rules.contains("youtube.com"));
+
+    assert!(plan.domains.contains("news.ycombinator.com"));
+    assert!(plan.domain_meta.contains_key("news.ycombinator.com"));
+    assert!(!user_defined_rules.contains("news.ycombinator.com"));
+}
