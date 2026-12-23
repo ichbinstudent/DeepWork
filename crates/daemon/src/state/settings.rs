@@ -172,7 +172,9 @@ impl Daemon {
         self.p.frozen_until = self.p.frozen_until.max(now + minutes as f64 * 60.0);
         for b in &mut self.p.blocks {
             b.rt.exit_cooldowns.clear();
+            b.clear_cooldown_unlock();
         }
+        self.announced_cooldowns.clear();
         self.runtime_dirty = true;
         self.plan_dirty = true;
         self.push_event(

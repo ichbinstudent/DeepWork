@@ -6,14 +6,16 @@ use deepwork_core::protocol::{BlockStatus, UnlockScope};
 use super::apps::format_apps_loaded_announcement;
 use super::confirm::DialogPhase;
 use super::lists::{
-    CustomListFormField, FetchedPreview, TruncatedDomains, build_website_editor,
-    count_referencing_blocks, delete_custom_list_confirmation, format_fetch_preview_summary,
-    format_refresh_toast, format_save_custom_list_toast, prepare_fetched_preview,
-    toggle_selected_list, truncate_fetched_domains, validate_custom_list_form,
+    CustomListFeedback, CustomListFormField, FetchedPreview, TruncatedDomains,
+    build_choose_lists_headings, build_empty_custom_lists_row, build_website_editor,
+    count_referencing_blocks, custom_list_refresh_button, delete_custom_list_confirmation,
+    format_fetch_preview_summary, format_refresh_toast, format_save_custom_list_toast,
+    prepare_fetched_preview, toggle_selected_list, truncate_fetched_domains,
+    validate_custom_list_form,
 };
 use super::start::{
     DEFAULT_SESSION_POMODORO, build_strict_start_confirmation, format_pomodoro_rhythm,
-    pomodoro_rounds_minutes, start_pomodoro_override,
+    pomodoro_rounds_minutes, pomodoro_switch_lock_reason, start_pomodoro_override,
 };
 use super::undo_grace::{UndoGracePhase, describe_undo_grace};
 use super::unlock::{
@@ -245,6 +247,52 @@ fn start_dialog_pomodoro_rounds_and_override_logic() {
     assert_eq!(
         start_pomodoro_override(&with_pomo, false, pomo),
         Some(PomodoroOverride::disabled())
+    );
+}
+
+#[test]
+fn start_dialog_pomodoro_switch_lock_reason_guards_locked_blocks() {
+    let unlocked = BlockStatus::default();
+    assert_eq!(pomodoro_switch_lock_reason(&unlocked, false, false), None);
+    assert_eq!(pomodoro_switch_lock_reason(&unlocked, true, false), None);
+
+    // Idle settings-locked block without saved Pomodoro breaks disables enabling breaks.
+    let settings_locked = BlockStatus {
+        settings_locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&settings_locked, false, false)
+        .expect("settings-locked idle block should disable enabling Pomodoro");
+    assert!(reason.contains("settings are protected"));
+    // When breaks are already on, disabling them remains allowed.
+    assert_eq!(
+        pomodoro_switch_lock_reason(&settings_locked, false, true),
+        None
+    );
+
+    // Idle commitment-locked block disables enabling breaks.
+    let commitment_locked = BlockStatus {
+        commitment_locked: true,
+        settings_locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&commitment_locked, false, false)
+        .expect("commitment-locked idle block should disable enabling Pomodoro");
+    assert!(reason.contains("committed schedule"));
+
+    // Extending an active locked block disables enabling breaks.
+    let active_locked = BlockStatus {
+        active: true,
+        locked: true,
+        ..Default::default()
+    };
+    let reason = pomodoro_switch_lock_reason(&active_locked, true, false)
+        .expect("active locked block should disable enabling Pomodoro");
+    assert!(reason.contains("while running"));
+    // Extending an active locked block with breaks already on still allows turning them off.
+    assert_eq!(
+        pomodoro_switch_lock_reason(&active_locked, true, true),
+        None
     );
 }
 
@@ -838,4 +886,337 @@ fn toggle_selected_list_preserves_canonical_order_across_builtins_and_customs() 
     let with_stale = vec!["deleted-custom".to_string(), builtin_second.to_string()];
     let cleaned = toggle_selected_list(&with_stale, "custom-a", true, &custom_lists);
     assert_eq!(cleaned, vec![builtin_second, "custom-a"]);
+}
+
+fn pump_gtk_events() {
+    let ctx = gtk::glib::MainContext::default();
+    while ctx.iteration(false) {}
+}
+
+#[test]
+fn choose_lists_headings_expose_heading_role_and_level_two() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        let (custom_heading, builtin_heading) = build_choose_lists_headings();
+
+        assert_eq!(custom_heading.label().as_str(), "Custom lists");
+        assert_eq!(
+            custom_heading.accessible_role(),
+            gtk::AccessibleRole::Heading
+        );
+        crate::util::tests::assert_accessible_level(&custom_heading, 2);
+        assert!(custom_heading.has_css_class("heading"));
+        assert_eq!(custom_heading.xalign(), 0.0);
+        assert!(custom_heading.hexpands());
+
+        assert_eq!(builtin_heading.label().as_str(), "Built-in lists");
+        assert_eq!(
+            builtin_heading.accessible_role(),
+            gtk::AccessibleRole::Heading
+        );
+        crate::util::tests::assert_accessible_level(&builtin_heading, 2);
+        assert!(builtin_heading.has_css_class("heading"));
+        assert_eq!(builtin_heading.xalign(), 0.0);
+        assert_eq!(builtin_heading.margin_top(), 6);
+    });
+}
+
+#[test]
+fn custom_list_form_error_lifecycle_on_entries_and_text_view() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        let name_entry = adw::EntryRow::builder().title("List name").build();
+        let url_entry = adw::EntryRow::builder().title("URL").build();
+        let (_heading, text_view, _scroller) = build_website_editor("");
+        let feedback = CustomListFeedback::new(&name_entry, &url_entry, &text_view);
+
+        let name_row = feedback.name_error.list_row();
+        let url_row = feedback.url_error.list_row();
+        let group = adw::PreferencesGroup::new();
+        group.add(&name_entry);
+        group.add(&name_row);
+        group.add(&url_entry);
+        group.add(&url_row);
+
+        assert!(!name_row.is_visible());
+        assert!(!url_row.is_visible());
+        assert!(!feedback.websites_error.widget().is_visible());
+        assert!(!feedback.fetch_status.widget().is_visible());
+
+        // Name EntryRow error lifecycle.
+        feedback.name_error.set("Enter a name for the custom list");
+        assert!(name_row.is_visible());
+        assert!(name_entry.has_css_class("error"));
+        let name_a11y = name_entry
+            .upcast_ref::<gtk::Widget>()
+            .upcast_ref::<gtk::Accessible>();
+        assert!(gtk::test_accessible_has_state(
+            name_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(gtk::test_accessible_has_relation(
+            name_a11y,
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+        name_entry.set_text("News");
+        assert!(!name_row.is_visible());
+        assert!(!name_entry.has_css_class("error"));
+        assert!(!gtk::test_accessible_has_state(
+            name_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(!gtk::test_accessible_has_relation(
+            name_a11y,
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+
+        // URL EntryRow error lifecycle.
+        feedback.url_error.set("URL must start with https://");
+        assert!(url_row.is_visible());
+        assert!(url_entry.has_css_class("error"));
+        let url_a11y = url_entry
+            .upcast_ref::<gtk::Widget>()
+            .upcast_ref::<gtk::Accessible>();
+        assert!(gtk::test_accessible_has_state(
+            url_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+        url_entry.set_text("https://example.com/list.txt");
+        assert!(!url_row.is_visible());
+        assert!(!url_entry.has_css_class("error"));
+        assert!(!gtk::test_accessible_has_state(
+            url_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+
+        // TextView error lifecycle clears when buffer changes.
+        feedback.websites_error.set("Too many websites");
+        assert!(feedback.websites_error.widget().is_visible());
+        assert!(text_view.has_css_class("error"));
+        let tv_a11y = text_view
+            .upcast_ref::<gtk::Widget>()
+            .upcast_ref::<gtk::Accessible>();
+        assert!(gtk::test_accessible_has_state(
+            tv_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(gtk::test_accessible_has_relation(
+            tv_a11y,
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+        text_view.buffer().set_text("example.com");
+        assert!(!feedback.websites_error.widget().is_visible());
+        assert!(!text_view.has_css_class("error"));
+        assert!(!gtk::test_accessible_has_state(
+            tv_a11y,
+            gtk::AccessibleState::Invalid
+        ));
+        assert!(!gtk::test_accessible_has_relation(
+            tv_a11y,
+            gtk::AccessibleRelation::ErrorMessage
+        ));
+
+        // clear_all clears both FormStatus and unbound save FormError.
+        feedback.fetch_status.set("Fetching remote list…");
+        feedback.save_error.set("Daemon unreachable");
+        assert!(feedback.fetch_status.widget().is_visible());
+        assert!(feedback.save_error.widget().is_visible());
+        feedback.clear_all();
+        assert!(!feedback.fetch_status.widget().is_visible());
+        assert!(!feedback.save_error.widget().is_visible());
+    });
+}
+
+#[test]
+fn custom_list_async_focus_guard_restores_focus_when_reenabled() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+
+        let win = adw::Window::builder()
+            .default_width(480)
+            .default_height(320)
+            .build();
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let url_entry = adw::EntryRow::builder().title("URL").build();
+        let fetch_btn = gtk::Button::with_label("Fetch URL");
+        url_entry.add_suffix(&fetch_btn);
+        let group = adw::PreferencesGroup::new();
+        group.add(&url_entry);
+        let save_btn = gtk::Button::with_label("Save List");
+        root_box.append(&group);
+        root_box.append(&save_btn);
+        win.set_content(Some(&root_box));
+        win.present();
+        pump_gtk_events();
+
+        // Disabling and re-enabling fetch_btn restores focus when root focus was dropped.
+        assert!(fetch_btn.grab_focus());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&fetch_btn));
+
+        let guard = crate::util::AsyncFocusGuard::capture(&fetch_btn);
+        fetch_btn.set_sensitive(false);
+        pump_gtk_events();
+        fetch_btn.set_sensitive(true);
+        assert!(guard.restore());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&fetch_btn));
+
+        // Moving focus elsewhere while save_btn is disabled prevents stealing focus back.
+        assert!(save_btn.grab_focus());
+        pump_gtk_events();
+        let save_guard = crate::util::AsyncFocusGuard::capture(&save_btn);
+        save_btn.set_sensitive(false);
+        assert!(url_entry.grab_focus());
+        pump_gtk_events();
+        save_btn.set_sensitive(true);
+        assert!(!save_guard.restore());
+        pump_gtk_events();
+        assert!(crate::util::has_focus_within(&url_entry));
+
+        win.destroy();
+        pump_gtk_events();
+    });
+}
+
+#[test]
+fn custom_list_rebuild_listbox_preserves_row_key_control_and_fallbacks() {
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+
+        let make_custom_row = |id: &str, name: &str, refreshing: bool| {
+            let row = adw::ActionRow::builder()
+                .title(name)
+                .activatable(true)
+                .build();
+            crate::util::set_row_key(&row, id);
+            let refresh_btn = custom_list_refresh_button(name, refreshing);
+            crate::util::set_control_name(&refresh_btn, "refresh");
+            row.add_suffix(&refresh_btn);
+            let edit_btn = crate::util::icon_button_labeled(
+                "document-edit-symbolic",
+                "Edit list",
+                &format!("Edit custom list {name}"),
+            );
+            crate::util::set_control_name(&edit_btn, "edit");
+            row.add_suffix(&edit_btn);
+            let del_btn = crate::util::icon_button_labeled(
+                "user-trash-symbolic",
+                "Delete list",
+                &format!("Delete custom list {name}"),
+            );
+            crate::util::set_control_name(&del_btn, "delete");
+            row.add_suffix(&del_btn);
+            let check = gtk::CheckButton::new();
+            crate::util::set_control_name(&check, "toggle");
+            row.add_suffix(&check);
+            row.set_activatable_widget(Some(&check));
+            (row, refresh_btn, edit_btn, del_btn)
+        };
+
+        let win = adw::Window::builder()
+            .default_width(520)
+            .default_height(420)
+            .build();
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let new_custom_btn = gtk::Button::with_label("New custom list");
+        let custom_box = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        let builtin_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        builtin_list.append(&adw::ActionRow::builder().title("Social").build());
+        root_box.append(&new_custom_btn);
+        root_box.append(&custom_box);
+        root_box.append(&builtin_list);
+        win.set_content(Some(&root_box));
+        win.present();
+        pump_gtk_events();
+
+        let (r1, _rf1, _ed1, _del1) = make_custom_row("cl-1", "Alpha", false);
+        let (r2, _rf2, ed2, _del2) = make_custom_row("cl-2", "Beta", false);
+        custom_box.append(&r1);
+        custom_box.append(&r2);
+        pump_gtk_events();
+
+        // 1. Focus stays on matching row key and control across reorders.
+        assert!(ed2.grab_focus());
+        pump_gtk_events();
+        crate::util::rebuild_listbox(
+            &custom_box,
+            &[new_custom_btn.upcast_ref(), builtin_list.upcast_ref()],
+            |list| {
+                let (r2, ..) = make_custom_row("cl-2", "Beta", false);
+                let (r1, ..) = make_custom_row("cl-1", "Alpha", false);
+                list.append(&r2);
+                list.append(&r1);
+            },
+        );
+        pump_gtk_events();
+        let focused = RootExt::focus(&win).expect("focus should stay on edit button");
+        assert_eq!(focused.widget_name().as_str(), "dw-ctrl:edit");
+        let row0 = custom_box.row_at_index(0).expect("cl-2 row");
+        assert_eq!(crate::util::row_key(&row0).as_deref(), Some("cl-2"));
+        assert!(crate::util::has_focus_within(&row0));
+
+        // 2. When refresh_btn turns into a disabled spinner, focus falls back to the row instead of window root.
+        let (r1, rf1, ..) = make_custom_row("cl-1", "Alpha", false);
+        crate::util::rebuild_listbox(
+            &custom_box,
+            &[new_custom_btn.upcast_ref(), builtin_list.upcast_ref()],
+            |list| {
+                list.append(&r1);
+            },
+        );
+        pump_gtk_events();
+        assert!(rf1.grab_focus());
+        pump_gtk_events();
+
+        crate::util::rebuild_listbox(
+            &custom_box,
+            &[new_custom_btn.upcast_ref(), builtin_list.upcast_ref()],
+            |list| {
+                let (r1_refreshing, ..) = make_custom_row("cl-1", "Alpha", true);
+                list.append(&r1_refreshing);
+            },
+        );
+        pump_gtk_events();
+        let row0 = custom_box.row_at_index(0).expect("cl-1 refreshing row");
+        assert!(
+            crate::util::has_focus_within(&row0),
+            "focus should fall back to the row default target when refresh_btn becomes a disabled spinner"
+        );
+
+        // 3. Deleting the last custom list falls back to new_custom_btn rather than the non-focusable empty row.
+        let (r_last, _rf, _ed, del_last) = make_custom_row("cl-last", "Last", false);
+        crate::util::rebuild_listbox(
+            &custom_box,
+            &[new_custom_btn.upcast_ref(), builtin_list.upcast_ref()],
+            |list| {
+                list.append(&r_last);
+            },
+        );
+        pump_gtk_events();
+        assert!(del_last.grab_focus());
+        pump_gtk_events();
+
+        crate::util::rebuild_listbox(
+            &custom_box,
+            &[new_custom_btn.upcast_ref(), builtin_list.upcast_ref()],
+            |list| {
+                list.append(&build_empty_custom_lists_row());
+            },
+        );
+        pump_gtk_events();
+        assert!(
+            crate::util::has_focus_within(&new_custom_btn),
+            "deleting the last custom list should fall back focus to new_custom_btn"
+        );
+
+        win.destroy();
+        pump_gtk_events();
+    });
 }

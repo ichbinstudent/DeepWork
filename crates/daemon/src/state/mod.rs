@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex};
 
 use deepwork_core::model::{
     Block, CompiledSchedule, CustomList, LockKind, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES,
-    Settings, TimeZone, UnlockScope, current_zone, fixed_zone, minute_of_week_in, today_key,
-    utc_offset,
+    PomodoroOverride, Settings, TimeZone, UnlockScope, current_zone, fixed_zone, minute_of_week_in,
+    today_key, utc_offset,
 };
 use deepwork_core::protocol::{
     BrowserPolicyStatus, Capabilities, DayStats, ErrorCode, Event, HardcoreStatus, NetStatus,
@@ -499,6 +499,32 @@ impl Daemon {
         } else {
             b.in_undo_grace_in(now, zone)
         }
+    }
+
+    pub(super) fn block_non_manual_window_active_at(
+        &self,
+        b: &Block,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> bool {
+        match self.compiled_schedules.get(&b.id) {
+            Some(compiled) => b.non_manual_window_active_at(now, compiled, mow, zone),
+            None => b.non_manual_window_active_in(now, zone),
+        }
+    }
+
+    pub(super) fn block_effective_pomodoro_at(
+        &self,
+        b: &Block,
+        now: f64,
+        mow: f64,
+        zone: &TimeZone,
+    ) -> PomodoroOverride {
+        b.effective_pomodoro_for_window(
+            now,
+            self.block_non_manual_window_active_at(b, now, mow, zone),
+        )
     }
 
     pub(super) fn next_sched_start_for(

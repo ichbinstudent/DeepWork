@@ -82,36 +82,74 @@ impl std::error::Error for ImportDecodeError {
     }
 }
 
+fn loaded_from_competitor(comp: CompetitorImport) -> LoadedImport {
+    let summary = CompetitorSummary::from(&comp);
+    LoadedImport {
+        bundle: comp.bundle,
+        competitor: Some(summary),
+    }
+}
+
 /// Decode an in-memory DeepWork JSON backup or third-party blocker export,
 /// enforcing the [`MAX_IPC_FRAME`] transfer size limit.
+///
+/// Strips any leading UTF-8 BOM, parses JSON payloads in a single pass when
+/// the input begins with a JSON object (routing between native [`ExportBundle`]
+/// and Cold Turkey `.ctb` based on `"format_version"`), and falls back to
+/// LeechBlock text parsing for non-JSON inputs.
 pub fn decode_import_bytes(bytes: &[u8]) -> Result<LoadedImport, ImportDecodeError> {
     if bytes.len() > MAX_IPC_FRAME {
         return Err(ImportDecodeError::TooLarge {
             max_bytes: MAX_IPC_FRAME,
         });
     }
-    match serde_json::from_slice::<ExportBundle>(bytes) {
-        Ok(bundle) => Ok(LoadedImport {
-            bundle,
-            competitor: None,
-        }),
-        Err(json_err) => match lists::parse_competitor_import(bytes) {
-            Ok(comp) => {
-                let summary = CompetitorSummary::from(&comp);
-                Ok(LoadedImport {
-                    bundle: comp.bundle,
-                    competitor: Some(summary),
-                })
-            }
-            Err(comp_err) => {
-                if std::str::from_utf8(bytes).is_ok_and(|s| s.contains("\"format_version\"")) {
-                    Err(ImportDecodeError::InvalidBackupJson(json_err))
-                } else {
-                    Err(ImportDecodeError::UnrecognizedFormat(comp_err))
+
+    let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let starts_with_object =
+        trimmed.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{');
+
+    if starts_with_object {
+        match serde_json::from_slice::<serde_json::Value>(trimmed) {
+            Ok(value) => {
+                if let Some(obj) = value.as_object() {
+                    if obj.contains_key("format_version") {
+                        return serde_json::from_value::<ExportBundle>(value)
+                            .map(|bundle| LoadedImport {
+                                bundle,
+                                competitor: None,
+                            })
+                            .map_err(ImportDecodeError::InvalidBackupJson);
+                    }
+                    if let Some(res) = lists::try_parse_cold_turkey_object(obj) {
+                        return res
+                            .map(loaded_from_competitor)
+                            .map_err(ImportDecodeError::UnrecognizedFormat);
+                    }
                 }
             }
-        },
+            Err(json_err) => {
+                if std::str::from_utf8(trimmed).is_ok_and(|s| s.contains("\"format_version\"")) {
+                    return Err(ImportDecodeError::InvalidBackupJson(json_err));
+                }
+            }
+        }
     }
+
+    if let Some(res) = lists::try_parse_leechblock(trimmed) {
+        return res
+            .map(loaded_from_competitor)
+            .map_err(ImportDecodeError::UnrecognizedFormat);
+    }
+
+    if std::str::from_utf8(trimmed).is_ok_and(|s| s.contains("\"format_version\""))
+        && let Err(json_err) = serde_json::from_slice::<ExportBundle>(trimmed)
+    {
+        return Err(ImportDecodeError::InvalidBackupJson(json_err));
+    }
+
+    Err(ImportDecodeError::UnrecognizedFormat(
+        lists::UNRECOGNIZED_IMPORT_FORMAT_MSG.to_string(),
+    ))
 }
 
 /// Read up to `MAX_IPC_FRAME + 1` bytes from `reader` and decode it as a

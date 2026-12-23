@@ -22,8 +22,67 @@ use crate::window::Ctx;
 use super::confirm::{confirm_strict_start_blocks, update_session_lock_row};
 use super::timer_controls::{PreviewOptions, TimerControls};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChecklistSelectionSummary {
+    pub(super) selected_count: usize,
+    pub(super) total_blocks: usize,
+    pub(super) hidden_selected_count: usize,
+    pub(super) has_unchecked_visible: bool,
+}
+
+impl ChecklistSelectionSummary {
+    pub(super) fn label(self) -> String {
+        if self.hidden_selected_count > 0 {
+            format!(
+                "{} of {} selected ({} hidden)",
+                self.selected_count, self.total_blocks, self.hidden_selected_count
+            )
+        } else {
+            format!("{} of {} selected", self.selected_count, self.total_blocks)
+        }
+    }
+
+    pub(super) fn can_select_all(self) -> bool {
+        self.has_unchecked_visible
+    }
+
+    pub(super) fn can_clear(self) -> bool {
+        self.selected_count > 0
+    }
+}
+
+pub(super) fn summarize_checklist_selection(
+    blocks: &[BlockStatus],
+    selected_ids: &BTreeSet<String>,
+    query: &str,
+) -> ChecklistSelectionSummary {
+    let mut selected_count = 0;
+    let mut hidden_selected_count = 0;
+    let mut has_unchecked_visible = false;
+    for b in blocks {
+        let visible = block_matches_search(&b.config, query);
+        let selected = selected_ids.contains(&b.id);
+        if selected {
+            selected_count += 1;
+            if !visible {
+                hidden_selected_count += 1;
+            }
+        } else if visible {
+            has_unchecked_visible = true;
+        }
+    }
+    ChecklistSelectionSummary {
+        selected_count,
+        total_blocks: blocks.len(),
+        hidden_selected_count,
+        has_unchecked_visible,
+    }
+}
+
 struct SessionChecklist {
+    blocks: Rc<Vec<BlockStatus>>,
     filter_entry: gtk::SearchEntry,
+    filter_query: Rc<RefCell<String>>,
     selection_bar: gtk::Box,
     selection_label: gtk::Label,
     select_all_btn: gtk::Button,
@@ -112,13 +171,6 @@ impl SessionChecklist {
                     .is_none_or(|b| block_matches_search(&b.config, &q))
             });
         }
-        {
-            let checklist_ref = checklist.clone();
-            filter_entry.connect_changed(move |entry| {
-                *filter_query.borrow_mut() = entry.text().to_string();
-                checklist_ref.invalidate_filter();
-            });
-        }
 
         let visible_rows = blocks.len().clamp(2, 4) as i32;
         let scroller = gtk::ScrolledWindow::builder()
@@ -130,7 +182,9 @@ impl SessionChecklist {
             .build();
 
         Self {
+            blocks: blocks.clone(),
             filter_entry,
+            filter_query,
             selection_bar,
             selection_label,
             select_all_btn,
@@ -169,15 +223,34 @@ impl SessionChecklist {
             });
         }
         {
-            let (checks, bulk_updating, on_changed) = (
+            let (checklist_ref, filter_query, on_changed) = (
+                self.checklist.clone(),
+                self.filter_query.clone(),
+                on_changed.clone(),
+            );
+            self.filter_entry.connect_changed(move |entry| {
+                *filter_query.borrow_mut() = entry.text().to_string();
+                checklist_ref.invalidate_filter();
+                on_changed();
+            });
+        }
+        {
+            let (blocks, filter_query, checks, bulk_updating, on_changed) = (
+                self.blocks.clone(),
+                self.filter_query.clone(),
                 self.checks.clone(),
                 self.bulk_updating.clone(),
                 on_changed.clone(),
             );
             self.select_all_btn.connect_clicked(move |_| {
+                let query = filter_query.borrow().clone();
                 bulk_updating.set(true);
-                for (_, check) in checks.borrow().iter() {
-                    if !check.is_active() {
+                for (id, check) in checks.borrow().iter() {
+                    let visible = blocks
+                        .iter()
+                        .find(|b| b.id == *id)
+                        .is_none_or(|b| block_matches_search(&b.config, &query));
+                    if visible && !check.is_active() {
                         check.set_active(true);
                     }
                 }
@@ -205,11 +278,13 @@ impl SessionChecklist {
         blocks.iter().filter(|b| chosen.contains(&b.id)).collect()
     }
 
-    fn update_controls(&self, count: usize, total_blocks: usize) {
-        self.selection_label
-            .set_label(&format!("{count} of {total_blocks} selected"));
-        self.select_all_btn.set_sensitive(count < total_blocks);
-        self.clear_sel_btn.set_sensitive(count > 0);
+    fn update_controls(&self) {
+        let selected = self.selected_ids.borrow();
+        let query = self.filter_query.borrow();
+        let summary = summarize_checklist_selection(&self.blocks, &selected, &query);
+        self.selection_label.set_label(&summary.label());
+        self.select_all_btn.set_sensitive(summary.can_select_all());
+        self.clear_sel_btn.set_sensitive(summary.can_clear());
     }
 
     fn first_row(&self) -> Option<gtk::ListBoxRow> {
@@ -235,7 +310,7 @@ impl SessionDialog {
         let now = deepwork_core::now();
         let selected_blocks = self.checklist.selected_blocks(&self.blocks);
         let count = selected_blocks.len();
-        self.checklist.update_controls(count, self.blocks.len());
+        self.checklist.update_controls();
         update_session_lock_row(&self.lock_row, &self.lock_icon, &selected_blocks);
         let btn_label = if count == 0 {
             "Start session".to_string()

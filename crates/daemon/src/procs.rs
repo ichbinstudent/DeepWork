@@ -43,6 +43,11 @@ pub struct Proc {
     /// sandbox metadata, and root-owned backing mounts.
     #[cfg(target_os = "linux")]
     pub verified_sandbox_id: Option<String>,
+    /// Mount namespace inode on Linux (from `/proc/<pid>/ns/mnt`), used to
+    /// ensure sandbox child-process allowance stays within the verified
+    /// sandbox's mount namespace.
+    #[cfg(target_os = "linux")]
+    pub mnt_ns: Option<u64>,
     /// Tells a reused pid apart from the original process.
     pub start_time: u64,
 }
@@ -489,12 +494,24 @@ impl CompiledMeterAppRules {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_sandbox_unit(unit: &str) -> bool {
+    unit.starts_with("app-flatpak-") || (unit.starts_with("snap.") && unit.ends_with(".scope"))
+}
+
 /// Which apps an allow-only block lets run: those a rule matches, with every
 /// process of their app unit and everything they started. Only processes
 /// that are part of an app pass allowance on to their children, so the
 /// desktop that started an app doesn't make all its apps allowed.
+///
+/// On Linux, Flatpak and Snap scopes do not receive blanket unit-wide
+/// allowance; each process in a sandbox scope must either pass sandbox
+/// verification itself or descend from a verified process within the same
+/// mount namespace.
 struct Allowed<'a> {
     units: HashSet<&'a str>,
+    #[cfg(target_os = "linux")]
+    verified_pids: HashSet<u32>,
     memo: HashMap<u32, bool>,
 }
 
@@ -504,17 +521,30 @@ impl<'a> Allowed<'a> {
         procs: &'a [Proc],
         normalized: &[Option<NormalizedProc>],
     ) -> Self {
-        let units = procs
-            .iter()
-            .zip(normalized)
-            .filter_map(|(p, norm)| {
-                let unit = p.app_unit.as_deref()?;
-                let norm = norm.as_ref()?;
-                rules.matches(p, norm).then_some(unit)
-            })
-            .collect();
+        let mut units = HashSet::new();
+        #[cfg(target_os = "linux")]
+        let mut verified_pids = HashSet::new();
+        for (p, norm) in procs.iter().zip(normalized) {
+            let Some(unit) = p.app_unit.as_deref() else {
+                continue;
+            };
+            let Some(norm) = norm.as_ref() else {
+                continue;
+            };
+            if !rules.matches(p, norm) {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if is_sandbox_unit(unit) {
+                verified_pids.insert(p.pid);
+                continue;
+            }
+            units.insert(unit);
+        }
         Self {
             units,
+            #[cfg(target_os = "linux")]
+            verified_pids,
             memo: HashMap::new(),
         }
     }
@@ -534,7 +564,7 @@ impl<'a> Allowed<'a> {
                 break;
             };
             chain.push(pid);
-            match self.check(q) {
+            match self.check(q, by_pid) {
                 ControlFlow::Break(v) => {
                     decided = Some(v);
                     break;
@@ -553,17 +583,35 @@ impl<'a> Allowed<'a> {
     }
 
     /// Whether `q` decides it: allowed itself, or not part of an app.
-    fn check(&self, q: &Proc) -> ControlFlow<bool> {
+    fn check(&self, q: &Proc, by_pid: &HashMap<u32, &Proc>) -> ControlFlow<bool> {
         let Some(unit) = q.app_unit.as_deref() else {
             return ControlFlow::Break(false);
         };
-        if self.units.contains(unit) {
-            ControlFlow::Break(true)
-        } else if q.ppid <= 1 || q.ppid == q.pid {
-            ControlFlow::Break(false)
-        } else {
-            ControlFlow::Continue(())
+        #[cfg(target_os = "linux")]
+        if self.verified_pids.contains(&q.pid) {
+            return ControlFlow::Break(true);
         }
+        if self.units.contains(unit) {
+            return ControlFlow::Break(true);
+        }
+        if q.ppid <= 1 || q.ppid == q.pid {
+            return ControlFlow::Break(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(parent) = by_pid.get(&q.ppid).copied() else {
+                return ControlFlow::Break(false);
+            };
+            let parent_in_sandbox = parent.app_unit.as_deref().is_some_and(is_sandbox_unit);
+            if (is_sandbox_unit(unit) || parent_in_sandbox)
+                && (q.mnt_ns.is_none() || q.mnt_ns != parent.mnt_ns)
+            {
+                return ControlFlow::Break(false);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = by_pid;
+        ControlFlow::Continue(())
     }
 }
 

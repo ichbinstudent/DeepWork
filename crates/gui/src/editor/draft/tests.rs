@@ -896,3 +896,321 @@ fn remove_apps_is_case_insensitive_and_preserves_locked_apps() {
     draft.remove_apps(&["steam".into(), "DISCORD".into(), "discordcanary".into()]);
     assert_eq!(draft.config.apps, ["Steam", "org.mozilla.firefox"]);
 }
+
+fn reference_browser_scoped_site_reason(config: &BlockConfig, site: &str) -> Option<&'static str> {
+    use deepwork_core::model::website_rule_covered_by;
+
+    if is_path_or_wildcard_rule(site) {
+        return Some(if website_rule_has_wildcard(site) {
+            "Wildcard URL rule — enforced in supported browsers only"
+        } else {
+            "URL path rule — enforced in supported browsers only"
+        });
+    }
+    if config.website_mode == WebsiteMode::Block
+        && config
+            .website_exceptions
+            .iter()
+            .any(|exc| is_path_or_wildcard_rule(exc) && website_rule_covered_by(exc, site))
+    {
+        return Some("Has a path exception — enforced in supported browsers only");
+    }
+    None
+}
+
+fn reference_has_browser_scoped_rules(config: &BlockConfig) -> bool {
+    config
+        .websites
+        .iter()
+        .any(|site| reference_browser_scoped_site_reason(config, site).is_some())
+        || (config.website_mode == WebsiteMode::Block
+            && config
+                .website_exceptions
+                .iter()
+                .any(|exc| is_path_or_wildcard_rule(exc)))
+}
+
+fn assert_browser_scope_parity(draft: &BlockDraft, probes: &[&str]) {
+    assert_eq!(
+        draft.has_browser_scoped_rules(),
+        reference_has_browser_scoped_rules(&draft.config),
+        "has_browser_scoped_rules mismatch for mode={:?}, websites={:?}, exceptions={:?}",
+        draft.config.website_mode,
+        draft.config.websites,
+        draft.config.website_exceptions,
+    );
+    for site in draft.config.websites.iter().map(String::as_str) {
+        assert_eq!(
+            draft.browser_scoped_site_reason(site),
+            reference_browser_scoped_site_reason(&draft.config, site),
+            "browser_scoped_site_reason mismatch for configured site {site:?}",
+        );
+    }
+    for &site in probes {
+        assert_eq!(
+            draft.browser_scoped_site_reason(site),
+            reference_browser_scoped_site_reason(&draft.config, site),
+            "browser_scoped_site_reason mismatch for probe site {site:?}",
+        );
+    }
+}
+
+#[test]
+fn browser_scope_subdomain_and_overlapping_path_exceptions_match_oracle() {
+    let probes = [
+        "youtube.com",
+        "m.youtube.com",
+        "music.m.youtube.com",
+        "other.youtube.com",
+        "myyoutube.com",
+        "youtube.co.uk",
+        "reddit.com",
+        "reddit.com/r/*/top",
+        "youtube.com/shorts",
+    ];
+    let mut draft = BlockDraft::new(
+        BlockConfig {
+            websites: vec![
+                "youtube.com".into(),
+                "m.youtube.com".into(),
+                "other.youtube.com".into(),
+                "myyoutube.com".into(),
+                "reddit.com".into(),
+            ],
+            ..Default::default()
+        },
+        false,
+    );
+    assert_browser_scope_parity(&draft, &probes);
+    assert!(draft.path_exception_hosts.is_empty());
+
+    // Bare-domain exceptions must not allocate entries in path_exception_hosts.
+    draft.add_exceptions("reddit.com m.youtube.com").unwrap();
+    assert!(draft.path_exception_hosts.is_empty());
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Subdomain path exception covers both exact host and parent domain, not sibling/unrelated hosts.
+    draft.add_exceptions("m.youtube.com/@mitocw").unwrap();
+    assert_eq!(
+        draft.browser_scoped_site_reason("youtube.com"),
+        Some("Has a path exception — enforced in supported browsers only")
+    );
+    assert_eq!(
+        draft.browser_scoped_site_reason("m.youtube.com"),
+        Some("Has a path exception — enforced in supported browsers only")
+    );
+    assert_eq!(draft.browser_scoped_site_reason("other.youtube.com"), None);
+    assert_eq!(draft.browser_scoped_site_reason("myyoutube.com"), None);
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Overlapping path exceptions on the same host and parent/child hosts keep suffix refcounts accurate.
+    draft
+        .add_exceptions("m.youtube.com/shorts youtube.com/@3blue1brown music.m.youtube.com/watch?*")
+        .unwrap();
+    // Duplicate exception additions must not double-increment refcounts.
+    draft
+        .add_exceptions("m.youtube.com/@mitocw youtube.com/@3blue1brown")
+        .unwrap();
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Removing exceptions one by one decrements refcounts cleanly until cleared.
+    draft.remove_exception("music.m.youtube.com/watch?*");
+    assert_browser_scope_parity(&draft, &probes);
+    draft.remove_exception("m.youtube.com/@mitocw");
+    assert_browser_scope_parity(&draft, &probes);
+    draft.remove_exception("m.youtube.com/shorts");
+    assert_eq!(draft.browser_scoped_site_reason("m.youtube.com"), None);
+    assert_eq!(
+        draft.browser_scoped_site_reason("youtube.com"),
+        Some("Has a path exception — enforced in supported browsers only")
+    );
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Removing a missing or already-removed exception is a no-op.
+    draft.remove_exception("m.youtube.com/shorts");
+    draft.remove_exception("nonexistent.com/path");
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Removing the last path exception clears the map completely.
+    draft.remove_exception("youtube.com/@3blue1brown");
+    assert!(draft.path_exception_hosts.is_empty());
+    assert!(!draft.has_browser_scoped_rules());
+    assert_browser_scope_parity(&draft, &probes);
+}
+
+#[test]
+fn browser_scope_indexes_stay_consistent_across_all_draft_lifecycle_and_mutation_paths() {
+    let probes = [
+        "youtube.com",
+        "m.youtube.com",
+        "reddit.com",
+        "reddit.com/r/*/top",
+        "youtube.com/shorts",
+        "docs.rs",
+        "docs.rs/gtk4",
+        "example.com",
+        "news.example.com",
+    ];
+
+    // 1. from_baseline (including duplicate entries in raw config).
+    let baseline = BlockConfig {
+        websites: vec![
+            "youtube.com".into(),
+            "youtube.com/shorts".into(),
+            "youtube.com/shorts".into(),
+        ],
+        website_exceptions: vec![
+            "reddit.com".into(),
+            "m.youtube.com/@mitocw".into(),
+            "m.youtube.com/@mitocw".into(),
+        ],
+        ..Default::default()
+    };
+    let mut draft = BlockDraft::from_baseline(baseline.clone(), baseline, false);
+    assert_browser_scope_parity(&draft, &probes);
+
+    // 2. add_sites (path, wildcard, duplicate, and invalid atomic rejection).
+    draft.add_sites("reddit.com/r/*/top example.com").unwrap();
+    assert_eq!(
+        draft.browser_scoped_site_reason("reddit.com/r/*/top"),
+        Some("Wildcard URL rule — enforced in supported browsers only")
+    );
+    assert_eq!(
+        draft.browser_scoped_site_reason("youtube.com/shorts"),
+        Some("URL path rule — enforced in supported browsers only")
+    );
+    assert!(draft.add_sites("news.example.com/a !!!!").is_err());
+    assert_browser_scope_parity(&draft, &probes);
+
+    // 3. remove_site.
+    draft.remove_site("youtube.com/shorts");
+    draft.remove_site("reddit.com/r/*/top");
+    assert_browser_scope_parity(&draft, &probes);
+
+    // 4. set_website_mode (Block <-> Allow swaps separate site_path_count and gates exceptions).
+    let mut pending = String::new();
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending));
+    // Allow mode has no sites yet and ignores Block-mode path exceptions.
+    assert!(!draft.has_browser_scoped_rules());
+    assert_eq!(draft.browser_scoped_site_reason("youtube.com"), None);
+    assert_browser_scope_parity(&draft, &probes);
+
+    // 5. import_unique_sites (empty-set fast path, then partial-set slow path).
+    assert_eq!(
+        draft.import_unique_sites(vec!["docs.rs".into(), "docs.rs/gtk4".into()]),
+        (2, 0)
+    );
+    assert!(draft.has_browser_scoped_rules());
+    assert_browser_scope_parity(&draft, &probes);
+    assert_eq!(
+        draft.import_unique_sites(vec!["docs.rs/gtk4".into(), "docs.rs/libadwaita/*".into(),]),
+        (1, 0)
+    );
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Switching back to Block restores Block-mode sites and path exception coverage.
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending));
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Switching back to Allow restores Allow-mode path rules.
+    assert!(draft.set_website_mode(WebsiteMode::Allow, &mut pending));
+    assert!(draft.has_browser_scoped_rules());
+    assert_browser_scope_parity(&draft, &probes);
+
+    // 6. clear_sites resets site_path_count without affecting other_sites or exceptions.
+    draft.clear_sites();
+    assert!(!draft.has_browser_scoped_rules());
+    assert_browser_scope_parity(&draft, &probes);
+
+    // Switch back to Block and test import_sites + import_unique_exceptions + remove_exception.
+    assert!(draft.set_website_mode(WebsiteMode::Block, &mut pending));
+    assert_eq!(
+        draft.import_sites(vec![
+            "example.com".into(),
+            "example.com/news".into(),
+            "example.com/news".into(),
+        ]),
+        (1, 0)
+    );
+    assert_browser_scope_parity(&draft, &probes);
+
+    // 7. import_unique_exceptions on non-empty exception set, then empty-set fast path.
+    assert_eq!(
+        draft.import_unique_exceptions(vec![
+            "m.youtube.com/@mitocw".into(),
+            "news.example.com/live".into(),
+            "plain.example.org".into(),
+        ]),
+        (2, 0)
+    );
+    assert_browser_scope_parity(&draft, &probes);
+
+    let mut fresh = BlockDraft::new(BlockConfig::default(), false);
+    assert_eq!(
+        fresh.import_unique_exceptions(vec![
+            "plain.example.org".into(),
+            "m.youtube.com/@mitocw".into(),
+        ]),
+        (2, 0)
+    );
+    assert_browser_scope_parity(&fresh, &probes);
+    fresh.remove_exception("m.youtube.com/@mitocw");
+    assert!(fresh.path_exception_hosts.is_empty());
+    assert_browser_scope_parity(&fresh, &probes);
+
+    // Locked Block draft rejects clear_sites and original remove_site without corrupting counts.
+    let mut locked = BlockDraft::new(
+        BlockConfig {
+            websites: vec!["youtube.com/shorts".into()],
+            website_exceptions: vec!["m.youtube.com/@mitocw".into()],
+            ..Default::default()
+        },
+        true,
+    );
+    locked.remove_site("youtube.com/shorts");
+    locked.clear_sites();
+    assert!(locked.add_exceptions("example.com/a").is_err());
+    assert_eq!(
+        locked.import_unique_exceptions(vec!["example.com/a".into()]),
+        (0, 0)
+    );
+    assert_browser_scope_parity(&locked, &probes);
+}
+
+#[test]
+fn browser_scope_queries_stay_constant_time_at_max_websites_and_exceptions() {
+    use std::time::{Duration, Instant};
+
+    let websites: Vec<String> = (0..MAX_WEBSITES)
+        .map(|i| format!("site-{i}.example.com"))
+        .collect();
+    let exceptions: Vec<String> = (0..MAX_WEBSITES)
+        .map(|i| format!("exc-{i}.example.org"))
+        .collect();
+    let draft = BlockDraft::new(
+        BlockConfig {
+            websites,
+            website_exceptions: exceptions,
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(draft.path_exception_hosts.is_empty());
+
+    let start = Instant::now();
+    let has_scoped = draft.has_browser_scoped_rules();
+    let mut scoped_rows = 0usize;
+    for site in draft.config.websites.iter().take(100) {
+        if draft.browser_scoped_site_reason(site).is_some() {
+            scoped_rows += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    assert!(!has_scoped);
+    assert_eq!(scoped_rows, 0);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "browser-scope queries took {elapsed:?} for {MAX_WEBSITES} websites and {MAX_WEBSITES} exceptions; expected O(1) lookup"
+    );
+}

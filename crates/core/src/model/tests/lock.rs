@@ -379,6 +379,47 @@ fn exit_cooldown_deserializes_legacy_f64_and_structured_json() {
 }
 
 #[test]
+fn cooldown_claim_extension_bounds_and_legacy_runtime_fallback() {
+    use super::{
+        COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
+    };
+
+    // Legacy runtime JSON without cooldown_unlock_first_ready_at / cooldown_unlock_extensions.
+    let legacy_json = r#"{
+        "session_until": 1700010000.0,
+        "cooldown_unlock_at": 1700000300.0
+    }"#;
+    let mut rt: BlockRuntime = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(rt.cooldown_unlock_at, 1700000300.0);
+    assert_eq!(rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(rt.cooldown_unlock_extensions, 0);
+    assert_eq!(rt.cooldown_effective_first_ready_at(), 1700000300.0);
+    assert!(!rt.can_extend_cooldown(1700000299.0));
+    assert!(rt.can_extend_cooldown(1700000300.0));
+    assert!(rt.can_extend_cooldown(1700000300.0 + COOLDOWN_CLAIM_WINDOW - 1.0));
+    assert!(!rt.can_extend_cooldown(1700000300.0 + COOLDOWN_CLAIM_WINDOW));
+
+    // Count cap enforced at COOLDOWN_CLAIM_MAX_EXTENSIONS.
+    rt.cooldown_unlock_first_ready_at = 1700000300.0;
+    rt.cooldown_unlock_extensions = COOLDOWN_CLAIM_MAX_EXTENSIONS;
+    assert!(!rt.can_extend_cooldown(1700000300.0 + 10.0));
+
+    // Lifetime cap enforced even when extension count is below the cap.
+    rt.cooldown_unlock_extensions = 1;
+    let at_lifetime_cap = rt.cooldown_unlock_first_ready_at + COOLDOWN_CLAIM_MAX_LIFETIME;
+    rt.cooldown_unlock_at = at_lifetime_cap - 10.0;
+    assert!(rt.can_extend_cooldown(at_lifetime_cap - 1.0));
+    assert!(!rt.can_extend_cooldown(at_lifetime_cap));
+
+    // clear_cooldown_unlock resets all three fields together.
+    assert!(rt.clear_cooldown_unlock());
+    assert_eq!(rt.cooldown_unlock_at, 0.0);
+    assert_eq!(rt.cooldown_unlock_first_ready_at, 0.0);
+    assert_eq!(rt.cooldown_unlock_extensions, 0);
+    assert!(!rt.clear_cooldown_unlock());
+}
+
+#[test]
 fn undo_grace_ends_on_scheduled_and_usage_windows() {
     use super::{MON, ts, ts_in};
 

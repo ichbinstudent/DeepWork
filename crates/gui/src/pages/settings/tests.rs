@@ -1,3 +1,5 @@
+use deepwork_core::client::ClientError;
+use deepwork_core::diagnostics::format_diagnostics;
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
     BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus,
@@ -6,8 +8,7 @@ use deepwork_core::protocol::{
 
 use super::display::{
     activity_settings_display, browser_protection_display, extension_status_display,
-    firewall_status_display, format_diagnostics, should_clear_settings_error,
-    website_blocking_visible,
+    firewall_status_display, should_clear_settings_error, website_blocking_visible,
 };
 
 fn net_available() -> NetStatus {
@@ -360,7 +361,7 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
         ..Default::default()
     };
 
-    let report = format_diagnostics(Some(&status), &caps, "0.3.1");
+    let report = format_diagnostics(Some(&status), &caps, None, "0.3.1");
     assert!(report.contains("OS: Windows"));
     assert!(report.contains("App version: 0.3.1"));
     assert!(report.contains("Service version: 0.3.1"));
@@ -378,6 +379,17 @@ fn diagnostics_report_includes_system_and_browser_status_and_excludes_private_da
     assert!(!report.contains("secret-diary.example"));
     assert!(!report.contains("blk-secret"));
     assert!(!report.to_ascii_lowercase().contains("password"));
+
+    // Offline report includes classified error and falls back to host OS.
+    let offline = format_diagnostics(
+        None,
+        &Capabilities::default(),
+        Some(&ClientError::ServiceNotRunning),
+        "0.3.1",
+    );
+    assert!(offline.contains(&format!("OS: {}", std::env::consts::OS)));
+    assert!(offline.contains("Service version: unavailable"));
+    assert!(offline.contains("Connection error: service_stopped"));
 }
 
 #[test]

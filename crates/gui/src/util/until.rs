@@ -5,10 +5,12 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::until::{LocalDateTimeTarget, default_until_target, next_local_occurrence};
+use gtk::{gdk, glib};
 
 use crate::a11y;
 
 use super::forms::FormError;
+use super::widgets::text_button;
 
 pub const MODE_DURATION: u32 = 0;
 pub const MODE_UNTIL: u32 = 1;
@@ -50,6 +52,12 @@ pub struct UntilPicker {
     date_row: adw::ActionRow,
     #[cfg(test)]
     calendar: gtk::Calendar,
+    #[cfg(test)]
+    calendar_key_ctrl: gtk::EventControllerKey,
+    #[cfg(test)]
+    popover: gtk::Popover,
+    #[cfg(test)]
+    done_button: gtk::Button,
     #[cfg(test)]
     date_button: gtk::MenuButton,
     error: FormError,
@@ -96,7 +104,16 @@ impl UntilPicker {
         let date_row = adw::ActionRow::builder().title(config.date_title).build();
         let calendar = gtk::Calendar::new();
         a11y::set_label(&calendar, config.calendar_label);
-        let popover = gtk::Popover::builder().child(&calendar).build();
+        let done_button = text_button("Done", &["suggested-action"]);
+        done_button.set_halign(gtk::Align::End);
+        let pop_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .build();
+        pop_box.append(&calendar);
+        pop_box.append(&done_button);
+        let popover = gtk::Popover::builder().child(&pop_box).build();
+        popover.set_default_widget(Some(&done_button));
         let date_button = gtk::MenuButton::builder()
             .icon_name("x-office-calendar-symbolic")
             .tooltip_text(config.date_button_label)
@@ -179,11 +196,10 @@ impl UntilPicker {
         }
 
         {
-            let (date, date_pinned, cal_syncing, popover, callbacks) = (
+            let (date, date_pinned, cal_syncing, callbacks) = (
                 date.clone(),
                 date_pinned.clone(),
                 cal_syncing.clone(),
-                popover.clone(),
                 callbacks.clone(),
             );
             calendar.connect_day_selected(move |cal| {
@@ -193,8 +209,65 @@ impl UntilPicker {
                 let d = cal.date();
                 date.set((d.year() as i16, d.month() as i8, d.day_of_month() as i8));
                 date_pinned.set(true);
-                popover.popdown();
                 notify_callbacks(&callbacks);
+            });
+        }
+
+        let confirm: Rc<dyn Fn()> = {
+            let (calendar, date, date_pinned, popover, date_button, callbacks) = (
+                calendar.clone(),
+                date.clone(),
+                date_pinned.clone(),
+                popover.clone(),
+                date_button.clone(),
+                callbacks.clone(),
+            );
+            Rc::new(move || {
+                let d = calendar.date();
+                let picked = (d.year() as i16, d.month() as i8, d.day_of_month() as i8);
+                if picked != date.get() {
+                    date.set(picked);
+                    date_pinned.set(true);
+                    notify_callbacks(&callbacks);
+                }
+                popover.popdown();
+                restore_date_button_focus(&date_button);
+            })
+        };
+
+        {
+            let confirm = confirm.clone();
+            done_button.connect_clicked(move |_| confirm());
+        }
+
+        let calendar_key_ctrl = gtk::EventControllerKey::new();
+        {
+            let confirm = confirm.clone();
+            calendar_key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                let blocked_mods = gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK;
+                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                    && !mods.intersects(blocked_mods)
+                {
+                    confirm();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            calendar.add_controller(calendar_key_ctrl.clone());
+        }
+
+        {
+            let date_button = date_button.clone();
+            popover.connect_closed(move |_| {
+                let btn_weak = date_button.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(btn) = btn_weak.upgrade() {
+                        restore_date_button_focus_if_unclaimed(&btn);
+                    }
+                });
             });
         }
 
@@ -205,6 +278,12 @@ impl UntilPicker {
             date_row,
             #[cfg(test)]
             calendar,
+            #[cfg(test)]
+            calendar_key_ctrl,
+            #[cfg(test)]
+            popover,
+            #[cfg(test)]
+            done_button,
             #[cfg(test)]
             date_button,
             error,
@@ -288,6 +367,25 @@ impl UntilPicker {
     /// Register a callback invoked whenever the user changes the hour, minute, or calendar date.
     pub fn connect_changed(&self, f: impl Fn() + 'static) {
         self.callbacks.borrow_mut().push(Rc::new(f));
+    }
+}
+
+fn restore_date_button_focus(btn: &gtk::MenuButton) {
+    if btn.is_visible() && btn.is_sensitive() && btn.is_mapped() {
+        let _ = btn.grab_focus();
+    }
+}
+
+fn restore_date_button_focus_if_unclaimed(btn: &gtk::MenuButton) {
+    if !btn.is_visible() || !btn.is_sensitive() || !btn.is_mapped() {
+        return;
+    }
+    let can_restore = match btn.root().and_then(|r| r.focus()) {
+        None => true,
+        Some(focused) => focused == *btn || focused.is_ancestor(btn),
+    };
+    if can_restore {
+        let _ = btn.grab_focus();
     }
 }
 

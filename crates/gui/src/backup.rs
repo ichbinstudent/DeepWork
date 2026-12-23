@@ -4,13 +4,13 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::import::{
-    CompetitorSummary, ImportDecodeError, competitor_summary_clauses, decode_import_bytes,
-    import_report_clauses,
+    CompetitorSummary, ImportDecodeError, LoadedImport, competitor_summary_clauses,
+    decode_import_bytes, import_report_clauses,
 };
-use deepwork_core::protocol::{ExportBundle, ImportMode, ImportReport};
-use gtk::gio;
+use deepwork_core::protocol::{ExportBundle, ImportMode, ImportReport, MAX_IPC_FRAME};
+use gtk::{gio, glib};
 
-use crate::util::plural;
+use crate::util::{ReadImportError, plural, read_file_bounded_async, write_file_bytes_async};
 use crate::window::Ctx;
 
 fn json_filters() -> gio::ListStore {
@@ -67,6 +67,83 @@ fn format_decode_error(err: &ImportDecodeError) -> String {
     }
 }
 
+#[derive(Debug)]
+enum BackupLoadError {
+    Cancelled,
+    Message(String),
+}
+
+async fn save_export_bundle_async(
+    file: &gio::File,
+    bundle: ExportBundle,
+) -> Result<String, String> {
+    let blocks_len = bundle.blocks.len();
+    let stats_days = bundle.stats.as_ref().map(|s| s.len());
+
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let res = serde_json::to_vec_pretty(&bundle).map(|mut b| {
+            b.push(b'\n');
+            b
+        });
+        let _ = tx.send_blocking(res);
+    });
+    let bytes = match rx.recv().await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return Err(format!("Couldn't format backup JSON: {e}")),
+        Err(_) => return Err("Couldn't format backup JSON: worker exited unexpectedly".into()),
+    };
+
+    if let Err(e) = write_file_bytes_async(file, bytes).await {
+        return Err(format!("Couldn't save backup: {e}"));
+    }
+
+    let name = file
+        .basename()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup.json".into());
+    let blocks_str = plural(blocks_len, "block", "blocks");
+    let msg = if let Some(days) = stats_days {
+        format!(
+            "Exported {blocks_str} and {} of statistics to {name}",
+            plural(days, "day", "days")
+        )
+    } else {
+        format!("Exported {blocks_str} to {name}")
+    };
+    Ok(msg)
+}
+
+async fn load_import_file_async(
+    file: &gio::File,
+    max_bytes: usize,
+) -> Result<LoadedImport, BackupLoadError> {
+    let bytes = match read_file_bounded_async(file, max_bytes, gio::Cancellable::NONE).await {
+        Ok(bytes) => bytes,
+        Err(ReadImportError::Cancelled) => return Err(BackupLoadError::Cancelled),
+        Err(ReadImportError::TooLarge(limit)) => {
+            return Err(BackupLoadError::Message(format_decode_error(
+                &ImportDecodeError::TooLarge { max_bytes: limit },
+            )));
+        }
+        Err(ReadImportError::Io(e)) => {
+            return Err(BackupLoadError::Message(format!(
+                "Couldn't read backup file: {e}"
+            )));
+        }
+    };
+
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(decode_import_bytes(&bytes));
+    });
+    match rx.recv().await {
+        Ok(Ok(loaded)) => Ok(loaded),
+        Ok(Err(err)) => Err(BackupLoadError::Message(format_decode_error(&err))),
+        Err(_) => Err(BackupLoadError::Cancelled),
+    }
+}
+
 /// Prompt the user for a destination JSON file and export configuration (and
 /// optionally full statistics history) from the daemon.
 pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
@@ -87,40 +164,14 @@ pub fn export_dialog(ctx: &Rc<Ctx>, include_stats: bool, default_name: &str) {
                 move |c| c.export_config(include_stats),
                 move |bundle| {
                     let Some(bundle) = bundle else { return };
-                    let bytes = match serde_json::to_vec_pretty(&bundle) {
-                        Ok(mut b) => {
-                            b.push(b'\n');
-                            b
+                    let ctx3 = ctx2.clone();
+                    let file = file.clone();
+                    glib::spawn_future_local(async move {
+                        match save_export_bundle_async(&file, bundle).await {
+                            Ok(msg) => ctx3.toast(&msg),
+                            Err(err) => ctx3.toast_error(&err),
                         }
-                        Err(e) => {
-                            ctx2.toast_error(&format!("Couldn't format backup JSON: {e}"));
-                            return;
-                        }
-                    };
-                    if let Err(e) = file.replace_contents(
-                        &bytes,
-                        None,
-                        false,
-                        gio::FileCreateFlags::REPLACE_DESTINATION,
-                        gio::Cancellable::NONE,
-                    ) {
-                        ctx2.toast_error(&format!("Couldn't save backup: {e}"));
-                        return;
-                    }
-                    let name = file
-                        .basename()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "backup.json".into());
-                    let blocks_str = plural(bundle.blocks.len(), "block", "blocks");
-                    let msg = if let Some(stats) = &bundle.stats {
-                        format!(
-                            "Exported {blocks_str} and {} of statistics to {name}",
-                            plural(stats.len(), "day", "days")
-                        )
-                    } else {
-                        format!("Exported {blocks_str} to {name}")
-                    };
-                    ctx2.toast(&msg);
+                    });
                 },
             );
         },
@@ -142,21 +193,14 @@ pub fn import_dialog(ctx: &Rc<Ctx>) {
         gio::Cancellable::NONE,
         move |res| {
             let Ok(file) = res else { return };
-            let bytes = match file.load_contents(gio::Cancellable::NONE) {
-                Ok((bytes, _)) => bytes,
-                Err(e) => {
-                    ctx.toast_error(&format!("Couldn't read backup file: {e}"));
-                    return;
+            let ctx = ctx.clone();
+            glib::spawn_future_local(async move {
+                match load_import_file_async(&file, MAX_IPC_FRAME).await {
+                    Ok(loaded) => confirm_import(&ctx, loaded.bundle, loaded.competitor),
+                    Err(BackupLoadError::Cancelled) => {}
+                    Err(BackupLoadError::Message(msg)) => ctx.toast_error(&msg),
                 }
-            };
-            let loaded = match decode_import_bytes(&bytes) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    ctx.toast_error(&format_decode_error(&err));
-                    return;
-                }
-            };
-            confirm_import(&ctx, loaded.bundle, loaded.competitor);
+            });
         },
     );
 }

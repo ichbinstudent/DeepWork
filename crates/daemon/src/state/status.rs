@@ -36,7 +36,8 @@ impl Daemon {
         let locked = session_locked || settings_locked;
         let protected = b.protection_active(now, &self.boot_id);
         let paused = b.paused(now);
-        let pomodoro_detail = b.pomodoro_detail_for_window(now, window);
+        let non_manual_active = self.block_non_manual_window_active_at(b, now, mow, zone);
+        let pomodoro_detail = b.pomodoro_detail_for_window_scoped(now, window, non_manual_active);
         let pomodoro = pomodoro_detail.map(|d| (d.phase.is_break(), d.seconds_until_switch));
         let on_break = paused || pomodoro.is_some_and(|p| p.0);
         let enforcing = in_window && !on_break;
@@ -98,6 +99,7 @@ impl Daemon {
                 0.0
             },
             cooldown_claim_until: b.cooldown_claim_until(now).unwrap_or(0.0),
+            cooldown_can_extend: b.cooldown_can_extend(now),
             undo_grace_until: if in_undo_grace {
                 b.rt.undo_grace_until
             } else {
@@ -229,6 +231,8 @@ pub(super) struct BlockStatusWire<'a> {
     effective_app_count: usize,
     cooldown_unlock_at: f64,
     cooldown_claim_until: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cooldown_can_extend: bool,
     undo_grace_until: f64,
     exit_cooldown_until: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +300,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             effective_app_count,
             cooldown_unlock_at,
             cooldown_claim_until,
+            cooldown_can_extend,
             undo_grace_until,
             exit_cooldown_until,
             exit_cooldown_action,
@@ -332,6 +337,7 @@ impl From<BlockStatusWire<'_>> for BlockStatus {
             effective_app_count,
             cooldown_unlock_at,
             cooldown_claim_until,
+            cooldown_can_extend,
             undo_grace_until,
             exit_cooldown_until,
             exit_cooldown_action,

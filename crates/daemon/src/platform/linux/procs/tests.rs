@@ -872,16 +872,60 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     // --- Flatpak ---
     let fp_root = base.join("flatpak");
     let app_files = fp_root.join("app/org.mozilla.firefox/x86_64/stable/abcdef/files");
-    fs::create_dir_all(&app_files).unwrap();
+    let app_bin_dir = app_files.join("bin");
+    fs::create_dir_all(&app_bin_dir).unwrap();
+    let app_exe_file = app_bin_dir.join("firefox");
+    fs::write(&app_exe_file, b"elf").unwrap();
+    let app_exe_meta = fs::metadata(&app_exe_file).unwrap();
+
+    let runtime_files = fp_root.join("runtime/org.freedesktop.Platform/x86_64/23.08/123456/files");
+    let runtime_bin_dir = runtime_files.join("bin");
+    fs::create_dir_all(&runtime_bin_dir).unwrap();
+    let runtime_exe_file = runtime_bin_dir.join("python3");
+    fs::write(&runtime_exe_file, b"elf").unwrap();
+    let runtime_exe_meta = fs::metadata(&runtime_exe_file).unwrap();
+
+    let decoy_exe_file = base.join("decoy-game");
+    fs::write(&decoy_exe_file, b"elf").unwrap();
+    let decoy_exe_meta = fs::metadata(&decoy_exe_file).unwrap();
+
     let canonical_fp_root = fs::canonicalize(&fp_root).unwrap();
     let fp_root_str = canonical_fp_root.to_str().unwrap();
 
+    let fp_exe = ExeIdentity {
+        path: "/app/bin/firefox",
+        system_exe: true,
+        dev: app_exe_meta.dev(),
+        ino: app_exe_meta.ino(),
+    };
+    let fp_runtime_exe = ExeIdentity {
+        path: "/usr/bin/python3",
+        system_exe: true,
+        dev: runtime_exe_meta.dev(),
+        ino: runtime_exe_meta.ino(),
+    };
+
     let fp_info = "[Application]\nname=org.mozilla.firefox\n";
     let fp_mountinfo = format!(
-        "50 40 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
+        "10 1 0:50 / / rw,nosuid,nodev - tmpfs tmpfs rw\n\
+         20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
+         40 10 8:1 {fp_root_str}/runtime/org.freedesktop.Platform/x86_64/23.08/123456/files /usr ro,nosuid,nodev - ext4 /dev/sda1 rw\n\
+         50 10 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
     );
     assert!(verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
+        fp_info,
+        &fp_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Legitimate Flatpak runtime interpreter under /usr/bin mounted from /var/lib/flatpak/runtime/.
+    assert!(verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_runtime_exe,
         fp_info,
         &fp_mountinfo,
         &fp_root,
@@ -891,12 +935,78 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
 
     // Btrfs subvolume prefix in mountinfo root is stripped using super_options.
     let fp_btrfs_mountinfo = format!(
-        "50 40 0:30 /@{fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - btrfs /dev/sda2 rw,subvol=/@\n"
+        "20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
+         50 40 0:30 /@{fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - btrfs /dev/sda2 rw,subvol=/@\n"
     );
     assert!(verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
         fp_info,
         &fp_btrfs_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Non-root-owned executable (system_exe = false) fails.
+    let fp_user_exe = ExeIdentity {
+        system_exe: false,
+        ..fp_exe
+    };
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_user_exe,
+        fp_info,
+        &fp_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Writable /.flatpak-info inside a private rw tmpfs (unshare -rm spoof) fails.
+    let fp_rw_info_mountinfo = format!(
+        "10 1 0:50 / / rw,nosuid,nodev - tmpfs tmpfs rw\n\
+         50 10 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
+    );
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_exe,
+        fp_info,
+        &fp_rw_info_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Host binary executed outside /app and verified Flatpak runtime fails.
+    let fp_host_exe = ExeIdentity {
+        path: "/usr/bin/game",
+        system_exe: true,
+        dev: decoy_exe_meta.dev(),
+        ino: decoy_exe_meta.ino(),
+    };
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_host_exe,
+        fp_info,
+        &fp_mountinfo,
+        &fp_root,
+        Some(&app_files),
+        uid,
+    ));
+
+    // Decoy executable with mismatched (dev, ino) at /app/bin/firefox fails.
+    let fp_mismatched_ino = ExeIdentity {
+        path: "/app/bin/firefox",
+        system_exe: true,
+        dev: decoy_exe_meta.dev(),
+        ino: decoy_exe_meta.ino(),
+    };
+    assert!(!verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_mismatched_ino,
+        fp_info,
+        &fp_mountinfo,
         &fp_root,
         Some(&app_files),
         uid,
@@ -905,6 +1015,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     // Wrong UID (simulating user-installed ~/.local/share/flatpak) fails.
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
         fp_info,
         &fp_mountinfo,
         &fp_root,
@@ -915,6 +1026,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     // Mismatched .flatpak-info name fails.
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
         "[Application]\nname=com.other.App\n",
         &fp_mountinfo,
         &fp_root,
@@ -924,10 +1036,12 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
 
     // Untrusted tmpfs or spoofed prefix fails.
     let spoofed_tmpfs = format!(
-        "50 40 0:99 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro - tmpfs tmpfs rw\n"
+        "20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
+         50 40 0:99 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro - tmpfs tmpfs rw\n"
     );
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
         fp_info,
         &spoofed_tmpfs,
         &fp_root,
@@ -935,10 +1049,12 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         uid,
     ));
     let spoofed_prefix = format!(
-        "50 40 8:1 /tmp/fake{fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro - ext4 /dev/sda1 rw\n"
+        "20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
+         50 40 8:1 /tmp/fake{fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro - ext4 /dev/sda1 rw\n"
     );
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
         fp_info,
         &spoofed_prefix,
         &fp_root,
@@ -951,6 +1067,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     fs::create_dir_all(&decoy_app).unwrap();
     assert!(!verify_flatpak_sandbox(
         "org.mozilla.firefox",
+        &fp_exe,
         fp_info,
         &fp_mountinfo,
         &fp_root,
@@ -962,6 +1079,9 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     let snap_root = base.join("snap");
     let snap_rev = snap_root.join("obsidian/42");
     fs::create_dir_all(&snap_rev).unwrap();
+    let snap_exe_file = snap_rev.join("obsidian");
+    fs::write(&snap_exe_file, b"elf").unwrap();
+    let snap_exe_meta = fs::metadata(&snap_exe_file).unwrap();
     let canonical_snap_root = fs::canonicalize(&snap_root).unwrap();
     let snap_root_str = canonical_snap_root.to_str().unwrap();
 
@@ -970,11 +1090,68 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         "10 1 7:1 / / ro,relatime - squashfs /dev/loop1 ro\n\
          20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime shared:2 - squashfs /dev/loop2 ro\n"
     );
+    let squashfs_root_dev = libc::makedev(7, 1);
+    let host_root_dev = libc::makedev(8, 1);
+
+    // Non-root-owned executable in a strict snap (system_exe = false) -> REJECTED!
+    let strict_user_exe = ExeIdentity {
+        path: "/usr/bin/env",
+        system_exe: false,
+        dev: squashfs_root_dev,
+        ino: 123,
+    };
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &strict_user_exe,
+        &strict_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+
+    // User-owned blocked binary with squashfs root spoof -> REJECTED!
+    let strict_spoof_user_bin = ExeIdentity {
+        path: "/home/user/blocked-marker",
+        system_exe: false,
+        dev: decoy_exe_meta.dev(),
+        ino: decoy_exe_meta.ino(),
+    };
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &strict_spoof_user_bin,
+        &strict_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+
+    // Host root-owned binary on ext4 (dev 8:1 != squashfs root 7:1) -> REJECTED!
+    let strict_spoof_host_bin = ExeIdentity {
+        path: "/usr/bin/game",
+        system_exe: true,
+        dev: host_root_dev,
+        ino: 456,
+    };
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &strict_spoof_host_bin,
+        &strict_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+
+    // Approved root-owned base snap runtime binary on the squashfs root device -> ACCEPTED!
+    let strict_base_exe = ExeIdentity {
+        path: "/usr/bin/env",
+        system_exe: true,
+        dev: squashfs_root_dev,
+        ino: 123,
+    };
     assert!(verify_snap_sandbox(
         "obsidian",
         "obsidian",
-        "/usr/bin/env",
-        false,
+        &strict_base_exe,
         &strict_snap_mountinfo,
         &snap_root,
         uid,
@@ -985,32 +1162,61 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
         "10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
          20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime shared:2 - squashfs /dev/loop2 ro\n"
     );
+    let snap_bin_path = format!("{snap_root_str}/obsidian/42/obsidian");
+    let classic_snap_exe = ExeIdentity {
+        path: &snap_bin_path,
+        system_exe: true,
+        dev: snap_exe_meta.dev(),
+        ino: snap_exe_meta.ino(),
+    };
     assert!(verify_snap_sandbox(
         "obsidian",
         "obsidian",
-        &format!("{snap_root_str}/obsidian/42/obsidian"),
-        true,
+        &classic_snap_exe,
         &classic_snap_mountinfo,
         &snap_root,
         uid,
     ));
 
     // Spoofed user scope on a host where `/snap/obsidian/42` is mounted: ext4 `/` + non-snap exe -> REJECTED!
+    let host_game_exe = ExeIdentity {
+        path: "/usr/bin/game",
+        system_exe: true,
+        dev: decoy_exe_meta.dev(),
+        ino: decoy_exe_meta.ino(),
+    };
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
-        "/usr/bin/game",
-        true,
+        &host_game_exe,
         &classic_snap_mountinfo,
         &snap_root,
         uid,
     ));
     // Non-root-owned exe even with matching path string -> REJECTED!
+    let classic_user_exe = ExeIdentity {
+        system_exe: false,
+        ..classic_snap_exe
+    };
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
-        &format!("{snap_root_str}/obsidian/42/obsidian"),
-        false,
+        &classic_user_exe,
+        &classic_snap_mountinfo,
+        &snap_root,
+        uid,
+    ));
+    // Mismatched (dev, ino) at snap path -> REJECTED!
+    let classic_mismatched_ino = ExeIdentity {
+        path: &snap_bin_path,
+        system_exe: true,
+        dev: decoy_exe_meta.dev(),
+        ino: decoy_exe_meta.ino(),
+    };
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &classic_mismatched_ino,
         &classic_snap_mountinfo,
         &snap_root,
         uid,
@@ -1023,8 +1229,7 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
-        "/usr/bin/env",
-        false,
+        &strict_base_exe,
         &fake_snap_fs,
         &snap_root,
         uid,
@@ -1033,12 +1238,360 @@ fn verifies_flatpak_and_snap_sandboxes_from_mountinfo() {
     assert!(!verify_snap_sandbox(
         "obsidian",
         "obsidian",
-        "/usr/bin/env",
-        false,
+        &strict_base_exe,
         &strict_snap_mountinfo,
         &snap_root,
         wrong_uid,
     ));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn verify_snap_sandbox_validates_snap_yaml_pkg_and_app() {
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-linux-snap-yaml-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let snap_root = base.join("snap");
+    let snap_rev = snap_root.join("obsidian/42");
+    fs::create_dir_all(snap_rev.join("bin")).unwrap();
+    fs::create_dir_all(snap_rev.join("lib")).unwrap();
+    fs::create_dir_all(snap_rev.join("meta")).unwrap();
+
+    let obsidian_bin = snap_rev.join("bin/obsidian");
+    let helper_bin = snap_rev.join("bin/helper");
+    let core_bin = snap_rev.join("lib/obsidian-core");
+    fs::write(&obsidian_bin, b"elf").unwrap();
+    fs::write(&helper_bin, b"elf").unwrap();
+    fs::write(&core_bin, b"elf").unwrap();
+    fs::write(
+        snap_rev.join("meta/snap.yaml"),
+        "\
+name: obsidian
+version: '1.5.12'
+apps:
+  obsidian:
+    command: bin/obsidian
+    command-chain:
+      - snap/command-chain/desktop-launch
+  helper:
+    command: bin/helper
+",
+    )
+    .unwrap();
+
+    let uid = fs::metadata(&base).unwrap().uid();
+    let canonical_snap_root = fs::canonicalize(&snap_root).unwrap();
+    let snap_root_str = canonical_snap_root.to_str().unwrap();
+    let mountinfo = format!(
+        "10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+         20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime - squashfs /dev/loop2 ro\n"
+    );
+
+    let obs_meta = fs::metadata(&obsidian_bin).unwrap();
+    let obs_path = format!("{snap_root_str}/obsidian/42/bin/obsidian");
+    let obs_exe = ExeIdentity {
+        path: &obs_path,
+        system_exe: true,
+        dev: obs_meta.dev(),
+        ino: obs_meta.ino(),
+    };
+    assert!(verify_snap_sandbox(
+        "obsidian", "obsidian", &obs_exe, &mountinfo, &snap_root, uid
+    ));
+
+    // Internal helper binary exec'd by wrapper under the same snap is accepted for a declared app.
+    let core_meta = fs::metadata(&core_bin).unwrap();
+    let core_path = format!("{snap_root_str}/obsidian/42/lib/obsidian-core");
+    let core_exe = ExeIdentity {
+        path: &core_path,
+        system_exe: true,
+        dev: core_meta.dev(),
+        ino: core_meta.ino(),
+    };
+    assert!(verify_snap_sandbox(
+        "obsidian", "obsidian", &core_exe, &mountinfo, &snap_root, uid
+    ));
+
+    // Undeclared <app> in snap.yaml -> REJECTED!
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "nonexistent",
+        &obs_exe,
+        &mountinfo,
+        &snap_root,
+        uid
+    ));
+
+    // Binary belonging exclusively to a different app (`helper`) -> REJECTED for `obsidian`!
+    let helper_meta = fs::metadata(&helper_bin).unwrap();
+    let helper_path = format!("{snap_root_str}/obsidian/42/bin/helper");
+    let helper_exe = ExeIdentity {
+        path: &helper_path,
+        system_exe: true,
+        dev: helper_meta.dev(),
+        ino: helper_meta.ino(),
+    };
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &helper_exe,
+        &mountinfo,
+        &snap_root,
+        uid
+    ));
+    assert!(verify_snap_sandbox(
+        "obsidian",
+        "helper",
+        &helper_exe,
+        &mountinfo,
+        &snap_root,
+        uid
+    ));
+
+    // Mismatched `name:` in snap.yaml -> REJECTED!
+    fs::write(
+        snap_rev.join("meta/snap.yaml"),
+        "name: other-pkg\napps:\n  obsidian:\n    command: bin/obsidian\n",
+    )
+    .unwrap();
+    assert!(!verify_snap_sandbox(
+        "obsidian", "obsidian", &obs_exe, &mountinfo, &snap_root, uid
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn killer_enforce_terminates_flatpak_and_snap_spoofs_and_unverified_siblings() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::procs::{AppRules, Killer};
+
+    struct FakeTable(Vec<Proc>, Arc<Mutex<Vec<u32>>>);
+    impl ProcessTable for FakeTable {
+        fn list(&self) -> Vec<Proc> {
+            self.0.clone()
+        }
+        fn knows_apps(&self) -> bool {
+            true
+        }
+        fn terminate(&self, processes: &[Proc], _force: bool) {
+            let mut log = self.1.lock().unwrap();
+            log.extend(processes.iter().map(|p| p.pid));
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-linux-sandbox-e2e-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let uid = fs::metadata(&base).unwrap().uid();
+
+    let fp_root = base.join("flatpak");
+    let fp_app_files = fp_root.join("app/org.mozilla.firefox/x86_64/stable/abcdef/files");
+    fs::create_dir_all(fp_app_files.join("bin")).unwrap();
+    let fp_real_bin = fp_app_files.join("bin/firefox");
+    fs::write(&fp_real_bin, b"elf").unwrap();
+    let fp_real_meta = fs::metadata(&fp_real_bin).unwrap();
+
+    let blocked_bin = base.join("blocked-marker");
+    fs::write(&blocked_bin, b"elf").unwrap();
+    let blocked_meta = fs::metadata(&blocked_bin).unwrap();
+
+    let snap_root = base.join("snap");
+    let snap_rev = snap_root.join("obsidian/42");
+    fs::create_dir_all(&snap_rev).unwrap();
+    let snap_real_bin = snap_rev.join("obsidian");
+    fs::write(&snap_real_bin, b"elf").unwrap();
+    let snap_real_meta = fs::metadata(&snap_real_bin).unwrap();
+
+    let fp_root_str = fs::canonicalize(&fp_root)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let snap_root_str = fs::canonicalize(&snap_root)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Flatpak spoof: unshare -rm mountinfo with rw tmpfs / (forged /.flatpak-info),
+    //    bind-mounted /app, and user-owned blocked binary.
+    let fp_spoof_mountinfo = format!(
+        "10 1 0:50 / / rw,nosuid,nodev - tmpfs tmpfs rw\n\
+         50 10 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
+    );
+    let fp_spoof_exe = ExeIdentity {
+        path: "/home/user/blocked-marker",
+        system_exe: false,
+        dev: blocked_meta.dev(),
+        ino: blocked_meta.ino(),
+    };
+    let fp_spoof_verified = verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_spoof_exe,
+        "[Application]\nname=org.mozilla.firefox\n",
+        &fp_spoof_mountinfo,
+        &fp_root,
+        Some(&fp_app_files),
+        uid,
+    );
+    assert!(!fp_spoof_verified);
+
+    // Legitimate Flatpak process in the same scope.
+    let fp_real_mountinfo = format!(
+        "10 1 0:50 / / rw,nosuid,nodev - tmpfs tmpfs rw\n\
+         20 10 0:51 /info /.flatpak-info ro,nosuid,nodev - tmpfs tmpfs rw\n\
+         50 10 8:1 {fp_root_str}/app/org.mozilla.firefox/x86_64/stable/abcdef/files /app ro,nosuid,nodev - ext4 /dev/sda1 rw\n"
+    );
+    let fp_real_exe = ExeIdentity {
+        path: "/app/bin/firefox",
+        system_exe: true,
+        dev: fp_real_meta.dev(),
+        ino: fp_real_meta.ino(),
+    };
+    let fp_real_verified = verify_flatpak_sandbox(
+        "org.mozilla.firefox",
+        &fp_real_exe,
+        "[Application]\nname=org.mozilla.firefox\n",
+        &fp_real_mountinfo,
+        &fp_root,
+        Some(&fp_app_files),
+        uid,
+    );
+    assert!(fp_real_verified);
+
+    // 2. Snap spoof: squashfs / + /snap/obsidian/42 with user-owned blocked binary.
+    let snap_spoof_mountinfo = format!(
+        "10 1 7:1 / / ro,relatime - squashfs /dev/loop1 ro\n\
+         20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime - squashfs /dev/loop2 ro\n"
+    );
+    let snap_spoof_exe = ExeIdentity {
+        path: "/home/user/blocked-marker",
+        system_exe: false,
+        dev: blocked_meta.dev(),
+        ino: blocked_meta.ino(),
+    };
+    let snap_spoof_verified = verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &snap_spoof_exe,
+        &snap_spoof_mountinfo,
+        &snap_root,
+        uid,
+    );
+    assert!(!snap_spoof_verified);
+
+    let snap_real_path = format!("{snap_root_str}/obsidian/42/obsidian");
+    let snap_real_exe = ExeIdentity {
+        path: &snap_real_path,
+        system_exe: true,
+        dev: snap_real_meta.dev(),
+        ino: snap_real_meta.ino(),
+    };
+    let snap_real_verified = verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &snap_real_exe,
+        &snap_spoof_mountinfo,
+        &snap_root,
+        uid,
+    );
+    assert!(snap_real_verified);
+
+    let processes = vec![
+        // Legitimate verified Flatpak app (spared).
+        Proc {
+            pid: 5000,
+            ppid: 2,
+            comm: "firefox".into(),
+            exe: "/app/bin/firefox".into(),
+            system_exe: true,
+            app_id: Some("org.mozilla.firefox".into()),
+            app_unit: Some("app-flatpak-org.mozilla.firefox-5000.scope".into()),
+            verified_sandbox_id: fp_real_verified.then(|| "flatpak:org.mozilla.firefox".into()),
+            mnt_ns: Some(4026532001),
+            start_time: 1,
+            ..Default::default()
+        },
+        // 5001: unshare -rm Flatpak spoof -> terminated.
+        Proc {
+            pid: 5001,
+            ppid: 2,
+            comm: "blocked-marker".into(),
+            exe: "/home/user/blocked-marker".into(),
+            system_exe: false,
+            app_id: Some("org.mozilla.firefox".into()),
+            app_unit: Some("app-flatpak-org.mozilla.firefox-5001.scope".into()),
+            verified_sandbox_id: fp_spoof_verified.then(|| "flatpak:org.mozilla.firefox".into()),
+            mnt_ns: Some(4026539001),
+            start_time: 1,
+            ..Default::default()
+        },
+        // 5002: unverified sibling in the SAME scope as legitimate Flatpak 5000 -> terminated.
+        Proc {
+            pid: 5002,
+            ppid: 2,
+            comm: "blocked-marker".into(),
+            exe: "/home/user/blocked-marker".into(),
+            system_exe: false,
+            app_id: Some("org.mozilla.firefox".into()),
+            app_unit: Some("app-flatpak-org.mozilla.firefox-5000.scope".into()),
+            verified_sandbox_id: None,
+            mnt_ns: Some(4026531840),
+            start_time: 1,
+            ..Default::default()
+        },
+        // Legitimate verified Snap app (spared).
+        Proc {
+            pid: 6000,
+            ppid: 2,
+            comm: "obsidian".into(),
+            exe: snap_real_path,
+            system_exe: true,
+            app_id: Some("obsidian_obsidian".into()),
+            app_unit: Some("snap.obsidian.obsidian-6000.scope".into()),
+            verified_sandbox_id: snap_real_verified.then(|| "snap:obsidian_obsidian".into()),
+            mnt_ns: Some(4026532002),
+            start_time: 1,
+            ..Default::default()
+        },
+        // 6001: squashfs-root Snap spoof with user-owned binary -> terminated.
+        Proc {
+            pid: 6001,
+            ppid: 2,
+            comm: "blocked-marker".into(),
+            exe: "/home/user/blocked-marker".into(),
+            system_exe: false,
+            app_id: Some("obsidian_obsidian".into()),
+            app_unit: Some("snap.obsidian.obsidian-6000.scope".into()),
+            verified_sandbox_id: snap_spoof_verified.then(|| "snap:obsidian_obsidian".into()),
+            mnt_ns: Some(4026539002),
+            start_time: 1,
+            ..Default::default()
+        },
+    ];
+
+    let killed = Arc::new(Mutex::new(Vec::new()));
+    let mut killer = Killer::new(Box::new(FakeTable(processes, killed.clone())));
+    let rules = AppRules {
+        allow_only: vec![(
+            vec![
+                "flatpak:org.mozilla.firefox".into(),
+                "snap:obsidian_obsidian".into(),
+            ],
+            "Focus".into(),
+        )],
+        ..Default::default()
+    };
+    killer.enforce(&rules);
+    assert_eq!(*killed.lock().unwrap(), vec![5001, 5002, 6001]);
 
     let _ = fs::remove_dir_all(&base);
 }
