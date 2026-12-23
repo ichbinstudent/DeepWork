@@ -659,7 +659,7 @@ impl Enforcer {
         reported
     }
 
-    fn record_lock_result(&mut self, res: Result<(), String>) -> Option<&str> {
+    pub(crate) fn record_lock_result(&mut self, res: Result<(), String>) -> Option<&str> {
         match res {
             Ok(()) => {
                 self.last_lock_error = None;
