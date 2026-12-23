@@ -107,18 +107,17 @@ fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button
 /// registering multiple `adw::Application` instances in the same process fails on Windows.
 pub(crate) fn test_app() -> adw::Application {
     thread_local! {
-        static APP: std::cell::OnceCell<adw::Application> = const { std::cell::OnceCell::new() };
+        static APP: std::cell::LazyCell<adw::Application> = const {
+            std::cell::LazyCell::new(|| {
+                let app = adw::Application::builder()
+                    .flags(gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+                app.register(gio::Cancellable::NONE).unwrap();
+                app
+            })
+        };
     }
-    APP.with(|cell| {
-        cell.get_or_init(|| {
-            let app = adw::Application::builder()
-                .flags(gio::ApplicationFlags::NON_UNIQUE)
-                .build();
-            app.register(gio::Cancellable::NONE).unwrap();
-            app
-        })
-        .clone()
-    })
+    APP.with(|app| (**app).clone())
 }
 
 pub(crate) fn build_test_ctx(blocks: Vec<BlockStatus>) -> (adw::Application, Rc<Store>, Rc<Ctx>) {
