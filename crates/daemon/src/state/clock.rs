@@ -336,11 +336,11 @@ fn shift_block_for_clock_jump(
     if b.rt.cooldown_unlock_at > 0.0
         && b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW > jump.real_now
     {
-        if b.rt.cooldown_first_ready_at <= 0.0 {
-            b.rt.cooldown_first_ready_at = b.rt.cooldown_unlock_at;
+        if b.rt.cooldown_unlock_first_ready_at <= 0.0 {
+            b.rt.cooldown_unlock_first_ready_at = b.rt.cooldown_unlock_at;
         }
         b.rt.cooldown_unlock_at += jump.skew;
-        b.rt.cooldown_first_ready_at += jump.skew;
+        b.rt.cooldown_unlock_first_ready_at += jump.skew;
     }
     for cd in b.rt.exit_cooldowns.values_mut() {
         if cd.until > 0.0 && cd.until + EXIT_COOLDOWN_GRACE > jump.real_now {

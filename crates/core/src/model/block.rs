@@ -7,8 +7,7 @@ use super::custom_list::CustomList;
 use super::lock::{
     COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
     DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_MAX_EXTENSIONS,
-    EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, UnlockScope,
-    random_text,
+    EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, random_text,
 };
 use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
@@ -341,10 +340,6 @@ impl BlockConfig {
         ids.into_iter().filter_map(crate::lists::get).collect()
     }
 
-    pub fn blocks_nothing(&self) -> bool {
-        self.blocks_nothing_with(&[])
-    }
-
     pub fn blocks_nothing_with(&self, custom_lists: &[CustomList]) -> bool {
         if self.allowed_websites().is_some() || self.allowed_apps().is_some() {
             return false;
@@ -617,14 +612,15 @@ pub struct BlockRuntime {
     /// Timestamp when a pending [`LockKind::Cooldown`] unlock finishes counting
     /// down and enters its claim window (`0.0` = no pending request).
     pub cooldown_unlock_at: f64,
-    /// Initial ready timestamp when the pending cooldown unlock was first armed,
-    /// used to bound total armed lifetime across claim-window extensions (`0.0`
-    /// when unarmed or loaded from a legacy runtime file).
+    /// Initial maturity timestamp when the current [`LockKind::Cooldown`] unlock
+    /// request first became ready, used to bound total armed lifetime across
+    /// claim-window extensions (`0.0` = unset / fallback to `cooldown_unlock_at`).
     #[serde(default)]
-    pub cooldown_first_ready_at: f64,
-    /// Number of times the current cooldown unlock claim window has been extended.
+    pub cooldown_unlock_first_ready_at: f64,
+    /// Number of times the current [`LockKind::Cooldown`] unlock claim window has
+    /// been extended.
     #[serde(default)]
-    pub cooldown_extensions: u32,
+    pub cooldown_unlock_extensions: u32,
     /// End of the short undo grace window after starting a `Strict` or
     /// `Hardcore` session (`0.0` = not in grace window).
     pub undo_grace_until: f64,
@@ -639,24 +635,29 @@ pub struct BlockRuntime {
 }
 
 impl BlockRuntime {
-    /// Clears all pending cooldown unlock state. Returns `true` if any cooldown
-    /// unlock field was previously set.
+    /// Returns `true` if any [`LockKind::Cooldown`] unlock state is currently set.
+    pub fn has_cooldown_unlock(&self) -> bool {
+        self.cooldown_unlock_at != 0.0
+            || self.cooldown_unlock_first_ready_at != 0.0
+            || self.cooldown_unlock_extensions != 0
+    }
+
+    /// Clears any pending or ready [`LockKind::Cooldown`] unlock state.
+    /// Returns `true` if any cooldown unlock field was previously set.
     pub fn clear_cooldown_unlock(&mut self) -> bool {
-        let had = self.cooldown_unlock_at != 0.0
-            || self.cooldown_first_ready_at != 0.0
-            || self.cooldown_extensions != 0;
+        let had = self.has_cooldown_unlock();
         self.cooldown_unlock_at = 0.0;
-        self.cooldown_first_ready_at = 0.0;
-        self.cooldown_extensions = 0;
+        self.cooldown_unlock_first_ready_at = 0.0;
+        self.cooldown_unlock_extensions = 0;
         had
     }
 
     /// Effective initial ready timestamp for an armed cooldown unlock, falling
     /// back to `cooldown_unlock_at` for legacy runtime files that predate
-    /// `cooldown_first_ready_at`.
+    /// `cooldown_unlock_first_ready_at`.
     pub fn cooldown_effective_first_ready_at(&self) -> f64 {
-        if self.cooldown_first_ready_at > 0.0 {
-            self.cooldown_first_ready_at
+        if self.cooldown_unlock_first_ready_at > 0.0 {
+            self.cooldown_unlock_first_ready_at
         } else {
             self.cooldown_unlock_at
         }
@@ -668,7 +669,7 @@ impl BlockRuntime {
         self.cooldown_unlock_at > 0.0
             && now >= self.cooldown_unlock_at
             && now < self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
-            && self.cooldown_extensions < COOLDOWN_CLAIM_MAX_EXTENSIONS
+            && self.cooldown_unlock_extensions < COOLDOWN_CLAIM_MAX_EXTENSIONS
             && now < self.cooldown_effective_first_ready_at() + COOLDOWN_CLAIM_MAX_LIFETIME
     }
 }
@@ -831,13 +832,8 @@ impl Block {
     }
 
     /// Timestamp of the next upcoming scheduled window start after `now`
-    /// (weekly schedule or one-off session), ignoring weekly starts covered by
-    /// `skip_until` or `schedule_paused_until`.
-    pub fn next_sched_start(&self, now: f64) -> Option<f64> {
-        self.next_sched_start_in(now, &current_zone())
-    }
-
-    /// [`Block::next_sched_start`] in the given time zone.
+    /// (weekly schedule or one-off session) in the given time zone, ignoring
+    /// weekly starts covered by `skip_until` or `schedule_paused_until`.
     pub fn next_sched_start_in(&self, now: f64, zone: &TimeZone) -> Option<f64> {
         let weekly = self.next_weekly_sched_start_in(now, zone);
         let one_off = self.next_one_off_start(now);
@@ -847,7 +843,7 @@ impl Block {
         }
     }
 
-    /// [`Block::next_sched_start`] using a precomputed [`CompiledSchedule`]
+    /// [`Block::next_sched_start_in`] using a precomputed [`CompiledSchedule`]
     /// and `mow = minute_of_week_in(now, zone)`.
     pub fn next_sched_start_at(
         &self,
@@ -1062,11 +1058,7 @@ impl Block {
         self.paused(now) || self.pomodoro_for_window(now, window).is_some_and(|p| p.0)
     }
 
-    pub fn enforcing(&self, now: f64) -> bool {
-        self.in_window(now) && !self.on_break(now)
-    }
-
-    /// [`Block::enforcing`] computed from an already-resolved active `window`.
+    /// Whether the block is actively enforcing for an already-resolved active `window`.
     pub fn enforcing_for_window(&self, now: f64, window: Option<(f64, f64)>) -> bool {
         window.is_some() && !self.on_break_for_window(now, window)
     }
@@ -1221,14 +1213,6 @@ impl Block {
             && self.rt.settings_unlocked_until <= now
     }
 
-    /// Whether the given unlock scope is currently locked.
-    pub fn locked_for(&self, scope: UnlockScope, now: f64, boot_id: &str) -> bool {
-        match scope {
-            UnlockScope::Session => self.session_locked(now, boot_id),
-            UnlockScope::Settings => self.settings_locked(now, boot_id),
-        }
-    }
-
     /// Whether either the active session or settings protection is currently locked.
     pub fn locked(&self, now: f64, boot_id: &str) -> bool {
         self.session_locked(now, boot_id) || self.settings_locked(now, boot_id)
@@ -1287,11 +1271,6 @@ impl Block {
     /// Whether this block has an active daily usage limit configured.
     pub fn usage_limit_active(&self) -> bool {
         self.config.usage_limit_enabled && self.config.usage_limit_minutes > 0
-    }
-
-    /// Active usage seconds metered today in the current time zone.
-    pub fn usage_used_today(&self, now: f64) -> f64 {
-        self.usage_used_today_in(now, &current_zone())
     }
 
     /// Active usage seconds metered today in `zone`.

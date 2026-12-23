@@ -240,6 +240,125 @@ jobs:
           rustup target add aarch64-pc-windows-msvc
           cargo clippy --target aarch64-pc-windows-msvc -p deepwork-core -p deepwork-daemon --all-targets --locked -- -D warnings
 
+  # Windows GUI lint and unit tests run in parallel with windows-app so
+  # contributors get fast feedback without blocking installer packaging or E2E.
+  windows-gui-check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: MSYS2 cache key and packages
+        id: msys-week
+        shell: pwsh
+        run: |
+          "week=$(Get-Date -UFormat '%Y-W%V')" >> $env:GITHUB_OUTPUT
+          $setupShas = @(
+            Select-String -Path .github/workflows/ci.yml -Pattern 'msys2/setup-msys2@([0-9a-f]{40})\b' -AllMatches |
+              ForEach-Object { $_.Matches } |
+              ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } |
+              Select-Object -Unique
+          )
+          if ($setupShas.Count -ne 1) {
+            throw "Expected 1 unique msys2/setup-msys2 SHA in .github/workflows/ci.yml, found $($setupShas.Count)"
+          }
+          "setup_sha=$($setupShas[0].Substring(0, 7))" >> $env:GITHUB_OUTPUT
+          $packages = Get-Content .github/msys2-packages.txt |
+            ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
+            Where-Object { $_ -ne '' }
+          if (-not $packages) { throw '.github/msys2-packages.txt has no packages' }
+          "pacboy=$($packages -join ' ')" >> $env:GITHUB_OUTPUT
+      - name: Cache MSYS2 environment
+        id: msys-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/msys64
+            ${{ runner.temp }}/setup-msys2
+          key: msys2-env-v4-x64-UCRT64-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-${{ steps.msys-week.outputs.week }}
+          restore-keys: |
+            msys2-env-v4-x64-UCRT64-${{ steps.msys-week.outputs.setup_sha }}-${{ hashFiles('.github/msys2-packages.txt') }}-
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        if: steps.msys-cache.outputs.cache-hit != 'true'
+        with:
+          location: ${{ runner.temp }}
+          msystem: UCRT64
+          update: true
+          cache: false
+          pacboy: ${{ steps.msys-week.outputs.pacboy }}
+      - name: Normalize MSYS2 wrapper for cache
+        if: steps.msys-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $wrapperSrc = @(
+            Get-ChildItem -Path $env:RUNNER_TEMP -Directory -Filter 'setup-msys2-*' -ErrorAction SilentlyContinue |
+              Where-Object { Test-Path -Path (Join-Path $_.FullName 'msys2.cmd') -PathType Leaf }
+          )
+          if ($wrapperSrc.Count -ne 1) {
+            throw "Expected 1 setup-msys2-* directory containing msys2.cmd under $env:RUNNER_TEMP, found $($wrapperSrc.Count)"
+          }
+          $wrapperDest = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          Remove-Item -Path $wrapperDest -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $wrapperDest -Force | Out-Null
+          Copy-Item -Path (Join-Path $wrapperSrc[0].FullName '*') -Destination $wrapperDest -Recurse -Force
+          $wrapperCmd = Join-Path $wrapperDest 'msys2.cmd'
+          if (-not (Test-Path -Path $wrapperCmd -PathType Leaf)) {
+            throw "Expected MSYS2 wrapper at $wrapperCmd after normalization"
+          }
+      - name: Trim MSYS2 package archives
+        if: steps.msys-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: Remove-Item "${{ runner.temp }}\msys64\var\cache\pacman\pkg\*" -Force -ErrorAction SilentlyContinue
+      - name: Activate cached MSYS2
+        if: steps.msys-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $wrapperDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          $wrapperCmd = Join-Path $wrapperDir 'msys2.cmd'
+          if (-not (Test-Path -Path $wrapperCmd -PathType Leaf)) {
+            throw "Cached MSYS2 wrapper not found at $wrapperCmd"
+          }
+          $wrapperDir >> $env:GITHUB_PATH
+          "MSYSTEM=UCRT64" >> $env:GITHUB_ENV
+      - name: Fingerprint the Windows app build environment
+        id: app-cache-key
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          fingerprint=$(
+            {
+              rustc -vV &&
+              cargo -V &&
+              LC_ALL=C pacman -Q
+            } | sha256sum
+          )
+          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+      # Keep check/test artifacts in a distinct cache prefix so they do not
+      # pollute windows-app release caches, while still seeding .cargo-gnu on cold runs.
+      - name: Cache Windows GUI check dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target-gnu
+            .cargo-gnu
+          key: app-ci-check-v2-x64-UCRT64-${{ steps.app-cache-key.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*') }}
+          restore-keys: |
+            app-ci-check-v2-x64-UCRT64-${{ steps.app-cache-key.outputs.fingerprint }}-
+            app-ci-v2-x64-UCRT64-
+      - name: Clippy the app
+        shell: msys2 {0}
+        env:
+          CARGO_TARGET_DIR: target-gnu
+          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
+        run: cargo clippy --locked -p deepwork --all-targets -- -D warnings
+      - name: Test the app
+        shell: msys2 {0}
+        env:
+          CARGO_TARGET_DIR: target-gnu
+          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
+        run: cargo test --locked -p deepwork
+
   # The GTK app for Windows (built with MSYS2, natively for x64 and ARM64),
   # the installer, then an end-to-end test of it: install, block, check,
   # update, uninstall, with screenshots.
@@ -366,81 +485,23 @@ jobs:
           key: app-ci-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.app-cache-key.outputs.fingerprint }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*') }}
           restore-keys: |
             app-ci-v2-${{ matrix.arch }}-${{ matrix.msystem }}-${{ steps.app-cache-key.outputs.fingerprint }}-
-      - name: Clippy the app
-        if: matrix.arch == 'x64'
-        shell: msys2 {0}
-        env:
-          CARGO_TARGET_DIR: target-gnu
-          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
-        run: cargo clippy --locked -p deepwork --all-targets -- -D warnings
-      - name: Test the app
-        if: matrix.arch == 'x64'
-        shell: msys2 {0}
-        env:
-          CARGO_TARGET_DIR: target-gnu
-          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
-        run: cargo test --locked -p deepwork
-      - name: Build the app
-        shell: msys2 {0}
-        env:
-          CARGO_TARGET_DIR: target-gnu
-          CARGO_HOME: ${{ github.workspace }}/.cargo-gnu
-        run: cargo build --release --locked -p deepwork
-      - name: Bundle the app
-        shell: msys2 {0}
-        env:
-          CARGO_TARGET_DIR: target-gnu
-        run: .github/scripts/bundle-windows-app.sh app-bundle
-      - name: Build the end-to-end test helper
-        shell: msys2 {0}
-        run: |
-          # Native Win32 helper for windows-e2e.ps1 (avoids 30s emulated .NET compile on ARM64).
-          cc -O2 -mwindows .github/scripts/windowed.c -o "$(cygpath -u "$RUNNER_TEMP")/windowed.exe" -luser32 -lshell32 -lkernel32
-      - name: Install Rust
-        shell: pwsh
-        run: |
-          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            $rustupVersion = '1.29.3'
-            $rustupChecksums = @{
-              x86_64  = '38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db'
-              aarch64 = '407e0d72f81d26a01f9d032b8317908cbb2917ba22765474b682b41390792ad9'
-            }
-            $arch = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64' } else { 'x86_64' }
-            $url = "https://static.rust-lang.org/rustup/archive/$rustupVersion/$arch-pc-windows-msvc/rustup-init.exe"
-            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
-            try {
-              $maxAttempts = 3
-              $delaySeconds = 2
-              for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-                try {
-                  Invoke-WebRequest -Uri $url -OutFile $installer -TimeoutSec 120
-                  break
-                } catch {
-                  Remove-Item -Force $installer -ErrorAction SilentlyContinue
-                  if ($attempt -eq $maxAttempts) { throw }
-                  Write-Warning "Download attempt $attempt/$maxAttempts failed for ${url}: $($_.Exception.Message). Retrying in ${delaySeconds}s..."
-                  Start-Sleep -Seconds $delaySeconds
-                  $delaySeconds *= 2
-                }
-              }
-              $hash = (Get-FileHash $installer -Algorithm SHA256).Hash
-              if ($hash -ne $rustupChecksums[$arch]) {
-                throw "$url has the wrong checksum: $hash"
-              }
-              & $installer -y --profile minimal --default-toolchain none
-              if ($LASTEXITCODE -ne 0) { throw "rustup-init.exe failed ($LASTEXITCODE)" }
-            } finally {
-              Remove-Item -Force $installer -ErrorAction SilentlyContinue
-            }
-            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
-          }
-          rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Restore the MSVC Cargo cache before overlapping Install Rust + daemon build
+      # with the MSYS2 app build and bundling (target/ and ~/.cargo stay isolated
+      # from target-gnu/ and .cargo-gnu/).
+      - name: Cache Windows service dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ci-${{ matrix.arch }}
-      - name: Build the service
-        run: cargo build --release --locked -p deepwork-daemon
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target
+          key: daemon-msvc-ci-v1-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*') }}
+          restore-keys: |
+            daemon-msvc-ci-v1-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Build app, bundle, helper, and service concurrently
+        shell: pwsh
+        run: ./.github/scripts/build-windows-concurrent.ps1 -Arch ${{ matrix.arch }} -CargoBuildJobs 2
       # Exercise the signing path with a throwaway self-signed certificate
       # (releases use the real one from the repository secrets).
       - name: Test certificate

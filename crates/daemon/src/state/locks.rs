@@ -420,8 +420,8 @@ impl Daemon {
         }
         let unlock_at = now + b.config.cooldown_minutes as f64 * 60.0;
         b.rt.cooldown_unlock_at = unlock_at;
-        b.rt.cooldown_first_ready_at = unlock_at;
-        b.rt.cooldown_extensions = 0;
+        b.rt.cooldown_unlock_first_ready_at = unlock_at;
+        b.rt.cooldown_unlock_extensions = 0;
         self.runtime_dirty = true;
         Ok(unlock_at)
     }
@@ -495,11 +495,11 @@ impl Daemon {
                 "The unlock claim window can't be extended any further. Confirm unlock now or request a new cooldown after it expires.",
             ));
         }
-        if b.rt.cooldown_first_ready_at <= 0.0 {
-            b.rt.cooldown_first_ready_at = b.rt.cooldown_unlock_at;
+        if b.rt.cooldown_unlock_first_ready_at <= 0.0 {
+            b.rt.cooldown_unlock_first_ready_at = b.rt.cooldown_unlock_at;
         }
         b.rt.cooldown_unlock_at = now;
-        b.rt.cooldown_extensions += 1;
+        b.rt.cooldown_unlock_extensions += 1;
         self.announced_cooldowns
             .insert(id.to_string(), now.round() as i64);
         self.runtime_dirty = true;
