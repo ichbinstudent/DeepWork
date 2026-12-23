@@ -1493,6 +1493,28 @@ fn status_formatting_break_allowance_and_cooldown() {
     assert!(line.contains("on break, 5 min left"), "got: {line}");
     assert!(!line.contains("break cooldown"), "got: {line}");
     assert!(!line.contains("(break:"), "got: {line}");
+
+    // Cooldown unlock transitions directly to claimable at unlock_at even when cooldown_claim_until == 0.0.
+    let mut cd = sample_block("b2", "Deep");
+    cd.active = true;
+    cd.window_end = Some(now + 1800.0);
+    cd.cooldown_unlock_at = now + 60.0;
+    cd.cooldown_claim_until = 0.0;
+    let pending_line = format_status_line(&cd, now);
+    assert!(
+        pending_line.contains("(cooldown: 1 min left)"),
+        "got: {pending_line}"
+    );
+    let ready_line = format_status_line(&cd, now + 60.0);
+    assert!(
+        ready_line.contains("(cooldown ready: 5 min to confirm)"),
+        "got: {ready_line}"
+    );
+    let expired_line = format_status_line(
+        &cd,
+        now + 60.0 + deepwork_core::model::COOLDOWN_CLAIM_WINDOW,
+    );
+    assert!(!expired_line.contains("cooldown"), "got: {expired_line}");
 }
 
 #[test]

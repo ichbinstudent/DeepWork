@@ -6,7 +6,7 @@
 
 use deepwork_core::client::{ClientError, OfflineKind};
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::BlockStatus;
+use deepwork_core::protocol::{BlockStatus, CooldownPhase};
 
 /// Whether `lock` can be lifted early through an interactive unlock flow.
 pub fn is_unlockable_lock(lock: LockKind) -> bool {
@@ -80,12 +80,10 @@ pub fn stop_action(b: &BlockStatus, now: f64) -> StopAction {
         StopAction::Stop
     } else if is_unlockable_lock(b.config.lock) {
         let state = if b.config.lock == LockKind::Cooldown {
-            if b.cooldown_claim_until > now {
-                UnlockActionState::CooldownClaim
-            } else if b.cooldown_unlock_at > now {
-                UnlockActionState::CooldownPending
-            } else {
-                UnlockActionState::Ready
+            match b.cooldown_phase(now) {
+                CooldownPhase::Claimable { .. } => UnlockActionState::CooldownClaim,
+                CooldownPhase::Pending { .. } => UnlockActionState::CooldownPending,
+                CooldownPhase::Idle => UnlockActionState::Ready,
             }
         } else {
             UnlockActionState::Ready

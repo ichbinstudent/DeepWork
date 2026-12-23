@@ -456,8 +456,19 @@ fn unlock_cooldown_phase_transitions_announce_once_and_clear_on_close() {
         false
     ));
 
-    // ClaimReady: Medium priority, shows Unlock + Extend 5 min + Cancel when extendable.
+    // Crossing cooldown_unlock_at before the daemon updates cooldown_claim_until
+    // transitions directly to ClaimReady with no Idle flash.
     let unlock_at = block.cooldown_unlock_at;
+    assert_eq!(block.cooldown_claim_until, 0.0);
+    let v_zero = describe_unlock_cooldown(&block, UnlockScope::Session, unlock_at, false);
+    assert_eq!(v_zero.phase, UnlockCooldownPhase::ClaimReady);
+    assert_eq!(
+        v_zero.primary_label,
+        Some(UnlockScope::Session.confirm_action_label())
+    );
+    assert!(v_zero.show_cancel);
+
+    // ClaimReady: Medium priority, shows Unlock + Extend 5 min + Cancel when extendable.
     block.cooldown_claim_until = unlock_at + COOLDOWN_CLAIM_WINDOW;
     block.cooldown_can_extend = true;
     let v_ready1 = describe_unlock_cooldown(&block, UnlockScope::Session, unlock_at + 1.0, true);

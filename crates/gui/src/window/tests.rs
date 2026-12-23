@@ -4866,3 +4866,297 @@ fn expired_exit_cooldown_dialog_restarts_handles_errors_and_completes() {
         }
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn unlock_cooldown_zero_crossing_before_poll_confirms_unlock_without_idle_flash() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response, UnlockScope};
+
+    run_on_gtk_thread(|| {
+        let now = deepwork_core::now();
+        let mut initial = make_locked_block("blk-cd-zero", "Deep Focus", LockKind::Cooldown, true);
+        initial.config.cooldown_minutes = 5;
+        // Simulate local time crossing cooldown_unlock_at before the next daemon poll sets cooldown_claim_until.
+        initial.cooldown_unlock_at = now - 1.0;
+        initial.cooldown_claim_until = 0.0;
+
+        let state = Arc::new(Mutex::new(initial.clone()));
+        let state_bg = state.clone();
+        let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen_requests.clone();
+        let daemon = MockUnlockDaemon::start(move |req| match req {
+            Request::Status { .. } => {
+                Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+            }
+            Request::Unlock { scope, .. } => {
+                seen_bg.lock().unwrap().push(format!("unlock:{scope:?}"));
+                let mut b = state_bg.lock().unwrap();
+                if scope == UnlockScope::Session {
+                    b.session_locked = false;
+                }
+                b.locked = b.session_locked || b.settings_locked;
+                b.cooldown_unlock_at = 0.0;
+                b.cooldown_claim_until = 0.0;
+                Response::ok(())
+            }
+            Request::RequestCooldownUnlock { .. } => {
+                seen_bg.lock().unwrap().push("request_cooldown".into());
+                Response::ok(deepwork_core::now() + 300.0)
+            }
+            _ => Response::err("unexpected request"),
+        });
+
+        let app = test_app();
+        let store = Rc::new(Store::with_client(Client::new(
+            daemon.sock_path.to_string_lossy().into_owned(),
+        )));
+        store.set_ui_visible(true);
+        store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+        let ctx = build(&app, store, Rc::new(Cell::new(false)));
+        ctx.window.present();
+        assert!(pump_until(
+            || ctx.window.is_mapped(),
+            Duration::from_secs(2)
+        ));
+
+        crate::dialogs::unlock(&ctx, &initial);
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("cooldown unlock dialog should open");
+        let root = dialog.upcast_ref::<gtk::Widget>();
+
+        assert!(
+            find_button_with_label(root, "Start Cooldown").is_none(),
+            "dialog must not flash Start Cooldown after crossing cooldown_unlock_at"
+        );
+        let confirm_btn = find_button_with_label(root, "Confirm Session Unlock")
+            .expect("Confirm Session Unlock button should be rendered immediately");
+        assert!(confirm_btn.is_visible());
+
+        confirm_btn.emit_clicked();
+        assert!(
+            pump_until(
+                || ctx.window.visible_dialog().is_none(),
+                Duration::from_secs(2)
+            ),
+            "dialog should close after confirming unlock"
+        );
+        let reqs = seen_requests.lock().unwrap().clone();
+        assert_eq!(reqs, vec!["unlock:Session".to_string()]);
+
+        ctx.window.close();
+        pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn unlock_cooldown_start_and_cancel_errors_render_inline_without_window_toast() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use deepwork_core::protocol::{Request, Response};
+
+    run_on_gtk_thread(|| {
+        // Case 1: Start Cooldown failure displays inline in FormError, keeps dialog open, emits no window toast.
+        {
+            let mut initial =
+                make_locked_block("blk-cd-start-err", "Deep Focus", LockKind::Cooldown, true);
+            initial.config.cooldown_minutes = 5;
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::RequestCooldownUnlock { .. } => {
+                    Response::err("Cannot start cooldown while frozen")
+                }
+                _ => Response::err("unexpected request"),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::unlock(&ctx, &initial);
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("cooldown unlock dialog should open");
+            let root = dialog.upcast_ref::<gtk::Widget>();
+
+            let mut form_error: Option<gtk::Box> = None;
+            walk_widgets(root, &mut |w| {
+                if form_error.is_none()
+                    && w.has_css_class("form-error")
+                    && let Some(b) = w.downcast_ref::<gtk::Box>()
+                {
+                    form_error = Some(b.clone());
+                }
+            });
+            let form_error = form_error.expect("inline form-error banner inside cooldown dialog");
+            assert!(!form_error.is_visible());
+
+            let start_btn =
+                find_button_with_label(root, "Start Cooldown").expect("Start Cooldown button");
+            assert!(pump_until(|| start_btn.is_mapped(), Duration::from_secs(2)));
+            let announced = crate::announce::capture_announcements(|| {
+                start_btn.emit_clicked();
+                assert!(
+                    pump_until(
+                        || form_error.is_visible() && start_btn.is_sensitive(),
+                        Duration::from_secs(2)
+                    ),
+                    "inline FormError should appear and Start Cooldown should re-enable"
+                );
+            });
+
+            assert!(
+                ctx.window.visible_dialog().is_some(),
+                "dialog must stay open on start cooldown error"
+            );
+            let mut err_texts = Vec::new();
+            walk_widgets(form_error.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                    err_texts.push(lbl.text().to_string());
+                }
+            });
+            assert!(
+                err_texts
+                    .iter()
+                    .any(|t| t.contains("Cannot start cooldown while frozen")),
+                "expected inline error text, got {err_texts:?}"
+            );
+            // Only the single inline FormError announcement should fire (no parent window toast announcement).
+            assert_eq!(
+                announced.len(),
+                1,
+                "expected only inline FormError announcement without parent toast, got {announced:?}"
+            );
+            assert_eq!(announced[0].message, "Cannot start cooldown while frozen");
+            assert_ne!(
+                announced[0].widget,
+                ctx.window.clone().upcast::<gtk::Widget>(),
+                "error must be announced by inline FormError, not a parent window toast"
+            );
+
+            dialog.close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+
+        // Case 2: Cancel Cooldown failure displays inline in FormError, keeps dialog open, emits no window toast.
+        {
+            let mut initial =
+                make_locked_block("blk-cd-cancel-err", "Deep Focus", LockKind::Cooldown, true);
+            initial.config.cooldown_minutes = 5;
+            initial.cooldown_unlock_at = deepwork_core::now() + 300.0;
+            let state = Arc::new(Mutex::new(initial.clone()));
+            let state_bg = state.clone();
+            let daemon = MockUnlockDaemon::start(move |req| match req {
+                Request::Status { .. } => {
+                    Response::ok(make_status(2, vec![state_bg.lock().unwrap().clone()]))
+                }
+                Request::CancelCooldownUnlock { .. } => {
+                    Response::err("Cannot cancel cooldown right now")
+                }
+                _ => Response::err("unexpected request"),
+            });
+
+            let app = test_app();
+            let store = Rc::new(Store::with_client(Client::new(
+                daemon.sock_path.to_string_lossy().into_owned(),
+            )));
+            store.set_ui_visible(true);
+            store.set_status(Ok(make_status(1, vec![initial.clone()])), false);
+            let ctx = build(&app, store, Rc::new(Cell::new(false)));
+            ctx.window.present();
+            assert!(pump_until(
+                || ctx.window.is_mapped(),
+                Duration::from_secs(2)
+            ));
+
+            crate::dialogs::unlock(&ctx, &initial);
+            let dialog = ctx
+                .window
+                .visible_dialog()
+                .expect("cooldown unlock dialog should open");
+            let root = dialog.upcast_ref::<gtk::Widget>();
+
+            let mut form_error: Option<gtk::Box> = None;
+            walk_widgets(root, &mut |w| {
+                if form_error.is_none()
+                    && w.has_css_class("form-error")
+                    && let Some(b) = w.downcast_ref::<gtk::Box>()
+                {
+                    form_error = Some(b.clone());
+                }
+            });
+            let form_error = form_error.expect("inline form-error banner inside cooldown dialog");
+            assert!(!form_error.is_visible());
+
+            let cancel_btn =
+                find_button_with_label(root, "Cancel Cooldown").expect("Cancel Cooldown button");
+            assert!(pump_until(
+                || cancel_btn.is_mapped(),
+                Duration::from_secs(2)
+            ));
+            let announced = crate::announce::capture_announcements(|| {
+                cancel_btn.emit_clicked();
+                assert!(
+                    pump_until(
+                        || form_error.is_visible() && cancel_btn.is_sensitive(),
+                        Duration::from_secs(2)
+                    ),
+                    "inline FormError should appear and Cancel Cooldown should re-enable"
+                );
+            });
+
+            assert!(
+                ctx.window.visible_dialog().is_some(),
+                "dialog must stay open on cancel cooldown error"
+            );
+            let mut err_texts = Vec::new();
+            walk_widgets(form_error.upcast_ref(), &mut |w| {
+                if let Some(lbl) = w.downcast_ref::<gtk::Label>() {
+                    err_texts.push(lbl.text().to_string());
+                }
+            });
+            assert!(
+                err_texts
+                    .iter()
+                    .any(|t| t.contains("Cannot cancel cooldown right now")),
+                "expected inline error text, got {err_texts:?}"
+            );
+            assert_eq!(
+                announced.len(),
+                1,
+                "expected only inline FormError announcement without parent toast, got {announced:?}"
+            );
+            assert_eq!(announced[0].message, "Cannot cancel cooldown right now");
+            assert_ne!(
+                announced[0].widget,
+                ctx.window.clone().upcast::<gtk::Widget>(),
+                "error must be announced by inline FormError, not a parent window toast"
+            );
+
+            dialog.close();
+            ctx.window.close();
+            pump_until(|| !ctx.window.is_visible(), Duration::from_secs(1));
+        }
+    });
+}

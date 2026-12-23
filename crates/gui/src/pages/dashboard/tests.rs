@@ -380,6 +380,13 @@ fn cooldown_phase_distinguishes_idle_pending_and_claimable() {
     b.cooldown_unlock_at = now + 30.0;
     assert_eq!(cooldown_phase(&b, now), 1);
 
+    // Crossing unlock_at before the daemon poll updates cooldown_claim_until -> claimable (2).
+    assert_eq!(cooldown_phase(&b, now + 30.0), 2);
+    assert_eq!(
+        cooldown_phase(&b, now + 30.0 + deepwork_core::model::COOLDOWN_CLAIM_WINDOW),
+        0
+    );
+
     b.cooldown_claim_until = now + 60.0;
     assert_eq!(cooldown_phase(&b, now), 2);
 }

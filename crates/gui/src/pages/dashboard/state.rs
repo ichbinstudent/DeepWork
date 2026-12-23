@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use deepwork_core::model::BlockConfig;
-use deepwork_core::protocol::{BlockStatus, Capabilities, Status};
+use deepwork_core::protocol::{BlockStatus, Capabilities, CooldownPhase, Status};
 use deepwork_core::{format_clock, format_time};
 
 use super::super::BlockListTracker;
@@ -126,12 +126,10 @@ pub(crate) fn format_focus_subtitle(what_text: &str, until: &str, ui_suffix: &st
 }
 
 pub(crate) fn cooldown_phase(b: &BlockStatus, now: f64) -> u8 {
-    if b.cooldown_claim_until > now {
-        2
-    } else if b.cooldown_unlock_at > now {
-        1
-    } else {
-        0
+    match b.cooldown_phase(now) {
+        CooldownPhase::Claimable { .. } => 2,
+        CooldownPhase::Pending { .. } => 1,
+        CooldownPhase::Idle => 0,
     }
 }
 
