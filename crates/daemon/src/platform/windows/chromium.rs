@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 
-use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy};
+use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy_with_options};
 
 /// Minimum time after a write or stamp refresh before trusting a matching
 /// `KeyStamp`, so sub-millisecond edits cannot share a coarse Windows
@@ -70,6 +70,7 @@ struct CachedInputs {
     domains: Vec<String>,
     allowed: Option<Vec<String>>,
     exceptions: Vec<String>,
+    defer_url_filter: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +177,17 @@ impl PolicyStore for RegistryPolicies {
         allowed: Option<&[String]>,
         exceptions: &[String],
     ) -> io::Result<()> {
-        let changed = self.write(domains, allowed, exceptions)?;
+        self.apply_with_options(domains, allowed, exceptions, false)
+    }
+
+    fn apply_with_options(
+        &self,
+        domains: &[String],
+        allowed: Option<&[String]>,
+        exceptions: &[String],
+        defer_url_filter: bool,
+    ) -> io::Result<()> {
+        let changed = self.write(domains, allowed, exceptions, defer_url_filter)?;
         if changed && matches!(self.hive, Hive::Machine) {
             announce_policy_change();
         }
@@ -412,6 +423,7 @@ impl RegistryPolicies {
         domains: &[String],
         allowed: Option<&[String]>,
         exceptions: &[String],
+        defer_url_filter: bool,
     ) -> io::Result<bool> {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let cache = &mut *guard;
@@ -425,12 +437,18 @@ impl RegistryPolicies {
                 c.domains.as_slice() == top_domains
                     && c.allowed.as_deref() == top_allowed
                     && c.exceptions.as_slice() == top_exceptions
+                    && c.defer_url_filter == defer_url_filter
             });
 
         if !same_inputs {
             #[cfg(test)]
             bump_stat(|s| s.policy_rebuilds += 1);
-            let policy = chromium_policy(top_domains, top_allowed, top_exceptions);
+            let policy = chromium_policy_with_options(
+                top_domains,
+                top_allowed,
+                top_exceptions,
+                defer_url_filter,
+            );
             let Some(policy) = policy.as_object() else {
                 return Ok(false);
             };
@@ -447,6 +465,7 @@ impl RegistryPolicies {
                 domains: top_domains.to_vec(),
                 allowed: top_allowed.map(<[String]>::to_vec),
                 exceptions: top_exceptions.to_vec(),
+                defer_url_filter,
             });
         }
 

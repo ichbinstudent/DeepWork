@@ -106,6 +106,7 @@ impl Daemon {
         }
 
         let foreground_app_metering = self.p.settings.foreground_app_metering;
+        let (defer_chromium_url_filter, defer_firefox_url_filter) = self.extension_defer_flags(now);
         let needs_rebuild = self.plan_dirty
             || snap.enforcing_now != self.was_enforcing
             || snap.locked_now != self.was_locked
@@ -114,6 +115,8 @@ impl Daemon {
                 p.hardcore_until != hardcore_until
                     || p.block_tunnels != snap.block_tunnels
                     || p.foreground_app_metering != foreground_app_metering
+                    || p.defer_chromium_url_filter != defer_chromium_url_filter
+                    || p.defer_firefox_url_filter != defer_firefox_url_filter
             });
 
         self.was_enforcing = snap.enforcing_now;
@@ -131,6 +134,8 @@ impl Daemon {
             hardcore_until,
             frozen,
             foreground_app_metering,
+            defer_chromium_url_filter,
+            defer_firefox_url_filter,
             ..Plan::default()
         };
         let rules = self.populate_enforcing_targets(&mut plan, now, windows);
@@ -406,6 +411,7 @@ impl Daemon {
                         .iter()
                         .map(|site| website_rule_host(site).to_string())
                         .collect(),
+                    rules: allowed.iter().cloned().collect(),
                     meta: meta.clone(),
                 });
                 raw_allow_sets.push(allowed.iter().cloned().collect());
@@ -428,6 +434,14 @@ impl Daemon {
                             Some(existing) => existing.merge(&meta),
                             None => {
                                 plan.domain_meta.insert(site.to_string(), meta.clone());
+                            }
+                        }
+                    } else {
+                        match plan.browser_rule_meta.get_mut(site) {
+                            Some(existing) => existing.merge(&meta),
+                            None => {
+                                plan.browser_rule_meta
+                                    .insert(site.to_string(), meta.clone());
                             }
                         }
                     }
@@ -672,7 +686,14 @@ pub(super) fn demote_excepted_domains_to_browser(
         .collect();
     for d in domains_with_path_ex {
         plan.domains.remove(&d);
-        plan.domain_meta.remove(&d);
+        if let Some(meta) = plan.domain_meta.remove(&d) {
+            match plan.browser_rule_meta.get_mut(&d) {
+                Some(existing) => existing.merge(&meta),
+                None => {
+                    plan.browser_rule_meta.insert(d.clone(), meta);
+                }
+            }
+        }
         // Promote domains with active path exceptions into the user-defined
         // browser tier so they aren't evicted behind bulk filter lists.
         user_defined_rules.insert(d);

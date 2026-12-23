@@ -233,6 +233,9 @@ impl Daemon {
 
     pub fn record_site_blocks(&mut self, now: f64, blocks: Vec<SiteBlockEvent>) {
         for ev in blocks {
+            if self.was_rendered_by_extension(&ev.host, now) {
+                continue;
+            }
             let title = format!("{} is blocked", ev.host);
             let body = format_site_block_body(ev.meta.as_ref(), now);
             self.push_event(now, "site_blocked", title, body);

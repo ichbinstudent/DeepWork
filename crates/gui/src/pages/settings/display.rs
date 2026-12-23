@@ -2,7 +2,7 @@
 
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
-    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+    BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus, NetStatus, Status,
 };
 
 use crate::util::plural;
@@ -642,5 +642,43 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
         idle_sensitive: caps.idle_detection,
         foreground_subtitle,
         foreground_sensitive: caps.foreground_metering,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExtensionStatusDisplay {
+    pub(super) icon: &'static str,
+    pub(super) subtitle: String,
+}
+
+pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatusDisplay {
+    if ext.connected {
+        let browsers = if ext.browsers.is_empty() {
+            "browser".to_string()
+        } else {
+            ext.browsers.join(", ")
+        };
+        let version_suffix = ext
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| format!(" (v{v})"))
+            .unwrap_or_default();
+        ExtensionStatusDisplay {
+            icon: "security-high-symbolic",
+            subtitle: format!(
+                "Connected ({browsers}){version_suffix} · Showing in-tab block pages and \
+                 redirects for HTTPS and HTTP sites"
+            ),
+        }
+    } else {
+        ExtensionStatusDisplay {
+            icon: "security-low-symbolic",
+            subtitle: "Not connected · Install the DeepWork Manifest V3 browser extension for \
+                       Chrome, Edge, Brave, or Firefox to show in-tab block pages and redirects \
+                       on HTTPS sites"
+                .to_string(),
+        }
     }
 }

@@ -5,6 +5,7 @@
 mod browser;
 mod enforcer;
 mod hosts;
+mod native_host;
 mod persist;
 mod platform;
 mod procs;
@@ -312,7 +313,8 @@ fn usage() -> ! {
        (refuses while a block is locked, a freeze is active, or state cannot be read)\n  \
          --force-recovery      with --cleanup, bypass active lock checks only in a rescue or\n                        \
        single-user environment\n  \
-         --allow-user ID       let a user control DeepWork (a uid, or a SID on Windows), then exit",
+         --allow-user ID       let a user control DeepWork (a uid, or a SID on Windows), then exit\n  \
+         --native-host         run as a read-only browser extension native messaging host on stdio",
         uid_min = platform::DEFAULT_UID_MIN
     );
     std::process::exit(2)
@@ -537,6 +539,9 @@ enum CliAction {
         opts: Options,
         force_recovery: bool,
     },
+    NativeHost {
+        socket: PathBuf,
+    },
     Serve {
         opts: Options,
         config_path: PathBuf,
@@ -574,6 +579,7 @@ where
     let mut socket: Option<PathBuf> = None;
     let mut cleanup = false;
     let mut force_recovery = false;
+    let mut native_host = false;
     let mut allow: Option<String> = None;
     let mut args = args
         .into_iter()
@@ -593,6 +599,7 @@ where
             "--socket" => socket = Some(args.next().ok_or(CliError::Usage)?.into()),
             "--cleanup" => cleanup = true,
             "--force-recovery" => force_recovery = true,
+            "--native-host" => native_host = true,
             "--net" => opts.force_net = true,
             "--filter-uid-min" => {
                 opts.filter_uid_min = args
@@ -605,6 +612,12 @@ where
                 opts.filter_ports = parse_proxy_ports(&v)?;
             }
             "--version" => return Ok(CliAction::Version),
+            // Chromium passes the calling extension origin (chrome-extension://...)
+            // and `--parent-window=<hwnd>` on Windows, while Firefox passes the
+            // native manifest path / extension ID as trailing positional arguments.
+            other
+                if native_host
+                    && (!other.starts_with("--") || other.starts_with("--parent-window=")) => {}
             _ => return Err(CliError::Usage),
         }
     }
@@ -619,6 +632,10 @@ where
             config_path,
             id,
         });
+    }
+    if native_host {
+        let socket = socket.unwrap_or_else(|| DEFAULT_SOCKET.into());
+        return Ok(CliAction::NativeHost { socket });
     }
     if cleanup {
         return Ok(CliAction::Cleanup {
@@ -802,6 +819,7 @@ fn run() {
             opts,
             force_recovery,
         } => run_cleanup(&opts, force_recovery),
+        CliAction::NativeHost { socket } => native_host::run(&socket),
         CliAction::Serve {
             opts,
             config_path,

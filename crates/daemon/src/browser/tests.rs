@@ -1128,3 +1128,104 @@ fn firefox_cache_reloads_backup_when_backup_stamp_changes_on_disk() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn chromium_and_firefox_defer_url_filter_while_keeping_doh_off() {
+    let domains = vec!["reddit.com".to_string(), "youtube.com/shorts".to_string()];
+    let exceptions = vec!["reddit.com/r/rust".to_string()];
+
+    let deferred_chromium = chromium_policy_with_options(&domains, None, &exceptions, true);
+    assert_eq!(deferred_chromium["DnsOverHttpsMode"], json!("off"));
+    assert_eq!(deferred_chromium["BuiltInDnsClientEnabled"], json!(false));
+    assert!(deferred_chromium.get("URLBlocklist").is_none());
+    assert!(deferred_chromium.get("URLAllowlist").is_none());
+
+    let enforced_chromium = chromium_policy_with_options(&domains, None, &exceptions, false);
+    assert!(enforced_chromium.get("URLBlocklist").is_some());
+    assert!(enforced_chromium.get("URLAllowlist").is_some());
+
+    let orig_ff = json!({
+        "policies": {
+            "DisableTelemetry": true,
+            "WebsiteFilter": {"Block": ["*://corp.example/*"]}
+        }
+    });
+    let active_ff = firefox_policy(&orig_ff, &orig_ff, &domains, None, &exceptions);
+    assert!(
+        active_ff
+            .pointer("/policies/WebsiteFilter/Block")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .contains(&json!("*://reddit.com/*"))
+    );
+
+    let deferred_ff =
+        firefox_policy_with_options(&active_ff, &orig_ff, &domains, None, &exceptions, true);
+    assert_eq!(
+        deferred_ff.pointer("/policies/DNSOverHTTPS/Enabled"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        deferred_ff.pointer("/policies/WebsiteFilter"),
+        orig_ff.pointer("/policies/WebsiteFilter")
+    );
+    assert_eq!(
+        deferred_ff.pointer("/policies/DisableTelemetry"),
+        Some(&json!(true))
+    );
+}
+
+#[test]
+fn policies_apply_with_options_toggles_deferral_and_restores_fallback() {
+    let root = std::env::temp_dir().join(format!("dw-defer-toggle-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    static FLAVORS: &[ChromiumFlavor] = &[ChromiumFlavor {
+        name: "Chrome",
+        dir: "/etc/opt/chrome/policies/managed",
+        markers: &[],
+    }];
+    let p = Policies::new(
+        Layout {
+            chromium: FLAVORS,
+            chromium_store: None,
+            firefox: Some(("/etc/firefox/policies/policies.json", &[])),
+        },
+        root.clone(),
+        root.join("state"),
+        true,
+    );
+    fs::create_dir_all(&p.state_dir).unwrap();
+    let chrome_file = root
+        .join("etc/opt/chrome/policies/managed")
+        .join(POLICY_FILE);
+    let ff_file = root.join("etc/firefox/policies/policies.json");
+    let domains = vec!["reddit.com".to_string()];
+
+    // Start with Chromium deferred (extension connected) and Firefox enforcing (extension absent).
+    p.apply_with_options(
+        &domains,
+        None,
+        &[],
+        PolicyOptions {
+            defer_chromium_url_filter: true,
+            defer_firefox_url_filter: false,
+        },
+    )
+    .unwrap();
+    let chrome_val: Value =
+        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
+    assert_eq!(chrome_val["DnsOverHttpsMode"], json!("off"));
+    assert!(chrome_val.get("URLBlocklist").is_none());
+    let ff_val: Value = serde_json::from_str(&fs::read_to_string(&ff_file).unwrap()).unwrap();
+    assert!(ff_val.pointer("/policies/WebsiteFilter/Block").is_some());
+
+    // Extension disconnects: fallback URLBlocklist is immediately restored.
+    p.apply_with_options(&domains, None, &[], PolicyOptions::default())
+        .unwrap();
+    let chrome_val2: Value =
+        serde_json::from_str(&fs::read_to_string(&chrome_file).unwrap()).unwrap();
+    assert_eq!(chrome_val2["URLBlocklist"], json!(["reddit.com"]));
+
+    let _ = fs::remove_dir_all(&root);
+}

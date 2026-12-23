@@ -250,6 +250,23 @@ pub enum Request {
         import_stats: bool,
     },
     DismissStateRecovery,
+    /// Read-only active website block snapshot for the companion browser extension.
+    ExtensionState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    /// Read-only notification that the companion browser extension rendered an
+    /// in-tab block page or redirect for `host` (used to suppress duplicate
+    /// desktop notifications).
+    ExtensionBlockRendered {
+        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +421,8 @@ pub struct Status {
     pub net: NetStatus,
     #[serde(default)]
     pub browser_policies: BrowserPolicyStatus,
+    #[serde(default, skip_serializing_if = "ExtensionStatus::is_default")]
+    pub extension: ExtensionStatus,
     #[serde(default)]
     pub hardcore: HardcoreStatus,
     #[serde(default)]
@@ -642,6 +661,76 @@ pub struct BrowserPolicyStatus {
     /// Last browser policy write error from the enforcer, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Live connection status of the companion browser extension reported by the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionStatus {
+    /// Whether any companion browser extension has recently checked in.
+    pub connected: bool,
+    /// Connected browser families (e.g. `"Chromium"`, `"Firefox"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browsers: Vec<String>,
+    /// Extension version reported on the most recent heartbeat, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Unix timestamp (whole seconds) of the most recent heartbeat (`0` if never seen).
+    #[serde(default)]
+    pub last_seen_secs: u64,
+}
+
+impl ExtensionStatus {
+    pub fn is_default(&self) -> bool {
+        !self.connected
+            && self.browsers.is_empty()
+            && self.version.is_none()
+            && self.last_seen_secs == 0
+    }
+}
+
+/// Active block metadata exposed read-only to the companion browser extension.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionBlockMeta {
+    pub block_id: String,
+    pub block_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblock_at: Option<f64>,
+    pub break_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+}
+
+/// Active website allowlist rule exposed read-only to the companion browser extension.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionAllowlist {
+    pub block_id: String,
+    pub rules: Vec<String>,
+    pub meta: ExtensionBlockMeta,
+}
+
+/// Read-only snapshot of active website blocking rules and block-page metadata
+/// returned to the companion browser extension by [`Request::ExtensionState`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionState {
+    pub now: f64,
+    pub active: bool,
+    pub plan_generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exceptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowlists: Vec<ExtensionAllowlist>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub domain_meta: BTreeMap<String, ExtensionBlockMeta>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_meta: BTreeMap<String, ExtensionBlockMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

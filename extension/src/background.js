@@ -1,0 +1,321 @@
+import {
+  DEFAULT_MAX_DYNAMIC_RULES,
+  buildBlockPageUrl,
+  buildDynamicRules,
+  evaluateNavigation,
+} from "./rules.js";
+
+const api = globalThis.browser ?? globalThis.chrome;
+const NATIVE_HOST = "io.github.ichbinstudent.deepwork";
+const HEARTBEAT_ALARM = "deepwork-heartbeat";
+// Daemon heartbeat TTL is 20s; poll every 10s (and via alarm every 1 min as a
+// service-worker wake safety net; Chrome 120+ allows periodInMinutes >= 0.5).
+const POLL_INTERVAL_MS = 10_000;
+
+let nativePort = null;
+let connected = false;
+let lastError = null;
+let lastSyncAt = 0;
+let currentState = null;
+let appliedGeneration = null;
+let needsWebNavigationFallback = false;
+let dnrRuleCount = 0;
+let dnrOverflow = false;
+let pollTimer = null;
+let reconnectTimer = null;
+let reconnectDelayMs = 2_000;
+
+function detectBrowserFamily() {
+  try {
+    const base = api.runtime.getURL("");
+    if (base.startsWith("moz-extension://")) {
+      return "firefox";
+    }
+  } catch {
+    // Ignore and fall back to userAgent check.
+  }
+  if (typeof navigator !== "undefined" && /firefox/i.test(navigator.userAgent || "")) {
+    return "firefox";
+  }
+  return "chromium";
+}
+
+function extensionVersion() {
+  try {
+    return api.runtime.getManifest()?.version || "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+}
+
+const BROWSER_FAMILY = detectBrowserFamily();
+const EXTENSION_VERSION = extensionVersion();
+
+function blockPageBaseUrl() {
+  return api.runtime.getURL("block.html");
+}
+
+function getDynamicRuleQuota() {
+  const max = api.declarativeNetRequest?.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES;
+  if (typeof max === "number" && max > 0) {
+    // Leave headroom for browser-internal overhead.
+    return Math.max(100, Math.min(max - 50, DEFAULT_MAX_DYNAMIC_RULES));
+  }
+  return DEFAULT_MAX_DYNAMIC_RULES;
+}
+
+async function clearDynamicRules() {
+  if (!api.declarativeNetRequest?.getDynamicRules) {
+    return;
+  }
+  const existing = await api.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = existing.map((r) => r.id);
+  if (removeRuleIds.length > 0) {
+    await api.declarativeNetRequest.updateDynamicRules({ removeRuleIds });
+  }
+  dnrRuleCount = 0;
+  dnrOverflow = false;
+  needsWebNavigationFallback = false;
+  appliedGeneration = null;
+}
+
+async function syncDynamicRules(state) {
+  if (!api.declarativeNetRequest?.updateDynamicRules) {
+    needsWebNavigationFallback = Boolean(state?.active);
+    return;
+  }
+
+  if (!state || !state.active) {
+    if (appliedGeneration !== null || dnrRuleCount > 0) {
+      await clearDynamicRules();
+    }
+    appliedGeneration = state ? state.plan_generation : null;
+    return;
+  }
+
+  if (appliedGeneration === state.plan_generation && dnrRuleCount > 0) {
+    return;
+  }
+
+  const quota = getDynamicRuleQuota();
+  const built = buildDynamicRules(state, blockPageBaseUrl(), quota);
+  const existing = await api.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = existing.map((r) => r.id);
+
+  await api.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds,
+    addRules: built.rules,
+  });
+
+  dnrRuleCount = built.rules.length;
+  dnrOverflow = built.overflow;
+  needsWebNavigationFallback = built.needsWebNavigationFallback;
+  appliedGeneration = state.plan_generation;
+}
+
+function sendNative(msg) {
+  if (!nativePort) {
+    connectNative();
+  }
+  if (!nativePort) {
+    return false;
+  }
+  try {
+    nativePort.postMessage(msg);
+    return true;
+  } catch (err) {
+    lastError = String(err?.message || err);
+    handleDisconnect();
+    return false;
+  }
+}
+
+function requestState() {
+  sendNative({
+    cmd: "get_state",
+    browser: BROWSER_FAMILY,
+    version: EXTENSION_VERSION,
+  });
+}
+
+function reportBlockRendered(host) {
+  if (!host) {
+    return;
+  }
+  sendNative({
+    cmd: "block_rendered",
+    host,
+    browser: BROWSER_FAMILY,
+    version: EXTENSION_VERSION,
+  });
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== null) {
+    return;
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectNative();
+    requestState();
+  }, reconnectDelayMs);
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 30_000);
+}
+
+function handleDisconnect() {
+  nativePort = null;
+  connected = false;
+  currentState = null;
+  clearDynamicRules().catch(() => {});
+  scheduleReconnect();
+}
+
+function connectNative() {
+  if (nativePort) {
+    return;
+  }
+  try {
+    const port = api.runtime.connectNative(NATIVE_HOST);
+    nativePort = port;
+    port.onMessage.addListener((msg) => {
+      if (!msg || typeof msg !== "object") {
+        return;
+      }
+      if (msg.ok === false) {
+        lastError = msg.error || "Daemon returned an error";
+        return;
+      }
+      connected = true;
+      lastError = null;
+      reconnectDelayMs = 2_000;
+      lastSyncAt = Date.now();
+
+      // `get_state` replies carry `data` with `plan_generation` and `active`.
+      if (msg.data && typeof msg.data === "object" && "plan_generation" in msg.data) {
+        currentState = msg.data;
+        syncDynamicRules(currentState).catch((err) => {
+          lastError = String(err?.message || err);
+          needsWebNavigationFallback = Boolean(currentState?.active);
+        });
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      const err = api.runtime.lastError?.message;
+      if (err) {
+        lastError = err;
+      }
+      handleDisconnect();
+    });
+  } catch (err) {
+    lastError = String(err?.message || err);
+    handleDisconnect();
+  }
+}
+
+function startPolling() {
+  if (pollTimer === null) {
+    pollTimer = setInterval(() => {
+      requestState();
+    }, POLL_INTERVAL_MS);
+  }
+  try {
+    api.alarms?.create(HEARTBEAT_ALARM, { periodInMinutes: 0.5 });
+  } catch {
+    // Older browsers reject < 1 minute alarms; fall back to 1 minute.
+    try {
+      api.alarms?.create(HEARTBEAT_ALARM, { periodInMinutes: 1 });
+    } catch {
+      // Ignore if alarms API is unavailable.
+    }
+  }
+}
+
+api.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm?.name === HEARTBEAT_ALARM) {
+    requestState();
+  }
+});
+
+// Top-level navigation fallback (handles DNR quota overflow, multi-allowlist
+// intersections, wildcard host rules, and deduplication reporting).
+api.webNavigation?.onBeforeNavigate.addListener((details) => {
+  if (!details || details.frameId !== 0 || !details.url) {
+    return;
+  }
+  if (!currentState || !currentState.active) {
+    return;
+  }
+  const decision = evaluateNavigation(details.url, currentState);
+  if (!decision.blocked) {
+    return;
+  }
+
+  // Always notify the daemon so duplicate desktop notifications are suppressed.
+  reportBlockRendered(decision.host);
+
+  if (needsWebNavigationFallback && typeof details.tabId === "number" && details.tabId >= 0) {
+    const targetUrl =
+      decision.redirectUrl || buildBlockPageUrl(blockPageBaseUrl(), decision.host, decision.meta);
+    api.tabs?.update(details.tabId, { url: targetUrl }).catch?.(() => {});
+  }
+});
+
+api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") {
+    return false;
+  }
+  if (msg.type === "get_status") {
+    sendResponse({
+      connected,
+      browser: BROWSER_FAMILY,
+      version: EXTENSION_VERSION,
+      active: Boolean(currentState?.active),
+      blockedRuleCount: currentState?.blocked_rules?.length || 0,
+      allowlistCount: currentState?.allowlists?.length || 0,
+      dnrRuleCount,
+      dnrOverflow,
+      needsWebNavigationFallback,
+      lastSyncAt,
+      lastError,
+    });
+    return false;
+  }
+  if (msg.type === "report_block_rendered") {
+    reportBlockRendered(msg.host);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "get_block_context") {
+    const host = typeof msg.host === "string" ? msg.host : "";
+    let meta = null;
+    if (currentState && host) {
+      const decision = evaluateNavigation(`https://${host}/`, currentState);
+      if (decision.blocked && decision.meta) {
+        meta = decision.meta;
+      }
+    }
+    sendResponse({
+      connected,
+      now: currentState?.now || Date.now() / 1000,
+      meta,
+    });
+    return false;
+  }
+  return false;
+});
+
+api.runtime.onInstalled?.addListener(() => {
+  connectNative();
+  requestState();
+  startPolling();
+});
+
+api.runtime.onStartup?.addListener(() => {
+  connectNative();
+  requestState();
+  startPolling();
+});
+
+connectNative();
+requestState();
+startPolling();

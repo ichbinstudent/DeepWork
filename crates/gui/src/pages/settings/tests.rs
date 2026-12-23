@@ -1,11 +1,13 @@
 use deepwork_core::model::Settings;
 use deepwork_core::protocol::{
-    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, NetStatus, Status,
+    BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus,
+    NetStatus, Status,
 };
 
 use super::display::{
-    activity_settings_display, browser_protection_display, firewall_status_display,
-    format_diagnostics, should_clear_settings_error, website_blocking_visible,
+    activity_settings_display, browser_protection_display, extension_status_display,
+    firewall_status_display, format_diagnostics, should_clear_settings_error,
+    website_blocking_visible,
 };
 
 fn net_available() -> NetStatus {
@@ -408,4 +410,24 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     let d_unsup = activity_settings_display(&unsupported);
     assert!(!d_unsup.idle_sensitive);
     assert!(!d_unsup.foreground_sensitive);
+}
+
+#[test]
+fn extension_status_display_shows_install_guidance_and_connected_browsers() {
+    let disconnected = extension_status_display(&ExtensionStatus::default());
+    assert_eq!(disconnected.icon, "security-low-symbolic");
+    assert!(disconnected.subtitle.contains("Not connected"));
+    assert!(disconnected.subtitle.contains("Manifest V3"));
+    assert!(disconnected.subtitle.contains("HTTPS"));
+
+    let connected = extension_status_display(&ExtensionStatus {
+        connected: true,
+        browsers: vec!["Chromium".into(), "Firefox".into()],
+        version: Some("0.1.0".into()),
+        last_seen_secs: 1_700_000_000,
+    });
+    assert_eq!(connected.icon, "security-high-symbolic");
+    assert!(connected.subtitle.contains("Connected"));
+    assert!(connected.subtitle.contains("Chromium, Firefox"));
+    assert!(connected.subtitle.contains("v0.1.0"));
 }

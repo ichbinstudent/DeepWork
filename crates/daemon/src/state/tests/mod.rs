@@ -23,6 +23,7 @@ mod breaks;
 mod clock;
 mod config_io;
 mod custom_lists;
+mod extension;
 mod freeze_schedule;
 mod hardcore;
 mod locks;

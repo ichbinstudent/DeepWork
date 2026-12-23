@@ -9,13 +9,16 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::Status;
 
-use crate::util::{FormError, glib_escape, has_focus_within, icon_button};
+use crate::util::{FormError, decorative_image, glib_escape, has_focus_within, icon_button};
 use crate::window::Ctx;
 
+use super::display::extension_status_display;
 use super::save::save_settings;
 
 pub(super) struct BlockPageSection {
     group: adw::PreferencesGroup,
+    extension_row: adw::ActionRow,
+    extension_icon: gtk::Image,
     message_row: adw::EntryRow,
     redirect_row: adw::EntryRow,
     add_quote_row: adw::EntryRow,
@@ -33,10 +36,25 @@ impl BlockPageSection {
             .title("Block page")
             .description(
                 "Default message, rotating motivational quotes, and redirect URL for blocked \
-                 websites. Plain HTTP visits show the block page or redirect; HTTPS visits show \
-                 the message or quote in a desktop notification.",
+                 websites. With the DeepWork companion browser extension installed, both HTTPS \
+                 and HTTP visits show the in-tab block page or redirect. Without the extension, \
+                 plain HTTP visits show the block page or redirect and HTTPS visits fall back to \
+                 desktop notifications.",
             )
             .build();
+
+        let extension_row = adw::ActionRow::builder()
+            .title("Browser extension")
+            .subtitle(
+                "Not connected · Install the DeepWork Manifest V3 browser extension for Chrome, \
+                 Edge, Brave, or Firefox to show in-tab block pages and redirects on HTTPS sites",
+            )
+            .build();
+        extension_row.add_css_class("property");
+        let extension_icon = decorative_image();
+        extension_icon.set_icon_name(Some("security-low-symbolic"));
+        extension_row.add_prefix(&extension_icon);
+        group.add(&extension_row);
 
         let message_row = adw::EntryRow::builder()
             .title("Default block message")
@@ -237,6 +255,8 @@ impl BlockPageSection {
 
         Self {
             group,
+            extension_row,
+            extension_icon,
             message_row,
             redirect_row,
             add_quote_row,
@@ -254,6 +274,11 @@ impl BlockPageSection {
     }
 
     pub(super) fn update(&self, ctx: &Rc<Ctx>, status: &Status) {
+        let ext_disp = extension_status_display(&status.extension);
+        self.extension_icon.set_icon_name(Some(ext_disp.icon));
+        self.extension_row
+            .set_subtitle(&glib_escape(&ext_disp.subtitle));
+
         if self.in_flight.get() {
             return;
         }

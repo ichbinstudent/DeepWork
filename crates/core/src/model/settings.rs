@@ -64,13 +64,15 @@ pub struct Settings {
     /// Whether the recurring weekly freeze schedule is active.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub freeze_schedule_enabled: bool,
-    /// Global default custom message shown on HTTP block pages and HTTPS notifications.
+    /// Global default custom message shown on HTTP/HTTPS block pages (with the
+    /// companion browser extension) and desktop notifications.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub block_message: String,
     /// Global list of motivational quotes rotated across blocks when no custom message is set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_quotes: Vec<String>,
-    /// Global default HTTP/HTTPS redirect URL for blocked plain HTTP requests.
+    /// Global default HTTP/HTTPS redirect URL for blocked websites (plain HTTP
+    /// requests, and HTTPS tabs when the companion browser extension is installed).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub redirect_url: String,
     /// Minutes of OS inactivity before focus stats and usage metering pause
