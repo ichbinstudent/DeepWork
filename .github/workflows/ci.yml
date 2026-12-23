@@ -20,7 +20,7 @@ jobs:
     container: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     steps:
       - name: Install dependencies
-        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python namcap
+        run: pacman -Syu --noconfirm --needed base-devel git gtk4 libadwaita rustup shellcheck actionlint python python-yaml namcap
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -30,6 +30,8 @@ jobs:
         run: actionlint .github/workflows/*.yml
       - name: Check Python scripts
         run: python3 -m py_compile .github/scripts/*.py
+      - name: Validate branch ruleset
+        run: python3 .github/scripts/validate_branch_ruleset.py
       - name: Check workflow container pins
         run: python3 .github/scripts/check_workflow_containers.py
       - name: Lint Arch PKGBUILD
