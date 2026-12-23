@@ -267,23 +267,11 @@ fn idle_row(ctx: &Rc<Ctx>, b: &BlockStatus, now: f64) -> adw::ActionRow {
             );
             set_control_name(&cancel, "cancel-scheduled");
             {
-                let (ctx, id, name) = (ctx.clone(), b.id.clone(), b.config.name.clone());
+                let (ctx, id) = (ctx.clone(), b.id.clone());
                 cancel.connect_clicked(move |btn| {
-                    let focus_guard = AsyncFocusGuard::capture(btn);
-                    btn.set_sensitive(false);
-                    let (ctx2, btn, id, name) =
-                        (ctx.clone(), btn.clone(), id.clone(), name.clone());
-                    ctx.act(
-                        move |c| c.cancel_scheduled_session(&id, start_ts),
-                        move |res| {
-                            btn.set_sensitive(true);
-                            if res.is_some() {
-                                ctx2.toast(&format!("Cancelled scheduled session for “{name}”"));
-                            } else {
-                                focus_guard.restore();
-                            }
-                        },
-                    );
+                    if let Some(b) = ctx.store.block(&id) {
+                        dialogs::cancel_scheduled_session(&ctx, &b, start_ts, btn);
+                    }
                 });
             }
             row.add_suffix(&cancel);

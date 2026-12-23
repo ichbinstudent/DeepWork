@@ -664,7 +664,7 @@ impl Daemon {
         let boot = self.boot_id.clone();
         let zone = self.effective_zone();
         let mow = minute_of_week_in(now, &zone);
-        {
+        let pos = {
             let b = self
                 .p
                 .blocks
@@ -684,29 +684,36 @@ impl Daemon {
             {
                 return Err(commitment_locked_error(&b.config, "cancelled", start, now));
             }
-        }
-        let b = self.block_mut(id)?;
-        if b.config
-            .one_off_sessions
-            .iter()
-            .any(|&[s, e]| s <= now && e > now && (s - start_ts).abs() < 1.0)
-        {
-            return Err(RequestError::new(
-                ErrorCode::InvalidInput,
-                "That session has already started. Stop the block instead.",
-            ));
-        }
-        let Some(pos) = b
-            .config
-            .one_off_sessions
-            .iter()
-            .position(|&[s, _]| s > now && (s - start_ts).abs() < 1.0)
-        else {
-            return Err(RequestError::new(
-                ErrorCode::NotFound,
-                "No matching upcoming scheduled session",
-            ));
+            if b.config
+                .one_off_sessions
+                .iter()
+                .any(|&[s, e]| s <= now && e > now && (s - start_ts).abs() < 1.0)
+            {
+                return Err(RequestError::new(
+                    ErrorCode::InvalidInput,
+                    "That session has already started. Stop the block instead.",
+                ));
+            }
+            let Some(pos) = b
+                .config
+                .one_off_sessions
+                .iter()
+                .position(|&[s, _]| s > now && (s - start_ts).abs() < 1.0)
+            else {
+                return Err(RequestError::new(
+                    ErrorCode::NotFound,
+                    "No matching upcoming scheduled session",
+                ));
+            };
+            pos
         };
+        self.require_exit_cooldown(
+            id,
+            ExitCooldownAction::SchedulePause,
+            "Cancelling a scheduled session for",
+            now,
+        )?;
+        let b = self.block_mut(id)?;
         let removed_start = Arc::make_mut(&mut b.config).one_off_sessions.remove(pos)[0];
         let target_sec = removed_start.round() as i64;
         self.sent_warnings.retain(|k| {
