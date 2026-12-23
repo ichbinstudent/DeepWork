@@ -518,15 +518,21 @@ impl BlockDraft {
         }
     }
 
-    pub(super) fn remove_apps(&mut self, rules: &[String]) {
+    pub(super) fn remove_apps(&mut self, rules: &[String]) -> Vec<String> {
         let locked_block = self.locked && self.original.app_mode == AppMode::Block;
         let original_apps = &self.original.apps;
+        let mut removed = Vec::new();
         self.config.apps.retain(|a| {
             if !rules.iter().any(|r| a.eq_ignore_ascii_case(r)) {
                 return true;
             }
-            locked_block && original_apps.iter().any(|o| o.eq_ignore_ascii_case(a))
+            if locked_block && original_apps.iter().any(|o| o.eq_ignore_ascii_case(a)) {
+                return true;
+            }
+            removed.push(a.clone());
+            false
         });
+        removed
     }
 
     pub(super) fn can_add_apps(&self) -> bool {

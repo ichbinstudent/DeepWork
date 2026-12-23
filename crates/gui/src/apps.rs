@@ -2,6 +2,7 @@
 //! block rules and which apps are running is up to the platform.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 #[cfg(any(windows, test))]
@@ -179,6 +180,59 @@ pub fn resolve_running(scanned: RunningSnapshot, installed: &[AppEntry]) -> Vec<
 /// Graphical apps the current user is running right now.
 pub fn running(installed: &[AppEntry]) -> Vec<AppEntry> {
     platform::apps::running(installed)
+}
+
+/// Precomputed lookup index over an `installed` slice so repeated
+/// `describe_rule` queries run in O(1) time while preserving the exact
+/// first-match precedence of [`describe_rule`].
+#[derive(Default)]
+pub struct AppRuleIndex {
+    /// ASCII-lowercased rule -> lowest index in `installed` whose `rules` contains it.
+    by_rule_lower: HashMap<String, usize>,
+    /// Exact `allow_path` -> lowest index in `installed` whose `allow_path` matches.
+    by_allow_path: HashMap<String, usize>,
+}
+
+impl AppRuleIndex {
+    pub fn build(installed: &[AppEntry]) -> Self {
+        let mut by_rule_lower = HashMap::with_capacity(installed.len());
+        let mut by_allow_path = HashMap::new();
+        for (idx, entry) in installed.iter().enumerate() {
+            for rule in &entry.rules {
+                by_rule_lower
+                    .entry(rule.to_ascii_lowercase())
+                    .or_insert(idx);
+            }
+            if let Some(path) = &entry.allow_path {
+                by_allow_path.entry(path.clone()).or_insert(idx);
+            }
+        }
+        Self {
+            by_rule_lower,
+            by_allow_path,
+        }
+    }
+
+    /// Friendly name and icon for a rule stored in a block, using this index.
+    pub fn describe_rule(&self, rule: &str, installed: &[AppEntry]) -> (String, Option<gio::Icon>) {
+        if let Some(needle) = rule.strip_prefix(deepwork_core::model::CMD_PREFIX) {
+            return (format!("Command line contains “{needle}”"), None);
+        }
+        let mut best = self.by_rule_lower.get(&rule.to_ascii_lowercase()).copied();
+        if let Some(idx) = self.by_allow_path.get(rule).copied() {
+            best = Some(best.map_or(idx, |cur| cur.min(idx)));
+        }
+        if let Some(id) = rule
+            .strip_prefix(deepwork_core::model::FLATPAK_PREFIX)
+            .or_else(|| rule.strip_prefix(deepwork_core::model::SNAP_PREFIX))
+            && let Some(idx) = self.by_rule_lower.get(&id.to_ascii_lowercase()).copied()
+        {
+            best = Some(best.map_or(idx, |cur| cur.min(idx)));
+        }
+        best.and_then(|idx| installed.get(idx))
+            .map(|a| (a.name.clone(), a.icon()))
+            .unwrap_or_else(|| (rule.to_string(), None))
+    }
 }
 
 /// Friendly name and icon for a rule stored in a block.
