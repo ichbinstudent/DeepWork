@@ -1,0 +1,9 @@
+{
+  "name": "io.github.ichbinstudent.deepwork",
+  "description": "DeepWork read-only companion native messaging host",
+  "path": "/usr/local/lib/deepwork/deepwork-native-host.sh",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+  ]
+}

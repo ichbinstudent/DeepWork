@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use deepwork_core::doh::DOH_HOSTS;
 use deepwork_core::protocol::{BrowserPolicyStatus, Capabilities, HardcoreStatus, NetStatus};
 
-use crate::browser::Policies;
+use crate::browser::{Policies, PolicyOptions};
 use crate::hosts;
 use crate::platform::{
     AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, NetWant, Options, Platform, UserActivity,
@@ -75,6 +75,7 @@ const RESOLVE_BATCH_DEADLINE: Duration = Duration::from_secs(2);
 struct PlanDiff {
     browser_priority_changed: bool,
     browser_exceptions_changed: bool,
+    browser_options_changed: bool,
     allow_changed: bool,
     allowed_priority_changed: bool,
     doh_changed: bool,
@@ -166,6 +167,7 @@ struct PolicySyncState {
     last_browser_priority: Option<Vec<String>>,
     last_browser_exceptions: Option<Vec<String>>,
     last_allowed_priority: Option<Vec<String>>,
+    last_policy_options: Option<PolicyOptions>,
     last_policies_check: Instant,
     policies_dirty: bool,
 }
@@ -177,6 +179,7 @@ impl PolicySyncState {
             last_browser_priority: None,
             last_browser_exceptions: None,
             last_allowed_priority: None,
+            last_policy_options: None,
             last_policies_check: Instant::now(),
             policies_dirty: false,
         }
@@ -389,6 +392,11 @@ impl Enforcer {
             self.policies.last_browser_priority.as_deref() != Some(browser_priority);
         let browser_exceptions_changed =
             self.policies.last_browser_exceptions.as_ref() != Some(&plan.browser_exceptions);
+        let policy_options = PolicyOptions {
+            defer_chromium_url_filter: plan.defer_chromium_url_filter,
+            defer_firefox_url_filter: plan.defer_firefox_url_filter,
+        };
+        let browser_options_changed = self.policies.last_policy_options != Some(policy_options);
         let allow_changed =
             self.plan_snapshot.last_allow_domains.as_ref() != Some(&plan.allow_domains);
         let allowed_priority_changed =
@@ -407,6 +415,7 @@ impl Enforcer {
         PlanDiff {
             browser_priority_changed,
             browser_exceptions_changed,
+            browser_options_changed,
             allow_changed,
             allowed_priority_changed,
             doh_changed,
@@ -562,21 +571,32 @@ impl Enforcer {
         let allowed_arg = allow_active.then_some(plan.allowed_priority.as_slice());
         let periodic_policies = (!browser_priority.is_empty() || allow_active)
             && self.policies.last_policies_check.elapsed() > Duration::from_secs(5);
+        let policy_options = PolicyOptions {
+            defer_chromium_url_filter: plan.defer_chromium_url_filter,
+            defer_firefox_url_filter: plan.defer_firefox_url_filter,
+        };
         if let Some(p) = &self.policies.policies
             && (diff.browser_priority_changed
                 || diff.browser_exceptions_changed
+                || diff.browser_options_changed
                 || diff.allow_changed
                 || diff.allowed_priority_changed
                 || self.policies.policies_dirty
                 || periodic_policies)
         {
             self.policies.last_policies_check = Instant::now();
-            match p.apply(browser_priority, allowed_arg, &plan.browser_exceptions) {
+            match p.apply_with_options(
+                browser_priority,
+                allowed_arg,
+                &plan.browser_exceptions,
+                policy_options,
+            ) {
                 Ok(()) => {
                     self.policies.policies_dirty = false;
                     self.policies.last_browser_priority = Some(browser_priority.to_vec());
                     self.policies.last_browser_exceptions = Some(plan.browser_exceptions.clone());
                     self.policies.last_allowed_priority = Some(plan.allowed_priority.clone());
+                    self.policies.last_policy_options = Some(policy_options);
                 }
                 Err(e) => {
                     self.policies.policies_dirty = true;

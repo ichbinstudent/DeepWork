@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "DeepWork Companion",
+  "version": "0.1.0",
+  "description": "Displays DeepWork's in-tab block page or redirect URL for blocked HTTPS and HTTP websites without TLS interception.",
+  "icons": {
+    "128": "icons/icon.svg"
+  },
+  "action": {
+    "default_title": "DeepWork Companion",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "128": "icons/icon.svg"
+    }
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "declarativeNetRequest",
+    "webNavigation",
+    "nativeMessaging",
+    "alarms",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "block.html",
+        "block.css",
+        "block.js",
+        "icons/icon.svg"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
+}

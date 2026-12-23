@@ -47,6 +47,24 @@ impl Daemon {
             Request::ExportConfig { include_stats } => {
                 Some(self.export_config_wire(*include_stats, now))
             }
+            Request::ExtensionState { browser, version } => Some(encode_ok(self.extension_state(
+                now,
+                browser.as_deref(),
+                version.as_deref(),
+            ))),
+            Request::ExtensionBlockRendered {
+                host,
+                browser,
+                version,
+            } => {
+                self.record_extension_block_rendered(
+                    host,
+                    browser.as_deref(),
+                    version.as_deref(),
+                    now,
+                );
+                Some(encode_ok(true))
+            }
             _ => None,
         }
     }
@@ -152,7 +170,11 @@ impl Daemon {
             | Request::Events { .. }
             | Request::Stats { .. }
             | Request::SessionHistory { .. }
-            | Request::ExportConfig { .. } => unreachable!("handled by dispatch_read_wire"),
+            | Request::ExportConfig { .. }
+            | Request::ExtensionState { .. }
+            | Request::ExtensionBlockRendered { .. } => {
+                unreachable!("handled by dispatch_read_wire")
+            }
             Request::UpdateSessionNote { id, note } => wrap(self.update_session_note(&id, note)),
             Request::CreateBlock { config, .. } => wrap(self.create(config, password_hash, now)),
             Request::UpdateBlock { id, config, .. } => {
