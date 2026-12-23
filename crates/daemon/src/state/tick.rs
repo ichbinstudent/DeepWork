@@ -8,13 +8,33 @@ use deepwork_core::model::{
 use deepwork_core::protocol::FREEZE_SESSION_BLOCK_ID;
 use deepwork_core::{format_duration, format_time};
 
-use crate::platform::{UserActivity, WindowClose};
+use crate::platform::{
+    AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, UserActivity, WindowClose,
+};
 use crate::webfilter::{BlockMeta, SiteBlockEvent};
 
 use super::breaks::{LOCKED_BREAK_COOLDOWN, has_break_cooldown};
 use super::{Daemon, MAX_STATS_WEBSITES_PER_DAY, Plan, minutes_text, seconds_text};
 
 impl Daemon {
+    /// Whether OS user activity (idle/screen-lock state) is needed on this tick:
+    /// true when any block is enforcing, a freeze is active, or any usage-limited
+    /// block is active.
+    pub fn needs_user_activity(&self, now: f64) -> bool {
+        if self.p.blocks.iter().any(Block::usage_limit_active) {
+            return true;
+        }
+        let zone = self.effective_zone();
+        let mow = minute_of_week_in(now, &zone);
+        if self.effective_frozen_until_at(now, mow) > now {
+            return true;
+        }
+        self.p
+            .blocks
+            .iter()
+            .any(|b| b.enforcing_for_window(now, self.block_window_at(b, now, mow)))
+    }
+
     /// Whether the user counts as active under the configured idle timeout.
     /// When the platform cannot report activity (`None`), defaults to active.
     pub fn is_user_active(&self, activity: Option<UserActivity>) -> bool {
@@ -251,22 +271,30 @@ impl Daemon {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn record_website_blocks(&mut self, now: f64, blocks: BTreeMap<String, u32>) {
-        let attributed = blocks
-            .into_iter()
-            .map(|(domain, count)| ((domain, None), count))
-            .collect();
+    pub fn record_website_blocks(&mut self, now: f64, blocks: BlockedWebsiteCounts) {
+        if blocks.is_empty() {
+            return;
+        }
+        let attributed = AttributedBlockedWebsiteCounts {
+            domains: blocks
+                .domains
+                .into_iter()
+                .map(|(domain, count)| ((domain, None), count))
+                .collect(),
+            overflow: blocks.overflow,
+            overflow_by_block: BTreeMap::new(),
+        };
         self.record_website_blocks_attributed(now, attributed);
     }
 
     pub fn record_website_blocks_attributed(
         &mut self,
         now: f64,
-        blocks: BTreeMap<(String, Option<String>), u32>,
+        blocks: AttributedBlockedWebsiteCounts,
     ) {
         let mut recorded = false;
         let mut session_increments: BTreeMap<String, u32> = BTreeMap::new();
-        for ((domain, block_id), count) in blocks {
+        for ((domain, block_id), count) in blocks.domains {
             if count == 0 {
                 continue;
             }
@@ -288,6 +316,22 @@ impl Daemon {
                 let entry = session_increments.entry(bid).or_default();
                 *entry = entry.saturating_add(count);
             }
+            recorded = true;
+        }
+        if blocks.overflow > 0 {
+            let day = self.day(now);
+            day.blocked_websites = day.blocked_websites.saturating_add(blocks.overflow);
+            recorded = true;
+        }
+        for (bid, count) in blocks.overflow_by_block {
+            if count == 0 || bid.is_empty() {
+                continue;
+            }
+            let day = self.day(now);
+            let bday = day.blocks.entry(bid.clone()).or_default();
+            bday.blocked_websites = bday.blocked_websites.saturating_add(count);
+            let entry = session_increments.entry(bid).or_default();
+            *entry = entry.saturating_add(count);
             recorded = true;
         }
         for (bid, count) in session_increments {

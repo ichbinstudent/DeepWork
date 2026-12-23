@@ -145,7 +145,7 @@ pub(crate) fn assert_accessible_value_text(widget: &impl IsA<gtk::Widget>, expec
     );
 }
 
-pub(super) fn pump_events() {
+pub(crate) fn pump_events() {
     let ctx = gtk::glib::MainContext::default();
     while ctx.iteration(false) {}
 }

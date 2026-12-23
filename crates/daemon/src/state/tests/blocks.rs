@@ -4239,3 +4239,63 @@ fn apply_block_update_transition_parity_password_guesses_boot_id_pomodoro_and_lo
     );
     assert!(dl.runtime_dirty);
 }
+
+#[test]
+fn commitment_error_messages_match_lock_kind() {
+    use crate::state::blocks::{commitment_locked_error, commitment_weakening_error};
+
+    let now = T;
+    let start = T + 120.0;
+    let at = format_time(start);
+    let when = if at.is_empty() {
+        "in 2 minutes".to_string()
+    } else {
+        format!("at {at} (in 2 minutes)")
+    };
+
+    let cases = [
+        (
+            LockKind::Strict,
+            format!("“Focus” starts {when} and is committed, so it can't be paused."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. Wait until the scheduled window ends."
+            ),
+        ),
+        (
+            LockKind::Hardcore,
+            format!("“Focus” starts {when} and is committed, so it can't be paused."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. Wait until the scheduled window ends."
+            ),
+        ),
+        (
+            LockKind::Restart,
+            format!("“Focus” starts {when} and is committed until you restart your computer."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. It unlocks after you restart your computer."
+            ),
+        ),
+        (
+            LockKind::Random,
+            format!("“Focus” starts {when} and is committed. Unlock its settings first."),
+            format!(
+                "“Focus” starts {when} and is committed, so you can't disable the schedule. Unlock its settings first."
+            ),
+        ),
+    ];
+
+    for (lock, expected_locked, expected_weakening) in cases {
+        let cfg = BlockConfig {
+            name: "Focus".into(),
+            lock,
+            ..Default::default()
+        };
+        let locked_err = commitment_locked_error(&cfg, "paused", start, now);
+        assert_eq!(locked_err.code, ErrorCode::Locked);
+        assert_eq!(locked_err.message, expected_locked);
+
+        let weakening_err = commitment_weakening_error(&cfg, &["disable the schedule"], start, now);
+        assert_eq!(weakening_err.code, ErrorCode::Locked);
+        assert_eq!(weakening_err.message, expected_weakening);
+    }
+}

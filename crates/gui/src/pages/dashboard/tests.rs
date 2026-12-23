@@ -877,11 +877,12 @@ fn unlock_accessible_label_announces_cooldown_pending_state() {
 }
 
 #[test]
-fn filter_idle_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_queries() {
-    use super::search::{filter_idle_blocks, search_empty_description, should_show_search_empty};
+fn filter_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_queries() {
+    use super::search::{filter_blocks, search_empty_description, should_show_search_empty};
 
     let social = BlockStatus {
         id: "social".into(),
+        active: true,
         config: BlockConfig {
             name: "Social".into(),
             websites: vec!["reddit.com".into()],
@@ -891,6 +892,7 @@ fn filter_idle_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_que
     };
     let gaming = BlockStatus {
         id: "gaming".into(),
+        active: false,
         config: BlockConfig {
             name: "Gaming".into(),
             apps: vec!["Steam".into()],
@@ -898,27 +900,48 @@ fn filter_idle_blocks_and_empty_state_helpers_handle_blank_matching_and_miss_que
         },
         ..Default::default()
     };
-    let idle = [&social, &gaming];
+    let active = [&social];
+    let idle = [&gaming];
 
-    // Blank/whitespace query keeps all idle blocks and never shows the empty state.
-    let all = filter_idle_blocks(&idle, "   ");
-    assert_eq!(all.len(), 2);
-    assert!(!should_show_search_empty(true, "   ", all.len()));
+    // Blank/whitespace query keeps all blocks and never shows the empty state.
+    let all_active = filter_blocks(&active, "   ");
+    let all_idle = filter_blocks(&idle, "   ");
+    assert_eq!(all_active.len(), 1);
+    assert_eq!(all_idle.len(), 1);
+    assert!(!should_show_search_empty(
+        true,
+        "   ",
+        all_active.len() + all_idle.len()
+    ));
 
-    // Matching query narrows the list and hides the empty state.
-    let matched = filter_idle_blocks(&idle, "steam");
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].id, "gaming");
-    assert!(!should_show_search_empty(true, "steam", matched.len()));
+    // Matching query against a running block hides the empty state even when no idle blocks match.
+    let matched_active = filter_blocks(&active, "reddit");
+    let matched_idle = filter_blocks(&idle, "reddit");
+    assert_eq!(matched_active.len(), 1);
+    assert_eq!(matched_active[0].id, "social");
+    assert!(matched_idle.is_empty());
+    assert!(!should_show_search_empty(
+        true,
+        "reddit",
+        matched_active.len() + matched_idle.len()
+    ));
 
-    // Non-matching query with idle blocks shows the empty state with formatted description.
-    let none = filter_idle_blocks(&idle, "news");
-    assert!(none.is_empty());
-    assert!(should_show_search_empty(true, "news", none.len()));
-    assert!(!should_show_search_empty(false, "news", none.len()));
+    // Matching query against an idle block hides the empty state.
+    let matched_idle = filter_blocks(&idle, "steam");
+    assert_eq!(matched_idle.len(), 1);
+    assert_eq!(matched_idle[0].id, "gaming");
+    assert!(!should_show_search_empty(true, "steam", matched_idle.len()));
+
+    // Non-matching query with blocks shows the empty state with formatted description.
+    let none_active = filter_blocks(&active, "news");
+    let none_idle = filter_blocks(&idle, "news");
+    assert!(none_active.is_empty());
+    assert!(none_idle.is_empty());
+    assert!(should_show_search_empty(true, "news", 0));
+    assert!(!should_show_search_empty(false, "news", 0));
     assert_eq!(
         search_empty_description("news"),
-        "No idle blocks match “news”. Try another name, website, app, or filter list."
+        "No blocks match “news”. Try another name, website, app, or filter list."
     );
 }
 

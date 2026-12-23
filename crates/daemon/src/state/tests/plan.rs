@@ -2311,3 +2311,335 @@ fn demote_excepted_domains_to_browser_removes_domain_meta_and_promotes_rule() {
     assert!(plan.domain_meta.contains_key("news.ycombinator.com"));
     assert!(!user_defined_rules.contains("news.ycombinator.com"));
 }
+
+#[test]
+fn indexed_path_exception_handles_subdomain_bare_domain_denial() {
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Study".into(),
+            websites: vec!["example.com".into(), "docs.example.com".into()],
+            website_exceptions: vec!["docs.example.com/a".into()],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert_eq!(plan.browser_exceptions, vec!["docs.example.com/a"]);
+    assert!(!plan.domains.contains("docs.example.com"));
+    assert!(!plan.domains.contains("example.com"));
+    assert!(!plan.domain_meta.contains_key("docs.example.com"));
+    assert!(!plan.domain_meta.contains_key("example.com"));
+    assert!(plan.browser_priority.iter().any(|s| s == "example.com"));
+    assert!(
+        plan.browser_priority
+            .iter()
+            .any(|s| s == "docs.example.com")
+    );
+}
+
+#[test]
+fn indexed_path_exception_handles_subdomain_path_rule_denial() {
+    let block_a = BlockConfig {
+        name: "PathRules".into(),
+        websites: vec!["example.com/docs".into(), "reddit.com/r/*/top".into()],
+        website_exceptions: vec![
+            "sub.example.com/docs/guide".into(),
+            "sub.example.com/other".into(),
+            "old.reddit.com/r/rust/top/week".into(),
+        ],
+        ..Default::default()
+    };
+    let candidates = BTreeSet::from([
+        "sub.example.com/docs/guide".to_string(),
+        "sub.example.com/other".to_string(),
+        "old.reddit.com/r/rust/top/week".to_string(),
+    ]);
+
+    let active = crate::state::plan::resolve_active_path_exceptions(
+        candidates.clone(),
+        &HashSet::new(),
+        &[&block_a],
+        &[],
+    );
+    assert_eq!(
+        active,
+        vec![
+            "old.reddit.com/r/rust/top/week",
+            "sub.example.com/docs/guide",
+        ]
+    );
+
+    // A second block with a broader parent-host exception still allows the subdomain exception.
+    let block_b_excepting = BlockConfig {
+        name: "BroaderException".into(),
+        websites: vec!["example.com/docs".into()],
+        website_exceptions: vec!["example.com/docs/guide".into()],
+        ..Default::default()
+    };
+    let active_with_broader_ex = crate::state::plan::resolve_active_path_exceptions(
+        candidates.clone(),
+        &HashSet::new(),
+        &[&block_a, &block_b_excepting],
+        &[],
+    );
+    assert_eq!(
+        active_with_broader_ex,
+        vec![
+            "old.reddit.com/r/rust/top/week",
+            "sub.example.com/docs/guide",
+        ]
+    );
+
+    // A second block denying example.com/docs unconditionally rejects sub.example.com/docs/guide.
+    let block_b_unconditional = BlockConfig {
+        name: "UnconditionalPath".into(),
+        websites: vec!["example.com/docs".into()],
+        ..Default::default()
+    };
+    let active_unconditional = crate::state::plan::resolve_active_path_exceptions(
+        candidates,
+        &HashSet::new(),
+        &[&block_a, &block_b_unconditional],
+        &[],
+    );
+    assert_eq!(active_unconditional, vec!["old.reddit.com/r/rust/top/week"]);
+}
+
+#[test]
+fn indexed_path_exception_multi_block_unconditional_denial_and_custom_lists() {
+    let custom_lists = vec![deepwork_core::model::CustomList {
+        id: "custom-distractions".into(),
+        name: "Distractions".into(),
+        websites: vec!["news.example.org".into()],
+        ..Default::default()
+    }];
+    let block_a = BlockConfig {
+        name: "Study".into(),
+        websites: vec!["example.com".into()],
+        lists: vec!["custom-distractions".into()],
+        website_exceptions: vec![
+            "docs.example.com/a".into(),
+            "blog.example.com/post".into(),
+            "news.example.org/tech".into(),
+        ],
+        ..Default::default()
+    };
+    let block_b = BlockConfig {
+        name: "StrictDocs".into(),
+        websites: vec!["docs.example.com".into(), "example.com".into()],
+        website_exceptions: vec!["blog.example.com".into()],
+        ..Default::default()
+    };
+    let candidates = BTreeSet::from([
+        "docs.example.com/a".to_string(),
+        "blog.example.com/post".to_string(),
+        "news.example.org/tech".to_string(),
+    ]);
+
+    let active = crate::state::plan::resolve_active_path_exceptions(
+        candidates,
+        &HashSet::new(),
+        &[&block_a, &block_b],
+        &custom_lists,
+    );
+    // docs.example.com/a is unconditionally denied by block_b;
+    // blog.example.com/post is covered by block_b's bare-domain exception blog.example.com;
+    // news.example.org/tech is denied via block_a's custom list and excepted by block_a.
+    assert_eq!(
+        active,
+        vec!["blog.example.com/post", "news.example.org/tech"]
+    );
+}
+
+#[test]
+fn indexed_path_exception_preserves_hardcore_list_immunity() {
+    let hc = deepwork_core::lists::get(HARDCORE_LIST).expect("hardcore list exists");
+    let hc_domain = hc.websites[0];
+    let exact_ex = format!("{hc_domain}/allowed");
+    let sub_ex = format!("sub.{hc_domain}/allowed");
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "Hardcore".into(),
+            lock: LockKind::Hardcore,
+            websites: vec!["example.com".into()],
+            website_exceptions: vec![
+                exact_ex.clone(),
+                sub_ex.clone(),
+                "example.com/allowed".into(),
+            ],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        d.handle(
+            Request::StartBlock {
+                id,
+                minutes: 60,
+                pomodoro: None,
+            },
+            T,
+        )
+        .ok
+    );
+
+    let plan = d.tick(T + 1.0, 1.0, 1.0);
+    assert_eq!(plan.browser_exceptions, vec!["example.com/allowed"]);
+    assert!(!plan.browser_exceptions.contains(&exact_ex));
+    assert!(!plan.browser_exceptions.contains(&sub_ex));
+    assert!(plan.domains.contains(hc_domain));
+    assert!(!plan.domains.contains("example.com"));
+}
+
+#[test]
+fn demote_excepted_domains_strips_host_and_parent_domains_only() {
+    let mut plan = Plan::default();
+    for domain in [
+        "docs.example.com",
+        "example.com",
+        "sub.docs.example.com",
+        "other.example.com",
+        "unrelated.org",
+    ] {
+        plan.domains.insert(domain.into());
+        plan.domain_meta.insert(
+            domain.into(),
+            BlockMeta {
+                block_id: "b1".into(),
+                block_name: "Focus".into(),
+                ..BlockMeta::default()
+            },
+        );
+    }
+    let mut user_defined_rules = HashSet::new();
+
+    crate::state::plan::demote_excepted_domains_to_browser(
+        &mut plan,
+        &[
+            "docs.example.com/a".to_string(),
+            "docs.example.com/b".to_string(),
+        ],
+        &mut user_defined_rules,
+    );
+
+    // Exact host and its parent domain are stripped and promoted.
+    assert!(!plan.domains.contains("docs.example.com"));
+    assert!(!plan.domains.contains("example.com"));
+    assert!(!plan.domain_meta.contains_key("docs.example.com"));
+    assert!(!plan.domain_meta.contains_key("example.com"));
+    assert!(user_defined_rules.contains("docs.example.com"));
+    assert!(user_defined_rules.contains("example.com"));
+
+    // Child subdomains, sibling subdomains, and unrelated domains remain untouched.
+    for kept in ["sub.docs.example.com", "other.example.com", "unrelated.org"] {
+        assert!(
+            plan.domains.contains(kept),
+            "{kept} should remain in plan.domains"
+        );
+        assert!(
+            plan.domain_meta.contains_key(kept),
+            "{kept} should remain in plan.domain_meta"
+        );
+        assert!(
+            !user_defined_rules.contains(kept),
+            "{kept} should not be promoted to user_defined_rules"
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual benchmark: run with --release -- --ignored --nocapture"]
+fn bench_path_exception_plan_rebuild() {
+    use std::time::Instant;
+
+    let cases = [
+        (
+            "5 blocks, 10k sites, 50 exceptions",
+            5usize,
+            10_000usize,
+            50usize,
+        ),
+        ("5 blocks, 10k sites, 200 exceptions", 5, 10_000, 200),
+        ("5 blocks, 10k sites, 500 exceptions", 5, 10_000, 500),
+        ("10 blocks, 49.8k sites, 200 exceptions", 10, 49_800, 200),
+    ];
+
+    for (label, num_blocks, total_sites, num_exceptions) in cases {
+        let mut d = Daemon::new(
+            Persisted::default(),
+            "bench-boot".into(),
+            Capabilities::all("test"),
+        );
+        let sites_per_block = total_sites / num_blocks;
+        for b in 0..num_blocks {
+            let start = b * sites_per_block;
+            let websites: Vec<String> = (start..start + sites_per_block)
+                .map(|i| format!("site{i}.example.com"))
+                .collect();
+            let website_exceptions: Vec<String> = if b == 0 {
+                (0..num_exceptions)
+                    .map(|i| format!("site{i}.example.com/allowed/{i}"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cfg = BlockConfig {
+                name: format!("Block {b}"),
+                websites,
+                website_exceptions,
+                ..Default::default()
+            };
+            let r = d.handle(
+                Request::CreateBlock {
+                    config: cfg,
+                    password: None,
+                },
+                T,
+            );
+            assert!(r.ok, "{:?}", r.error);
+            let id: String = serde_json::from_value(r.data).unwrap();
+            assert!(
+                d.handle(
+                    Request::StartBlock {
+                        id,
+                        minutes: 60,
+                        pomodoro: None,
+                    },
+                    T,
+                )
+                .ok
+            );
+        }
+
+        // Warmup rebuild.
+        let plan = d.tick(T + 1.0, 1.0, 1.0);
+        assert_eq!(plan.browser_exceptions.len(), num_exceptions);
+
+        let iters = 5;
+        let mut times_ms = Vec::with_capacity(iters);
+        for i in 0..iters {
+            d.plan_dirty = true;
+            let t0 = Instant::now();
+            let p = d.tick(T + 2.0 + i as f64, 1.0, 1.0);
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(p.browser_exceptions.len(), num_exceptions);
+        }
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        let median = times_ms[iters / 2];
+        let avg = times_ms.iter().sum::<f64>() / iters as f64;
+        println!("{label}: median={median:.2} ms, avg={avg:.2} ms");
+    }
+}

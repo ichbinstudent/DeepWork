@@ -15,6 +15,9 @@ pub use catalog::{AppRule, FilterList, LISTS, Platforms, TargetOs, get};
 pub use competitor::{
     CompetitorFormat, CompetitorImport, parse_competitor_import, parse_website_import_bytes,
 };
+pub(crate) use competitor::{
+    UNRECOGNIZED_IMPORT_FORMAT_MSG, try_parse_cold_turkey_object, try_parse_leechblock,
+};
 pub use domain_list::{ParsedDomainList, parse_domain_list, parse_domain_list_with_exceptions};
 pub use remote::{
     MAX_REMOTE_LIST_BYTES, MAX_REMOTE_URL_CHARS, ParsedRemoteUrl, RemoteListFetch,

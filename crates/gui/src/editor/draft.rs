@@ -1,12 +1,12 @@
 //! Unsaved block edits and the editor's local rules for existing locks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, MAX_WEBSITES, MAX_WINDOW_TITLES, WebsiteMode, is_path_or_wildcard_rule,
     normalize_app_rule, normalize_schedule, normalize_website_rule, normalize_window_title,
-    split_schedule_ranges, website_rule_covered_by, website_rule_has_wildcard,
+    split_schedule_ranges, website_rule_has_wildcard, website_rule_host,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,35 @@ pub(super) fn subtract_range(ranges: &[[u32; 2]], remove: [u32; 2]) -> Vec<[u32;
     normalize_schedule(&out)
 }
 
+fn for_each_host_suffix(host: &str, mut f: impl FnMut(&str)) {
+    let mut suffix = host;
+    loop {
+        f(suffix);
+        match suffix.find('.') {
+            Some(i) => suffix = &suffix[i + 1..],
+            None => break,
+        }
+    }
+}
+
+fn record_path_exception(
+    exception_path_count: &mut usize,
+    path_exception_hosts: &mut HashMap<String, usize>,
+    exc: &str,
+) {
+    if !is_path_or_wildcard_rule(exc) {
+        return;
+    }
+    *exception_path_count += 1;
+    for_each_host_suffix(website_rule_host(exc), |suffix| {
+        if let Some(count) = path_exception_hosts.get_mut(suffix) {
+            *count += 1;
+        } else {
+            path_exception_hosts.insert(suffix.to_string(), 1);
+        }
+    });
+}
+
 pub(super) struct BlockDraft {
     pub(super) original: BlockConfig,
     pub(super) config: BlockConfig,
@@ -61,6 +90,10 @@ pub(super) struct BlockDraft {
     site_set: HashSet<String>,
     original_site_set: HashSet<String>,
     exception_set: HashSet<String>,
+    site_path_count: usize,
+    other_site_path_count: usize,
+    exception_path_count: usize,
+    path_exception_hosts: HashMap<String, usize>,
 }
 
 impl BlockDraft {
@@ -77,6 +110,15 @@ impl BlockDraft {
             HashSet::new()
         };
         let exception_set: HashSet<String> = config.website_exceptions.iter().cloned().collect();
+        let site_path_count = site_set
+            .iter()
+            .filter(|site| is_path_or_wildcard_rule(site))
+            .count();
+        let mut exception_path_count = 0usize;
+        let mut path_exception_hosts = HashMap::new();
+        for exc in &exception_set {
+            record_path_exception(&mut exception_path_count, &mut path_exception_hosts, exc);
+        }
         Self {
             original,
             config,
@@ -88,7 +130,34 @@ impl BlockDraft {
             site_set,
             original_site_set,
             exception_set,
+            site_path_count,
+            other_site_path_count: 0,
+            exception_path_count,
+            path_exception_hosts,
         }
+    }
+
+    fn index_path_exception(&mut self, exc: &str) {
+        record_path_exception(
+            &mut self.exception_path_count,
+            &mut self.path_exception_hosts,
+            exc,
+        );
+    }
+
+    fn unindex_path_exception(&mut self, exc: &str) {
+        if !is_path_or_wildcard_rule(exc) {
+            return;
+        }
+        self.exception_path_count = self.exception_path_count.saturating_sub(1);
+        for_each_host_suffix(website_rule_host(exc), |suffix| {
+            if let Some(count) = self.path_exception_hosts.get_mut(suffix) {
+                *count -= 1;
+                if *count == 0 {
+                    self.path_exception_hosts.remove(suffix);
+                }
+            }
+        });
     }
 
     pub(super) fn is_config_dirty(&self) -> bool {
@@ -184,6 +253,9 @@ impl BlockDraft {
 
     pub(super) fn remove_site(&mut self, site: &str) {
         if self.removable_site(site) && self.site_set.remove(site) {
+            if is_path_or_wildcard_rule(site) {
+                self.site_path_count = self.site_path_count.saturating_sub(1);
+            }
             self.config.websites.retain(|w| w != site);
         }
     }
@@ -192,6 +264,7 @@ impl BlockDraft {
         if !self.locked || self.original.website_mode == WebsiteMode::Allow {
             self.config.websites.clear();
             self.site_set.clear();
+            self.site_path_count = 0;
         }
     }
 
@@ -210,6 +283,9 @@ impl BlockDraft {
             .collect::<Result<Vec<_>, _>>()?;
         for site in rules {
             if self.site_set.insert(site.clone()) {
+                if is_path_or_wildcard_rule(&site) {
+                    self.site_path_count += 1;
+                }
                 self.config.websites.push(site);
             }
         }
@@ -228,11 +304,7 @@ impl BlockDraft {
             });
         }
         if self.config.website_mode == WebsiteMode::Block
-            && self
-                .config
-                .website_exceptions
-                .iter()
-                .any(|exc| is_path_or_wildcard_rule(exc) && website_rule_covered_by(exc, site))
+            && self.path_exception_hosts.contains_key(site)
         {
             return Some("Has a path exception — enforced in supported browsers only");
         }
@@ -242,16 +314,8 @@ impl BlockDraft {
     /// Whether this block contains any URL path/wildcard website rule or path
     /// exception that relies on browser-only policy enforcement.
     pub(super) fn has_browser_scoped_rules(&self) -> bool {
-        self.config
-            .websites
-            .iter()
-            .any(|site| self.browser_scoped_site_reason(site).is_some())
-            || (self.config.website_mode == WebsiteMode::Block
-                && self
-                    .config
-                    .website_exceptions
-                    .iter()
-                    .any(|exc| is_path_or_wildcard_rule(exc)))
+        self.site_path_count > 0
+            || (self.config.website_mode == WebsiteMode::Block && self.exception_path_count > 0)
     }
 
     #[cfg(test)]
@@ -268,6 +332,9 @@ impl BlockDraft {
                 continue;
             }
             if room > 0 {
+                if is_path_or_wildcard_rule(&domain) {
+                    self.site_path_count += 1;
+                }
                 self.site_set.insert(domain.clone());
                 self.config.websites.push(domain);
                 room -= 1;
@@ -294,7 +361,9 @@ impl BlockDraft {
             self.site_set.reserve(to_add);
             self.config.websites.reserve(to_add);
             for domain in domains.into_iter().take(to_add) {
-                self.site_set.insert(domain.clone());
+                if self.site_set.insert(domain.clone()) && is_path_or_wildcard_rule(&domain) {
+                    self.site_path_count += 1;
+                }
                 self.config.websites.push(domain);
             }
             return (to_add, dropped);
@@ -309,6 +378,9 @@ impl BlockDraft {
                 continue;
             }
             if room > 0 {
+                if is_path_or_wildcard_rule(&domain) {
+                    self.site_path_count += 1;
+                }
                 self.site_set.insert(domain.clone());
                 self.config.websites.push(domain);
                 room -= 1;
@@ -330,6 +402,7 @@ impl BlockDraft {
         }
         self.config.website_mode = mode;
         std::mem::swap(&mut self.config.websites, &mut self.other_sites);
+        std::mem::swap(&mut self.site_path_count, &mut self.other_site_path_count);
         std::mem::swap(pending_site, &mut self.other_pending_site);
         self.site_set = self.config.websites.iter().cloned().collect();
         true
@@ -372,6 +445,7 @@ impl BlockDraft {
         }
         for site in rules {
             if self.exception_set.insert(site.clone()) {
+                self.index_path_exception(&site);
                 self.config.website_exceptions.push(site);
             }
         }
@@ -392,7 +466,9 @@ impl BlockDraft {
             self.exception_set.reserve(to_add);
             self.config.website_exceptions.reserve(to_add);
             for domain in domains.into_iter().take(to_add) {
-                self.exception_set.insert(domain.clone());
+                if self.exception_set.insert(domain.clone()) {
+                    self.index_path_exception(&domain);
+                }
                 self.config.website_exceptions.push(domain);
             }
             return (to_add, dropped);
@@ -407,6 +483,7 @@ impl BlockDraft {
                 continue;
             }
             if room > 0 {
+                self.index_path_exception(&domain);
                 self.exception_set.insert(domain.clone());
                 self.config.website_exceptions.push(domain);
                 room -= 1;
@@ -420,6 +497,7 @@ impl BlockDraft {
 
     pub(super) fn remove_exception(&mut self, site: &str) {
         if self.removable_exception(site) && self.exception_set.remove(site) {
+            self.unindex_path_exception(site);
             self.config.website_exceptions.retain(|w| w != site);
         }
     }

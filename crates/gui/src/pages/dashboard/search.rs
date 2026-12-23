@@ -13,29 +13,29 @@ use crate::window::Ctx;
 
 use super::state::block_matches_search;
 
-pub(super) fn filter_idle_blocks<'a>(
-    idle: &[&'a BlockStatus],
-    query: &str,
-) -> Vec<&'a BlockStatus> {
+pub(super) fn filter_blocks<'a>(blocks: &[&'a BlockStatus], query: &str) -> Vec<&'a BlockStatus> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        idle.to_vec()
+        blocks.to_vec()
     } else {
-        idle.iter()
+        blocks
+            .iter()
             .copied()
             .filter(|b| block_matches_search(&b.config, trimmed))
             .collect()
     }
 }
 
-pub(super) fn should_show_search_empty(has_idle: bool, query: &str, filtered_count: usize) -> bool {
-    has_idle && !query.trim().is_empty() && filtered_count == 0
+pub(super) fn should_show_search_empty(
+    has_blocks: bool,
+    query: &str,
+    filtered_count: usize,
+) -> bool {
+    has_blocks && !query.trim().is_empty() && filtered_count == 0
 }
 
 pub(super) fn search_empty_description(trimmed_query: &str) -> String {
-    format!(
-        "No idle blocks match “{trimmed_query}”. Try another name, website, app, or filter list."
-    )
+    format!("No blocks match “{trimmed_query}”. Try another name, website, app, or filter list.")
 }
 
 pub(super) fn can_activate_focus_search(
@@ -85,6 +85,10 @@ impl SearchController {
         search_btn
             .bind_property("active", &search_bar, "search-mode-enabled")
             .bidirectional()
+            .sync_create()
+            .build();
+        search_btn
+            .bind_property("active", &search_bar, "visible")
             .sync_create()
             .build();
 
@@ -137,9 +141,9 @@ impl SearchController {
         self.search_entry.text()
     }
 
-    pub(super) fn sync_availability(&self, has_idle: bool, fallbacks: &[&gtk::Widget]) {
-        set_visible_with_fallback(&self.search_btn, has_idle, fallbacks);
-        if !has_idle && self.search_bar.is_search_mode() {
+    pub(super) fn sync_availability(&self, has_blocks: bool, fallbacks: &[&gtk::Widget]) {
+        set_visible_with_fallback(&self.search_btn, has_blocks, fallbacks);
+        if !has_blocks && self.search_bar.is_search_mode() {
             self.search_bar.set_search_mode(false);
         }
     }
@@ -166,7 +170,7 @@ impl SearchController {
         new_btn: &gtk::Button,
         on_query_changed: F,
     ) where
-        F: Fn(&Rc<Ctx>, &[&BlockStatus], f64) + 'static,
+        F: Fn(&Rc<Ctx>, &[&BlockStatus], &[&BlockStatus], f64) + 'static,
     {
         self.connect_entry_changed(ctx, on_query_changed);
         self.connect_search_mode_notify(others_list, running_list, create_btn, new_btn);
@@ -176,7 +180,7 @@ impl SearchController {
 
     fn connect_entry_changed<F>(&self, ctx: &Rc<Ctx>, on_query_changed: F)
     where
-        F: Fn(&Rc<Ctx>, &[&BlockStatus], f64) + 'static,
+        F: Fn(&Rc<Ctx>, &[&BlockStatus], &[&BlockStatus], f64) + 'static,
     {
         let ctx_search = ctx.clone();
         self.search_entry.connect_changed(move |_| {
@@ -184,8 +188,9 @@ impl SearchController {
                 return;
             };
             let now = deepwork_core::now();
+            let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
             let idle: Vec<&BlockStatus> = s.blocks.iter().filter(|b| !b.active).collect();
-            on_query_changed(&ctx_search, &idle, now);
+            on_query_changed(&ctx_search, &active, &idle, now);
         });
     }
 
@@ -213,8 +218,8 @@ impl SearchController {
                     }
                     if focus_in_search {
                         let fallbacks: [&gtk::Widget; 4] = [
-                            search.search_btn.upcast_ref(),
                             running_list.upcast_ref(),
+                            search.search_btn.upcast_ref(),
                             create_btn.upcast_ref(),
                             new_btn.upcast_ref(),
                         ];
@@ -240,8 +245,8 @@ impl SearchController {
             search.search_entry.set_text("");
             search.search_bar.set_search_mode(false);
             let fallbacks: [&gtk::Widget; 4] = [
-                search.search_btn.upcast_ref(),
                 running_list.upcast_ref(),
+                search.search_btn.upcast_ref(),
                 create_btn.upcast_ref(),
                 new_btn.upcast_ref(),
             ];

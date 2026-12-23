@@ -1,6 +1,6 @@
 //! nftables rules plus the transparent filter, as a [`NetGuard`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -9,7 +9,9 @@ use deepwork_core::protocol::NetStatus;
 
 use super::netfilter::{self, FilterPorts};
 use super::proxy::Proxy;
-use crate::platform::{NetGuard, NetWant, Options};
+use crate::platform::{
+    AttributedBlockedWebsiteCounts, BlockedWebsiteCounts, NetGuard, NetWant, Options,
+};
 use crate::webfilter::{BlockMeta, SiteBlockEvent, WebRules};
 
 pub(super) trait Firewall: Send + 'static {
@@ -331,14 +333,14 @@ impl NetGuard for LinuxNet {
         }
     }
 
-    fn drain_blocked_websites(&mut self) -> BTreeMap<String, u32> {
+    fn drain_blocked_websites(&mut self) -> BlockedWebsiteCounts {
         self.proxy
             .as_ref()
             .map(Proxy::drain_blocked_counts)
             .unwrap_or_default()
     }
 
-    fn drain_blocked_websites_attributed(&mut self) -> BTreeMap<(String, Option<String>), u32> {
+    fn drain_blocked_websites_attributed(&mut self) -> AttributedBlockedWebsiteCounts {
         self.proxy
             .as_ref()
             .map(Proxy::drain_blocked_counts_attributed)
