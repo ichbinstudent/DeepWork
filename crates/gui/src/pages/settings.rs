@@ -9,6 +9,7 @@ mod hooks;
 mod notifications;
 mod save;
 mod sections;
+mod shortcuts;
 mod website_blocking;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ use hardcore::HardcoreSection;
 use hooks::HooksSection;
 use notifications::NotificationsSection;
 pub use sections::limits_group;
+use shortcuts::ShortcutsSection;
 use website_blocking::WebsiteBlockingSection;
 
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
@@ -46,6 +48,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let website_blocking = WebsiteBlockingSection::new(ctx, notifications.focus_fallback());
     let browser_protection = BrowserProtectionSection::new();
     let block_page = BlockPageSection::new(ctx);
+    let shortcuts = ShortcutsSection::new(ctx);
     let hooks = HooksSection::new(ctx);
     let activity = ActivitySection::new(ctx);
     let hardcore = HardcoreSection::new(vec![
@@ -57,6 +60,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(browser_protection.widget());
     content.append(block_page.widget());
     content.append(notifications.widget());
+    content.append(shortcuts.widget());
     content.append(hooks.widget());
     content.append(activity.widget());
     content.append(hardcore.widget());
@@ -75,6 +79,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             browser_protection.update(&ctx, &status, &caps);
             block_page.update(&ctx, &status);
             notifications.update(&status);
+            shortcuts.update(Some(&status));
             activity.update(&status, &caps);
             hardcore.update(&ctx, &status);
         }

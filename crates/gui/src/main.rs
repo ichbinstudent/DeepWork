@@ -11,6 +11,7 @@ mod block_actions;
 mod dialogs;
 mod editor;
 mod hooks;
+mod hotkeys;
 mod pages;
 mod platform;
 mod prefs;
@@ -29,6 +30,8 @@ use deepwork_core::client::ClientError;
 use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
+use crate::hotkeys::HotkeyController;
+use crate::platform::hotkey_model::{HotkeyTarget, resolve_hotkey_target};
 use crate::platform::tray::Tray;
 use crate::platform::{Action, NotificationUrgency};
 use crate::store::Store;
@@ -209,6 +212,7 @@ fn about_version(version: &str) -> String {
 
 const APP_ACCELERATORS: &[(&str, &[&str])] = &[
     ("app.quit", &["<Control>q"]),
+    ("app.shortcuts", &["<Control>question"]),
     ("window.close", &["<Control>w"]),
     ("win.new-block", &["<Control>n"]),
     ("win.focus-search", &["<Control>f"]),
@@ -222,6 +226,7 @@ const APP_ACCELERATORS: &[(&str, &[&str])] = &[
 struct App {
     app: adw::Application,
     store: Rc<Store>,
+    hotkeys: Rc<HotkeyController>,
     ui: RefCell<Option<Rc<Ctx>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
     keep_running: Rc<Cell<bool>>,
@@ -235,7 +240,12 @@ impl App {
             .ui
             .borrow_mut()
             .get_or_insert_with(|| {
-                window::build(&self.app, self.store.clone(), self.keep_running.clone())
+                window::build_with_hotkeys(
+                    &self.app,
+                    self.store.clone(),
+                    self.hotkeys.clone(),
+                    self.keep_running.clone(),
+                )
             })
             .clone();
         ctx.window.present();
@@ -429,6 +439,48 @@ impl App {
             Action::Quit => self.request_quit(),
         }
     }
+
+    fn handle_global_hotkey(self: &Rc<Self>) {
+        let prefs = prefs::load();
+        let status = self.store.status();
+        match resolve_hotkey_target(status.as_deref(), &prefs) {
+            HotkeyTarget::Start {
+                block_id,
+                duration_minutes,
+            } => self.handle(Action::Start(block_id, duration_minutes)),
+            HotkeyTarget::ServiceOffline => {
+                if let Some(err) = self.store.error() {
+                    self.report_error(&err);
+                } else {
+                    self.send(
+                        "deepwork-error",
+                        "DeepWork",
+                        "Cannot start focus block: the DeepWork service is offline.",
+                        NotificationUrgency::Error,
+                        "app.show",
+                    );
+                }
+            }
+            HotkeyTarget::NoBlocks => {
+                self.send(
+                    "deepwork-hotkey",
+                    "DeepWork",
+                    "No focus blocks exist yet. Open DeepWork to create one.",
+                    NotificationUrgency::Info,
+                    "app.open-focus",
+                );
+            }
+            HotkeyTarget::ConfiguredBlockMissing { .. } => {
+                self.send(
+                    "deepwork-hotkey",
+                    "DeepWork",
+                    "The block assigned to your global shortcut no longer exists. Pick another block in Settings.",
+                    NotificationUrgency::Warning,
+                    "app.show",
+                );
+            }
+        }
+    }
 }
 
 /// The Windows build carries GTK's image loaders next to the program. The
@@ -486,6 +538,22 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
             dialogs::blocking_limits(gapp.active_window().as_ref());
         })
         .build();
+    let shortcuts = {
+        let app = Rc::downgrade(app);
+        gio::ActionEntry::builder("shortcuts")
+            .activate(move |gapp: &adw::Application, _, _| {
+                if let Some(app) = app.upgrade() {
+                    let prefs = prefs::load_global_shortcut();
+                    let status = app.hotkeys.status();
+                    let _ = dialogs::present_shortcuts_window(
+                        gapp.active_window().as_ref(),
+                        &prefs,
+                        &status,
+                    );
+                }
+            })
+            .build()
+    };
     let about = gio::ActionEntry::builder("about")
         .activate(|gapp: &adw::Application, _, _| present_about_dialog(gapp))
         .build();
@@ -503,7 +571,7 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
             })
             .build()
     };
-    gapp.add_action_entries([show, blocking_limits, about, quit, open_focus]);
+    gapp.add_action_entries([show, shortcuts, blocking_limits, about, quit, open_focus]);
 }
 
 fn configure_accelerators(gapp: &adw::Application) {
@@ -543,6 +611,16 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
         Err(e) => eprintln!("deepwork: no tray icon: {e}"),
     }
 
+    // Native OS global hotkeys (started after Tray so Windows tray HWND exists).
+    {
+        let weak_hotkey_app = Rc::downgrade(app);
+        app.hotkeys.start(gapp, move || {
+            if let Some(app) = weak_hotkey_app.upgrade() {
+                app.handle_global_hotkey();
+            }
+        });
+    }
+
     let weak_app = Rc::downgrade(app);
     store.poll_in_background(move |events| {
         if let Some(app) = weak_app.upgrade() {
@@ -578,6 +656,7 @@ fn main() -> glib::ExitCode {
     let app = Rc::new(App {
         app: adw_app.clone(),
         store: Rc::new(Store::new()),
+        hotkeys: HotkeyController::new(),
         ui: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
         hook_runner: hooks::HookRunner::new(),

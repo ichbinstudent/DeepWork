@@ -14,6 +14,71 @@ pub const DEFAULT_HOOK_TIMEOUT_SECS: u32 = 30;
 pub const MIN_HOOK_TIMEOUT_SECS: u32 = 1;
 pub const MAX_HOOK_TIMEOUT_SECS: u32 = 300;
 
+pub const DEFAULT_GLOBAL_SHORTCUT_ACCEL: &str = "<Control><Alt>d";
+
+fn default_global_shortcut_accel() -> String {
+    DEFAULT_GLOBAL_SHORTCUT_ACCEL.to_string()
+}
+
+/// Persistent settings for the native OS global quick-start shortcut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalShortcutPrefs {
+    pub enabled: bool,
+    /// Target block ID, or `None` to fall back to the last-used block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    /// Explicit session duration in minutes, or `None` to use the last-used/default duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_minutes: Option<u32>,
+    /// GTK-format accelerator string (used directly on Windows and as a preferred trigger on Linux).
+    #[serde(default = "default_global_shortcut_accel")]
+    pub accelerator: String,
+}
+
+impl Default for GlobalShortcutPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            block_id: None,
+            duration_minutes: None,
+            accelerator: default_global_shortcut_accel(),
+        }
+    }
+}
+
+impl GlobalShortcutPrefs {
+    pub fn effective_duration_minutes(&self, last_duration_minutes: Option<u32>) -> u32 {
+        clamp_duration(self.duration_minutes.or(last_duration_minutes))
+    }
+
+    pub fn normalized(&self) -> Self {
+        let block_id = self
+            .block_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let duration_minutes = self
+            .duration_minutes
+            .map(|m| m.clamp(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES));
+        let accelerator = {
+            let trimmed = self.accelerator.trim();
+            if trimmed.is_empty() {
+                default_global_shortcut_accel()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Self {
+            enabled: self.enabled,
+            block_id,
+            duration_minutes,
+            accelerator,
+        }
+    }
+}
+
 /// User-configured shell commands for focus session and break transitions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -106,6 +171,8 @@ pub struct GuiPrefs {
     pub last_duration_minutes: Option<u32>,
     #[serde(default)]
     pub hooks: HooksPrefs,
+    #[serde(default)]
+    pub global_shortcut: GlobalShortcutPrefs,
 }
 
 impl Default for GuiPrefs {
@@ -115,6 +182,7 @@ impl Default for GuiPrefs {
             last_block_id: None,
             last_duration_minutes: None,
             hooks: HooksPrefs::default(),
+            global_shortcut: GlobalShortcutPrefs::default(),
         }
     }
 }
@@ -235,6 +303,17 @@ pub fn remove_block_hooks(block_id: &str) {
     });
 }
 
+pub fn load_global_shortcut() -> GlobalShortcutPrefs {
+    load().global_shortcut.normalized()
+}
+
+pub fn save_global_shortcut(shortcut: GlobalShortcutPrefs) {
+    let normalized = shortcut.normalized();
+    update(|p| {
+        p.global_shortcut = normalized;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +407,7 @@ mod tests {
             last_block_id: Some("deep-work".into()),
             last_duration_minutes: Some(45),
             hooks: HooksPrefs::default(),
+            global_shortcut: GlobalShortcutPrefs::default(),
         };
         assert_eq!(prefs.last_start(), (Some("deep-work".into()), 45));
 
@@ -336,6 +416,7 @@ mod tests {
             last_block_id: Some("deep-work".into()),
             last_duration_minutes: Some(0),
             hooks: HooksPrefs::default(),
+            global_shortcut: GlobalShortcutPrefs::default(),
         };
         assert_eq!(
             out_of_range.last_start(),
@@ -387,6 +468,68 @@ mod tests {
                 .and_then(|h| h.command_for("block_started")),
             Some("echo block-start")
         );
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn global_shortcut_defaults_and_backward_compatible_deserialization() {
+        let legacy: GuiPrefs = serde_json::from_str(r#"{"show_timer":false}"#).unwrap();
+        assert!(!legacy.show_timer);
+        assert_eq!(legacy.global_shortcut, GlobalShortcutPrefs::default());
+        assert!(!legacy.global_shortcut.enabled);
+        assert_eq!(legacy.global_shortcut.block_id, None);
+        assert_eq!(legacy.global_shortcut.duration_minutes, None);
+        assert_eq!(
+            legacy.global_shortcut.accelerator,
+            DEFAULT_GLOBAL_SHORTCUT_ACCEL
+        );
+
+        let partial: GuiPrefs =
+            serde_json::from_str(r#"{"global_shortcut":{"enabled":true}}"#).unwrap();
+        assert!(partial.global_shortcut.enabled);
+        assert_eq!(
+            partial.global_shortcut.accelerator,
+            DEFAULT_GLOBAL_SHORTCUT_ACCEL
+        );
+        assert_eq!(
+            partial.global_shortcut.effective_duration_minutes(Some(35)),
+            35
+        );
+        assert_eq!(
+            partial.global_shortcut.effective_duration_minutes(None),
+            DEFAULT_DURATION_MINUTES
+        );
+    }
+
+    #[test]
+    fn global_shortcut_round_trips_in_settings_json() {
+        let path = temp_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"show_timer":false}"#).unwrap();
+
+        update_at(&path, |p| {
+            p.global_shortcut = GlobalShortcutPrefs {
+                enabled: true,
+                block_id: Some("  work-block  ".into()),
+                duration_minutes: Some(0),
+                accelerator: " <Control><Shift>f ".into(),
+            }
+            .normalized();
+        });
+
+        let loaded = load_from(&path);
+        assert!(!loaded.show_timer);
+        assert!(loaded.global_shortcut.enabled);
+        assert_eq!(
+            loaded.global_shortcut.block_id.as_deref(),
+            Some("work-block")
+        );
+        assert_eq!(
+            loaded.global_shortcut.duration_minutes,
+            Some(MIN_DURATION_MINUTES)
+        );
+        assert_eq!(loaded.global_shortcut.accelerator, "<Control><Shift>f");
 
         cleanup(&path);
     }

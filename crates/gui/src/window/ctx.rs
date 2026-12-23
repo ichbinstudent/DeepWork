@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 
 use crate::announce::Announcer;
+use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
@@ -87,6 +88,7 @@ impl CustomListRefreshGuard {
 /// Everything pages need to talk to each other.
 pub struct Ctx {
     pub store: Rc<Store>,
+    pub hotkeys: Rc<HotkeyController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -104,6 +106,7 @@ pub struct Ctx {
 impl Ctx {
     pub(super) fn new(
         store: Rc<Store>,
+        hotkeys: Rc<HotkeyController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
         narrow: adw::Breakpoint,
@@ -112,6 +115,7 @@ impl Ctx {
     ) -> Rc<Self> {
         let ctx = Rc::new(Self {
             store,
+            hotkeys,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),
