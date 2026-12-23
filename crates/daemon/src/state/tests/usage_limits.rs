@@ -797,3 +797,57 @@ fn idle_and_locked_ticks_pause_focus_stats_and_metered_usage() {
     assert!((d.p.blocks[1].usage_used_today_in(T + 15.0, &current_zone()) - 10.0).abs() < 0.01);
     assert!((d.p.blocks[2].usage_used_today_in(T + 15.0, &current_zone()) - 10.0).abs() < 0.01);
 }
+
+#[test]
+fn locked_usage_limit_fails_closed_when_input_unavailable_and_tracks_kernel_idle() {
+    use std::time::Duration;
+
+    use crate::platform::UserActivity;
+
+    let (mut d, id) = daemon_with(
+        BlockConfig {
+            name: "StrictChat".into(),
+            apps: vec!["discord".into()],
+            usage_limit_enabled: true,
+            usage_limit_minutes: 10,
+            lock: LockKind::Strict,
+            ..Default::default()
+        },
+        None,
+    );
+    let metered = HashSet::from([id]);
+
+    // When trusted input tracking is unavailable (None), Daemon::is_user_active
+    // fails closed as active so locked daily usage limits keep metering.
+    let active_unavail = d.is_user_active(None);
+    assert!(active_unavail);
+    d.tick_with_activity(T + 5.0, 5.0, 5.0, active_unavail);
+    d.record_metered_usage_with_activity(T + 5.0, 5.0, metered.clone(), active_unavail);
+    let st1 = d.block_status(&d.p.blocks[0], T + 5.0);
+    assert!(st1.usage_metering);
+    assert!((st1.usage_left - 595.0).abs() < 0.01);
+
+    // Recent kernel input (below 180s idle timeout) keeps metering active.
+    let active_recent = d.is_user_active(Some(UserActivity {
+        locked: false,
+        idle_for: Some(Duration::from_secs(10)),
+    }));
+    assert!(active_recent);
+    d.tick_with_activity(T + 10.0, 5.0, 5.0, active_recent);
+    d.record_metered_usage_with_activity(T + 10.0, 5.0, metered.clone(), active_recent);
+    let st2 = d.block_status(&d.p.blocks[0], T + 10.0);
+    assert!(st2.usage_metering);
+    assert!((st2.usage_left - 590.0).abs() < 0.01);
+
+    // Only once kernel input has been idle for idle_timeout_minutes (180s) does metering pause.
+    let active_idle = d.is_user_active(Some(UserActivity {
+        locked: false,
+        idle_for: Some(Duration::from_secs(180)),
+    }));
+    assert!(!active_idle);
+    d.tick_with_activity(T + 15.0, 5.0, 5.0, active_idle);
+    d.record_metered_usage_with_activity(T + 15.0, 5.0, metered, active_idle);
+    let st3 = d.block_status(&d.p.blocks[0], T + 15.0);
+    assert!(!st3.usage_metering);
+    assert!((st3.usage_left - 590.0).abs() < 0.01);
+}

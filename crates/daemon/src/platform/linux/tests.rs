@@ -49,12 +49,11 @@ fn parses_loginctl_session_listing_and_properties() {
             session_type: "wayland".into(),
             state: "active".into(),
             locked_hint: true,
-            idle_hint: false,
-            idle_since_hint_monotonic: 0,
         }
     );
     assert!(wayland.is_active_graphical());
 
+    // Spoofable IdleHint / IdleSinceHintMonotonic properties are ignored.
     let idle_session = SessionInfo::parse(
         "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=500000000\n",
     );
@@ -64,8 +63,6 @@ fn parses_loginctl_session_listing_and_properties() {
             session_type: "wayland".into(),
             state: "active".into(),
             locked_hint: false,
-            idle_hint: true,
-            idle_since_hint_monotonic: 500_000_000,
         }
     );
 
@@ -77,77 +74,270 @@ fn parses_loginctl_session_listing_and_properties() {
 }
 
 #[test]
-fn summarizes_logind_sessions_for_idle_and_lock_state() {
-    let now_usec = 700_000_000; // 700s
+fn input_monitor_device_filtering_and_trust_checks() {
+    use std::path::Path;
 
-    // Non-graphical sessions only -> None (cannot determine desktop activity).
-    let tty_only = vec![SessionInfo::parse(
-        "Type=tty\nState=active\nLockedHint=no\nIdleHint=no\n",
-    )];
-    assert_eq!(summarize_sessions_activity(&tty_only, now_usec), None);
+    // Event device naming.
+    assert!(input::is_event_device_name("event0"));
+    assert!(input::is_event_device_name("event42"));
+    assert!(!input::is_event_device_name("event"));
+    assert!(!input::is_event_device_name("event0a"));
+    assert!(!input::is_event_device_name("mice"));
+    assert!(!input::is_event_device_name("mouse0"));
 
-    // Active unlocked Wayland session, not idle -> active with 0s idle.
-    let active = vec![SessionInfo::parse(
-        "Type=wayland\nState=active\nLockedHint=no\nIdleHint=no\nIdleSinceHintMonotonic=0\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&active, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::ZERO),
-        })
+    // Trust checks: only root-owned, non-world-writable char devices.
+    assert!(input::is_trusted_device_stat(libc::S_IFCHR | 0o660, 0));
+    assert!(input::is_trusted_device_stat(libc::S_IFCHR | 0o600, 0));
+    assert!(!input::is_trusted_device_stat(libc::S_IFCHR | 0o660, 1000));
+    assert!(!input::is_trusted_device_stat(libc::S_IFCHR | 0o666, 0));
+    assert!(!input::is_trusted_device_stat(libc::S_IFREG | 0o600, 0));
+    assert!(!input::is_trusted_device_stat(libc::S_IFIFO | 0o600, 0));
+
+    // Virtual uinput rejection vs physical & Bluetooth uhid acceptance.
+    assert!(input::is_virtual_uinput_device(input::BUS_VIRTUAL, None));
+    assert!(input::is_virtual_uinput_device(
+        0x03, // spoofed BUS_USB on uinput
+        Some(Path::new("/sys/devices/virtual/input/input9")),
+    ));
+    assert!(!input::is_virtual_uinput_device(
+        0x03,
+        Some(Path::new(
+            "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/input/input3"
+        )),
+    ));
+    assert!(!input::is_virtual_uinput_device(
+        0x05, // BUS_BLUETOOTH via uhid
+        Some(Path::new(
+            "/sys/devices/virtual/misc/uhid/0005:046D:B35B.0001/input/input7"
+        )),
+    ));
+
+    let set_bit = |mask: &mut [u8], bit: usize| {
+        mask[bit / 8] |= 1u8 << (bit % 8);
+    };
+
+    // Keyboard capability accepted.
+    let mut ev = [0u8; input::EV_BITS_LEN];
+    let mut key = [0u8; input::KEY_BITS_LEN];
+    let rel = [0u8; input::REL_BITS_LEN];
+    let abs = [0u8; input::ABS_BITS_LEN];
+    set_bit(&mut ev, input::EV_KEY as usize);
+    set_bit(&mut key, input::KEY_SPACE);
+    assert!(input::is_keyboard_or_pointer_caps(&ev, &key, &rel, &abs));
+
+    // Power-button-only device rejected (KEY_POWER = 116).
+    let mut power_key = [0u8; input::KEY_BITS_LEN];
+    set_bit(&mut power_key, 116);
+    assert!(!input::is_keyboard_or_pointer_caps(
+        &ev, &power_key, &rel, &abs
+    ));
+
+    // Relative mouse accepted.
+    let mut rel_ev = [0u8; input::EV_BITS_LEN];
+    let mut rel_axes = [0u8; input::REL_BITS_LEN];
+    set_bit(&mut rel_ev, input::EV_REL as usize);
+    set_bit(&mut rel_axes, input::REL_X);
+    assert!(input::is_keyboard_or_pointer_caps(
+        &rel_ev,
+        &[0u8; input::KEY_BITS_LEN],
+        &rel_axes,
+        &abs,
+    ));
+
+    // Multi-touch touchpad accepted.
+    let mut abs_ev = [0u8; input::EV_BITS_LEN];
+    let mut abs_axes = [0u8; input::ABS_BITS_LEN];
+    set_bit(&mut abs_ev, input::EV_ABS as usize);
+    set_bit(&mut abs_axes, input::ABS_MT_POSITION_X);
+    set_bit(&mut abs_axes, input::ABS_MT_POSITION_Y);
+    assert!(input::is_keyboard_or_pointer_caps(
+        &abs_ev,
+        &[0u8; input::KEY_BITS_LEN],
+        &rel,
+        &abs_axes,
+    ));
+
+    // Real user event types vs non-user feedback events.
+    assert!(input::is_user_input_event(input::EV_KEY));
+    assert!(input::is_user_input_event(input::EV_REL));
+    assert!(input::is_user_input_event(input::EV_ABS));
+    assert!(!input::is_user_input_event(0x00)); // EV_SYN
+    assert!(!input::is_user_input_event(0x11)); // EV_LED
+    assert!(!input::is_user_input_event(0x12)); // EV_SND
+}
+
+fn make_test_pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe2 writes two valid fds into `fds`.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: both fds were just created by pipe2.
+    unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    }
+}
+
+fn write_input_event(write_fd: &std::os::fd::OwnedFd, type_: u16, code: u16, value: i32) {
+    use std::os::fd::AsRawFd;
+    let ev = input::InputEvent {
+        time: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        type_,
+        code,
+        value,
+    };
+    let size = std::mem::size_of::<input::InputEvent>();
+    // SAFETY: ev is a valid repr(C) struct and write_fd is an open pipe write end.
+    let written = unsafe {
+        libc::write(
+            write_fd.as_raw_fd(),
+            (&ev as *const input::InputEvent).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    assert_eq!(written as usize, size);
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pred()
+}
+
+#[test]
+fn input_monitor_tracks_real_events_ignores_non_input_handles_unplug_hotplug_and_shutdown() {
+    use std::sync::atomic::Ordering;
+
+    let (read1, write1) = make_test_pipe();
+    let monitor = input::InputMonitor::with_test_fds(vec![read1]);
+    let live = monitor.live_workers();
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+
+    let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
+    assert!(sys.supports_idle_detection());
+
+    // Simulate 300 seconds of inactivity.
+    let stale_ts = monotonic_micros().saturating_sub(300_000_000);
+    sys.input_monitor
+        .as_ref()
+        .unwrap()
+        .set_last_input_mono_usec_for_test(stale_ts);
+    let idle = sys.user_activity().expect("device is monitored");
+    assert!(
+        !idle.locked,
+        "Linux input monitor must never set locked=true"
+    );
+    assert!(idle.idle_for.unwrap() >= Duration::from_secs(299));
+
+    // Non-user events (EV_SYN, EV_LED) must NOT reset the idle timer.
+    write_input_event(&write1, 0x00, 0, 0);
+    write_input_event(&write1, 0x11, 0, 1);
+    std::thread::sleep(Duration::from_millis(40));
+    let still_idle = sys.user_activity().unwrap();
+    assert!(
+        still_idle.idle_for.unwrap() >= Duration::from_secs(299),
+        "EV_SYN/EV_LED must not reset idle duration: {still_idle:?}"
     );
 
-    // Active unlocked X11 session idle for 200 seconds.
-    let idle = vec![SessionInfo::parse(
-        "Type=x11\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=500000000\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&idle, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::from_secs(200)),
-        })
+    // Real keyboard event (EV_KEY) resets idle_for near zero.
+    write_input_event(&write1, input::EV_KEY, 30, 1);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            sys.user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+        }),
+        "EV_KEY should reset idle_for"
     );
 
-    // Active graphical session with LockedHint=yes -> locked.
-    let locked = vec![SessionInfo::parse(
-        "Type=wayland\nState=active\nLockedHint=yes\nIdleHint=no\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&locked, now_usec),
-        Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        })
+    // Real pointer movement (EV_REL) also resets idle_for.
+    sys.input_monitor
+        .as_ref()
+        .unwrap()
+        .set_last_input_mono_usec_for_test(monotonic_micros().saturating_sub(300_000_000));
+    write_input_event(&write1, input::EV_REL, 0, 4);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            sys.user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+        }),
+        "EV_REL should reset idle_for"
     );
 
-    // Graphical session in online (background VT) state -> treated as locked.
-    let vt_away = vec![SessionInfo::parse(
-        "Type=x11\nState=online\nLockedHint=no\nIdleHint=no\n",
-    )];
-    assert_eq!(
-        summarize_sessions_activity(&vt_away, now_usec),
-        Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        })
+    // Unplugging the last device (EOF/EPOLLHUP) drops watched count to 0 and
+    // returns None (fails closed as active instead of freezing at a stale timestamp).
+    drop(write1);
+    assert!(
+        wait_until(Duration::from_secs(2), || !sys.supports_idle_detection()),
+        "unplugging last device must clear has_devices"
+    );
+    assert_eq!(sys.user_activity(), None);
+
+    // Hot-plugging a new device restores monitoring and resets idle_for to 0.
+    let (read2, write2) = make_test_pipe();
+    sys.input_monitor
+        .as_ref()
+        .unwrap()
+        .inject_fd_for_test(read2);
+    assert!(
+        wait_until(Duration::from_secs(2), || sys.supports_idle_detection()),
+        "hot-plugged device must restore idle detection"
+    );
+    let resumed = sys.user_activity().unwrap();
+    assert!(!resumed.locked);
+    assert!(resumed.idle_for.unwrap() < Duration::from_secs(5));
+
+    // EV_ABS on the hot-plugged device also refreshes activity.
+    sys.input_monitor
+        .as_ref()
+        .unwrap()
+        .set_last_input_mono_usec_for_test(monotonic_micros().saturating_sub(300_000_000));
+    write_input_event(&write2, input::EV_ABS, 0, 128);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            sys.user_activity()
+                .and_then(|a| a.idle_for)
+                .is_some_and(|d| d < Duration::from_secs(5))
+        }),
+        "EV_ABS on hot-plugged device should reset idle_for"
     );
 
-    // Multiple active graphical sessions: unlocked active session wins.
-    let mixed = vec![
-        SessionInfo::parse("Type=x11\nState=active\nLockedHint=yes\nIdleHint=yes\n"),
-        SessionInfo::parse(
-            "Type=wayland\nState=active\nLockedHint=no\nIdleHint=yes\nIdleSinceHintMonotonic=650000000\n",
-        ),
-    ];
-    assert_eq!(
-        summarize_sessions_activity(&mixed, now_usec),
-        Some(UserActivity {
-            locked: false,
-            idle_for: Some(Duration::from_secs(50)),
-        })
-    );
+    // Dropping LinuxSystem stops the background monitor cleanly.
+    drop(sys);
+    drop(write2);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn linux_system_fails_closed_when_input_devices_unavailable_ignoring_logind() {
+    let dir = std::env::temp_dir().join(format!(
+        "dw-empty-input-{}-{}",
+        std::process::id(),
+        std::time::Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Even when loginctl_ok is true, without trusted /dev/input/event* devices
+    // LinuxSystem::user_activity must return None (fail closed as active).
+    let monitor = input::InputMonitor::with_dirs(dir.clone(), dir.join("sysfs"));
+    let sys = LinuxSystem::with_input_monitor(PathBuf::from("/nonexistent/etc/hosts"), monitor);
+    assert!(!sys.supports_idle_detection());
+    assert_eq!(sys.user_activity(), None);
+
+    drop(sys);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -207,6 +397,12 @@ fn sandbox_linux_system_reports_can_lock_and_succeeds() {
         sys.lock_worker.is_none(),
         "sandbox must not spawn LockWorker"
     );
+    assert!(
+        sys.input_monitor.is_none(),
+        "sandbox must not spawn InputMonitor"
+    );
+    assert!(!sys.supports_idle_detection());
+    assert_eq!(sys.user_activity(), None);
     assert!(sys.can_lock_screen());
     assert!(sys.lock_screen().is_ok());
 }

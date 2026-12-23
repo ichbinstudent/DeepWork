@@ -9,6 +9,7 @@
 
 mod cmd;
 mod hardcore;
+mod input;
 mod net;
 mod netfilter;
 mod procs;
@@ -22,7 +23,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Options, Paths, Platform, System, UserActivity, spawn_quiet};
 use crate::browser::{ChromiumFlavor, Layout};
@@ -31,10 +32,6 @@ use crate::browser::{ChromiumFlavor, Layout};
 const SS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on any single `loginctl` screen-lock or verification call.
 const LOGINCTL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-/// Minimum interval between `loginctl` user-activity polls.
-const LOGIND_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Upper bound on any single `loginctl` user-activity query.
-const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn paths() -> Paths {
     Paths {
@@ -389,12 +386,6 @@ fn run_lock_cycle(locker: &dyn SessionLocker) -> Result<(), String> {
     verify_sessions_locked(&sessions)
 }
 
-#[derive(Default)]
-struct ActivityCache {
-    last_poll: Option<Instant>,
-    last_activity: Option<UserActivity>,
-}
-
 struct LinuxSystem {
     hosts: PathBuf,
     /// Run system commands (off in the sandbox).
@@ -402,7 +393,7 @@ struct LinuxSystem {
     loginctl_ok: bool,
     cut_worker: Option<CutWorker>,
     lock_worker: Option<LockWorker>,
-    activity_cache: Mutex<ActivityCache>,
+    input_monitor: Option<input::InputMonitor>,
 }
 
 impl LinuxSystem {
@@ -410,13 +401,14 @@ impl LinuxSystem {
         let loginctl_ok = run && loginctl_available();
         let cut_worker = run.then(|| CutWorker::new(uid_min, Box::new(SystemSocketCutter)));
         let lock_worker = run.then(|| LockWorker::new(Box::new(SystemSessionLocker)));
+        let input_monitor = run.then(input::InputMonitor::new);
         Self {
             hosts,
             run,
             loginctl_ok,
             cut_worker,
             lock_worker,
-            activity_cache: Mutex::new(ActivityCache::default()),
+            input_monitor,
         }
     }
 
@@ -428,7 +420,7 @@ impl LinuxSystem {
             loginctl_ok: false,
             cut_worker: Some(CutWorker::new(uid_min, cutter)),
             lock_worker: None,
-            activity_cache: Mutex::new(ActivityCache::default()),
+            input_monitor: None,
         }
     }
 
@@ -440,7 +432,7 @@ impl LinuxSystem {
             loginctl_ok: true,
             cut_worker: None,
             lock_worker: Some(LockWorker::new(locker)),
-            activity_cache: Mutex::new(ActivityCache::default()),
+            input_monitor: None,
         }
     }
 
@@ -457,7 +449,19 @@ impl LinuxSystem {
             loginctl_ok: true,
             cut_worker: Some(CutWorker::new(uid_min, cutter)),
             lock_worker: Some(LockWorker::new(locker)),
-            activity_cache: Mutex::new(ActivityCache::default()),
+            input_monitor: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_input_monitor(hosts: PathBuf, monitor: input::InputMonitor) -> Self {
+        Self {
+            hosts,
+            run: true,
+            loginctl_ok: true,
+            cut_worker: None,
+            lock_worker: None,
+            input_monitor: Some(monitor),
         }
     }
 }
@@ -530,72 +534,19 @@ impl System for LinuxSystem {
     }
 
     fn supports_idle_detection(&self) -> bool {
-        self.loginctl_ok
+        self.input_monitor
+            .as_ref()
+            .is_some_and(input::InputMonitor::has_devices)
     }
 
     fn user_activity(&self) -> Option<UserActivity> {
-        if !self.loginctl_ok {
-            return None;
-        }
-        let now = Instant::now();
-        {
-            let cache = self
-                .activity_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if cache
-                .last_poll
-                .is_some_and(|t| now.saturating_duration_since(t) < LOGIND_POLL_INTERVAL)
-            {
-                return cache.last_activity;
-            }
-        }
-        let activity = query_logind_activity();
-        let mut cache = self
-            .activity_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.last_poll = Some(Instant::now());
-        cache.last_activity = activity;
-        activity
+        self.input_monitor
+            .as_ref()
+            .and_then(input::InputMonitor::activity)
     }
 }
 
-fn query_logind_activity() -> Option<UserActivity> {
-    let listing = run_loginctl_timeout(&["list-sessions", "--no-legend", "--no-pager"]).ok()?;
-    let mut sessions = Vec::new();
-    for id in parse_session_ids(&listing) {
-        if let Ok(out) = run_loginctl_timeout(&[
-            "show-session",
-            id,
-            "-p",
-            "Type",
-            "-p",
-            "State",
-            "-p",
-            "LockedHint",
-            "-p",
-            "IdleHint",
-            "-p",
-            "IdleSinceHintMonotonic",
-            "--no-pager",
-        ]) {
-            sessions.push(SessionInfo::parse(&out));
-        }
-    }
-    summarize_sessions_activity(&sessions, monotonic_micros())
-}
-
-fn run_loginctl_timeout(args: &[&str]) -> Result<String, String> {
-    let out = cmd::run_with_timeout("loginctl", args, None, true, false, LOGIND_TIMEOUT)?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!("loginctl failed ({})", out.status))
-    }
-}
-
-fn monotonic_micros() -> u64 {
+pub(super) fn monotonic_micros() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -715,8 +666,6 @@ struct SessionInfo {
     session_type: String,
     state: String,
     locked_hint: bool,
-    idle_hint: bool,
-    idle_since_hint_monotonic: u64,
 }
 
 impl SessionInfo {
@@ -725,14 +674,11 @@ impl SessionInfo {
             "Type" => self.session_type = value.to_string(),
             "State" => self.state = value.to_string(),
             "LockedHint" => self.locked_hint = value == "yes",
-            "IdleHint" => self.idle_hint = value == "yes",
-            "IdleSinceHintMonotonic" => {
-                self.idle_since_hint_monotonic = value.parse().unwrap_or(0);
-            }
             _ => {}
         }
     }
 
+    #[cfg(test)]
     fn parse(output: &str) -> Self {
         let mut info = Self::default();
         for line in output.lines() {
@@ -749,60 +695,6 @@ impl SessionInfo {
 
     fn is_active_graphical(&self) -> bool {
         self.state == "active" && self.is_graphical()
-    }
-}
-
-/// Summarize `systemd-logind` session properties into a single [`UserActivity`]
-/// snapshot across X11 and Wayland sessions.
-fn summarize_sessions_activity(
-    sessions: &[SessionInfo],
-    now_mono_usec: u64,
-) -> Option<UserActivity> {
-    let mut saw_graphical = false;
-    let mut saw_active_graphical = false;
-    let mut min_idle: Option<Duration> = None;
-
-    for info in sessions {
-        if !info.is_graphical() {
-            continue;
-        }
-        saw_graphical = true;
-        if !info.is_active_graphical() {
-            continue;
-        }
-        saw_active_graphical = true;
-        if info.locked_hint {
-            continue;
-        }
-        let idle = if info.idle_hint && info.idle_since_hint_monotonic > 0 {
-            Duration::from_micros(now_mono_usec.saturating_sub(info.idle_since_hint_monotonic))
-        } else {
-            Duration::ZERO
-        };
-        min_idle = Some(match min_idle {
-            Some(prev) => prev.min(idle),
-            None => idle,
-        });
-    }
-
-    if !saw_graphical {
-        return None;
-    }
-    if !saw_active_graphical {
-        return Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        });
-    }
-    match min_idle {
-        Some(idle) => Some(UserActivity {
-            locked: false,
-            idle_for: Some(idle),
-        }),
-        None => Some(UserActivity {
-            locked: true,
-            idle_for: None,
-        }),
     }
 }
 
