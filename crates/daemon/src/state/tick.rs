@@ -153,9 +153,15 @@ impl Daemon {
             if sync_block_window_state(b, window, now, boot) {
                 self.runtime_dirty = true;
             }
-            if frozen && !b.rt.exit_cooldowns.is_empty() {
-                b.rt.exit_cooldowns.clear();
-                self.runtime_dirty = true;
+            if frozen {
+                if !b.rt.exit_cooldowns.is_empty() {
+                    b.rt.exit_cooldowns.clear();
+                    self.runtime_dirty = true;
+                }
+                if b.clear_cooldown_unlock() {
+                    timer_ctx.announced_cooldowns.remove(&b.id);
+                    self.runtime_dirty = true;
+                }
             }
             let in_undo_grace = compiled_schedules.get(&b.id).map_or_else(
                 || b.in_undo_grace_in(now, zone),
@@ -580,19 +586,19 @@ fn advance_cooldown_claim(
     flags: BlockLockFlags,
     ctx: &mut BlockTimerTickCtx<'_>,
 ) -> bool {
-    if b.rt.cooldown_unlock_at == 0.0 {
+    if b.rt.cooldown_unlock_at <= 0.0 {
         ctx.announced_cooldowns.remove(&b.id);
-        return false;
+        return b.clear_cooldown_unlock();
     }
     let still_locked = b.locked_for_window(ctx.now, ctx.boot, flags.in_window, flags.in_undo_grace)
         || flags.commitment_locked;
     if !still_locked || b.config.lock != LockKind::Cooldown {
-        b.rt.clear_cooldown_unlock();
+        b.clear_cooldown_unlock();
         ctx.announced_cooldowns.remove(&b.id);
         return true;
     }
     if ctx.now >= b.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW {
-        b.rt.clear_cooldown_unlock();
+        b.clear_cooldown_unlock();
         ctx.announced_cooldowns.remove(&b.id);
         ctx.cooldown_events.push((
             "cooldown_expired",

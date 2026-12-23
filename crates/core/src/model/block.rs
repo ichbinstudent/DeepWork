@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::custom_list::CustomList;
 use super::lock::{
-    COOLDOWN_CLAIM_WINDOW, DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE,
-    EXIT_COOLDOWN_MAX_EXTENSIONS, EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST,
-    LockKind, random_text,
+    COOLDOWN_CLAIM_MAX_EXTENSIONS, COOLDOWN_CLAIM_MAX_LIFETIME, COOLDOWN_CLAIM_WINDOW,
+    DEFAULT_COOLDOWN_MINUTES, EXIT_COOLDOWN_GRACE, EXIT_COOLDOWN_MAX_EXTENSIONS,
+    EXIT_COOLDOWN_MAX_LIFETIME, ExitCooldownAction, HARDCORE_LIST, LockKind, random_text,
 };
 use super::schedule::{
     CompiledSchedule, TimeZone, current_zone, local_day_bounds_in, next_schedule_start_from,
@@ -643,10 +643,34 @@ impl BlockRuntime {
     }
 
     /// Clears any pending or ready [`LockKind::Cooldown`] unlock state.
-    pub fn clear_cooldown_unlock(&mut self) {
+    /// Returns `true` if any cooldown unlock field was previously set.
+    pub fn clear_cooldown_unlock(&mut self) -> bool {
+        let had = self.has_cooldown_unlock();
         self.cooldown_unlock_at = 0.0;
         self.cooldown_unlock_first_ready_at = 0.0;
         self.cooldown_unlock_extensions = 0;
+        had
+    }
+
+    /// Effective initial ready timestamp for an armed cooldown unlock, falling
+    /// back to `cooldown_unlock_at` for legacy runtime files that predate
+    /// `cooldown_unlock_first_ready_at`.
+    pub fn cooldown_effective_first_ready_at(&self) -> f64 {
+        if self.cooldown_unlock_first_ready_at > 0.0 {
+            self.cooldown_unlock_first_ready_at
+        } else {
+            self.cooldown_unlock_at
+        }
+    }
+
+    /// Returns `true` if the active cooldown unlock claim window is open and
+    /// may still be extended within the extension count and total lifetime bounds.
+    pub fn can_extend_cooldown(&self, now: f64) -> bool {
+        self.cooldown_unlock_at > 0.0
+            && now >= self.cooldown_unlock_at
+            && now < self.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW
+            && self.cooldown_unlock_extensions < COOLDOWN_CLAIM_MAX_EXTENSIONS
+            && now < self.cooldown_effective_first_ready_at() + COOLDOWN_CLAIM_MAX_LIFETIME
     }
 }
 
@@ -1218,6 +1242,16 @@ impl Block {
         }
         let claim_end = self.rt.cooldown_unlock_at + COOLDOWN_CLAIM_WINDOW;
         (now >= self.rt.cooldown_unlock_at && now < claim_end).then_some(claim_end)
+    }
+
+    /// Clears all pending cooldown unlock state on this block's runtime.
+    pub fn clear_cooldown_unlock(&mut self) -> bool {
+        self.rt.clear_cooldown_unlock()
+    }
+
+    /// Whether the active cooldown unlock claim window may still be extended.
+    pub fn cooldown_can_extend(&self, now: f64) -> bool {
+        self.config.lock == LockKind::Cooldown && self.rt.can_extend_cooldown(now)
     }
 
     fn running_locked(&self, now: f64, boot_id: &str) -> bool {
