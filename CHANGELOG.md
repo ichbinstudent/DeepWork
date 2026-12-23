@@ -6,6 +6,134 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Added
+
+- **MV3 companion browser extension**: Added a Manifest V3 companion extension (Chromium and
+  Firefox) communicating with `deepwork-daemon --native-host` over read-only Native Messaging to
+  render DeepWork's in-tab block page or redirect URL for blocked HTTPS and HTTP sites without TLS
+  interception, with automatic fail-safe fallback to browser policies and hosts blocking.
+- **Custom block messages, rotating quotes, and redirects**: Configure per-block custom
+  block-page messages, rotating motivational quotes, and HTTP/extension redirect URLs.
+- **Reusable custom website lists**: Create and share named custom website lists across blocks
+  with client-side HTTPS URL refresh, deletion confirmation, and lock/cooldown protection.
+- **Windows Freeze and Until-restart locks**: Added Freeze screen locking and *Until restart*
+  locks on Windows using a volatile registry boot ID.
+- **One-off scheduled sessions ("Start Later")**: Persist one-off future sessions with commitment
+  lock enforcement and automatic undo-grace termination on start.
+- **Floating mini-timer and global hotkeys**: Added a dedicated floating mini-timer window, native
+  OS global hotkeys, shortcut settings, and a keyboard shortcuts overlay.
+- **Pomodoro long breaks and Start dialog toggle**: Added configurable Pomodoro long breaks and a
+  Pomodoro toggle directly in the Start dialog.
+- **Per-block statistics, session history, and exports**: Added per-block daily statistics,
+  session history with editable notes, daily streak goal, date-range filtering, and CSV/JSON
+  export.
+- **Focus search, multi-block start, and onboarding**: Added a Focus search bar (including running
+  blocks), multi-block session start, an empty-state import action, and a protection readiness
+  card.
+- **Tray controls and automation hooks**: Added a tray freeze submenu and per-block schedule
+  controls, a user-session GUI hook runner, and a `deepworkctl` JSON event stream.
+- **Offline diagnostics and CLI reporting**: Added offline copy controls, diagnostic log report
+  export, and CLI diagnostics in `deepworkctl`.
+
+### Changed
+
+- **Focus, schedule, and block editor workflow**:
+  - Unified Focus rows with a wrapping layout and schedule menu; added exact minute-span schedule
+    rendering with partial-cell protection and undo; supported plain window-title keyword
+    matching; and stashed pending input per mode with gated website exceptions.
+  - Upgraded Cold Turkey, LeechBlock, and JSON importers for 0.4.0 rules with categorized feedback,
+    rule-aware usage limit validation, and an in-dialog *Restart Cooldown* button.
+  - Replaced post-unlock modal alert dialogs with non-blocking toast feedback, unified inline
+    modal errors, and scoped *Select all* to visible rows.
+- **Foreground and idle usage gating**: Gate daily usage metering and focus statistics on
+  foreground windows and OS idle time (using kernel input timestamps on Linux and a persistent
+  `--session-guard` helper on Windows).
+- **Firefox restart tracking and Linux launcher handling**: Track Firefox restarts via the process
+  table and surface policy warnings in the GUI and CLI; unwrap Linux `Exec=env` launchers and
+  group incompatible allow-only apps.
+- **Canonical repository links**: Updated website, issue tracker, and repository links across the
+  About dialog, documentation, and packaging/installer metadata to point to
+  `https://github.com/ichbinstudent/DeepWork`.
+
+### Fixed
+
+- **Schedules, clocks, and undo grace**: Preserved scheduled blocks and freezes across backward
+  clock jumps, reconciled clock and time zone during cleanup, ended undo grace when scheduled,
+  usage-limit, or one-off windows start, and scoped Pomodoro overrides to manual-only windows.
+- **Firefox policies and Windows registry**: Enforced fail-closed Firefox exception filtering and
+  Windows registry policy reconciliation.
+- **Statistics and Freeze tracking**: Fixed Freeze statistics tracking, session history note
+  preservation, dense chart rendering, and filtered search exports.
+- **Cooldowns, custom lists, and notifications**: Derived cooldown phase in `deepwork-core` with
+  inline modal error display, hardened custom list refreshes/deletions/save feedback, routed
+  `window_blocked` alerts and enforcement notifications to Focus, and fixed `UntilPicker` calendar
+  confirmation.
+- **Test stability**: Stabilized flaky Linux CI daemon tests (including
+  `concurrent_reads_stay_fast_during_password_operations`) and migrated statics to `LazyLock` and
+  `LazyCell`.
+
+### Security
+
+- **Commitment horizons, usage-limit locks, and exit cooldowns**:
+  - Enforced daemon-side pre-window commitment horizons for locked scheduled blocks and imminent
+    one-off sessions, preventing `warning_minutes` shrinking bypasses.
+  - Locked daily usage limits while metering today; guarded freeze schedules with lock checks and
+    pre-freeze cooldowns; and enforced exit cooldowns, lock checks, and cleanup across custom
+    lists, config imports, GUI, tray, and CLI.
+  - Capped cooldown unlock claim extensions and lifetime, cleared armed cooldowns on freeze, and
+    guarded metering and block-page fields in settings and imports.
+- **Web filter and data validation**: Refused TLS ECH and enabled DoH blocking during website
+  usage metering; blocked private IP ranges and disabled `curl` URL globbing during custom list
+  URL refreshes; validated imported stats dates and session IDs; and neutralized all exported CSV
+  cells against formula injection.
+- **Linux and X11 hardening**: Verified X11 auth files, peer sockets, server identity, root-owned
+  protected executables, and client PIDs via X-Resource (failing closed); verified executable
+  identity and narrowed scope exemptions for Linux sandboxes; and read `.flatpak-info` with
+  non-blocking bounded regular-file checks.
+- **Windows hardening**: Verified system file ownership in window-title protection, bounded
+  session helper stdout reads with overlapped I/O, and replaced wall-clock fallback boot IDs with
+  a volatile registry key.
+
+### Performance
+
+- **Linux web filter and daemon**: Replaced the thread-per-connection proxy relay with an `epoll`
+  reactor and lookup pool; capped per-tick proxy blocked counts with overflow and O(1) DoH lookup;
+  short-circuited `Enforcer::diff_plan` with `Arc::ptr_eq`; indexed per-block denied rules and
+  stripped excepted hosts by suffix; and deduplicated Firefox policy arrays.
+- **Desktop and platform polling**: Offloaded Linux idle polling and `loginctl` verification to
+  background workers with batched calls; reused persistent X11 connections with cached atoms and
+  title-first checks; replaced one-shot Windows window/activity helpers with a persistent
+  `--session-guard` process; and cached Windows Chromium registry policy inputs using
+  `RegQueryInfoKeyW` key stamps.
+- **GUI responsiveness**: Paginated app chooser rows with deferred icon loading and indexed rule
+  sync; maintained incremental browser-scope indexes in `BlockDraft`; and moved file I/O and JSON
+  processing onto async GIO helpers and worker threads.
+
+### Accessibility
+
+- Upgraded shared GUI layout primitives for fluid reflow across viewports and standardized page
+  and action-button row accessibility semantics.
+- Unified timed dialog accessibility with unlock claim extension RPC, wired shared accessibility
+  helpers across Statistics and custom list dialogs, and extended focus-restoration helpers across
+  view transitions.
+- Fixed schedule `SpinButton` accessibility and validation, disabled `Tab` capture in the custom
+  list website editor with proper labeling, fixed Blocking limits scroller focus, and unified
+  `FormError`, toast, and modal screen-reader announcements.
+
+### CI & Tooling
+
+- Pinned workflow container images to immutable `@sha256` digests with automated GitHub
+  App-authenticated refresh, added a scheduled `cargo-deny` dependency advisories workflow, and
+  added branch ruleset validation and drift detection for `main`.
+- Added shared `namcap` Arch PKGBUILD linting, tarball provenance verification and Arch package
+  attestation in `pacman.yml`, bounded download retries, and packaging tool caches.
+- Split `windows-gui-check` from `windows-app`, overlapped daemon builds and E2E exit cooldowns,
+  cached Windows packaging tools with MSYS2 fallback, added WinDefend RPC retries and
+  hosts-cleanup polling after Windows uninstall, and wired local checks into `justfile` and
+  `.githooks/pre-commit`.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
@@ -246,12 +374,13 @@ First release, in beta.
   (including a Microsoft Defender scan), but only lightly by hand on real PCs and desktops.
   Please report what doesn't work.
 - An administrator can always end a block by stopping the service; see the
-  [known limitations](https://github.com/ichbinstudent/deepwork/blob/main/docs/PLATFORMS.md#known-limitations).
+  [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/deepwork/compare/v0.4.0...HEAD
-[0.4.0]: https://github.com/ichbinstudent/deepwork/compare/v0.3.1...v0.4.0
-[0.3.1]: https://github.com/ichbinstudent/deepwork/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/ichbinstudent/deepwork/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/ichbinstudent/deepwork/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/ichbinstudent/deepwork/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/ichbinstudent/deepwork/releases/tag/v0.1.0
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/ichbinstudent/DeepWork/releases/tag/v0.1.0

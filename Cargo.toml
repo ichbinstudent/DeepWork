@@ -3,12 +3,12 @@ resolver = "3"
 members = ["crates/core", "crates/daemon", "crates/gui"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.92"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/ichbinstudent/deepwork"
-homepage = "https://github.com/ichbinstudent/deepwork"
+repository = "https://github.com/ichbinstudent/DeepWork"
+homepage = "https://github.com/ichbinstudent/DeepWork"
 publish = false
 
 [workspace.dependencies]

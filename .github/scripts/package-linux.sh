@@ -50,7 +50,7 @@ cp "$work/THIRD-PARTY-NOTICES.txt" "$stage/"
 cat >"$stage/copyright" <<COPYRIGHT
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: DeepWork
-Source: https://github.com/ichbinstudent/deepwork
+Source: https://github.com/ichbinstudent/DeepWork
 
 Files: *
 Copyright: 2026 DeepWork contributors
@@ -77,7 +77,7 @@ cat >"$stage/changelog.yml" <<CHANGELOG
     urgency: medium
     distributions: [unstable]
   changes:
-    - note: "DeepWork $version, see https://github.com/ichbinstudent/deepwork/blob/main/CHANGELOG.md"
+    - note: "DeepWork $version, see https://github.com/ichbinstudent/DeepWork/blob/main/CHANGELOG.md"
 CHANGELOG
 
 nfpm=$(command -v nfpm || true)
