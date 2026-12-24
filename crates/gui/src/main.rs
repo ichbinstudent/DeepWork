@@ -6,6 +6,7 @@
 mod a11y;
 mod announce;
 mod apps;
+mod audio;
 mod backup;
 mod block_actions;
 mod dialogs;
@@ -31,6 +32,7 @@ use deepwork_core::client::ClientError;
 use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
+use crate::audio::AudioController;
 use crate::hotkeys::HotkeyController;
 use crate::mini_timer::{MiniTimer, MiniTimerCallbacks};
 use crate::platform::hotkey_model::{HotkeyTarget, resolve_hotkey_target};
@@ -243,6 +245,7 @@ struct App {
     app: adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
+    audio: Rc<AudioController>,
     ui: RefCell<Option<Rc<Ctx>>>,
     mini_timer: RefCell<Option<Rc<MiniTimer>>>,
     /// Hide instead of quitting when the window closes (tray or background mode).
@@ -261,6 +264,7 @@ impl App {
                     &self.app,
                     self.store.clone(),
                     self.hotkeys.clone(),
+                    self.audio.clone(),
                     self.keep_running.clone(),
                 );
                 let weak = Rc::downgrade(self);
@@ -389,6 +393,14 @@ impl App {
 
     fn notify(self: &Rc<Self>, events: Vec<deepwork_core::protocol::Event>) {
         self.hook_runner.dispatch_events(&events);
+        let status = self.store.status();
+        self.audio.handle_events(&events, |ended_block_id| {
+            status.as_deref().is_some_and(|s| {
+                s.blocks
+                    .iter()
+                    .any(|b| b.enforcing && Some(b.id.as_str()) != ended_block_id)
+            })
+        });
         for ev in events {
             if let Some(urgency) = event_urgency(&ev.kind) {
                 let id = notification_id(&ev);
@@ -549,6 +561,9 @@ impl App {
             Action::ResumeSchedule(id) => self.report(move |c| c.resume_schedule(&id)),
             Action::ToggleTimer => self.store.refresh(),
             Action::ToggleMiniTimer => self.toggle_mini_timer(),
+            Action::ToggleAudioMute => {
+                self.audio.toggle_muted();
+            }
             Action::Quit => self.request_quit(),
         }
     }
@@ -824,10 +839,23 @@ fn main() -> glib::ExitCode {
             gio::ApplicationFlags::empty()
         })
         .build();
+    let store = Rc::new(Store::new());
+    let audio = AudioController::new();
+    store.set_audio_muted(audio.is_muted());
+    {
+        let store = store.clone();
+        let audio_weak = Rc::downgrade(&audio);
+        audio.subscribe(move || {
+            if let Some(audio) = audio_weak.upgrade() {
+                store.set_audio_muted(audio.is_muted());
+            }
+        });
+    }
     let app = Rc::new(App {
         app: adw_app.clone(),
-        store: Rc::new(Store::new()),
+        store,
         hotkeys: HotkeyController::new(),
+        audio,
         ui: RefCell::new(None),
         mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),

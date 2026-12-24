@@ -26,6 +26,7 @@ overrides:
       - libgcc-s1
       - libgtk-4-1 (>= 4.14)
       - libadwaita-1-0 (>= 1.7)
+      - libasound2t64
       - systemd
     recommends:
       - nftables
@@ -36,6 +37,7 @@ overrides:
       - glibc >= ${GLIBC}
       - gtk4 >= 4.14
       - libadwaita >= 1.7
+      - alsa-lib
       - systemd
     recommends:
       - nftables

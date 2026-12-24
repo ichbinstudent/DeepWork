@@ -17,7 +17,8 @@ use gtk::prelude::*;
 
 use crate::platform::Action;
 use crate::platform::tray_menu::{
-    ICONS, Item, Look, compute, icon_svg, load_show_timer, render, save_show_timer,
+    ICONS, Item, Look, compute, compute_with_audio, icon_svg, load_show_timer, render,
+    save_show_timer,
 };
 use crate::store::Store;
 
@@ -444,12 +445,13 @@ impl Tray {
     pub fn update(&self, store: &Store) {
         let status = store.status();
         let error = store.error();
-        let (look, items) = compute(
+        let (look, items) = compute_with_audio(
             status.as_deref(),
             error.as_ref(),
             deepwork_core::now(),
             Some(self.show_timer.get()),
             store.mini_timer_visible(),
+            store.audio_muted(),
         );
         let old = self.look.replace(look.clone());
         let signals = look_change_signals(&old, &look);
