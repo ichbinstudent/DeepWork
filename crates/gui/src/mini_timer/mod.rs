@@ -78,6 +78,7 @@ impl MiniTimer {
             .default_width(DEFAULT_WIDTH)
             .default_height(1)
             .build();
+        crate::util::remove_window_shadow(&window);
         window.add_css_class("mini-timer-window");
 
         // Compact draggable titlebar with dot + title + phase pill on the left,
