@@ -12,6 +12,7 @@ use deepwork_core::protocol::{BlockStatus, ErrorCode};
 use deepwork_core::{format_duration, format_time, now};
 
 use crate::CliExit;
+use crate::parse::{LookupLabels, find_by_id_or_name};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ListCmd<'a> {
@@ -220,27 +221,18 @@ pub(crate) fn find_custom_list<'a>(
     key: &str,
 ) -> Result<&'a CustomList, String> {
     let normalized_key = key.strip_prefix("list:").unwrap_or(key);
-    if let Some(l) = lists.iter().find(|l| l.id == normalized_key) {
-        return Ok(l);
-    }
-    let matches: Vec<&CustomList> = lists
-        .iter()
-        .filter(|l| l.name.eq_ignore_ascii_case(normalized_key))
-        .collect();
-    match matches.as_slice() {
-        [] => Err(format!("no such custom list “{key}”")),
-        [one] => Ok(one),
-        many => {
-            let ids = many
-                .iter()
-                .map(|l| l.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(format!(
-                "multiple custom lists match “{key}” (IDs: {ids}); specify a list ID instead"
-            ))
-        }
-    }
+    find_by_id_or_name(
+        lists,
+        normalized_key,
+        key,
+        LookupLabels {
+            singular: "custom list",
+            plural: "custom lists",
+            id_kind: "list",
+        },
+        |l| l.id.as_str(),
+        |l| l.name.as_str(),
+    )
 }
 
 fn read_domains_from_file(path: &str) -> Result<(Vec<String>, usize), String> {
@@ -419,26 +411,11 @@ fn cmd_list_edit(
     let display_name = updated.name.clone();
     let count = updated.websites.len();
     let retry_cmd = format!("deepworkctl list edit {key} ...");
-    match client.update_custom_list(&id, updated, merge_only) {
-        Ok(()) => {
-            println!("Updated custom list “{display_name}” [{id}] ({count} sites)");
-            Ok(())
-        }
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Cooldown),
-            message,
-        }) => {
-            report_list_cooldown(client, &id, &retry_cmd, &message, !merge_only);
-            Err(CliExit::silent(1))
-        }
-        Err(ClientError::Refused {
-            code: Some(ErrorCode::Locked),
-            message,
-        }) if !merge_only => Err(CliExit::fail(format!(
-            "{message}\nTip: re-run with --merge to add new websites without removing existing ones."
-        ))),
-        Err(e) => Err(CliExit::fail(e)),
-    }
+    client
+        .update_custom_list(&id, updated, merge_only)
+        .map_err(|err| map_list_update_error(client, &id, &retry_cmd, merge_only, err))?;
+    println!("Updated custom list “{display_name}” [{id}] ({count} sites)");
+    Ok(())
 }
 
 fn cmd_list_delete(client: &Client, key: &str) -> Result<(), CliExit> {
@@ -510,35 +487,45 @@ pub(crate) fn submit_list_refresh(
     skipped: usize,
     merge_only: bool,
 ) -> Result<(), CliExit> {
-    match client.update_custom_list(&existing.id, updated, merge_only) {
-        Ok(()) => {
-            let skip_note = if skipped > 0 {
-                format!(", {skipped} lines skipped")
-            } else {
-                String::new()
-            };
-            let mode_note = if merge_only { " (merged)" } else { "" };
-            println!(
-                "Refreshed “{}” [{}] from {url}: {fetched_count} sites{skip_note}{mode_note}",
-                existing.name, existing.id
-            );
-            Ok(())
-        }
-        Err(ClientError::Refused {
+    let retry_cmd = format!("deepworkctl list refresh {key}");
+    client
+        .update_custom_list(&existing.id, updated, merge_only)
+        .map_err(|err| map_list_update_error(client, &existing.id, &retry_cmd, merge_only, err))?;
+    let skip_note = if skipped > 0 {
+        format!(", {skipped} lines skipped")
+    } else {
+        String::new()
+    };
+    let mode_note = if merge_only { " (merged)" } else { "" };
+    println!(
+        "Refreshed “{}” [{}] from {url}: {fetched_count} sites{skip_note}{mode_note}",
+        existing.name, existing.id
+    );
+    Ok(())
+}
+
+fn map_list_update_error(
+    client: &Client,
+    list_id: &str,
+    retry_cmd: &str,
+    merge_only: bool,
+    err: ClientError,
+) -> CliExit {
+    match err {
+        ClientError::Refused {
             code: Some(ErrorCode::Cooldown),
             message,
-        }) => {
-            let retry_cmd = format!("deepworkctl list refresh {key}");
-            report_list_cooldown(client, &existing.id, &retry_cmd, &message, !merge_only);
-            Err(CliExit::silent(1))
+        } => {
+            report_list_cooldown(client, list_id, retry_cmd, &message, !merge_only);
+            CliExit::silent(1)
         }
-        Err(ClientError::Refused {
+        ClientError::Refused {
             code: Some(ErrorCode::Locked),
             message,
-        }) if !merge_only => Err(CliExit::fail(format!(
+        } if !merge_only => CliExit::fail(format!(
             "{message}\nTip: re-run with --merge to add new websites without removing existing ones."
-        ))),
-        Err(e) => Err(CliExit::fail(e)),
+        )),
+        e => CliExit::fail(e),
     }
 }
 
