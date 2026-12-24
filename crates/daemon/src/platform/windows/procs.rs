@@ -26,8 +26,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-    SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenPrimary, TokenUser,
+    SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+    TokenElevationType, TokenElevationTypeLimited, TokenLinkedToken, TokenPrimary, TokenUser,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -692,6 +693,91 @@ fn create_kill_on_close_job() -> Option<OwnedHandle> {
     }
 }
 
+/// Query a token's UAC elevation type (`TokenElevationType`).
+fn token_elevation_type(token: &OwnedHandle) -> Option<TOKEN_ELEVATION_TYPE> {
+    let mut elevation_type: TOKEN_ELEVATION_TYPE = 0;
+    let mut len = 0u32;
+    // SAFETY: valid token handle, properly sized out buffer, and out length pointer.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle() as HANDLE,
+            TokenElevationType,
+            (&raw mut elevation_type).cast(),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut len,
+        )
+    };
+    (ok != 0).then_some(elevation_type)
+}
+
+/// Query a token's linked token (`TokenLinkedToken`).
+///
+/// When called from a process with `SE_TCB_NAME` (such as LocalSystem),
+/// Windows returns a primary token suitable for `CreateProcessAsUserW`.
+fn linked_token(token: &OwnedHandle) -> Option<OwnedHandle> {
+    let mut linked = TOKEN_LINKED_TOKEN::default();
+    let mut len = 0u32;
+    // SAFETY: valid token handle, properly sized out buffer, and out length pointer.
+    // On success with a non-null handle, the caller owns `linked.LinkedToken`.
+    unsafe {
+        if GetTokenInformation(
+            token.as_raw_handle() as HANDLE,
+            TokenLinkedToken,
+            (&raw mut linked).cast(),
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut len,
+        ) == 0
+            || linked.LinkedToken.is_null()
+        {
+            return None;
+        }
+        Some(OwnedHandle::from_raw_handle(
+            linked.LinkedToken as RawHandle,
+        ))
+    }
+}
+
+/// Choose the token to use for launching a persistent session helper.
+///
+/// When `base_token` has `TokenElevationTypeLimited`, upgrades to its linked
+/// elevated primary token so the helper can inspect elevated processes and
+/// send `WM_CLOSE` across Windows UIPI. Otherwise (or if either query fails),
+/// keeps `base_token` without downgrading an already full token.
+fn select_session_token_with<T>(
+    base_token: T,
+    elevation_type_of: impl FnOnce(&T) -> Option<TOKEN_ELEVATION_TYPE>,
+    linked_token_of: impl FnOnce(&T) -> Option<T>,
+) -> T {
+    if elevation_type_of(&base_token) == Some(TokenElevationTypeLimited)
+        && let Some(linked) = linked_token_of(&base_token)
+    {
+        return linked;
+    }
+    base_token
+}
+
+/// Query the primary user token for `session`, upgrading a split-token
+/// administrator's limited token to its linked elevated primary token when
+/// available.
+fn preferred_session_token(session: u32) -> Result<OwnedHandle, String> {
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: valid out pointer; on success we own `raw_token`.
+    let base_token = unsafe {
+        if WTSQueryUserToken(session, &mut raw_token) == 0 {
+            return Err(format!(
+                "WTSQueryUserToken failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        OwnedHandle::from_raw_handle(raw_token as RawHandle)
+    };
+    Ok(select_session_token_with(
+        base_token,
+        token_elevation_type,
+        linked_token,
+    ))
+}
+
 /// Spawn a persistent `--session-guard` helper inside `session` wired to two
 /// private anonymous pipes (stdin and stdout) on `winsta0\default`.
 fn spawn_persistent_session_helper(
@@ -702,20 +788,12 @@ fn spawn_persistent_session_helper(
     let exe = encode_wide(&me.to_string_lossy());
     let mut line = encode_wide(&format_helper_command_line(&me, &[SESSION_GUARD]));
     let mut desktop = encode_wide(r"winsta0\default");
+    let token = preferred_session_token(session)?;
 
     // SAFETY: valid Win32 handles, NUL-terminated UTF-16 strings, and out
     // pointers, all alive during the calls; every handle is wrapped in
     // OwnedHandle and closed.
     unsafe {
-        let mut raw_token: HANDLE = null_mut();
-        if WTSQueryUserToken(session, &mut raw_token) == 0 {
-            return Err(format!(
-                "WTSQueryUserToken failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let token = OwnedHandle::from_raw_handle(raw_token as RawHandle);
-
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
@@ -956,6 +1034,40 @@ fn query_session_activity_in_current_session() -> SessionActivityReport {
     }
 }
 
+fn is_application_frame_host(exe_path: &str) -> bool {
+    exe_path
+        .rsplit('\\')
+        .next()
+        .is_some_and(|f| f.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+}
+
+/// Resolve the effective process ID for a top-level window.
+///
+/// UWP / Store apps are framed by `ApplicationFrameHost.exe`; resolve the
+/// hosted child window's PID when present so callers inspect the actual Store
+/// app process instead of the protected host.
+fn resolve_window_pid(window: HWND, pid: u32) -> u32 {
+    resolve_window_pid_with(
+        pid,
+        |p| open(p, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| exe(&h)),
+        |p| hosted_child_pid(window, p),
+    )
+}
+
+fn resolve_window_pid_with(
+    pid: u32,
+    exe_of: impl FnOnce(u32) -> Option<String>,
+    child_pid_of: impl FnOnce(u32) -> Option<u32>,
+) -> u32 {
+    if pid != 0
+        && exe_of(pid).is_some_and(|path| is_application_frame_host(&path))
+        && let Some(child_pid) = child_pid_of(pid).filter(|&c| c != 0)
+    {
+        return child_pid;
+    }
+    pid
+}
+
 fn foreground_window_pid() -> Option<u32> {
     // SAFETY: GetForegroundWindow and GetWindowThreadProcessId handle null or
     // concurrently closed windows safely.
@@ -971,19 +1083,7 @@ fn foreground_window_pid() -> Option<u32> {
     if pid == 0 {
         return None;
     }
-    // UWP / Store apps are framed by ApplicationFrameHost.exe; resolve the
-    // hosted child window's PID when present.
-    let is_frame_host = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
-        .and_then(|h| exe(&h))
-        .is_some_and(|path| {
-            path.rsplit('\\')
-                .next()
-                .is_some_and(|f| f.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
-        });
-    if is_frame_host && let Some(child_pid) = hosted_child_pid(hwnd, pid) {
-        return Some(child_pid);
-    }
-    Some(pid)
+    Some(resolve_window_pid(hwnd, pid))
 }
 
 fn hosted_child_pid(window: HWND, host_pid: u32) -> Option<u32> {
@@ -1051,7 +1151,11 @@ fn close_windows_by_title(rules: &[(String, String)]) -> Vec<WindowClose> {
             };
             let mut pid = 0u32;
             GetWindowThreadProcessId(window, &mut pid);
-            if pid == 0 || pid == search.own_pid || is_window_pid_protected(pid) {
+            if pid == 0 {
+                return 1;
+            }
+            let pid = resolve_window_pid(window, pid);
+            if pid == search.own_pid || is_window_pid_protected(pid) {
                 return 1;
             }
             if PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
