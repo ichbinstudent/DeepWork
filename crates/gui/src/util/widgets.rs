@@ -236,6 +236,14 @@ impl WrappingActionRow {
     }
 }
 
+/// A size in pixels that fits normal text, for the text size of the system.
+pub fn text_px(size: i32) -> i32 {
+    let settings = gtk::Settings::default();
+    adw::LengthUnit::Sp
+        .to_px(f64::from(size), settings.as_ref())
+        .round() as i32
+}
+
 /// Mutually-exclusive duration preset toggles that wrap cleanly on narrow widths.
 #[derive(Clone)]
 pub struct WrapToggleGroup {

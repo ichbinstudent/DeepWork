@@ -56,7 +56,7 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Allow-only blocks covered this computer**: While a block that allows only some websites ran,
   browsers also refused `localhost`, local files and their own tools.
 - **Cut-off dialogs**: Dialogs grow with their content, so unlock texts and error messages are never
-  cut off, and the main button stays in view.
+  cut off, and the main button stays in view. They also get wider when the system uses large text.
 - **Accidental changes while scrolling**: The mouse wheel no longer changes times and volumes on its
   way down a page.
 - **Sessions split by an update**: Restarting the service during a block no longer splits the session

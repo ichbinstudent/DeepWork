@@ -1046,8 +1046,8 @@ fn build_choose_app_dialog(
     a11y::set_label(&search, "Search apps");
     let dialog = adw::Dialog::builder()
         .title("Choose apps")
-        .content_width(520)
-        .content_height(640)
+        .content_width(crate::util::text_px(520))
+        .content_height(crate::util::text_px(640))
         .width_request(280)
         .height_request(240)
         .build();

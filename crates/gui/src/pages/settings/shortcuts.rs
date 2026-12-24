@@ -687,7 +687,7 @@ fn build_recorder_dialog(current_accel: &str) -> RecorderDialogWidgets {
     tv.set_content(Some(&content));
     let dialog = adw::Dialog::builder()
         .title("Record Global Shortcut")
-        .content_width(380)
+        .content_width(crate::util::text_px(380))
         .child(&tv)
         .build();
 

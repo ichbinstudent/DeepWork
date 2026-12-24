@@ -1674,3 +1674,27 @@ fn explain_alert_dialog_restores_focus_on_dismiss() {
         pump_gtk_events();
     });
 }
+
+#[test]
+fn dialogs_grow_with_the_text_size() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let settings = gtk::Settings::default().expect("settings");
+        let before = settings.gtk_xft_dpi();
+        let content = || gtk::Label::new(Some("Text"));
+
+        settings.set_gtk_xft_dpi(96 * 1024);
+        assert_eq!(
+            super::dialog_shell("Normal", 420, &content()).content_width(),
+            420
+        );
+        settings.set_gtk_xft_dpi(96 * 1024 * 2);
+        assert_eq!(
+            super::dialog_shell("Large", 420, &content()).content_width(),
+            840
+        );
+        settings.set_gtk_xft_dpi(before);
+    });
+}

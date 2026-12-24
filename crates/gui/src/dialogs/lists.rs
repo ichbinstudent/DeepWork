@@ -834,7 +834,7 @@ pub fn edit_custom_list(
         560,
         &content,
     );
-    dialog.set_content_height(560);
+    dialog.set_content_height(crate::util::text_px(560));
 
     connect_fetch_url_button(
         ctx,
@@ -1269,7 +1269,7 @@ pub fn choose_lists(
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     let dialog = dialog_shell("Filter lists", 580, &scroller);
-    dialog.set_content_height(680);
+    dialog.set_content_height(crate::util::text_px(680));
     let first_row = builtin_list.row_at_index(0);
     present_dialog_with_focus(&dialog, &ctx.window, first_row.as_ref());
 }

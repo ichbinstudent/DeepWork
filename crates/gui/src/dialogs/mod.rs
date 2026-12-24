@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 
-use crate::util::present_alert_dialog_with_focus;
+use crate::util::{present_alert_dialog_with_focus, text_px};
 use crate::window::Ctx;
 
 pub use apps::choose_app;
@@ -57,13 +57,15 @@ pub(super) const DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// A dialog with a header bar around `content`.
 ///
-/// Plain content is made scrollable, and the dialog keeps following its height
-/// as it changes. A `gtk::ScrolledWindow` is used as it is, with a fixed size.
+/// `width` is for normal text and grows with the system's text size. Plain
+/// content is made scrollable, and the dialog keeps following its height as it
+/// changes. A `gtk::ScrolledWindow` is used as it is, with a fixed size.
 pub(super) fn dialog_shell(
     title: &str,
     width: i32,
     content: &impl IsA<gtk::Widget>,
 ) -> adw::Dialog {
+    let width = text_px(width);
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&adw::HeaderBar::new());
     let has_own_scroller = content
