@@ -46,7 +46,7 @@ struct Sd(PSECURITY_DESCRIPTOR);
 
 impl Sd {
     fn new(sddl: &str) -> io::Result<Sd> {
-        let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let text = super::win32::wide(sddl);
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: valid NUL-terminated string and out pointer.
         let ok = unsafe {

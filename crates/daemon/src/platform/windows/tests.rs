@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WOW64_64KEY, RegDeleteKeyExW, RegDeleteTreeW,
 };
@@ -6,9 +8,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 
 use super::session::{
-    filter_active_user_sessions, format_registry_boot_id, format_volatile_boot_id,
-    session_flags_is_locked, volatile_boot_id_in, wide,
+    LOCK_SCREEN, filter_active_user_sessions, format_registry_boot_id, format_volatile_boot_id,
+    session_flags_is_locked, volatile_boot_id_in,
 };
+use super::win32::{format_helper_command_line, wide};
 use super::{Options, platform};
 use crate::platform::DEFAULT_UID_MIN;
 
@@ -119,4 +122,31 @@ fn sandbox_windows_platform_enables_freeze_and_restart_lock() {
     let second = plat.system.boot_id();
     assert!(first.as_deref().is_some_and(|s| !s.is_empty()));
     assert_eq!(first, second);
+}
+
+#[test]
+fn win32_wide_appends_nul_terminator() {
+    assert_eq!(wide(""), vec![0]);
+    assert_eq!(
+        wide("DeepWork"),
+        "DeepWork".encode_utf16().chain([0]).collect::<Vec<_>>()
+    );
+    assert_eq!(wide("🚀"), vec![0xD83D, 0xDE80, 0]);
+}
+
+#[test]
+fn win32_format_helper_command_line_quotes_exe_and_joins_args() {
+    let exe = Path::new(r"C:\Program Files\DeepWork\deepwork-daemon.exe");
+    assert_eq!(
+        format_helper_command_line(exe, &[]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe""#
+    );
+    assert_eq!(
+        format_helper_command_line(exe, &[LOCK_SCREEN]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --lock-screen"#
+    );
+    assert_eq!(
+        format_helper_command_line(exe, &["--close-windows", "10,20"]),
+        r#""C:\Program Files\DeepWork\deepwork-daemon.exe" --close-windows 10,20"#
+    );
 }

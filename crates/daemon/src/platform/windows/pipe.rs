@@ -406,7 +406,7 @@ pub fn serve(
     let allowed = Arc::new(allowed);
     let pending_count = Arc::new(AtomicUsize::new(0));
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let sddl: Vec<u16> = pipe_sddl(path).encode_utf16().chain([0]).collect();
+    let sddl = super::win32::wide(pipe_sddl(path));
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: valid NUL-terminated string and out pointer. The descriptor is
     // used for every pipe instance and lives as long as the process.

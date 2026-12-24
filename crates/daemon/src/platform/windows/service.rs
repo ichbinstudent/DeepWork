@@ -16,6 +16,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 
+use super::win32::wide;
+
 /// The service's name (`sc query DeepWork`).
 pub const NAME: &str = "DeepWork";
 
@@ -23,10 +25,6 @@ static MAIN: OnceLock<fn()> = OnceLock::new();
 static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
 /// Set when the service manager asks the service to stop.
 static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
 
 /// Hand the process to the service control manager, which runs `main` on
 /// its own thread. Fails when not started as a service.

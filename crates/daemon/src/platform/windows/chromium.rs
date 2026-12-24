@@ -23,10 +23,11 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::System::GroupPolicy::{RP_FORCE, RefreshPolicyEx};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
     RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 
+use super::win32::{RegKey, wide};
 use crate::browser::{CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy};
 
 /// Minimum time after a write or stamp refresh before trusting a matching
@@ -288,7 +289,7 @@ fn capture_stamps(
     let key_stamp = key.stamp()?;
     let mut list_subkeys = BTreeMap::new();
     for name in active_list_subkeys(desired, backup_values) {
-        let sub = Key::open(key.0, name, false)?;
+        let sub = Key::open(key.handle(), name, false)?;
         list_subkeys.insert(name.to_string(), sub.stamp()?);
     }
     Some((key_stamp, list_subkeys))
@@ -397,7 +398,7 @@ impl RegistryPolicies {
             return false;
         }
         for (sub_name, expected) in &cached.list_subkeys {
-            let Some(sub) = Key::open(key.0, sub_name, false) else {
+            let Some(sub) = Key::open(key.handle(), sub_name, false) else {
                 return false;
             };
             if sub.stamp() != Some(*expected) {
@@ -642,10 +643,6 @@ impl RegistryPolicies {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-
 fn check(code: u32) -> io::Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
@@ -654,23 +651,20 @@ fn check(code: u32) -> io::Result<()> {
     }
 }
 
-/// An open registry key, closed on drop.
-struct Key(HKEY);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        // SAFETY: we own the handle.
-        unsafe { RegCloseKey(self.0) };
-    }
-}
+/// An open registry key, closed on drop via [`RegKey`].
+struct Key(RegKey);
 
 impl Key {
+    fn handle(&self) -> HKEY {
+        self.0.0
+    }
+
     fn open(parent: HKEY, path: &str, write: bool) -> Option<Key> {
         let sam = KEY_READ | KEY_WOW64_64KEY | if write { KEY_WRITE } else { 0 };
         let mut h: HKEY = null_mut();
         // SAFETY: valid path and out pointer.
         let code = unsafe { RegOpenKeyExW(parent, wide(path).as_ptr(), 0, sam, &mut h) };
-        (code == ERROR_SUCCESS).then_some(Key(h))
+        (code == ERROR_SUCCESS).then_some(Key(RegKey(h)))
     }
 
     fn create(parent: HKEY, path: &str) -> io::Result<Key> {
@@ -689,7 +683,7 @@ impl Key {
                 null_mut(),
             )
         })?;
-        Ok(Key(h))
+        Ok(Key(RegKey(h)))
     }
 
     /// Metadata stamp for fast-path change detection via `RegQueryInfoKeyW`.
@@ -704,7 +698,7 @@ impl Key {
         // SAFETY: valid key and out pointers; everything else is optional.
         let code = unsafe {
             RegQueryInfoKeyW(
-                self.0,
+                self.handle(),
                 null_mut(),
                 null_mut(),
                 null(),
@@ -733,7 +727,7 @@ impl Key {
         // SAFETY: valid key and out pointers; everything else is optional.
         let code = unsafe {
             RegQueryInfoKeyW(
-                self.0,
+                self.handle(),
                 null_mut(),
                 null_mut(),
                 null(),
@@ -758,7 +752,14 @@ impl Key {
         bump_stat(|s| s.query_value_calls += 1);
         // SAFETY: size query with valid out pointers.
         let code = unsafe {
-            RegQueryValueExW(self.0, name.as_ptr(), null(), &mut ty, null_mut(), &mut len)
+            RegQueryValueExW(
+                self.handle(),
+                name.as_ptr(),
+                null(),
+                &mut ty,
+                null_mut(),
+                &mut len,
+            )
         };
         if code != ERROR_SUCCESS {
             return None;
@@ -769,7 +770,7 @@ impl Key {
         // SAFETY: `buf` holds `len` bytes.
         let code = unsafe {
             RegQueryValueExW(
-                self.0,
+                self.handle(),
                 name.as_ptr(),
                 null(),
                 &mut ty,
@@ -804,7 +805,7 @@ impl Key {
         // SAFETY: `data` is a NUL-terminated UTF-16 string of the given size.
         check(unsafe {
             RegSetValueExW(
-                self.0,
+                self.handle(),
                 wide(name).as_ptr(),
                 0,
                 REG_SZ,
@@ -818,7 +819,7 @@ impl Key {
         // SAFETY: four bytes of data.
         check(unsafe {
             RegSetValueExW(
-                self.0,
+                self.handle(),
                 wide(name).as_ptr(),
                 0,
                 REG_DWORD,
@@ -830,19 +831,19 @@ impl Key {
 
     fn delete_value(&self, name: &str) {
         // SAFETY: valid name; a missing value is fine.
-        unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) };
+        unsafe { RegDeleteValueW(self.handle(), wide(name).as_ptr()) };
     }
 
     fn delete_tree(&self, name: &str) {
         // SAFETY: valid name; a missing subkey is fine.
-        unsafe { RegDeleteTreeW(self.0, wide(name).as_ptr()) };
+        unsafe { RegDeleteTreeW(self.handle(), wide(name).as_ptr()) };
     }
 
     /// Chromium list policies are subkeys with values named 1, 2, 3…
     fn read_list(&self, name: &str) -> Option<Vec<String>> {
         #[cfg(test)]
         bump_stat(|s| s.read_list_calls += 1);
-        let sub = Key::open(self.0, name, false)?;
+        let sub = Key::open(self.handle(), name, false)?;
         let mut out = vec![];
         for i in 1.. {
             match sub.get(&i.to_string()) {
@@ -865,7 +866,9 @@ impl Key {
 
     fn matches_saved(&self, name: &str, saved: &Saved) -> bool {
         match saved {
-            Saved::Missing => self.get(name).is_none() && Key::open(self.0, name, false).is_none(),
+            Saved::Missing => {
+                self.get(name).is_none() && Key::open(self.handle(), name, false).is_none()
+            }
             Saved::Sz(s) => matches!(self.get(name), Some(Saved::Sz(ref cur)) if cur == s),
             Saved::Dword(d) => {
                 matches!(self.get(name), Some(Saved::Dword(cur)) if cur == *d)
@@ -897,7 +900,7 @@ impl Key {
 
     fn write_list(&self, name: &str, items: &[String]) -> io::Result<()> {
         self.delete_tree(name);
-        let sub = Key::create(self.0, name)?;
+        let sub = Key::create(self.handle(), name)?;
         for (i, s) in items.iter().enumerate() {
             sub.set_sz(&(i + 1).to_string(), s)?;
         }

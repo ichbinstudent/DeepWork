@@ -24,6 +24,7 @@ pub mod procs;
 pub mod service;
 mod session;
 mod tcp;
+mod win32;
 pub use pipe::serve;
 pub use session::{LOCK_SCREEN, lock_screen_command};
 
