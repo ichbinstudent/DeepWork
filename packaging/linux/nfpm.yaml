@@ -37,7 +37,7 @@ overrides:
       - glibc >= ${GLIBC}
       - gtk4 >= 4.14
       - libadwaita >= 1.7
-      - alsa-lib
+      - libasound.so.2()(64bit)
       - systemd
     recommends:
       - nftables
