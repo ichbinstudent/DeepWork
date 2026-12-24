@@ -694,6 +694,249 @@ fn build_empty_actions(create_btn: &gtk::Button, import_btn: &gtk::Button) -> ad
     actions
 }
 
+fn audio_header_icon(muted: bool, playing: bool) -> &'static str {
+    if muted {
+        "audio-volume-muted-symbolic"
+    } else if playing {
+        "audio-volume-high-symbolic"
+    } else {
+        "audio-volume-low-symbolic"
+    }
+}
+
+fn audio_header_tooltip(muted: bool, playing: bool, sound: crate::prefs::AmbientSound) -> String {
+    if muted {
+        "Focus sounds (muted)".to_string()
+    } else if playing {
+        format!("Focus sounds — playing {}", sound.label())
+    } else {
+        "Focus sounds".to_string()
+    }
+}
+
+fn build_audio_header_button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
+    let initial = ctx.audio.prefs();
+    let initial_playing = ctx.audio.is_ambient_playing();
+
+    let popover_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .width_request(264)
+        .build();
+    popover_box.add_css_class("audio-popover");
+
+    // Top row: heading + play/pause switch.
+    let top_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let heading = gtk::Label::builder()
+        .label("Focus sounds")
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["heading"])
+        .build();
+    let play_switch = gtk::Switch::builder()
+        .active(initial_playing)
+        .valign(gtk::Align::Center)
+        .tooltip_text("Play or pause ambient sound")
+        .build();
+    a11y::set_label(&play_switch, "Play ambient focus sound");
+    top_row.append(&heading);
+    top_row.append(&play_switch);
+    popover_box.append(&top_row);
+
+    // Soundscape radio choices.
+    let sound_label = gtk::Label::builder()
+        .label("Soundscape")
+        .xalign(0.0)
+        .css_classes(["caption", "muted-text"])
+        .build();
+    popover_box.append(&sound_label);
+
+    let sound_group = a11y::radio_group(6, &sound_label);
+    let mut sound_buttons: Vec<(crate::prefs::AmbientSound, gtk::ToggleButton)> = Vec::new();
+    let syncing = Rc::new(std::cell::Cell::new(false));
+    for sound in crate::prefs::AmbientSound::ALL {
+        let lbl = gtk::Label::new(Some(sound.label()));
+        let btn = a11y::radio_toggle(&lbl, sound.label());
+        btn.add_css_class("audio-sound-choice");
+        if let Some((_, first)) = sound_buttons.first() {
+            btn.set_group(Some(first));
+        }
+        btn.set_active(sound == initial.ambient_sound);
+        {
+            let audio = ctx.audio.clone();
+            let syncing = syncing.clone();
+            btn.connect_toggled(move |b| {
+                if !syncing.get() && b.is_active() {
+                    audio.set_ambient_sound(sound);
+                }
+            });
+        }
+        sound_group.append(&btn);
+        sound_buttons.push((sound, btn));
+    }
+    popover_box.append(&sound_group);
+
+    // Volume slider.
+    let vol_header = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let vol_title = gtk::Label::builder()
+        .label("Volume")
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["caption", "muted-text"])
+        .build();
+    let initial_pct = format!("{}%", initial.ambient_volume);
+    let vol_pct = gtk::Label::builder()
+        .label(&initial_pct)
+        .xalign(1.0)
+        .css_classes(["caption", "numeric", "muted-text"])
+        .build();
+    a11y::hide_from_screen_reader(&vol_pct);
+    vol_header.append(&vol_title);
+    vol_header.append(&vol_pct);
+
+    let vol_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
+    vol_scale.set_draw_value(false);
+    vol_scale.set_hexpand(true);
+    vol_scale.set_value(f64::from(initial.ambient_volume));
+    a11y::set_label(&vol_scale, "Ambient sound volume");
+    a11y::set_progress_range(&vol_scale, 0.0, 100.0);
+    a11y::set_value_text(&vol_scale, &initial_pct);
+
+    let vol_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .build();
+    vol_box.append(&vol_header);
+    vol_box.append(&vol_scale);
+    popover_box.append(&vol_box);
+
+    // Mute all audio row.
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    popover_box.append(&sep);
+
+    let mute_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let mute_label = gtk::Label::builder()
+        .label("Mute all audio")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let mute_switch = gtk::Switch::builder()
+        .active(initial.muted)
+        .valign(gtk::Align::Center)
+        .tooltip_text("Mute chimes and ambient sounds")
+        .build();
+    a11y::set_label(&mute_switch, "Mute all audio");
+    mute_row.append(&mute_label);
+    mute_row.append(&mute_switch);
+    popover_box.append(&mute_row);
+
+    let popover = gtk::Popover::builder().child(&popover_box).build();
+
+    let initial_tip = audio_header_tooltip(initial.muted, initial_playing, initial.ambient_sound);
+    let menu_btn = gtk::MenuButton::builder()
+        .icon_name(audio_header_icon(initial.muted, initial_playing))
+        .tooltip_text(&initial_tip)
+        .valign(gtk::Align::Center)
+        .popover(&popover)
+        .build();
+    menu_btn.add_css_class("flat");
+    if initial_playing && !initial.muted {
+        menu_btn.add_css_class("accent");
+    }
+    a11y::set_label(&menu_btn, &initial_tip);
+    set_control_name(&menu_btn, "ambient-sound-toggle");
+
+    {
+        let audio = ctx.audio.clone();
+        let syncing = syncing.clone();
+        play_switch.connect_active_notify(move |s| {
+            if !syncing.get() {
+                audio.set_ambient_playing(s.is_active());
+            }
+        });
+    }
+    {
+        let audio = ctx.audio.clone();
+        let syncing = syncing.clone();
+        let vol_pct = vol_pct.clone();
+        vol_scale.connect_value_changed(move |scale| {
+            let vol = scale.value().round() as u8;
+            let text = format!("{vol}%");
+            vol_pct.set_label(&text);
+            a11y::set_value_text(scale, &text);
+            if !syncing.get() {
+                audio.set_ambient_volume(vol);
+            }
+        });
+    }
+    {
+        let audio = ctx.audio.clone();
+        let syncing = syncing.clone();
+        mute_switch.connect_active_notify(move |s| {
+            if !syncing.get() {
+                audio.set_muted(s.is_active());
+            }
+        });
+    }
+    {
+        let audio = ctx.audio.clone();
+        let syncing = syncing.clone();
+        let menu_btn = menu_btn.clone();
+        let play_switch = play_switch.clone();
+        let vol_scale = vol_scale.clone();
+        let vol_pct = vol_pct.clone();
+        let mute_switch = mute_switch.clone();
+        ctx.audio.subscribe(move || {
+            let p = audio.prefs();
+            let playing = audio.is_ambient_playing();
+            syncing.set(true);
+            menu_btn.set_icon_name(audio_header_icon(p.muted, playing));
+            let tip = audio_header_tooltip(p.muted, playing, p.ambient_sound);
+            menu_btn.set_tooltip_text(Some(&tip));
+            a11y::set_label(&menu_btn, &tip);
+            if playing && !p.muted {
+                menu_btn.add_css_class("accent");
+            } else {
+                menu_btn.remove_css_class("accent");
+            }
+            if play_switch.is_active() != playing {
+                play_switch.set_active(playing);
+            }
+            for (sound, btn) in &sound_buttons {
+                let want = *sound == p.ambient_sound;
+                if btn.is_active() != want {
+                    btn.set_active(want);
+                }
+            }
+            if vol_scale.value().round() as u8 != p.ambient_volume {
+                vol_scale.set_value(f64::from(p.ambient_volume));
+                let text = format!("{}%", p.ambient_volume);
+                vol_pct.set_label(&text);
+                a11y::set_value_text(&vol_scale, &text);
+            }
+            if mute_switch.is_active() != p.muted {
+                mute_switch.set_active(p.muted);
+            }
+            syncing.set(false);
+        });
+    }
+
+    menu_btn
+}
+
 pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     let header = adw::HeaderBar::new();
     let new_btn = icon_button("list-add-symbolic", "New block");
@@ -736,7 +979,9 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
         });
     }
+    let audio_btn = build_audio_header_button(ctx);
     header.pack_end(&mini_timer_btn);
+    header.pack_end(&audio_btn);
     header.pack_end(&search.search_btn);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 28);

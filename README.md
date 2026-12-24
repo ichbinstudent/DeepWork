@@ -174,9 +174,9 @@ Building needs Rust ≥ 1.92 (via [rustup](https://rustup.rs)) and the developme
 
 | Distribution | Build dependencies |
 | --- | --- |
-| Arch, CachyOS, Manjaro | `sudo pacman -S --needed base-devel gtk4 libadwaita nftables` |
-| Fedora 42+ | `sudo dnf install gcc pkgconf-pkg-config gtk4-devel libadwaita-devel nftables` |
-| Debian 13+, Ubuntu 25.04+ | `sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev nftables` |
+| Arch, CachyOS, Manjaro | `sudo pacman -S --needed base-devel gtk4 libadwaita alsa-lib nftables` |
+| Fedora 42+ | `sudo dnf install gcc pkgconf-pkg-config gtk4-devel libadwaita-devel alsa-lib-devel nftables` |
+| Debian 13+, Ubuntu 25.04+ | `sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libasound2-dev nftables` |
 
 Then, as your normal user (not root):
 

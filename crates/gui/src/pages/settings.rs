@@ -1,6 +1,7 @@
 //! "Settings" page: how deep website blocking goes.
 
 mod activity;
+mod audio;
 mod block_page;
 mod browser_protection;
 mod display;
@@ -23,6 +24,7 @@ use crate::a11y;
 use crate::window::Ctx;
 
 use activity::ActivitySection;
+use audio::AudioSection;
 use block_page::BlockPageSection;
 use browser_protection::BrowserProtectionSection;
 #[cfg(test)]
@@ -46,6 +48,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(&heading);
 
     let notifications = NotificationsSection::new(ctx);
+    let audio = AudioSection::new(ctx);
     let website_blocking = WebsiteBlockingSection::new(ctx, notifications.focus_fallback());
     let browser_protection = BrowserProtectionSection::new();
     let block_page = BlockPageSection::new(ctx);
@@ -61,6 +64,7 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
     content.append(browser_protection.widget());
     content.append(block_page.widget());
     content.append(notifications.widget());
+    content.append(audio.widget());
     content.append(shortcuts.widget());
     content.append(hooks.widget());
     content.append(activity.widget());

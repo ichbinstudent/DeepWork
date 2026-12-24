@@ -29,7 +29,8 @@ use banner::build_locked_banner;
 #[cfg(test)]
 pub(crate) use blocking_rules::format_import_summary;
 use blocking_rules::{
-    PAGE_SIZE, build_app_group, build_website_group, build_window_title_group, render_apps,
+    PAGE_SIZE, build_app_group, build_url_pattern_group, build_website_group,
+    build_window_title_group, render_apps,
 };
 use breaks::build_breaks_group;
 use draft::BlockDraft;
@@ -50,10 +51,13 @@ struct Editor {
     hooks: RefCell<HookSet>,
     sites: gtk::ListBox,
     exceptions: gtk::ListBox,
+    url_patterns: gtk::ListBox,
+    url_pattern_exceptions: gtk::ListBox,
     apps: gtk::ListBox,
     window_titles: gtk::ListBox,
     sites_group: adw::PreferencesGroup,
     exceptions_group: adw::PreferencesGroup,
+    url_patterns_group: adw::PreferencesGroup,
     apps_group: adw::PreferencesGroup,
     window_titles_group: adw::PreferencesGroup,
     sites_search: gtk::SearchEntry,
@@ -65,12 +69,16 @@ struct Editor {
     add_site: adw::EntryRow,
     import_sites: gtk::Button,
     add_exception: adw::EntryRow,
+    add_url_pattern: adw::EntryRow,
+    add_url_pattern_exception: adw::EntryRow,
     add_app: adw::EntryRow,
     add_window_title: adw::EntryRow,
     password: adw::PasswordEntryRow,
     site_error: FormError,
     site_status: FormStatus,
     exception_error: FormError,
+    url_pattern_error: FormError,
+    url_pattern_exception_error: FormError,
     app_error: FormError,
     window_title_error: FormError,
     choose_app: gtk::Button,
@@ -114,6 +122,14 @@ impl Editor {
             .title("Add exception or path, e.g. youtube.com/@mitocw")
             .show_apply_button(true)
             .build();
+        let add_url_pattern = adw::EntryRow::builder()
+            .title("Add regex or keyword wildcard, e.g. /reddit\\.com\\/r\\/news/ or *gambling*")
+            .show_apply_button(true)
+            .build();
+        let add_url_pattern_exception = adw::EntryRow::builder()
+            .title("Add URL pattern exception, e.g. /youtube\\.com\\/watch\\?v=edu/")
+            .show_apply_button(true)
+            .build();
         let add_app = adw::EntryRow::builder().show_apply_button(true).build();
         let add_window_title = adw::EntryRow::builder()
             .title("Add keyword or wildcard pattern, e.g. YouTube or sports*")
@@ -148,6 +164,8 @@ impl Editor {
         let site_status = FormStatus::new();
         site_status.set_dismiss_focus_fallback(&import_sites);
         let exception_error = FormError::new(&add_exception);
+        let url_pattern_error = FormError::new(&add_url_pattern);
+        let url_pattern_exception_error = FormError::new(&add_url_pattern_exception);
         let app_error = FormError::new(&add_app);
         let window_title_error = FormError::new(&add_window_title);
         let (initial_installed, needs_app_scan) = if has_pending_apps {
@@ -174,6 +192,8 @@ impl Editor {
             hooks: RefCell::new(initial_hooks),
             sites: boxed_list(),
             exceptions: boxed_list(),
+            url_patterns: boxed_list(),
+            url_pattern_exceptions: boxed_list(),
             apps: boxed_list(),
             window_titles: boxed_list(),
             lists: boxed_list(),
@@ -191,6 +211,11 @@ impl Editor {
                  Subdomains are included; path exceptions apply in supported browsers only, and \
                  hardcore blocks still block VPNs.",
             ),
+            url_patterns_group: group(
+                "URL patterns (extension)",
+                "Regex (/pattern/) and host-keyword wildcard (*keyword*) URL rules enforced by \
+                 the companion browser extension. Exceptions override matching URL patterns.",
+            ),
             apps_group: group("Applications", ""),
             window_titles_group: group("Window titles", ""),
             sites_search,
@@ -202,12 +227,16 @@ impl Editor {
             add_site,
             import_sites,
             add_exception,
+            add_url_pattern,
+            add_url_pattern_exception,
             add_app,
             add_window_title,
             password,
             site_error,
             site_status,
             exception_error,
+            url_pattern_error,
+            url_pattern_exception_error,
             app_error,
             window_title_error,
             choose_app: gtk::Button::builder()
@@ -254,7 +283,9 @@ impl Editor {
             self.add_app.text().as_str(),
             pending_window_title.as_str(),
             self.password.text().as_str(),
-        ) || self.hooks.borrow().normalized() != self.original_hooks.normalized()
+        ) || !self.add_url_pattern.text().trim().is_empty()
+            || !self.add_url_pattern_exception.text().trim().is_empty()
+            || self.hooks.borrow().normalized() != self.original_hooks.normalized()
     }
 
     pub(super) fn set_installed(&self, installed: Vec<AppEntry>) {
@@ -544,6 +575,8 @@ fn open_inner(ctx: &Rc<Ctx>, req: OpenRequest<'_>) {
     build_website_group(&ed, &caps);
     prefs.add(&ed.sites_group);
     prefs.add(&ed.exceptions_group);
+    build_url_pattern_group(&ed);
+    prefs.add(&ed.url_patterns_group);
     build_app_group(&ed, &caps);
     prefs.add(&ed.apps_group);
     build_window_title_group(&ed, &caps);

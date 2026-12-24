@@ -242,7 +242,11 @@ fn format_accessible_desc(headline: &str, countdown: &str) -> String {
 
 // ----------------------------------------------------------------------------- state -> look/menu
 
-fn offline_tray(error: Option<&ClientError>, mini_timer_open: bool) -> (Look, Vec<Item>) {
+fn offline_tray(
+    error: Option<&ClientError>,
+    mini_timer_open: bool,
+    audio_muted: bool,
+) -> (Look, Vec<Item>) {
     let (tooltip, menu_info, accessible_headline) = match classify_offline_error(error) {
         OfflineCategory::ServiceNotRunning => (
             "The DeepWork service isn't running",
@@ -279,10 +283,13 @@ fn offline_tray(error: Option<&ClientError>, mini_timer_open: bool) -> (Look, Ve
     };
     let mut mini = Item::new("Show mini-timer", Action::ToggleMiniTimer);
     mini.toggle = Some(mini_timer_open);
+    let mut mute_audio = Item::new("Mute audio", Action::ToggleAudioMute);
+    mute_audio.toggle = Some(audio_muted);
     let items = vec![
         Item::info(menu_info),
         Item::separator(),
         mini,
+        mute_audio,
         Item::new("Open DeepWork", Action::Open(None)),
         Item::new("Quit", Action::Quit),
     ];
@@ -446,6 +453,7 @@ fn idle_preset_menu(idle: &[&BlockStatus], now: f64) -> Item {
 /// menu toggle, where the tray can show text next to the icon (`None`: it
 /// can't, and the countdown goes in [`Look::label`] for the tooltip).
 /// `mini_timer_open` controls the checked state of the floating mini-timer toggle.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute(
     status: Option<&Status>,
     error: Option<&ClientError>,
@@ -453,8 +461,20 @@ pub fn compute(
     show_timer: Option<bool>,
     mini_timer_open: bool,
 ) -> (Look, Vec<Item>) {
+    compute_with_audio(status, error, now, show_timer, mini_timer_open, false)
+}
+
+/// Same as [`compute`], with the checked state of the audio mute toggle.
+pub fn compute_with_audio(
+    status: Option<&Status>,
+    error: Option<&ClientError>,
+    now: f64,
+    show_timer: Option<bool>,
+    mini_timer_open: bool,
+    audio_muted: bool,
+) -> (Look, Vec<Item>) {
     let Some(s) = status else {
-        return offline_tray(error, mini_timer_open);
+        return offline_tray(error, mini_timer_open, audio_muted);
     };
 
     let active: Vec<&BlockStatus> = s.blocks.iter().filter(|b| b.active).collect();
@@ -492,6 +512,9 @@ pub fn compute(
     let mut mini = Item::new("Show mini-timer", Action::ToggleMiniTimer);
     mini.toggle = Some(mini_timer_open);
     items.push(mini);
+    let mut mute_audio = Item::new("Mute audio", Action::ToggleAudioMute);
+    mute_audio.toggle = Some(audio_muted);
+    items.push(mute_audio);
     items.push(Item::new("Open DeepWork", Action::Open(None)));
     items.push(Item::new("Quit", Action::Quit));
 

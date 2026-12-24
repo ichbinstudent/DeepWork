@@ -75,7 +75,8 @@ fn import_file_async_parses_cold_turkey_ctb_files() {
     let parsed = result.expect("ctb import should succeed");
     assert_eq!(parsed.domains, vec!["reddit.com", "youtube.com/shorts"]);
     assert_eq!(parsed.exceptions, vec!["docs.reddit.com"]);
-    assert_eq!(parsed.skipped, 1);
+    assert_eq!(parsed.url_patterns, vec!["/regex/"]);
+    assert_eq!(parsed.skipped, 0);
     assert_eq!(parsed.ignored_window_titles, 1);
     assert_eq!(parsed.ignored_apps, 1);
     assert_eq!(parsed.ignored_usage_limits, 0);

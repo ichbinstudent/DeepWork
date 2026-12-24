@@ -167,6 +167,14 @@ pub struct Plan {
     /// Never includes exceptions that conflict with another active block's
     /// unconditional block or with an active hardcore block's `HARDCORE_LIST`.
     pub browser_exceptions: Vec<String>,
+    /// Active extension-only URL patterns (regex `/pattern/` and host-keyword
+    /// wildcards such as `*gambling*`). Never written to `/etc/hosts`, SNI
+    /// `WebRules`, Chromium `URLBlocklist`, or Firefox `WebsiteFilter`.
+    pub extension_url_patterns: Vec<String>,
+    /// Active extension-only URL pattern exceptions.
+    pub extension_url_pattern_exceptions: Vec<String>,
+    /// Active block metadata for [`Self::extension_url_patterns`].
+    pub extension_pattern_meta: BTreeMap<String, BlockMeta>,
     /// Active website allowlist entries (one per enforcing block with
     /// [`WebsiteMode::Allow`]). Non-empty means website allowlist mode is
     /// active: a site is allowed only when *every* entry permits it and
@@ -613,6 +621,7 @@ impl Daemon {
         if b.config.allowed_websites().is_some()
             || b.config.allowed_apps().is_some()
             || !b.config.window_titles.is_empty()
+            || !b.config.url_patterns.is_empty()
         {
             return false;
         }

@@ -26,7 +26,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config \
-            libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin curl ca-certificates git python3 \
+            libgtk-4-dev libadwaita-1-dev libasound2-dev libglib2.0-dev-bin curl ca-certificates git python3 \
             binutils lintian desktop-file-utils appstream
           rustup_version=1.29.3
           rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55

@@ -172,3 +172,65 @@ fn extension_block_rendered_suppresses_duplicate_site_block_notifications() {
     );
     assert_eq!(d.events.len(), before_expired + 1);
 }
+
+#[test]
+fn url_patterns_export_to_extension_state_without_leaking_to_hosts_sni_or_browser_policies() {
+    let cfg = BlockConfig {
+        name: "PatternOnly".into(),
+        url_patterns: vec![r"/reddit\.com\/r\/news/".into(), "*gambling*".into()],
+        url_pattern_exceptions: vec![r"/reddit\.com\/r\/news\/wiki/".into()],
+        block_message: "Pattern blocked".into(),
+        ..Default::default()
+    };
+    let (mut d, id) = daemon_with(cfg, None);
+    let r = d.handle(
+        Request::StartBlock {
+            id,
+            minutes: 20,
+            pomodoro: None,
+        },
+        T,
+    );
+    assert!(r.ok, "{:?}", r.error);
+
+    let plan = d.tick(T, 0.0, 0.0);
+    // Strict enforcement isolation: url_patterns must NEVER enter domains, priority,
+    // browser_priority, browser_exceptions, or website metering.
+    assert!(plan.domains.is_empty());
+    assert!(plan.priority.is_empty());
+    assert!(plan.browser_priority.is_empty());
+    assert!(plan.browser_exceptions.is_empty());
+    assert!(plan.meter_websites.is_empty());
+    assert!(!plan.https_filter);
+    assert_eq!(
+        plan.extension_url_patterns,
+        vec![
+            r"/reddit\.com\/r\/news/".to_string(),
+            "*gambling*".to_string()
+        ]
+    );
+    assert_eq!(
+        plan.extension_url_pattern_exceptions,
+        vec![r"/reddit\.com\/r\/news\/wiki/".to_string()]
+    );
+
+    let resp = d.handle(
+        Request::ExtensionState {
+            browser: Some("chromium".into()),
+            version: Some("0.4.3".into()),
+        },
+        T + 1.0,
+    );
+    assert!(resp.ok);
+    let state: ExtensionState = serde_json::from_value(resp.data).unwrap();
+    assert!(state.active);
+    assert!(state.blocked_rules.is_empty());
+    assert_eq!(state.url_patterns, plan.extension_url_patterns);
+    assert_eq!(
+        state.url_pattern_exceptions,
+        plan.extension_url_pattern_exceptions
+    );
+    let meta = state.rule_meta.get("*gambling*").unwrap();
+    assert_eq!(meta.block_name, "PatternOnly");
+    assert_eq!(meta.message.as_deref(), Some("Pattern blocked"));
+}

@@ -16,6 +16,7 @@ use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 #[cfg(test)]
 use gtk::gio;
 
+use crate::audio::AudioController;
 use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::pages;
@@ -46,16 +47,18 @@ pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<boo
         store,
         HotkeyController::new(),
         DndController::new(),
+        AudioController::new(),
         keep_running,
     )
 }
 
-/// Build the main window wired to shared [`HotkeyController`] and [`DndController`].
+/// Build the main window wired to shared [`HotkeyController`], [`DndController`], and [`AudioController`].
 pub fn build_with_controllers(
     app: &adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
     dnd: Rc<DndController>,
+    audio: Rc<AudioController>,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
     let window = adw::ApplicationWindow::builder()
@@ -68,15 +71,15 @@ pub fn build_with_controllers(
         .build();
     crate::util::remove_window_shadow(&window);
     let toasts = adw::ToastOverlay::new();
-    let (narrow, compact) = build_breakpoints(&window);
+    let breakpoints = build_breakpoints(&window);
     let ctx = Ctx::new(
         store.clone(),
         hotkeys,
         dnd,
+        audio,
         window.clone(),
         toasts.clone(),
-        narrow,
-        compact,
+        breakpoints,
         navigation::NAV[0].name,
     );
 

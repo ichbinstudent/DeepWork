@@ -228,6 +228,126 @@ pub fn local_day_bounds_in(ts: f64, zone: &TimeZone) -> Option<(f64, f64)> {
     (end > start).then_some((start, end))
 }
 
+/// Deterministic local period bucket key for a usage quota with
+/// `period_minutes` reset interval.
+///
+/// Daily quotas (`1440` or `0`) keep the legacy `YYYY-MM-DD` key format.
+/// Sub-daily quotas (`1..1440`) use `YYYY-MM-DD:p{period}:{bucket:04}` aligned
+/// to local midnight. Multi-day quotas (`>1440`) anchor whole-day intervals
+/// to local calendar midnights (Monday-aligned for 7-day weekly quotas).
+pub fn usage_period_key(ts: f64, period_minutes: u32) -> String {
+    usage_period_key_in(ts, period_minutes, &current_zone())
+}
+
+/// [`usage_period_key`] in `zone`.
+pub fn usage_period_key_in(ts: f64, period_minutes: u32, zone: &TimeZone) -> String {
+    let period = if period_minutes == 0 {
+        1440
+    } else {
+        period_minutes
+    };
+    if period == 1440 {
+        return today_key_in(ts, zone);
+    }
+    if period < 1440 {
+        let day = today_key_in(ts, zone);
+        let bucket = if let Some((day_start, _)) = local_day_bounds_in(ts, zone) {
+            let elapsed = (ts.floor() - day_start).max(0.0);
+            let period_secs = period as f64 * 60.0;
+            (elapsed / period_secs).floor() as u32
+        } else {
+            0
+        };
+        return format!("{day}:p{period}:{bucket:04}");
+    }
+    if period.is_multiple_of(1440) {
+        let period_days = i64::from(period / 1440);
+        if let Some((start_date, _)) = multi_day_date_bounds(ts, period_days, zone) {
+            return format!("{start_date}:p{period}");
+        }
+        return format!("{}:p{period}", today_key_in(ts, zone));
+    }
+    let period_secs = period as f64 * 60.0;
+    let offset_secs = local_time_in(ts, zone).map_or(0.0, |d| d.offset().seconds() as f64);
+    let local_epoch = ts.floor() + offset_secs;
+    let bucket = (local_epoch / period_secs).floor() as i64;
+    let start_ts = bucket as f64 * period_secs - offset_secs;
+    format!("{}:p{period}:{bucket}", today_key_in(start_ts, zone))
+}
+
+/// `(start, end)` Unix timestamps of the local usage period containing `ts`
+/// in `zone`.
+pub fn usage_period_bounds(ts: f64, period_minutes: u32) -> Option<(f64, f64)> {
+    usage_period_bounds_in(ts, period_minutes, &current_zone())
+}
+
+/// [`usage_period_bounds`] in `zone`.
+pub fn usage_period_bounds_in(ts: f64, period_minutes: u32, zone: &TimeZone) -> Option<(f64, f64)> {
+    let period = if period_minutes == 0 {
+        1440
+    } else {
+        period_minutes
+    };
+    if period == 1440 {
+        return local_day_bounds_in(ts, zone);
+    }
+    if period < 1440 {
+        let (day_start, day_end) = local_day_bounds_in(ts, zone)?;
+        let period_secs = period as f64 * 60.0;
+        let elapsed = (ts.floor() - day_start).max(0.0);
+        let bucket = (elapsed / period_secs).floor();
+        let start = day_start + bucket * period_secs;
+        let end = (start + period_secs).min(day_end);
+        return (end > start).then_some((start, end));
+    }
+    if period.is_multiple_of(1440) {
+        let period_days = i64::from(period / 1440);
+        let (start_date, end_date) = multi_day_date_bounds(ts, period_days, zone)?;
+        let start = start_date
+            .to_zoned_datetime(zone.clone())
+            .ok()?
+            .start_of_day()
+            .ok()?
+            .timestamp()
+            .as_second() as f64;
+        let end = end_date
+            .to_zoned_datetime(zone.clone())
+            .ok()?
+            .start_of_day()
+            .ok()?
+            .timestamp()
+            .as_second() as f64;
+        return (end > start).then_some((start, end));
+    }
+    let d = local_time_in(ts, zone)?;
+    let period_secs = period as f64 * 60.0;
+    let offset_secs = d.offset().seconds() as f64;
+    let local_epoch = ts.floor() + offset_secs;
+    let start_local = (local_epoch / period_secs).floor() * period_secs;
+    let start = start_local - offset_secs;
+    let end = start + period_secs;
+    (end > start).then_some((start, end))
+}
+
+fn multi_day_date_bounds(
+    ts: f64,
+    period_days: i64,
+    zone: &TimeZone,
+) -> Option<(jiff::civil::Date, jiff::civil::Date)> {
+    let d = local_time_in(ts, zone)?;
+    // Anchor on Monday 1970-01-05 so 7-day periods align to local Monday 00:00.
+    let anchor = jiff::civil::date(1970, 1, 5);
+    let days_since_anchor = anchor.until(d.date()).ok()?.get_days() as i64;
+    let bucket_start_days = days_since_anchor.div_euclid(period_days) * period_days;
+    let start_date = anchor
+        .checked_add(jiff::Span::new().days(bucket_start_days))
+        .ok()?;
+    let end_date = start_date
+        .checked_add(jiff::Span::new().days(period_days))
+        .ok()?;
+    Some((start_date, end_date))
+}
+
 fn merged_unrolled_schedule(ranges: &[[u32; 2]]) -> Vec<[f64; 2]> {
     SCHEDULE_COMPILATIONS.set(SCHEDULE_COMPILATIONS.get().wrapping_add(1));
     if ranges.is_empty() {

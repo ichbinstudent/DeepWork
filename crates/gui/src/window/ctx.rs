@@ -8,6 +8,7 @@ use adw::prelude::*;
 use deepwork_core::client;
 
 use crate::announce::Announcer;
+use crate::audio::AudioController;
 use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
@@ -97,6 +98,7 @@ pub struct Ctx {
     pub store: Rc<Store>,
     pub hotkeys: Rc<HotkeyController>,
     pub dnd: Rc<DndController>,
+    pub audio: Rc<AudioController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     /// Navigation stack of the "Focus" page (the block editor is pushed here).
@@ -119,16 +121,18 @@ impl Ctx {
         store: Rc<Store>,
         hotkeys: Rc<HotkeyController>,
         dnd: Rc<DndController>,
+        audio: Rc<AudioController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
-        narrow: adw::Breakpoint,
-        compact: adw::Breakpoint,
+        breakpoints: (adw::Breakpoint, adw::Breakpoint),
         initial_page: &str,
     ) -> Rc<Self> {
+        let (narrow, compact) = breakpoints;
         let ctx = Rc::new(Self {
             store,
             hotkeys,
             dnd,
+            audio,
             window,
             toasts,
             blocks_nav: adw::NavigationView::new(),

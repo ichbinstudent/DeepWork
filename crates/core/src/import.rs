@@ -12,6 +12,8 @@ pub struct CompetitorSummary {
     pub format: CompetitorFormat,
     pub imported_domains: usize,
     pub imported_exceptions: usize,
+    pub imported_url_patterns: usize,
+    pub imported_url_pattern_exceptions: usize,
     pub imported_window_titles: usize,
     pub imported_apps: usize,
     pub imported_usage_limits: usize,
@@ -24,6 +26,8 @@ impl From<&CompetitorImport> for CompetitorSummary {
             format: import.format,
             imported_domains: import.imported_domains,
             imported_exceptions: import.imported_exceptions,
+            imported_url_patterns: import.imported_url_patterns,
+            imported_url_pattern_exceptions: import.imported_url_pattern_exceptions,
             imported_window_titles: import.imported_window_titles,
             imported_apps: import.imported_apps,
             imported_usage_limits: import.imported_usage_limits,
@@ -227,6 +231,20 @@ pub fn competitor_summary_clauses(
             summary.imported_exceptions,
             "exception",
             "exceptions",
+        ));
+    }
+    if summary.imported_url_patterns > 0 {
+        parts.push(plural_word(
+            summary.imported_url_patterns,
+            "URL pattern",
+            "URL patterns",
+        ));
+    }
+    if summary.imported_url_pattern_exceptions > 0 {
+        parts.push(plural_word(
+            summary.imported_url_pattern_exceptions,
+            "URL pattern exception",
+            "URL pattern exceptions",
         ));
     }
     if summary.imported_window_titles > 0 {

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use deepwork_core::model::{
     Block, BlockConfig, BlockRuntime, COOLDOWN_CLAIM_WINDOW, CompiledSchedule, EXIT_COOLDOWN_GRACE,
-    TimeZone, minute_of_week, minute_of_week_in, pin_zone, system_zone, today_key, today_key_in,
-    zones_differ,
+    TimeZone, current_zone, minute_of_week, minute_of_week_in, pin_zone, system_zone, today_key,
+    today_key_in, zones_differ,
 };
 
 use super::warnings::WarningKind;
@@ -247,6 +247,7 @@ impl Daemon {
         let mut carried = false;
         let old_key = today_key_in(now, old);
         let new_key = today_key(now);
+        let new_zone = current_zone();
         let old_mow = minute_of_week_in(now, old);
         let compiled_schedules = &self.compiled_schedules;
         for b in &mut self.p.blocks {
@@ -257,7 +258,15 @@ impl Daemon {
             if preserve_scheduled_window(b, old_window, now, true) {
                 kept = true;
             }
-            if carry_over_block_daily_usage(&mut b.rt, &old_key, &new_key) {
+            let old_usage_key = b.usage_period_key_in(now, old);
+            let new_usage_key = b.usage_period_key_in(now, &new_zone);
+            if carry_over_block_usage(
+                &mut b.rt,
+                &old_key,
+                &new_key,
+                &old_usage_key,
+                &new_usage_key,
+            ) {
                 carried = true;
             }
         }
@@ -320,9 +329,15 @@ pub(super) fn carry_over_daily_counter(
     }
 }
 
-fn carry_over_block_daily_usage(rt: &mut BlockRuntime, old_key: &str, new_key: &str) -> bool {
-    let allowance = carry_over_daily_counter(&mut rt.allowance_used, old_key, new_key);
-    let usage = carry_over_daily_counter(&mut rt.usage_used, old_key, new_key);
+fn carry_over_block_usage(
+    rt: &mut BlockRuntime,
+    old_day_key: &str,
+    new_day_key: &str,
+    old_usage_key: &str,
+    new_usage_key: &str,
+) -> bool {
+    let allowance = carry_over_daily_counter(&mut rt.allowance_used, old_day_key, new_day_key);
+    let usage = carry_over_daily_counter(&mut rt.usage_used, old_usage_key, new_usage_key);
     allowance || usage
 }
 
@@ -445,6 +460,15 @@ fn shift_block_for_clock_jump(
         (remaining > 0.0).then_some((jump.now - (jump.real_now - start), jump.now + remaining))
     });
     preserve_scheduled_window(b, preserved, jump.now, false);
-    carry_over_block_daily_usage(&mut b.rt, &jump.old_key, &jump.new_key);
+    let zone = current_zone();
+    let old_usage_key = b.usage_period_key_in(jump.real_now, &zone);
+    let new_usage_key = b.usage_period_key_in(jump.now, &zone);
+    carry_over_block_usage(
+        &mut b.rt,
+        &jump.old_key,
+        &jump.new_key,
+        &old_usage_key,
+        &new_usage_key,
+    );
     config_changed
 }

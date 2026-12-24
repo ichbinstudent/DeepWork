@@ -159,6 +159,13 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
         None if sites > 0 => parts.push(plural(sites, "website", "websites")),
         None => {}
     }
+    if !cfg.url_patterns.is_empty() {
+        parts.push(plural(
+            cfg.url_patterns.len(),
+            "URL pattern",
+            "URL patterns",
+        ));
+    }
     match cfg.allowed_apps() {
         Some(allowed) => parts.push(all_apps_but(allowed.len())),
         None if apps > 0 => parts.push(plural(apps, "app", "apps")),
@@ -171,8 +178,18 @@ pub fn block_summary(cfg: &BlockConfig) -> String {
         parts.push(describe_schedule(&cfg.schedule));
     }
     if cfg.usage_limit_enabled && cfg.usage_limit_minutes > 0 {
+        let period = cfg.effective_usage_limit_period_minutes();
+        let period_label = if period == deepwork_core::model::DEFAULT_USAGE_LIMIT_PERIOD_MINUTES {
+            "day".to_string()
+        } else if period == 60 {
+            "hr".to_string()
+        } else if period == 10_080 {
+            "wk".to_string()
+        } else {
+            short_duration(period as f64 * 60.0)
+        };
         parts.push(format!(
-            "{}/day limit",
+            "{}/{period_label} limit",
             short_duration(cfg.usage_limit_minutes as f64 * 60.0)
         ));
     }
@@ -302,15 +319,29 @@ pub fn usage_quota_label(b: &BlockStatus) -> Option<String> {
     if !b.config.usage_limit_enabled || b.config.usage_limit_minutes == 0 {
         return None;
     }
+    let period = b.config.effective_usage_limit_period_minutes();
+    let is_daily = period == deepwork_core::model::DEFAULT_USAGE_LIMIT_PERIOD_MINUTES;
     if b.usage_exhausted {
-        return Some("Daily limit reached".into());
+        return Some(if is_daily {
+            "Daily limit reached".into()
+        } else {
+            "Limit reached".into()
+        });
     }
     let left = if b.usage_left > 0.0 && b.usage_left < 60.0 {
         "<1m".into()
     } else {
         short_duration(b.usage_left)
     };
-    Some(format!("{left} left today"))
+    if is_daily {
+        Some(format!("{left} left today"))
+    } else if period == 60 {
+        Some(format!("{left} left this hour"))
+    } else if period == 10_080 {
+        Some(format!("{left} left this week"))
+    } else {
+        Some(format!("{left} left this period"))
+    }
 }
 
 /// Badge for a block: (text, css class).

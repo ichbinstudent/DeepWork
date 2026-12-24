@@ -4,6 +4,7 @@ use deepwork_core::protocol::Capabilities;
 
 mod apps;
 mod import;
+mod url_patterns;
 mod websites;
 mod window_titles;
 
@@ -19,6 +20,9 @@ pub(crate) use import::format_import_summary;
 use import::{
     IgnoredExceptionsReason, ImportFeedback, format_import_feedback,
     format_import_summary_with_exceptions, import_file_async,
+};
+pub(super) use url_patterns::{
+    build_url_pattern_group, commit_pending_url_pattern, commit_pending_url_pattern_exception,
 };
 pub(crate) use websites::PAGE_SIZE;
 #[cfg(test)]
