@@ -1429,7 +1429,7 @@ impl Reactor {
             }
             ConnState::Relaying { .. } => {
                 if mask & libc::EPOLLOUT as u32 != 0 {
-                    self.flush_to_client(conn_id, shared, now);
+                    self.flush_relay(conn_id, RelayDirection::ToClient, shared, now);
                 }
                 if self.conns.contains_key(&conn_id)
                     && mask
@@ -1500,7 +1500,7 @@ impl Reactor {
             }
             ConnState::Relaying { .. } => {
                 if mask & libc::EPOLLOUT as u32 != 0 {
-                    self.flush_to_upstream(conn_id, shared, now);
+                    self.flush_relay(conn_id, RelayDirection::ToUpstream, shared, now);
                 }
                 if self.conns.contains_key(&conn_id)
                     && mask
@@ -1797,7 +1797,7 @@ impl Reactor {
                 };
                 match (&conn.client).read(&mut self.scratch[..max_read]) {
                     Ok(0) => {
-                        self.on_client_eof(conn_id, shared);
+                        self.on_relay_eof(conn_id, RelayDirection::ToUpstream, shared);
                         return;
                     }
                     Ok(n) => n,
@@ -2052,7 +2052,7 @@ impl Reactor {
                 };
                 match (&*upstream).read(&mut self.scratch[..max_read]) {
                     Ok(0) => {
-                        self.on_upstream_eof(conn_id, shared);
+                        self.on_relay_eof(conn_id, RelayDirection::ToClient, shared);
                         return;
                     }
                     Ok(n) => n,
@@ -2114,7 +2114,7 @@ impl Reactor {
         }
     }
 
-    fn flush_to_upstream(&mut self, conn_id: u64, shared: &Shared, now: Instant) {
+    fn flush_relay(&mut self, conn_id: u64, dir: RelayDirection, shared: &Shared, now: Instant) {
         let should_close = {
             let Some(conn) = self.conns.get_mut(&conn_id) else {
                 return;
@@ -2127,48 +2127,6 @@ impl Reactor {
                 client_eof,
                 upstream_eof,
                 upstream_shutdown_wr,
-                last_activity,
-                last_meter,
-                ..
-            } = &mut conn.state
-            else {
-                return;
-            };
-            match to_upstream.flush(upstream, now) {
-                Ok(written) => {
-                    if written > 0 {
-                        Self::touch_activity(last_activity, last_meter, hosts, shared, now);
-                    }
-                    if *client_eof && to_upstream.is_empty() && !*upstream_shutdown_wr {
-                        let _ = upstream.shutdown(Shutdown::Write);
-                        *upstream_shutdown_wr = true;
-                    }
-                    *client_eof && *upstream_eof && to_upstream.is_empty() && to_client.is_empty()
-                }
-                Err(_) => {
-                    self.close_conn(conn_id, Some(shared), true);
-                    return;
-                }
-            }
-        };
-        if should_close {
-            self.close_conn(conn_id, Some(shared), false);
-        } else if self.update_relay_interests(conn_id).is_err() {
-            self.close_conn(conn_id, Some(shared), true);
-        }
-    }
-
-    fn flush_to_client(&mut self, conn_id: u64, shared: &Shared, now: Instant) {
-        let should_close = {
-            let Some(conn) = self.conns.get_mut(&conn_id) else {
-                return;
-            };
-            let ConnState::Relaying {
-                hosts,
-                to_upstream,
-                to_client,
-                client_eof,
-                upstream_eof,
                 client_shutdown_wr,
                 last_activity,
                 last_meter,
@@ -2177,16 +2135,32 @@ impl Reactor {
             else {
                 return;
             };
-            match to_client.flush(&conn.client, now) {
+            let (target, queue, other_empty, peer_eof, target_shutdown_wr) = match dir {
+                RelayDirection::ToUpstream => (
+                    &*upstream,
+                    to_upstream,
+                    to_client.is_empty(),
+                    *client_eof,
+                    upstream_shutdown_wr,
+                ),
+                RelayDirection::ToClient => (
+                    &conn.client,
+                    to_client,
+                    to_upstream.is_empty(),
+                    *upstream_eof,
+                    client_shutdown_wr,
+                ),
+            };
+            match queue.flush(target, now) {
                 Ok(written) => {
                     if written > 0 {
                         Self::touch_activity(last_activity, last_meter, hosts, shared, now);
                     }
-                    if *upstream_eof && to_client.is_empty() && !*client_shutdown_wr {
-                        let _ = conn.client.shutdown(Shutdown::Write);
-                        *client_shutdown_wr = true;
+                    if peer_eof && queue.is_empty() && !*target_shutdown_wr {
+                        let _ = target.shutdown(Shutdown::Write);
+                        *target_shutdown_wr = true;
                     }
-                    *client_eof && *upstream_eof && to_upstream.is_empty() && to_client.is_empty()
+                    *client_eof && *upstream_eof && queue.is_empty() && other_empty
                 }
                 Err(_) => {
                     self.close_conn(conn_id, Some(shared), true);
@@ -2201,48 +2175,20 @@ impl Reactor {
         }
     }
 
-    fn on_client_eof(&mut self, conn_id: u64, shared: &Shared) {
-        let should_close = {
-            let Some(conn) = self.conns.get_mut(&conn_id) else {
-                return;
-            };
-            let ConnState::Relaying {
-                upstream,
-                to_upstream,
-                to_client,
-                client_eof,
-                upstream_eof,
-                upstream_shutdown_wr,
-                ..
-            } = &mut conn.state
-            else {
-                return;
-            };
-            *client_eof = true;
-            if to_upstream.is_empty() && !*upstream_shutdown_wr {
-                let _ = upstream.shutdown(Shutdown::Write);
-                *upstream_shutdown_wr = true;
-            }
-            *upstream_eof && to_upstream.is_empty() && to_client.is_empty()
-        };
-        if should_close {
-            self.close_conn(conn_id, Some(shared), false);
-        } else if self.update_relay_interests(conn_id).is_err() {
-            self.close_conn(conn_id, Some(shared), true);
-        }
-    }
-
-    fn on_upstream_eof(&mut self, conn_id: u64, shared: &Shared) {
+    /// Handle EOF on the source side of `dir` (`ToUpstream` = client EOF, `ToClient` = upstream EOF).
+    fn on_relay_eof(&mut self, conn_id: u64, dir: RelayDirection, shared: &Shared) {
         let (abort, should_close) = {
             let Some(conn) = self.conns.get_mut(&conn_id) else {
                 return;
             };
             let ConnState::Relaying {
+                upstream,
                 upgrade_probe,
                 to_upstream,
                 to_client,
                 client_eof,
                 upstream_eof,
+                upstream_shutdown_wr,
                 client_shutdown_wr,
                 ..
             } = &mut conn.state
@@ -2250,18 +2196,34 @@ impl Reactor {
                 return;
             };
             // Upstream closed before answering an in-flight WebSocket upgrade.
-            if upgrade_probe.is_some() {
+            if matches!(dir, RelayDirection::ToClient) && upgrade_probe.is_some() {
                 (true, true)
             } else {
-                *upstream_eof = true;
-                if to_client.is_empty() && !*client_shutdown_wr {
-                    let _ = conn.client.shutdown(Shutdown::Write);
-                    *client_shutdown_wr = true;
+                let (target, queue, other_empty, src_eof, other_eof, target_shutdown_wr) = match dir
+                {
+                    RelayDirection::ToUpstream => (
+                        &*upstream,
+                        to_upstream,
+                        to_client.is_empty(),
+                        client_eof,
+                        *upstream_eof,
+                        upstream_shutdown_wr,
+                    ),
+                    RelayDirection::ToClient => (
+                        &conn.client,
+                        to_client,
+                        to_upstream.is_empty(),
+                        upstream_eof,
+                        *client_eof,
+                        client_shutdown_wr,
+                    ),
+                };
+                *src_eof = true;
+                if queue.is_empty() && !*target_shutdown_wr {
+                    let _ = target.shutdown(Shutdown::Write);
+                    *target_shutdown_wr = true;
                 }
-                (
-                    false,
-                    *client_eof && to_upstream.is_empty() && to_client.is_empty(),
-                )
+                (false, other_eof && queue.is_empty() && other_empty)
             }
         };
         if should_close {
@@ -2270,6 +2232,15 @@ impl Reactor {
             self.close_conn(conn_id, Some(shared), true);
         }
     }
+}
+
+/// Direction of data flow in [`ConnState::Relaying`].
+#[derive(Clone, Copy)]
+enum RelayDirection {
+    /// Client -> upstream (`to_upstream` queue, `client_eof`, `upstream_shutdown_wr`).
+    ToUpstream,
+    /// Upstream -> client (`to_client` queue, `upstream_eof`, `client_shutdown_wr`).
+    ToClient,
 }
 
 /// Start the fixed-size `epoll` reactor pool and bounded lookup worker pool
