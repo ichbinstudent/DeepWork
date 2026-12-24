@@ -1,17 +1,6 @@
 /* The block page. The service uses this file too, for its page on plain HTTP sites. */
 :root {
   color-scheme: dark;
-  --top: #4b46cc;
-  --middle: #352c9c;
-  --bottom: #171142;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --top: #37329f;
-    --middle: #1f1a63;
-    --bottom: #0b0823;
-  }
 }
 
 * {
@@ -23,24 +12,35 @@ body {
   grid-template-rows: 1fr auto;
   min-height: 100vh;
   margin: 0;
-  padding: 32px clamp(24px, 6vw, 96px);
+  padding: clamp(1rem, 4vw, 2rem) clamp(1rem, 6vw, 6rem);
   background: var(--bottom) linear-gradient(var(--top), var(--middle) 50%, var(--bottom)) fixed;
-  color: #fff;
-  font: 18px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--block-fg);
+  font: 1.125rem/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
 
 main {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: clamp(32px, 6vw, 88px);
-  padding: 24px 0;
+  gap: clamp(1.5rem, 6vw, 5.5rem);
+  padding: 1.5rem 0;
+  min-width: 0;
+}
+
+.dial-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+  flex: none;
+  max-width: 100%;
 }
 
 .dial {
   position: relative;
   flex: none;
-  width: clamp(200px, 30vw, 340px);
+  width: clamp(12.5rem, 30vw, 21.25rem);
+  max-width: 100%;
   aspect-ratio: 1;
 }
 
@@ -52,7 +52,7 @@ svg {
 
 circle {
   fill: none;
-  stroke: #fff;
+  stroke: var(--block-fg);
   stroke-width: 15;
 }
 
@@ -70,17 +70,21 @@ circle {
 }
 
 .dot {
-  fill: #fff;
+  fill: var(--block-fg);
   stroke: none;
 }
 
 /* A slow breath: four seconds in, four seconds out. */
 .halo {
-  fill: #fff;
+  fill: var(--block-fg);
   fill-opacity: 0.06;
   stroke: none;
   transform-origin: center;
   animation: breathe 8s ease-in-out infinite;
+}
+
+.dial-group.is-paused .halo {
+  animation-play-state: paused;
 }
 
 @keyframes breathe {
@@ -96,29 +100,65 @@ circle {
   flex-direction: column;
   align-items: center;
   justify-content: center;
+  padding: 14%;
   margin: 0;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .remaining {
-  font: 700 clamp(38px, 5.8vw, 66px) / 1.1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  font: 700 clamp(1.75rem, 5.8vw, 4rem) / 1.1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.03em;
 }
 
 .until {
-  color: #e4e2ff;
+  color: var(--block-muted);
+  font-size: clamp(0.875rem, 2.2vw, 1.125rem);
+}
+
+.countdown-toggle {
+  min-height: 2.75rem;
+  padding: 0.5rem 1.125rem;
+  border-radius: 999px;
+  border: 1px solid var(--block-toggle-border);
+  background: var(--block-toggle-bg);
+  color: var(--block-fg);
+  font: 600 0.875rem/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.countdown-toggle:hover {
+  background: var(--block-toggle-hover-bg);
+}
+
+.countdown-toggle[aria-pressed="true"] {
+  background: var(--block-button-bg);
+  color: var(--block-button-fg);
+  border-color: var(--block-button-bg);
+}
+
+.countdown-toggle[aria-pressed="true"]:hover {
+  background: var(--block-button-hover-bg);
+}
+
+.countdown-toggle:focus-visible {
+  outline: 3px solid var(--block-focus-ring);
+  outline-offset: 3px;
 }
 
 .text {
-  max-width: 30rem;
+  max-width: min(30rem, 100%);
   min-width: 0;
 }
 
 h1 {
   margin: 0;
-  font: 700 clamp(34px, 4.6vw, 58px) / 1.08 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  font: 700 clamp(1.75rem, 4.6vw, 3.625rem) / 1.08 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   letter-spacing: -0.03em;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   text-wrap: balance;
 }
 
@@ -126,45 +166,49 @@ h1 {
 .host {
   display: inline-block;
   max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .quote {
-  margin: 18px 0 0;
-  color: #e4e2ff;
-  font-size: 20px;
+  margin: 1.125rem 0 0;
+  color: var(--block-muted);
+  font-size: 1.25rem;
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
 
 .hint {
-  margin: 18px 0 0;
-  color: #e4e2ff;
-  font-size: 16px;
+  margin: 1.125rem 0 0;
+  color: var(--block-muted);
+  font-size: 1rem;
+  overflow-wrap: anywhere;
 }
 
 .button {
   display: inline-block;
-  margin-top: 26px;
-  padding: 10px 24px;
+  margin-top: 1.625rem;
+  padding: 0.625rem 1.5rem;
   border-radius: 999px;
-  background: #fff;
-  color: #352c9c;
+  background: var(--block-button-bg);
+  color: var(--block-button-fg);
   font-weight: 600;
   text-decoration: none;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .button:hover {
-  background: #e4e2ff;
+  background: var(--block-button-hover-bg);
 }
 
 .button:focus-visible {
-  outline: 3px solid #fff;
+  outline: 3px solid var(--block-focus-ring);
   outline-offset: 3px;
 }
 
 footer {
-  color: #c3bfff;
-  font-size: 15px;
+  color: var(--block-footer);
+  font-size: 0.9375rem;
   text-align: center;
   overflow-wrap: anywhere;
 }
@@ -173,7 +217,7 @@ footer {
   display: none !important;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 45rem) {
   main {
     flex-direction: column;
     text-align: center;
