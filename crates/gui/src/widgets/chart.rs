@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
+use gtk::{cairo, gdk};
 
 use crate::a11y;
 use crate::theme::{
@@ -34,12 +35,17 @@ pub struct Bar {
 }
 
 #[derive(Clone)]
-pub struct BarChart {
-    pub area: gtk::DrawingArea,
+struct ChartState {
     data: Rc<RefCell<Vec<Bar>>>,
     hovered: Rc<Cell<Option<usize>>>,
     callout: Rc<RefCell<CalloutState<usize>>>,
     metrics: Rc<Cell<ChartMetrics>>,
+}
+
+#[derive(Clone)]
+pub struct BarChart {
+    pub area: gtk::DrawingArea,
+    state: ChartState,
 }
 
 /// Build a concise screen-reader summary of the chart's bars, including total
@@ -204,26 +210,43 @@ impl BarLayout {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn hit_test_bar(
-    left: f64,
-    top: f64,
-    bottom: f64,
-    width: f64,
-    height: f64,
-    bar_count: usize,
-    x: f64,
-    y: f64,
-) -> Option<usize> {
-    if height <= top + bottom {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlotBounds {
+    pub left: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl PlotBounds {
+    pub(crate) fn plot_width(self) -> f64 {
+        self.width - self.left
+    }
+
+    pub(crate) fn plot_bottom(self) -> f64 {
+        self.height - self.bottom
+    }
+
+    pub(crate) fn plot_height(self) -> f64 {
+        (self.height - self.bottom - self.top).max(1.0)
+    }
+}
+
+pub(crate) fn hit_test_bar(bounds: PlotBounds, bar_count: usize, x: f64, y: f64) -> Option<usize> {
+    if !bounds.height.is_finite()
+        || !bounds.top.is_finite()
+        || !bounds.bottom.is_finite()
+        || bounds.height <= bounds.top + bounds.bottom
+    {
         return None;
     }
-    let layout = BarLayout::compute(width - left, bar_count)?;
-    let plot_bottom = height - bottom;
-    if x < left || x > width || y < top || y > plot_bottom {
+    let layout = BarLayout::compute(bounds.plot_width(), bar_count)?;
+    let plot_bottom = bounds.plot_bottom();
+    if x < bounds.left || x > bounds.width || y < bounds.top || y > plot_bottom {
         return None;
     }
-    let idx = ((x - left) / layout.slot).floor() as isize;
+    let idx = ((x - bounds.left) / layout.slot).floor() as isize;
     if idx < 0 {
         None
     } else {
@@ -293,6 +316,272 @@ impl ChartMetrics {
             content_height,
         }
     }
+
+    fn bounds(self, width: f64, height: f64) -> PlotBounds {
+        PlotBounds {
+            left: self.left,
+            top: self.top,
+            bottom: self.bottom,
+            width,
+            height,
+        }
+    }
+}
+
+struct DrawCtx<'a> {
+    area: &'a gtk::DrawingArea,
+    cr: &'a cairo::Context,
+    fg: &'a gdk::RGBA,
+    bounds: PlotBounds,
+}
+
+fn draw_chart(
+    area: &gtk::DrawingArea,
+    cr: &cairo::Context,
+    width: f64,
+    height: f64,
+    state: &ChartState,
+) {
+    let fg = area.color();
+    let bars = state.data.borrow();
+    if bars.is_empty() {
+        state.callout.borrow_mut().clear_visible();
+        draw_focus_ring(area, cr, &fg, width, height);
+        return;
+    }
+
+    let m = ChartMetrics::measure(area, &bars);
+    state.metrics.set(m);
+    let bounds = m.bounds(width, height);
+    let scale = YAxisScale::from_peak_hours(peak_hours(&bars));
+    let ctx = DrawCtx {
+        area,
+        cr,
+        fg: &fg,
+        bounds,
+    };
+
+    draw_grid_and_y_axis(&ctx, scale, m.y_label_h);
+
+    let Some(layout) = BarLayout::compute(bounds.plot_width(), bars.len()) else {
+        state.callout.borrow_mut().clear_visible();
+        draw_focus_ring(area, cr, &fg, width, height);
+        return;
+    };
+
+    let hovered_idx = state.hovered.get().filter(|&idx| idx < bars.len());
+    if let Some(hi) = hovered_idx {
+        draw_hovered_column(&ctx, layout, hi);
+    }
+
+    let hovered_trigger = draw_bars_and_x_labels(
+        &ctx,
+        &bars,
+        layout,
+        scale.max_hours(),
+        m.max_x_w,
+        hovered_idx,
+    );
+
+    draw_hover_callout(&ctx, &bars, hovered_idx, hovered_trigger, &state.callout);
+    draw_focus_ring(area, cr, &fg, width, height);
+}
+
+fn draw_grid_and_y_axis(ctx: &DrawCtx<'_>, scale: YAxisScale, y_label_h: f64) {
+    let b = ctx.bounds;
+    let plot_h = b.plot_height();
+    for i in 0..=4 {
+        let y = b.top + plot_h - plot_h * i as f64 / 4.0;
+        if i == 0 {
+            set_source_alpha(ctx.cr, ctx.fg, BASELINE_ALPHA);
+            ctx.cr.set_dash(&[], 0.0);
+            ctx.cr.set_line_width(1.5);
+        } else {
+            set_source_alpha(ctx.cr, ctx.fg, GRIDLINE_ALPHA);
+            ctx.cr.set_dash(&[3.0, 4.0], 0.0);
+            ctx.cr.set_line_width(1.0);
+        }
+        ctx.cr.move_to(b.left, y.round() + 0.5);
+        ctx.cr.line_to(b.width, y.round() + 0.5);
+        let _ = ctx.cr.stroke();
+        ctx.cr.set_dash(&[], 0.0);
+        set_source_alpha(ctx.cr, ctx.fg, CAIRO_LABEL_ALPHA);
+        let label = scale.format_tick(i);
+        text(
+            ctx.area,
+            ctx.cr,
+            &label,
+            b.left - 8.0,
+            y - y_label_h / 2.0,
+            1.0,
+            LABEL_SCALE,
+            false,
+        );
+    }
+}
+
+fn draw_hovered_column(ctx: &DrawCtx<'_>, layout: BarLayout, hovered_idx: usize) {
+    let b = ctx.bounds;
+    let col_w = (layout.slot - 2.0).max(1.0).min(b.plot_width());
+    let col_x = (b.left + layout.slot * hovered_idx as f64 + 1.0)
+        .clamp(b.left, (b.width - col_w).max(b.left));
+    set_source_alpha(ctx.cr, ctx.fg, 0.08);
+    rounded_rect(
+        ctx.cr,
+        col_x,
+        b.top,
+        col_w,
+        b.plot_height(),
+        6.0_f64.min(col_w / 2.0),
+    );
+    let _ = ctx.cr.fill();
+}
+
+fn draw_bars_and_x_labels(
+    ctx: &DrawCtx<'_>,
+    bars: &[Bar],
+    layout: BarLayout,
+    max_hours: f64,
+    max_x_w: f64,
+    hovered_idx: Option<usize>,
+) -> Option<(f64, CalloutRect)> {
+    let b = ctx.bounds;
+    let plot_h = b.plot_height();
+    let acc = accent();
+    let step = ((max_x_w + 4.0) / layout.slot).ceil().max(1.0) as usize;
+    let last_idx = bars.len() - 1;
+    let mut hovered_trigger: Option<(f64, CalloutRect)> = None;
+
+    for (i, bar) in bars.iter().enumerate() {
+        let x = layout.bar_x(b.left, b.width, i);
+        let bh = (bar.value / max_hours * plot_h).max(if bar.value > 0.0 { 3.0 } else { 0.0 });
+        let is_hovered = hovered_idx == Some(i);
+        if is_hovered {
+            let bar_top_y = b.top + plot_h - bh;
+            hovered_trigger = Some((
+                x + layout.bar_w / 2.0,
+                CalloutRect::new(x, bar_top_y, layout.bar_w, bh.max(1.0)),
+            ));
+        }
+        if bh > 0.0 {
+            let y = b.top + plot_h - bh;
+            let radius = 6.0_f64.min(layout.bar_w / 2.0);
+            set_source_opaque(ctx.cr, &acc);
+            rounded_rect(ctx.cr, x, y, layout.bar_w, bh, radius);
+            let _ = ctx.cr.fill();
+            if (bar.highlight || is_hovered) && layout.bar_w > 2.0 && bh > 2.0 {
+                set_source_alpha(ctx.cr, ctx.fg, BAR_HIGHLIGHT_BORDER_ALPHA);
+                ctx.cr.set_line_width(2.0);
+                rounded_rect(
+                    ctx.cr,
+                    x + 1.0,
+                    y + 1.0,
+                    layout.bar_w - 2.0,
+                    bh - 2.0,
+                    (radius - 1.0).max(0.0),
+                );
+                let _ = ctx.cr.stroke();
+            }
+        }
+        if (last_idx - i).is_multiple_of(step) {
+            let emphasized = bar.highlight || is_hovered;
+            set_source_alpha(
+                ctx.cr,
+                ctx.fg,
+                if emphasized {
+                    CAIRO_LABEL_HIGHLIGHT_ALPHA
+                } else {
+                    CAIRO_LABEL_ALPHA
+                },
+            );
+            let (lw, _) = measure_text(ctx.area, &bar.label, LABEL_SCALE, emphasized);
+            let cx = (x + layout.bar_w / 2.0)
+                .min(b.width - lw / 2.0)
+                .max(b.left + lw / 2.0);
+            text(
+                ctx.area,
+                ctx.cr,
+                &bar.label,
+                cx,
+                b.top + plot_h + 6.0,
+                0.5,
+                LABEL_SCALE,
+                emphasized,
+            );
+        }
+    }
+
+    hovered_trigger
+}
+
+fn draw_hover_callout(
+    ctx: &DrawCtx<'_>,
+    bars: &[Bar],
+    hovered_idx: Option<usize>,
+    hovered_trigger: Option<(f64, CalloutRect)>,
+    callout: &RefCell<CalloutState<usize>>,
+) {
+    let b = ctx.bounds;
+    if let (Some(hi), Some((anchor_x, trigger))) = (hovered_idx, hovered_trigger)
+        && callout.borrow().should_show(hi)
+    {
+        let callout_text = format_bar_callout(&bars[hi]);
+        let (tw, th) = measure_text(ctx.area, &callout_text, CALLOUT_SCALE, true);
+        let box_w = tw + 2.0 * CALLOUT_PAD_X;
+        let box_h = th + 2.0 * CALLOUT_PAD_Y;
+        let preferred_y = trigger.y - box_h - 6.0;
+        let fallback_y = b.top + 4.0;
+        let (cx, cy) = clamp_callout_rect(
+            anchor_x,
+            preferred_y,
+            fallback_y,
+            box_w,
+            box_h,
+            b.left,
+            (b.width - 2.0).max(b.left),
+            2.0,
+            (b.top + b.plot_height() - 2.0).max(2.0),
+        );
+        callout
+            .borrow_mut()
+            .set_visible(hi, CalloutRect::new(cx, cy, box_w, box_h), trigger);
+        draw_callout(
+            ctx.area,
+            ctx.cr,
+            ctx.fg,
+            &callout_text,
+            cx,
+            cy,
+            box_w,
+            box_h,
+            CALLOUT_PAD_X,
+            CALLOUT_PAD_Y,
+            CALLOUT_SCALE,
+        );
+    } else {
+        callout.borrow_mut().clear_visible();
+    }
+}
+
+fn draw_focus_ring(
+    area: &gtk::DrawingArea,
+    cr: &cairo::Context,
+    fg: &gdk::RGBA,
+    width: f64,
+    height: f64,
+) {
+    if area.has_visible_focus() && width > FOCUS_RING_WIDTH && height > FOCUS_RING_WIDTH {
+        let inset = FOCUS_RING_WIDTH / 2.0;
+        a11y::draw_focus_rect(
+            cr,
+            fg,
+            inset,
+            inset,
+            width - FOCUS_RING_WIDTH,
+            height - FOCUS_RING_WIDTH,
+            8.0,
+        );
+    }
 }
 
 impl BarChart {
@@ -302,206 +591,21 @@ impl BarChart {
         area.set_hexpand(true);
         connect_theme_redraw(&area);
         a11y::set_description(&area, &summarize_bars(&[]));
-        let data: Rc<RefCell<Vec<Bar>>> = Rc::default();
-        let hovered: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
-        let callout: Rc<RefCell<CalloutState<usize>>> = Rc::default();
-        let metrics: Rc<Cell<ChartMetrics>> = Rc::new(Cell::new(ChartMetrics::default()));
+        let state = ChartState {
+            data: Rc::default(),
+            hovered: Rc::new(Cell::new(None)),
+            callout: Rc::default(),
+            metrics: Rc::new(Cell::new(ChartMetrics::default())),
+        };
         {
-            let d = data.clone();
-            let hov = hovered.clone();
-            let call = callout.clone();
-            let met = metrics.clone();
+            let draw_state = state.clone();
             area.set_draw_func(move |area, cr, w, h| {
-                let fg = area.color();
-                let (w, h) = (w as f64, h as f64);
-                let bars = d.borrow();
-                if !bars.is_empty() {
-                    let acc = accent();
-                    let m = ChartMetrics::measure(area, &bars);
-                    met.set(m);
-                    let (left, bottom, top) = (m.left, m.bottom, m.top);
-                    let plot_h = (h - bottom - top).max(1.0);
-                    let scale = YAxisScale::from_peak_hours(peak_hours(&bars));
-                    let max = scale.max_hours();
-
-                    // grid lines + y labels
-                    for i in 0..=4 {
-                        let y = top + plot_h - plot_h * i as f64 / 4.0;
-                        if i == 0 {
-                            set_source_alpha(cr, &fg, BASELINE_ALPHA);
-                            cr.set_dash(&[], 0.0);
-                            cr.set_line_width(1.5);
-                        } else {
-                            set_source_alpha(cr, &fg, GRIDLINE_ALPHA);
-                            cr.set_dash(&[3.0, 4.0], 0.0);
-                            cr.set_line_width(1.0);
-                        }
-                        cr.move_to(left, y.round() + 0.5);
-                        cr.line_to(w, y.round() + 0.5);
-                        let _ = cr.stroke();
-                        cr.set_dash(&[], 0.0);
-                        set_source_alpha(cr, &fg, CAIRO_LABEL_ALPHA);
-                        let label = scale.format_tick(i);
-                        text(
-                            area,
-                            cr,
-                            &label,
-                            left - 8.0,
-                            y - m.y_label_h / 2.0,
-                            1.0,
-                            LABEL_SCALE,
-                            false,
-                        );
-                    }
-
-                    let Some(layout) = BarLayout::compute(w - left, bars.len()) else {
-                        call.borrow_mut().clear_visible();
-                        return;
-                    };
-                    let slot = layout.slot;
-                    let bar_w = layout.bar_w;
-                    let step = ((m.max_x_w + 4.0) / slot).ceil().max(1.0) as usize;
-                    let last_idx = bars.len() - 1;
-                    let hovered_idx = hov.get().filter(|&idx| idx < bars.len());
-
-                    // Subtle column highlight behind the hovered bar so even 0m days give clear feedback.
-                    if let Some(hi) = hovered_idx {
-                        let col_w = (slot - 2.0).max(1.0).min(w - left);
-                        let col_x =
-                            (left + slot * hi as f64 + 1.0).clamp(left, (w - col_w).max(left));
-                        set_source_alpha(cr, &fg, 0.08);
-                        rounded_rect(cr, col_x, top, col_w, plot_h, 6.0_f64.min(col_w / 2.0));
-                        let _ = cr.fill();
-                    }
-
-                    let mut hovered_trigger: Option<(f64, CalloutRect)> = None;
-                    for (i, b) in bars.iter().enumerate() {
-                        let x = layout.bar_x(left, w, i);
-                        let bh =
-                            (b.value / max * plot_h).max(if b.value > 0.0 { 3.0 } else { 0.0 });
-                        let is_hovered = hovered_idx == Some(i);
-                        if is_hovered {
-                            let bar_top_y = top + plot_h - bh;
-                            hovered_trigger = Some((
-                                x + bar_w / 2.0,
-                                CalloutRect::new(x, bar_top_y, bar_w, bh.max(1.0)),
-                            ));
-                        }
-                        if bh > 0.0 {
-                            let y = top + plot_h - bh;
-                            let radius = 6.0_f64.min(bar_w / 2.0);
-                            set_source_opaque(cr, &acc);
-                            rounded_rect(cr, x, y, bar_w, bh, radius);
-                            let _ = cr.fill();
-                            if (b.highlight || is_hovered) && bar_w > 2.0 && bh > 2.0 {
-                                set_source_alpha(cr, &fg, BAR_HIGHLIGHT_BORDER_ALPHA);
-                                cr.set_line_width(2.0);
-                                rounded_rect(
-                                    cr,
-                                    x + 1.0,
-                                    y + 1.0,
-                                    bar_w - 2.0,
-                                    bh - 2.0,
-                                    (radius - 1.0).max(0.0),
-                                );
-                                let _ = cr.stroke();
-                            }
-                        }
-                        if (last_idx - i).is_multiple_of(step) {
-                            let emphasized = b.highlight || is_hovered;
-                            set_source_alpha(
-                                cr,
-                                &fg,
-                                if emphasized {
-                                    CAIRO_LABEL_HIGHLIGHT_ALPHA
-                                } else {
-                                    CAIRO_LABEL_ALPHA
-                                },
-                            );
-                            let (lw, _) = measure_text(area, &b.label, LABEL_SCALE, emphasized);
-                            let cx = (x + bar_w / 2.0).min(w - lw / 2.0).max(left + lw / 2.0);
-                            text(
-                                area,
-                                cr,
-                                &b.label,
-                                cx,
-                                top + plot_h + 6.0,
-                                0.5,
-                                LABEL_SCALE,
-                                emphasized,
-                            );
-                        }
-                    }
-
-                    // Draw hovered bar callout clamped inside the widget bounds.
-                    if let (Some(hi), Some((anchor_x, trigger))) = (hovered_idx, hovered_trigger)
-                        && call.borrow().should_show(hi)
-                    {
-                        let callout_text = format_bar_callout(&bars[hi]);
-                        let (tw, th) = measure_text(area, &callout_text, CALLOUT_SCALE, true);
-                        let box_w = tw + 2.0 * CALLOUT_PAD_X;
-                        let box_h = th + 2.0 * CALLOUT_PAD_Y;
-                        let preferred_y = trigger.y - box_h - 6.0;
-                        let fallback_y = top + 4.0;
-                        let (cx, cy) = clamp_callout_rect(
-                            anchor_x,
-                            preferred_y,
-                            fallback_y,
-                            box_w,
-                            box_h,
-                            left,
-                            (w - 2.0).max(left),
-                            2.0,
-                            (top + plot_h - 2.0).max(2.0),
-                        );
-                        call.borrow_mut().set_visible(
-                            hi,
-                            CalloutRect::new(cx, cy, box_w, box_h),
-                            trigger,
-                        );
-                        draw_callout(
-                            area,
-                            cr,
-                            &fg,
-                            &callout_text,
-                            cx,
-                            cy,
-                            box_w,
-                            box_h,
-                            CALLOUT_PAD_X,
-                            CALLOUT_PAD_Y,
-                            CALLOUT_SCALE,
-                        );
-                    } else {
-                        call.borrow_mut().clear_visible();
-                    }
-                } else {
-                    call.borrow_mut().clear_visible();
-                }
-
-                if area.has_visible_focus() && w > FOCUS_RING_WIDTH && h > FOCUS_RING_WIDTH {
-                    let inset = FOCUS_RING_WIDTH / 2.0;
-                    a11y::draw_focus_rect(
-                        cr,
-                        &fg,
-                        inset,
-                        inset,
-                        w - FOCUS_RING_WIDTH,
-                        h - FOCUS_RING_WIDTH,
-                        8.0,
-                    );
-                }
+                draw_chart(area, cr, w as f64, h as f64, &draw_state);
             });
         }
-        let chart = Self {
-            area,
-            data,
-            hovered,
-            callout,
-            metrics,
-        };
+        let chart = Self { area, state };
         chart.setup_motion();
-        connect_escape_dismiss(&chart.area, chart.callout.clone());
+        connect_escape_dismiss(&chart.area, chart.state.callout.clone());
         {
             let c = chart.clone();
             on_font_change(&chart.area, move || c.update_height());
@@ -512,43 +616,34 @@ impl BarChart {
     fn setup_motion(&self) {
         let motion = gtk::EventControllerMotion::new();
         {
-            let data = self.data.clone();
-            let hovered = self.hovered.clone();
-            let callout = self.callout.clone();
-            let metrics = self.metrics.clone();
+            let state = self.state.clone();
             let area = self.area.clone();
             motion.connect_motion(move |_, x, y| {
-                let current = hovered.get();
+                let current = state.hovered.get();
                 let next = {
-                    let callout_state = callout.borrow();
+                    let callout_state = state.callout.borrow();
                     if current.is_some() && callout_state.contains_pointer(x, y) {
                         current
                     } else {
-                        let count = data.borrow().len();
-                        let m = metrics.get();
-                        let hit = hit_test_bar(
-                            m.left,
-                            m.top,
-                            m.bottom,
-                            area.width() as f64,
-                            area.height() as f64,
-                            count,
-                            x,
-                            y,
-                        );
+                        let count = state.data.borrow().len();
+                        let bounds = state
+                            .metrics
+                            .get()
+                            .bounds(area.width() as f64, area.height() as f64);
+                        let hit = hit_test_bar(bounds, count, x, y);
                         resolve_bar_hover(current, &callout_state, hit, x, y)
                     }
                 };
                 if current != next {
-                    hovered.set(next);
-                    callout.borrow_mut().on_target_changed(next);
+                    state.hovered.set(next);
+                    state.callout.borrow_mut().on_target_changed(next);
                     area.queue_draw();
                 }
             });
         }
         {
-            let hovered = self.hovered.clone();
-            let callout = self.callout.clone();
+            let hovered = self.state.hovered.clone();
+            let callout = self.state.callout.clone();
             let area = self.area.clone();
             motion.connect_leave(move |_| {
                 let had_hover = hovered.take().is_some();
@@ -563,9 +658,9 @@ impl BarChart {
     }
 
     fn update_height(&self) {
-        let bars = self.data.borrow();
+        let bars = self.state.data.borrow();
         let m = ChartMetrics::measure(&self.area, &bars);
-        self.metrics.set(m);
+        self.state.metrics.set(m);
         if self.area.content_height() != m.content_height {
             self.area.set_content_height(m.content_height);
         }
@@ -575,13 +670,13 @@ impl BarChart {
     pub fn set(&self, bars: Vec<Bar>) {
         let summary = summarize_bars(&bars);
         a11y::set_description(&self.area, &summary);
-        if let Some(i) = self.hovered.get()
+        if let Some(i) = self.state.hovered.get()
             && i >= bars.len()
         {
-            self.hovered.set(None);
+            self.state.hovered.set(None);
         }
-        self.callout.borrow_mut().clear();
-        *self.data.borrow_mut() = bars;
+        self.state.callout.borrow_mut().clear();
+        *self.state.data.borrow_mut() = bars;
         self.update_height();
     }
 }
@@ -678,22 +773,17 @@ mod tests {
 
     #[test]
     fn hit_test_and_callout_formatting() {
-        assert_eq!(
-            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 20.0, 100.0),
-            None
-        );
-        assert_eq!(
-            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 45.0, 100.0),
-            Some(0)
-        );
-        assert_eq!(
-            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 319.0, 100.0),
-            Some(13)
-        );
-        assert_eq!(
-            hit_test_bar(40.0, 10.0, 24.0, 320.0, 220.0, 14, 100.0, 210.0),
-            None
-        );
+        let bounds = PlotBounds {
+            left: 40.0,
+            top: 10.0,
+            bottom: 24.0,
+            width: 320.0,
+            height: 220.0,
+        };
+        assert_eq!(hit_test_bar(bounds, 14, 20.0, 100.0), None);
+        assert_eq!(hit_test_bar(bounds, 14, 45.0, 100.0), Some(0));
+        assert_eq!(hit_test_bar(bounds, 14, 319.0, 100.0), Some(13));
+        assert_eq!(hit_test_bar(bounds, 14, 100.0, 210.0), None);
 
         let b = Bar {
             label: "Dec 16".into(),
@@ -702,6 +792,43 @@ mod tests {
             highlight: false,
         };
         assert_eq!(format_bar_callout(&b), "Wed, Dec 16 · 1h 30m");
+    }
+
+    #[test]
+    fn hit_test_rejects_degenerate_plot_bounds() {
+        // Zero and negative plot heights (height <= top + bottom).
+        for height in [34.0, 20.0, 0.0, f64::NAN, f64::INFINITY] {
+            let bounds = PlotBounds {
+                left: 40.0,
+                top: 10.0,
+                bottom: 24.0,
+                width: 320.0,
+                height,
+            };
+            assert_eq!(hit_test_bar(bounds, 14, 100.0, 10.0), None);
+        }
+
+        // Zero and negative plot widths (width <= left).
+        for width in [40.0, 20.0, 0.0, f64::NAN, f64::INFINITY] {
+            let bounds = PlotBounds {
+                left: 40.0,
+                top: 10.0,
+                bottom: 24.0,
+                width,
+                height: 220.0,
+            };
+            assert_eq!(hit_test_bar(bounds, 14, 40.0, 100.0), None);
+        }
+
+        // Empty bar slice.
+        let valid = PlotBounds {
+            left: 40.0,
+            top: 10.0,
+            bottom: 24.0,
+            width: 320.0,
+            height: 220.0,
+        };
+        assert_eq!(hit_test_bar(valid, 0, 100.0, 100.0), None);
     }
 
     #[test]
@@ -771,25 +898,20 @@ mod tests {
                     x + layout.bar_w
                 );
             }
+            let bounds = PlotBounds {
+                left,
+                top: 10.0,
+                bottom: 24.0,
+                width,
+                height: 220.0,
+            };
+            assert_eq!(hit_test_bar(bounds, bar_count, left, 100.0), Some(0));
             assert_eq!(
-                hit_test_bar(left, 10.0, 24.0, width, 220.0, bar_count, left, 100.0),
-                Some(0)
-            );
-            assert_eq!(
-                hit_test_bar(
-                    left,
-                    10.0,
-                    24.0,
-                    width,
-                    220.0,
-                    bar_count,
-                    width - 0.5,
-                    100.0
-                ),
+                hit_test_bar(bounds, bar_count, width - 0.5, 100.0),
                 Some(bar_count - 1)
             );
             assert_eq!(
-                hit_test_bar(left, 10.0, 24.0, width, 220.0, bar_count, width, 100.0),
+                hit_test_bar(bounds, bar_count, width, 100.0),
                 Some(bar_count - 1)
             );
         }
