@@ -51,7 +51,7 @@ $SUDO rm -f "$BINDIR/deepwork" "$BINDIR/deepwork-daemon" "$BINDIR/deepworkctl" \
     "$DATADIR/icons/hicolor/scalable/apps/io.github.ichbinstudent.DeepWork.svg" \
     /etc/xdg/autostart/io.github.ichbinstudent.DeepWork-autostart.desktop \
     /etc/systemd/system/deepwork.service
-$SUDO rm -rf "$PREFIX/lib/deepwork" "$DATADIR/doc/deepwork"
+$SUDO rm -rf "$PREFIX/lib/deepwork" "$DATADIR/deepwork" "$DATADIR/doc/deepwork"
 $SUDO systemctl daemon-reload
 
 if [[ $PURGE -eq 1 ]]; then

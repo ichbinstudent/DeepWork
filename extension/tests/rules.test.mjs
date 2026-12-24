@@ -16,6 +16,7 @@ import {
   resolveSafeRedirect,
   sanitizeHostDisplay,
 } from "../src/rules.js";
+import { describeConnectionError, sanitizeErrorMessage } from "../src/popup_helpers.js";
 
 const BLOCK_PAGE_BASE = "chrome-extension://abcdefghijklmnop/block.html";
 
@@ -336,4 +337,75 @@ test("the Chromium extension asks for no access to websites", () => {
   assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
+});
+
+test("popup helpers sanitize errors and format plain-language disconnected guidance", () => {
+  assert.equal(sanitizeErrorMessage(null), "");
+  assert.equal(sanitizeErrorMessage("  line1\n\tline2\x07  "), "line1 line2");
+  const long = "x".repeat(220);
+  const capped = sanitizeErrorMessage(long);
+  assert.ok(capped.endsWith("…"));
+  assert.ok(capped.length <= 161);
+
+  const missingHost = describeConnectionError("Specified native messaging host not found.");
+  assert.match(missingHost.summary, /not paired|isn't paired/i);
+  assert.ok(!missingHost.summary.includes("deepwork-daemon"));
+  assert.equal(missingHost.detail, "Specified native messaging host not found.");
+
+  const forbidden = describeConnectionError("Access to the specified native messaging host is forbidden.");
+  assert.match(forbidden.summary, /re-pair/i);
+  assert.equal(forbidden.detail, "Access to the specified native messaging host is forbidden.");
+
+  const exited = describeConnectionError("Native host has exited.");
+  assert.match(exited.summary, /Retry connection/i);
+});
+
+test("background get_status exposes extensionId and retry_connection triggers immediate reconnect", async () => {
+  const listeners = {};
+  const event = (name) => ({ addListener: (f) => (listeners[name] = f) });
+  let connectCount = 0;
+  let disconnectCount = 0;
+  globalThis.chrome = {
+    runtime: {
+      id: "affbhkbblidmmbokjacjjbeglikdnmmf",
+      getURL: (path) => `chrome-extension://affbhkbblidmmbokjacjjbeglikdnmmf/${path}`,
+      getManifest: () => ({ version: "0.2.2" }),
+      connectNative: () => {
+        connectCount += 1;
+        return {
+          onMessage: event("native"),
+          onDisconnect: event("disconnect"),
+          postMessage: () => {},
+          disconnect: () => {
+            disconnectCount += 1;
+          },
+        };
+      },
+      onMessage: event("message"),
+    },
+    webNavigation: { onBeforeNavigate: event("navigate") },
+    tabs: { update: async () => {} },
+  };
+  const { setInterval } = globalThis;
+  globalThis.setInterval = () => 0;
+  try {
+    await import("../src/background.js?retry-test=1");
+  } finally {
+    globalThis.setInterval = setInterval;
+  }
+
+  let statusReply = null;
+  listeners.message({ type: "get_status" }, {}, (r) => {
+    statusReply = r;
+  });
+  assert.equal(statusReply.extensionId, "affbhkbblidmmbokjacjjbeglikdnmmf");
+
+  const beforeConnects = connectCount;
+  let retryReply = null;
+  listeners.message({ type: "retry_connection" }, {}, (r) => {
+    retryReply = r;
+  });
+  assert.equal(retryReply.ok, true);
+  assert.equal(disconnectCount, 1);
+  assert.equal(connectCount, beforeConnects + 1);
 });

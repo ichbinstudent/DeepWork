@@ -82,7 +82,7 @@ Copy-Item "$Bin/deepwork-daemon.exe", "$Bin/deepworkctl.exe", README.md, LICENSE
 # the service (registered in windows\deepwork.iss).
 $extension = Join-Path $stage 'browser-extension'
 New-Item -ItemType Directory $extension | Out-Null
-Copy-Item extension/manifest.json, extension/block.*, extension/popup.*, extension/icons, extension/src $extension -Recurse
+Copy-Item extension/manifest.json, extension/manifest.firefox.json, extension/block.*, extension/popup.*, extension/icons, extension/src $extension -Recurse
 Copy-Item extension/native-messaging/deepwork-native-host.cmd $stage
 foreach ($family in 'chromium', 'firefox') {
     $hostManifest = Get-Content "extension/native-messaging/io.github.ichbinstudent.deepwork.$family.json" -Raw | ConvertFrom-Json

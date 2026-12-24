@@ -52,6 +52,39 @@ contents:
   - src: ${STAGE}/bin/deepworkctl
     dst: /usr/bin/deepworkctl
     file_info: { mode: 0755 }
+  - src: extension/native-messaging/deepwork-native-host.sh
+    dst: /usr/lib/deepwork/deepwork-native-host.sh
+    file_info: { mode: 0755 }
+  - src: extension/manifest.json
+    dst: /usr/share/deepwork/extension/manifest.json
+    file_info: { mode: 0644 }
+  - src: extension/manifest.firefox.json
+    dst: /usr/share/deepwork/extension/manifest.firefox.json
+    file_info: { mode: 0644 }
+  - src: extension/block.html
+    dst: /usr/share/deepwork/extension/block.html
+    file_info: { mode: 0644 }
+  - src: extension/block.css
+    dst: /usr/share/deepwork/extension/block.css
+    file_info: { mode: 0644 }
+  - src: extension/block.js
+    dst: /usr/share/deepwork/extension/block.js
+    file_info: { mode: 0644 }
+  - src: extension/popup.html
+    dst: /usr/share/deepwork/extension/popup.html
+    file_info: { mode: 0644 }
+  - src: extension/popup.css
+    dst: /usr/share/deepwork/extension/popup.css
+    file_info: { mode: 0644 }
+  - src: extension/popup.js
+    dst: /usr/share/deepwork/extension/popup.js
+    file_info: { mode: 0644 }
+  - src: extension/icons/*
+    dst: /usr/share/deepwork/extension/icons/
+    file_info: { mode: 0644 }
+  - src: extension/src/*
+    dst: /usr/share/deepwork/extension/src/
+    file_info: { mode: 0644 }
   - src: ${STAGE}/deepwork.service
     dst: /usr/lib/systemd/system/deepwork.service
   - src: data/io.github.ichbinstudent.DeepWork.desktop

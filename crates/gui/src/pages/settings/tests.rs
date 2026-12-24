@@ -434,6 +434,9 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert!(disconnected.subtitle.contains("Not connected"));
     assert!(disconnected.subtitle.contains("extension"));
     assert!(disconnected.subtitle.contains("HTTPS"));
+    assert_eq!(disconnected.action_label, "Set up");
+    assert!(disconnected.action_suggested);
+    assert_eq!(disconnected.action_a11y, "Set up browser extension");
 
     let connected = extension_status_display(&ExtensionStatus {
         connected: true,
@@ -445,6 +448,9 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert!(connected.subtitle.contains("Connected"));
     assert!(connected.subtitle.contains("Chromium, Firefox"));
     assert!(connected.subtitle.contains("v0.1.0"));
+    assert_eq!(connected.action_label, "Troubleshoot");
+    assert!(!connected.action_suggested);
+    assert_eq!(connected.action_a11y, "Troubleshoot browser extension");
 }
 
 #[test]

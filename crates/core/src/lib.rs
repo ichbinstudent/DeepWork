@@ -6,6 +6,7 @@ pub mod doh;
 pub mod import;
 pub mod lists;
 pub mod model;
+pub mod native_host;
 pub mod procinfo;
 pub mod protocol;
 pub mod until;

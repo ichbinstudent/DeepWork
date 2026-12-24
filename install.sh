@@ -60,6 +60,24 @@ $SUDO rm -f "$DATADIR/applications/io.github.deepwork.DeepWork.desktop" \
     /etc/xdg/autostart/io.github.deepwork.DeepWork-autostart.desktop
 # The uninstaller and the licenses stay with the program.
 $SUDO install -Dm755 uninstall.sh "$PREFIX/lib/deepwork/uninstall.sh"
+if [[ -f extension/native-messaging/deepwork-native-host.sh ]]; then
+    $SUDO install -Dm755 extension/native-messaging/deepwork-native-host.sh \
+        "$PREFIX/lib/deepwork/deepwork-native-host.sh"
+fi
+if [[ -d extension ]]; then
+    $SUDO install -d -m755 "$DATADIR/deepwork/extension/icons" "$DATADIR/deepwork/extension/src"
+    for ext_file in manifest.json manifest.firefox.json block.html block.css block.js popup.html popup.css popup.js; do
+        if [[ -f "extension/$ext_file" ]]; then
+            $SUDO install -Dm644 "extension/$ext_file" "$DATADIR/deepwork/extension/$ext_file"
+        fi
+    done
+    for icon_file in extension/icons/*; do
+        [[ -f "$icon_file" ]] && $SUDO install -Dm644 "$icon_file" "$DATADIR/deepwork/extension/icons/$(basename "$icon_file")"
+    done
+    for src_file in extension/src/*; do
+        [[ -f "$src_file" ]] && $SUDO install -Dm644 "$src_file" "$DATADIR/deepwork/extension/src/$(basename "$src_file")"
+    done
+fi
 $SUDO install -Dm644 LICENSE "$DATADIR/doc/deepwork/LICENSE"
 if [[ -f THIRD-PARTY-NOTICES.txt ]]; then
     $SUDO install -Dm644 THIRD-PARTY-NOTICES.txt "$DATADIR/doc/deepwork/THIRD-PARTY-NOTICES.txt"
@@ -79,6 +97,23 @@ echo "==> Starting the service…"
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable deepwork.service >/dev/null
 $SUDO systemctl restart deepwork.service
+
+# Register per-user Firefox native messaging host manifest (fixed Gecko add-on ID).
+if [[ -x "$PREFIX/lib/deepwork/deepwork-native-host.sh" && -n "${HOME:-}" ]]; then
+    ff_hosts_dir="$HOME/.mozilla/native-messaging-hosts"
+    mkdir -p "$ff_hosts_dir"
+    cat >"$ff_hosts_dir/io.github.ichbinstudent.deepwork.json" <<EOF
+{
+  "name": "io.github.ichbinstudent.deepwork",
+  "description": "DeepWork read-only companion native messaging host",
+  "path": "$PREFIX/lib/deepwork/deepwork-native-host.sh",
+  "type": "stdio",
+  "allowed_extensions": [
+    "deepwork@ichbinstudent.github.io"
+  ]
+}
+EOF
+fi
 
 # Start the top-bar indicator now instead of waiting for the next login.
 if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && ! pgrep -x deepwork >/dev/null; then

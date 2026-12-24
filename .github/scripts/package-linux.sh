@@ -29,10 +29,19 @@ tar -C "$work" -czf "$out/$name-debug.tar.gz" "$name-debug"
 bin="$work/stripped"
 
 # Tarball with the install script.
-mkdir -p "$work/$name/bin" "$work/$name/assets"
+mkdir -p "$work/$name/bin" "$work/$name/assets" \
+    "$work/$name/extension/icons" "$work/$name/extension/src" \
+    "$work/$name/extension/native-messaging"
 cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$work/$name/bin/"
 cp -R data "$work/$name/"
 cp assets/icon.svg "$work/$name/assets/"
+cp extension/manifest.json extension/manifest.firefox.json \
+    extension/block.html extension/block.css extension/block.js \
+    extension/popup.html extension/popup.css extension/popup.js \
+    "$work/$name/extension/"
+cp extension/icons/* "$work/$name/extension/icons/"
+cp extension/src/* "$work/$name/extension/src/"
+cp extension/native-messaging/deepwork-native-host.sh "$work/$name/extension/native-messaging/"
 cp install.sh uninstall.sh README.md LICENSE "$work/THIRD-PARTY-NOTICES.txt" "$work/$name/"
 tar -C "$work" -czf "$out/$name.tar.gz" "$name"
 

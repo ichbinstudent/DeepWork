@@ -287,6 +287,25 @@ function replacePage(details) {
   }
 }
 
+function reconnectNow() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectDelayMs = 2_000;
+  if (nativePort) {
+    try {
+      nativePort.disconnect();
+    } catch {
+      // Ignore disconnect errors on stale ports.
+    }
+    nativePort = null;
+  }
+  connected = false;
+  connectNative();
+  requestState();
+}
+
 api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
     return false;
@@ -296,6 +315,7 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       connected,
       browser: BROWSER,
       version: EXTENSION_VERSION,
+      extensionId: api.runtime.id || "",
       active: Boolean(currentState?.active),
       blockedRuleCount: currentState?.blocked_rules?.length || 0,
       allowlistCount: currentState?.allowlists?.length || 0,
@@ -303,6 +323,15 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       dnrOverflow,
       needsWebNavigationFallback,
       lastSyncAt,
+      lastError,
+    });
+    return false;
+  }
+  if (msg.type === "retry_connection") {
+    reconnectNow();
+    sendResponse({
+      ok: true,
+      connected,
       lastError,
     });
     return false;

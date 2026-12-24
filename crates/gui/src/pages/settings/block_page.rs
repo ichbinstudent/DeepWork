@@ -10,8 +10,10 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::Status;
 
+use crate::a11y;
 use crate::util::{
     FormError, decorative_image, glib_escape, has_focus_within, icon_button_labeled,
+    text_button_labeled,
 };
 use crate::window::Ctx;
 
@@ -38,6 +40,7 @@ pub(super) struct BlockPageSection {
     group: adw::PreferencesGroup,
     extension_row: adw::ActionRow,
     extension_icon: gtk::Image,
+    extension_action_btn: gtk::Button,
     message: SyncedTextField,
     redirect: SyncedTextField,
     add_quote_row: adw::EntryRow,
@@ -58,7 +61,8 @@ impl BlockPageSection {
             )
             .build();
 
-        let (extension_row, extension_icon) = build_extension_row(&group);
+        let (extension_row, extension_icon, extension_action_btn) =
+            build_extension_row(ctx, &group);
         let in_flight = Rc::new(Cell::new(false));
 
         let message = SyncedTextField::new(&group, "Default block message");
@@ -85,6 +89,7 @@ impl BlockPageSection {
             group,
             extension_row,
             extension_icon,
+            extension_action_btn,
             message,
             redirect,
             add_quote_row,
@@ -102,6 +107,14 @@ impl BlockPageSection {
         self.extension_icon.set_icon_name(Some(ext_disp.icon));
         self.extension_row
             .set_subtitle(&glib_escape(&ext_disp.subtitle));
+        self.extension_action_btn.set_label(ext_disp.action_label);
+        if ext_disp.action_suggested {
+            self.extension_action_btn.add_css_class("suggested-action");
+        } else {
+            self.extension_action_btn
+                .remove_css_class("suggested-action");
+        }
+        a11y::set_label(&self.extension_action_btn, ext_disp.action_a11y);
 
         if self.in_flight.get() {
             return;
@@ -115,14 +128,28 @@ impl BlockPageSection {
     }
 }
 
-fn build_extension_row(group: &adw::PreferencesGroup) -> (adw::ActionRow, gtk::Image) {
-    let row = adw::ActionRow::builder().title("Browser extension").build();
-    row.add_css_class("property");
+fn build_extension_row(
+    ctx: &Rc<Ctx>,
+    group: &adw::PreferencesGroup,
+) -> (adw::ActionRow, gtk::Image, gtk::Button) {
+    let row = adw::ActionRow::builder()
+        .title("Browser extension")
+        .focusable(false)
+        .build();
     let icon = decorative_image();
     icon.set_icon_name(Some("security-low-symbolic"));
     row.add_prefix(&icon);
+
+    let action_btn =
+        text_button_labeled("Set up", &["suggested-action"], "Set up browser extension");
+    let ctx_open = ctx.clone();
+    action_btn.connect_clicked(move |_| {
+        crate::dialogs::extension_setup(&ctx_open);
+    });
+    row.add_suffix(&action_btn);
+    row.set_activatable_widget(Some(&action_btn));
     group.add(&row);
-    (row, icon)
+    (row, icon, action_btn)
 }
 
 pub(super) fn should_sync_text_field(

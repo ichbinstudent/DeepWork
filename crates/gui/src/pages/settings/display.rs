@@ -515,6 +515,9 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
 pub(super) struct ExtensionStatusDisplay {
     pub(super) icon: &'static str,
     pub(super) subtitle: String,
+    pub(super) action_label: &'static str,
+    pub(super) action_suggested: bool,
+    pub(super) action_a11y: &'static str,
 }
 
 pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatusDisplay {
@@ -537,6 +540,9 @@ pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
                 "Connected ({browsers}){version_suffix} · Showing in-tab block pages and \
                  redirects for HTTPS and HTTP sites"
             ),
+            action_label: "Troubleshoot",
+            action_suggested: false,
+            action_a11y: "Troubleshoot browser extension",
         }
     } else {
         ExtensionStatusDisplay {
@@ -545,6 +551,9 @@ pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatus
                        With DeepWork's extension for Chrome, Edge, Brave or Firefox they \
                        show your block page or redirect"
                 .to_string(),
+            action_label: "Set up",
+            action_suggested: true,
+            action_a11y: "Set up browser extension",
         }
     }
 }

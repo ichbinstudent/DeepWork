@@ -11,6 +11,12 @@ The DeepWork Companion extension renders DeepWork's in-tab block page (with the 
 
 ## Installing the Extension
 
+### Recommended: Set up from DeepWork Settings
+
+1. Open the DeepWork desktop app and go to **Settings → Block page**.
+2. Click **Set up** on the **Browser extension** row.
+3. Click **Open folder** to open the bundled extension directory, load it in your browser, and click **Pair browsers** to register per-user native messaging manifests automatically (no `sudo`, manual JSON edits, or Windows Registry edits required).
+
 ### Windows, with DeepWork installed
 
 The installer includes the extension for Chrome, Edge and Brave and registers its connection to the

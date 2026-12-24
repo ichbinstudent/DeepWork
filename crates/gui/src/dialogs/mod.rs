@@ -3,6 +3,7 @@
 mod apps;
 mod confirm;
 mod exit_cooldown;
+mod extension_setup;
 mod limits;
 mod lists;
 mod schedule_pause;
@@ -34,6 +35,7 @@ pub(crate) use exit_cooldown::{
     EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown,
     exit_cooldown_status_box, format_grace_remaining,
 };
+pub use extension_setup::extension_setup;
 pub use limits::blocking_limits;
 pub use lists::{choose_lists, custom_list_refresh_button, edit_custom_list, refresh_custom_list};
 pub use schedule_pause::{

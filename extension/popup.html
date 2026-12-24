@@ -13,7 +13,7 @@
   </header>
   <section class="card">
     <div class="row">
-      <span class="label">Service</span>
+      <span class="label">DeepWork app</span>
       <span id="status-badge" class="badge disconnected">Disconnected</span>
     </div>
     <div class="row">
@@ -29,6 +29,17 @@
       <span class="val">Navigation fallback</span>
     </div>
   </section>
+
+  <section id="troubleshoot-box" class="troubleshoot" hidden>
+    <p id="error-summary" class="error-summary"></p>
+    <p id="error-detail" class="error-detail" hidden></p>
+    <div class="actions">
+      <button id="retry-btn" type="button" class="btn primary">Retry connection</button>
+      <button id="copy-id-btn" type="button" class="btn">Copy Extension ID</button>
+    </div>
+    <p id="action-feedback" class="feedback" role="status" aria-live="polite" hidden></p>
+  </section>
+
   <p id="hint" class="hint">
     Read-only companion extension. Manage blocks in the DeepWork desktop app.
   </p>

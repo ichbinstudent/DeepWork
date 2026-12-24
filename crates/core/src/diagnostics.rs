@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::client::{ClientError, OfflineKind};
+use crate::native_host::{NativeHostBrowser, detect_native_host_registrations};
 use crate::protocol::{BrowserEnforcementState, Capabilities, Status};
 
 /// Maximum number of log lines included in a diagnostic report.
@@ -88,6 +89,17 @@ pub fn format_diagnostics(
     caps: &Capabilities,
     error: Option<&ClientError>,
     app_version: &str,
+) -> String {
+    let native_hosts = detect_native_host_registrations();
+    format_diagnostics_with_native_hosts(status, caps, error, app_version, &native_hosts)
+}
+
+pub(crate) fn format_diagnostics_with_native_hosts(
+    status: Option<&Status>,
+    caps: &Capabilities,
+    error: Option<&ClientError>,
+    app_version: &str,
+    native_hosts: &[NativeHostBrowser],
 ) -> String {
     let os = if caps.os.is_empty() {
         std::env::consts::OS
@@ -193,6 +205,54 @@ pub fn format_diagnostics(
     } else {
         lines.push("Browser policies: unavailable".to_string());
     }
+
+    if let Some(s) = status {
+        let ext = &s.extension;
+        let ext_browsers = if ext.browsers.is_empty() {
+            "none".to_string()
+        } else {
+            ext.browsers
+                .iter()
+                .map(|b| sanitize_single_line(b))
+                .filter(|b| !b.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ext_version = ext
+            .version
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "none".to_string());
+        let heartbeat_age = if ext.last_seen_secs == 0 {
+            "never".to_string()
+        } else {
+            let now_secs = if s.now > 0.0 {
+                s.now as u64
+            } else {
+                crate::now() as u64
+            };
+            now_secs.saturating_sub(ext.last_seen_secs).to_string()
+        };
+        lines.push(format!(
+            "Extension: connected={}, browsers=[{ext_browsers}], version={ext_version}, \
+             last_seen_secs={}, last_heartbeat_age_secs={heartbeat_age}",
+            ext.connected, ext.last_seen_secs,
+        ));
+    } else {
+        lines.push("Extension: unavailable".to_string());
+    }
+
+    let manifest_summary = if native_hosts.is_empty() {
+        "none".to_string()
+    } else {
+        native_hosts
+            .iter()
+            .map(|b| b.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    lines.push(format!("Native host manifests: {manifest_summary}"));
 
     lines.join("\n")
 }

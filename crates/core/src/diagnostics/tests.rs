@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::BlockConfig;
-use crate::protocol::{BlockStatus, BrowserEntry, BrowserPolicyStatus, NetStatus};
+use crate::native_host::NativeHostBrowser;
+use crate::protocol::{BlockStatus, BrowserEntry, BrowserPolicyStatus, ExtensionStatus, NetStatus};
 
 #[test]
 fn format_diagnostics_includes_system_and_browser_status_and_excludes_blocks() {
@@ -97,6 +98,57 @@ fn format_diagnostics_offline_includes_error_and_os_fallback() {
     let multi_line = ClientError::Protocol("line1\nline2\t\x07details".into());
     let proto = format_diagnostics(None, &caps, Some(&multi_line), "0.4.0");
     assert!(proto.contains("Connection error: unavailable (Protocol error: line1 line2 details)"));
+    assert!(proto.contains("Extension: unavailable"));
+    assert!(proto.contains("Native host manifests:"));
+}
+
+#[test]
+fn format_diagnostics_includes_extension_status_connected_and_disconnected() {
+    let caps = Capabilities::all("Linux");
+
+    let connected_status = Status {
+        now: 1_700_000_012.0,
+        version: "0.4.3".into(),
+        extension: ExtensionStatus {
+            connected: true,
+            browsers: vec!["Chrome".into(), "Firefox".into()],
+            version: Some("0.2.2".into()),
+            last_seen_secs: 1_700_000_000,
+        },
+        ..Default::default()
+    };
+    let connected = format_diagnostics_with_native_hosts(
+        Some(&connected_status),
+        &caps,
+        None,
+        "0.4.3",
+        &[NativeHostBrowser::Chrome, NativeHostBrowser::Firefox],
+    );
+    assert!(connected.contains(
+        "Extension: connected=true, browsers=[Chrome, Firefox], version=0.2.2, \
+         last_seen_secs=1700000000, last_heartbeat_age_secs=12"
+    ));
+    assert!(connected.contains("Native host manifests: Chrome, Firefox"));
+    // Privacy check: never include home directory paths.
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        assert!(!connected.contains(&home));
+    }
+
+    let disconnected_status = Status {
+        now: 1_700_000_012.0,
+        version: "0.4.3".into(),
+        extension: ExtensionStatus::default(),
+        ..Default::default()
+    };
+    let disconnected =
+        format_diagnostics_with_native_hosts(Some(&disconnected_status), &caps, None, "0.4.3", &[]);
+    assert!(disconnected.contains(
+        "Extension: connected=false, browsers=[none], version=none, \
+         last_seen_secs=0, last_heartbeat_age_secs=never"
+    ));
+    assert!(disconnected.contains("Native host manifests: none"));
 }
 
 #[test]

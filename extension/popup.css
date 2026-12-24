@@ -74,6 +74,79 @@ h1 {
   margin: 10px 0 0;
 }
 
+.troubleshoot {
+  margin-top: 10px;
+  padding: 10px 12px;
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 10px;
+}
+
+.error-summary {
+  font-size: 12.5px;
+  line-height: 1.4;
+  margin: 0;
+}
+
+.error-detail {
+  font-size: 11.5px;
+  line-height: 1.35;
+  margin: 8px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(224, 27, 36, 0.08);
+  color: #a51d2d;
+  word-break: break-word;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.btn {
+  appearance: none;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  background: #f6f5f4;
+  color: inherit;
+  border-radius: 7px;
+  padding: 7px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.btn:hover:not(:disabled) {
+  background: #eae8e6;
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.btn.primary {
+  background: #3584e4;
+  border-color: #3584e4;
+  color: #fff;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: #2b73cb;
+}
+
+.feedback {
+  font-size: 11.5px;
+  opacity: 0.82;
+  margin: 7px 0 0;
+  text-align: center;
+}
+
 [hidden] {
   display: none !important;
 }
@@ -84,7 +157,8 @@ h1 {
     color: #eee;
   }
 
-  .card {
+  .card,
+  .troubleshoot {
     background: #2e2e33;
     border-color: rgba(255, 255, 255, 0.1);
   }
@@ -101,5 +175,19 @@ h1 {
   .badge.disconnected {
     background: rgba(224, 27, 36, 0.22);
     color: #ff7b63;
+  }
+
+  .error-detail {
+    background: rgba(224, 27, 36, 0.18);
+    color: #ff9c8a;
+  }
+
+  .btn {
+    background: #3a3a40;
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .btn:hover:not(:disabled) {
+    background: #46464d;
   }
 }

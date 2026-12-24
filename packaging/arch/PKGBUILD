@@ -31,5 +31,11 @@ package() {
     install -Dm644 -t "$pkgdir/usr/share/man/man1" "$srcdir"/{deepwork.1,deepworkctl.1}
     install -Dm644 -t "$pkgdir/usr/share/man/man8" "$srcdir/deepwork-daemon.8"
     install -Dm755 -t "$pkgdir/usr/lib/deepwork" "$srcdir"/{postinst.sh,pre-remove.sh}
+    install -Dm755 "$upstream/extension/native-messaging/deepwork-native-host.sh" \
+        "$pkgdir/usr/lib/deepwork/deepwork-native-host.sh"
+    install -Dm644 -t "$pkgdir/usr/share/deepwork/extension" \
+        "$upstream"/extension/{manifest.json,manifest.firefox.json,block.html,block.css,block.js,popup.html,popup.css,popup.js}
+    install -Dm644 -t "$pkgdir/usr/share/deepwork/extension/icons" "$upstream"/extension/icons/*
+    install -Dm644 -t "$pkgdir/usr/share/deepwork/extension/src" "$upstream"/extension/src/*
     install -Dm644 "$srcdir/deepwork-remove.hook" "$pkgdir/usr/share/libalpm/hooks/deepwork-remove.hook"
 }
