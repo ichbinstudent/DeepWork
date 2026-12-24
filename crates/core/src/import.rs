@@ -202,8 +202,8 @@ pub fn import_report_clauses(report: &ImportReport) -> Vec<String> {
     }
     if report.stats_days_merged > 0 {
         parts.push(format!(
-            "{} merged",
-            plural_word(report.stats_days_merged, "stats day", "stats days")
+            "{} of statistics merged",
+            plural_word(report.stats_days_merged, "day", "days")
         ));
     }
     parts

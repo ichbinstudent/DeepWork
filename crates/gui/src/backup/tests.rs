@@ -21,7 +21,7 @@ fn format_report_toast_includes_settings_applied_and_counts() {
     };
     assert_eq!(
         format_report_toast(&report),
-        "Imported: 2 added, 1 updated, 3 unchanged, settings applied, 1 stats day merged"
+        "Imported: 2 added, 1 updated, 3 unchanged, settings applied, 1 day of statistics merged"
     );
 
     let settings_only = ImportReport {
