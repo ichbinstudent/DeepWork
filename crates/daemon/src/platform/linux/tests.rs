@@ -434,6 +434,9 @@ struct BlockingSocketCutter {
     max_concurrent: Arc<std::sync::atomic::AtomicUsize>,
     total_scans: Arc<std::sync::atomic::AtomicUsize>,
     killed_filters: Arc<Mutex<Vec<String>>>,
+    /// The addresses HTTP/3 was refused to, and an empty list for each time
+    /// that ended.
+    http3: Arc<Mutex<Vec<Vec<IpAddr>>>>,
     listing: String,
 }
 
@@ -446,6 +449,7 @@ impl BlockingSocketCutter {
             max_concurrent: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             total_scans: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             killed_filters: Arc::new(Mutex::new(Vec::new())),
+            http3: Arc::new(Mutex::new(Vec::new())),
             listing: listing.into(),
         }
     }
@@ -473,6 +477,47 @@ impl SocketCutter for BlockingSocketCutter {
     fn kill_chunk(&self, filter: &str) {
         self.killed_filters.lock().unwrap().push(filter.to_string());
     }
+
+    fn refuse_http3(&self, ips: &HashSet<IpAddr>, uid_min: u32) {
+        assert_eq!(uid_min, 1000);
+        self.http3
+            .lock()
+            .unwrap()
+            .push(ips.iter().copied().collect());
+    }
+
+    fn allow_http3(&self) {
+        self.http3.lock().unwrap().push(vec![]);
+    }
+}
+
+#[test]
+fn http3_is_refused_with_each_cut_until_a_site_is_unblocked() {
+    let cutter = BlockingSocketCutter::new("");
+    *cutter.gate.0.lock().unwrap() = true;
+    let http3 = Arc::clone(&cutter.http3);
+    let scans = Arc::clone(&cutter.total_scans);
+    let sys = LinuxSystem::with_cutter("/tmp/hosts".into(), 1000, Box::new(cutter));
+    let ip: IpAddr = "203.0.113.7".parse().unwrap();
+    let cut = |ips: &[IpAddr]| {
+        sys.cut_connections(ips);
+        sys.cut_worker.as_ref().unwrap().wait_idle();
+    };
+
+    // Nothing was refused yet, so there is nothing to end.
+    cut(&[]);
+    assert!(http3.lock().unwrap().is_empty());
+
+    cut(&[ip]);
+    cut(&[ip]);
+    cut(&[]);
+    cut(&[]);
+    assert_eq!(*http3.lock().unwrap(), [vec![ip], vec![ip], vec![]]);
+    assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    cut(&[ip]);
+    drop(sys);
+    assert_eq!(http3.lock().unwrap().last(), Some(&vec![]), "ends too");
 }
 
 #[test]
@@ -585,6 +630,10 @@ fn enforcer_tick_does_not_block_when_all_linux_subprocesses_stall() {
             Ok(String::new())
         }
         fn kill_chunk(&self, _filter: &str) {}
+        fn refuse_http3(&self, _ips: &HashSet<IpAddr>, _uid_min: u32) {
+            std::thread::sleep(self.0);
+        }
+        fn allow_http3(&self) {}
     }
 
     struct SlowSessionLocker(Duration);

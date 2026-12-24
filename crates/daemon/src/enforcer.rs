@@ -432,6 +432,7 @@ impl Enforcer {
         if diff.unblocked {
             // Stop cutting and cancel in-flight lookups once any site is unblocked.
             self.dns_cut.cancel();
+            self.platform.system.cut_connections(&[]);
         } else {
             // Drain any results that arrived since the previous tick before
             // starting a new lookup batch that would supersede the current one.
@@ -777,6 +778,7 @@ impl Enforcer {
     pub fn cleanup(&mut self) -> std::io::Result<()> {
         self.plan_snapshot.last_plan = None;
         self.dns_cut.cancel();
+        self.platform.system.cut_connections(&[]);
         self.last_lock = None;
         self.last_lock_error = None;
         if let Some(admin) = self.platform.admin.as_mut() {

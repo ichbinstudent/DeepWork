@@ -1,11 +1,14 @@
-//! nftables rules for encrypted-DNS blocking and HTTPS filtering.
+//! nftables rules for encrypted-DNS blocking and HTTPS filtering, and for
+//! ending open HTTP/3 connections.
 //!
-//! Everything lives in one table, `inet deepwork`, which is replaced
-//! atomically and deleted when nothing needs it. Only processes of regular
+//! Protections live in one table, `inet deepwork`, which is replaced
+//! atomically and deleted when nothing needs it. `inet deepwork_cut` only
+//! exists for a moment after a block started ([`refuse_http3`]). Only processes of regular
 //! users (uid >= `uid_min`) are affected, so system services such as
 //! systemd-resolved (including DNS over TLS configured there) keep working.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use deepwork_core::doh::{DOH_IPV4, DOH_IPV6};
@@ -19,6 +22,12 @@ use crate::platform::NetWant;
 const NFT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const TABLE: &str = "deepwork";
+
+const CUT_TABLE: &str = "deepwork_cut";
+
+/// How long [`refuse_http3`] lasts: longer than the time between two rounds
+/// of cutting connections, each of which starts it again.
+const HTTP3_REFUSED: Duration = Duration::from_secs(45);
 
 /// Interface types of VPN and tunnel devices: `none` (0xfffe) covers tun
 /// devices (OpenVPN, Tailscale, most VPN apps) and WireGuard; the others are
@@ -164,6 +173,51 @@ pub fn apply(cfg: &Config, want: NetWant) -> Result<(), String> {
 
 pub fn remove() {
     let _ = nft(None, &["delete", "table", "inet", TABLE]);
+}
+
+pub fn http3_ruleset(ips: &HashSet<IpAddr>, uid_min: u32) -> String {
+    let set = |name: &str, kind: &str, mut addresses: Vec<String>| {
+        if addresses.is_empty() {
+            return String::new();
+        }
+        addresses.sort_unstable();
+        format!(
+            "    set {name} {{\n        type {kind}; timeout {}s\n        elements = {{ {} }}\n    }}\n",
+            HTTP3_REFUSED.as_secs(),
+            addresses.join(", ")
+        )
+    };
+    let v4 = ips.iter().filter(|ip| ip.is_ipv4());
+    let v6 = ips.iter().filter(|ip| ip.is_ipv6());
+    let v4 = set("v4", "ipv4_addr", v4.map(IpAddr::to_string).collect());
+    let v6 = set("v6", "ipv6_addr", v6.map(IpAddr::to_string).collect());
+    let mut s = format!(
+        "table inet {CUT_TABLE} {{}}\ndelete table inet {CUT_TABLE}\ntable inet {CUT_TABLE} {{\n{v4}{v6}    chain cut {{\n        type filter hook output priority -150; policy accept;\n"
+    );
+    if uid_min > 0 {
+        s.push_str(&format!("        meta skuid < {uid_min} return\n"));
+    }
+    if !v4.is_empty() {
+        s.push_str("        ip daddr @v4 udp dport 443 reject\n");
+    }
+    if !v6.is_empty() {
+        s.push_str("        ip6 daddr @v6 udp dport 443 reject\n");
+    }
+    s.push_str("    }\n}\n");
+    s
+}
+
+/// End people's open HTTP/3 connections to these addresses by refusing them
+/// for a moment ([`HTTP3_REFUSED`]). Unlike TCP connections they can't be
+/// closed: Firefox's aren't even bound to an address. Browsers go back to
+/// HTTPS over TCP then.
+pub fn refuse_http3(ips: &HashSet<IpAddr>, uid_min: u32) -> Result<(), String> {
+    nft(Some(&http3_ruleset(ips, uid_min)), &["-f", "-"])
+}
+
+/// Take back [`refuse_http3`] before its time is up.
+pub fn allow_http3() {
+    let _ = nft(None, &["delete", "table", "inet", CUT_TABLE]);
 }
 
 /// Whether the live `inet deepwork` table structurally matches `cfg` and `want`.

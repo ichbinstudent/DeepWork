@@ -826,3 +826,27 @@ fn only_installed_browsers_are_listed() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn policy_changes_reach_programs_that_wait_for_them() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::GroupPolicy::{
+        RegisterGPNotification, UnregisterGPNotification,
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    // Browsers wait for policy changes the same way.
+    // SAFETY: valid arguments; the event is closed after its last use.
+    unsafe {
+        let event = CreateEventW(null(), 0, 0, null());
+        assert!(!event.is_null());
+        assert_ne!(RegisterGPNotification(event, 1), 0);
+        if publish_policy_change() {
+            assert_eq!(WaitForSingleObject(event, 10_000), WAIT_OBJECT_0);
+        } else {
+            eprintln!("skipped: needs administrator rights");
+        }
+        UnregisterGPNotification(event);
+        CloseHandle(event);
+    }
+}

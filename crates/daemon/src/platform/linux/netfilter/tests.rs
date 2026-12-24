@@ -514,3 +514,37 @@ fn matches_json_ignores_foreign_table_entries() {
         .replace(r#""family":"inet""#, r#""family":"ip""#);
     assert!(!matches_json(&foreign_only, &c, want));
 }
+
+#[test]
+fn http3_ruleset_names_only_the_given_addresses() {
+    let ips =
+        |list: &[&str]| -> HashSet<IpAddr> { list.iter().map(|ip| ip.parse().unwrap()).collect() };
+    let both = http3_ruleset(&ips(&["203.0.113.9", "203.0.113.7", "2001:db8::7"]), 1000);
+    assert_eq!(
+        both,
+        "table inet deepwork_cut {}
+delete table inet deepwork_cut
+table inet deepwork_cut {
+    set v4 {
+        type ipv4_addr; timeout 45s
+        elements = { 203.0.113.7, 203.0.113.9 }
+    }
+    set v6 {
+        type ipv6_addr; timeout 45s
+        elements = { 2001:db8::7 }
+    }
+    chain cut {
+        type filter hook output priority -150; policy accept;
+        meta skuid < 1000 return
+        ip daddr @v4 udp dport 443 reject
+        ip6 daddr @v6 udp dport 443 reject
+    }
+}
+"
+    );
+    // nft refuses a set without elements.
+    let v4 = http3_ruleset(&ips(&["203.0.113.7"]), 0);
+    assert!(!v4.contains("v6") && !v4.contains("skuid"), "{v4}");
+    let v6 = http3_ruleset(&ips(&["2001:db8::7"]), 0);
+    assert!(!v6.contains("v4"), "{v6}");
+}

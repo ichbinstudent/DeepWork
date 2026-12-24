@@ -90,8 +90,9 @@ pub trait System: Send {
     fn flush_dns(&self) {}
     /// Close open connections to websites (port 443 or 80) at these
     /// addresses, so browsers reconnect and hit the block. Only outgoing
-    /// connections, and on Linux only people's own, never root's or a
-    /// service's.
+    /// connections, and only people's own, never root's or a service's.
+    /// HTTP/3 connections can't be closed, so those are refused for a while
+    /// instead; no addresses means that a site was unblocked, and ends that.
     fn cut_connections(&self, _ips: &[IpAddr]) {}
     /// Whether [`System::lock_screen`] works (needed by Freeze).
     fn can_lock_screen(&self) -> bool {

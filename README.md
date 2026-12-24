@@ -285,7 +285,7 @@ protocol are shared.
 
 | Trait | What it does | Linux |
 | --- | --- | --- |
-| `System` | hosts file, DNS cache, cutting connections, screen lock, boot id | `/etc/hosts`, `resolvectl`, `ss -K`, `loginctl` |
+| `System` | hosts file, DNS cache, cutting connections, screen lock, boot id | `/etc/hosts`, `resolvectl`, `ss -K` and nftables, `loginctl` |
 | `ProcessTable` | list and close processes | `/proc`, signals |
 | `NetGuard` | encrypted DNS, web filter, VPN tunnels | nftables + transparent SNI filter |
 | `AdminLockout` | hardcore mode | sudoers, doas, polkit, root password |

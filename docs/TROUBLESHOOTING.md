@@ -34,7 +34,7 @@ name back. If it happens again, an administrator should find out which program i
 ## A site is still reachable
 
 - Reload the page. Pages that were already open lose their connection when a block starts but
-  stay on screen.
+  stay on screen. (Connections over HTTP/3 are only ended on Linux if nftables is installed.)
 - Check that the hosts file has the site: `/etc/hosts` or
   `C:\Windows\System32\drivers\etc\hosts`, between the `DeepWork` markers.
 - Browsers with their own encrypted DNS (secure DNS) or a VPN can get around the hosts file. In

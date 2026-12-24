@@ -1,7 +1,7 @@
 //! Chromium policies in the Windows registry. Chrome, Edge, Brave and
 //! Chromium read them from `HKLM\SOFTWARE\Policies\<vendor>` and re-read
-//! them when Windows announces a policy refresh (otherwise only every 15
-//! minutes), so every change is followed by one. The URL blocklist is
+//! them when Windows announces that group policy changed (otherwise only every
+//! 15 minutes), so every change is announced. The URL blocklist is
 //! enforced inside the browser, so proxy and VPN extensions can't get around
 //! it.
 //!
@@ -10,6 +10,7 @@
 //! keys DeepWork created are only removed when nothing else was put in them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::c_void;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -19,13 +20,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, NTSTATUS};
 use windows_sys::Win32::System::GroupPolicy::{RP_FORCE, RefreshPolicyEx};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW,
     RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
+use windows_sys::core::{GUID, s, w};
 
 use crate::browser::{
     CHROMIUM_ALLOW_MODE_CAPS, CHROMIUM_MAX_ENTRIES, PolicyStore, chromium_policy,
@@ -261,13 +264,90 @@ impl PolicyStore for RegistryPolicies {
     }
 }
 
-/// Tell running browsers to re-read their policies now. Runs in the
-/// background: a policy refresh can take a moment.
+/// Tell running browsers to re-read their policies now. A policy refresh
+/// alone doesn't: Windows only announces one that applied something, and
+/// these entries are in no group policy it knows. Runs in the background: a
+/// refresh can take a moment.
 fn announce_policy_change() {
     std::thread::spawn(|| {
-        // SAFETY: no pointers involved.
-        unsafe { RefreshPolicyEx(1, RP_FORCE) };
+        if !publish_policy_change() {
+            // SAFETY: no pointers involved.
+            unsafe { RefreshPolicyEx(1, RP_FORCE) };
+        }
     });
+}
+
+/// `WNF_GPOL_SYSTEM_CHANGES`: the notification behind `RegisterGPNotification`
+/// for the computer's policies.
+const POLICY_CHANGED: u64 = 0x0D89_1E2A_A3BC_0875;
+
+/// Announce changed policies the way the Group Policy service does. There is
+/// no documented call for that. The notification's data stays as it is.
+/// Returns whether it worked.
+fn publish_policy_change() -> bool {
+    type Query = unsafe extern "system" fn(
+        name: *const u64,
+        type_id: *const GUID,
+        scope: *const c_void,
+        change_stamp: *mut u32,
+        data: *mut c_void,
+        len: *mut u32,
+    ) -> NTSTATUS;
+    type Update = unsafe extern "system" fn(
+        name: *const u64,
+        data: *const c_void,
+        len: u32,
+        type_id: *const GUID,
+        scope: *const c_void,
+        matching_change_stamp: u32,
+        check_stamp: u32,
+    ) -> NTSTATUS;
+    // SAFETY: nul-terminated names of functions with the signatures above;
+    // ntdll is always loaded.
+    let (query, update) = unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll"));
+        let Some(query) = GetProcAddress(ntdll, s!("NtQueryWnfStateData")) else {
+            return false;
+        };
+        let Some(update) = GetProcAddress(ntdll, s!("NtUpdateWnfStateData")) else {
+            return false;
+        };
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(query),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Update>(update),
+        )
+    };
+    // The most a notification can hold.
+    let mut data = [0u8; 4096];
+    let mut len = data.len() as u32;
+    let mut stamp = 0;
+    // SAFETY: valid name and out pointers, and a buffer of `len` bytes.
+    let read = unsafe {
+        query(
+            &POLICY_CHANGED,
+            null(),
+            null(),
+            &mut stamp,
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if read < 0 || len as usize > data.len() {
+        len = 0;
+    }
+    // SAFETY: a valid name and `len` readable bytes.
+    let status = unsafe {
+        update(
+            &POLICY_CHANGED,
+            data.as_ptr().cast(),
+            len,
+            null(),
+            null(),
+            0,
+            0,
+        )
+    };
+    status >= 0
 }
 
 /// Combine existing blocklist entries with newly blocked domains in O(M) time,

@@ -19,6 +19,7 @@ use crate::browser::{Layout, PolicyStore};
 
 mod acl;
 mod chromium;
+mod http3;
 mod pipe;
 pub mod procs;
 pub mod service;
@@ -101,7 +102,13 @@ impl System for WindowsSystem {
     }
 
     fn cut_connections(&self, ips: &[std::net::IpAddr]) {
-        if self.run {
+        if !self.run {
+            return;
+        }
+        if ips.is_empty() {
+            http3::allow();
+        } else {
+            http3::refuse(ips);
             tcp::cut(ips);
         }
     }

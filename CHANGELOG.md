@@ -78,6 +78,14 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Hardcore mode** also refuses GRE tunnels over IPv6.
 - **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
   asks for the library that draws them.
+- **Pages open over HTTP/3 stayed usable** when a block started, for as long as the browser kept the
+  connection, for example on YouTube. HTTP/3 to newly blocked sites is now refused for a moment, on
+  Linux and Windows, so that browsers have to connect again.
+- **Browsers that already run on Windows** only noticed after up to 15 minutes that a block started
+  or ended, unless the hosts file covered it. Blocks that allow only some websites did nothing in them
+  until then. They now follow within a second.
+- **First window with larger text**: With display scaling of 150 % on Windows, or large text on Linux,
+  the app opened too small for its sidebar. Its first size now goes by the text and the screen.
 - ***Until restart* lock on Windows**: It relied on a counter that Windows doesn't document, and would
   never have ended on a computer where that stands still. (If such a lock is on while you update from a
   beta version, it ends with the update.)
