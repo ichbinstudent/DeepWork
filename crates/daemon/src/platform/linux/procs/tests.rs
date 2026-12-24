@@ -1750,3 +1750,124 @@ fn verify_sandbox_from_proc_rejects_fifo_and_malformed_flatpak_app_id() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn parse_snap_yaml_handles_quoted_keys_comments_and_command_chain_transitions() {
+    let yaml = "\
+# Top-level comment
+name: 'my-snap'
+version: \"2.0\"
+
+apps:
+  # Comment before first app
+  'primary-app':
+    command-chain:
+      # Comment inside command-chain
+      - snap/command-chain/desktop-launch
+      - $SNAP/bin/wrapper --flag
+    command: ${SNAP}/bin/primary --arg
+    plugs:
+      - desktop
+      - home
+  \"secondary-app\":
+    command-chain:
+      - /usr/local/launch
+  '':
+    command: bin/ignored
+  third-app:
+    command: bin/third
+    command-chain:
+      - snap/chain-last
+plugs:
+  not-an-app:
+    command: bin/should-not-parse
+";
+    let (name, apps) = parse_snap_yaml(yaml);
+    assert_eq!(name.as_deref(), Some("my-snap"));
+    assert_eq!(apps.len(), 3);
+    assert_eq!(
+        apps.get("primary-app").map(Vec::as_slice),
+        Some(
+            [
+                "snap/command-chain/desktop-launch".to_string(),
+                "bin/wrapper".to_string(),
+                "bin/primary".to_string(),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        apps.get("secondary-app").map(Vec::as_slice),
+        Some(["usr/local/launch".to_string()].as_slice())
+    );
+    assert_eq!(
+        apps.get("third-app").map(Vec::as_slice),
+        Some(["bin/third".to_string(), "snap/chain-last".to_string()].as_slice())
+    );
+    assert!(!apps.contains_key(""));
+    assert!(!apps.contains_key("not-an-app"));
+}
+
+#[test]
+fn parse_snap_yaml_exits_apps_on_outdented_sections() {
+    let yaml = "\
+name: \"obsidian\"
+apps:
+    main:
+      command: bin/obsidian
+  outdented-sibling:
+    command: bin/should-be-ignored
+    another:
+      command: bin/also-ignored
+";
+    let (name, apps) = parse_snap_yaml(yaml);
+    assert_eq!(name.as_deref(), Some("obsidian"));
+    assert_eq!(apps.len(), 1);
+    assert_eq!(
+        apps.get("main").map(Vec::as_slice),
+        Some(["bin/obsidian".to_string()].as_slice())
+    );
+}
+
+#[test]
+fn verify_snap_sandbox_rejects_non_squashfs_overmount_shadowing() {
+    let base = std::env::temp_dir().join(format!(
+        "deepwork-linux-snap-overmount-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let snap_root = base.join("snap");
+    let snap_rev = snap_root.join("obsidian/42");
+    fs::create_dir_all(&snap_rev).unwrap();
+    let snap_exe_file = snap_rev.join("obsidian");
+    fs::write(&snap_exe_file, b"elf").unwrap();
+    let snap_exe_meta = fs::metadata(&snap_exe_file).unwrap();
+    let uid = fs::metadata(&base).unwrap().uid();
+    let canonical_snap_root = fs::canonicalize(&snap_root).unwrap();
+    let snap_root_str = canonical_snap_root.to_str().unwrap();
+
+    let snap_bin_path = format!("{snap_root_str}/obsidian/42/obsidian");
+    let exe = ExeIdentity {
+        path: &snap_bin_path,
+        system_exe: true,
+        dev: snap_exe_meta.dev(),
+        ino: snap_exe_meta.ino(),
+    };
+
+    // Earlier readonly squashfs mount is shadowed by a later tmpfs overmount at the same mount point.
+    let overmounted = format!(
+        "10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+         20 10 7:2 / {snap_root_str}/obsidian/42 ro,nodev,relatime - squashfs /dev/loop2 ro\n\
+         30 20 0:99 / {snap_root_str}/obsidian/42 rw,nosuid,nodev - tmpfs tmpfs rw\n"
+    );
+    assert!(!verify_snap_sandbox(
+        "obsidian",
+        "obsidian",
+        &exe,
+        &overmounted,
+        &snap_root,
+        uid,
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}
