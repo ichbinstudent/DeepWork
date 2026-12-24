@@ -1,11 +1,12 @@
 use deepwork_core::client::ClientError;
 use deepwork_core::diagnostics::format_diagnostics;
-use deepwork_core::model::Settings;
+use deepwork_core::model::{MAX_BLOCK_QUOTES, Settings};
 use deepwork_core::protocol::{
     BlockStatus, BrowserEnforcementState, BrowserPolicyStatus, Capabilities, ExtensionStatus,
     NetStatus, Status,
 };
 
+use super::block_page::{should_sync_text_field, validate_quote_addition};
 use super::display::{
     activity_settings_display, browser_protection_display, extension_status_display,
     firewall_status_display, should_clear_settings_error, website_blocking_visible,
@@ -442,4 +443,60 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert!(connected.subtitle.contains("Connected"));
     assert!(connected.subtitle.contains("Chromium, Firefox"));
     assert!(connected.subtitle.contains("v0.1.0"));
+}
+
+#[test]
+fn validate_quote_addition_checks_validity_duplicates_and_limit() {
+    let existing = vec!["Stay focused".to_string()];
+
+    // Valid new quote (trimmed by validate_single_quote).
+    assert_eq!(
+        validate_quote_addition("  Keep shipping  ", &existing),
+        Ok("Keep shipping".to_string())
+    );
+
+    // Invalid empty/whitespace quote.
+    assert!(validate_quote_addition("   ", &existing).is_err());
+
+    // Duplicate quote (including after trimming).
+    assert_eq!(
+        validate_quote_addition(" Stay focused ", &existing),
+        Err("That quote is already in your list".to_string())
+    );
+
+    // At MAX_BLOCK_QUOTES limit: new quote rejected, duplicate still reported as duplicate.
+    let full: Vec<String> = (0..MAX_BLOCK_QUOTES)
+        .map(|i| format!("Quote #{i}"))
+        .collect();
+    assert_eq!(
+        validate_quote_addition("One too many", &full),
+        Err(format!("You can add at most {MAX_BLOCK_QUOTES} quotes"))
+    );
+    assert_eq!(
+        validate_quote_addition("Quote #0", &full),
+        Err("That quote is already in your list".to_string())
+    );
+}
+
+#[test]
+fn should_sync_text_field_respects_initial_load_and_focus() {
+    // Initial load always syncs, even if the field already has focus or incoming is empty.
+    assert!(should_sync_text_field(None, "", false));
+    assert!(should_sync_text_field(None, "Stay on task", true));
+
+    // Unchanged value never triggers a sync regardless of focus.
+    assert!(!should_sync_text_field(
+        Some("Stay on task"),
+        "Stay on task",
+        false
+    ));
+    assert!(!should_sync_text_field(
+        Some("Stay on task"),
+        "Stay on task",
+        true
+    ));
+
+    // Changed value syncs when unfocused, but does not overwrite a focused entry.
+    assert!(should_sync_text_field(Some("Old"), "New", false));
+    assert!(!should_sync_text_field(Some("Old"), "New", true));
 }
