@@ -234,7 +234,7 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/test-windows-e2e-stop-block.ps1
       - name: Test the browser extension
-        run: node --test extension/tests/rules.test.mjs
+        run: node --test extension/tests/*.test.mjs
       # Windows on ARM: compile-checked from the x64 runner.
       - name: Clippy (Windows on ARM)
         if: runner.os == 'Windows'

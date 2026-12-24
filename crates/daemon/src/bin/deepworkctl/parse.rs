@@ -6,7 +6,7 @@ use deepwork_core::lists;
 use deepwork_core::model::{
     AppMode, BlockConfig, LockKind, MAX_COOLDOWN_MINUTES, MAX_FREEZE_MINUTES, MAX_SESSION_MINUTES,
     MIN_COOLDOWN_MINUTES, TimeZone, is_custom_list_id, normalize_app_rule, normalize_website_rule,
-    parse_schedule_pause_until, validate_freeze_schedule,
+    parse_schedule_pause_until, split_schedule_ranges, validate_freeze_schedule,
 };
 use deepwork_core::protocol::{BlockStatus, ImportMode};
 use deepwork_core::until::{parse_until_spec_in, target_to_minutes};
@@ -289,20 +289,8 @@ pub(crate) fn parse_freeze_schedule_spec(spec: &str) -> Result<Vec<[u32; 2]>, St
     if start == end {
         return Err("start and end time must differ".into());
     }
-    let mut ranges = Vec::new();
-    for d in days {
-        if end > start {
-            ranges.push([d * 1440 + start, d * 1440 + end]);
-        } else {
-            // Overnight range wraps onto the following day.
-            ranges.push([d * 1440 + start, (d + 1) * 1440]);
-            if end > 0 {
-                let next_d = (d + 1) % 7;
-                ranges.push([next_d * 1440, next_d * 1440 + end]);
-            }
-        }
-    }
-    Ok(ranges)
+    let days: Vec<usize> = days.into_iter().map(|d| d as usize).collect();
+    split_schedule_ranges(&days, start, end)
 }
 
 #[derive(Clone, Copy)]
@@ -781,28 +769,58 @@ pub(crate) fn confirm_strict_schedule(
     prompt_yes_no("Confirm schedule? [y/N]: ", reader, writer)
 }
 
-pub(crate) fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Result<&'a BlockStatus, String> {
-    if let Some(b) = blocks.iter().find(|b| b.id == key) {
-        return Ok(b);
+#[derive(Clone, Copy)]
+pub(crate) struct LookupLabels {
+    pub(crate) singular: &'static str,
+    pub(crate) plural: &'static str,
+    pub(crate) id_kind: &'static str,
+}
+
+pub(crate) fn find_by_id_or_name<'a, T>(
+    items: &'a [T],
+    lookup_key: &str,
+    display_key: &str,
+    labels: LookupLabels,
+    id_of: impl Fn(&T) -> &str,
+    name_of: impl Fn(&T) -> &str,
+) -> Result<&'a T, String> {
+    if let Some(item) = items.iter().find(|item| id_of(item) == lookup_key) {
+        return Ok(item);
     }
-    let matches: Vec<&BlockStatus> = blocks
+    let matches: Vec<&T> = items
         .iter()
-        .filter(|b| b.config.name.eq_ignore_ascii_case(key))
+        .filter(|item| name_of(item).eq_ignore_ascii_case(lookup_key))
         .collect();
     match matches.as_slice() {
-        [] => Err(format!("no such block “{key}”")),
+        [] => Err(format!("no such {} “{display_key}”", labels.singular)),
         [one] => Ok(one),
         many => {
             let ids = many
                 .iter()
-                .map(|b| b.id.as_str())
+                .map(|&item| id_of(item))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(format!(
-                "multiple blocks match “{key}” (IDs: {ids}); specify a block ID instead"
+                "multiple {} match “{display_key}” (IDs: {ids}); specify a {} ID instead",
+                labels.plural, labels.id_kind
             ))
         }
     }
+}
+
+pub(crate) fn find<'a>(blocks: &'a [BlockStatus], key: &str) -> Result<&'a BlockStatus, String> {
+    find_by_id_or_name(
+        blocks,
+        key,
+        key,
+        LookupLabels {
+            singular: "block",
+            plural: "blocks",
+            id_kind: "block",
+        },
+        |b| b.id.as_str(),
+        |b| b.config.name.as_str(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

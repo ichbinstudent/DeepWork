@@ -10,12 +10,14 @@ use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 
 use crate::a11y;
+use crate::announce::announce_widget;
 use crate::dialogs::timers::DebounceTimer;
 use crate::dialogs::{DEBOUNCE, big_button, vbox};
 use crate::pages::dashboard::block_matches_search;
 use crate::util::{
     AsyncFocusGuard, MODE_CHOICES, decorative_icon, decorative_lock_icon, dot, glib_escape,
-    idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key, text_button,
+    idle_block_summary, plural, present_dialog_with_focus, row_key, set_row_key,
+    set_sensitive_with_fallback, text_button,
 };
 use crate::window::Ctx;
 
@@ -79,23 +81,24 @@ pub(super) fn summarize_checklist_selection(
     }
 }
 
-struct SessionChecklist {
+pub(super) struct SessionChecklist {
     blocks: Rc<Vec<BlockStatus>>,
-    filter_entry: gtk::SearchEntry,
+    pub(super) filter_entry: gtk::SearchEntry,
     filter_query: Rc<RefCell<String>>,
     selection_bar: gtk::Box,
-    selection_label: gtk::Label,
-    select_all_btn: gtk::Button,
-    clear_sel_btn: gtk::Button,
-    checklist: gtk::ListBox,
+    pub(super) selection_label: gtk::Label,
+    pub(super) select_all_btn: gtk::Button,
+    pub(super) clear_sel_btn: gtk::Button,
+    pub(super) checklist: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     checks: Rc<RefCell<Vec<(String, gtk::CheckButton)>>>,
     selected_ids: Rc<RefCell<BTreeSet<String>>>,
     bulk_updating: Rc<Cell<bool>>,
+    last_announced_summary: RefCell<String>,
 }
 
 impl SessionChecklist {
-    fn new(blocks: &Rc<Vec<BlockStatus>>, init_now: f64) -> Self {
+    pub(super) fn new(blocks: &Rc<Vec<BlockStatus>>, init_now: f64) -> Self {
         let selected_ids: Rc<RefCell<BTreeSet<String>>> = Rc::default();
         let filter_query: Rc<RefCell<String>> = Rc::default();
         let checks: Rc<RefCell<Vec<(String, gtk::CheckButton)>>> = Rc::default();
@@ -111,10 +114,12 @@ impl SessionChecklist {
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .build();
+        let initial_label = format!("0 of {} selected", blocks.len());
         let selection_label = gtk::Label::builder()
-            .label(format!("0 of {} selected", blocks.len()))
+            .label(&initial_label)
             .xalign(0.0)
             .hexpand(true)
+            .accessible_role(gtk::AccessibleRole::Status)
             .css_classes(["muted-text", "caption"])
             .build();
         let select_all_btn = text_button("Select all", &["flat"]);
@@ -194,16 +199,17 @@ impl SessionChecklist {
             checks,
             selected_ids,
             bulk_updating: Rc::new(Cell::new(false)),
+            last_announced_summary: RefCell::new(initial_label),
         }
     }
 
-    fn append_to(&self, content: &gtk::Box) {
+    pub(super) fn append_to(&self, content: &gtk::Box) {
         content.append(&self.filter_entry);
         content.append(&self.selection_bar);
         content.append(&self.scroller);
     }
 
-    fn connect_selection(&self, on_changed: Rc<dyn Fn()>) {
+    pub(super) fn connect_selection(&self, on_changed: Rc<dyn Fn()>) {
         for (id, check) in self.checks.borrow().iter() {
             let (id, selected_ids, bulk_updating, on_changed) = (
                 id.clone(),
@@ -278,13 +284,58 @@ impl SessionChecklist {
         blocks.iter().filter(|b| chosen.contains(&b.id)).collect()
     }
 
-    fn update_controls(&self) {
+    pub(super) fn update_controls(&self, announce_selection: bool) {
         let selected = self.selected_ids.borrow();
         let query = self.filter_query.borrow();
         let summary = summarize_checklist_selection(&self.blocks, &selected, &query);
-        self.selection_label.set_label(&summary.label());
-        self.select_all_btn.set_sensitive(summary.can_select_all());
-        self.clear_sel_btn.set_sensitive(summary.can_clear());
+        let label = summary.label();
+        self.selection_label.set_label(&label);
+
+        let can_select_all = summary.can_select_all();
+        let can_clear = summary.can_clear();
+        // Enable any button becoming sensitive first so the opposite button can
+        // fall back to it when disabled.
+        if can_select_all {
+            self.select_all_btn.set_sensitive(true);
+        }
+        if can_clear {
+            self.clear_sel_btn.set_sensitive(true);
+        }
+        if !can_select_all {
+            set_sensitive_with_fallback(
+                &self.select_all_btn,
+                false,
+                &[
+                    self.clear_sel_btn.upcast_ref(),
+                    self.filter_entry.upcast_ref(),
+                    self.checklist.upcast_ref(),
+                ],
+            );
+        }
+        if !can_clear {
+            set_sensitive_with_fallback(
+                &self.clear_sel_btn,
+                false,
+                &[
+                    self.select_all_btn.upcast_ref(),
+                    self.filter_entry.upcast_ref(),
+                    self.checklist.upcast_ref(),
+                ],
+            );
+        }
+
+        let mut last = self.last_announced_summary.borrow_mut();
+        if *last != label {
+            *last = label.clone();
+            drop(last);
+            if announce_selection {
+                announce_widget(
+                    &self.selection_label,
+                    &label,
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
+            }
+        }
     }
 
     fn first_row(&self) -> Option<gtk::ListBoxRow> {
@@ -306,11 +357,11 @@ struct SessionDialog {
 }
 
 impl SessionDialog {
-    fn refresh(&self, announce: bool) {
+    fn refresh(&self, announce_timer: bool, announce_selection: bool) {
         let now = deepwork_core::now();
         let selected_blocks = self.checklist.selected_blocks(&self.blocks);
         let count = selected_blocks.len();
-        self.checklist.update_controls();
+        self.checklist.update_controls(announce_selection);
         update_session_lock_row(&self.lock_row, &self.lock_icon, &selected_blocks);
         let btn_label = if count == 0 {
             "Start session".to_string()
@@ -326,7 +377,7 @@ impl SessionDialog {
                 now,
                 min_after: None,
                 window_end: None,
-                announce,
+                announce: announce_timer,
             },
             |m| now + m as f64 * 60.0,
         );
@@ -336,7 +387,7 @@ impl SessionDialog {
 
     fn finish_failed(&self, focus_guard: &AsyncFocusGuard) {
         self.in_flight.set(false);
-        self.refresh(false);
+        self.refresh(false, false);
         focus_guard.restore();
     }
 
@@ -361,7 +412,7 @@ impl SessionDialog {
                 Err(msg) => {
                     if let Some(msg) = msg {
                         self.timer.until().set_error(&msg);
-                        self.refresh(false);
+                        self.refresh(false, false);
                         focus_guard.restore();
                     }
                     return;
@@ -519,16 +570,16 @@ pub fn start_session(ctx: &Rc<Ctx>, blocks: &[BlockStatus]) {
 
     let on_refresh: Rc<dyn Fn(bool)> = {
         let ctrl = ctrl.clone();
-        Rc::new(move |announce| ctrl.refresh(announce))
+        Rc::new(move |announce| ctrl.refresh(announce, false))
     };
     {
         let c = ctrl.clone();
         ctrl.checklist
-            .connect_selection(Rc::new(move || c.refresh(false)));
+            .connect_selection(Rc::new(move || c.refresh(false, true)));
     }
     ctrl.timer.connect_signals(Rc::new(|_| None), on_refresh);
     ctrl.timer.set_total(initial, false);
-    ctrl.refresh(false);
+    ctrl.refresh(false, false);
 
     {
         let c = ctrl.clone();

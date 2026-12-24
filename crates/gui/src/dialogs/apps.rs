@@ -9,10 +9,11 @@ use gtk::glib;
 use super::timers::DebounceTimer;
 use super::{DEBOUNCE, loading_view};
 use crate::a11y;
-use crate::announce::{count_search_matches, format_search_announcement};
+use crate::announce::{announce_widget, count_search_matches, format_search_announcement};
 use crate::apps::{self, AppEntry};
 use crate::util::{
-    FormError, decorative_gicon, glib_escape, present_dialog_with_focus, set_row_key,
+    FormError, decorative_gicon, glib_escape, has_focus_within, plural, present_dialog_with_focus,
+    set_row_key,
 };
 use crate::window::Ctx;
 
@@ -66,6 +67,24 @@ pub(crate) fn format_allow_search_announcement(
 
 pub(crate) fn format_unavailable_section_title(count: usize) -> String {
     format!("Unavailable in allow-only mode ({count})")
+}
+
+pub(crate) fn format_more_apps_loaded_announcement(
+    added: usize,
+    shown: usize,
+    total: usize,
+    unavailable: bool,
+) -> String {
+    let what = if unavailable {
+        plural(added, "more unavailable app", "more unavailable apps")
+    } else {
+        plural(added, "more app", "more apps")
+    };
+    if shown >= total {
+        format!("Loaded {what}, showing all {total}")
+    } else {
+        format!("Loaded {what}, showing {shown} of {total}")
+    }
 }
 
 struct CheckEntry {
@@ -315,6 +334,14 @@ impl PagedEntries {
         self.matching.len().saturating_sub(self.materialized)
     }
 
+    pub(super) fn materialized(&self) -> usize {
+        self.materialized
+    }
+
+    pub(super) fn total_matching(&self) -> usize {
+        self.matching.len()
+    }
+
     pub(super) fn take_next_page(&mut self, page_size: usize) -> (&[AppEntry], &[usize]) {
         let start = self.materialized;
         let end = (start + page_size).min(self.matching.len());
@@ -471,34 +498,66 @@ fn build_chooser_row(
 }
 
 fn append_next_page(pager: &Rc<RefCell<AppListPager>>) {
-    let mut p = pager.borrow_mut();
-    if !p.paged.has_more() {
-        return;
-    }
-    if let Some(row) = p.more_row.take() {
-        p.list.remove(&row);
-    }
-    let (mode, controller, on_toggle, list) = (
-        p.mode,
-        p.controller.clone(),
-        p.on_toggle.clone(),
-        p.list.clone(),
-    );
-    let (entries, page) = p.paged.take_next_page(APP_CHOOSER_PAGE_SIZE);
-    for &idx in page {
-        let row = build_chooser_row(&entries[idx], mode, &controller, &on_toggle);
-        list.append(&row);
-    }
-    let remaining = p.paged.remaining();
-    if remaining > 0 {
-        let pager_weak = Rc::downgrade(pager);
-        let more = build_more_row(remaining, "__more__", move || {
-            if let Some(pager) = pager_weak.upgrade() {
-                append_next_page(&pager);
+    let (list, focus_target, announcement) = {
+        let mut p = pager.borrow_mut();
+        if !p.paged.has_more() {
+            return;
+        }
+        let had_more = p.more_row.is_some();
+        let more_had_focus = p.more_row.as_ref().is_some_and(has_focus_within);
+        if let Some(row) = p.more_row.take() {
+            p.list.remove(&row);
+        }
+        let (mode, controller, on_toggle, list) = (
+            p.mode,
+            p.controller.clone(),
+            p.on_toggle.clone(),
+            p.list.clone(),
+        );
+        let mut first_sensitive_row: Option<gtk::Widget> = None;
+        let added_count = {
+            let (entries, page) = p.paged.take_next_page(APP_CHOOSER_PAGE_SIZE);
+            for &idx in page {
+                let row = build_chooser_row(&entries[idx], mode, &controller, &on_toggle);
+                if first_sensitive_row.is_none() && row.is_sensitive() {
+                    first_sensitive_row = Some(row.clone().upcast());
+                }
+                list.append(&row);
             }
+            page.len()
+        };
+        let remaining = p.paged.remaining();
+        let next_more = if remaining > 0 {
+            let pager_weak = Rc::downgrade(pager);
+            let more = build_more_row(remaining, "__more__", move || {
+                if let Some(pager) = pager_weak.upgrade() {
+                    append_next_page(&pager);
+                }
+            });
+            p.list.append(&more);
+            p.more_row = Some(more.clone());
+            Some(more.upcast::<gtk::Widget>())
+        } else {
+            None
+        };
+        let focus_target = more_had_focus
+            .then(|| first_sensitive_row.or(next_more))
+            .flatten();
+        let announcement = (had_more && added_count > 0).then(|| {
+            format_more_apps_loaded_announcement(
+                added_count,
+                p.paged.materialized(),
+                p.paged.total_matching(),
+                false,
+            )
         });
-        p.list.append(&more);
-        p.more_row = Some(more);
+        (list, focus_target, announcement)
+    };
+    if let Some(target) = focus_target {
+        let _ = target.grab_focus();
+    }
+    if let Some(msg) = announcement {
+        announce_widget(&list, &msg, gtk::AccessibleAnnouncementPriority::Medium);
     }
 }
 
@@ -517,39 +576,65 @@ fn reset_filter_and_render(pager: &Rc<RefCell<AppListPager>>, query: &str) -> us
 }
 
 fn append_next_unavailable_page(section: &Rc<RefCell<UnavailableSectionState>>) {
-    let mut s = section.borrow_mut();
-    if !s.expander.is_expanded() || !s.paged.has_more() {
-        return;
-    }
-    if let Some(more) = s.more_row.take() {
-        s.expander.remove(&more);
-    }
-    let (mode, controller, on_toggle, expander) = (
-        s.mode,
-        s.controller.clone(),
-        s.on_toggle.clone(),
-        s.expander.clone(),
-    );
-    let mut added_rows = Vec::new();
-    {
-        let (entries, page) = s.paged.take_next_page(APP_CHOOSER_PAGE_SIZE);
-        for &idx in page {
-            let row = build_chooser_row(&entries[idx], mode, &controller, &on_toggle);
-            expander.add_row(&row);
-            added_rows.push(row.upcast());
+    let (expander, focus_target, announcement) = {
+        let mut s = section.borrow_mut();
+        if !s.expander.is_expanded() || !s.paged.has_more() {
+            return;
         }
-    }
-    s.rows.extend(added_rows);
-    let remaining = s.paged.remaining();
-    if remaining > 0 {
-        let section_weak = Rc::downgrade(section);
-        let more = build_more_row(remaining, "__more_unavailable__", move || {
-            if let Some(section) = section_weak.upgrade() {
-                append_next_unavailable_page(&section);
+        let had_more = s.more_row.is_some();
+        let more_had_focus = s.more_row.as_ref().is_some_and(has_focus_within);
+        if let Some(more) = s.more_row.take() {
+            s.expander.remove(&more);
+        }
+        let (mode, controller, on_toggle, expander) = (
+            s.mode,
+            s.controller.clone(),
+            s.on_toggle.clone(),
+            s.expander.clone(),
+        );
+        let mut added_rows = Vec::new();
+        let mut first_sensitive_row: Option<gtk::Widget> = None;
+        {
+            let (entries, page) = s.paged.take_next_page(APP_CHOOSER_PAGE_SIZE);
+            for &idx in page {
+                let row = build_chooser_row(&entries[idx], mode, &controller, &on_toggle);
+                if first_sensitive_row.is_none() && row.is_sensitive() {
+                    first_sensitive_row = Some(row.clone().upcast());
+                }
+                expander.add_row(&row);
+                added_rows.push(row.upcast());
             }
+        }
+        let added_count = added_rows.len();
+        s.rows.extend(added_rows);
+        let remaining = s.paged.remaining();
+        if remaining > 0 {
+            let section_weak = Rc::downgrade(section);
+            let more = build_more_row(remaining, "__more_unavailable__", move || {
+                if let Some(section) = section_weak.upgrade() {
+                    append_next_unavailable_page(&section);
+                }
+            });
+            s.expander.add_row(&more);
+            s.more_row = Some(more);
+        }
+        let focus_target = more_had_focus
+            .then(|| first_sensitive_row.unwrap_or_else(|| expander.clone().upcast()));
+        let announcement = (had_more && added_count > 0).then(|| {
+            format_more_apps_loaded_announcement(
+                added_count,
+                s.paged.materialized(),
+                s.paged.total_matching(),
+                true,
+            )
         });
-        s.expander.add_row(&more);
-        s.more_row = Some(more);
+        (expander, focus_target, announcement)
+    };
+    if let Some(target) = focus_target {
+        let _ = target.grab_focus();
+    }
+    if let Some(msg) = announcement {
+        announce_widget(&expander, &msg, gtk::AccessibleAnnouncementPriority::Medium);
     }
 }
 

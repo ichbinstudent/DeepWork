@@ -5,21 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Blocked — DeepWork</title>
   <link rel="icon" href="icons/icon.png">
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="block.css">
 </head>
 <body>
   <main>
-    <div class="dial">
-      <svg viewBox="0 0 240 240" aria-hidden="true">
-        <circle class="halo" cx="120" cy="120" r="111"></circle>
-        <circle class="track" cx="120" cy="120" r="104"></circle>
-        <circle id="left" class="left" cx="120" cy="120" r="104" pathLength="100"></circle>
-        <circle id="dot" class="dot" cx="120" cy="120" r="30"></circle>
-      </svg>
-      <p id="clock" class="clock" hidden>
-        <span id="remaining" class="remaining"></span>
-        <span id="until" class="until"></span>
-      </p>
+    <div id="dial-group" class="dial-group">
+      <div class="dial">
+        <svg viewBox="0 0 240 240" aria-hidden="true">
+          <circle class="halo" cx="120" cy="120" r="111"></circle>
+          <circle class="track" cx="120" cy="120" r="104"></circle>
+          <circle id="left" class="left" cx="120" cy="120" r="104" pathLength="100"></circle>
+          <circle id="dot" class="dot" cx="120" cy="120" r="30"></circle>
+        </svg>
+        <p id="clock" class="clock" hidden>
+          <span id="remaining" class="remaining"></span>
+          <span id="until" class="until"></span>
+        </p>
+      </div>
+      <button type="button" id="countdown-toggle" class="countdown-toggle" aria-pressed="false" hidden>
+        Pause countdown
+      </button>
     </div>
     <div class="text">
       <h1><span id="host" class="host">This site</span> <span id="verdict">can wait.</span></h1>
@@ -27,6 +33,7 @@
       <p id="break-hint" class="hint" hidden>Need a pause? You can take a break in DeepWork.</p>
       <a id="open" class="button" hidden>Open it now</a>
     </div>
+    <p id="status-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
   </main>
   <footer>Blocked by DeepWork<span id="block" hidden> &middot; <b id="block-name"></b></span></footer>
   <script type="module" src="block.js"></script>

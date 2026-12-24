@@ -7,12 +7,13 @@ use deepwork_core::protocol::{BlockStatus, CooldownPhase, UnlockScope};
 use deepwork_core::{format_clock, format_time};
 
 use super::exit_cooldown::format_grace_remaining;
-use super::timed::{MIN_EXPIRY_WARNING_SECONDS, set_timed_control_visible, timed_status_region};
+use super::timed::{MIN_EXPIRY_WARNING_SECONDS, timed_status_region};
 use super::timers::attach_periodic_timer;
 use super::unlock::UnlockSubmit;
 use super::{big_button, dialog_shell, vbox};
 use crate::util::{
     AsyncFocusGuard, FormError, log_and_format_client_error, present_dialog_with_focus,
+    set_visible_with_fallback,
 };
 use crate::window::Ctx;
 
@@ -275,21 +276,21 @@ impl CooldownDialogController {
         }
 
         if view.primary_label.is_none() {
-            set_timed_control_visible(
+            set_visible_with_fallback(
                 &self.primary_btn,
                 false,
                 &[self.cancel_btn.upcast_ref(), self.extend_btn.upcast_ref()],
             );
         }
         if !view.show_extend {
-            set_timed_control_visible(
+            set_visible_with_fallback(
                 &self.extend_btn,
                 false,
                 &[self.primary_btn.upcast_ref(), self.cancel_btn.upcast_ref()],
             );
         }
         if !view.show_cancel {
-            set_timed_control_visible(
+            set_visible_with_fallback(
                 &self.cancel_btn,
                 false,
                 &[self.primary_btn.upcast_ref(), self.extend_btn.upcast_ref()],
