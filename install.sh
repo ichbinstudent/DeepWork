@@ -66,7 +66,7 @@ if [[ -f extension/native-messaging/deepwork-native-host.sh ]]; then
 fi
 if [[ -d extension ]]; then
     $SUDO install -d -m755 "$DATADIR/deepwork/extension/icons" "$DATADIR/deepwork/extension/src"
-    for ext_file in manifest.json manifest.firefox.json block.html block.css block.js popup.html popup.css popup.js; do
+    for ext_file in manifest.json manifest.firefox.json tokens.css block.html block.css block.js popup.html popup.css popup.js; do
         if [[ -f "extension/$ext_file" ]]; then
             $SUDO install -Dm644 "extension/$ext_file" "$DATADIR/deepwork/extension/$ext_file"
         fi

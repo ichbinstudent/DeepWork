@@ -233,14 +233,14 @@ fn toast_message_formats_errors_and_alerts() {
 }
 
 #[test]
-fn no_window_shadow_css_targets_window_decoration() {
+fn no_window_shadow_css_targets_csd_windows() {
     assert!(
-        NO_WINDOW_SHADOW_CSS.contains("window decoration"),
-        "must target the decoration node of windows"
+        NO_WINDOW_SHADOW_CSS.contains("window.csd"),
+        "must target GTK's CSD window node"
     );
     assert!(
         NO_WINDOW_SHADOW_CSS.contains("box-shadow: none"),
-        "must clear the decoration's box-shadow"
+        "must clear the CSD window's box-shadow"
     );
 }
 

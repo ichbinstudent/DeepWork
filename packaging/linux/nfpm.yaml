@@ -61,6 +61,9 @@ contents:
   - src: extension/manifest.firefox.json
     dst: /usr/share/deepwork/extension/manifest.firefox.json
     file_info: { mode: 0644 }
+  - src: extension/tokens.css
+    dst: /usr/share/deepwork/extension/tokens.css
+    file_info: { mode: 0644 }
   - src: extension/block.html
     dst: /usr/share/deepwork/extension/block.html
     file_info: { mode: 0644 }

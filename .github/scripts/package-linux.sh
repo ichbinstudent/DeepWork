@@ -35,7 +35,7 @@ mkdir -p "$work/$name/bin" "$work/$name/assets" \
 cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$work/$name/bin/"
 cp -R data "$work/$name/"
 cp assets/icon.svg "$work/$name/assets/"
-cp extension/manifest.json extension/manifest.firefox.json \
+cp extension/manifest.json extension/manifest.firefox.json extension/tokens.css \
     extension/block.html extension/block.css extension/block.js \
     extension/popup.html extension/popup.css extension/popup.js \
     "$work/$name/extension/"

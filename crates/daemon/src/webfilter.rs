@@ -776,7 +776,8 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-/// The browser extension's block page has the same style.
+/// The browser extension's block page has the same tokens and style.
+const BLOCK_PAGE_TOKENS: &str = include_str!("../../../extension/tokens.css");
 const BLOCK_PAGE_STYLE: &str = include_str!("../../../extension/block.css");
 
 /// This page doesn't count down, so it shows no seconds.
@@ -847,7 +848,7 @@ pub fn block_page(host: &str, meta: Option<&BlockMeta>, now: f64) -> String {
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>Blocked &mdash; DeepWork</title><style>{BLOCK_PAGE_STYLE}</style></head><body><main>\
+         <title>Blocked &mdash; DeepWork</title><style>{BLOCK_PAGE_TOKENS}{BLOCK_PAGE_STYLE}</style></head><body><main>\
          <div class=dial><svg viewBox=\"0 0 240 240\" aria-hidden=\"true\">\
          <circle class=halo cx=120 cy=120 r=111 /><circle class=track cx=120 cy=120 r=104 />\
          <circle class=left cx=120 cy=120 r=104 pathLength=100 style=\"--left:{ring:.1}\" />{dial}</div>\

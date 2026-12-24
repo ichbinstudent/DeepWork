@@ -112,7 +112,7 @@ pwsh -NoProfile -File .github/scripts/test-windows-e2e-stop-block.ps1
 Requires Node.js (matches the `.github/workflows/ci.yml` `portable` job):
 
 ```sh
-node --test extension/tests/rules.test.mjs
+node --test extension/tests/*.test.mjs
 ```
 
 ### Linux Desktop Metadata (`data/`)
@@ -144,7 +144,7 @@ If [`just`](https://github.com/casey/just) is installed, the root `justfile` pro
 - `just deny` — `cargo-deny` check
 - `just check-ps1` — `.github/scripts/*.ps1` ASCII and AST check
 - `just test-ps1` — Windows E2E Defender fallback unit test and stop-block helper test (`.github/scripts/test-windows-e2e-defender.ps1` and `.github/scripts/test-windows-e2e-stop-block.ps1`, cross-platform with `pwsh`)
-- `just test-extension` — browser extension tests (`node --test extension/tests/rules.test.mjs`, when `node` is installed)
+- `just test-extension` — browser extension tests (`node --test extension/tests/*.test.mjs`, when `node` is installed)
 - `just check-linux-meta` — `desktop-file-validate` and `appstreamcli`
 - `just shellcheck` — `shellcheck` across `.githooks/pre-commit` and repository shell scripts
 - `just actionlint` — `actionlint` across `.github/workflows/*.yml`

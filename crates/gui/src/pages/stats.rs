@@ -121,19 +121,9 @@ pub(crate) fn resolve_date_range(
 /// Project a `DayStats` record for either all blocks (`None`) or a specific
 /// block ID (`Some(id)`).
 pub(crate) fn project_day_for_block(day: &DayStats, block_id: Option<&str>) -> DayStats {
-    let Some(id) = block_id else {
-        return day.clone();
-    };
-    let Some(b) = day.blocks.get(id) else {
-        return DayStats::default();
-    };
-    DayStats {
-        focus_seconds: b.focus_seconds,
-        blocked_apps: b.blocked_apps,
-        apps: b.apps.clone(),
-        blocked_websites: b.blocked_websites,
-        websites: b.websites.clone(),
-        blocks: BTreeMap::new(),
+    match block_id {
+        Some(id) => day.project_block(id, false),
+        None => day.clone(),
     }
 }
 
@@ -418,26 +408,36 @@ pub(crate) fn top_blocked_websites(stats: &Stats, now: f64, limit: usize) -> Vec
     top_blocked_websites_for_dates(stats, &dates, None, limit)
 }
 
+fn top_blocked_for_dates(
+    stats: &Stats,
+    dates: &[String],
+    block_id: Option<&str>,
+    limit: usize,
+    select: impl Fn(DayStats) -> BTreeMap<String, u32>,
+) -> Vec<(String, u32)> {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for key in dates {
+        if let Some(day) = stats.get(key) {
+            let proj = project_day_for_block(day, block_id);
+            for (item, count) in select(proj) {
+                let entry = counts.entry(item).or_default();
+                *entry = entry.saturating_add(count);
+            }
+        }
+    }
+    let mut items: Vec<_> = counts.into_iter().collect();
+    items.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    items.truncate(limit);
+    items
+}
+
 pub(crate) fn top_blocked_websites_for_dates(
     stats: &Stats,
     dates: &[String],
     block_id: Option<&str>,
     limit: usize,
 ) -> Vec<(String, u32)> {
-    let mut sites: BTreeMap<String, u32> = BTreeMap::new();
-    for key in dates {
-        if let Some(day) = stats.get(key) {
-            let proj = project_day_for_block(day, block_id);
-            for (domain, count) in proj.websites {
-                let entry = sites.entry(domain).or_default();
-                *entry = entry.saturating_add(count);
-            }
-        }
-    }
-    let mut sites: Vec<_> = sites.into_iter().collect();
-    sites.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    sites.truncate(limit);
-    sites
+    top_blocked_for_dates(stats, dates, block_id, limit, |proj| proj.websites)
 }
 
 pub(crate) fn top_blocked_apps_for_dates(
@@ -446,20 +446,7 @@ pub(crate) fn top_blocked_apps_for_dates(
     block_id: Option<&str>,
     limit: usize,
 ) -> Vec<(String, u32)> {
-    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-    for key in dates {
-        if let Some(day) = stats.get(key) {
-            let proj = project_day_for_block(day, block_id);
-            for (app, count) in proj.apps {
-                let entry = counts.entry(app).or_default();
-                *entry = entry.saturating_add(count);
-            }
-        }
-    }
-    let mut apps_vec: Vec<_> = counts.into_iter().collect();
-    apps_vec.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    apps_vec.truncate(limit);
-    apps_vec
+    top_blocked_for_dates(stats, dates, block_id, limit, |proj| proj.apps)
 }
 
 pub(crate) fn format_stats_json(stats: &Stats) -> Result<String, serde_json::Error> {

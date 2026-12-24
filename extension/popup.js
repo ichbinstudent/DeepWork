@@ -1,3 +1,5 @@
+import { formatPopupStatusAnnouncement } from "./src/countdown.js";
+import { hasRuntimeMessaging, sendRuntimeMessage } from "./src/messaging.js";
 import { describeConnectionError } from "./src/popup_helpers.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -13,6 +15,13 @@ const retryBtn = document.getElementById("retry-btn");
 const copyIdBtn = document.getElementById("copy-id-btn");
 const feedbackEl = document.getElementById("action-feedback");
 const hintEl = document.getElementById("hint");
+const statusAnnouncementEl = document.getElementById("status-announcement");
+
+function announce(message) {
+  if (statusAnnouncementEl) {
+    statusAnnouncementEl.textContent = message;
+  }
+}
 
 let currentExtensionId = "";
 let feedbackTimer = null;
@@ -35,23 +44,15 @@ function showFeedback(message) {
   }
 }
 
-function sendRuntimeMessage(payload) {
-  return new Promise((resolve) => {
-    if (!api?.runtime?.sendMessage) {
-      resolve(null);
-      return;
-    }
-    try {
-      const maybePromise = api.runtime.sendMessage(payload, (reply) => {
-        resolve(reply ?? null);
-      });
-      if (maybePromise && typeof maybePromise.then === "function") {
-        maybePromise.then((reply) => resolve(reply ?? null)).catch(() => resolve(null));
-      }
-    } catch {
-      resolve(null);
-    }
-  });
+async function safeSendRuntimeMessage(payload) {
+  if (!hasRuntimeMessaging()) {
+    return null;
+  }
+  try {
+    return (await sendRuntimeMessage(payload)) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function render(status) {
@@ -63,19 +64,29 @@ function render(status) {
     activeEl.textContent = "Unavailable";
     ruleCountEl.textContent = "0";
     fallbackRowEl.hidden = true;
-
     const { summary, detail } = describeConnectionError(status?.lastError);
-    errorSummaryEl.textContent = summary;
-    if (detail) {
-      errorDetailEl.textContent = `Details: ${detail}`;
-      errorDetailEl.hidden = false;
-    } else {
-      errorDetailEl.textContent = "";
-      errorDetailEl.hidden = true;
+    if (errorSummaryEl) {
+      errorSummaryEl.textContent = summary;
     }
-    copyIdBtn.hidden = !currentExtensionId;
-    troubleshootEl.hidden = false;
-    hintEl.hidden = true;
+    if (errorDetailEl) {
+      if (detail) {
+        errorDetailEl.textContent = `Details: ${detail}`;
+        errorDetailEl.hidden = false;
+      } else {
+        errorDetailEl.textContent = "";
+        errorDetailEl.hidden = true;
+      }
+    }
+    if (copyIdBtn) {
+      copyIdBtn.hidden = !currentExtensionId;
+    }
+    if (troubleshootEl) {
+      troubleshootEl.hidden = false;
+    }
+    if (hintEl) {
+      hintEl.hidden = Boolean(troubleshootEl);
+    }
+    announce(formatPopupStatusAnnouncement(status));
     return;
   }
 
@@ -84,14 +95,19 @@ function render(status) {
   activeEl.textContent = status.active ? "Active" : "Idle";
   ruleCountEl.textContent = String(status.dnrRuleCount || status.blockedRuleCount || 0);
   fallbackRowEl.hidden = !status.needsWebNavigationFallback;
-  troubleshootEl.hidden = true;
-  hintEl.hidden = false;
-  hintEl.textContent =
-    "Read-only companion extension. Manage blocks in the DeepWork desktop app.";
+  if (troubleshootEl) {
+    troubleshootEl.hidden = true;
+  }
+  if (hintEl) {
+    hintEl.hidden = false;
+    hintEl.textContent =
+      "Read-only companion extension. Manage blocks in the DeepWork desktop app.";
+  }
+  announce(formatPopupStatusAnnouncement(status));
 }
 
 async function refreshStatus() {
-  const status = await sendRuntimeMessage({ type: "get_status" });
+  const status = await safeSendRuntimeMessage({ type: "get_status" });
   render(status);
 }
 
@@ -114,7 +130,7 @@ async function copyText(text) {
 retryBtn?.addEventListener("click", async () => {
   retryBtn.disabled = true;
   showFeedback("Reconnecting…");
-  await sendRuntimeMessage({ type: "retry_connection" });
+  await safeSendRuntimeMessage({ type: "retry_connection" });
   setTimeout(async () => {
     await refreshStatus();
     retryBtn.disabled = false;

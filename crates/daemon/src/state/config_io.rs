@@ -15,7 +15,7 @@ use super::blocks::{
     apply_block_config_transition, check_protection, commitment_weakening_error,
     locked_weakening_error,
 };
-use super::sessions::{merge_block_day_stats, prune_sessions_vec};
+use super::sessions::{merge_day_stats, prune_sessions_vec};
 use super::{Daemon, MAX_BLOCKS, MAX_STATS_WEBSITES_PER_DAY, MAX_TOTAL_WEBSITES, R, RequestError};
 
 const MAX_IMPORT_ID_LEN: usize = 128;
@@ -594,26 +594,7 @@ impl Daemon {
                 for (date, imp) in imported {
                     merged
                         .entry(date)
-                        .and_modify(|cur| {
-                            cur.focus_seconds = cur.focus_seconds.max(imp.focus_seconds);
-                            cur.blocked_apps = cur.blocked_apps.max(imp.blocked_apps);
-                            for (app, count) in &imp.apps {
-                                let entry = cur.apps.entry(app.clone()).or_default();
-                                *entry = (*entry).max(*count);
-                            }
-                            cur.blocked_websites = cur.blocked_websites.max(imp.blocked_websites);
-                            for (site, count) in &imp.websites {
-                                if let Some(existing) = cur.websites.get_mut(site) {
-                                    *existing = (*existing).max(*count);
-                                } else if cur.websites.len() < MAX_STATS_WEBSITES_PER_DAY {
-                                    cur.websites.insert(site.clone(), *count);
-                                }
-                            }
-                            for (bid, bimp) in &imp.blocks {
-                                let bcur = cur.blocks.entry(bid.clone()).or_default();
-                                merge_block_day_stats(bcur, bimp, MAX_STATS_WEBSITES_PER_DAY);
-                            }
-                        })
+                        .and_modify(|cur| merge_day_stats(cur, &imp, MAX_STATS_WEBSITES_PER_DAY))
                         .or_insert(imp);
                     report.stats_days_merged += 1;
                 }

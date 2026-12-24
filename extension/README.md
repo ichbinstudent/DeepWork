@@ -76,5 +76,5 @@ The installer does this. By hand:
 ## Running Extension Tests
 
 ```sh
-node --test extension/tests/rules.test.mjs
+node --test extension/tests/*.test.mjs
 ```

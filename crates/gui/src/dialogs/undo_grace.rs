@@ -6,11 +6,13 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 use deepwork_core::protocol::BlockStatus;
 
-use super::timed::{MIN_EXPIRY_WARNING_SECONDS, set_timed_control_sensitive, timed_status_region};
+use super::timed::{MIN_EXPIRY_WARNING_SECONDS, timed_status_region};
 use super::timers::attach_periodic_timer;
 use super::{dialog_shell, vbox};
 use crate::a11y;
-use crate::util::{AsyncFocusGuard, FormError, present_dialog_with_focus};
+use crate::util::{
+    AsyncFocusGuard, FormError, present_dialog_with_focus, set_sensitive_with_fallback,
+};
 use crate::window::Ctx;
 
 const UNDO_GRACE_WARNING_SECONDS: f64 = MIN_EXPIRY_WARNING_SECONDS;
@@ -178,7 +180,7 @@ pub(super) fn confirm_undo_grace(ctx: &Rc<Ctx>, block: &BlockStatus) {
             let view = describe_undo_grace(b.undo_grace_until, now, b.config.lock);
             countdown.set_label(&view.countdown);
             detail.set_label(&view.detail);
-            set_timed_control_sensitive(
+            set_sensitive_with_fallback(
                 &undo,
                 view.can_undo && !in_flight.get(),
                 &[keep.upcast_ref()],

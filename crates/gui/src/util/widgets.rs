@@ -4,6 +4,15 @@ use adw::prelude::*;
 use deepwork_core::model::LockKind;
 use gtk::gdk;
 
+/// Remove GTK's CSD shadow margin from a libadwaita window.
+///
+/// Libadwaita windows keep their real header bars in the content and use an
+/// invisible titlebar placeholder. Disabling decorations hides only that
+/// placeholder, while also removing the invisible edge-resize grips.
+pub fn remove_window_shadow(window: &impl IsA<gtk::Window>) {
+    window.set_decorated(false);
+}
+
 pub fn color_rgba_for_theme(name: &str, dark: bool) -> gdk::RGBA {
     let hex = crate::theme::block_color_hex(name, dark);
     gdk::RGBA::parse(hex).unwrap_or(gdk::RGBA::BLUE)
