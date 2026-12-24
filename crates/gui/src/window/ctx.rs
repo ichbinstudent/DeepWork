@@ -9,6 +9,7 @@ use deepwork_core::client;
 
 use crate::announce::Announcer;
 use crate::audio::AudioController;
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
@@ -96,6 +97,7 @@ pub(crate) fn plain_toast(msg: &str) -> adw::Toast {
 pub struct Ctx {
     pub store: Rc<Store>,
     pub hotkeys: Rc<HotkeyController>,
+    pub dnd: Rc<DndController>,
     pub audio: Rc<AudioController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
@@ -114,9 +116,11 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         store: Rc<Store>,
         hotkeys: Rc<HotkeyController>,
+        dnd: Rc<DndController>,
         audio: Rc<AudioController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
@@ -127,6 +131,7 @@ impl Ctx {
         let ctx = Rc::new(Self {
             store,
             hotkeys,
+            dnd,
             audio,
             window,
             toasts,
