@@ -19,11 +19,7 @@ impl HooksSection {
         let group = adw::PreferencesGroup::builder()
             .title("Automation hooks")
             .description(
-                "Run shell commands under your user account when blocks or breaks start and end \
-                 (with DEEPWORK_EVENT, DEEPWORK_EVENT_SEQ, DEEPWORK_EVENT_TS, DEEPWORK_BLOCK_ID, \
-                 and DEEPWORK_BLOCK_NAME set). GUI-managed hooks only run while DeepWork is open \
-                 or running in --background tray mode; for headless setups, subscribe to \
-                 “deepworkctl events --json --follow”.",
+                "Run shell commands under your user account when focus blocks or breaks start and end.",
             )
             .build();
 
@@ -71,6 +67,43 @@ impl HooksSection {
 
         let initial_global = state.borrow().global.clone();
         populate_hook_rows(&group, &initial_global, true, on_change, test_context);
+
+        let help_row = adw::ExpanderRow::builder()
+            .title("Environment variables and headless usage")
+            .subtitle("Available DEEPWORK_* variables and CLI event streaming")
+            .build();
+        for (var_name, desc) in [
+            (
+                "DEEPWORK_EVENT",
+                "Event kind (block_started, block_ended, break_started, or break_ended)",
+            ),
+            (
+                "DEEPWORK_EVENT_SEQ",
+                "Monotonic daemon event sequence number",
+            ),
+            ("DEEPWORK_EVENT_TS", "Event timestamp in Unix seconds"),
+            ("DEEPWORK_BLOCK_ID", "Focus block identifier"),
+            ("DEEPWORK_BLOCK_NAME", "Focus block display name"),
+        ] {
+            let item = adw::ActionRow::builder()
+                .title(var_name)
+                .subtitle(desc)
+                .activatable(false)
+                .selectable(false)
+                .build();
+            help_row.add_row(&item);
+        }
+        let headless_row = adw::ActionRow::builder()
+            .title("Background and headless setups")
+            .subtitle(
+                "GUI-managed hooks run while DeepWork is open or in --background tray mode. \
+                 For headless automation, run: deepworkctl events --json --follow",
+            )
+            .activatable(false)
+            .selectable(false)
+            .build();
+        help_row.add_row(&headless_row);
+        group.add(&help_row);
 
         Self { group }
     }

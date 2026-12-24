@@ -660,3 +660,82 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         crate::util::tests::pump_events();
     });
 }
+
+#[test]
+fn hooks_section_has_short_description_and_collapsible_env_var_help() {
+    use adw::prelude::*;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let section = super::hooks::HooksSection::new(&ctx);
+        let group = section.widget();
+
+        let desc = group.description().expect("group should have description");
+        assert!(
+            !desc.contains("DEEPWORK_EVENT"),
+            "group description should stay concise and not inline env var docs: {desc:?}"
+        );
+
+        fn collect_texts(root: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(row) = root.downcast_ref::<adw::ActionRow>() {
+                out.push(row.title().to_string());
+                if let Some(sub) = row.subtitle() {
+                    out.push(sub.to_string());
+                }
+            }
+            if let Some(exp) = root.downcast_ref::<adw::ExpanderRow>() {
+                out.push(exp.title().to_string());
+                out.push(exp.subtitle().to_string());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                collect_texts(&c, out);
+                child = c.next_sibling();
+            }
+        }
+
+        fn find_expander(root: &gtk::Widget) -> Option<adw::ExpanderRow> {
+            if let Some(exp) = root.downcast_ref::<adw::ExpanderRow>() {
+                return Some(exp.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_expander(&c) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+
+        let expander = find_expander(group.upcast_ref())
+            .expect("HooksSection should contain a collapsible ExpanderRow");
+        assert!(
+            !expander.is_expanded(),
+            "help ExpanderRow should start collapsed"
+        );
+
+        let mut texts = Vec::new();
+        collect_texts(expander.upcast_ref(), &mut texts);
+        let joined = texts.join("\n");
+        for expected in [
+            "DEEPWORK_EVENT",
+            "DEEPWORK_EVENT_SEQ",
+            "DEEPWORK_EVENT_TS",
+            "DEEPWORK_BLOCK_ID",
+            "DEEPWORK_BLOCK_NAME",
+            "deepworkctl events --json --follow",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "ExpanderRow should document {expected}, got:\n{joined}"
+            );
+        }
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}

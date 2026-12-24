@@ -4,6 +4,7 @@
 //! pool with per-hook timeouts so slow or hung scripts never freeze the GTK UI
 //! or stall daemon event polling.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -21,10 +22,23 @@ pub const HOOK_EVENTS: &[(&str, &str)] = &[
     ("break_ended", "On break end"),
 ];
 
+/// Map a raw hook event key (e.g. `"block_started"`) to its human-readable title.
+pub fn hook_event_title(kind: &str) -> &'static str {
+    HOOK_EVENTS
+        .iter()
+        .find(|&&(k, _)| k == kind)
+        .map_or("Automation hook", |&(_, title)| title)
+}
+
 const HOOK_WORKERS: usize = 4;
 const MAX_PENDING_HOOKS: usize = 64;
+const MAX_PENDING_FAILURES: usize = 32;
 const MAX_CAPTURED_BYTES: usize = 16 * 1024;
+const MAX_SUMMARY_PREVIEW_CHARS: usize = 200;
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Default minimum interval between desktop notifications for the same hook event kind.
+pub const HOOK_FAILURE_THROTTLE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Environment variables injected into every spawned hook process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +72,30 @@ impl HookEnv {
     }
 }
 
+fn preview_output(raw: &str, max_chars: usize) -> Option<String> {
+    let mut normalized = String::new();
+    for word in raw.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().count() <= max_chars {
+        return Some(normalized);
+    }
+    let truncated: String = normalized.chars().take(max_chars).collect();
+    Some(format!("{}…", truncated.trim_end()))
+}
+
 /// Result of running a single hook command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRunResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub stdout: String,
     pub stderr: String,
     pub error: Option<String>,
 }
@@ -76,24 +109,68 @@ impl HookRunResult {
         if let Some(err) = &self.error {
             return format!("Failed to run hook: {err}");
         }
-        let stderr = self.stderr.trim();
-        if self.timed_out {
-            if stderr.is_empty() {
-                format!("Timed out after {timeout_secs}s and was terminated.")
-            } else {
-                format!("Timed out after {timeout_secs}s — stderr: {stderr}")
+        let stdout = preview_output(&self.stdout, MAX_SUMMARY_PREVIEW_CHARS);
+        let stderr = preview_output(&self.stderr, MAX_SUMMARY_PREVIEW_CHARS);
+        let base = if self.timed_out {
+            if stdout.is_none() && stderr.is_none() {
+                return format!("Timed out after {timeout_secs}s and was terminated.");
             }
+            format!("Timed out after {timeout_secs}s")
         } else {
-            let status = match self.exit_code {
+            match self.exit_code {
                 Some(code) => format!("Exited with status {code}"),
                 None => "Terminated by signal".to_string(),
-            };
-            if stderr.is_empty() {
-                status
-            } else {
-                format!("{status} — stderr: {stderr}")
             }
+        };
+
+        let mut summary = base;
+        if let Some(out) = stdout {
+            summary.push_str(" — stdout: ");
+            summary.push_str(&out);
         }
+        if let Some(err) = stderr {
+            summary.push_str(" — stderr: ");
+            summary.push_str(&err);
+        }
+        summary
+    }
+}
+
+/// Failure report emitted by [`HookRunner`] when a live hook fails, times out,
+/// or is dropped due to a full queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookFailure {
+    pub event: String,
+    pub title: String,
+    pub summary: String,
+}
+
+/// Per-event rate limiter for live hook failure notifications.
+pub struct HookFailureThrottle {
+    min_interval: Duration,
+    last_sent: HashMap<String, Instant>,
+}
+
+impl HookFailureThrottle {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_sent: HashMap::new(),
+        }
+    }
+
+    pub fn allow(&mut self, event: &str) -> bool {
+        self.allow_at(event, Instant::now())
+    }
+
+    pub fn allow_at(&mut self, event: &str, now: Instant) -> bool {
+        if let Some(&prev) = self.last_sent.get(event)
+            && now.saturating_duration_since(prev) < self.min_interval
+        {
+            return false;
+        }
+        self.last_sent.insert(event.to_string(), now);
+        true
     }
 }
 
@@ -108,33 +185,41 @@ struct HookJob {
 #[derive(Clone)]
 pub struct HookRunner {
     tx: async_channel::Sender<HookJob>,
+    failure_tx: async_channel::Sender<HookFailure>,
 }
 
 impl HookRunner {
-    pub fn new() -> Self {
+    pub fn new() -> (Self, async_channel::Receiver<HookFailure>) {
         Self::with_capacity(HOOK_WORKERS, MAX_PENDING_HOOKS)
     }
 
-    fn with_capacity(workers: usize, queue_capacity: usize) -> Self {
+    fn with_capacity(
+        workers: usize,
+        queue_capacity: usize,
+    ) -> (Self, async_channel::Receiver<HookFailure>) {
         let (tx, rx) = async_channel::bounded::<HookJob>(queue_capacity.max(1));
+        let (failure_tx, failure_rx) = async_channel::bounded::<HookFailure>(MAX_PENDING_FAILURES);
         for _ in 0..workers.max(1) {
             let rx = rx.clone();
+            let failure_tx = failure_tx.clone();
             std::thread::spawn(move || {
                 while let Ok(job) = rx.recv_blocking() {
                     let result = run_hook_command(&job.command, &job.env, job.timeout);
                     if let Some(on_done) = job.on_done {
                         on_done(result);
                     } else if !result.is_success() {
-                        eprintln!(
-                            "deepwork: hook for {} failed: {}",
-                            job.env.event,
-                            result.format_summary(job.timeout.as_secs().max(1) as u32)
-                        );
+                        let summary = result.format_summary(job.timeout.as_secs().max(1) as u32);
+                        eprintln!("deepwork: hook for {} failed: {}", job.env.event, summary);
+                        let _ = failure_tx.try_send(HookFailure {
+                            title: hook_event_title(&job.env.event).to_string(),
+                            event: job.env.event,
+                            summary,
+                        });
                     }
                 }
             });
         }
-        Self { tx }
+        (Self { tx, failure_tx }, failure_rx)
     }
 
     /// Dispatch matching global and per-block hooks from the user's `settings.json`.
@@ -167,8 +252,19 @@ impl HookRunner {
     }
 
     fn enqueue(&self, job: HookJob) {
-        if self.tx.try_send(job).is_err() {
-            eprintln!("deepwork: hook queue full; skipping hook execution");
+        if let Err(err) = self.tx.try_send(job) {
+            let dropped = err.into_inner();
+            eprintln!(
+                "deepwork: hook queue full; skipping hook execution for {}",
+                dropped.env.event
+            );
+            if dropped.on_done.is_none() {
+                let _ = self.failure_tx.try_send(HookFailure {
+                    title: hook_event_title(&dropped.env.event).to_string(),
+                    event: dropped.env.event,
+                    summary: "Hook queue is full; skipped running hook.".to_string(),
+                });
+            }
         }
     }
 }
@@ -219,6 +315,7 @@ pub fn run_hook_command(command: &str, env: &HookEnv, timeout: Duration) -> Hook
         return HookRunResult {
             exit_code: None,
             timed_out: false,
+            stdout: String::new(),
             stderr: String::new(),
             error: Some("Hook command is empty.".into()),
         };
@@ -240,6 +337,7 @@ pub fn run_hook_command(command: &str, env: &HookEnv, timeout: Duration) -> Hook
             return HookRunResult {
                 exit_code: None,
                 timed_out: false,
+                stdout: String::new(),
                 stderr: String::new(),
                 error: Some(e.to_string()),
             };
@@ -247,19 +345,23 @@ pub fn run_hook_command(command: &str, env: &HookEnv, timeout: Duration) -> Hook
     };
 
     // Drain stdout and stderr concurrently so large output never deadlocks on full pipes.
-    let _stdout_rx = child.stdout.take().map(spawn_bounded_reader);
+    let stdout_rx = child.stdout.take().map(spawn_bounded_reader);
     let stderr_rx = child.stderr.take().map(spawn_bounded_reader);
 
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stdout = stdout_rx
+                    .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+                    .unwrap_or_default();
                 let stderr = stderr_rx
                     .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
                     .unwrap_or_default();
                 return HookRunResult {
                     exit_code: status.code(),
                     timed_out: false,
+                    stdout,
                     stderr,
                     error: None,
                 };
@@ -268,12 +370,16 @@ pub fn run_hook_command(command: &str, env: &HookEnv, timeout: Duration) -> Hook
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let stdout = stdout_rx
+                        .and_then(|rx| rx.recv_timeout(Duration::from_millis(50)).ok())
+                        .unwrap_or_default();
                     let stderr = stderr_rx
                         .and_then(|rx| rx.recv_timeout(Duration::from_millis(50)).ok())
                         .unwrap_or_default();
                     return HookRunResult {
                         exit_code: None,
                         timed_out: true,
+                        stdout,
                         stderr,
                         error: None,
                     };
@@ -286,6 +392,7 @@ pub fn run_hook_command(command: &str, env: &HookEnv, timeout: Duration) -> Hook
                 return HookRunResult {
                     exit_code: None,
                     timed_out: false,
+                    stdout: String::new(),
                     stderr: String::new(),
                     error: Some(e.to_string()),
                 };

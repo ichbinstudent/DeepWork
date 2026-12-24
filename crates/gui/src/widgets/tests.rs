@@ -175,11 +175,102 @@ fn populate_hook_rows_sets_event_specific_accessible_labels() {
             Rc::new(|| (None, None, 10)),
         );
         assert_eq!(rows.len(), HOOK_EVENTS.len());
-        for (row, &(_kind, title)) in rows.iter().zip(HOOK_EVENTS.iter()) {
+        for (row, &(kind, title)) in rows.iter().zip(HOOK_EVENTS.iter()) {
             let btn = find_button_with_label(row.upcast_ref(), "Test")
                 .expect("hook row should have a Test button");
             assert_eq!(btn.label().as_deref(), Some("Test"));
             assert_accessible_label(&btn, &format!("Test {title}"));
+            let tooltip = btn.tooltip_text().expect("Test button should have tooltip");
+            assert!(
+                tooltip.contains(title),
+                "tooltip should include human-readable title {title:?}, got {tooltip:?}"
+            );
+            assert!(
+                !tooltip.contains(kind),
+                "tooltip must not expose raw event key {kind:?}, got {tooltip:?}"
+            );
         }
+    });
+}
+
+#[test]
+fn populate_hook_rows_commits_dirty_edit_on_test_when_apply_on_button_is_true() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use adw::prelude::*;
+
+    use crate::prefs::HookSet;
+    use crate::util::tests::{pump_events, run_on_gtk_thread};
+
+    fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Some(btn) = root.downcast_ref::<gtk::Button>()
+            && btn.label().as_deref() == Some(label)
+        {
+            return Some(btn.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_button_with_label(&c, label) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    run_on_gtk_thread(|| {
+        let saved: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let group = adw::PreferencesGroup::new();
+        let rows = super::hooks::populate_hook_rows(
+            &group,
+            &HookSet::default(),
+            true,
+            {
+                let saved = saved.clone();
+                Rc::new(move |kind, cmd| {
+                    saved.borrow_mut().push((kind.to_string(), cmd));
+                })
+            },
+            Rc::new(|| (None, None, 5)),
+        );
+
+        let first = &rows[0];
+        first.set_text("echo saved-on-test");
+        pump_events();
+        assert!(
+            saved.borrow().is_empty(),
+            "typing with apply_on_button=true should not save immediately"
+        );
+
+        let btn = find_button_with_label(first.upcast_ref(), "Test").expect("Test button");
+        btn.emit_clicked();
+        pump_events();
+
+        assert_eq!(
+            saved.borrow().as_slice(),
+            &[(
+                "block_started".to_string(),
+                "echo saved-on-test".to_string()
+            )],
+            "clicking Test should commit dirty row edit via on_change"
+        );
+        assert_eq!(first.text().as_str(), "echo saved-on-test");
+
+        // Wait for async test command completion so Test button re-enables, then click again
+        // without editing: should NOT fire a duplicate save.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !btn.is_sensitive() && std::time::Instant::now() < deadline {
+            pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(btn.is_sensitive(), "Test button should re-enable after run");
+        btn.emit_clicked();
+        pump_events();
+        assert_eq!(
+            saved.borrow().len(),
+            1,
+            "clicking Test on a clean row should not trigger a redundant save"
+        );
     });
 }

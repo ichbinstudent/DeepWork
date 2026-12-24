@@ -148,7 +148,6 @@ fn notification_priority(urgency: NotificationUrgency) -> gio::NotificationPrior
     }
 }
 
-#[cfg(any(windows, test))]
 fn toast_message(title: &str, body: &str) -> String {
     if title.is_empty() || title == "DeepWork" {
         body.to_string()
@@ -157,6 +156,17 @@ fn toast_message(title: &str, body: &str) -> String {
     } else {
         format!("{title} — {body}")
     }
+}
+
+fn hook_failure_notification(
+    failure: &hooks::HookFailure,
+) -> (String, String, String, &'static str) {
+    (
+        format!("deepwork-hook-failure-{}", failure.event),
+        format!("Hook failed: {}", failure.title),
+        failure.summary.clone(),
+        "app.open-settings",
+    )
 }
 
 #[cfg(any(not(windows), test))]
@@ -252,6 +262,10 @@ struct App {
     keep_running: Rc<Cell<bool>>,
     /// Unprivileged background runner for user-configured lifecycle hooks.
     hook_runner: hooks::HookRunner,
+    /// Bounded receiver for live hook failures, timeouts, and queue drops.
+    hook_failure_rx: RefCell<Option<async_channel::Receiver<hooks::HookFailure>>>,
+    /// Per-event rate limiter for live hook failure alerts.
+    hook_failure_throttle: RefCell<hooks::HookFailureThrottle>,
 }
 
 impl App {
@@ -373,7 +387,7 @@ impl App {
         body: &str,
         urgency: NotificationUrgency,
         default_action: &str,
-    ) {
+    ) -> bool {
         // GLib's own notifications don't work here, and trying holds up the
         // app for five seconds.
         #[cfg(windows)]
@@ -382,12 +396,36 @@ impl App {
             if !crate::platform::tray::notify(title, body, urgency) && urgency.is_urgent() {
                 let ctx = self.show(None);
                 ctx.toast(&toast_message(title, body));
+                return true;
             }
+            false
         }
         #[cfg(not(windows))]
         {
             let n = build_notification(title, body, urgency, default_action);
             self.app.send_notification(Some(id), &n);
+            false
+        }
+    }
+
+    fn handle_hook_failure(self: &Rc<Self>, failure: hooks::HookFailure) {
+        if !self
+            .hook_failure_throttle
+            .borrow_mut()
+            .allow(&failure.event)
+        {
+            return;
+        }
+        let (id, title, body, action) = hook_failure_notification(&failure);
+        let visible_ctx = self
+            .ui
+            .borrow()
+            .as_ref()
+            .filter(|ctx| ctx.window.is_visible())
+            .cloned();
+        let toasted = self.send(&id, &title, &body, NotificationUrgency::Error, action);
+        if !toasted && let Some(ctx) = visible_ctx {
+            ctx.toast(&toast_message(&title, &body));
         }
     }
 
@@ -699,6 +737,16 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
             })
             .build()
     };
+    let open_settings = {
+        let app = Rc::downgrade(app);
+        gio::ActionEntry::builder("open-settings")
+            .activate(move |_: &adw::Application, _, _| {
+                if let Some(app) = app.upgrade() {
+                    app.show(Some("settings"));
+                }
+            })
+            .build()
+    };
     let toggle_mini_timer = {
         let app = Rc::downgrade(app);
         gio::ActionEntry::builder("toggle-mini-timer")
@@ -716,6 +764,7 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
         about,
         quit,
         open_focus,
+        open_settings,
         toggle_mini_timer,
     ]);
 }
@@ -763,6 +812,19 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
         app.hotkeys.start(gapp, move || {
             if let Some(app) = weak_hotkey_app.upgrade() {
                 app.handle_global_hotkey();
+            }
+        });
+    }
+
+    if let Some(hook_failure_rx) = app.hook_failure_rx.borrow_mut().take() {
+        let weak_app = Rc::downgrade(app);
+        glib::spawn_future_local(async move {
+            while let Ok(failure) = hook_failure_rx.recv().await {
+                if let Some(app) = weak_app.upgrade() {
+                    app.handle_hook_failure(failure);
+                } else {
+                    break;
+                }
             }
         });
     }
@@ -851,6 +913,7 @@ fn main() -> glib::ExitCode {
             }
         });
     }
+    let (hook_runner, hook_failure_rx) = hooks::HookRunner::new();
     let app = Rc::new(App {
         app: adw_app.clone(),
         store,
@@ -859,7 +922,11 @@ fn main() -> glib::ExitCode {
         ui: RefCell::new(None),
         mini_timer: RefCell::new(None),
         keep_running: Rc::new(Cell::new(background)),
-        hook_runner: hooks::HookRunner::new(),
+        hook_runner,
+        hook_failure_rx: RefCell::new(Some(hook_failure_rx)),
+        hook_failure_throttle: RefCell::new(hooks::HookFailureThrottle::new(
+            hooks::HOOK_FAILURE_THROTTLE_INTERVAL,
+        )),
     });
     let skip_first_window = Rc::new(Cell::new(background));
 

@@ -10,7 +10,7 @@ use crate::platform::tray_menu::test_util::block;
 
 use super::{
     APP_ACCELERATORS, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
-    about_version, build_notification, event_urgency, is_cooldown_error,
+    about_version, build_notification, event_urgency, hook_failure_notification, is_cooldown_error,
     notification_default_action, notification_id, notification_priority, toast_message,
     tray_skip_schedule_decision, tray_start_decision,
 };
@@ -382,4 +382,21 @@ fn about_version_marks_zero_major_releases_as_beta() {
     assert_eq!(about_version("0.12.3-rc1"), "0.12.3-rc1 (beta)");
     assert_eq!(about_version("1.0.0"), "1.0.0");
     assert_eq!(about_version("2.4.1"), "2.4.1");
+}
+
+#[test]
+fn hook_failure_notification_uses_human_title_and_open_settings_action() {
+    let failure = crate::hooks::HookFailure {
+        event: "block_started".into(),
+        title: "On block start".into(),
+        summary: "Exited with status 2 — stderr: missing script".into(),
+    };
+    let (id, title, body, action) = hook_failure_notification(&failure);
+    assert_eq!(id, "deepwork-hook-failure-block_started");
+    assert_eq!(title, "Hook failed: On block start");
+    assert!(!title.contains("block_started"));
+    assert_eq!(body, "Exited with status 2 — stderr: missing script");
+    assert_eq!(action, "app.open-settings");
+
+    let _notification = build_notification(&title, &body, NotificationUrgency::Error, action);
 }
