@@ -12,13 +12,13 @@ use super::exit_cooldown::{
     EXIT_COOLDOWN_ANNOUNCE_KEY, ExitCooldownPhase, describe_exit_cooldown_for,
     exit_cooldown_status_box,
 };
-use super::timed::{set_timed_control_sensitive, set_timed_control_visible};
 use super::timers::attach_periodic_timer;
 use super::undo_grace::confirm_undo_grace;
 use super::{dialog_shell, vbox};
 use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, FormError, present_alert_dialog_with_focus, present_dialog_with_focus,
+    set_sensitive_with_fallback, set_visible_with_fallback,
 };
 use crate::window::Ctx;
 
@@ -268,23 +268,23 @@ impl CooldownDialogController {
         self.countdown.set_label(&view.countdown);
         self.detail.set_label(&view.detail);
         let busy = self.phase.get().is_busy();
-        set_timed_control_sensitive(
+        set_sensitive_with_fallback(
             &self.confirm,
             view.can_stop && !busy,
             &[self.keep.upcast_ref()],
         );
-        set_timed_control_visible(
+        set_visible_with_fallback(
             &self.extend,
             view.show_extend,
             &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
         );
-        set_timed_control_sensitive(
+        set_sensitive_with_fallback(
             &self.extend,
             view.show_extend && !busy,
             &[self.confirm.upcast_ref(), self.keep.upcast_ref()],
         );
-        set_timed_control_visible(&self.restart, view.show_restart, &[self.keep.upcast_ref()]);
-        set_timed_control_sensitive(
+        set_visible_with_fallback(&self.restart, view.show_restart, &[self.keep.upcast_ref()]);
+        set_sensitive_with_fallback(
             &self.restart,
             view.show_restart && !busy,
             &[self.keep.upcast_ref()],
