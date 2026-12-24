@@ -31,8 +31,117 @@ export function normalizeHost(raw) {
  * `crates/daemon/src/webfilter.rs`.
  */
 export function sanitizeHostDisplay(raw) {
-  const host = normalizeHost(raw).replace(/[^a-z0-9.-]/g, "");
+  const normalized = normalizeHost(raw);
+  if (!normalized || normalized === "this site") {
+    return "this site";
+  }
+  const host = normalized.replace(/[^a-z0-9.-]/g, "");
   return host || "this site";
+}
+
+/**
+ * Returns `true` when `raw` represents a real hostname rather than empty text
+ * or the `"this site"` placeholder.
+ */
+export function isKnownHost(raw) {
+  const normalized = normalizeHost(raw);
+  return Boolean(normalized && normalized !== "this site");
+}
+
+/**
+ * Validate a navigation target URL for the block page Continue button using
+ * the same protocol/credential/CRLF standards as `resolveSafeRedirect`.
+ *
+ * Falls back to `https://<fallbackHost>/` when `rawUrl` is missing or invalid
+ * and `fallbackHost` is a known valid hostname. Returns `null` if neither
+ * produces a safe HTTP/HTTPS URL.
+ */
+export function resolveSafeTargetUrl(rawUrl, fallbackHost = "") {
+  if (typeof rawUrl === "string") {
+    const cleaned = rawUrl.replace(/[\r\n]/g, "").trim();
+    if (cleaned) {
+      try {
+        const parsed = new URL(cleaned);
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          !parsed.username &&
+          !parsed.password &&
+          normalizeHost(parsed.hostname)
+        ) {
+          return parsed.href;
+        }
+      } catch {
+        // Fall through to fallbackHost.
+      }
+    }
+  }
+
+  if (isKnownHost(fallbackHost)) {
+    const sanitized = sanitizeHostDisplay(fallbackHost);
+    if (sanitized && sanitized !== "this site") {
+      try {
+        const fallback = new URL(`https://${sanitized}/`);
+        if (
+          fallback.protocol === "https:" &&
+          !fallback.username &&
+          !fallback.password &&
+          normalizeHost(fallback.hostname)
+        ) {
+          return fallback.href;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolve live block-page context from an optional requested host, a tracked
+ * per-tab navigation record, and the current daemon `ExtensionState`.
+ */
+export function resolveBlockContext({
+  requestedHost = "",
+  tracked = null,
+  state = null,
+  connected = false,
+  now = Date.now() / 1000,
+} = {}) {
+  const reqHost = isKnownHost(requestedHost) ? normalizeHost(requestedHost) : "";
+  const trackedHost = isKnownHost(tracked?.host) ? normalizeHost(tracked.host) : "";
+  const trackedMatchesRequest =
+    Boolean(tracked) &&
+    (!reqHost ||
+      (trackedHost && (hostMatches(trackedHost, reqHost) || hostMatches(reqHost, trackedHost))));
+
+  const host = trackedMatchesRequest ? trackedHost || reqHost : reqHost;
+  const targetUrl = resolveSafeTargetUrl(trackedMatchesRequest ? tracked?.url : null, host);
+  const evalUrl = targetUrl || (host ? `https://${host}/` : null);
+
+  let blocked = null;
+  let meta = null;
+  if (state) {
+    if (!state.active) {
+      blocked = false;
+    } else if (evalUrl) {
+      const decision = evaluateNavigation(evalUrl, state);
+      blocked = Boolean(decision.blocked);
+      meta = decision.blocked ? decision.meta || null : null;
+    } else {
+      blocked = true;
+    }
+  }
+
+  return {
+    blocked,
+    host,
+    targetUrl,
+    meta,
+    connected: Boolean(connected),
+    now: typeof state?.now === "number" ? state.now : now,
+  };
 }
 
 /**
