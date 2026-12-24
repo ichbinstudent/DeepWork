@@ -917,68 +917,9 @@ pub(super) fn visit_effective_websites_with<'a>(
 fn visit_effective_websites_tagged<'a>(
     cfg: &'a BlockConfig,
     custom_lists: &'a [deepwork_core::model::CustomList],
-    mut f: impl FnMut(&'a str, bool),
+    f: impl FnMut(&'a str, bool),
 ) {
-    let bare_exceptions: Option<HashSet<&str>> =
-        (cfg.website_mode == WebsiteMode::Block && !cfg.website_exceptions.is_empty()).then(|| {
-            cfg.website_exceptions
-                .iter()
-                .filter(|w| is_bare_domain_rule(w))
-                .map(String::as_str)
-                .collect()
-        });
-    let path_exceptions: Vec<&str> = if cfg.website_mode == WebsiteMode::Block {
-        cfg.website_exceptions
-            .iter()
-            .filter(|w| is_path_or_wildcard_rule(w))
-            .map(String::as_str)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let excluded = |w: &str| {
-        if bare_exceptions
-            .as_ref()
-            .is_some_and(|ex| domain_matches_set(website_rule_host(w), ex))
-        {
-            return true;
-        }
-        is_path_or_wildcard_rule(w)
-            && path_exceptions
-                .iter()
-                .any(|ex| website_rule_covered_by(w, ex))
-    };
-    if cfg.website_mode == WebsiteMode::Block {
-        for w in &cfg.websites {
-            if !excluded(w.as_str()) {
-                f(w.as_str(), true);
-            }
-        }
-    }
-    for l in cfg.effective_lists() {
-        if cfg.lock == LockKind::Hardcore && l.id == HARDCORE_LIST {
-            for &w in l.websites {
-                f(w, false);
-            }
-        } else {
-            for &w in l.websites {
-                if !excluded(w) {
-                    f(w, false);
-                }
-            }
-        }
-    }
-    if !custom_lists.is_empty() {
-        for id in &cfg.lists {
-            if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
-                for w in &cl.websites {
-                    if !excluded(w.as_str()) {
-                        f(w.as_str(), false);
-                    }
-                }
-            }
-        }
-    }
+    cfg.visit_effective_websites_tagged(custom_lists, f);
 }
 
 fn order_locked_sites_inner(

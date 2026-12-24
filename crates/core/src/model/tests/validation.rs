@@ -1636,3 +1636,343 @@ fn classify_usage_limit_meterability_covers_rules_and_platforms() {
             .has_meterable_rules()
     );
 }
+
+#[test]
+fn unsupported_reason_covers_all_flag_combinations() {
+    // Meterable rules return None regardless of unmetered rules.
+    let meterable = UsageLimitMeterability {
+        platform_supports_apps: true,
+        platform_supports_websites: true,
+        has_app_rules: true,
+        has_bare_domain_rules: false,
+        has_path_or_wildcard_rules: true,
+        has_window_title_rules: true,
+    };
+    assert_eq!(meterable.unsupported_reason("Linux"), None);
+
+    // Unsupported platform (neither apps nor websites supported).
+    let no_platform = UsageLimitMeterability {
+        platform_supports_apps: false,
+        platform_supports_websites: false,
+        has_app_rules: true,
+        has_bare_domain_rules: true,
+        has_path_or_wildcard_rules: false,
+        has_window_title_rules: false,
+    };
+    assert_eq!(
+        no_platform.unsupported_reason("macOS").as_deref(),
+        Some("Automatic daily usage limits aren't available on macOS yet.")
+    );
+
+    // Empty block across all supported platform shapes.
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Linux")
+        .as_deref(),
+        Some(
+            "Add at least an app or a whole website (like reddit.com) before turning on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: false,
+            ..Default::default()
+        }
+        .unsupported_reason("Windows")
+        .as_deref(),
+        Some("Add at least an app before turning on a daily usage limit.")
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: false,
+            platform_supports_websites: true,
+            ..Default::default()
+        }
+        .unsupported_reason("BSD")
+        .as_deref(),
+        Some(
+            "Add at least a whole website (like reddit.com) before turning on a daily usage limit."
+        )
+    );
+
+    // Single-cause platform gaps.
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: false,
+            has_bare_domain_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Windows")
+        .as_deref(),
+        Some(
+            "Automatic website usage limits aren't available on Windows yet. Add an app to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: false,
+            platform_supports_websites: true,
+            has_app_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("BSD")
+        .as_deref(),
+        Some(
+            "Automatic app usage limits aren't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+
+    // Path/wildcard and window-title combinations on full-support platform.
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: true,
+            has_path_or_wildcard_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Linux")
+        .as_deref(),
+        Some(
+            "URL path and wildcard rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: true,
+            has_window_title_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Linux")
+        .as_deref(),
+        Some(
+            "Window title rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: true,
+            has_path_or_wildcard_rules: true,
+            has_window_title_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Linux")
+        .as_deref(),
+        Some(
+            "URL path, wildcard, and window title rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+
+    // Unmetered websites combined with path/wildcard and/or window title rules.
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: false,
+            has_bare_domain_rules: true,
+            has_path_or_wildcard_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Windows")
+        .as_deref(),
+        Some(
+            "URL path and wildcard rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: false,
+            has_bare_domain_rules: true,
+            has_window_title_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Windows")
+        .as_deref(),
+        Some(
+            "Window title rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: true,
+            platform_supports_websites: false,
+            has_bare_domain_rules: true,
+            has_path_or_wildcard_rules: true,
+            has_window_title_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("Windows")
+        .as_deref(),
+        Some(
+            "URL path, wildcard, and window title rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a daily usage limit."
+        )
+    );
+
+    // Unmetered apps combined with path/wildcard and/or window title rules.
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: false,
+            platform_supports_websites: true,
+            has_app_rules: true,
+            has_path_or_wildcard_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("BSD")
+        .as_deref(),
+        Some(
+            "URL path and wildcard rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: false,
+            platform_supports_websites: true,
+            has_app_rules: true,
+            has_window_title_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("BSD")
+        .as_deref(),
+        Some(
+            "Window title rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+    assert_eq!(
+        UsageLimitMeterability {
+            platform_supports_apps: false,
+            platform_supports_websites: true,
+            has_app_rules: true,
+            has_path_or_wildcard_rules: true,
+            has_window_title_rules: true,
+            ..Default::default()
+        }
+        .unsupported_reason("BSD")
+        .as_deref(),
+        Some(
+            "URL path, wildcard, and window title rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+        )
+    );
+}
+
+#[test]
+fn usage_limit_hardcore_list_is_immune_to_website_exceptions() {
+    use crate::protocol::Capabilities;
+
+    let mut web_only = Capabilities::all("Linux");
+    web_only.apps = false;
+    web_only.usage_limit_apps = false;
+
+    let hardcore_list = crate::lists::get(HARDCORE_LIST).expect("HARDCORE_LIST exists");
+    let all_hardcore_exceptions: Vec<String> = hardcore_list
+        .websites
+        .iter()
+        .map(|w| (*w).to_string())
+        .collect();
+    assert!(!all_hardcore_exceptions.is_empty());
+
+    // Hardcore block: HARDCORE_LIST entries ignore website_exceptions.
+    let hardcore_cfg = BlockConfig {
+        lock: LockKind::Hardcore,
+        website_exceptions: all_hardcore_exceptions.clone(),
+        ..Default::default()
+    };
+    let m_hardcore = classify_usage_limit_meterability(&hardcore_cfg, &[], &web_only);
+    assert!(m_hardcore.has_bare_domain_rules);
+    assert!(m_hardcore.has_meterable_rules());
+
+    let effective_hardcore = hardcore_cfg.effective_websites_with(&[]);
+    for &site in hardcore_list.websites {
+        assert!(
+            effective_hardcore.contains(site),
+            "hardcore block must keep {site} despite website_exceptions"
+        );
+    }
+
+    // Non-hardcore block explicitly including HARDCORE_LIST: website_exceptions DO apply.
+    let non_hardcore_cfg = BlockConfig {
+        lock: LockKind::Random,
+        lists: vec![HARDCORE_LIST.into()],
+        website_exceptions: all_hardcore_exceptions,
+        ..Default::default()
+    };
+    let m_non_hardcore = classify_usage_limit_meterability(&non_hardcore_cfg, &[], &web_only);
+    assert!(!m_non_hardcore.has_bare_domain_rules);
+    assert!(!m_non_hardcore.has_meterable_rules());
+    assert!(non_hardcore_cfg.effective_websites_with(&[]).is_empty());
+}
+
+#[test]
+fn try_visit_effective_websites_tagged_short_circuits_and_tags_sources() {
+    use std::ops::ControlFlow;
+
+    use crate::protocol::Capabilities;
+
+    let custom = CustomList {
+        id: "custom-mixed".into(),
+        name: "Mixed".into(),
+        websites: vec!["example.org".into(), "example.org/feed".into()],
+        source_url: None,
+        last_refreshed: None,
+    };
+    let cfg = BlockConfig {
+        websites: vec![
+            "reddit.com".into(),
+            "youtube.com/shorts".into(),
+            "excluded.com".into(),
+            "news.ycombinator.com".into(),
+        ],
+        website_exceptions: vec!["excluded.com".into()],
+        lists: vec!["custom-mixed".into()],
+        ..Default::default()
+    };
+
+    // Short-circuit after seeing one bare domain and one path rule.
+    let mut visited = 0usize;
+    let mut saw_bare = false;
+    let mut saw_path = false;
+    let flow = cfg.try_visit_effective_websites_tagged(std::slice::from_ref(&custom), |site, _| {
+        visited += 1;
+        if is_bare_domain_rule(site) {
+            saw_bare = true;
+        } else {
+            saw_path = true;
+        }
+        if saw_bare && saw_path {
+            ControlFlow::Break(visited)
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    assert_eq!(flow, ControlFlow::Break(2));
+
+    // Full visit tags own websites as `true` and custom list websites as `false`,
+    // while omitting excluded entries.
+    let mut tagged = Vec::new();
+    cfg.visit_effective_websites_tagged(std::slice::from_ref(&custom), |site, is_user| {
+        tagged.push((site.to_string(), is_user));
+    });
+    assert_eq!(
+        tagged,
+        vec![
+            ("reddit.com".to_string(), true),
+            ("youtube.com/shorts".to_string(), true),
+            ("news.ycombinator.com".to_string(), true),
+            ("example.org".to_string(), false),
+            ("example.org/feed".to_string(), false),
+        ]
+    );
+
+    // Classification picks up both flags via short-circuiting visitor.
+    let linux = Capabilities::all("Linux");
+    let m = classify_usage_limit_meterability(&cfg, &[custom], &linux);
+    assert!(m.has_bare_domain_rules);
+    assert!(m.has_path_or_wildcard_rules);
+    assert!(m.is_mixed());
+}

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -252,53 +253,107 @@ impl BlockConfig {
     /// Websites this block denies, resolving both built-in filter lists and
     /// reusable [`CustomList`] entries.
     pub fn effective_websites_with(&self, custom_lists: &[CustomList]) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = match self.website_mode {
-            WebsiteMode::Block => self.websites.iter().cloned().collect(),
-            WebsiteMode::Allow => BTreeSet::new(),
+        let mut out = BTreeSet::new();
+        self.visit_effective_websites_tagged(custom_lists, |site, _| {
+            out.insert(site.to_string());
+        });
+        out
+    }
+
+    /// Iterate this block's effective denied websites (own rules in
+    /// [`WebsiteMode::Block`], built-in filter lists, and referenced
+    /// [`CustomList`] entries) after applying bare-domain and path/wildcard
+    /// exceptions, tagging whether each entry came from the block's own
+    /// `websites` list (`true`) vs a filter list (`false`).
+    ///
+    /// Entries from [`HARDCORE_LIST`] are immune to [`BlockConfig::website_exceptions`]
+    /// when `self.lock == LockKind::Hardcore`.
+    ///
+    /// Stops early if `f` returns [`ControlFlow::Break`].
+    pub fn try_visit_effective_websites_tagged<'a, B>(
+        &'a self,
+        custom_lists: &'a [CustomList],
+        mut f: impl FnMut(&'a str, bool) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        let use_exceptions =
+            self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty();
+        let bare_exceptions: HashSet<&str> = if use_exceptions {
+            self.website_exceptions
+                .iter()
+                .filter(|w| is_bare_domain_rule(w))
+                .map(String::as_str)
+                .collect()
+        } else {
+            HashSet::new()
         };
+        let path_exceptions: Vec<&str> = if use_exceptions {
+            self.website_exceptions
+                .iter()
+                .filter(|w| is_path_or_wildcard_rule(w))
+                .map(String::as_str)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let excluded = |w: &str| {
+            if !use_exceptions {
+                return false;
+            }
+            if domain_matches_set(website_rule_host(w), &bare_exceptions) {
+                return true;
+            }
+            is_path_or_wildcard_rule(w)
+                && path_exceptions
+                    .iter()
+                    .any(|ex| website_rule_covered_by(w, ex))
+        };
+
+        if self.website_mode == WebsiteMode::Block {
+            for w in &self.websites {
+                if !excluded(w.as_str())
+                    && let ControlFlow::Break(b) = f(w.as_str(), true)
+                {
+                    return ControlFlow::Break(b);
+                }
+            }
+        }
         for l in self.effective_lists() {
-            out.extend(l.websites.iter().map(|w| w.to_string()));
+            let apply_exc = !(self.lock == LockKind::Hardcore && l.id == HARDCORE_LIST);
+            for &w in l.websites {
+                if (!apply_exc || !excluded(w))
+                    && let ControlFlow::Break(b) = f(w, false)
+                {
+                    return ControlFlow::Break(b);
+                }
+            }
         }
         if !custom_lists.is_empty() {
             for id in &self.lists {
                 if let Some(cl) = custom_lists.iter().find(|c| c.id == *id) {
-                    out.extend(cl.websites.iter().cloned());
+                    for w in &cl.websites {
+                        if !excluded(w.as_str())
+                            && let ControlFlow::Break(b) = f(w.as_str(), false)
+                        {
+                            return ControlFlow::Break(b);
+                        }
+                    }
                 }
             }
         }
-        if self.website_mode == WebsiteMode::Block && !self.website_exceptions.is_empty() {
-            let bare_exceptions: HashSet<&str> = self
-                .website_exceptions
-                .iter()
-                .filter(|w| is_bare_domain_rule(w))
-                .map(String::as_str)
-                .collect();
-            let path_exceptions: Vec<&str> = self
-                .website_exceptions
-                .iter()
-                .filter(|w| is_path_or_wildcard_rule(w))
-                .map(String::as_str)
-                .collect();
-            out.retain(|d| {
-                if domain_matches_set(website_rule_host(d), &bare_exceptions) {
-                    return false;
-                }
-                if is_path_or_wildcard_rule(d)
-                    && path_exceptions
-                        .iter()
-                        .any(|ex| website_rule_covered_by(d, ex))
-                {
-                    return false;
-                }
-                true
-            });
-            if self.lock == LockKind::Hardcore
-                && let Some(hc) = crate::lists::get(HARDCORE_LIST)
-            {
-                out.extend(hc.websites.iter().map(|w| w.to_string()));
-            }
-        }
-        out
+        ControlFlow::Continue(())
+    }
+
+    /// Non-short-circuiting wrapper around
+    /// [`BlockConfig::try_visit_effective_websites_tagged`].
+    pub fn visit_effective_websites_tagged<'a>(
+        &'a self,
+        custom_lists: &'a [CustomList],
+        mut f: impl FnMut(&'a str, bool),
+    ) {
+        let _ = self.try_visit_effective_websites_tagged(custom_lists, |site, is_user| {
+            f(site, is_user);
+            ControlFlow::<()>::Continue(())
+        });
     }
 
     /// With [`WebsiteMode::Allow`], the domains of the only websites that may
