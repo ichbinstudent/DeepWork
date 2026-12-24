@@ -63,11 +63,12 @@ pub fn build_with_controllers(
     audio: Rc<AudioController>,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
+    let (width, height) = size::first();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("DeepWork")
-        .default_width(1060)
-        .default_height(760)
+        .default_width(width)
+        .default_height(height)
         .width_request(320)
         .height_request(480)
         .build();
