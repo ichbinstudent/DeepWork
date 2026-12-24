@@ -10,11 +10,29 @@ use deepwork_core::model::{
 };
 use deepwork_core::protocol::Status;
 
-use crate::util::{FormError, decorative_image, glib_escape, has_focus_within, icon_button};
+use crate::util::{
+    FormError, decorative_image, glib_escape, has_focus_within, icon_button_labeled,
+};
 use crate::window::Ctx;
 
 use super::display::extension_status_display;
 use super::save::save_settings;
+
+const MAX_QUOTE_A11Y_CHARS: usize = 60;
+
+pub(super) fn format_remove_quote_a11y_label(quote: &str) -> String {
+    let normalized = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return "Remove quote".to_string();
+    }
+    let mut chars = normalized.chars();
+    let snippet: String = chars.by_ref().take(MAX_QUOTE_A11Y_CHARS).collect();
+    if chars.next().is_some() {
+        format!("Remove quote: {}…", snippet.trim_end())
+    } else {
+        format!("Remove quote: {snippet}")
+    }
+}
 
 pub(super) struct BlockPageSection {
     group: adw::PreferencesGroup,
@@ -326,8 +344,11 @@ impl QuotesController {
         self.list.set_visible(!quotes.is_empty());
         for quote in quotes {
             let row = adw::ActionRow::builder().title(glib_escape(quote)).build();
-            let remove = icon_button("user-trash-symbolic", "Remove quote");
-            remove.set_valign(gtk::Align::Center);
+            let remove = icon_button_labeled(
+                "user-trash-symbolic",
+                "Remove quote",
+                &format_remove_quote_a11y_label(quote),
+            );
             let ctrl = self.clone();
             let quote_to_remove = quote.clone();
             remove.connect_clicked(move |btn| {

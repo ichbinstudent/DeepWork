@@ -14,6 +14,7 @@ use gtk::glib;
 
 use super::confirm::{CooldownDialogSpec, confirm_blocks_action_with_cooldown};
 use super::{dialog_shell, explain};
+use crate::a11y;
 use crate::util::{
     AsyncFocusGuard, FormError, FormStatus, decorative_icon, glib_escape, icon_button_labeled,
     plural, present_alert_dialog_with_focus, present_dialog_with_focus, rebuild_listbox,
@@ -1048,6 +1049,7 @@ impl ListPickerState {
             .valign(gtk::Align::Center)
             .build();
         set_control_name(&check, "toggle");
+        a11y::set_label(&check, &format!("Select custom list {}", cl.name));
         if is_fixed {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));
@@ -1157,6 +1159,7 @@ impl ListPickerState {
             .active(self.is_selected(list.id))
             .valign(gtk::Align::Center)
             .build();
+        a11y::set_label(&check, &format!("Select filter list {}", list.name));
         if self.is_fixed(list.id) {
             check.set_sensitive(false);
             row.set_tooltip_text(Some("The block is locked, so this list can't be removed"));

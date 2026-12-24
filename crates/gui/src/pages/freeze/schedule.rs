@@ -117,10 +117,10 @@ impl ScheduleSection {
             .sensitive(false)
             .build();
         reset_btn.add_css_class("flat");
-        let action_bar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .halign(gtk::Align::End)
+        let action_bar = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
+            .align(1.0)
             .margin_top(8)
             .build();
         action_bar.append(&reset_btn);

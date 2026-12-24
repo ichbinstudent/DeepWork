@@ -138,3 +138,48 @@ fn clamp_callout_rect_respects_bounds() {
     let (x, y) = clamp_callout_rect(42.0, -10.0, 12.0, 140.0, 24.0, 40.0, 200.0, 2.0, 180.0);
     assert_eq!((x, y), (40.0, 12.0));
 }
+
+#[test]
+fn populate_hook_rows_sets_event_specific_accessible_labels() {
+    use std::rc::Rc;
+
+    use adw::prelude::*;
+
+    use crate::hooks::HOOK_EVENTS;
+    use crate::prefs::HookSet;
+    use crate::util::tests::{assert_accessible_label, run_on_gtk_thread};
+
+    fn find_button_with_label(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Some(btn) = root.downcast_ref::<gtk::Button>()
+            && btn.label().as_deref() == Some(label)
+        {
+            return Some(btn.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_button_with_label(&c, label) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    run_on_gtk_thread(|| {
+        let group = adw::PreferencesGroup::new();
+        let rows = super::hooks::populate_hook_rows(
+            &group,
+            &HookSet::default(),
+            false,
+            Rc::new(|_, _| {}),
+            Rc::new(|| (None, None, 10)),
+        );
+        assert_eq!(rows.len(), HOOK_EVENTS.len());
+        for (row, &(_kind, title)) in rows.iter().zip(HOOK_EVENTS.iter()) {
+            let btn = find_button_with_label(row.upcast_ref(), "Test")
+                .expect("hook row should have a Test button");
+            assert_eq!(btn.label().as_deref(), Some("Test"));
+            assert_accessible_label(&btn, &format!("Test {title}"));
+        }
+    });
+}

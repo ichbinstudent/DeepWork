@@ -6,7 +6,9 @@ use deepwork_core::protocol::{
     NetStatus, Status,
 };
 
-use super::block_page::{should_sync_text_field, validate_quote_addition};
+use super::block_page::{
+    format_remove_quote_a11y_label, should_sync_text_field, validate_quote_addition,
+};
 use super::display::{
     activity_settings_display, browser_protection_display, extension_status_display,
     firewall_status_display, should_clear_settings_error, website_blocking_visible,
@@ -499,4 +501,23 @@ fn should_sync_text_field_respects_initial_load_and_focus() {
     // Changed value syncs when unfocused, but does not overwrite a focused entry.
     assert!(should_sync_text_field(Some("Old"), "New", false));
     assert!(!should_sync_text_field(Some("Old"), "New", true));
+}
+
+#[test]
+fn format_remove_quote_a11y_label_includes_snippet_and_truncates_long_quotes() {
+    assert_eq!(
+        format_remove_quote_a11y_label("Stay focused"),
+        "Remove quote: Stay focused"
+    );
+    assert_eq!(
+        format_remove_quote_a11y_label("  Stay\n\t focused  "),
+        "Remove quote: Stay focused"
+    );
+    assert_eq!(format_remove_quote_a11y_label("   "), "Remove quote");
+
+    let long = "Deep work requires sustained focus without interruptions — keep building momentum every single day";
+    let label = format_remove_quote_a11y_label(long);
+    assert!(label.starts_with("Remove quote: "));
+    assert!(label.ends_with('…'));
+    assert!(label.chars().count() <= "Remove quote: ".len() + 61);
 }

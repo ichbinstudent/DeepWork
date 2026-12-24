@@ -539,10 +539,10 @@ impl SessionHistorySection {
     }
 }
 
-fn build_row_header(rec: &SessionRecord, display_name: &str) -> (gtk::Box, gtk::Button) {
-    let top = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
+fn build_row_header(rec: &SessionRecord, display_name: &str) -> (adw::WrapBox, gtk::Button) {
+    let top = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(6)
         .build();
     let info = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -584,7 +584,6 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (gtk::Box, gtk::
         "",
         &format!("Session trigger: {trigger_label}"),
     );
-    top.append(&pill);
 
     let action_label = note_action_label(&rec.note);
     let edit_btn = gtk::Button::builder()
@@ -598,7 +597,17 @@ fn build_row_header(rec: &SessionRecord, display_name: &str) -> (gtk::Box, gtk::
         &edit_btn,
         &format_note_button_a11y_label(&rec.note, display_name),
     );
-    top.append(&edit_btn);
+
+    let actions = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(6)
+        .align(1.0)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    actions.append(&pill);
+    actions.append(&edit_btn);
+    top.append(&actions);
 
     (top, edit_btn)
 }
@@ -607,19 +616,20 @@ fn build_note_editor(
     rec: &SessionRecord,
     display_name: &str,
     open_draft: Option<&str>,
-) -> (gtk::Box, gtk::Entry, gtk::Button, gtk::Button) {
+) -> (adw::WrapBox, gtk::Entry, gtk::Button, gtk::Button) {
     // Inline note editor (hidden until the user clicks Edit/Add note, or restored if open).
     let is_open = open_draft.is_some();
     let initial_text = open_draft.unwrap_or(&rec.note);
-    let editor_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
+    let editor_box = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
         .visible(is_open)
         .build();
     let entry = gtk::Entry::builder()
         .text(initial_text)
         .placeholder_text("Add a note about this session…")
         .max_length(MAX_SESSION_NOTE_CHARS as i32)
+        .width_chars(12)
         .hexpand(true)
         .build();
     a11y::set_label(&entry, &format!("Session note for {display_name}"));
@@ -644,7 +654,7 @@ struct NoteEditorController {
     entry: gtk::Entry,
     save_btn: gtk::Button,
     cancel_btn: gtk::Button,
-    editor_box: gtk::Box,
+    editor_box: adw::WrapBox,
     note_label: gtk::Label,
     edit_btn: gtk::Button,
     current_note: Rc<RefCell<String>>,
