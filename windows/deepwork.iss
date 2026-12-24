@@ -386,6 +386,9 @@ begin
       Abort;
     end;
     Sys('sc.exe', 'delete ' + ServiceName);
+    { How the service recognises a restart (volatile_boot_id_in in
+      crates/daemon/src/platform/windows/session.rs). }
+    RegDeleteKeyIncludingSubkeys(HKLM64, 'Software\DeepWork');
     RemoveFromPath(App);
   end;
   if CurUninstallStep = usPostUninstall then begin

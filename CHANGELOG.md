@@ -78,6 +78,9 @@ version (see [Versions](docs/PLATFORMS.md#versions)).
 - **Hardcore mode** also refuses GRE tunnels over IPv6.
 - **Missing icons on Debian and Ubuntu** when recommended packages aren't installed: the package now
   asks for the library that draws them.
+- ***Until restart* lock on Windows**: It relied on a counter that Windows doesn't document, and would
+  never have ended on a computer where that stands still. (If such a lock is on while you update from a
+  beta version, it ends with the update.)
 - **App counts** on blocks and lists covered all systems and counted an app twice when it goes by two
   names. They now count the apps of this system, each once.
 - **Protected browsers on Windows**: The app always listed five browsers. It now names those that are

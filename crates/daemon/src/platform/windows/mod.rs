@@ -118,7 +118,12 @@ impl System for WindowsSystem {
     }
 
     fn boot_id(&self) -> Option<String> {
-        session::boot_id().or_else(|| (!self.run).then(|| "win-sandbox-boot".to_string()))
+        // The sandbox leaves the registry alone.
+        if self.run {
+            session::boot_id()
+        } else {
+            Some("win-sandbox-boot".to_string())
+        }
     }
 }
 

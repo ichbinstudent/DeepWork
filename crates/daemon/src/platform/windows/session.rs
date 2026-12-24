@@ -46,18 +46,20 @@ const LOCK_HELPER_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Return a boot identifier that stays stable across service restarts on the
 /// same Windows boot and changes after a full Windows restart.
+///
+/// Windows drops volatile registry keys with the kernel session, so a value
+/// in one lasts exactly until a restart. Windows' own boot counter is only
+/// the fallback: nothing documents when it goes up, and if it stood still an
+/// *Until restart* lock would never end.
 pub fn boot_id() -> Option<String> {
-    if let Some(id) = read_registry_boot_id() {
-        return Some(format_registry_boot_id(id));
-    }
-    if let Some(id) = volatile_boot_id_in(HKEY_LOCAL_MACHINE, VOLATILE_PARENT_KEY, VOLATILE_SUBKEY)
-    {
-        return Some(id);
-    }
-    eprintln!(
-        "deepwork: failed to read PrefetchParameters\\BootId or volatile registry boot ID; restart-lock disabled"
-    );
-    None
+    volatile_boot_id_in(HKEY_LOCAL_MACHINE, VOLATILE_PARENT_KEY, VOLATILE_SUBKEY)
+        .or_else(|| read_registry_boot_id().map(format_registry_boot_id))
+        .or_else(|| {
+            eprintln!(
+                "deepwork: failed to read the volatile registry boot ID or PrefetchParameters\\BootId; restart-lock disabled"
+            );
+            None
+        })
 }
 
 pub(crate) fn format_registry_boot_id(id: u32) -> String {
