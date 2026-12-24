@@ -1097,6 +1097,88 @@ fn derive_readiness_card_state_gates_https_filter_hint_by_capability_and_setting
     assert!(!derive_readiness_card_state(false, &https_off, &windows_caps).show_https_filter_hint);
 }
 
+#[test]
+fn derive_readiness_card_state_auto_hides_with_blocks_or_active_session() {
+    use deepwork_core::protocol::Capabilities;
+
+    use super::state::derive_readiness_card_state;
+
+    let caps = Capabilities {
+        os: "Linux".into(),
+        browser_policies: true,
+        https_filter: true,
+        ..Default::default()
+    };
+
+    // First run: no blocks and not dismissed -> visible.
+    let first_run = Status::default();
+    assert!(derive_readiness_card_state(false, &first_run, &caps).visible);
+
+    // Returning user with an idle block -> hidden automatically.
+    let with_idle_block = Status {
+        blocks: vec![BlockStatus {
+            id: "focus".into(),
+            active: false,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!derive_readiness_card_state(false, &with_idle_block, &caps).visible);
+
+    // Returning user with an active session -> hidden automatically.
+    let with_active_block = Status {
+        blocks: vec![BlockStatus {
+            id: "focus".into(),
+            active: true,
+            enforcing: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!derive_readiness_card_state(false, &with_active_block, &caps).visible);
+}
+
+#[test]
+fn derive_readiness_card_state_maps_companion_extension_status() {
+    use deepwork_core::protocol::{Capabilities, ExtensionStatus};
+
+    use super::state::derive_readiness_card_state;
+
+    let caps = Capabilities {
+        os: "Linux".into(),
+        browser_policies: true,
+        https_filter: true,
+        ..Default::default()
+    };
+
+    // Disconnected extension shows install guidance for HTTPS block pages and redirects.
+    let disconnected = derive_readiness_card_state(false, &Status::default(), &caps);
+    assert!(disconnected.visible);
+    assert_eq!(disconnected.extension_icon, "security-low-symbolic");
+    assert!(disconnected.extension_summary.contains("Not connected"));
+    assert!(disconnected.extension_summary.contains("HTTPS"));
+
+    // Connected extension reports browsers, version, and active HTTPS/HTTP block pages.
+    let connected_status = Status {
+        extension: ExtensionStatus {
+            connected: true,
+            browsers: vec!["Firefox".into(), "Chrome".into()],
+            version: Some("0.3.0".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let connected = derive_readiness_card_state(false, &connected_status, &caps);
+    assert!(connected.visible);
+    assert_eq!(connected.extension_icon, "security-high-symbolic");
+    assert!(
+        connected
+            .extension_summary
+            .contains("Connected (Firefox, Chrome) (v0.3.0)")
+    );
+    assert!(connected.extension_summary.contains("HTTPS and HTTP"));
+}
+
 fn scheduled_block(id: &str, name: &str, active: bool) -> BlockStatus {
     BlockStatus {
         id: id.into(),

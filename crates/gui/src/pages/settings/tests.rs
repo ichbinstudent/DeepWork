@@ -523,6 +523,64 @@ fn format_remove_quote_a11y_label_includes_snippet_and_truncates_long_quotes() {
 }
 
 #[test]
+fn dnd_status_view_handles_unsupported_available_and_error_states() {
+    use crate::platform::dnd_model::{DndBackendKind, DndStatus, UNSUPPORTED_DND_DETAIL};
+    use crate::prefs::DndPrefs;
+
+    use super::notifications::build_dnd_status_view;
+
+    let prefs_off = DndPrefs::default();
+    let prefs_on = DndPrefs {
+        enabled: true,
+        pause_during_breaks: true,
+    };
+
+    // Unsupported desktop disables switches and surfaces the Automation hooks suggestion.
+    let unsupported = DndStatus::unsupported(UNSUPPORTED_DND_DETAIL);
+    let view = build_dnd_status_view(&unsupported, &prefs_on);
+    assert!(!view.enable_sensitive);
+    assert!(!view.pause_breaks_sensitive);
+    let row = view.status_row.expect("status row shown when unsupported");
+    assert_eq!(row.title, "Do Not Disturb unavailable");
+    assert!(row.subtitle.contains("Automation hooks"));
+    assert!(!row.is_error);
+
+    // Supported desktop with DND disabled enables main toggle and disables break toggle.
+    let available = DndStatus {
+        backend: DndBackendKind::Gnome,
+        available: true,
+        active: false,
+        detail: None,
+        is_error: false,
+    };
+    let view_off = build_dnd_status_view(&available, &prefs_off);
+    assert!(view_off.enable_sensitive);
+    assert!(!view_off.pause_breaks_sensitive);
+    assert!(view_off.status_row.is_none());
+
+    // Supported desktop with DND enabled enables both toggles.
+    let view_on = build_dnd_status_view(&available, &prefs_on);
+    assert!(view_on.enable_sensitive);
+    assert!(view_on.pause_breaks_sensitive);
+    assert!(view_on.status_row.is_none());
+
+    // Error state keeps switches sensitive and displays error status row.
+    let errored = DndStatus {
+        backend: DndBackendKind::KdePlasma,
+        available: true,
+        active: false,
+        detail: Some("Could not update KDE Plasma Do Not Disturb.".into()),
+        is_error: true,
+    };
+    let view_err = build_dnd_status_view(&errored, &prefs_on);
+    assert!(view_err.enable_sensitive);
+    assert!(view_err.pause_breaks_sensitive);
+    let err_row = view_err.status_row.expect("error row shown");
+    assert_eq!(err_row.title, "Do Not Disturb error");
+    assert!(err_row.is_error);
+}
+
+#[test]
 fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
     use std::cell::Cell;
     use std::rc::Rc;

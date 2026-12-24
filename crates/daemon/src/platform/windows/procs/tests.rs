@@ -248,6 +248,148 @@ fn verifies_protected_executable_ownership() {
 }
 
 #[test]
+fn resolves_uwp_window_pids() {
+    // Hosted Store app under ApplicationFrameHost.exe resolves to its child PID.
+    assert_eq!(
+        resolve_window_pid_with(
+            200,
+            |_| Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
+            |_| Some(4242),
+        ),
+        4242
+    );
+    // Matching on ApplicationFrameHost.exe is case-insensitive.
+    assert_eq!(
+        resolve_window_pid_with(
+            200,
+            |_| Some(r"c:\windows\system32\applicationframehost.exe".to_string()),
+            |_| Some(4243),
+        ),
+        4243
+    );
+    // When no hosted child window exists, fall back to the host PID so
+    // is_window_pid_protected safely skips ApplicationFrameHost.exe.
+    assert_eq!(
+        resolve_window_pid_with(
+            200,
+            |_| Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
+            |_| None,
+        ),
+        200
+    );
+    // A zero child PID also falls back to the host PID.
+    assert_eq!(
+        resolve_window_pid_with(
+            200,
+            |_| Some(r"C:\Windows\System32\ApplicationFrameHost.exe".to_string()),
+            |_| Some(0),
+        ),
+        200
+    );
+    // Non-UWP desktop windows keep their own PID without enumerating children.
+    assert_eq!(
+        resolve_window_pid_with(
+            300,
+            |_| Some(r"C:\Windows\System32\notepad.exe".to_string()),
+            |_| panic!("should not query child PID for non-host window"),
+        ),
+        300
+    );
+    // Unreadable executables keep their own PID without enumerating children.
+    assert_eq!(
+        resolve_window_pid_with(
+            301,
+            |_| None,
+            |_| panic!("should not query child PID when exe is unknown"),
+        ),
+        301
+    );
+    // PID 0 is returned unchanged without querying process metadata.
+    assert_eq!(
+        resolve_window_pid_with(
+            0,
+            |_| panic!("should not query exe for PID 0"),
+            |_| panic!("should not query child PID for PID 0"),
+        ),
+        0
+    );
+}
+
+#[test]
+fn verifies_protected_store_packages() {
+    // Third-party Store apps are not protected even when owned by TrustedInstaller/system.
+    assert!(!is_verified_protected_exe_with(
+        r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0.0.0_x64__zpdnekdrzrea0\Spotify.exe",
+        Some("SpotifyAB.SpotifyMusic_zpdnekdrzrea0"),
+        |_| true,
+    ));
+    // Windows shell Store packages (Settings, Search, etc.) stay protected when system-owned.
+    assert!(is_verified_protected_exe_with(
+        r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
+        Some("windows.immersivecontrolpanel_cw5n1h2txyewy"),
+        |_| true,
+    ));
+    assert!(!is_verified_protected_exe_with(
+        r"C:\Users\alice\AppData\Local\Temp\SystemSettings.exe",
+        Some("windows.immersivecontrolpanel_cw5n1h2txyewy"),
+        |_| false,
+    ));
+    // Falling back to ApplicationFrameHost.exe when no child PID exists remains protected.
+    assert!(is_verified_protected_exe_with(
+        r"C:\Windows\System32\ApplicationFrameHost.exe",
+        None,
+        |_| true,
+    ));
+}
+
+#[test]
+fn selects_preferred_session_token() {
+    use windows_sys::Win32::Security::{TokenElevationTypeDefault, TokenElevationTypeFull};
+
+    // Split-token administrator: limited token upgrades to linked elevated token.
+    assert_eq!(
+        select_session_token_with(
+            "base",
+            |_| Some(TokenElevationTypeLimited),
+            |_| Some("linked-elevated"),
+        ),
+        "linked-elevated"
+    );
+    // Limited token falls back to the base token when TokenLinkedToken fails.
+    assert_eq!(
+        select_session_token_with("base", |_| Some(TokenElevationTypeLimited), |_| None),
+        "base"
+    );
+    // Already-full token must not query TokenLinkedToken (which would downgrade it).
+    assert_eq!(
+        select_session_token_with(
+            "base-full",
+            |_| Some(TokenElevationTypeFull),
+            |_| panic!("must not query linked token for TokenElevationTypeFull"),
+        ),
+        "base-full"
+    );
+    // Standard / non-split user token keeps the base token without querying TokenLinkedToken.
+    assert_eq!(
+        select_session_token_with(
+            "base-default",
+            |_| Some(TokenElevationTypeDefault),
+            |_| panic!("must not query linked token for TokenElevationTypeDefault"),
+        ),
+        "base-default"
+    );
+    // Failure to query TokenElevationType falls back to the base token.
+    assert_eq!(
+        select_session_token_with(
+            "base",
+            |_| None,
+            |_| panic!("must not query linked token when elevation type fails"),
+        ),
+        "base"
+    );
+}
+
+#[test]
 fn closes_processes() {
     let mut child = Command::new("ping")
         .args(["-n", "60", "127.0.0.1"])
