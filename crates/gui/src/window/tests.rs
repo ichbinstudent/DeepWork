@@ -1912,8 +1912,9 @@ fn respond_discard_dialog(ctx: &Ctx, response: &str) {
         .downcast::<adw::AlertDialog>()
         .expect("discard dialog should be an AlertDialog");
     assert_eq!(alert.heading().as_deref(), Some("Discard unsaved changes?"));
-    alert.emit_by_name::<()>("response", &[&response]);
     alert.force_close();
+    alert.emit_by_name::<()>("response", &[&response]);
+    crate::util::tests::pump_events();
 }
 
 #[test]

@@ -1,50 +1,59 @@
-:root {
-  color-scheme: light dark;
-}
-
 body {
-  font: 14px/1.45 system-ui, -apple-system, sans-serif;
-  width: 280px;
+  font: 0.875rem/1.45 system-ui, -apple-system, sans-serif;
+  min-width: min(17.5rem, 100%);
+  max-width: 100%;
   margin: 0;
-  padding: 14px;
+  padding: 0.875rem;
   box-sizing: border-box;
-  background: #f6f5f4;
-  color: #2e3436;
+  background: var(--popup-bg);
+  color: var(--popup-fg);
 }
 
 header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
 }
 
 h1 {
-  font-size: 15px;
+  font-size: 0.9375rem;
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .card {
-  background: #fff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 10px;
-  padding: 8px 12px;
+  background: var(--popup-card-bg);
+  border: 1px solid var(--popup-card-border);
+  border-radius: 0.625rem;
+  margin: 0;
+  padding: 0.5rem 0.75rem;
 }
 
 .row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 8px;
-  padding: 5px 0;
+  gap: 0.25rem 0.5rem;
+  padding: 0.3125rem 0;
+  overflow-wrap: anywhere;
 }
 
 .row + .row {
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  border-top: 1px solid var(--popup-row-divider);
+}
+
+.row dt,
+.row dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .label {
-  opacity: 0.72;
+  color: var(--popup-label-fg);
 }
 
 .val {
@@ -52,54 +61,29 @@ h1 {
 }
 
 .badge {
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
-  padding: 2px 8px;
+  padding: 0.125rem 0.5rem;
   border-radius: 999px;
 }
 
 .badge.connected {
-  background: rgba(46, 194, 126, 0.16);
-  color: #1b8a5a;
+  background: var(--badge-connected-bg);
+  color: var(--badge-connected-fg);
 }
 
 .badge.disconnected {
-  background: rgba(224, 27, 36, 0.14);
-  color: #a51d2d;
+  background: var(--badge-disconnected-bg);
+  color: var(--badge-disconnected-fg);
 }
 
 .hint {
-  font-size: 12px;
-  opacity: 0.78;
-  margin: 10px 0 0;
+  font-size: 0.75rem;
+  color: var(--popup-hint-fg);
+  margin: 0.625rem 0 0;
+  overflow-wrap: anywhere;
 }
 
 [hidden] {
   display: none !important;
-}
-
-@media (prefers-color-scheme: dark) {
-  body {
-    background: #222226;
-    color: #eee;
-  }
-
-  .card {
-    background: #2e2e33;
-    border-color: rgba(255, 255, 255, 0.1);
-  }
-
-  .row + .row {
-    border-top-color: rgba(255, 255, 255, 0.08);
-  }
-
-  .badge.connected {
-    background: rgba(46, 194, 126, 0.22);
-    color: #57e389;
-  }
-
-  .badge.disconnected {
-    background: rgba(224, 27, 36, 0.22);
-    color: #ff7b63;
-  }
 }

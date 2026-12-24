@@ -116,6 +116,10 @@ fn form_status_lifecycle_and_dismiss() {
         let status = FormStatus::new();
         assert!(!status.widget().is_visible());
         assert!(status.widget().has_css_class("form-status"));
+        assert_eq!(
+            status.widget().accessible_role(),
+            gtk::AccessibleRole::Status
+        );
 
         status.set("Imported 3 websites, skipped 1 line. Save to apply.");
         assert!(status.widget().is_visible());
@@ -151,6 +155,30 @@ fn form_status_lifecycle_and_dismiss() {
         assert!(!status.widget().is_visible());
         assert_eq!(label.label(), "");
         assert!(!status.is_showing("Imported 3 websites, skipped 1 line. Save to apply."));
+
+        let win = gtk::Window::builder().child(status.widget()).build();
+        win.present();
+        let ctx = gtk::glib::MainContext::default();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        let recorded = crate::announce::capture_announcements(|| {
+            status.set("Saved 2 websites");
+        });
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].widget,
+            status.widget().clone().upcast::<gtk::Widget>()
+        );
+        assert_eq!(recorded[0].message, "Saved 2 websites");
+        assert_eq!(
+            recorded[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+        win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
     });
 }
 

@@ -320,3 +320,70 @@ fn time_spin_exposes_value_text_preserves_invalid_input_and_clears_on_step() {
         }
     });
 }
+
+#[test]
+fn confirm_clear_schedule_cancel_restores_trigger_focus() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let mut cfg = deepwork_core::model::BlockConfig {
+            name: "Scheduled".into(),
+            schedule_enabled: true,
+            schedule: vec![[540, 1020]],
+            ..Default::default()
+        };
+        let (ed, _) = crate::editor::Editor::new(&ctx, None, cfg.clone(), &cfg, None, true);
+        let (group, _pause_row) = super::build_schedule_group(&ed);
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        ctx.window.set_content(Some(&page));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        fn find_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+            if let Some(btn) = root.downcast_ref::<gtk::Button>()
+                && btn.label().as_deref() == Some(label)
+            {
+                return Some(btn.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_button(&c, label) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+
+        let clear_btn = find_button(group.upcast_ref(), "Clear")
+            .expect("Clear schedule preset button should exist");
+        assert!(clear_btn.grab_focus());
+        crate::util::tests::pump_events();
+        assert!(crate::util::has_focus_within(&clear_btn));
+
+        clear_btn.emit_clicked();
+        crate::util::tests::pump_events();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("clear schedule AlertDialog should be visible");
+        dialog.force_close();
+        crate::util::tests::pump_events();
+
+        assert!(
+            crate::util::has_focus_within(&clear_btn),
+            "canceling clear schedule AlertDialog should restore focus to Clear button"
+        );
+        cfg.schedule.clear();
+        assert!(!ed.draft.borrow().config.schedule.is_empty());
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}
