@@ -14,14 +14,15 @@ use deepwork_core::protocol::{ErrorCode, ExitCooldownAction};
 use gtk::{gdk, glib};
 
 use super::blocking_rules::{
-    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_window_title,
+    commit_pending_app, commit_pending_exception, commit_pending_site, commit_pending_url_pattern,
+    commit_pending_url_pattern_exception, commit_pending_window_title,
 };
 use super::general::BlockPageWidgets;
 use super::lock::confirm_hardcore;
 use super::{Editor, group, needs_hardcore_confirm, open_duplicate_with_return};
 use crate::dialogs;
 use crate::prefs::{self, HookSet};
-use crate::util::{AsyncFocusGuard, FormError, icon_button};
+use crate::util::{AsyncFocusGuard, FormError, icon_button, present_alert_dialog_with_focus};
 use crate::window::{ConfirmDiscardFn, DiscardAction};
 
 pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
@@ -64,16 +65,18 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
         d.add_response("cancel", "Cancel");
         d.add_response("delete", "Delete");
         d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        let (ed2, del_btn) = (ed.clone(), del_btn.clone());
-        d.connect_response(None, move |_, r| {
+        d.set_default_response(Some("cancel"));
+        d.set_close_response("cancel");
+        let (ed2, del_btn_cb) = (ed.clone(), del_btn.clone());
+        present_alert_dialog_with_focus(&d, &ed.ctx.window, &[del_btn.upcast_ref()], move |r| {
             if r == "delete"
                 && let Some(id) = ed2.id.clone()
             {
-                del_btn.set_sensitive(false);
+                del_btn_cb.set_sensitive(false);
                 let block_name = ed2.draft.borrow().original.name.clone();
                 let (ed3, del_btn, id_rpc, id_cd, focus_guard) = (
                     ed2.clone(),
-                    del_btn.clone(),
+                    del_btn_cb.clone(),
                     id.clone(),
                     id,
                     focus_guard.clone(),
@@ -102,13 +105,13 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                                     window_title: "Delete block".into(),
                                     heading: format!("Delete “{block_name}”?"),
                                     description: "Deleting an active block requires a short \
-                                                  cooldown to help you stick with your focus \
-                                                  session. You can cancel at any time to keep \
-                                                  it running."
+                                                      cooldown to help you stick with your focus \
+                                                      session. You can cancel at any time to keep \
+                                                      it running."
                                         .into(),
                                     confirm_label: "Delete Block".into(),
                                     ready_detail: "You can now delete the block, or keep it \
-                                                   running."
+                                                       running."
                                         .into(),
                                     destructive: true,
                                     arm_on_open: false,
@@ -131,7 +134,6 @@ pub(super) fn build_actions_group(ed: &Rc<Editor>) -> adw::PreferencesGroup {
                 );
             }
         });
-        d.present(Some(&ed.ctx.window));
     });
     actions.add(&del);
     actions
@@ -220,8 +222,8 @@ fn wire_discard_guard(
             d.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
             d.set_default_response(Some("keep"));
             d.set_close_response("keep");
-            let (ed2, prefs, name) = (ed.clone(), prefs.clone(), name.clone());
-            d.connect_response(None, move |_, r| {
+            let (ed2, prefs, name_cb) = (ed.clone(), prefs.clone(), name.clone());
+            present_alert_dialog_with_focus(&d, &ed.ctx.window, &[name.upcast_ref()], move |r| {
                 ed2.discard_dialog_open.set(false);
                 if r == "discard" {
                     on_discard();
@@ -236,11 +238,10 @@ fn wire_discard_guard(
                     {
                         prev.grab_focus();
                     } else {
-                        name.grab_focus();
+                        name_cb.grab_focus();
                     }
                 }
             });
-            d.present(Some(&ed.ctx.window));
         })
     };
     let request_pop: Rc<dyn Fn()> = {
@@ -324,6 +325,14 @@ fn commit_pending_entries(ed: &Rc<Editor>) -> bool {
     }
     if !commit_pending_exception(ed) {
         ed.add_exception.grab_focus();
+        return false;
+    }
+    if !commit_pending_url_pattern(ed) {
+        ed.add_url_pattern.grab_focus();
+        return false;
+    }
+    if !commit_pending_url_pattern_exception(ed) {
+        ed.add_url_pattern_exception.grab_focus();
         return false;
     }
     if !commit_pending_app(ed) {
@@ -475,15 +484,15 @@ fn confirm_protect_if_needed(req: SaveRequest) {
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let window = req.ed.ctx.window.clone();
+    let fallback_btn = req.btn.clone();
     let pending = Cell::new(Some(req));
-    d.connect_response(None, move |_, resp| {
+    present_alert_dialog_with_focus(&d, &window, &[fallback_btn.upcast_ref()], move |resp| {
         if resp == "confirm"
             && let Some(req) = pending.take()
         {
             execute_save(req);
         }
     });
-    d.present(Some(&window));
 }
 
 fn validate_block_page(cfg: &BlockConfig, block_page: &BlockPageWidgets) -> bool {
@@ -544,3 +553,6 @@ fn wire_save_button(
         }
     });
 }
+
+#[cfg(test)]
+mod tests;

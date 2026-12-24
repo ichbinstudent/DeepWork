@@ -245,6 +245,92 @@ test("buildDynamicRules generates DNR redirect/allow rules and handles quota ove
   assert.equal(overflowBuilt.rules.length, 2);
 });
 
+test("evaluateNavigation and buildDynamicRules enforce regex and host-keyword url_patterns with exceptions", () => {
+  const state = {
+    now: 1000,
+    active: true,
+    plan_generation: 8,
+    blocked_rules: ["reddit.com"],
+    exceptions: [],
+    url_patterns: ["*gambling*", "/youtube\\.com/shorts/"],
+    url_pattern_exceptions: ["/youtube\\.com/shorts/allowed/", "*gambling-help*"],
+    allowlists: [],
+    domain_meta: {
+      "reddit.com": {
+        block_id: "b1",
+        block_name: "Focus",
+      },
+    },
+    rule_meta: {
+      "*gambling*": {
+        block_id: "b2",
+        block_name: "No Gambling",
+        message: "Stay focused",
+      },
+      "/youtube\\.com/shorts/": {
+        block_id: "b2",
+        block_name: "No Shorts",
+      },
+    },
+  };
+
+  // Keyword wildcard blocks across domains and paths.
+  const gamblingHost = evaluateNavigation("https://best-gambling-site.example/", state);
+  assert.equal(gamblingHost.blocked, true);
+  assert.equal(gamblingHost.meta?.block_name, "No Gambling");
+
+  const gamblingPath = evaluateNavigation("https://news.example/sports/gambling-odds", state);
+  assert.equal(gamblingPath.blocked, true);
+
+  // Pattern exception overrides matching url_pattern.
+  const gamblingHelp = evaluateNavigation("https://gambling-help.org/support", state);
+  assert.equal(gamblingHelp.blocked, false);
+
+  // Regex pattern blocks matching URL and honors regex pattern exception.
+  const shortsBlocked = evaluateNavigation("https://www.youtube.com/shorts/abc123", state);
+  assert.equal(shortsBlocked.blocked, true);
+  assert.equal(shortsBlocked.meta?.block_name, "No Shorts");
+
+  const shortsAllowed = evaluateNavigation("https://www.youtube.com/shorts/allowed/lesson", state);
+  assert.equal(shortsAllowed.blocked, false);
+
+  // Non-matching URL stays allowed.
+  const normalVideo = evaluateNavigation("https://www.youtube.com/watch?v=123", state);
+  assert.equal(normalVideo.blocked, false);
+
+  // DNR emits both bare-domain urlFilter and regexFilter rules without breaking bare-domain rules.
+  const built = buildDynamicRules(state, BLOCK_PAGE_BASE, 100);
+  assert.equal(built.overflow, false);
+  assert.equal(built.needsWebNavigationFallback, false);
+  assert.ok(built.rules.some((r) => r.condition.urlFilter === "||reddit.com^"));
+  assert.ok(
+    built.rules.some(
+      (r) =>
+        r.action.type === "redirect" &&
+        r.condition.regexFilter === "youtube\\.com/shorts" &&
+        r.condition.isUrlFilterCaseSensitive === false,
+    ),
+  );
+  assert.ok(
+    built.rules.some(
+      (r) =>
+        r.action.type === "allow" &&
+        r.condition.regexFilter === "youtube\\.com/shorts/allowed" &&
+        r.priority === 2,
+    ),
+  );
+
+  // Non-ASCII regex falls back gracefully to webNavigation.onBeforeNavigate.
+  const unicodeState = {
+    ...state,
+    url_patterns: ["/café/"],
+    url_pattern_exceptions: [],
+  };
+  const unicodeBuilt = buildDynamicRules(unicodeState, BLOCK_PAGE_BASE, 100);
+  assert.equal(unicodeBuilt.needsWebNavigationFallback, true);
+  assert.equal(evaluateNavigation("https://example.com/café", unicodeState).blocked, true);
+});
+
 test("buildBlockPageUrl and parseBlockPageParams round-trip metadata", () => {
   const url = buildBlockPageUrl(BLOCK_PAGE_BASE, "www.reddit.com", {
     block_name: "Deep Work",

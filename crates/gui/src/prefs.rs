@@ -16,6 +16,133 @@ pub const MAX_HOOK_TIMEOUT_SECS: u32 = 300;
 
 pub const DEFAULT_GLOBAL_SHORTCUT_ACCEL: &str = "<Control><Alt>d";
 
+pub const DEFAULT_CHIME_VOLUME: u8 = 75;
+pub const DEFAULT_AMBIENT_VOLUME: u8 = 40;
+pub const MAX_AUDIO_VOLUME: u8 = 100;
+
+/// Selectable timbre for built-in session/break transition chimes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChimeTone {
+    #[default]
+    Gentle,
+    Crisp,
+    Marimba,
+}
+
+impl ChimeTone {
+    pub const ALL: [Self; 3] = [Self::Gentle, Self::Crisp, Self::Marimba];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gentle => "Gentle",
+            Self::Crisp => "Crisp",
+            Self::Marimba => "Marimba",
+        }
+    }
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Gentle => 0,
+            Self::Crisp => 1,
+            Self::Marimba => 2,
+        }
+    }
+
+    pub fn from_index(index: u32) -> Self {
+        Self::ALL.get(index as usize).copied().unwrap_or_default()
+    }
+}
+
+/// Built-in procedural ambient soundscapes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientSound {
+    WhiteNoise,
+    PinkNoise,
+    #[default]
+    BrownNoise,
+    SoftRain,
+}
+
+impl AmbientSound {
+    pub const ALL: [Self; 4] = [
+        Self::WhiteNoise,
+        Self::PinkNoise,
+        Self::BrownNoise,
+        Self::SoftRain,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WhiteNoise => "White noise",
+            Self::PinkNoise => "Pink noise",
+            Self::BrownNoise => "Brown noise",
+            Self::SoftRain => "Soft rain",
+        }
+    }
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::WhiteNoise => 0,
+            Self::PinkNoise => 1,
+            Self::BrownNoise => 2,
+            Self::SoftRain => 3,
+        }
+    }
+
+    pub fn from_index(index: u32) -> Self {
+        Self::ALL.get(index as usize).copied().unwrap_or_default()
+    }
+}
+
+/// Persistent settings for transition chimes and procedural ambient soundscapes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioPrefs {
+    pub chimes_enabled: bool,
+    pub chime_tone: ChimeTone,
+    /// Chime volume percentage (`0..=100`).
+    pub chime_volume: u8,
+    pub ambient_sound: AmbientSound,
+    /// Ambient soundscape volume percentage (`0..=100`).
+    pub ambient_volume: u8,
+    pub ambient_auto_play: bool,
+    pub muted: bool,
+}
+
+impl Default for AudioPrefs {
+    fn default() -> Self {
+        Self {
+            chimes_enabled: true,
+            chime_tone: ChimeTone::default(),
+            chime_volume: DEFAULT_CHIME_VOLUME,
+            ambient_sound: AmbientSound::default(),
+            ambient_volume: DEFAULT_AMBIENT_VOLUME,
+            ambient_auto_play: false,
+            muted: false,
+        }
+    }
+}
+
+impl AudioPrefs {
+    pub fn normalized(&self) -> Self {
+        Self {
+            chimes_enabled: self.chimes_enabled,
+            chime_tone: self.chime_tone,
+            chime_volume: clamp_audio_volume(self.chime_volume),
+            ambient_sound: self.ambient_sound,
+            ambient_volume: clamp_audio_volume(self.ambient_volume),
+            ambient_auto_play: self.ambient_auto_play,
+            muted: self.muted,
+        }
+    }
+}
+
+pub fn clamp_audio_volume(volume: u8) -> u8 {
+    volume.min(MAX_AUDIO_VOLUME)
+}
+
 fn default_global_shortcut_accel() -> String {
     DEFAULT_GLOBAL_SHORTCUT_ACCEL.to_string()
 }
@@ -173,6 +300,8 @@ pub struct GuiPrefs {
     pub hooks: HooksPrefs,
     #[serde(default)]
     pub global_shortcut: GlobalShortcutPrefs,
+    #[serde(default)]
+    pub audio: AudioPrefs,
     pub setup_checklist_dismissed: bool,
     pub mini_timer_enabled: bool,
     pub mini_timer_auto_show: bool,
@@ -186,6 +315,7 @@ impl Default for GuiPrefs {
             last_duration_minutes: None,
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
+            audio: AudioPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
@@ -340,6 +470,17 @@ pub fn save_global_shortcut(shortcut: GlobalShortcutPrefs) {
     });
 }
 
+pub fn load_audio() -> AudioPrefs {
+    load().audio.normalized()
+}
+
+pub fn save_audio(audio: AudioPrefs) {
+    let normalized = audio.normalized();
+    update(|p| {
+        p.audio = normalized;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +575,7 @@ mod tests {
             last_duration_minutes: Some(45),
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
+            audio: AudioPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
@@ -446,6 +588,7 @@ mod tests {
             last_duration_minutes: Some(0),
             hooks: HooksPrefs::default(),
             global_shortcut: GlobalShortcutPrefs::default(),
+            audio: AudioPrefs::default(),
             setup_checklist_dismissed: false,
             mini_timer_enabled: false,
             mini_timer_auto_show: false,
@@ -616,6 +759,66 @@ mod tests {
         let toggled = load_from(&path);
         assert!(!toggled.mini_timer_enabled);
         assert!(toggled.mini_timer_auto_show);
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn audio_prefs_default_for_legacy_files_and_partial_objects() {
+        let legacy: GuiPrefs =
+            serde_json::from_str(r#"{"show_timer":false,"last_duration_minutes":25}"#).unwrap();
+        assert!(!legacy.show_timer);
+        assert_eq!(legacy.audio, AudioPrefs::default());
+        assert!(legacy.audio.chimes_enabled);
+        assert_eq!(legacy.audio.chime_tone, ChimeTone::Gentle);
+        assert_eq!(legacy.audio.chime_volume, DEFAULT_CHIME_VOLUME);
+        assert_eq!(legacy.audio.ambient_sound, AmbientSound::BrownNoise);
+        assert_eq!(legacy.audio.ambient_volume, DEFAULT_AMBIENT_VOLUME);
+        assert!(!legacy.audio.ambient_auto_play);
+        assert!(!legacy.audio.muted);
+
+        let partial: GuiPrefs = serde_json::from_str(
+            r#"{"audio":{"chime_tone":"marimba","ambient_auto_play":true,"chime_volume":150}}"#,
+        )
+        .unwrap();
+        let normalized = partial.audio.normalized();
+        assert!(normalized.chimes_enabled);
+        assert_eq!(normalized.chime_tone, ChimeTone::Marimba);
+        assert_eq!(normalized.chime_volume, MAX_AUDIO_VOLUME);
+        assert_eq!(normalized.ambient_sound, AmbientSound::BrownNoise);
+        assert_eq!(normalized.ambient_volume, DEFAULT_AMBIENT_VOLUME);
+        assert!(normalized.ambient_auto_play);
+        assert!(!normalized.muted);
+    }
+
+    #[test]
+    fn audio_prefs_round_trip_in_settings_json() {
+        let path = temp_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"show_timer":false}"#).unwrap();
+
+        update_at(&path, |p| {
+            p.audio = AudioPrefs {
+                chimes_enabled: false,
+                chime_tone: ChimeTone::Crisp,
+                chime_volume: 90,
+                ambient_sound: AmbientSound::SoftRain,
+                ambient_volume: 55,
+                ambient_auto_play: true,
+                muted: true,
+            }
+            .normalized();
+        });
+
+        let loaded = load_from(&path);
+        assert!(!loaded.show_timer);
+        assert!(!loaded.audio.chimes_enabled);
+        assert_eq!(loaded.audio.chime_tone, ChimeTone::Crisp);
+        assert_eq!(loaded.audio.chime_volume, 90);
+        assert_eq!(loaded.audio.ambient_sound, AmbientSound::SoftRain);
+        assert_eq!(loaded.audio.ambient_volume, 55);
+        assert!(loaded.audio.ambient_auto_play);
+        assert!(loaded.audio.muted);
 
         cleanup(&path);
     }

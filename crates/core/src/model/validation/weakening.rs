@@ -96,6 +96,26 @@ fn check_website_weakening(
     {
         reasons.push("add website exceptions");
     }
+    let new_patterns: BTreeSet<&str> = new.url_patterns.iter().map(String::as_str).collect();
+    if old
+        .url_patterns
+        .iter()
+        .any(|p| !new_patterns.contains(p.as_str()))
+    {
+        reasons.push("remove URL patterns");
+    }
+    let old_pattern_exceptions: BTreeSet<&str> = old
+        .url_pattern_exceptions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if new
+        .url_pattern_exceptions
+        .iter()
+        .any(|e| !old_pattern_exceptions.contains(e.as_str()))
+    {
+        reasons.push("add URL pattern exceptions");
+    }
 }
 
 fn check_app_and_title_weakening(
@@ -206,8 +226,15 @@ fn check_limits_and_protection_weakening(
     if old_usage_limit {
         if !new_usage_limit {
             reasons.push("turn off the daily usage limit");
-        } else if new.usage_limit_minutes > old.usage_limit_minutes {
-            reasons.push("increase the daily usage limit");
+        } else {
+            let old_period = old.effective_usage_limit_period_minutes();
+            let new_period = new.effective_usage_limit_period_minutes();
+            if new.usage_limit_minutes > old.usage_limit_minutes {
+                reasons.push("increase the daily usage limit");
+            }
+            if new_period < old_period {
+                reasons.push("shorten the usage limit reset period");
+            }
         }
     }
     if pomodoro_weakened(old.pomodoro_config(), new.pomodoro_config()) {

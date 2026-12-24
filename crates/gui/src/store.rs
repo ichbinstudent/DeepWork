@@ -37,6 +37,7 @@ pub struct Store {
     ui_listeners: RefCell<Vec<Box<dyn Fn()>>>,
     ui_visible: Cell<bool>,
     mini_timer_visible: Cell<bool>,
+    audio_muted: Cell<bool>,
     /// True once the first status answer (online or offline) has arrived.
     loaded: Cell<bool>,
     /// Counts user-initiated requests and refreshes, so an older answer from
@@ -79,6 +80,7 @@ impl Store {
             ui_listeners: RefCell::new(Vec::new()),
             ui_visible: Cell::new(false),
             mini_timer_visible: Cell::new(false),
+            audio_muted: Cell::new(false),
             loaded: Cell::new(false),
             generation: Arc::default(),
             applied_generation: Cell::new(0),
@@ -174,6 +176,20 @@ impl Store {
     pub fn set_mini_timer_visible(&self, visible: bool) {
         let was = self.mini_timer_visible.replace(visible);
         if visible != was {
+            self.notify_listeners();
+        }
+    }
+
+    /// Whether app audio (chimes and ambient soundscapes) is currently muted.
+    pub fn audio_muted(&self) -> bool {
+        self.audio_muted.get()
+    }
+
+    /// Track whether app audio is muted, notifying listeners on transitions so
+    /// the system tray menu stays in sync.
+    pub fn set_audio_muted(&self, muted: bool) {
+        let was = self.audio_muted.replace(muted);
+        if muted != was {
             self.notify_listeners();
         }
     }

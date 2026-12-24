@@ -4,7 +4,10 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::model::{normalize_domain_cow, normalize_website_rule, website_rule_host};
+use crate::model::{
+    is_regex_url_pattern, normalize_domain_cow, normalize_url_pattern_rule, normalize_website_rule,
+    website_rule_host,
+};
 
 /// Fast non-cryptographic hasher (FxHash) for local domain-list deduplication.
 #[derive(Default)]
@@ -204,15 +207,25 @@ pub fn parse_domain_list(text: &str) -> (Vec<String>, usize) {
     (out, skipped)
 }
 
-/// Result of parsing a domain list that may include website exceptions.
+/// Result of parsing a domain list that may include website exceptions and
+/// extension-enforced URL patterns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedDomainList {
     pub domains: Vec<String>,
     pub exceptions: Vec<String>,
+    pub url_patterns: Vec<String>,
+    pub url_pattern_exceptions: Vec<String>,
     pub skipped: usize,
     pub ignored_window_titles: usize,
     pub ignored_apps: usize,
     pub ignored_usage_limits: usize,
+}
+
+/// Classification of an imported website token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ImportedWebsiteRule {
+    Website(String),
+    UrlPattern(String),
 }
 
 /// Normalize a single website rule token via [`normalize_website_rule`],
@@ -220,9 +233,28 @@ pub struct ParsedDomainList {
 /// supported query strings while rejecting regexes, URL fragments, non-HTTP(S)
 /// schemes, and local hostnames.
 pub(super) fn normalize_import_website_rule(raw: &str, allow_adblock: bool) -> Option<String> {
+    match classify_import_website_rule(raw, allow_adblock) {
+        Some(ImportedWebsiteRule::Website(rule)) => Some(rule),
+        _ => None,
+    }
+}
+
+/// Classify and normalize a single imported website rule token into either a
+/// standard network/policy website rule or an extension-enforced URL pattern
+/// (`/regex/`, `~regex`, or host-level keyword wildcard like `*gambling*`).
+pub(super) fn classify_import_website_rule(
+    raw: &str,
+    allow_adblock: bool,
+) -> Option<ImportedWebsiteRule> {
     let mut s = raw.trim();
     if s.is_empty() {
         return None;
+    }
+
+    if is_regex_url_pattern(s) || s.starts_with('~') {
+        return normalize_url_pattern_rule(s)
+            .ok()
+            .map(ImportedWebsiteRule::UrlPattern);
     }
 
     if allow_adblock && (s.starts_with("||") || s.contains('^')) {
@@ -236,17 +268,20 @@ pub(super) fn normalize_import_website_rule(raw: &str, allow_adblock: bool) -> O
         return None;
     }
 
-    // Reject regexes like `/pattern/` or `~regex`.
-    if (s.starts_with('/') && s.ends_with('/') && s.len() >= 2) || s.starts_with('~') {
-        return None;
+    if let Ok(rule) = normalize_website_rule(s) {
+        if is_local_hostname(website_rule_host(&rule)) {
+            return None;
+        }
+        return Some(ImportedWebsiteRule::Website(rule));
     }
 
-    let rule = normalize_website_rule(s).ok()?;
-    if is_local_hostname(website_rule_host(&rule)) {
-        return None;
+    if s.contains('*') {
+        return normalize_url_pattern_rule(s)
+            .ok()
+            .map(ImportedWebsiteRule::UrlPattern);
     }
 
-    Some(rule)
+    None
 }
 
 /// Parse a website list in any common format including Cold Turkey `@@`
@@ -266,8 +301,14 @@ pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
         HashSet::with_capacity_and_hasher(est_cap, BuildHasherDefault::default());
     let mut seen_exceptions: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
         HashSet::with_hasher(BuildHasherDefault::default());
+    let mut seen_url_patterns: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
+        HashSet::with_hasher(BuildHasherDefault::default());
+    let mut seen_url_pattern_exceptions: HashSet<Cow<'_, str>, BuildHasherDefault<FastHasher>> =
+        HashSet::with_hasher(BuildHasherDefault::default());
     let mut domains = Vec::with_capacity(est_cap);
     let mut exceptions = Vec::new();
+    let mut url_patterns = Vec::new();
+    let mut url_pattern_exceptions = Vec::new();
 
     let skipped = scan_domain_lines(
         text,
@@ -284,16 +325,30 @@ pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
             } else {
                 (false, tok)
             };
-            if let Some(rule) = normalize_import_website_rule(raw, true) {
-                let entry = Cow::Owned(rule);
-                if is_exception {
-                    insert_unique(entry, &mut seen_exceptions, &mut exceptions);
-                } else {
-                    insert_unique(entry, &mut seen_domains, &mut domains);
+            match classify_import_website_rule(raw, true) {
+                Some(ImportedWebsiteRule::Website(rule)) => {
+                    let entry = Cow::Owned(rule);
+                    if is_exception {
+                        insert_unique(entry, &mut seen_exceptions, &mut exceptions);
+                    } else {
+                        insert_unique(entry, &mut seen_domains, &mut domains);
+                    }
+                    true
                 }
-                true
-            } else {
-                false
+                Some(ImportedWebsiteRule::UrlPattern(pattern)) => {
+                    let entry = Cow::Owned(pattern);
+                    if is_exception {
+                        insert_unique(
+                            entry,
+                            &mut seen_url_pattern_exceptions,
+                            &mut url_pattern_exceptions,
+                        );
+                    } else {
+                        insert_unique(entry, &mut seen_url_patterns, &mut url_patterns);
+                    }
+                    true
+                }
+                None => false,
             }
         },
     );
@@ -301,6 +356,8 @@ pub fn parse_domain_list_with_exceptions(text: &str) -> ParsedDomainList {
     ParsedDomainList {
         domains,
         exceptions,
+        url_patterns,
+        url_pattern_exceptions,
         skipped,
         ..ParsedDomainList::default()
     }

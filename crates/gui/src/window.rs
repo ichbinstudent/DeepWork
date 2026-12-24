@@ -16,6 +16,7 @@ use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 #[cfg(test)]
 use gtk::gio;
 
+use crate::audio::AudioController;
 use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
@@ -40,14 +41,21 @@ use offline::{PERMISSION_CMD, START_SERVICE, offline_presentation};
 /// hides it (the app lives on in the tray).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<bool>>) -> Rc<Ctx> {
-    build_with_hotkeys(app, store, HotkeyController::new(), keep_running)
+    build_with_hotkeys(
+        app,
+        store,
+        HotkeyController::new(),
+        AudioController::new(),
+        keep_running,
+    )
 }
 
-/// Build the main window wired to a shared [`HotkeyController`].
+/// Build the main window wired to shared [`HotkeyController`] and [`AudioController`].
 pub fn build_with_hotkeys(
     app: &adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
+    audio: Rc<AudioController>,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
     let window = adw::ApplicationWindow::builder()
@@ -60,14 +68,14 @@ pub fn build_with_hotkeys(
         .build();
     crate::util::remove_window_shadow(&window);
     let toasts = adw::ToastOverlay::new();
-    let (narrow, compact) = build_breakpoints(&window);
+    let breakpoints = build_breakpoints(&window);
     let ctx = Ctx::new(
         store.clone(),
         hotkeys,
+        audio,
         window.clone(),
         toasts.clone(),
-        narrow,
-        compact,
+        breakpoints,
         navigation::NAV[0].name,
     );
 

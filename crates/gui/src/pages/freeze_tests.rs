@@ -302,3 +302,91 @@ fn hero_section_marks_icon_decorative_and_exposes_level_one_heading() {
         crate::util::tests::assert_accessible_level(&title, 1);
     });
 }
+
+#[test]
+fn schedule_cooldown_banner_exposes_status_role_and_deduplicates_announcements() {
+    use adw::prelude::*;
+    use deepwork_core::client::ClientError;
+    use deepwork_core::protocol::ErrorCode;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let section = super::schedule::ScheduleSection::new(&ctx);
+        assert_eq!(
+            section.cooldown_box.accessible_role(),
+            gtk::AccessibleRole::Status
+        );
+
+        let page = adw::PreferencesPage::new();
+        page.add(&section.root);
+        ctx.window.set_content(Some(&page));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        let now = deepwork_core::now();
+        // Initial inactive refresh emits no announcement.
+        let initial = crate::announce::capture_announcements(|| {
+            section.set_cooldown_until(0.0, now);
+        });
+        assert!(!section.cooldown_box.is_visible());
+        assert!(initial.is_empty());
+
+        // Transitioning to active cooldown announces once politely.
+        let shown = crate::announce::capture_announcements(|| {
+            section.set_cooldown_until(now + 30.0, now);
+        });
+        assert!(section.cooldown_box.is_visible());
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            shown[0].widget,
+            section.cooldown_box.clone().upcast::<gtk::Widget>()
+        );
+        assert_eq!(
+            shown[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+
+        // Subsequent 1-second tick does not re-announce while still active.
+        let tick = crate::announce::capture_announcements(|| {
+            section.set_cooldown_until(now + 30.0, now + 1.0);
+        });
+        assert!(tick.is_empty());
+
+        // Expiring the cooldown emits one polite expiration announcement.
+        let expired = crate::announce::capture_announcements(|| {
+            section.set_cooldown_until(0.0, now + 120.0);
+        });
+        assert!(!section.cooldown_box.is_visible());
+        assert_eq!(expired.len(), 1);
+        assert_eq!(
+            expired[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+        assert!(expired[0].message.contains("cooldown ended"));
+
+        // Direct cooldown refusal message via show_cooldown_or_error also announces once.
+        let refused = ClientError::Refused {
+            code: Some(ErrorCode::Cooldown),
+            message: "Wait 30 seconds before changing the freeze schedule.".into(),
+        };
+        let via_err = crate::announce::capture_announcements(|| {
+            section.show_cooldown_or_error(&ctx, &refused);
+        });
+        assert!(section.cooldown_box.is_visible());
+        assert_eq!(via_err.len(), 1);
+        assert_eq!(
+            via_err[0].message,
+            "Wait 30 seconds before changing the freeze schedule."
+        );
+        assert_eq!(
+            via_err[0].priority,
+            gtk::AccessibleAnnouncementPriority::Medium
+        );
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}

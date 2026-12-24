@@ -1,11 +1,13 @@
 //! Search bar, empty-search state, and `win.focus-search` wiring for the Focus page.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use deepwork_core::protocol::BlockStatus;
 
 use crate::a11y;
+use crate::announce::{Announcer, announce_widget};
 use crate::util::{
     focus_listbox, has_focus_within, set_control_name, set_visible_with_fallback, text_button,
 };
@@ -55,6 +57,7 @@ pub(super) struct SearchController {
     pub(super) search_empty: gtk::Box,
     search_empty_desc: gtk::Label,
     clear_search_btn: gtk::Button,
+    announcer: Rc<RefCell<Announcer>>,
 }
 
 impl SearchController {
@@ -101,6 +104,7 @@ impl SearchController {
             .margin_start(16)
             .margin_end(16)
             .visible(false)
+            .accessible_role(gtk::AccessibleRole::Status)
             .build();
         let empty_icon = gtk::Image::builder()
             .icon_name("edit-find-symbolic")
@@ -134,6 +138,7 @@ impl SearchController {
             search_empty,
             search_empty_desc,
             clear_search_btn,
+            announcer: Rc::new(RefCell::new(Announcer::new())),
         }
     }
 
@@ -154,11 +159,27 @@ impl SearchController {
         trimmed_query: &str,
         fallbacks: &[&gtk::Widget],
     ) {
-        if show_empty {
-            self.search_empty_desc
-                .set_label(&search_empty_description(trimmed_query));
-        }
+        let desc = if show_empty {
+            let desc = search_empty_description(trimmed_query);
+            self.search_empty_desc.set_label(&desc);
+            Some(desc)
+        } else {
+            None
+        };
         set_visible_with_fallback(&self.search_empty, show_empty, fallbacks);
+        let state = if show_empty { "empty" } else { "non_empty" };
+        if self
+            .announcer
+            .borrow_mut()
+            .check_change("search_empty", state, show_empty)
+            && let Some(desc) = desc
+        {
+            announce_widget(
+                &self.search_empty,
+                &desc,
+                gtk::AccessibleAnnouncementPriority::Medium,
+            );
+        }
     }
 
     pub(super) fn connect_signals<F>(

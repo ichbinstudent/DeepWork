@@ -416,7 +416,7 @@ fn confirm_clear_schedule(view: &ScheduleView) {
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     let view_clear = view.clone();
-    d.connect_response(None, move |_, r| {
+    crate::util::present_alert_dialog_with_focus(&d, &view.ed.ctx.window, &[], move |r| {
         if r == "clear" {
             let (merged, sched_locked) = {
                 let mut draft = view_clear.ed.draft.borrow_mut();
@@ -426,7 +426,6 @@ fn confirm_clear_schedule(view: &ScheduleView) {
             view_clear.sync_schedule(&merged, sched_locked, true);
         }
     });
-    d.present(Some(&view.ed.ctx.window));
 }
 
 fn build_preset_row(view: &ScheduleView) -> adw::WrapBox {

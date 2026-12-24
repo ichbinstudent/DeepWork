@@ -527,3 +527,142 @@ fn format_remove_quote_a11y_label_includes_snippet_and_truncates_long_quotes() {
     assert!(label.ends_with('…'));
     assert!(label.chars().count() <= "Remove quote: ".len() + 61);
 }
+
+#[test]
+fn quotes_controller_render_preserves_focus_and_falls_back_to_add_row() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use adw::prelude::*;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let group = adw::PreferencesGroup::new();
+        let in_flight = Rc::new(Cell::new(false));
+        let (add_row, quotes) = super::block_page::QuotesController::new(&ctx, &group, &in_flight);
+        ctx.window.set_content(Some(&group));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        fn find_remove_button(root: &gtk::Widget) -> Option<gtk::Button> {
+            if let Some(btn) = root.downcast_ref::<gtk::Button>()
+                && btn.widget_name().as_str() == "dw-ctrl:remove"
+            {
+                return Some(btn.clone());
+            }
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find_remove_button(&c) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+
+        quotes.render(&["Stay focused".into(), "Keep building".into()]);
+        crate::util::tests::pump_events();
+        let first_row = quotes.list.row_at_index(0).expect("first quote row");
+        let first_rm = find_remove_button(first_row.upcast_ref()).expect("first remove button");
+        assert!(first_rm.grab_focus());
+        crate::util::tests::pump_events();
+        assert!(crate::util::has_focus_within(&first_rm));
+
+        // Removing the focused first quote moves focus to the next surviving quote's remove button.
+        quotes.render(&["Keep building".into()]);
+        crate::util::tests::pump_events();
+        let remaining_row = quotes.list.row_at_index(0).expect("remaining quote row");
+        let remaining_rm =
+            find_remove_button(remaining_row.upcast_ref()).expect("remaining remove button");
+        assert!(
+            crate::util::has_focus_within(&remaining_rm),
+            "removing a quote should keep focus on the adjacent quote row's remove button"
+        );
+
+        // Removing the last quote moves focus to add_quote_row.
+        quotes.render(&[]);
+        crate::util::tests::pump_events();
+        assert!(!quotes.list.is_visible());
+        assert!(
+            crate::util::has_focus_within(&add_row),
+            "removing the final quote should move focus to add_quote_row"
+        );
+
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}
+
+#[test]
+fn diagnostic_report_export_restores_focus_without_stealing() {
+    use adw::prelude::*;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let trigger = gtk::Button::with_label("Save report…");
+        let other = gtk::Button::with_label("Other control");
+        box_.append(&trigger);
+        box_.append(&other);
+        ctx.window.set_content(Some(&box_));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "deepwork-diag-focus-test-{}.txt",
+            std::process::id()
+        ));
+        let file = gtk::gio::File::for_path(&tmp);
+
+        // 1. Focus returns to trigger when user does not move focus elsewhere.
+        assert!(trigger.grab_focus());
+        crate::util::tests::pump_events();
+        let guard = crate::util::AsyncFocusGuard::capture(&trigger);
+        super::sections::run_diagnostic_report_export(&ctx, &trigger, file.clone(), guard, || {
+            "sample logs".to_string()
+        });
+        assert!(!trigger.is_sensitive());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !trigger.is_sensitive() && std::time::Instant::now() < deadline {
+            crate::util::tests::pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        crate::util::tests::pump_events();
+        assert!(trigger.is_sensitive());
+        assert!(
+            crate::util::has_focus_within(&trigger),
+            "diagnostic report export should restore focus to trigger after completion"
+        );
+
+        // 2. Focus is NOT stolen if the user moved focus to another control while in flight.
+        let guard2 = crate::util::AsyncFocusGuard::capture(&trigger);
+        super::sections::run_diagnostic_report_export(&ctx, &trigger, file, guard2, || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            "sample logs 2".to_string()
+        });
+        assert!(!trigger.is_sensitive());
+        assert!(other.grab_focus());
+        crate::util::tests::pump_events();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !trigger.is_sensitive() && std::time::Instant::now() < deadline {
+            crate::util::tests::pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        crate::util::tests::pump_events();
+        assert!(trigger.is_sensitive());
+        assert!(
+            crate::util::has_focus_within(&other),
+            "diagnostic report export must not steal focus if user moved elsewhere"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}

@@ -12,8 +12,8 @@ use deepwork_core::protocol::Status;
 
 use crate::a11y;
 use crate::util::{
-    FormError, decorative_image, glib_escape, has_focus_within, icon_button_labeled,
-    text_button_labeled,
+    AsyncFocusGuard, FormError, decorative_image, glib_escape, has_focus_within,
+    icon_button_labeled, rebuild_listbox, set_control_name, set_row_key, text_button_labeled,
 };
 use crate::window::Ctx;
 
@@ -259,16 +259,17 @@ impl SyncedTextField {
 }
 
 #[derive(Clone)]
-struct QuotesController {
+pub(super) struct QuotesController {
     ctx: Rc<Ctx>,
-    list: gtk::ListBox,
+    pub(super) add_row: adw::EntryRow,
+    pub(super) list: gtk::ListBox,
     error: FormError,
     in_flight: Rc<Cell<bool>>,
     last_synced: Rc<RefCell<Option<Vec<String>>>>,
 }
 
 impl QuotesController {
-    fn new(
+    pub(super) fn new(
         ctx: &Rc<Ctx>,
         group: &adw::PreferencesGroup,
         in_flight: &Rc<Cell<bool>>,
@@ -292,6 +293,7 @@ impl QuotesController {
 
         let controller = Self {
             ctx: ctx.clone(),
+            add_row: add_row.clone(),
             list,
             error,
             in_flight: in_flight.clone(),
@@ -343,6 +345,7 @@ impl QuotesController {
     ) where
         W: IsA<gtk::Widget> + Clone + 'static,
     {
+        let focus_guard = AsyncFocusGuard::capture(target);
         let target_pre = target.clone();
         let target_post = target.clone();
         let ctrl = self.clone();
@@ -358,36 +361,42 @@ impl QuotesController {
                 if let Some(s) = status {
                     on_saved(&target_post);
                     *ctrl.last_synced.borrow_mut() = Some(s.settings.block_quotes.clone());
+                    // Restore focus to `target_post` before `rebuild_listbox` so
+                    // `capture_list_focus` sees which quote row/control had focus when a
+                    // remove button was disabled during the async save.
+                    focus_guard.restore();
                     ctrl.render(&s.settings.block_quotes);
                 }
             },
         );
     }
 
-    fn render(&self, quotes: &[String]) {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-        self.list.set_visible(!quotes.is_empty());
-        for quote in quotes {
-            let row = adw::ActionRow::builder().title(glib_escape(quote)).build();
-            let remove = icon_button_labeled(
-                "user-trash-symbolic",
-                "Remove quote",
-                &format_remove_quote_a11y_label(quote),
-            );
-            let ctrl = self.clone();
-            let quote_to_remove = quote.clone();
-            remove.connect_clicked(move |btn| {
-                let q = quote_to_remove.clone();
-                ctrl.save_quotes(
-                    btn,
-                    move |quotes| quotes.retain(|existing| existing != &q),
-                    |_| {},
+    pub(super) fn render(&self, quotes: &[String]) {
+        let fallbacks: [&gtk::Widget; 1] = [self.add_row.upcast_ref()];
+        rebuild_listbox(&self.list, &fallbacks, |list| {
+            list.set_visible(!quotes.is_empty());
+            for quote in quotes {
+                let row = adw::ActionRow::builder().title(glib_escape(quote)).build();
+                set_row_key(&row, quote);
+                let remove = icon_button_labeled(
+                    "user-trash-symbolic",
+                    "Remove quote",
+                    &format_remove_quote_a11y_label(quote),
                 );
-            });
-            row.add_suffix(&remove);
-            self.list.append(&row);
-        }
+                set_control_name(&remove, "remove");
+                let ctrl = self.clone();
+                let quote_to_remove = quote.clone();
+                remove.connect_clicked(move |btn| {
+                    let q = quote_to_remove.clone();
+                    ctrl.save_quotes(
+                        btn,
+                        move |quotes| quotes.retain(|existing| existing != &q),
+                        |_| {},
+                    );
+                });
+                row.add_suffix(&remove);
+                list.append(&row);
+            }
+        });
     }
 }

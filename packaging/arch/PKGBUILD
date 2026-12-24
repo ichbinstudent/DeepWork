@@ -6,7 +6,7 @@ pkgdesc='Block distracting websites and apps'
 arch=('x86_64')
 url='https://github.com/ichbinstudent/DeepWork'
 license=('GPL-3.0-or-later')
-depends=('glibc' 'libgcc' 'gtk4>=4.14' 'libadwaita>=1.7' 'systemd' 'nftables')
+depends=('glibc' 'libgcc' 'gtk4>=4.14' 'libadwaita>=1.7' 'alsa-lib' 'systemd' 'nftables')
 provides=("deepwork=$pkgver")
 conflicts=('deepwork')
 backup=('etc/xdg/autostart/io.github.ichbinstudent.DeepWork-autostart.desktop')

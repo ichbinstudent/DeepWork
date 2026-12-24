@@ -244,4 +244,11 @@ scrolledwindow:focus:focus-visible {
   font-weight: 700;
 }
 
+/* ---------- focus sounds popover ---------- */
+.audio-sound-choice {
+  padding: 5px 10px;
+  min-height: 28px;
+  font-size: 0.88em;
+}
+
 

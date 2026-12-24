@@ -475,3 +475,43 @@ fn is_valid_date_key_enforces_canonical_yyyy_mm_dd() {
     assert!(!is_valid_date_key("2026-13-01"));
     assert!(!is_valid_date_key("2026-01-01T00:00:00"));
 }
+
+#[test]
+fn usage_period_key_and_bounds_cover_daily_hourly_subdaily_and_weekly() {
+    let utc = TimeZone::UTC;
+    // Monday 2026-11-02 10:15 UTC
+    let t1 = ts_in(2026, 11, MON, 10, 15, &utc);
+    let t2 = ts_in(2026, 11, MON, 10, 59, &utc);
+    let t3 = ts_in(2026, 11, MON, 11, 0, &utc);
+
+    // Daily (1440m) preserves legacy YYYY-MM-DD key.
+    assert_eq!(usage_period_key_in(t1, 1440, &utc), today_key_in(t1, &utc));
+    assert_eq!(usage_period_key_in(t1, 0, &utc), today_key_in(t1, &utc));
+    let (d_start, d_end) = usage_period_bounds_in(t1, 1440, &utc).unwrap();
+    assert_eq!((d_start, d_end), local_day_bounds_in(t1, &utc).unwrap());
+
+    // Hourly (60m): 10:15 and 10:59 share bucket 0010; 11:00 rolls over to bucket 0011.
+    let k1 = usage_period_key_in(t1, 60, &utc);
+    let k2 = usage_period_key_in(t2, 60, &utc);
+    let k3 = usage_period_key_in(t3, 60, &utc);
+    assert_eq!(k1, k2);
+    assert_ne!(k1, k3);
+    assert!(k1.ends_with(":p60:0010"), "unexpected key {k1}");
+    assert!(k3.ends_with(":p60:0011"), "unexpected key {k3}");
+
+    let (h_start, h_end) = usage_period_bounds_in(t1, 60, &utc).unwrap();
+    assert!((h_start - ts_in(2026, 11, MON, 10, 0, &utc)).abs() < 1e-6);
+    assert!((h_end - ts_in(2026, 11, MON, 11, 0, &utc)).abs() < 1e-6);
+
+    // Multi-day weekly (10080m): Monday and Sunday of the same week share the same Monday-aligned key.
+    let sun = ts_in(2026, 11, MON + 6, 23, 30, &utc);
+    let next_mon = ts_in(2026, 11, MON + 7, 0, 5, &utc);
+    let wk1 = usage_period_key_in(t1, 10_080, &utc);
+    let wk2 = usage_period_key_in(sun, 10_080, &utc);
+    let wk3 = usage_period_key_in(next_mon, 10_080, &utc);
+    assert_eq!(wk1, wk2);
+    assert_ne!(wk1, wk3);
+    let (w_start, w_end) = usage_period_bounds_in(t1, 10_080, &utc).unwrap();
+    assert!((w_start - ts_in(2026, 11, MON, 0, 0, &utc)).abs() < 1e-6);
+    assert!((w_end - ts_in(2026, 11, MON + 7, 0, 0, &utc)).abs() < 1e-6);
+}
