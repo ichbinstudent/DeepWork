@@ -39,6 +39,7 @@
     {
       "resources": [
         "block.html",
+        "tokens.css",
         "block.css",
         "block.js",
         "icons/icon.svg"

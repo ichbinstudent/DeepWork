@@ -17,6 +17,12 @@ import {
   sanitizeHostDisplay,
 } from "../src/rules.js";
 
+import {
+  createCountdownController,
+  formatBlockStatusAnnouncement,
+  formatPopupStatusAnnouncement,
+} from "../src/countdown.js";
+
 const BLOCK_PAGE_BASE = "chrome-extension://abcdefghijklmnop/block.html";
 
 test("normalizeHost and sanitizeHostDisplay clean hostnames", () => {
@@ -336,4 +342,136 @@ test("the Chromium extension asks for no access to websites", () => {
   assert.deepEqual(manifest.permissions, ["webNavigation", "nativeMessaging", "alarms"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
+});
+
+test("countdown controller pauses, resumes, and honors prefers-reduced-motion", () => {
+  let nextId = 1;
+  const activeTimers = new Map();
+  let ticks = 0;
+  const states = [];
+
+  const setIntervalFn = (fn, ms) => {
+    const id = nextId++;
+    activeTimers.set(id, { fn, ms });
+    return id;
+  };
+  const clearIntervalFn = (id) => {
+    activeTimers.delete(id);
+  };
+
+  // Default: starts running when active.
+  const ctrl = createCountdownController({
+    setIntervalFn,
+    clearIntervalFn,
+    prefersReducedMotion: false,
+    onTick: () => {
+      ticks += 1;
+    },
+    onStateChange: (s) => states.push(s),
+  });
+
+  ctrl.sync(true);
+  assert.equal(ctrl.isPaused(), false);
+  assert.equal(ctrl.isRunning(), true);
+  assert.equal(activeTimers.size, 1);
+
+  // Toggle pauses and clears the interval.
+  assert.equal(ctrl.toggle(), true);
+  assert.equal(ctrl.isPaused(), true);
+  assert.equal(ctrl.isRunning(), false);
+  assert.equal(activeTimers.size, 0);
+
+  // Subsequent sync(true) (e.g. async metadata refresh) preserves paused state.
+  ctrl.sync(true);
+  assert.equal(ctrl.isPaused(), true);
+  assert.equal(ctrl.isRunning(), false);
+  assert.equal(activeTimers.size, 0);
+
+  // Toggle resumes: ticks immediately once and restarts interval.
+  assert.equal(ctrl.toggle(), false);
+  assert.equal(ticks, 1);
+  assert.equal(ctrl.isPaused(), false);
+  assert.equal(ctrl.isRunning(), true);
+  assert.equal(activeTimers.size, 1);
+
+  // Stop clears interval and marks inactive.
+  ctrl.stop();
+  assert.equal(ctrl.isRunning(), false);
+  assert.equal(activeTimers.size, 0);
+  assert.deepEqual(states.at(-1), { active: false, paused: false });
+
+  // Reduced motion: starts paused without scheduling an interval.
+  const reduced = createCountdownController({
+    setIntervalFn,
+    clearIntervalFn,
+    prefersReducedMotion: true,
+    onTick: () => {
+      ticks += 1;
+    },
+  });
+  reduced.sync(true);
+  assert.equal(reduced.isPaused(), true);
+  assert.equal(reduced.isRunning(), false);
+  assert.equal(activeTimers.size, 0);
+
+  // User can explicitly resume even when reduced motion is enabled.
+  assert.equal(reduced.toggle(), false);
+  assert.equal(reduced.isRunning(), true);
+  assert.equal(activeTimers.size, 1);
+  reduced.stop();
+});
+
+test("status announcement formatters produce concise summaries without per-second countdown text", () => {
+  assert.equal(
+    formatPopupStatusAnnouncement(null),
+    "Service disconnected. Website blocking is unavailable.",
+  );
+  assert.equal(
+    formatPopupStatusAnnouncement({
+      connected: true,
+      active: true,
+      dnrRuleCount: 3,
+      needsWebNavigationFallback: false,
+    }),
+    "Service connected. Website blocking is Active, 3 active rules.",
+  );
+  assert.equal(
+    formatPopupStatusAnnouncement({
+      connected: true,
+      active: false,
+      blockedRuleCount: 1,
+      needsWebNavigationFallback: true,
+    }),
+    "Service connected. Website blocking is Idle, 1 active rule. Navigation fallback enabled.",
+  );
+
+  const noon = new Date(2026, 11, 24, 12, 0).getTime() / 1000;
+  const blockMsg = formatBlockStatusAnnouncement(
+    "www.reddit.com",
+    { block_name: "Deep Work", unblock_at: noon, break_available: true },
+    noon - 1800,
+  );
+  assert.equal(
+    blockMsg,
+    "reddit.com is blocked by Deep Work. Unblocks at 12:00. A break is available in DeepWork.",
+  );
+});
+
+test("extension HTML surfaces and Firefox manifest include WCAG landmarks, live regions, and tokens.css", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const popupHtml = read("../popup.html");
+  assert.match(popupHtml, /<link rel="stylesheet" href="tokens\.css">/);
+  assert.match(popupHtml, /<main>[\s\S]*<\/main>/);
+  assert.match(popupHtml, /<dl class="card">/);
+  assert.match(popupHtml, /<dt class="label">Service<\/dt>/);
+  assert.match(popupHtml, /<dd id="status-badge"/);
+  assert.match(popupHtml, /role="status"[^>]*aria-live="polite"/);
+
+  const blockHtml = read("../block.html");
+  assert.match(blockHtml, /<link rel="stylesheet" href="tokens\.css">/);
+  assert.match(blockHtml, /<button type="button" id="countdown-toggle"[^>]*aria-pressed="false"/);
+  assert.match(blockHtml, /role="status"[^>]*aria-live="polite"/);
+
+  const firefoxManifest = JSON.parse(read("../manifest.firefox.json"));
+  assert.ok(firefoxManifest.web_accessible_resources[0].resources.includes("tokens.css"));
 });

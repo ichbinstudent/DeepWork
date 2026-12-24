@@ -4,34 +4,38 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeepWork Companion</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <header>
-    <img src="icons/icon.svg" alt="" width="24" height="24">
-    <h1>DeepWork Companion</h1>
-  </header>
-  <section class="card">
-    <div class="row">
-      <span class="label">Service</span>
-      <span id="status-badge" class="badge disconnected">Disconnected</span>
-    </div>
-    <div class="row">
-      <span class="label">Website blocking</span>
-      <span id="active-state" class="val">Idle</span>
-    </div>
-    <div class="row">
-      <span class="label">Active rules</span>
-      <span id="rule-count" class="val">0</span>
-    </div>
-    <div id="fallback-row" class="row" hidden>
-      <span class="label">Mode</span>
-      <span class="val">Navigation fallback</span>
-    </div>
-  </section>
-  <p id="hint" class="hint">
-    Read-only companion extension. Manage blocks in the DeepWork desktop app.
-  </p>
+  <main>
+    <header>
+      <img src="icons/icon.svg" alt="" width="24" height="24">
+      <h1>DeepWork Companion</h1>
+    </header>
+    <dl class="card">
+      <div class="row">
+        <dt class="label">Service</dt>
+        <dd id="status-badge" class="badge disconnected">Disconnected</dd>
+      </div>
+      <div class="row">
+        <dt class="label">Website blocking</dt>
+        <dd id="active-state" class="val">Idle</dd>
+      </div>
+      <div class="row">
+        <dt class="label">Active rules</dt>
+        <dd id="rule-count" class="val">0</dd>
+      </div>
+      <div id="fallback-row" class="row" hidden>
+        <dt class="label">Mode</dt>
+        <dd class="val">Navigation fallback</dd>
+      </div>
+    </dl>
+    <p id="hint" class="hint">
+      Read-only companion extension. Manage blocks in the DeepWork desktop app.
+    </p>
+    <p id="status-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
+  </main>
   <script type="module" src="popup.js"></script>
 </body>
 </html>
