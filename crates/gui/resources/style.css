@@ -196,6 +196,24 @@ scrolledwindow:focus:focus-visible {
   outline-offset: -2px;
 }
 
+/* ---------- shortcut recorder focus target ---------- */
+.shortcut-recorder-target {
+  padding: 16px 20px;
+  border-radius: 12px;
+  background: var(--card-bg-color);
+  box-shadow: 0 0 0 1px var(--card-shade-color);
+}
+.shortcut-recorder-target:focus {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 80%, transparent);
+}
+.shortcut-recorder-target:focus:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-color) 80%, transparent);
+  outline-offset: 2px;
+}
+.shortcut-recorder-target.error {
+  box-shadow: 0 0 0 2px var(--error-color);
+}
+
 /* ---------- floating mini-timer window ---------- */
 .mini-timer-header {
   min-height: 32px;
