@@ -20,7 +20,7 @@ pub(super) struct WarningKey {
     pub(super) block_id: String,
     pub(super) kind: WarningKind,
     pub(super) target_sec: i64,
-    lead_minutes: u32,
+    pub(super) lead_minutes: u32,
 }
 
 struct WarningCandidate<'a> {

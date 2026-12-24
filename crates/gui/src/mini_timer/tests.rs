@@ -40,6 +40,7 @@ fn make_status(blocks: Vec<BlockStatus>) -> Status {
         frozen_until: 0.0,
         freeze_skip_until: 0.0,
         freeze_exit_cooldown_until: 0.0,
+        freeze_guard: Default::default(),
         blocks,
         settings: Default::default(),
         net: NetStatus::default(),

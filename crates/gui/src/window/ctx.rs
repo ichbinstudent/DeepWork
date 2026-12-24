@@ -110,6 +110,7 @@ pub struct Ctx {
     announcer: RefCell<Announcer>,
     refreshing_custom_lists: CustomListRefreshGuard,
     skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
+    resume_freeze_schedule: RefCell<Option<Rc<dyn Fn()>>>,
     toggle_mini_timer: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
@@ -138,6 +139,7 @@ impl Ctx {
             announcer: RefCell::new(Announcer::new()),
             refreshing_custom_lists: CustomListRefreshGuard::default(),
             skip_next_freeze: RefCell::new(None),
+            resume_freeze_schedule: RefCell::new(None),
             toggle_mini_timer: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
@@ -446,6 +448,21 @@ impl Ctx {
     /// Invoke the Freeze page skip-next-freeze confirmation and cooldown flow.
     pub fn skip_next_freeze(&self) {
         let handler = self.skip_next_freeze.borrow().clone();
+        if let Some(f) = handler {
+            f();
+        }
+    }
+
+    /// Register the Freeze page callback that handles restoring a skipped freeze
+    /// (with confirmation if restoring locks the screen immediately).
+    pub fn set_resume_freeze_schedule(&self, handler: Rc<dyn Fn()>) {
+        *self.resume_freeze_schedule.borrow_mut() = Some(handler);
+    }
+
+    /// Invoke the Freeze page restore-scheduled-freeze flow.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn resume_freeze_schedule(&self) {
+        let handler = self.resume_freeze_schedule.borrow().clone();
         if let Some(f) = handler {
             f();
         }

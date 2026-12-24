@@ -56,6 +56,7 @@ pub(crate) const USAGE: &str = "usage: deepworkctl <command>
                          set recurring freeze windows (e.g. mon-fri:23:00-07:00)
   freeze clear [--yes]   clear and disable the recurring freeze schedule
   freeze skip [--yes]    skip the next upcoming scheduled freeze window
+  freeze resume [--yes]  restore a skipped scheduled freeze window
   locked                 exit 0 if locked/frozen, 1 if unlocked, 2 on error
   lists                  show built-in and custom filter lists
   list create <name> [--url <https-url>] [--file <path>] [<domain>...]

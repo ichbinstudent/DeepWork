@@ -21,6 +21,7 @@ fn make_status(
         frozen_until: 0.0,
         freeze_skip_until: 0.0,
         freeze_exit_cooldown_until: 0.0,
+        freeze_guard: Default::default(),
         blocks: vec![BlockStatus {
             id: "blk-1".into(),
             config: if configs_omitted {
@@ -330,6 +331,7 @@ mod unix_tests {
             frozen_until: 0.0,
             freeze_skip_until: 0.0,
             freeze_exit_cooldown_until: 0.0,
+            freeze_guard: Default::default(),
             net: NetStatus::default(),
             browser_policies: Default::default(),
             extension: Default::default(),

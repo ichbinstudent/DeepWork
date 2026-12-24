@@ -69,6 +69,7 @@ pub enum Action {
     EndBreak(String),
     Freeze(u32),
     SkipNextFreeze,
+    ResumeFreezeSchedule,
     PauseSchedule(String),
     SkipNextSchedule(String),
     ResumeSchedule(String),

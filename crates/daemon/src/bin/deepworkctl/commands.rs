@@ -11,7 +11,8 @@ use deepwork_core::lists;
 #[cfg(target_os = "linux")]
 use deepwork_core::model::AppMode;
 use deepwork_core::model::{
-    CompiledSchedule, LockKind, Settings, current_zone, freeze_schedule_weakening,
+    CompiledSchedule, LockKind, Settings, current_zone, freeze_restore_window_at,
+    freeze_schedule_weakening,
 };
 use deepwork_core::protocol::{BlockStatus, Capabilities, ErrorCode, UnlockScope};
 use deepwork_core::until::parse_until_spec_in;
@@ -803,6 +804,44 @@ pub(crate) fn cmd_freeze(client: &Client, rest: &[&str]) -> Result<(), CliExit> 
                 "Skipped the next scheduled freeze (until {}).",
                 format_time(until)
             );
+            Ok(())
+        }
+        FreezeCmd::Resume { yes } => {
+            let s = client.status().map_err(CliExit::fail)?;
+            let t = if s.now > 0.0 { s.now } else { now() };
+            if !s.capabilities.freeze {
+                return Err(CliExit::fail(format!(
+                    "Freeze isn't available on {} yet.",
+                    s.capabilities.os
+                )));
+            }
+            if s.freeze_skip_until <= t {
+                println!("No scheduled freeze is currently skipped.");
+                return Ok(());
+            }
+            if let Some((_, end)) =
+                freeze_restore_window_at(&s.settings, s.freeze_skip_until, t, &current_zone())
+            {
+                let prompt = format!(
+                    "A skipped freeze window is active right now — restoring it will lock your \
+                     computer immediately until {}. Continue?",
+                    format_time(end)
+                );
+                if !confirm_freeze_prompt(|is_tty, reader, stderr| {
+                    confirm_freeze_schedule_action(
+                        &prompt,
+                        "restore the active freeze window",
+                        yes,
+                        is_tty,
+                        reader,
+                        stderr,
+                    )
+                })? {
+                    return Ok(());
+                }
+            }
+            client.resume_freeze_schedule().map_err(CliExit::fail)?;
+            println!("Scheduled freeze restored.");
             Ok(())
         }
     }

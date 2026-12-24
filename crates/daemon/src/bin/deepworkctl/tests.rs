@@ -1797,6 +1797,18 @@ fn freeze_schedule_subcommands_parse_and_validate() {
         Ok(FreezeCmd::Skip { yes: true })
     );
     assert_eq!(
+        parse_freeze_cmd(&["resume"]),
+        Ok(FreezeCmd::Resume { yes: false })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["resume", "--yes"]),
+        Ok(FreezeCmd::Resume { yes: true })
+    );
+    assert_eq!(
+        parse_freeze_cmd(&["resume", "-y"]),
+        Ok(FreezeCmd::Resume { yes: true })
+    );
+    assert_eq!(
         parse_freeze_cmd(&["--yes", "30"]),
         Ok(FreezeCmd::Now {
             target: DurationArg::Minutes(30),
@@ -1836,10 +1848,12 @@ fn freeze_schedule_subcommands_parse_and_validate() {
     assert!(parse_freeze_cmd(&["set"]).is_err());
     // Extra args on simple subcommands rejected.
     assert!(parse_freeze_cmd(&["skip", "extra"]).is_err());
+    assert!(parse_freeze_cmd(&["resume", "extra"]).is_err());
     assert!(parse_freeze_cmd(&["disable", "extra"]).is_err());
     assert!(parse_freeze_cmd(&["clear", "extra"]).is_err());
     assert!(USAGE.contains("freeze show"));
     assert!(USAGE.contains("freeze skip [--yes]"));
+    assert!(USAGE.contains("freeze resume [--yes]"));
     assert!(USAGE.contains("freeze disable [--yes]"));
     assert!(USAGE.contains("freeze clear [--yes]"));
 }

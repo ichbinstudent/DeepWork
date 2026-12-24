@@ -703,7 +703,7 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
     assert_eq!(sub.children[7].label, "Skip next scheduled freeze…");
     assert_eq!(sub.children[7].action, Some(Action::SkipNextFreeze));
 
-    // Scheduled freeze already skipped: shows disabled info item instead of action.
+    // Scheduled freeze already skipped (outside window): shows disabled info item + Restore action.
     s.freeze_skip_until = now + 3600.0;
     let (_, items) = compute(Some(&s), None, now, Some(true), false);
     assert_clean_separators(&items);
@@ -720,11 +720,27 @@ fn freeze_submenu_shows_skip_action_or_skipped_info_and_hides_when_frozen() {
             .label
             .starts_with("Next freeze skipped until ")
     );
+    assert_eq!(sub.children[8].label, "Restore scheduled freeze");
+    assert_eq!(sub.children[8].action, Some(Action::ResumeFreezeSchedule));
     assert!(
         !sub.children
             .iter()
             .any(|c| c.action == Some(Action::SkipNextFreeze))
     );
+
+    // Skipped while inside the active window: Restore label includes ellipsis to indicate dialog.
+    let m = deepwork_core::model::minute_of_week_in(now, &deepwork_core::model::current_zone())
+        .floor() as u32;
+    if m + 60 <= deepwork_core::model::WEEK_MINUTES {
+        s.settings.freeze_schedule = vec![[m.saturating_sub(10), m + 50]];
+        let (_, items) = compute(Some(&s), None, now, Some(true), false);
+        let sub = items
+            .iter()
+            .find(|i| i.label == "Freeze computer")
+            .expect("freeze submenu");
+        assert_eq!(sub.children[8].label, "Restore scheduled freeze…");
+        assert_eq!(sub.children[8].action, Some(Action::ResumeFreezeSchedule));
+    }
 
     // Freeze schedule disabled: no skip item or extra separator.
     s.settings.freeze_schedule_enabled = false;

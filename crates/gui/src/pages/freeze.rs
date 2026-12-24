@@ -28,6 +28,14 @@ pub fn build(ctx: &Rc<Ctx>) -> gtk::Widget {
             }
         }));
     }
+    {
+        let (schedule, ctx_weak) = (schedule.clone(), Rc::downgrade(ctx));
+        ctx.set_resume_freeze_schedule(Rc::new(move || {
+            if let Some(ctx) = ctx_weak.upgrade() {
+                schedule.prompt_resume_freeze_schedule(&ctx);
+            }
+        }));
+    }
 
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
