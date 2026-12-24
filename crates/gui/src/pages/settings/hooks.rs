@@ -18,13 +18,7 @@ impl HooksSection {
         let initial = prefs::load_hooks();
         let group = adw::PreferencesGroup::builder()
             .title("Automation hooks")
-            .description(
-                "Run shell commands under your user account when blocks or breaks start and end \
-                 (with DEEPWORK_EVENT, DEEPWORK_EVENT_SEQ, DEEPWORK_EVENT_TS, DEEPWORK_BLOCK_ID, \
-                 and DEEPWORK_BLOCK_NAME set). GUI-managed hooks only run while DeepWork is open \
-                 or running in --background tray mode; for headless setups, subscribe to \
-                 “deepworkctl events --json --follow”.",
-            )
+            .description("Run commands on your computer when focus blocks or breaks start and end.")
             .build();
 
         let timeout_row = adw::SpinRow::with_range(
@@ -71,6 +65,7 @@ impl HooksSection {
 
         let initial_global = state.borrow().global.clone();
         populate_hook_rows(&group, &initial_global, true, on_change, test_context);
+        group.add(&build_developer_reference_row());
 
         Self { group }
     }
@@ -78,4 +73,41 @@ impl HooksSection {
     pub(super) fn widget(&self) -> &adw::PreferencesGroup {
         &self.group
     }
+}
+
+fn build_developer_reference_row() -> adw::ExpanderRow {
+    let expander = adw::ExpanderRow::builder()
+        .title("Developer reference")
+        .subtitle("Environment variables, background mode, and CLI event stream")
+        .expanded(false)
+        .build();
+
+    let env_row = adw::ActionRow::builder()
+        .title("Environment variables")
+        .subtitle(
+            "DEEPWORK_EVENT, DEEPWORK_EVENT_SEQ, DEEPWORK_EVENT_TS, DEEPWORK_BLOCK_ID, \
+             and DEEPWORK_BLOCK_NAME",
+        )
+        .build();
+    env_row.add_css_class("property");
+
+    let background_row = adw::ActionRow::builder()
+        .title("Background mode")
+        .subtitle(
+            "GUI-managed hooks only run while DeepWork is open or running in --background \
+             tray mode.",
+        )
+        .build();
+    background_row.add_css_class("property");
+
+    let cli_row = adw::ActionRow::builder()
+        .title("Headless event stream")
+        .subtitle("For headless setups, subscribe to “deepworkctl events --json --follow”.")
+        .build();
+    cli_row.add_css_class("property");
+
+    expander.add_row(&env_row);
+    expander.add_row(&background_row);
+    expander.add_row(&cli_row);
+    expander
 }

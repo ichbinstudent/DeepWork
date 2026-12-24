@@ -401,7 +401,7 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     let d_full = activity_settings_display(&full);
     assert!(d_full.idle_sensitive);
     assert!(d_full.foreground_sensitive);
-    assert!(d_full.foreground_subtitle.contains("foreground"));
+    assert!(d_full.foreground_subtitle.contains("active"));
 
     // Wayland: idle detection works via logind, foreground metering falls back.
     let wayland = Capabilities {
@@ -413,7 +413,11 @@ fn activity_settings_display_reflects_capabilities_and_wayland_fallback() {
     let d_wl = activity_settings_display(&wayland);
     assert!(d_wl.idle_sensitive);
     assert!(!d_wl.foreground_sensitive);
-    assert!(d_wl.foreground_subtitle.contains("X11 or Windows"));
+    assert!(
+        d_wl.foreground_subtitle
+            .contains("Active-window tracking is not available")
+    );
+    assert!(!d_wl.foreground_subtitle.contains("X11"));
 
     // Unsupported OS: both disabled.
     let unsupported = Capabilities {
@@ -434,6 +438,7 @@ fn extension_status_display_shows_install_guidance_and_connected_browsers() {
     assert!(disconnected.subtitle.contains("Not connected"));
     assert!(disconnected.subtitle.contains("extension"));
     assert!(disconnected.subtitle.contains("HTTPS"));
+    assert!(!disconnected.subtitle.contains("Manifest V3"));
 
     let connected = extension_status_display(&ExtensionStatus {
         connected: true,
@@ -656,6 +661,214 @@ fn diagnostic_report_export_restores_focus_without_stealing() {
         );
 
         let _ = std::fs::remove_file(&tmp);
+        ctx.window.close();
+        crate::util::tests::pump_events();
+    });
+}
+
+#[test]
+fn settings_page_uses_four_tabs_with_plain_copy_and_collapsed_developer_reference() {
+    use adw::prelude::*;
+
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        fn walk(root: &gtk::Widget, f: &mut impl FnMut(&gtk::Widget)) {
+            f(root);
+            let mut child = root.first_child();
+            while let Some(c) = child {
+                walk(&c, f);
+                child = c.next_sibling();
+            }
+        }
+
+        fn group_titles(root: &gtk::Widget) -> Vec<String> {
+            let mut titles = Vec::new();
+            walk(root, &mut |w| {
+                if let Some(g) = w.downcast_ref::<adw::PreferencesGroup>() {
+                    let t = g.title();
+                    if !t.is_empty() {
+                        titles.push(t.to_string());
+                    }
+                }
+            });
+            titles
+        }
+
+        let (_app, _store, ctx) = crate::window::tests::build_test_ctx(vec![]);
+        let settings_root = super::build(&ctx);
+        ctx.window.set_content(Some(&settings_root));
+        ctx.window.present();
+        crate::util::tests::pump_events();
+
+        let mut stack: Option<adw::ViewStack> = None;
+        let mut switcher: Option<adw::ViewSwitcher> = None;
+        let mut switcher_bar: Option<adw::ViewSwitcherBar> = None;
+        walk(&settings_root, &mut |w| {
+            if stack.is_none()
+                && let Some(s) = w.downcast_ref::<adw::ViewStack>()
+            {
+                stack = Some(s.clone());
+            }
+            if switcher.is_none()
+                && let Some(sw) = w.downcast_ref::<adw::ViewSwitcher>()
+            {
+                switcher = Some(sw.clone());
+            }
+            if switcher_bar.is_none()
+                && let Some(bar) = w.downcast_ref::<adw::ViewSwitcherBar>()
+            {
+                switcher_bar = Some(bar.clone());
+            }
+        });
+        let stack = stack.expect("Settings should contain an adw::ViewStack");
+        let switcher = switcher.expect("Settings should contain an adw::ViewSwitcher");
+        let switcher_bar = switcher_bar.expect("Settings should contain an adw::ViewSwitcherBar");
+        assert_eq!(switcher.stack().as_ref(), Some(&stack));
+        assert_eq!(switcher_bar.stack().as_ref(), Some(&stack));
+
+        // Verify the four tabs and their section assignments.
+        let general = stack.child_by_name("general").expect("general tab");
+        let protection = stack.child_by_name("protection").expect("protection tab");
+        let backup_help = stack.child_by_name("backup_help").expect("backup_help tab");
+        let advanced = stack.child_by_name("advanced").expect("advanced tab");
+        assert_eq!(stack.visible_child_name().as_deref(), Some("general"));
+        assert_eq!(stack.page(&general).title().as_deref(), Some("General"));
+        assert_eq!(
+            stack.page(&protection).title().as_deref(),
+            Some("Protection")
+        );
+        assert_eq!(
+            stack.page(&backup_help).title().as_deref(),
+            Some("Backup and Help")
+        );
+        assert_eq!(stack.page(&advanced).title().as_deref(), Some("Advanced"));
+
+        assert_eq!(
+            group_titles(&general),
+            vec![
+                "Notifications",
+                "Sound and ambience",
+                "Activity and focus tracking",
+                "Keyboard shortcuts",
+            ]
+        );
+        assert_eq!(
+            group_titles(&protection),
+            vec![
+                "Hardcore mode",
+                "Website blocking",
+                "Browser protection",
+                "Block page",
+            ]
+        );
+        assert_eq!(
+            group_titles(&backup_help),
+            vec!["Backup and transfer", "Help"]
+        );
+        assert_eq!(group_titles(&advanced), vec!["Automation hooks"]);
+
+        // Top-level Settings descriptions and row labels/subtitles must not expose developer jargon.
+        let forbidden = [
+            "DEEPWORK_",
+            "--background",
+            "deepworkctl",
+            "Manifest V3",
+            "usage metering",
+            "X11",
+        ];
+        walk(&settings_root, &mut |w| {
+            if let Some(g) = w.downcast_ref::<adw::PreferencesGroup>() {
+                for text in [
+                    g.title().to_string(),
+                    g.description().map(|d| d.to_string()).unwrap_or_default(),
+                ] {
+                    for term in forbidden {
+                        assert!(
+                            !text.contains(term),
+                            "top-level PreferencesGroup text should not contain {term:?}: {text:?}"
+                        );
+                    }
+                }
+            }
+            if let Some(row) = w.downcast_ref::<adw::ExpanderRow>() {
+                for text in [row.title().to_string(), row.subtitle().to_string()] {
+                    for term in forbidden {
+                        assert!(
+                            !text.contains(term),
+                            "ExpanderRow header should not contain {term:?}: {text:?}"
+                        );
+                    }
+                }
+            }
+        });
+
+        // Verify Developer reference ExpanderRow starts collapsed and holds technical details inside.
+        let mut dev_expander: Option<adw::ExpanderRow> = None;
+        walk(&advanced, &mut |w| {
+            if let Some(exp) = w.downcast_ref::<adw::ExpanderRow>()
+                && exp.title() == "Developer reference"
+            {
+                dev_expander = Some(exp.clone());
+            }
+        });
+        let dev_expander = dev_expander.expect("Developer reference ExpanderRow in Advanced");
+        assert!(
+            !dev_expander.is_expanded(),
+            "Developer reference should be collapsed by default"
+        );
+        let mut nested_text = String::new();
+        walk(dev_expander.upcast_ref(), &mut |w| {
+            if let Some(row) = w.downcast_ref::<adw::ActionRow>() {
+                nested_text.push_str(&row.title());
+                nested_text.push(' ');
+                if let Some(sub) = row.subtitle() {
+                    nested_text.push_str(&sub);
+                    nested_text.push(' ');
+                }
+            }
+        });
+        assert!(nested_text.contains("DEEPWORK_EVENT"));
+        assert!(nested_text.contains("--background"));
+        assert!(nested_text.contains("deepworkctl events --json --follow"));
+
+        // Verify go_settings_tab switches to Protection.
+        ctx.go_settings_tab("protection");
+        assert_eq!(stack.visible_child_name().as_deref(), Some("protection"));
+
+        // Verify activating the Blocking limits row opens the Blocking limits dialog.
+        let mut limits_row: Option<adw::ActionRow> = None;
+        walk(&backup_help, &mut |w| {
+            if let Some(row) = w.downcast_ref::<adw::ActionRow>()
+                && row.title() == "Blocking limits"
+            {
+                limits_row = Some(row.clone());
+            }
+        });
+        let limits_row = limits_row.expect("Blocking limits ActionRow in Backup and Help");
+        assert!(limits_row.is_activatable());
+        adw::prelude::ActionRowExt::activate(&limits_row);
+        crate::util::tests::pump_events();
+        let dialog = ctx
+            .window
+            .visible_dialog()
+            .expect("Blocking limits dialog should open");
+        assert_eq!(dialog.title(), "Blocking limits");
+        dialog.force_close();
+        crate::util::tests::pump_events();
+
+        // Every category tab must fit within the 320px minimum window width.
+        for tab in ["general", "protection", "backup_help", "advanced"] {
+            ctx.go_settings_tab(tab);
+            crate::util::tests::pump_events();
+            let (min_w, _, _, _) = ctx.window.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                min_w <= 320,
+                "Settings tab {tab} minimum width {min_w}px exceeds 320px"
+            );
+        }
+
         ctx.window.close();
         crate::util::tests::pump_events();
     });

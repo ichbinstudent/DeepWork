@@ -479,7 +479,7 @@ pub(super) fn website_blocking_visible(caps: &Capabilities) -> bool {
     caps.os == "Linux" || caps.encrypted_dns || caps.https_filter
 }
 
-/// Capability-aware copy and sensitivity for the "Activity & usage metering"
+/// Capability-aware copy and sensitivity for the "Activity and focus tracking"
 /// Settings section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ActivitySettingsDisplay {
@@ -497,11 +497,11 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
         "Idle and screen-lock detection is not available on this system."
     };
     let foreground_subtitle = if caps.foreground_metering {
-        "Count daily app usage only while the app's window is in the foreground. \
+        "Count daily app usage only while the app's window is active. \
          Minimized or tray apps pause automatically."
     } else {
-        "Foreground-only app filtering requires X11 or Windows. Falling back to \
-         counting any running process."
+        "Active-window tracking is not available in this desktop session. \
+         DeepWork counts any running app instead."
     };
     ActivitySettingsDisplay {
         idle_subtitle,

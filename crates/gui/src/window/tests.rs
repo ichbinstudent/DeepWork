@@ -712,7 +712,7 @@ fn settings_page_gates_sections_and_skips_firewall_announcements_on_windows_and_
             let settings_page = find_stack_page(ctx.window.upcast_ref(), "settings")
                 .expect("settings stack page exists");
             assert!(find_group(&settings_page, "Notifications").get_visible());
-            assert!(find_group(&settings_page, "What can still get through").get_visible());
+            assert!(find_group(&settings_page, "Backup and transfer").get_visible());
             assert!(find_group(&settings_page, "Help").get_visible());
             assert!(!find_group(&settings_page, "Website blocking").get_visible());
             assert!(!find_group(&settings_page, "Hardcore mode").get_visible());
