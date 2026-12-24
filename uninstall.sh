@@ -3,6 +3,16 @@
 #   --purge   also delete blocks, statistics and settings
 set -euo pipefail
 
+PURGE=0
+if [[ $# -eq 1 && $1 == --purge ]]; then
+    PURGE=1
+elif [[ $# -gt 0 ]]; then
+    echo "usage: [PREFIX=/usr/local] uninstall.sh [--purge]"
+    echo "  --purge   also delete blocks, statistics and settings"
+    [[ $1 == --help || $1 == -h ]] && exit 0
+    exit 2
+fi
+
 PREFIX="${PREFIX:-/usr/local}"
 BINDIR="$PREFIX/bin"
 DATADIR="$PREFIX/share"
@@ -13,8 +23,6 @@ if [[ -z "${SUDO:-}" ]]; then
     done
 fi
 [[ -n "${SUDO:-}" ]] || { echo "Needs sudo, doas or run0 (or set SUDO)." >&2; exit 1; }
-PURGE=0
-[[ "${1:-}" == "--purge" ]] && PURGE=1
 
 if [[ ! -x "$BINDIR/deepworkctl" ]]; then
     echo "Cannot verify lock state: $BINDIR/deepworkctl was not found. Aborting uninstall." >&2
@@ -49,6 +57,9 @@ fi
 $SUDO rm -f "$BINDIR/deepwork" "$BINDIR/deepwork-daemon" "$BINDIR/deepworkctl" \
     "$DATADIR/applications/io.github.ichbinstudent.DeepWork.desktop" \
     "$DATADIR/icons/hicolor/scalable/apps/io.github.ichbinstudent.DeepWork.svg" \
+    "$DATADIR/metainfo/io.github.ichbinstudent.DeepWork.metainfo.xml" \
+    "$DATADIR/man/man1/deepwork.1" "$DATADIR/man/man1/deepworkctl.1" \
+    "$DATADIR/man/man8/deepwork-daemon.8" \
     /etc/xdg/autostart/io.github.ichbinstudent.DeepWork-autostart.desktop \
     /etc/systemd/system/deepwork.service
 $SUDO rm -rf "$PREFIX/lib/deepwork" "$DATADIR/doc/deepwork"

@@ -283,6 +283,12 @@ pub(crate) fn cmd_cancel_scheduled(client: &Client, rest: &[&str]) -> Result<(),
 }
 
 pub(crate) fn cmd_stop(client: &Client, key: &str) -> Result<(), CliExit> {
+    let s = client.status().map_err(CliExit::fail)?;
+    let b = find(&s.blocks, key).map_err(CliExit::fail)?;
+    if !b.active {
+        println!("“{}” isn't on", b.config.name);
+        return Ok(());
+    }
     run_cooldown_action(client, key, "stop", "Stopped", |id| client.stop_block(id))
 }
 

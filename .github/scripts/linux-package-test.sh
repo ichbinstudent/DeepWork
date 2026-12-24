@@ -38,7 +38,7 @@ fi
 SUDO_UID=4242 install || fail "install"
 for p in deepwork deepwork-daemon deepworkctl; do
     version_out=$("$p" --version) || fail "$p --version"
-    grep -q "$p 0" <<<"$version_out" || fail "$p --version"
+    grep -q "^$p [0-9]" <<<"$version_out" || fail "$p --version"
 done
 ok "installed, programs run (libraries found)"
 grep -q 'ExecStart=/usr/bin/deepwork-daemon' /usr/lib/systemd/system/deepwork.service || fail "service unit"

@@ -4,6 +4,12 @@
 # run0) when it needs root.
 set -euo pipefail
 
+if [[ $# -gt 0 ]]; then
+    echo "usage: [PREFIX=/usr/local] ./install.sh   (as your normal user, without options)"
+    [[ $1 == --help || $1 == -h ]] && exit 0
+    exit 2
+fi
+
 PREFIX="${PREFIX:-/usr/local}"
 BINDIR="$PREFIX/bin"
 DATADIR="$PREFIX/share"
@@ -21,7 +27,14 @@ if [[ $EUID -eq 0 ]]; then
     exit 1
 fi
 
-command -v nft >/dev/null || echo "Note: nftables (nft) isn't installed; encrypted-DNS blocking and HTTPS filtering will be unavailable." >&2
+if [[ $BINDIR != /usr/bin && -e /usr/bin/deepwork-daemon ]]; then
+    echo "DeepWork is already installed as a package. Update it with your package manager," >&2
+    echo "or remove the package first. Your blocks are kept." >&2
+    exit 1
+fi
+
+# Debian keeps nft in /usr/sbin, which isn't on a normal user's PATH.
+PATH="$PATH:/usr/sbin:/sbin" command -v nft >/dev/null || echo "Note: nftables (nft) isn't installed; encrypted-DNS blocking and HTTPS filtering will be unavailable." >&2
 
 if [[ -x bin/deepwork-daemon && ! -f Cargo.toml ]]; then
     # Unpacked release: the binaries are already built. Check that this
@@ -54,6 +67,11 @@ $SUDO install -Dm755 "$BUILT/deepworkctl" "$BINDIR/deepworkctl"
 $SUDO install -Dm644 data/io.github.ichbinstudent.DeepWork.desktop "$DATADIR/applications/io.github.ichbinstudent.DeepWork.desktop"
 $SUDO install -Dm644 assets/icon.svg "$DATADIR/icons/hicolor/scalable/apps/io.github.ichbinstudent.DeepWork.svg"
 $SUDO install -Dm644 data/io.github.ichbinstudent.DeepWork-autostart.desktop /etc/xdg/autostart/io.github.ichbinstudent.DeepWork-autostart.desktop
+$SUDO install -Dm644 data/io.github.ichbinstudent.DeepWork.metainfo.xml "$DATADIR/metainfo/io.github.ichbinstudent.DeepWork.metainfo.xml"
+MAN="man"
+[[ -d $MAN ]] || MAN=packaging/linux/man
+$SUDO install -Dm644 -t "$DATADIR/man/man1" "$MAN/deepwork.1" "$MAN/deepworkctl.1"
+$SUDO install -Dm644 -t "$DATADIR/man/man8" "$MAN/deepwork-daemon.8"
 # Files from versions that used the app id io.github.deepwork.DeepWork.
 $SUDO rm -f "$DATADIR/applications/io.github.deepwork.DeepWork.desktop" \
     "$DATADIR/icons/hicolor/scalable/apps/io.github.deepwork.DeepWork.svg" \
@@ -79,6 +97,10 @@ echo "==> Starting the service…"
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable deepwork.service >/dev/null
 $SUDO systemctl restart deepwork.service
+for _ in {1..50}; do
+    "$BINDIR/deepworkctl" status >/dev/null 2>&1 && break
+    sleep 0.1
+done
 
 # Start the top-bar indicator now instead of waiting for the next login.
 if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && ! pgrep -x deepwork >/dev/null; then

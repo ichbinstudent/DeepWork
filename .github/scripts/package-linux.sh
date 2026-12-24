@@ -33,6 +33,7 @@ mkdir -p "$work/$name/bin" "$work/$name/assets"
 cp "$bin/deepwork" "$bin/deepwork-daemon" "$bin/deepworkctl" "$work/$name/bin/"
 cp -R data "$work/$name/"
 cp assets/icon.svg "$work/$name/assets/"
+cp -R packaging/linux/man "$work/$name/"
 cp install.sh uninstall.sh README.md LICENSE "$work/THIRD-PARTY-NOTICES.txt" "$work/$name/"
 tar -C "$work" -czf "$out/$name.tar.gz" "$name"
 
