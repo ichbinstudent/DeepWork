@@ -504,7 +504,7 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         assert!(!del.ok, "{lock:?}");
         assert_eq!(del.error_code, Some(ErrorCode::Locked), "{lock:?}");
 
-        // UnlockChallenge returns a clear daily-limit message instead of formatting protect_until = 0.
+        // UnlockChallenge returns a clear usage-limit message instead of formatting protect_until = 0.
         let ch = d.handle(
             Request::UnlockChallenge {
                 id: id.clone(),
@@ -516,8 +516,8 @@ fn strict_and_hardcore_metering_blocks_lock_today_and_unlock_at_midnight() {
         assert_eq!(ch.error_code, Some(ErrorCode::Locked), "{lock:?}");
         let err = ch.error.as_deref().unwrap_or("");
         assert!(
-            err.contains("daily usage limit"),
-            "expected daily usage limit message for {lock:?}, got: {err}"
+            err.contains("usage limit starts over"),
+            "expected usage limit message for {lock:?}, got: {err}"
         );
         assert!(
             !err.contains("1970") && !err.contains("1969"),

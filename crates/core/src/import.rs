@@ -260,8 +260,8 @@ pub fn competitor_summary_clauses(
     if summary.imported_usage_limits > 0 {
         parts.push(plural_word(
             summary.imported_usage_limits,
-            "daily limit",
-            "daily limits",
+            "usage limit",
+            "usage limits",
         ));
     }
     if parts.is_empty() {

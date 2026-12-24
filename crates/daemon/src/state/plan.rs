@@ -464,21 +464,14 @@ impl Daemon {
                     if self.open_session(id.clone(), name.clone(), trigger, now) {
                         continue;
                     }
-                    let body = match until {
-                        Some(end) => {
-                            let at = format_time(end);
-                            if at.is_empty() {
-                                "Daily usage limit reached. Blocked until midnight.".into()
-                            } else {
-                                format!("Daily usage limit reached. Blocked until {at}.")
-                            }
-                        }
-                        None => "Daily usage limit reached. Blocked until tomorrow.".into(),
+                    let body = match until.map(format_time).filter(|at| !at.is_empty()) {
+                        Some(at) => format!("Blocked until {at}."),
+                        None => "Blocked until the limit starts over.".into(),
                     };
                     self.push_block_event(
                         now,
                         "usage_limit_reached",
-                        format!("{name} daily limit reached"),
+                        format!("{name}: usage limit reached"),
                         body,
                         Some(id),
                         Some(name),

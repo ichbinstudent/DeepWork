@@ -222,7 +222,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
             "1 exception",
             "1 window title",
             "1 app",
-            "1 daily limit",
+            "1 usage limit",
             "1 unsupported rule skipped",
         ]
     );
@@ -245,7 +245,7 @@ fn competitor_summary_clauses_formats_optional_fields_and_nouns() {
             "2 exceptions",
             "2 window titles",
             "3 apps",
-            "2 daily limits",
+            "2 usage limits",
             "4 unsupported rules skipped",
         ]
     );

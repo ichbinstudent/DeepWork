@@ -22,10 +22,9 @@
 Inspired by [Cold Turkey Blocker](https://getcoldturkey.com) (not affiliated). DeepWork enforces its
 blocks from a system service with administrator rights, so closing the app doesn't end a block.
 
-DeepWork 0.x is in **beta**. [Supported systems, features per platform and known
-limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
-[Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) ·
-[Releasing](docs/RELEASING.md)
+[Install](#install) · [Supported systems and known limitations](docs/PLATFORMS.md) ·
+[Troubleshooting](docs/TROUBLESHOOTING.md) · [Privacy](docs/PRIVACY.md) · [Security](SECURITY.md) ·
+[Changelog](CHANGELOG.md)
 
 ## Features
 
@@ -33,7 +32,8 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
 - **Website blocking** in every browser through `/etc/hosts`. In Chrome, Chromium, Brave, Edge and
   Vivaldi it also uses an enterprise URL blocklist, so all subdomains are covered right away and the
   browser shows a proper "blocked" page. DNS-over-HTTPS is turned off so browsers can't get around
-  the block. Firefox gets the same policies at its next start.
+  the block. Firefox gets the same policies at its next start. A block can also allow only some
+  websites and block all others.
 - **Encrypted DNS blocking** (on by default): while websites are blocked, well-known DNS-over-HTTPS/TLS
   servers are blocked by name and address for your apps. Browsers can't look up blocked sites
   around `/etc/hosts`. System services (e.g. systemd-resolved with DNS over TLS) are not affected.
@@ -76,7 +76,7 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
   block.
 - **Weekly schedule**: drag across a 7-day × 30-minute grid to choose when a block turns on. Skip or
   pause it for a while, or use *Start Later* for a single session.
-- **Daily usage limits**: allow a number of minutes per day before a block turns on by itself.
+- **Usage limits**: allow some minutes per day, week or hour before a block turns on by itself.
 - **Locks**:
   - *Random text*: type N random characters to unlock (pasting is disabled)
   - *Password*: somebody else keeps the password (after 5 wrong guesses, each next one has to
@@ -93,6 +93,9 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
   Pomodoro cycles (e.g. 25 minutes on, 5 minutes off).
 - **Freeze**: lock the whole computer for a while. The screen keeps re-locking until the timer ends.
 - **Statistics**: focus time per day, streaks, and the apps that were blocked most.
+- **Do Not Disturb**: turn off other apps' notifications while a block runs (GNOME, KDE Plasma, Xfce
+  and Windows).
+- **Sounds**: chimes when a block or a break starts or ends, and background sounds to focus with.
 - **Top-bar indicator** with a live countdown and a menu to start blocks, add time,
   take a break, unlock, freeze, or open the app. The icon shows whether DeepWork is idle,
   blocking, locked, on a break, frozen, or the service is offline. On GNOME this needs the
@@ -101,13 +104,13 @@ limitations](docs/PLATFORMS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
 - **Floating mini-timer** and a **global shortcut** to start a block from anywhere.
 - **Automation hooks**: run your own commands when a block or a break starts or ends.
 - **[Browser extension](extension/README.md)** (optional): shows DeepWork's own block page on HTTPS
-  sites too, with your message or a redirect. The Windows installer includes it.
+  sites too, with your message or a redirect. It also adds blocking by pattern (`*news*`, or a
+  regular expression). The Windows installer includes it.
 - **Notifications** when an app is blocked or a block starts or ends.
 - **Clock-change protection**: changing the system clock doesn't end blocks early.
-- **CLI**: `deepworkctl status | start <block> <min> | stop <block> | unlock <block> | freeze <min> | locked`,
-  `break`, `pause-schedule`, `events` and more (see `deepworkctl --help`),
-  and `deepworkctl add <name> [--lock none|random|cooldown|strict] <site|list:ID|app:NAME>… | delete <block> | lists` to
-  manage blocks without the app.
+- **Command line**: `deepworkctl` starts, stops and unlocks blocks, takes breaks, freezes the
+  computer, and adds or deletes blocks without the app. `deepworkctl --help` lists the commands, and
+  `deepworkctl help <command>` explains one.
 
 ## Hardcore mode
 
@@ -196,19 +199,22 @@ This installs:
 | --- | --- |
 | `deepwork` (app), `deepwork-daemon`, `deepworkctl` | `/usr/local/bin` |
 | systemd service `deepwork.service` (runs as root) | `/etc/systemd/system` |
-| desktop entry and icon | `/usr/local/share` |
+| desktop entry, icon, app store metadata and man pages | `/usr/local/share` |
+| `uninstall.sh` | `/usr/local/lib/deepwork` |
 | top-bar indicator autostart (`deepwork --background`) | `/etc/xdg/autostart` |
 | who may control the service | `/etc/deepwork/config.json` (`allowed_users`) |
-| blocks and statistics | `/var/lib/deepwork/state.json` |
+| blocks and statistics | `/var/lib/deepwork` |
 
 To remove it, run `/usr/local/lib/deepwork/uninstall.sh` (it's also in the download). Add `--purge`
 to also delete your data. Uninstalling is refused while a block is locked or a freeze is running.
 The scripts use `sudo`, or `doas` or `run0` where there's no sudo (or whatever `SUDO=` names).
 
-### Windows (beta)
+### Windows
 
 Download and run **`deepwork-<version>-windows-x64-setup.exe`**, or `-arm64-setup.exe` on ARM PCs
-(each installer refuses the other kind of PC). It asks for administrator rights, installs DeepWork
+(each installer refuses the other kind of PC). The installer isn't code-signed yet, so Windows may
+say that it doesn't recognize it: choose *More info*, then *Run anyway*. (`SHA256SUMS` in the release
+lets you check the download first.) It asks for administrator rights, installs DeepWork
 to `C:\Program Files\DeepWork`, adds it to the Start menu and to *Settings → Apps*, puts
 `deepworkctl` on the PATH and starts the DeepWork service. From the next sign-in, DeepWork waits in
 the notification area: click its icon to open it, right-click for a menu to start, extend or stop
@@ -244,8 +250,6 @@ For scripted installs: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/USE
 [/LOG=<file>]` (`/USER` picks who may control DeepWork, by default whoever started the installer),
 and `"C:\Program Files\DeepWork\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES [/PURGE=1]`.
 Without `/LOG` the installer still writes a log to `%TEMP%\Setup Log <date>.txt`.
-
-Both packages are native builds, app included. DeepWork has had little testing on Windows so far. Please report what doesn't work.
 
 ## How it works
 
@@ -291,25 +295,10 @@ available there. The service reports this as `capabilities` in its status, refus
 requests, and the app hides or disables them (for example, unsupported lock types don't appear in
 the lock menu).
 
-| Feature | Linux | macOS | Windows |
-| --- | --- | --- | --- |
-| Website blocking (hosts file) | ✅ | ✅ (untested) | ✅ |
-| Cutting off sites that are already open | ✅ | — | ✅ |
-| Browser policies | ✅ | Firefox only (untested) | ✅ registry + Firefox |
-| App blocking | ✅ | — | ✅ |
-| Encrypted DNS / HTTPS filter / VPN blocking | ✅ | — | — |
-| Freeze | ✅ | — | ✅ |
-| *Until restart* lock | ✅ | ✅ (untested) | ✅ |
-| Hardcore lock | ✅ | — | — |
-| Service ↔ app connection | Unix socket | Unix socket | named pipe |
-| App | ✅ | — | ✅ |
-| Tray icon | ✅ | — | ✅ |
-| Running-app picker | ✅ | — | ✅ |
-
-The Windows backend is checked in CI, and an end-to-end test installs the package on x64 and ARM
-Windows runners, blocks a site and apps, checks the hosts file and Chrome's policy, screenshots the app and
-uninstalls again. It hasn't been used on real machines much yet. The macOS backend compiles but has
-never run, and CI doesn't check it. Each module's documentation lists what's still needed.
+[Features per platform](docs/PLATFORMS.md#features-per-platform) shows what works where. An
+end-to-end test in CI installs the package on x64 and ARM Windows runners, blocks a site and apps,
+checks the hosts file and Chrome's policy, updates, and uninstalls again. The macOS backend compiles
+but has never run, and CI doesn't check it. Each module's documentation lists what's still needed.
 
 ## Honest limitations
 
@@ -330,8 +319,13 @@ unless a hardcore block is running. Other limits:
   `old.`, …), the first 2,000 sites fully and the rest with `www.` only. Chromium-based browsers
   block all subdomains through policy, for up to 1,000 sites. Sites of locked blocks come first,
   so adding sites to a locked block never takes coverage away from the ones it had.
-- Firefox reads policies only at start-up, so its URL filter takes effect after a restart. The
-  hosts file works immediately.
+- Firefox reads policies only at start-up. Until it's restarted, only the hosts file (which works
+  immediately) blocks new websites in it, and a Firefox that was started during a block keeps blocking
+  after the end. DeepWork tells you when Firefox needs a restart. With the browser extension connected,
+  blocks start and end in Firefox right away.
+- Blocking part of a website (`example.com/sport`) works in browsers with policies only, and by the
+  beginning of the address: it also blocks `example.com/sports`.
+- Blocks that allow only some websites leave this computer (`localhost`) and local files alone.
 - App blocking only covers processes of people's accounts (uid 1000 and up), never root, system
   services or core desktop programs. A program can't escape by calling itself `bash`: only the
   installed shells and desktop programs count as those.

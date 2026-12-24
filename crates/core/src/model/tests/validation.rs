@@ -913,7 +913,7 @@ fn usage_limit_validation_and_anti_weakening() {
     higher.usage_limit_minutes = 45;
     assert_eq!(
         weakening_reasons(&old, &higher, false),
-        vec!["increase the daily usage limit"]
+        vec!["increase the usage limit"]
     );
 
     // Disabling an active daily usage limit is weakening.
@@ -921,7 +921,7 @@ fn usage_limit_validation_and_anti_weakening() {
     disabled.usage_limit_enabled = false;
     assert_eq!(
         weakening_reasons(&old, &disabled, false),
-        vec!["turn off the daily usage limit"]
+        vec!["turn off the usage limit"]
     );
 
     // Enabling a daily usage limit when none was configured is strengthening.
@@ -1660,7 +1660,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
     };
     assert_eq!(
         no_platform.unsupported_reason("macOS").as_deref(),
-        Some("Automatic daily usage limits aren't available on macOS yet.")
+        Some("Automatic usage limits aren't available on macOS yet.")
     );
 
     // Empty block across all supported platform shapes.
@@ -1673,7 +1673,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
-            "Add at least an app or a whole website (like reddit.com) before turning on a daily usage limit."
+            "Add at least an app or a whole website (like reddit.com) before turning on a usage limit."
         )
     );
     assert_eq!(
@@ -1684,7 +1684,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         }
         .unsupported_reason("Windows")
         .as_deref(),
-        Some("Add at least an app before turning on a daily usage limit.")
+        Some("Add at least an app before turning on a usage limit.")
     );
     assert_eq!(
         UsageLimitMeterability {
@@ -1694,9 +1694,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         }
         .unsupported_reason("BSD")
         .as_deref(),
-        Some(
-            "Add at least a whole website (like reddit.com) before turning on a daily usage limit."
-        )
+        Some("Add at least a whole website (like reddit.com) before turning on a usage limit.")
     );
 
     // Single-cause platform gaps.
@@ -1710,7 +1708,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
-            "Automatic website usage limits aren't available on Windows yet. Add an app to turn on a daily usage limit."
+            "Automatic website usage limits aren't available on Windows yet. Add an app to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1723,7 +1721,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
-            "Automatic app usage limits aren't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+            "Automatic app usage limits aren't available on BSD yet. Add a whole website (like reddit.com) to turn on a usage limit."
         )
     );
 
@@ -1738,7 +1736,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
-            "URL path and wildcard rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a daily usage limit."
+            "URL path and wildcard rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1751,7 +1749,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
-            "Window title rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a daily usage limit."
+            "Window title rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1765,7 +1763,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Linux")
         .as_deref(),
         Some(
-            "URL path, wildcard, and window title rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a daily usage limit."
+            "URL path, wildcard, and window title rules don't support usage metering. Add an app or a whole website (like reddit.com) to turn on a usage limit."
         )
     );
 
@@ -1781,7 +1779,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
-            "URL path and wildcard rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a daily usage limit."
+            "URL path and wildcard rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1795,7 +1793,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
-            "Window title rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a daily usage limit."
+            "Window title rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1810,7 +1808,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("Windows")
         .as_deref(),
         Some(
-            "URL path, wildcard, and window title rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a daily usage limit."
+            "URL path, wildcard, and window title rules don't support usage metering. Website usage metering isn't available on Windows yet. Add an app to turn on a usage limit."
         )
     );
 
@@ -1826,7 +1824,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
-            "URL path and wildcard rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+            "URL path and wildcard rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1840,7 +1838,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
-            "Window title rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+            "Window title rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a usage limit."
         )
     );
     assert_eq!(
@@ -1855,7 +1853,7 @@ fn unsupported_reason_covers_all_flag_combinations() {
         .unsupported_reason("BSD")
         .as_deref(),
         Some(
-            "URL path, wildcard, and window title rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a daily usage limit."
+            "URL path, wildcard, and window title rules don't support usage metering. App usage metering isn't available on BSD yet. Add a whole website (like reddit.com) to turn on a usage limit."
         )
     );
 }

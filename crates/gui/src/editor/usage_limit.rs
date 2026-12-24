@@ -111,7 +111,7 @@ impl UsageLimitControls {
             .build();
         usage_notice.add_prefix(&notice_icon);
 
-        let grp = group("Daily usage limit", "");
+        let grp = group("Usage limit", "");
         grp.add(&usage_switch);
         grp.add(&usage_minutes);
         grp.add(&usage_period);
@@ -237,7 +237,7 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
     if let Some(reason) = meterability.unsupported_reason(&caps.os) {
         let (title, icon_name, is_warning) = if !meterability.platform_supported() {
             (
-                "Daily usage limit unavailable",
+                "Usage limit unavailable",
                 "dialog-information-symbolic",
                 false,
             )
@@ -249,7 +249,7 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
             )
         } else {
             (
-                "Add a rule to track daily usage",
+                "Add a rule to track usage",
                 "dialog-information-symbolic",
                 false,
             )
@@ -264,7 +264,7 @@ pub(super) fn refresh_usage_limit(ed: &Editor) {
         }
         notice.set_visible(true);
     } else if let Some(mixed) = meterability.mixed_notice(&caps.os).filter(|_| active) {
-        notice.set_title("Only some rules count toward the daily limit");
+        notice.set_title("Only some rules count toward the limit");
         notice.set_subtitle(&mixed);
         icon.set_icon_name(Some("dialog-information-symbolic"));
         notice.remove_css_class("warning");

@@ -87,7 +87,7 @@ impl UsageLimitMeterability {
         }
         if !self.platform_supported() {
             return Some(format!(
-                "Automatic daily usage limits aren't available on {os} yet."
+                "Automatic usage limits aren't available on {os} yet."
             ));
         }
         let add_hint = match (self.platform_supports_apps, self.platform_supports_websites) {
@@ -98,7 +98,7 @@ impl UsageLimitMeterability {
         };
         if !self.has_any_rules() {
             return Some(format!(
-                "Add at least {add_hint} before turning on a daily usage limit."
+                "Add at least {add_hint} before turning on a usage limit."
             ));
         }
 
@@ -110,10 +110,10 @@ impl UsageLimitMeterability {
             self.has_window_title_rules,
         ) {
             (true, false, false, false, false) => format!(
-                "Automatic website usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
+                "Automatic website usage limits aren't available on {os} yet. Add {add_hint} to turn on a usage limit."
             ),
             (false, true, false, false, false) => format!(
-                "Automatic app usage limits aren't available on {os} yet. Add {add_hint} to turn on a daily usage limit."
+                "Automatic app usage limits aren't available on {os} yet. Add {add_hint} to turn on a usage limit."
             ),
             (unmetered_web, unmetered_app, path, url_pattern, title) => {
                 build_combined_unsupported_reason(
@@ -161,7 +161,7 @@ impl UsageLimitMeterability {
         }
         let unmetered_text = capitalize_first(&join_list(&unmetered));
         Some(format!(
-            "{metered} count toward the daily limit. {unmetered_text} can't be timed, so they're blocked only once the limit is reached."
+            "{metered} count toward the limit. {unmetered_text} can't be timed, so they're blocked only once the limit is reached."
         ))
     }
 }
@@ -211,7 +211,7 @@ fn build_combined_unsupported_reason(
     if unmetered_app {
         sentences.push(format!("App usage metering isn't available on {os} yet."));
     }
-    sentences.push(format!("Add {add_hint} to turn on a daily usage limit."));
+    sentences.push(format!("Add {add_hint} to turn on a usage limit."));
     sentences.join(" ")
 }
 

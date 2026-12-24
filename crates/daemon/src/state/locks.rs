@@ -661,7 +661,7 @@ pub(super) fn strict_challenge_refusal(ctx: &ChallengeContext) -> RequestError {
     } else if ctx.metering_only {
         RequestError::new(
             ErrorCode::Locked,
-            "This block is strict. Its settings stay locked until midnight while today's daily usage limit is active.",
+            "This block is strict. Its settings stay locked until its usage limit starts over.",
         )
     } else if let Some(commitment_start) = ctx.commitment_start {
         let start = deepwork_core::format_time(commitment_start);

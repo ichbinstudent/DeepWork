@@ -128,7 +128,7 @@ fn format_import_feedback_separates_ignored_exceptions_and_non_website_rules() {
     });
     assert_eq!(
         competitor_extras,
-        "Imported 2 websites. Save to apply. 1 window title, 2 apps, and 1 daily limit can be imported via Settings backup import."
+        "Imported 2 websites. Save to apply. 1 window title, 2 apps, and 1 usage limit can be imported via Settings backup import."
     );
 
     let apps_only = format_import_feedback(ImportFeedback {

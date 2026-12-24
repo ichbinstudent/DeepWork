@@ -516,7 +516,7 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
         "Idle and screen-lock detection is not available on this system."
     };
     let foreground_subtitle = if caps.foreground_metering {
-        "Count daily app usage only while the app's window is active. \
+        "Count app usage only while the app's window is active. \
          Minimized or tray apps pause automatically."
     } else {
         "Active-window tracking is not available in this desktop session. \

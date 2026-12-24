@@ -6,10 +6,76 @@ and versions follow [Semantic Versioning](https://semver.org) (see
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+DeepWork leaves beta. From now on, commands, options and stored data stay compatible within a major
+version (see [Versions](docs/PLATFORMS.md#versions)).
+
+### Added
+
+- **Do Not Disturb**: DeepWork can turn off other apps' notifications while a block runs, and on
+  again during breaks (GNOME, KDE Plasma, Xfce and Windows).
+- **Sounds**: Chimes when blocks and breaks start, are about to end, or end, and background sounds to
+  focus with. *Mute audio* in the tray menu silences them.
+- **Usage limits per hour, period or week**: The allowed time can start over every 30 minutes up to
+  every week, not only every day.
+- **URL patterns**: Block addresses with a wildcard (`*news*`) or a regular expression in browsers
+  with the DeepWork extension.
+- **Queued sessions**: Sessions planned with *Start Later* show on the Focus page and in the block
+  editor, where they can be cancelled.
+- **Freeze schedule guard**: The Freeze page, the tray menu and `deepworkctl freeze` show why a freeze
+  can't be skipped or changed any more, and can bring back one that was skipped.
+- **Help for each command**: `deepworkctl help <command>` and `deepworkctl <command> --help` show that
+  command's options. A wrong command or option says what's wrong instead of printing all of the help.
+- **Man pages and app store metadata** come with `install.sh` too.
+- **A notice when Firefox has to be restarted to open sites again**: Firefox keeps the blocked sites
+  it read when it started, even after the block has ended.
+
 ### Changed
 
-- **No window shadow**: GTK's drop shadow is disabled on every platform. The main and mini-timer
-  windows also drop its invisible click/resize margin, so their edge-resize grips are gone.
+- **Settings in tabs**, with shorter and plainer descriptions.
+- **Clearer block editor**: The parts most people need come first, and times show only while they're
+  used. The schedule grid is easier to read, and schedules are summed up like "Weekdays 09:00–17:00,
+  weekends 10:00–15:00".
+- **Works in narrow windows**: Every page fits a window as narrow as a phone.
+- **No window shadow**: GTK's drop shadow is gone on every platform.
+- **Statistics count in hours** ("28h 10m" instead of "1d 4h").
+- **New blocks get a colour of their own** as long as there's one left.
+- **`deepworkctl status` and `lists`** keep their columns lined up and leave out what a block doesn't
+  use. Commands in hints can be pasted, also for blocks with spaces in their names.
+- **Block page**: "Hide countdown" replaces "Pause countdown", which sounded like it pauses the block.
+
+### Fixed
+
+- **Notifications stayed off for good** if the app was killed during a block with Do Not Disturb, for
+  example by an update on Windows or by signing out. The app now turns them on again at its next
+  start, and quits properly when the installer or the system asks it to.
+- **Allow-only blocks covered this computer**: While a block that allows only some websites ran,
+  browsers also refused `localhost`, local files and their own tools.
+- **Cut-off dialogs**: Dialogs grow with their content, so unlock texts and error messages are never
+  cut off, and the main button stays in view.
+- **Accidental changes while scrolling**: The mouse wheel no longer changes times and volumes on its
+  way down a page.
+- **Sessions split by an update**: Restarting the service during a block no longer splits the session
+  in the history or announces the block again.
+- **"Skip next" and "Pause schedule"** name the weekly window they're about, not a one-off session
+  that comes before it.
+- **Browser extension**: It notices when the service has stopped; before, it kept showing "Connected"
+  and the old blocks. DeepWork no longer asks to restart Firefox while the extension blocks there
+  already.
+- **Settings can't get lost** any more when the app or the computer stops while they're saved.
+- **Tray icon on Windows**: It opens the app again after the window was closed from outside, for
+  example by *End task*.
+- **Window titles in Store apps** (Windows) are found, also in programs that run as administrator.
+- **`install.sh`** waits until the service answers, finds `nft` in `/usr/sbin`, and refuses to install
+  over a package. `--help` shows how to use the scripts instead of running them.
+- **Fedora package** asks for the right sound library.
+
+### Security
+
+- **Time zone**: It can't be changed to get around a block or freeze that is about to start.
+- **Windows**: Programs without administrator rights can't tamper with the service's helper in the
+  signed-in user's session.
 
 ## [0.4.3] - 2026-12-24
 
@@ -429,7 +495,8 @@ First release, in beta.
 - An administrator can always end a block by stopping the service; see the
   [known limitations](https://github.com/ichbinstudent/DeepWork/blob/main/docs/PLATFORMS.md#known-limitations).
 
-[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/ichbinstudent/DeepWork/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.3...v1.0.0
 [0.4.3]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ichbinstudent/DeepWork/compare/v0.4.0...v0.4.1

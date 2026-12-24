@@ -5,7 +5,7 @@
 | | Supported | Notes |
 | --- | --- | --- |
 | **Windows** | Windows 11, and Windows 10 22H2 (build 19045) or later | x64 and ARM64, each with its own native installer. Windows Server may work but isn't supported. |
-| **Linux** | x86_64 with systemd, GTK 4.14+ and libadwaita 1.7+ | Tested on Arch/CachyOS. Expected to work on Debian 13+, Ubuntu 25.04+, Fedora 42+ and current rolling distributions. |
+| **Linux** | x86_64 with systemd, GTK 4.14+ and libadwaita 1.7+ | The packages are tested on Debian 13, Fedora 42 and Arch. Ubuntu 25.04+ and other current distributions should work too. |
 | **Linux desktops** | GNOME, KDE Plasma, and others with StatusNotifierItem tray support | On GNOME the tray icon needs the AppIndicator extension; without it you can still keep the floating mini-timer open to track countdowns and keep the app alive when closing the main window. |
 | **Browsers** | Chrome, Edge, Brave, Chromium, Vivaldi (Linux), Firefox | Every browser is covered by the hosts file. The Chromium family also gets an enterprise URL blocklist, and Firefox gets a policy file at its next start. |
 | **Not supported** | macOS, Linux on ARM (aarch64), 32-bit systems | aarch64 Linux can be built from source but isn't tested. The macOS code compiles but has never run. |
@@ -33,6 +33,8 @@ and the service refuses it.
 | Hardcore lock | ✅ | — |
 | Tray icon | ✅ | ✅ |
 | Floating mini-timer | ✅ (best-effort on-top) | ✅ (always-on-top) |
+| Do Not Disturb during blocks | ✅ (GNOME, KDE Plasma, Xfce) | ✅ |
+| Sounds | ✅ | ✅ |
 | Running-app picker | ✅ | ✅ |
 
 ### Known limitations
@@ -76,24 +78,19 @@ and the service refuses it.
   Linux because Wayland compositors restrict client-initiated always-on-top positioning; under X11
   or Wayland you can use your window manager's "Always on Top" window action if needed.
 
-## Beta
-
-DeepWork 0.x is **beta** on both systems: complete for everyday use, but not yet widely tested.
-On Windows, *beta* also means the installer isn't code-signed yet and DeepWork has had little
-testing on real PCs. The label is used the same way in the README, the app's About dialog and the
-release notes.
-
 ## Versions
 
 DeepWork follows [Semantic Versioning](https://semver.org).
 
-- **Patch** releases (0.1.1) only fix bugs.
-- **Minor** releases (0.2.0) add features. While the major version is 0, they may also change the
-  command-line tool's output and the protocol between the app and the service. The app and the
-  service of the same release always work together; after an update the app asks to be reopened
-  if an older copy is still running.
+- **Patch** releases (1.0.1) only fix bugs.
+- **Minor** releases (1.1.0) add features.
+- **Major** releases (2.0.0) may change or remove something you rely on, such as a command or the
+  `--json` output of `deepworkctl`, or a supported system.
+- The app and the service of the same release always work together. The protocol between them may
+  change in any release; after an update the app asks to be reopened if an older copy is still
+  running.
 - **Stored data** (blocks, locks, schedules, statistics, settings) is never lost in an update.
-  Every release reads the data of all earlier releases. The state file has a format number, and a
+  Every release reads the data of all earlier releases. The files have a format number, and a
   release that finds data from a newer release refuses to start instead of overwriting it.
 - **Downgrades** aren't supported: the Windows installer refuses them, and on Linux an older
   service refuses data written by a newer one.

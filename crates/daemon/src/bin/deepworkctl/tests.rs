@@ -732,7 +732,7 @@ fn bounded_bundle_reader_falls_back_to_cold_turkey_and_leechblock() {
     assert_eq!(summary.format, lists::CompetitorFormat::LeechBlock);
     assert_eq!(
         format_competitor_import_note(&summary),
-        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 daily limit, 1 unsupported rule skipped"
+        "Converted from LeechBlock NG: 2 domains, 1 exception, 1 usage limit, 1 unsupported rule skipped"
     );
 
     // Native ExportBundle takes precedence and has no competitor summary.
