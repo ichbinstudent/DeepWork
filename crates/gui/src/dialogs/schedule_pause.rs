@@ -125,35 +125,44 @@ fn cancel_scheduled_cooldown_spec(
     }
 }
 
-fn run_with_cooldown_fallback(
-    ctx: &Rc<Ctx>,
+struct CooldownAction {
     block_id: String,
     spec: CooldownDialogSpec,
     op: CooldownOp,
     success_toast: String,
-    on_leave: impl FnOnce() + 'static,
-    on_error: impl FnOnce(String) + 'static,
+}
+
+fn confirm_cooldown_action(ctx: &Rc<Ctx>, action: CooldownAction) {
+    let ctx_done = Rc::clone(ctx);
+    let success_toast = action.success_toast;
+    confirm_action_with_cooldown(ctx, action.block_id, action.spec, action.op, move || {
+        ctx_done.toast(&success_toast)
+    });
+}
+
+fn run_with_cooldown_fallback(
+    ctx: &Rc<Ctx>,
+    action: CooldownAction,
+    on_accepted: impl FnOnce() + 'static,
+    on_err: impl FnOnce(String) + 'static,
 ) {
-    let ctx2 = ctx.clone();
-    let op_rpc = Arc::clone(&op);
+    let ctx_res = Rc::clone(ctx);
+    let op_rpc = Arc::clone(&action.op);
     ctx.store.run_and_refresh(
         move |c| op_rpc(c),
         move |res| match res {
             Ok(()) => {
-                on_leave();
-                ctx2.toast(&success_toast);
+                on_accepted();
+                ctx_res.toast(&action.success_toast);
             }
             Err(ClientError::Refused {
                 code: Some(ErrorCode::Cooldown),
                 ..
             }) => {
-                on_leave();
-                let ctx_done = ctx2.clone();
-                confirm_action_with_cooldown(&ctx2, block_id, spec, op, move || {
-                    ctx_done.toast(&success_toast);
-                });
+                on_accepted();
+                confirm_cooldown_action(&ctx_res, action);
             }
-            Err(e) => on_error(log_and_format_client_error(&e)),
+            Err(e) => on_err(log_and_format_client_error(&e)),
         },
     );
 }
@@ -234,21 +243,24 @@ impl PauseDialogController {
         let focus_guard = AsyncFocusGuard::capture(btn);
         btn.set_sensitive(false);
         let id_op = self.block_id.clone();
-        let ctrl_leave = Rc::clone(self);
-        let ctrl_err = Rc::clone(self);
-        let btn = btn.clone();
-        run_with_cooldown_fallback(
-            &self.ctx,
-            self.block_id.clone(),
-            pause_cooldown_spec(&self.block_name),
-            Arc::new(move |c| c.pause_schedule(&id_op, ts)),
-            format!(
+        let action = CooldownAction {
+            block_id: self.block_id.clone(),
+            spec: pause_cooldown_spec(&self.block_name),
+            op: Arc::new(move |c| c.pause_schedule(&id_op, ts)),
+            success_toast: format!(
                 "Paused “{}” schedule until {}",
                 self.block_name,
                 format_time(ts)
             ),
+        };
+        let ctrl_ok = Rc::clone(self);
+        let ctrl_err = Rc::clone(self);
+        let btn = btn.clone();
+        run_with_cooldown_fallback(
+            &self.ctx,
+            action,
             move || {
-                ctrl_leave.dialog.close();
+                ctrl_ok.dialog.close();
             },
             move |msg| {
                 ctrl_err.rpc_error.set(&msg);
@@ -258,7 +270,11 @@ impl PauseDialogController {
         );
     }
 
-    fn connect_signals(self: &Rc<Self>) {
+    fn connect_signals(self: &Rc<Self>, presets: &[(&gtk::Button, i32)]) {
+        for &(btn, days) in presets {
+            self.bind_preset(btn, days);
+        }
+
         let ctrl = Rc::clone(self);
         self.cal.connect_day_selected(move |_| ctrl.sync_preview());
         let ctrl = Rc::clone(self);
@@ -275,6 +291,7 @@ impl PauseDialogController {
         let ctrl = Rc::clone(self);
         self.min_row
             .connect_value_notify(move |_| ctrl.sync_preview());
+
         let ctrl = Rc::clone(self);
         self.go.connect_clicked(move |btn| ctrl.on_submit(btn));
     }
@@ -370,7 +387,7 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
     dialog.set_default_widget(Some(&go));
 
     let ctrl = Rc::new(PauseDialogController {
-        ctx: ctx.clone(),
+        ctx: Rc::clone(ctx),
         dialog,
         block_id: block.id.clone(),
         block_name: block.config.name.clone(),
@@ -383,10 +400,7 @@ fn open_pause_dialog(ctx: &Rc<Ctx>, block: &BlockStatus) {
         go,
     });
     ctrl.sync_preview();
-    ctrl.bind_preset(&preset_tomorrow, 1);
-    ctrl.bind_preset(&preset_3d, 3);
-    ctrl.bind_preset(&preset_1w, 7);
-    ctrl.connect_signals();
+    ctrl.connect_signals(&[(&preset_tomorrow, 1), (&preset_3d, 3), (&preset_1w, 7)]);
 
     present_dialog_with_focus(&ctrl.dialog, &ctx.window, Some(&preset_tomorrow));
 }
@@ -417,19 +431,26 @@ fn run_skip_next(ctx: &Rc<Ctx>, block: &BlockStatus) {
     let op: CooldownOp = Arc::new(move |c| c.skip_next_schedule(&id_op));
     let success_toast = format!("Skipped next scheduled window for “{name}”");
     if block.active && block.config.lock == LockKind::None {
-        let ctx_done = ctx.clone();
-        confirm_action_with_cooldown(ctx, id, skip_cooldown_spec(&name, true), op, move || {
-            ctx_done.toast(&success_toast)
-        });
+        confirm_cooldown_action(
+            ctx,
+            CooldownAction {
+                block_id: id,
+                spec: skip_cooldown_spec(&name, true),
+                op,
+                success_toast,
+            },
+        );
         return;
     }
-    let ctx_err = ctx.clone();
+    let ctx_err = Rc::clone(ctx);
     run_with_cooldown_fallback(
         ctx,
-        id,
-        skip_cooldown_spec(&name, false),
-        op,
-        success_toast,
+        CooldownAction {
+            block_id: id,
+            spec: skip_cooldown_spec(&name, false),
+            op,
+            success_toast,
+        },
         || {},
         move |msg| ctx_err.toast_error(&msg),
     );
@@ -464,13 +485,14 @@ pub fn cancel_scheduled_session(
     let op: CooldownOp = Arc::new(move |c| c.cancel_scheduled_session(&id_op, start_ts));
     let success_toast = format!("Cancelled scheduled session for “{name}”");
     if block.active && block.config.lock == LockKind::None {
-        let ctx_done = ctx.clone();
-        confirm_action_with_cooldown(
+        confirm_cooldown_action(
             ctx,
-            id,
-            cancel_scheduled_cooldown_spec(&name, start_ts, true),
-            op,
-            move || ctx_done.toast(&success_toast),
+            CooldownAction {
+                block_id: id,
+                spec: cancel_scheduled_cooldown_spec(&name, start_ts, true),
+                op,
+                success_toast,
+            },
         );
         return;
     }
@@ -495,19 +517,19 @@ pub fn cancel_scheduled_session(
             return;
         }
         trigger.set_sensitive(false);
-        let (ctx_err, trigger_leave, trigger_err, focus_guard) = (
-            ctx2.clone(),
-            trigger.clone(),
-            trigger.clone(),
-            focus_guard.clone(),
-        );
+        let trigger_ok = trigger.clone();
+        let trigger_err = trigger.clone();
+        let ctx_err = Rc::clone(&ctx2);
+        let focus_guard = focus_guard.clone();
         run_with_cooldown_fallback(
             &ctx2,
-            id.clone(),
-            cancel_scheduled_cooldown_spec(&name, start_ts, false),
-            Arc::clone(&op),
-            success_toast.clone(),
-            move || trigger_leave.set_sensitive(true),
+            CooldownAction {
+                block_id: id.clone(),
+                spec: cancel_scheduled_cooldown_spec(&name, start_ts, false),
+                op: Arc::clone(&op),
+                success_toast: success_toast.clone(),
+            },
+            move || trigger_ok.set_sensitive(true),
             move |msg| {
                 trigger_err.set_sensitive(true);
                 ctx_err.toast_error(&msg);
@@ -595,6 +617,7 @@ mod tests {
         assert_eq!(armed.window_title, "Cancel scheduled session");
         assert_eq!(armed.heading, "Cancel scheduled session for “Deep Focus”?");
         assert!(armed.description.contains(&expected_time));
+        assert!(armed.description.contains("“Deep Focus”"));
         assert_eq!(armed.confirm_label, "Cancel Session");
         assert!(armed.destructive);
         assert!(armed.arm_on_open);
