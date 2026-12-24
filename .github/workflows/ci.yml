@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, claude/wonderful-volta-ow5lzz]
+    branches: [main]
   pull_request:
 
 permissions:
