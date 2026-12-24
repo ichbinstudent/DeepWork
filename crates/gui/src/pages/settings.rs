@@ -29,7 +29,7 @@ use block_page::BlockPageSection;
 use browser_protection::BrowserProtectionSection;
 #[cfg(test)]
 pub use display::LIMITS;
-pub(crate) use display::browser_protection_display;
+pub(crate) use display::{browser_protection_display, extension_status_display};
 use hardcore::HardcoreSection;
 use hooks::HooksSection;
 use notifications::NotificationsSection;

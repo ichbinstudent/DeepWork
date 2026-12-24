@@ -11,6 +11,7 @@
 
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) mod app_cache;
+pub mod dnd_model;
 #[cfg(not(windows))]
 pub(crate) mod gio_apps;
 pub mod hotkey_model;
@@ -20,17 +21,17 @@ pub mod tray_menu;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{apps, hotkeys, tray};
+pub use linux::{apps, dnd, hotkeys, tray};
 
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
-pub use windows::{apps, hotkeys, tray};
+pub use windows::{apps, dnd, hotkeys, tray};
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod fallback;
 #[cfg(not(any(target_os = "linux", windows)))]
-pub use fallback::{apps, hotkeys, tray};
+pub use fallback::{apps, dnd, hotkeys, tray};
 
 // Compile the fallbacks in Linux test builds too, so they don't rot.
 #[cfg(all(test, target_os = "linux"))]

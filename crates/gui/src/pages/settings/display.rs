@@ -512,12 +512,12 @@ pub(super) fn activity_settings_display(caps: &Capabilities) -> ActivitySettings
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ExtensionStatusDisplay {
-    pub(super) icon: &'static str,
-    pub(super) subtitle: String,
+pub(crate) struct ExtensionStatusDisplay {
+    pub(crate) icon: &'static str,
+    pub(crate) subtitle: String,
 }
 
-pub(super) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatusDisplay {
+pub(crate) fn extension_status_display(ext: &ExtensionStatus) -> ExtensionStatusDisplay {
     if ext.connected {
         let browsers = if ext.browsers.is_empty() {
             "browser".to_string()

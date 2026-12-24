@@ -17,6 +17,7 @@ use deepwork_core::protocol::{StateRecoveryOutcome, StateRecoveryStatus};
 use gtk::gio;
 
 use crate::audio::AudioController;
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::pages;
 use crate::store::Store;
@@ -41,20 +42,22 @@ use offline::{PERMISSION_CMD, START_SERVICE, offline_presentation};
 /// hides it (the app lives on in the tray).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build(app: &adw::Application, store: Rc<Store>, keep_running: Rc<Cell<bool>>) -> Rc<Ctx> {
-    build_with_hotkeys(
+    build_with_controllers(
         app,
         store,
         HotkeyController::new(),
+        DndController::new(),
         AudioController::new(),
         keep_running,
     )
 }
 
-/// Build the main window wired to shared [`HotkeyController`] and [`AudioController`].
-pub fn build_with_hotkeys(
+/// Build the main window wired to shared [`HotkeyController`], [`DndController`], and [`AudioController`].
+pub fn build_with_controllers(
     app: &adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
+    dnd: Rc<DndController>,
     audio: Rc<AudioController>,
     keep_running: Rc<Cell<bool>>,
 ) -> Rc<Ctx> {
@@ -72,6 +75,7 @@ pub fn build_with_hotkeys(
     let ctx = Ctx::new(
         store.clone(),
         hotkeys,
+        dnd,
         audio,
         window.clone(),
         toasts.clone(),

@@ -8,6 +8,7 @@
 //! - hardcore: sudoers, doas, polkit and root's password
 
 mod cmd;
+mod epoll;
 mod hardcore;
 mod input;
 mod net;

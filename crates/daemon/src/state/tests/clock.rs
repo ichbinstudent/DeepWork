@@ -1409,3 +1409,282 @@ fn scheduled_freeze_preserved_across_zone_change_and_clock_jump() {
 
     pin_zone(system_zone());
 }
+
+#[test]
+fn backward_zone_shift_pins_zone_during_imminent_commitment_lock() {
+    use deepwork_core::model::{current_zone, fixed_zone, pin_zone, utc_offset, zones_differ};
+
+    let sys = system_zone();
+    let base = (T / 60.0).floor() * 60.0;
+    let east = fixed_zone(utc_offset(&sys, base) + 5 * 3600);
+    let m_east = minute_of_week_in(base, &east).floor() as u32;
+    assert!(m_east + 70 <= WEEK_MINUTES);
+
+    let cfg = BlockConfig {
+        schedule: vec![[m_east + 3, m_east + 63]],
+        schedule_enabled: true,
+        lock: LockKind::Strict,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg.clone(), None);
+    d.follow_zone_with(east.clone(), base);
+    d.runtime_dirty = false;
+    let events_before = d.events.len();
+
+    // Backward timezone shift during imminent commitment lock keeps old zone pinned.
+    d.follow_zone_with(sys.clone(), base + 1.0);
+    assert!(
+        d.zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &east, base + 1.0)),
+        "daemon zone should remain pinned to old zone"
+    );
+    assert!(!zones_differ(&current_zone(), &east, base + 1.0));
+    assert_eq!(
+        d.p.last_zone,
+        Some(PersistedZone::from_zone(&east, base + 1.0))
+    );
+    assert!(
+        !d.runtime_dirty,
+        "deferring zone change must not dirty runtime state when old zone is already persisted"
+    );
+    assert_eq!(d.events.len(), events_before);
+
+    // Direct zone_changed call also defers while imminent commitment lock is active.
+    pin_zone(sys.clone());
+    d.zone_changed(&east, base + 2.0);
+    assert!(
+        d.zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &east, base + 2.0))
+    );
+    assert!(!zones_differ(&current_zone(), &east, base + 2.0));
+    assert_eq!(
+        d.p.last_zone,
+        Some(PersistedZone::from_zone(&east, base + 2.0))
+    );
+    assert!(!d.runtime_dirty);
+    assert_eq!(d.events.len(), events_before);
+
+    // Weakening or deleting the block remains refused even though OS zone is `sys`.
+    let mut disabled = cfg;
+    disabled.schedule_enabled = false;
+    assert!(
+        !d.handle(
+            Request::UpdateBlock {
+                id: id.clone(),
+                config: disabled,
+                password: None,
+            },
+            base + 3.0,
+        )
+        .ok,
+        "schedule weakening must remain commitment-locked"
+    );
+    assert!(
+        !d.handle(Request::DeleteBlock { id }, base + 4.0).ok,
+        "block deletion must remain commitment-locked"
+    );
+
+    // Restarting from persisted state while OS zone differs keeps old zone pinned.
+    let mut restarted = Daemon::new_at(
+        d.p.clone(),
+        "boot-1".into(),
+        Capabilities::all("test"),
+        base + 5.0,
+    );
+    restarted.sync_clock_and_zone(base + 5.0, 100.0, sys.clone());
+    assert!(
+        restarted
+            .zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &east, base + 5.0))
+    );
+    assert!(!zones_differ(&current_zone(), &east, base + 5.0));
+    assert_eq!(
+        restarted.p.last_zone,
+        Some(PersistedZone::from_zone(&east, base + 5.0))
+    );
+
+    // Once the scheduled window starts in `east`, it is preserved as a session and `sys` is adopted.
+    let start_t = base + 3.0 * 60.0 + 1.0;
+    let expected_end = base + 63.0 * 60.0;
+    d.follow_zone_with(sys.clone(), start_t);
+    assert!(
+        d.zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &sys, start_t)),
+        "new zone should be adopted once imminent window becomes active"
+    );
+    assert!(!zones_differ(&current_zone(), &sys, start_t));
+    assert_eq!(d.p.last_zone, Some(PersistedZone::from_zone(&sys, start_t)));
+    assert!(
+        (d.p.blocks[0].rt.session_until - expected_end).abs() < 1e-6,
+        "started scheduled window must be preserved into session_until"
+    );
+    assert!(d.events.iter().any(|e| e.title.contains("Time zone")));
+
+    pin_zone(system_zone());
+}
+
+#[test]
+fn backward_zone_shift_adopts_zone_after_commitment_unlock() {
+    use deepwork_core::model::{current_zone, fixed_zone, pin_zone, utc_offset, zones_differ};
+
+    let sys = system_zone();
+    let base = (T / 60.0).floor() * 60.0;
+    let east = fixed_zone(utc_offset(&sys, base) + 5 * 3600);
+    let m_east = minute_of_week_in(base, &east).floor() as u32;
+    assert!(m_east + 70 <= WEEK_MINUTES);
+
+    let (password, _) = test_password();
+    let cfg = BlockConfig {
+        schedule: vec![[m_east + 3, m_east + 63]],
+        schedule_enabled: true,
+        lock: LockKind::Password,
+        ..sites()
+    };
+    let (mut d, id) = daemon_with(cfg, Some(&password));
+    d.follow_zone_with(east.clone(), base);
+    d.runtime_dirty = false;
+
+    // Pinned while commitment-locked.
+    d.follow_zone_with(sys.clone(), base + 1.0);
+    assert!(
+        d.zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &east, base + 1.0))
+    );
+    assert!(!d.runtime_dirty);
+
+    // Unlock settings to resolve the commitment lock.
+    let unlock = d.handle(
+        Request::Unlock {
+            id,
+            response: password,
+            scope: UnlockScope::Settings,
+        },
+        base + 2.0,
+    );
+    assert!(unlock.ok, "{:?}", unlock.error);
+
+    // Next timezone sync adopts `sys`.
+    d.follow_zone_with(sys.clone(), base + 3.0);
+    assert!(
+        d.zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &sys, base + 3.0)),
+        "new zone should be adopted after commitment lock is unlocked"
+    );
+    assert!(!zones_differ(&current_zone(), &sys, base + 3.0));
+    assert_eq!(
+        d.p.last_zone,
+        Some(PersistedZone::from_zone(&sys, base + 3.0))
+    );
+
+    pin_zone(system_zone());
+}
+
+#[test]
+fn backward_zone_shift_pins_zone_during_imminent_scheduled_freeze() {
+    use deepwork_core::model::{current_zone, fixed_zone, pin_zone, utc_offset, zones_differ};
+
+    let sys = system_zone();
+    let base = (T / 60.0).floor() * 60.0;
+    let east = fixed_zone(utc_offset(&sys, base) + 5 * 3600);
+    let m_east = minute_of_week_in(base, &east).floor() as u32;
+    assert!(m_east + 70 <= WEEK_MINUTES);
+
+    let make_daemon = || {
+        let mut d = Daemon::new_at(
+            Persisted {
+                settings: Settings {
+                    freeze_schedule: vec![[m_east + 10, m_east + 70]],
+                    freeze_schedule_enabled: true,
+                    ..Settings::default()
+                },
+                ..Persisted::default()
+            },
+            "boot-1".into(),
+            Capabilities::all("test"),
+            base,
+        );
+        d.follow_zone_with(east.clone(), base);
+        d.runtime_dirty = false;
+        d
+    };
+
+    // 1. Backward shift during imminent scheduled freeze keeps old zone pinned and enforces cooldown.
+    let mut d_skip = make_daemon();
+    let events_before = d_skip.events.len();
+    d_skip.follow_zone_with(sys.clone(), base + 1.0);
+    assert!(
+        d_skip
+            .zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &east, base + 1.0)),
+        "daemon zone should remain pinned while scheduled freeze is imminent"
+    );
+    assert!(!zones_differ(&current_zone(), &east, base + 1.0));
+    assert_eq!(
+        d_skip.p.last_zone,
+        Some(PersistedZone::from_zone(&east, base + 1.0))
+    );
+    assert!(!d_skip.runtime_dirty);
+    assert_eq!(d_skip.events.len(), events_before);
+
+    // Skipping the next freeze still requires the exit cooldown.
+    let first_skip = d_skip.handle(Request::SkipNextFreeze, base + 2.0);
+    assert!(!first_skip.ok);
+    assert_eq!(first_skip.error_code, Some(ErrorCode::Cooldown));
+
+    // Completing the exit cooldown skips the freeze and allows adopting `sys`.
+    let after_cooldown = base + 2.0 + EXIT_COOLDOWN_SECONDS;
+    let second_skip = d_skip.handle(Request::SkipNextFreeze, after_cooldown);
+    assert!(second_skip.ok, "{:?}", second_skip.error);
+    d_skip.follow_zone_with(sys.clone(), after_cooldown + 1.0);
+    assert!(
+        d_skip
+            .zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &sys, after_cooldown + 1.0)),
+        "new zone should be adopted after imminent freeze is skipped"
+    );
+    assert!(!zones_differ(&current_zone(), &sys, after_cooldown + 1.0));
+    assert_eq!(
+        d_skip.p.last_zone,
+        Some(PersistedZone::from_zone(&sys, after_cooldown + 1.0))
+    );
+
+    // 2. When the imminent scheduled freeze starts, it is preserved into `frozen_until` and `sys` is adopted.
+    let mut d_start = make_daemon();
+    d_start.follow_zone_with(sys.clone(), base + 1.0);
+    assert!(
+        d_start
+            .zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &east, base + 1.0))
+    );
+    let start_t = base + 10.0 * 60.0 + 1.0;
+    let expected_end = base + 70.0 * 60.0;
+    d_start.follow_zone_with(sys.clone(), start_t);
+    assert!(
+        d_start
+            .zone
+            .as_ref()
+            .is_some_and(|z| !zones_differ(z, &sys, start_t)),
+        "new zone should be adopted once scheduled freeze starts"
+    );
+    assert!(!zones_differ(&current_zone(), &sys, start_t));
+    assert_eq!(
+        d_start.p.last_zone,
+        Some(PersistedZone::from_zone(&sys, start_t))
+    );
+    assert!(
+        (d_start.p.frozen_until - expected_end).abs() < 1e-6,
+        "started scheduled freeze must be preserved into frozen_until"
+    );
+    assert!(d_start.events.iter().any(|e| e.title.contains("Time zone")));
+
+    pin_zone(system_zone());
+}

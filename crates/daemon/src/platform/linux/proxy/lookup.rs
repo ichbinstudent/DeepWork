@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex};
 
-use super::reactor::EventFd;
+use super::super::epoll::EventFd;
 use super::{Shared, owner};
 
 /// Fixed number of blocking lookup worker threads per proxy instance.
