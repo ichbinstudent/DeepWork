@@ -1,9 +1,18 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
 
-use deepwork_core::client::ClientError;
+use deepwork_core::client::{Client, ClientError};
 use deepwork_core::model::LockKind;
-use deepwork_core::protocol::{ErrorCode, Event};
+use deepwork_core::protocol::{Capabilities, ErrorCode, Event, Status};
 use gtk::gio;
+use gtk::prelude::*;
+
+use crate::audio::AudioController;
+use crate::dnd::DndController;
+use crate::hotkeys::HotkeyController;
+use crate::prefs::AudioPrefs;
+use crate::store::Store;
 
 use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
@@ -452,4 +461,67 @@ fn about_version_marks_zero_major_releases_as_beta() {
     assert_eq!(about_version("0.12.3-rc1"), "0.12.3-rc1 (beta)");
     assert_eq!(about_version("1.0.0"), "1.0.0");
     assert_eq!(about_version("2.4.1"), "2.4.1");
+}
+
+fn app_for_window_lifecycle() -> Rc<super::App> {
+    let app = crate::window::tests::test_app();
+    let store = Rc::new(Store::with_client(Client::new(
+        "/nonexistent/deepwork-gui-test.sock",
+    )));
+    store.set_ui_visible(true);
+    store.set_status(
+        Ok(Status {
+            version: deepwork_core::VERSION.into(),
+            capabilities: Capabilities::all("Linux"),
+            config_version: 1,
+            ..Default::default()
+        }),
+        false,
+    );
+    Rc::new(super::App {
+        app,
+        store,
+        hotkeys: HotkeyController::new(),
+        dnd: DndController::new(),
+        audio: AudioController::new_for_test(AudioPrefs::default()),
+        ui: RefCell::new(None),
+        mini_timer: RefCell::new(None),
+        keep_running: Rc::new(Cell::new(true)),
+        hook_runner: crate::hooks::HookRunner::new(),
+    })
+}
+
+#[test]
+fn show_reuses_hidden_window_and_rebuilds_destroyed_window() {
+    if !crate::util::tests::has_display() {
+        return;
+    }
+    crate::util::tests::run_on_gtk_thread(|| {
+        let app = app_for_window_lifecycle();
+        let first = app.show(None);
+        crate::util::tests::pump_events();
+        assert!(first.window.is_realized());
+
+        first.window.close();
+        crate::util::tests::pump_events();
+        assert!(!first.window.is_visible());
+        assert!(first.window.is_realized());
+
+        let reopened = app.show(None);
+        crate::util::tests::pump_events();
+        assert!(Rc::ptr_eq(&first, &reopened));
+        assert!(reopened.window.is_visible());
+
+        reopened.window.destroy();
+        crate::util::tests::pump_events();
+        assert!(!reopened.window.is_realized());
+
+        let rebuilt = app.show(None);
+        crate::util::tests::pump_events();
+        assert!(!Rc::ptr_eq(&reopened, &rebuilt));
+        assert!(rebuilt.window.is_realized());
+        assert!(rebuilt.window.is_visible());
+        rebuilt.window.destroy();
+        crate::util::tests::pump_events();
+    });
 }
