@@ -214,6 +214,28 @@ impl Daemon {
         }
     }
 
+    fn pin_and_persist_zone(&mut self, zone: &TimeZone, now: f64) {
+        pin_zone(zone.clone());
+        let persisted = PersistedZone::from_zone(zone, now);
+        if self.p.last_zone.as_ref() != Some(&persisted) {
+            self.p.last_zone = Some(persisted);
+            self.runtime_dirty = true;
+        }
+    }
+
+    fn has_imminent_guard_in(&self, zone: &TimeZone, now: f64) -> bool {
+        let mow = minute_of_week_in(now, zone);
+        if self.freeze_imminent_in(now, zone, mow) {
+            return true;
+        }
+        self.p.blocks.iter().any(|b| {
+            let in_window = self.block_window_at(b, now, mow).is_some();
+            let in_undo_grace = self.block_in_undo_grace_at(b, now, mow, zone);
+            self.commitment_locked_at(b, now, mow, zone, in_window, in_undo_grace)
+                .is_some()
+        })
+    }
+
     /// Notice a change of the system's time zone. Requests do this too, before
     /// they look at any schedule: a lock check in the new zone must not come
     /// before the running windows of the old one are kept.
@@ -224,30 +246,43 @@ impl Daemon {
     }
 
     pub fn follow_zone_with(&mut self, zone: TimeZone, now: f64) {
-        pin_zone(zone.clone());
-        let persisted = PersistedZone::from_zone(&zone, now);
-        if self.p.last_zone.as_ref() != Some(&persisted) {
-            self.p.last_zone = Some(persisted);
-            self.runtime_dirty = true;
-        }
-        if let Some(old) = self.zone.replace(zone.clone())
+        if let Some(old) = self.zone.clone()
             && zones_differ(&old, &zone, now)
         {
-            self.zone_changed(&old, now);
+            pin_zone(zone.clone());
+            self.zone = Some(zone.clone());
+            if self.zone_changed(&old, now) {
+                self.pin_and_persist_zone(&zone, now);
+            }
+            return;
         }
+        self.pin_and_persist_zone(&zone, now);
+        self.zone = Some(zone);
     }
 
     /// The system's time zone changed, which Windows lets every user do.
     /// Scheduled windows that were running in the old zone keep running, as
     /// sessions, for the time they had left, so the change can't end a block
     /// early. Break allowance already used today carries over if the local
-    /// date changes. Later windows follow the new zone.
-    pub(super) fn zone_changed(&mut self, old: &TimeZone, now: f64) {
+    /// date changes. Imminent commitment locks and scheduled freeze guards
+    /// keep the old zone pinned until they start or resolve. Later windows
+    /// follow the new zone.
+    ///
+    /// Returns `true` if the timezone change was adopted, or `false` if it was
+    /// deferred because an imminent guard is active in `old`.
+    pub(super) fn zone_changed(&mut self, old: &TimeZone, now: f64) -> bool {
+        let new_zone = current_zone();
+        pin_zone(old.clone());
+        if self.has_imminent_guard_in(old, now) {
+            self.pin_and_persist_zone(old, now);
+            self.zone = Some(old.clone());
+            return false;
+        }
+        pin_zone(new_zone.clone());
         let mut kept = false;
         let mut carried = false;
         let old_key = today_key_in(now, old);
         let new_key = today_key(now);
-        let new_zone = current_zone();
         let old_mow = minute_of_week_in(now, old);
         let compiled_schedules = &self.compiled_schedules;
         for b in &mut self.p.blocks {
@@ -288,6 +323,7 @@ impl Daemon {
                 "Scheduled blocks that were on keep running for the time they had left.".into(),
             );
         }
+        true
     }
 }
 

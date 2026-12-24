@@ -90,7 +90,7 @@ impl SummaryTilesSection {
             .build();
         {
             let ctx = ctx.clone();
-            open_settings_btn.connect_clicked(move |_| ctx.go("settings"));
+            open_settings_btn.connect_clicked(move |_| ctx.go_settings_tab("protection"));
         }
         blocked_websites_tile.append(&open_settings_btn);
         blocked_tiles.append(&blocked_apps_tile);

@@ -10,9 +10,10 @@ use crate::platform::tray_menu::test_util::block;
 
 use super::{
     APP_ACCELERATORS, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
-    about_version, build_notification, event_urgency, hook_failure_notification, is_cooldown_error,
-    notification_default_action, notification_id, notification_priority, toast_message,
-    tray_skip_schedule_decision, tray_start_decision,
+    WindowsNotificationFallback, about_version, build_notification, event_urgency,
+    hook_failure_notification, is_cooldown_error, notification_default_action, notification_id,
+    notification_priority, notification_target_page, toast_message, tray_skip_schedule_decision,
+    tray_start_decision, windows_notification_fallback,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -29,10 +30,20 @@ fn event(seq: u64, kind: &str) -> Event {
 
 #[test]
 fn event_urgency_allowlist_and_levels() {
-    assert_eq!(
-        event_urgency("hardcore_break"),
-        Some(NotificationUrgency::Warning)
-    );
+    for kind in [
+        "hardcore_break",
+        "freeze_warning",
+        "block_warning",
+        "usage_limit_reached",
+        "cooldown_ready",
+        "frozen",
+    ] {
+        assert_eq!(
+            event_urgency(kind),
+            Some(NotificationUrgency::Warning),
+            "expected Warning for {kind}"
+        );
+    }
     assert!(NotificationUrgency::Warning.is_urgent());
     assert!(NotificationUrgency::Error.is_urgent());
     assert!(!NotificationUrgency::Info.is_urgent());
@@ -43,14 +54,10 @@ fn event_urgency_allowlist_and_levels() {
         "window_blocked",
         "block_started",
         "block_ended",
-        "block_warning",
         "usage_warning",
-        "usage_limit_reached",
         "break_started",
         "break_ended",
-        "cooldown_ready",
         "cooldown_expired",
-        "frozen",
         "thawed",
         "clock",
     ] {
@@ -71,6 +78,66 @@ fn block_warning_events_use_distinct_notification_ids() {
     assert_eq!(first, "deepwork-block-warning-10");
     assert_eq!(second, "deepwork-block-warning-11");
     assert_ne!(first, second);
+}
+
+#[test]
+fn freeze_warning_events_use_distinct_notification_ids_and_open_freeze() {
+    let first = notification_id(&event(20, "freeze_warning"));
+    let second = notification_id(&event(21, "freeze_warning"));
+    assert_eq!(first, "deepwork-freeze-warning-20");
+    assert_eq!(second, "deepwork-freeze-warning-21");
+    assert_ne!(first, second);
+
+    assert_eq!(
+        notification_default_action("freeze_warning"),
+        "app.open-freeze"
+    );
+    assert_eq!(notification_default_action("frozen"), "app.open-freeze");
+    assert_eq!(
+        notification_default_action("block_warning"),
+        "app.open-focus"
+    );
+
+    let ev = event(22, "freeze_warning");
+    let _notification = build_notification(
+        &ev.title,
+        &ev.body,
+        NotificationUrgency::Warning,
+        notification_default_action(&ev.kind),
+    );
+}
+
+#[test]
+fn windows_notification_fallback_routes_urgent_and_visible_info_alerts() {
+    assert_eq!(notification_target_page("app.open-focus"), Some("focus"));
+    assert_eq!(notification_target_page("app.open-freeze"), Some("freeze"));
+    assert_eq!(notification_target_page("app.show"), None);
+
+    // Delivered through the tray -> no fallback toast.
+    assert_eq!(
+        windows_notification_fallback(true, NotificationUrgency::Warning, Some("freeze"), false),
+        WindowsNotificationFallback::None
+    );
+
+    // Undelivered urgent alerts present the window on the target page with an in-app toast.
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Warning, Some("freeze"), false),
+        WindowsNotificationFallback::ShowWindowAndToast(Some("freeze"))
+    );
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Error, Some("focus"), true),
+        WindowsNotificationFallback::ShowWindowAndToast(Some("focus"))
+    );
+
+    // Undelivered Info alerts toast only when the window is already visible.
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Info, Some("focus"), true),
+        WindowsNotificationFallback::ToastVisibleWindow
+    );
+    assert_eq!(
+        windows_notification_fallback(false, NotificationUrgency::Info, Some("focus"), false),
+        WindowsNotificationFallback::None
+    );
 }
 
 #[test]
@@ -172,10 +239,13 @@ fn window_blocked_and_enforcement_events_open_focus() {
 
 #[test]
 fn cooldown_events_use_distinct_ids_and_open_focus_action() {
-    for kind in ["cooldown_ready", "cooldown_expired"] {
+    for (kind, expected_urgency) in [
+        ("cooldown_ready", NotificationUrgency::Warning),
+        ("cooldown_expired", NotificationUrgency::Info),
+    ] {
         let first = event(41, kind);
         let second = event(42, kind);
-        assert_eq!(event_urgency(kind), Some(NotificationUrgency::Info));
+        assert_eq!(event_urgency(kind), Some(expected_urgency));
         assert_eq!(notification_id(&first), format!("deepwork-{kind}-41"));
         assert_eq!(notification_id(&second), format!("deepwork-{kind}-42"));
         assert_ne!(notification_id(&first), notification_id(&second));
@@ -184,7 +254,7 @@ fn cooldown_events_use_distinct_ids_and_open_focus_action() {
         let _notification = build_notification(
             &first.title,
             &first.body,
-            NotificationUrgency::Info,
+            expected_urgency,
             notification_default_action(&first.kind),
         );
     }
@@ -397,6 +467,7 @@ fn hook_failure_notification_uses_human_title_and_open_settings_action() {
     assert!(!title.contains("block_started"));
     assert_eq!(body, "Exited with status 2 — stderr: missing script");
     assert_eq!(action, "app.open-settings");
+    assert_eq!(notification_target_page(action), Some("settings"));
 
     let _notification = build_notification(&title, &body, NotificationUrgency::Error, action);
 }

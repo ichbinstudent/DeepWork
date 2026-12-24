@@ -387,3 +387,31 @@ fn confirm_clear_schedule_cancel_restores_trigger_focus() {
         crate::util::tests::pump_events();
     });
 }
+
+#[test]
+fn editor_queued_sessions_sig_detects_session_and_lock_changes() {
+    use super::EditorQueuedSessionsSig;
+
+    let s1 = 1_800_000_000.0;
+    let s2 = s1 + 7200.0;
+    let mut b = scheduled_block("Deep Work", LockKind::Password);
+    b.upcoming_sessions = vec![[s1, s1 + 1800.0]];
+
+    let sig1 = EditorQueuedSessionsSig::from_status(&b);
+    assert_eq!(sig1, EditorQueuedSessionsSig::from_status(&b));
+
+    // Adding a second queued session changes the signature.
+    b.upcoming_sessions.push([s2, s2 + 3600.0]);
+    let sig2 = EditorQueuedSessionsSig::from_status(&b);
+    assert_ne!(sig1, sig2);
+
+    // Changing lock state (settings_locked) changes the signature.
+    b.settings_locked = true;
+    let sig3 = EditorQueuedSessionsSig::from_status(&b);
+    assert_ne!(sig2, sig3);
+
+    // Switching from interactive to strict lock changes the signature.
+    b.config.lock = LockKind::Strict;
+    let sig4 = EditorQueuedSessionsSig::from_status(&b);
+    assert_ne!(sig3, sig4);
+}

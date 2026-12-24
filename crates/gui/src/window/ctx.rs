@@ -9,10 +9,12 @@ use deepwork_core::client;
 
 use crate::announce::Announcer;
 use crate::audio::AudioController;
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::store::Store;
 
 pub(super) type GoTo = Box<dyn Fn(&str)>;
+type SettingsTabFn = Rc<dyn Fn(&str)>;
 pub type DiscardAction = Rc<dyn Fn()>;
 pub type ConfirmDiscardFn = Rc<dyn Fn(DiscardAction)>;
 
@@ -96,6 +98,7 @@ pub(crate) fn plain_toast(msg: &str) -> adw::Toast {
 pub struct Ctx {
     pub store: Rc<Store>,
     pub hotkeys: Rc<HotkeyController>,
+    pub dnd: Rc<DndController>,
     pub audio: Rc<AudioController>,
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
@@ -111,12 +114,15 @@ pub struct Ctx {
     refreshing_custom_lists: CustomListRefreshGuard,
     skip_next_freeze: RefCell<Option<Rc<dyn Fn()>>>,
     toggle_mini_timer: RefCell<Option<Rc<dyn Fn()>>>,
+    settings_tab: RefCell<Option<SettingsTabFn>>,
 }
 
 impl Ctx {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         store: Rc<Store>,
         hotkeys: Rc<HotkeyController>,
+        dnd: Rc<DndController>,
         audio: Rc<AudioController>,
         window: adw::ApplicationWindow,
         toasts: adw::ToastOverlay,
@@ -127,6 +133,7 @@ impl Ctx {
         let ctx = Rc::new(Self {
             store,
             hotkeys,
+            dnd,
             audio,
             window,
             toasts,
@@ -139,6 +146,7 @@ impl Ctx {
             refreshing_custom_lists: CustomListRefreshGuard::default(),
             skip_next_freeze: RefCell::new(None),
             toggle_mini_timer: RefCell::new(None),
+            settings_tab: RefCell::new(None),
         });
         let ctx_pop = Rc::downgrade(&ctx);
         ctx.blocks_nav.connect_popped(move |nav, popped| {
@@ -461,6 +469,20 @@ impl Ctx {
         let handler = self.toggle_mini_timer.borrow().clone();
         if let Some(f) = handler {
             f();
+        }
+    }
+
+    /// Register the Settings page callback that selects a category tab by name.
+    pub fn set_settings_tab(&self, handler: Rc<dyn Fn(&str)>) {
+        *self.settings_tab.borrow_mut() = Some(handler);
+    }
+
+    /// Switch to the Settings page and open a specific category tab by name.
+    pub fn go_settings_tab(&self, tab: &str) {
+        self.go("settings");
+        let handler = self.settings_tab.borrow().clone();
+        if let Some(f) = handler {
+            f(tab);
         }
     }
 }

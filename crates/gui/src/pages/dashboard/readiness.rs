@@ -20,6 +20,8 @@ pub(super) struct SetupReadinessCard {
     root: gtk::Box,
     browser_row: adw::ActionRow,
     browser_icon: gtk::Image,
+    extension_row: adw::ActionRow,
+    extension_icon: gtk::Image,
     https_row: adw::ActionRow,
     warnings_list: gtk::ListBox,
     dismissed: Rc<Cell<bool>>,
@@ -35,7 +37,7 @@ impl SetupReadinessCard {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
-            .visible(!dismissed.get())
+            .visible(false)
             .build();
 
         let title = a11y::heading_label("Protection readiness", 2, "heading");
@@ -73,7 +75,7 @@ impl SetupReadinessCard {
         let open_settings_btn = text_button_labeled("Open Settings", &["flat"], "Open Settings");
         {
             let ctx = ctx.clone();
-            open_settings_btn.connect_clicked(move |_| ctx.go("settings"));
+            open_settings_btn.connect_clicked(move |_| ctx.go_settings_tab("protection"));
         }
         let dismiss_btn =
             text_button_labeled("Dismiss", &["flat"], "Dismiss protection readiness card");
@@ -115,11 +117,18 @@ impl SetupReadinessCard {
         browser_row.add_prefix(&browser_icon);
         group.add(&browser_row);
 
+        let extension_row = adw::ActionRow::builder().title("Browser extension").build();
+        extension_row.add_css_class("property");
+        let extension_icon = decorative_image();
+        extension_icon.set_icon_name(Some("security-low-symbolic"));
+        extension_row.add_prefix(&extension_icon);
+        group.add(&extension_row);
+
         let https_row = adw::ActionRow::builder()
-            .title("Optional HTTPS filtering")
+            .title("Filter all web traffic")
             .subtitle(
-                "Off by default. Turn it on in Settings to block websites across Flatpaks, custom \
-                 DNS, and direct IP connections.",
+                "Off by default. Turn it on under Website blocking in Settings to block websites \
+                 across Flatpaks, custom DNS, and direct IP connections.",
             )
             .build();
         https_row.add_prefix(&decorative_icon("security-medium-symbolic"));
@@ -139,6 +148,8 @@ impl SetupReadinessCard {
             root,
             browser_row,
             browser_icon,
+            extension_row,
+            extension_icon,
             https_row,
             warnings_list,
             dismissed,
@@ -160,11 +171,10 @@ impl SetupReadinessCard {
         if self.prev_state.borrow().as_ref() == Some(&state) {
             return;
         }
-        let warnings_changed = self
-            .prev_state
-            .borrow()
-            .as_ref()
-            .is_none_or(|prev| prev.browser_warnings != state.browser_warnings);
+        let warnings_changed =
+            self.prev_state.borrow().as_ref().is_none_or(|prev| {
+                !prev.visible || prev.browser_warnings != state.browser_warnings
+            });
         *self.prev_state.borrow_mut() = Some(state.clone());
 
         if !state.visible {
@@ -178,6 +188,10 @@ impl SetupReadinessCard {
         self.browser_icon.set_icon_name(Some(state.browser_icon));
         self.browser_row
             .set_subtitle(&glib_escape(&state.browser_summary));
+        self.extension_icon
+            .set_icon_name(Some(state.extension_icon));
+        self.extension_row
+            .set_subtitle(&glib_escape(&state.extension_summary));
         set_visible_with_fallback(
             &self.https_row,
             state.show_https_filter_hint,

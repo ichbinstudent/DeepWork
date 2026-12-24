@@ -113,26 +113,29 @@ fn scheduled_freeze_emits_advance_warnings_and_suppresses_duplicates_on_clock_ju
 
     // 7 minutes before start: no warning yet.
     d.tick(base + 3.0 * 60.0, 1.0, 1.0);
+    assert!(freeze_warning_events(&d).is_empty());
     assert!(warning_events(&d).is_empty());
 
     // 5 minutes before start: emits one 5-minute warning.
     d.tick(base + 5.0 * 60.0, 1.0, 1.0);
-    let evs = warning_events(&d);
+    let evs = freeze_warning_events(&d);
     assert_eq!(evs.len(), 1);
+    assert!(warning_events(&d).is_empty());
+    assert_eq!(evs[0].kind, "freeze_warning");
     assert_eq!(evs[0].title, "Freeze starts soon");
     assert!(evs[0].body.contains("5 minutes"), "body: {}", evs[0].body);
 
     // Another tick 10s later: deduplicated, still 1 warning.
     d.tick(base + 5.0 * 60.0 + 10.0, 10.0, 10.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 
     // Clock jump straight into the 1-minute warning window suppresses the alert.
     d.tick(base + 9.0 * 60.0, 230.0, 1.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 
     // Subsequent normal tick inside the same 1-minute window stays deduplicated.
     d.tick(base + 9.0 * 60.0 + 5.0, 5.0, 5.0);
-    assert_eq!(warning_events(&d).len(), 1);
+    assert_eq!(freeze_warning_events(&d).len(), 1);
 }
 
 #[test]

@@ -10,6 +10,7 @@ mod audio;
 mod backup;
 mod block_actions;
 mod dialogs;
+mod dnd;
 mod editor;
 mod hooks;
 mod hotkeys;
@@ -17,6 +18,7 @@ mod mini_timer;
 mod pages;
 mod platform;
 mod prefs;
+mod queued_sessions;
 mod starters;
 mod store;
 mod theme;
@@ -33,6 +35,7 @@ use deepwork_core::protocol::ErrorCode;
 use gtk::{gdk, gio, glib};
 
 use crate::audio::AudioController;
+use crate::dnd::DndController;
 use crate::hotkeys::HotkeyController;
 use crate::mini_timer::{MiniTimer, MiniTimerCallbacks};
 use crate::platform::hotkey_model::{HotkeyTarget, resolve_hotkey_target};
@@ -90,21 +93,14 @@ fn load_style() {
 
 fn event_urgency(kind: &str) -> Option<NotificationUrgency> {
     match kind {
-        "hardcore_break" => Some(NotificationUrgency::Warning),
-        "app_blocked"
-        | "site_blocked"
-        | "window_blocked"
-        | "block_started"
-        | "block_ended"
+        "hardcore_break"
+        | "freeze_warning"
         | "block_warning"
-        | "usage_warning"
         | "usage_limit_reached"
-        | "break_started"
-        | "break_ended"
         | "cooldown_ready"
-        | "cooldown_expired"
-        | "frozen"
-        | "thawed"
+        | "frozen" => Some(NotificationUrgency::Warning),
+        "app_blocked" | "site_blocked" | "window_blocked" | "block_started" | "block_ended"
+        | "usage_warning" | "break_started" | "break_ended" | "cooldown_expired" | "thawed"
         | "clock" => Some(NotificationUrgency::Info),
         _ => None,
     }
@@ -117,8 +113,9 @@ fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
         "site_blocked" => "deepwork-site_blocked".to_string(),
         "window_blocked" => "deepwork-window_blocked".to_string(),
         // Distinct id per warning event so simultaneous warnings for different
-        // blocks do not overwrite each other.
+        // blocks or scheduled freezes do not overwrite each other.
         "block_warning" => format!("deepwork-block-warning-{}", ev.seq),
+        "freeze_warning" => format!("deepwork-freeze-warning-{}", ev.seq),
         "usage_warning" => format!("deepwork-usage-warning-{}", ev.seq),
         "usage_limit_reached" => format!("deepwork-usage-limit-reached-{}", ev.seq),
         _ => format!("deepwork-{}-{}", ev.kind, ev.seq),
@@ -127,6 +124,7 @@ fn notification_id(ev: &deepwork_core::protocol::Event) -> String {
 
 fn notification_default_action(kind: &str) -> &'static str {
     match kind {
+        "freeze_warning" | "frozen" => "app.open-freeze",
         "app_blocked"
         | "site_blocked"
         | "window_blocked"
@@ -136,6 +134,42 @@ fn notification_default_action(kind: &str) -> &'static str {
         | "cooldown_ready"
         | "cooldown_expired" => "app.open-focus",
         _ => "app.show",
+    }
+}
+
+#[cfg(any(windows, test))]
+fn notification_target_page(default_action: &str) -> Option<&'static str> {
+    match default_action {
+        "app.open-focus" => Some("focus"),
+        "app.open-freeze" => Some("freeze"),
+        "app.open-settings" => Some("settings"),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsNotificationFallback {
+    None,
+    ShowWindowAndToast(Option<&'static str>),
+    ToastVisibleWindow,
+}
+
+#[cfg(any(windows, test))]
+fn windows_notification_fallback(
+    tray_delivered: bool,
+    urgency: NotificationUrgency,
+    target_page: Option<&'static str>,
+    window_visible: bool,
+) -> WindowsNotificationFallback {
+    if tray_delivered {
+        WindowsNotificationFallback::None
+    } else if urgency.is_urgent() {
+        WindowsNotificationFallback::ShowWindowAndToast(target_page)
+    } else if window_visible {
+        WindowsNotificationFallback::ToastVisibleWindow
+    } else {
+        WindowsNotificationFallback::None
     }
 }
 
@@ -255,6 +289,7 @@ struct App {
     app: adw::Application,
     store: Rc<Store>,
     hotkeys: Rc<HotkeyController>,
+    dnd: Rc<DndController>,
     audio: Rc<AudioController>,
     ui: RefCell<Option<Rc<Ctx>>>,
     mini_timer: RefCell<Option<Rc<MiniTimer>>>,
@@ -274,10 +309,11 @@ impl App {
             .ui
             .borrow_mut()
             .get_or_insert_with(|| {
-                let ctx = window::build_with_hotkeys(
+                let ctx = window::build_with_controllers(
                     &self.app,
                     self.store.clone(),
                     self.hotkeys.clone(),
+                    self.dnd.clone(),
                     self.audio.clone(),
                     self.keep_running.clone(),
                 );
@@ -392,13 +428,39 @@ impl App {
         // app for five seconds.
         #[cfg(windows)]
         {
-            let _ = (id, default_action);
-            if !crate::platform::tray::notify(title, body, urgency) && urgency.is_urgent() {
-                let ctx = self.show(None);
-                ctx.toast(&toast_message(title, body));
-                return true;
+            let _ = id;
+            let target_page = notification_target_page(default_action);
+            let delivered = crate::platform::tray::notify(title, body, urgency, target_page);
+            let visible_ctx = (!delivered)
+                .then(|| {
+                    self.ui
+                        .borrow()
+                        .as_ref()
+                        .filter(|ctx| ctx.window.is_visible())
+                        .cloned()
+                })
+                .flatten();
+            match windows_notification_fallback(
+                delivered,
+                urgency,
+                target_page,
+                visible_ctx.is_some(),
+            ) {
+                WindowsNotificationFallback::None => false,
+                WindowsNotificationFallback::ShowWindowAndToast(page) => {
+                    let ctx = self.show(page);
+                    ctx.toast(&toast_message(title, body));
+                    true
+                }
+                WindowsNotificationFallback::ToastVisibleWindow => {
+                    if let Some(ctx) = visible_ctx {
+                        ctx.toast(&toast_message(title, body));
+                        true
+                    } else {
+                        false
+                    }
+                }
             }
-            false
         }
         #[cfg(not(windows))]
         {
@@ -737,6 +799,16 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
             })
             .build()
     };
+    let open_freeze = {
+        let app = Rc::downgrade(app);
+        gio::ActionEntry::builder("open-freeze")
+            .activate(move |_: &adw::Application, _, _| {
+                if let Some(app) = app.upgrade() {
+                    app.show(Some("freeze"));
+                }
+            })
+            .build()
+    };
     let open_settings = {
         let app = Rc::downgrade(app);
         gio::ActionEntry::builder("open-settings")
@@ -764,6 +836,7 @@ fn register_app_actions(gapp: &adw::Application, app: &Rc<App>) {
         about,
         quit,
         open_focus,
+        open_freeze,
         open_settings,
         toggle_mini_timer,
     ]);
@@ -828,6 +901,9 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
             }
         });
     }
+
+    // Native OS Do Not Disturb controller synced to active focus blocks.
+    app.dnd.start(gapp, &store);
 
     let weak_app = Rc::downgrade(app);
     store.poll_in_background(move |events| {
@@ -918,6 +994,7 @@ fn main() -> glib::ExitCode {
         app: adw_app.clone(),
         store,
         hotkeys: HotkeyController::new(),
+        dnd: DndController::new(),
         audio,
         ui: RefCell::new(None),
         mini_timer: RefCell::new(None),

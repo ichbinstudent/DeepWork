@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { hasRuntimeMessaging, sendRuntimeMessage } from "../src/messaging.js";
+import {
+  addRuntimeMessageListener,
+  hasRuntimeMessaging,
+  sendRuntimeMessage,
+} from "../src/messaging.js";
 
 function createFirefoxMock(handler) {
   const calls = [];
@@ -277,4 +281,365 @@ test("block.js refreshes live metadata under a Firefox Promise-only mock", async
   assert.equal(elements.block.hidden, false);
   assert.equal(elements["break-hint"].hidden, false);
   assert.equal(elements.quote.textContent, "Stay focused on the task");
+});
+
+test("addRuntimeMessageListener subscribes and unsubscribes cleanly", () => {
+  const listeners = new Set();
+  const env = {
+    browser: {
+      runtime: {
+        onMessage: {
+          addListener: (fn) => listeners.add(fn),
+          removeListener: (fn) => listeners.delete(fn),
+        },
+      },
+    },
+  };
+  const fn = () => {};
+  const unsub = addRuntimeMessageListener(fn, env);
+  assert.equal(listeners.has(fn), true);
+  unsub();
+  assert.equal(listeners.has(fn), false);
+});
+
+test("block.js resolves single-allowlist host, transitions on block_state_changed, and validates targetUrl", async () => {
+  const makeEl = () => {
+    const el = {
+      textContent: "",
+      hidden: false,
+      href: "",
+      children: [],
+      listeners: {},
+      style: { setProperty() {} },
+      classList: { toggle() {} },
+      replaceChildren(...items) {
+        this.children = items;
+      },
+      toggleAttribute() {},
+      setAttribute() {},
+      getAttribute(name) {
+        return name === "href" ? this.href : null;
+      },
+      removeAttribute(name) {
+        if (name === "href") {
+          this.href = "";
+        }
+      },
+      addEventListener(type, fn) {
+        this.listeners[type] = fn;
+      },
+    };
+    return el;
+  };
+
+  const elements = {
+    "dial-group": makeEl(),
+    "countdown-toggle": makeEl(),
+    host: makeEl(),
+    "block-name": makeEl(),
+    block: makeEl(),
+    "break-hint": makeEl(),
+    quote: makeEl(),
+    clock: makeEl(),
+    dot: makeEl(),
+    remaining: makeEl(),
+    until: makeEl(),
+    left: makeEl(),
+    verdict: makeEl(),
+    actions: makeEl(),
+    open: makeEl(),
+    "go-back": makeEl(),
+    "footer-label": makeEl(),
+    "status-announcement": makeEl(),
+  };
+
+  const prevBrowser = globalThis.browser;
+  const prevChrome = globalThis.chrome;
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  globalThis.setInterval = () => 1;
+  globalThis.clearInterval = () => {};
+
+  const messageListeners = [];
+  const docListeners = {};
+  let backCalls = 0;
+  let contextReply = {
+    blocked: true,
+    host: "news.ycombinator.com",
+    targetUrl: "https://news.ycombinator.com/item?id=123",
+    connected: true,
+    meta: {
+      block_name: "Docs Only",
+      break_available: true,
+      message: "Stay in docs",
+    },
+  };
+
+  const mock = createFirefoxMock(async (payload) => {
+    if (payload.type === "report_block_rendered") {
+      return { ok: true };
+    }
+    if (payload.type === "get_block_context") {
+      return contextReply;
+    }
+    return null;
+  });
+  mock.env.browser.runtime.onMessage = {
+    addListener: (fn) => messageListeners.push(fn),
+    removeListener: () => {},
+  };
+
+  globalThis.browser = mock.env.browser;
+  delete globalThis.chrome;
+  globalThis.window = {
+    location: { search: "?host=this+site" },
+    history: {
+      length: 3,
+      back: () => {
+        backCalls += 1;
+      },
+    },
+  };
+  globalThis.document = {
+    title: "Blocked — DeepWork",
+    visibilityState: "visible",
+    getElementById: (id) => elements[id],
+    createElement: (tag) => ({ tag }),
+    addEventListener: (type, fn) => {
+      docListeners[type] = fn;
+    },
+  };
+
+  try {
+    await import(`../block.js?single-allowlist=${Date.now()}`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Single-allowlist mode queries get_block_context even when initial host is "this site",
+    // displays the real host, and reports block_rendered once known.
+    assert.deepEqual(mock.calls.map(([msg]) => msg), [
+      { type: "get_block_context", host: "" },
+      { type: "report_block_rendered", host: "news.ycombinator.com" },
+    ]);
+    assert.equal(elements.host.children.filter((c) => typeof c === "string").join(""), "news.ycombinator.com");
+    assert.equal(elements["go-back"].hidden, false);
+    assert.equal(elements.open.hidden, true);
+    assert.equal(elements.actions.hidden, false);
+
+    // Clicking Go Back invokes window.history.back().
+    elements["go-back"].listeners.click();
+    assert.equal(backCalls, 1);
+
+    // Background pushes block_state_changed when block ends -> transitions to unblocked.
+    contextReply = {
+      blocked: false,
+      host: "news.ycombinator.com",
+      targetUrl: "https://news.ycombinator.com/item?id=123",
+      connected: true,
+      meta: null,
+    };
+    messageListeners[0]({ type: "block_state_changed", active: false, plan_generation: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(elements.verdict.textContent, "is open again.");
+    assert.equal(elements["dial-group"].hidden, true);
+    assert.equal(elements.open.hidden, false);
+    assert.equal(elements.open.href, "https://news.ycombinator.com/item?id=123");
+    assert.equal(elements["go-back"].hidden, true);
+
+    // Unsafe targetUrl falls back safely to https://<host>/.
+    contextReply = {
+      blocked: false,
+      host: "news.ycombinator.com",
+      targetUrl: "javascript:alert(1)",
+      connected: true,
+      meta: null,
+    };
+    docListeners.visibilitychange();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(elements.open.href, "https://news.ycombinator.com/");
+
+    // Overlapping block re-activates when visibilitychange returns blocked: true with new meta.
+    contextReply = {
+      blocked: true,
+      host: "news.ycombinator.com",
+      targetUrl: "https://news.ycombinator.com/item?id=123",
+      connected: true,
+      meta: {
+        block_name: "Evening Focus",
+        unblock_at: Math.floor(Date.now() / 1000) + 1800,
+        break_available: false,
+        message: "Another block is active",
+      },
+    };
+    docListeners.visibilitychange();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(elements.verdict.textContent, "can wait.");
+    assert.equal(elements["dial-group"].hidden, false);
+    assert.equal(elements["block-name"].textContent, "Evening Focus");
+    assert.equal(elements.open.hidden, true);
+    assert.equal(elements["go-back"].hidden, false);
+  } finally {
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+    if (prevBrowser === undefined) delete globalThis.browser;
+    else globalThis.browser = prevBrowser;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test("block.js re-queries live status on countdown expiry and refreshes overlapping block metadata", async () => {
+  const makeEl = () => ({
+    textContent: "",
+    hidden: false,
+    href: "",
+    children: [],
+    style: { setProperty() {} },
+    classList: { toggle() {} },
+    replaceChildren(...items) {
+      this.children = items;
+    },
+    toggleAttribute() {},
+    setAttribute() {},
+    getAttribute(name) {
+      return name === "href" ? this.href : null;
+    },
+    removeAttribute(name) {
+      if (name === "href") {
+        this.href = "";
+      }
+    },
+    addEventListener() {},
+  });
+
+  const elements = {
+    "dial-group": makeEl(),
+    "countdown-toggle": makeEl(),
+    host: makeEl(),
+    "block-name": makeEl(),
+    block: makeEl(),
+    "break-hint": makeEl(),
+    quote: makeEl(),
+    clock: makeEl(),
+    dot: makeEl(),
+    remaining: makeEl(),
+    until: makeEl(),
+    left: makeEl(),
+    verdict: makeEl(),
+    actions: makeEl(),
+    open: makeEl(),
+    "go-back": makeEl(),
+    "footer-label": makeEl(),
+    "status-announcement": makeEl(),
+  };
+
+  const prevBrowser = globalThis.browser;
+  const prevChrome = globalThis.chrome;
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  const prevDateNow = Date.now;
+
+  let nowMs = 1_700_000_000_000;
+  Date.now = () => nowMs;
+
+  let intervalCb = null;
+  globalThis.setInterval = (cb) => {
+    intervalCb = cb;
+    return 1;
+  };
+  globalThis.clearInterval = () => {
+    intervalCb = null;
+  };
+
+  let queryCount = 0;
+  const mock = createFirefoxMock(async (payload) => {
+    if (payload.type === "report_block_rendered") {
+      return { ok: true };
+    }
+    if (payload.type === "get_block_context") {
+      queryCount += 1;
+      if (queryCount === 1) {
+        return {
+          blocked: true,
+          host: "reddit.com",
+          targetUrl: "https://reddit.com/r/all",
+          connected: true,
+          meta: {
+            block_name: "Morning Sprint",
+            unblock_at: Math.floor(nowMs / 1000) + 10,
+            break_available: false,
+            message: "First block",
+          },
+        };
+      }
+      return {
+        blocked: true,
+        host: "reddit.com",
+        targetUrl: "https://reddit.com/r/all",
+        connected: true,
+        meta: {
+          block_name: "Afternoon Deep Work",
+          unblock_at: Math.floor(nowMs / 1000) + 1800,
+          break_available: true,
+          message: "Overlapping block still active",
+        },
+      };
+    }
+    return null;
+  });
+  mock.env.browser.runtime.onMessage = { addListener: () => {}, removeListener: () => {} };
+
+  globalThis.browser = mock.env.browser;
+  delete globalThis.chrome;
+  globalThis.window = {
+    location: { search: `?host=reddit.com&until=${Math.floor(nowMs / 1000) + 10}` },
+    history: { length: 2, back() {} },
+  };
+  globalThis.document = {
+    title: "Blocked — DeepWork",
+    visibilityState: "visible",
+    getElementById: (id) => elements[id],
+    createElement: (tag) => ({ tag }),
+    addEventListener: () => {},
+  };
+
+  try {
+    await import(`../block.js?expiry-overlap=${Date.now()}`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(elements["block-name"].textContent, "Morning Sprint");
+    assert.equal(typeof intervalCb, "function");
+
+    // Advance clock past first block's unblock_at and tick countdown.
+    nowMs += 15_000;
+    intervalCb();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(queryCount, 2);
+    assert.equal(elements.verdict.textContent, "can wait.");
+    assert.equal(elements["block-name"].textContent, "Afternoon Deep Work");
+    assert.equal(elements.quote.textContent, "Overlapping block still active");
+    assert.equal(elements["break-hint"].hidden, false);
+    assert.equal(elements.open.hidden, true);
+  } finally {
+    Date.now = prevDateNow;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+    if (prevBrowser === undefined) delete globalThis.browser;
+    else globalThis.browser = prevBrowser;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
 });

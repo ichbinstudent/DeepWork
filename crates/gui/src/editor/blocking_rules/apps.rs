@@ -128,6 +128,8 @@ fn sync_app_rows_incremental(
         .set_title(&apps_group_title(mode, expected_total));
     if listbox_row_count(&ed.apps) != expected_total {
         render_apps(ed);
+    } else {
+        ed.refresh_usage_limit();
     }
 }
 

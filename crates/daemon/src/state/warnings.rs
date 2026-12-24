@@ -95,7 +95,7 @@ impl Daemon {
         }
         for (name, kind, lead) in pending {
             let (title, body) = format_warning_event(&name, kind, lead);
-            self.push_event(now, "block_warning", title, body);
+            self.push_event(now, warning_event_kind(kind), title, body);
         }
     }
 
@@ -146,6 +146,13 @@ fn collect_due_warnings(
                 pending.push((candidate.name.to_string(), candidate.kind, lead));
             }
         }
+    }
+}
+
+fn warning_event_kind(kind: WarningKind) -> &'static str {
+    match kind {
+        WarningKind::Schedule | WarningKind::BreakEnd => "block_warning",
+        WarningKind::FreezeStarting => "freeze_warning",
     }
 }
 

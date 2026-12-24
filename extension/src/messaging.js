@@ -71,3 +71,14 @@ export function sendRuntimeMessage(payload, env = globalThis) {
 
   return Promise.reject(new Error("Extension runtime messaging API is unavailable."));
 }
+
+export function addRuntimeMessageListener(listener, env = globalThis) {
+  const runtime = env?.browser?.runtime || env?.chrome?.runtime;
+  if (typeof listener !== "function" || typeof runtime?.onMessage?.addListener !== "function") {
+    return () => {};
+  }
+  runtime.onMessage.addListener(listener);
+  return () => {
+    runtime.onMessage?.removeListener?.(listener);
+  };
+}
