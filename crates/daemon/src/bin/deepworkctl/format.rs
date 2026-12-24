@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use deepwork_core::import::{CompetitorSummary, competitor_summary_clauses, import_report_clauses};
-use deepwork_core::model::LockKind;
+use deepwork_core::model::{CustomList, LockKind};
 use deepwork_core::protocol::{
     BlockStatus, BrowserPolicyStatus, Event, ImportReport, NetStatus, StateRecoveryOutcome,
     StateRecoveryStatus, Status, UnlockScope,
@@ -127,25 +127,103 @@ fn format_break_allowance_badge(b: &BlockStatus, now: f64) -> Option<String> {
     }
 }
 
-fn format_target_counts(b: &BlockStatus) -> (String, String) {
+/// "1 app", "3 apps", or nothing for none.
+fn count(n: usize, noun: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!("1 {noun}")),
+        n => Some(format!("{n} {noun}s")),
+    }
+}
+
+pub(crate) fn websites_label(n: usize) -> String {
+    count(n, "website").unwrap_or_else(|| "no websites".to_string())
+}
+
+fn format_targets(b: &BlockStatus) -> String {
     let sites = match b.config.allowed_websites() {
-        Some([]) => "all sites".to_string(),
-        Some(allowed) => format!("all sites but {}", allowed.len()),
-        None => {
-            let count = if b.effective_website_count > 0 {
-                b.effective_website_count
-            } else {
-                b.config.effective_websites().len()
-            };
-            format!("{count} sites")
-        }
+        Some([]) => Some("all websites".to_string()),
+        Some(allowed) => Some(format!("all websites but {}", allowed.len())),
+        None if b.effective_website_count > 0 => count(b.effective_website_count, "website"),
+        None => count(b.config.effective_websites().len(), "website"),
     };
     let apps = match b.config.allowed_apps() {
-        Some([]) => "all apps".to_string(),
-        Some(allowed) => format!("all apps but {}", allowed.len()),
-        None => format!("{} apps", b.config.effective_apps().len()),
+        Some([]) => Some("all apps".to_string()),
+        Some(allowed) => Some(format!("all apps but {}", allowed.len())),
+        None => count(b.config.effective_apps().len(), "app"),
     };
-    (sites, apps)
+    let targets: Vec<String> = [
+        sites,
+        apps,
+        count(b.config.url_patterns.len(), "URL pattern"),
+        count(b.config.window_titles.len(), "window title"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if targets.is_empty() {
+        "blocks nothing".to_string()
+    } else {
+        targets.join(", ")
+    }
+}
+
+/// The built-in and custom filter lists, one per line, in columns.
+pub(crate) fn format_filter_lists(custom: &[CustomList]) -> Vec<String> {
+    let mut rows: Vec<(String, String, String)> = deepwork_core::lists::LISTS
+        .iter()
+        .map(|l| {
+            let parts = [
+                count(l.websites.len(), "website"),
+                count(l.apps.len(), "app"),
+            ];
+            let contents: Vec<String> = parts.into_iter().flatten().collect();
+            (l.id.to_string(), l.name.to_string(), contents.join(", "))
+        })
+        .collect();
+    for l in custom {
+        let mut contents = websites_label(l.websites.len());
+        if let Some(url) = &l.source_url {
+            contents.push_str(&format!("  [{url}]"));
+        }
+        if let Some(ts) = l.last_refreshed {
+            contents.push_str(&format!("  (refreshed {})", format_time(ts)));
+        }
+        rows.push((l.id.clone(), l.name.clone(), contents));
+    }
+    let width = |text: fn(&(String, String, String)) -> &str| {
+        rows.iter()
+            .map(|r| text(r).chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let (id_width, name_width) = (width(|r| &r.0), width(|r| &r.1));
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|(id, name, contents)| {
+            format!("list:{id:<id_width$}  {name:<name_width$}  {contents}")
+        })
+        .collect();
+    if !custom.is_empty() {
+        let built_in = deepwork_core::lists::LISTS.len();
+        lines.splice(
+            built_in..built_in,
+            [String::new(), "Custom lists:".to_string()],
+        );
+    }
+    lines
+}
+
+/// `arg` as it has to be typed in a shell.
+pub(crate) fn shell_quote(arg: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_./:@+,=".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        arg.to_string()
+    } else if cfg!(windows) || !arg.contains(['"', '$', '`', '\\', '!']) {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
 }
 
 fn format_lists_badge(lists: &[String]) -> String {
@@ -194,7 +272,7 @@ fn format_upcoming_sessions_badge(b: &BlockStatus, now: f64) -> Option<String> {
     ))
 }
 
-pub(crate) fn format_status_line(b: &BlockStatus, now: f64) -> String {
+fn format_state(b: &BlockStatus, now: f64) -> String {
     let mut state = format_primary_state(b, now);
     for badge in [
         format_schedule_pause_badge(b, now),
@@ -207,14 +285,32 @@ pub(crate) fn format_status_line(b: &BlockStatus, now: f64) -> String {
     {
         state.push_str(&badge);
     }
-    let (sites, apps) = format_target_counts(b);
-    let lists = format_lists_badge(&b.config.lists);
-    let lock = format_lock_label(b);
-    let icon = if b.locked { "🔒" } else { "  " };
-    format!(
-        "{icon} {:<24} {:<26} {sites}, {apps}{lists}{lock}   [{}]",
-        b.config.name, state, b.id
-    )
+    state
+}
+
+/// One line per block, with the names and states in columns.
+pub(crate) fn format_status_lines(blocks: &[BlockStatus], now: f64) -> Vec<String> {
+    let states: Vec<String> = blocks.iter().map(|b| format_state(b, now)).collect();
+    let width = |texts: &mut dyn Iterator<Item = &str>| {
+        texts.map(|text| text.chars().count()).max().unwrap_or(0)
+    };
+    let name_width = width(&mut blocks.iter().map(|b| b.config.name.as_str()));
+    let state_width = width(&mut states.iter().map(String::as_str));
+    blocks
+        .iter()
+        .zip(&states)
+        .map(|(b, state)| {
+            let icon = if b.locked { "🔒" } else { "  " };
+            format!(
+                "{icon} {:<name_width$}  {state:<state_width$}  {}{}{}   [{}]",
+                b.config.name,
+                format_targets(b),
+                format_lists_badge(&b.config.lists),
+                format_lock_label(b),
+                b.id
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn format_start_message(
@@ -333,7 +429,11 @@ pub(crate) fn format_unlock_success(name: &str, scope: UnlockScope) -> String {
 }
 
 pub(crate) fn format_cooldown_command(key: &str, scope: UnlockScope) -> String {
-    format!("deepworkctl unlock {key} {}", scope.cli_arg())
+    format!(
+        "deepworkctl unlock {} {}",
+        shell_quote(key),
+        scope.cli_arg()
+    )
 }
 
 pub(crate) fn format_cooldown_pending(
@@ -350,12 +450,13 @@ pub(crate) fn format_cooldown_pending(
     format!(
         "Cooldown unlock for {} of “{}” is counting down ({} left, ready at {}).\n\
          {wait_note}\n\
-         Run “{}” during the 5-minute claim window to confirm, or “deepworkctl cancel-unlock {key}” to abort.",
+         Run “{}” during the 5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
         scope.target_phrase(),
         b.config.name,
         format_duration(b.cooldown_unlock_at - now),
         format_time(b.cooldown_unlock_at),
         format_cooldown_command(key, scope),
+        shell_quote(key),
     )
 }
 
@@ -373,11 +474,12 @@ pub(crate) fn format_cooldown_requested(
     format!(
         "Cooldown unlock requested for {} of “{}” ({}).\n\
          {wait_note} Run “{}” during the \
-         5-minute claim window to confirm, or “deepworkctl cancel-unlock {key}” to abort.",
+         5-minute claim window to confirm, or “deepworkctl cancel-unlock {}” to abort.",
         scope.target_phrase(),
         b.config.name,
         scope.grace_label(),
         format_cooldown_command(key, scope),
+        shell_quote(key),
     )
 }
 
@@ -501,8 +603,8 @@ pub(crate) fn write_status(s: &Status, t: f64, out: &mut impl Write) -> io::Resu
             "No blocks yet. Open DeepWork or use “deepworkctl add” to create one."
         )?;
     }
-    for b in &s.blocks {
-        writeln!(out, "{}", format_status_line(b, t))?;
+    for line in format_status_lines(&s.blocks, t) {
+        writeln!(out, "{line}")?;
     }
     Ok(())
 }

@@ -152,6 +152,19 @@ pub const COLORS: &[&str] = &[
     "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple",
 ];
 
+/// The colour the fewest blocks use, so that new blocks are easy to tell apart.
+pub fn least_used_color<'a>(used: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let mut counts = [0usize; COLORS.len()];
+    for color in used {
+        if let Some(i) = COLORS.iter().position(|c| *c == color) {
+            counts[i] += 1;
+        }
+    }
+    let fewest = counts.iter().min().copied().unwrap_or(0);
+    let i = counts.iter().position(|&n| n == fewest).unwrap_or(0);
+    COLORS[i]
+}
+
 /// User-editable settings of a block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

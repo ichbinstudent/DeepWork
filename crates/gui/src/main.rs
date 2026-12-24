@@ -893,6 +893,38 @@ fn start_background_services(gapp: &adw::Application, app: &Rc<App>) {
     }
 }
 
+const USAGE: &str = "usage: deepwork [--background]
+
+Opens DeepWork, or shows its window if it is already running.
+
+  --background   start without a window, for the tray icon and notifications
+  --version      show the version
+  --help         show this help
+
+To control blocks from a terminal, use deepworkctl.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Run { background: bool },
+    Print(String),
+    Wrong(String),
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Launch {
+    let mut background = false;
+    for arg in args {
+        match arg.as_str() {
+            "--background" => background = true,
+            "--version" => return Launch::Print(format!("deepwork {}", deepwork_core::VERSION)),
+            "--help" | "-h" => return Launch::Print(USAGE.to_string()),
+            // Without a console nobody would see the message, so open anyway.
+            _ if cfg!(windows) => {}
+            other => return Launch::Wrong(format!("deepwork: unknown option “{other}”\n{USAGE}")),
+        }
+    }
+    Launch::Run { background }
+}
+
 fn main() -> glib::ExitCode {
     #[cfg(windows)]
     use_bundled_image_loaders();
@@ -900,11 +932,21 @@ fn main() -> glib::ExitCode {
     platform::windows::gpu::turn_on();
     gio::resources_register_include!("deepwork.gresource").expect("embedded resources");
 
-    if std::env::args().any(|a| a == "--version") {
-        println!("deepwork {}", deepwork_core::VERSION);
-        return glib::ExitCode::SUCCESS;
-    }
-    let background = std::env::args().any(|a| a == "--background");
+    let background = match parse_args(
+        std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into()),
+    ) {
+        Launch::Run { background } => background,
+        Launch::Print(text) => {
+            println!("{text}");
+            return glib::ExitCode::SUCCESS;
+        }
+        Launch::Wrong(message) => {
+            eprintln!("{message}");
+            return glib::ExitCode::from(2);
+        }
+    };
     #[cfg(windows)]
     platform::windows::set_app_id();
     #[cfg(windows)]

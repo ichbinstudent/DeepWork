@@ -9,11 +9,11 @@ use crate::platform::NotificationUrgency;
 use crate::platform::tray_menu::test_util::block;
 
 use super::{
-    APP_ACCELERATORS, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
-    WindowsNotificationFallback, about_version, build_notification, event_urgency,
+    APP_ACCELERATORS, Launch, NO_WINDOW_SHADOW_CSS, TraySkipScheduleDecision, TrayStartDecision,
+    USAGE, WindowsNotificationFallback, about_version, build_notification, event_urgency,
     is_cooldown_error, notification_default_action, notification_id, notification_priority,
-    notification_target_page, toast_message, tray_skip_schedule_decision, tray_start_decision,
-    windows_notification_fallback,
+    notification_target_page, parse_args, toast_message, tray_skip_schedule_decision,
+    tray_start_decision, windows_notification_fallback,
 };
 
 fn event(seq: u64, kind: &str) -> Event {
@@ -452,4 +452,15 @@ fn about_version_marks_zero_major_releases_as_beta() {
     assert_eq!(about_version("0.12.3-rc1"), "0.12.3-rc1 (beta)");
     assert_eq!(about_version("1.0.0"), "1.0.0");
     assert_eq!(about_version("2.4.1"), "2.4.1");
+}
+
+#[test]
+fn command_line_options() {
+    let parse = |args: &[&str]| parse_args(args.iter().map(ToString::to_string));
+    assert_eq!(parse(&[]), Launch::Run { background: false });
+    assert_eq!(parse(&["--background"]), Launch::Run { background: true });
+    assert_eq!(parse(&["--help"]), Launch::Print(USAGE.into()));
+    assert!(matches!(parse(&["--version"]), Launch::Print(v) if v.starts_with("deepwork ")));
+    #[cfg(not(windows))]
+    assert!(matches!(parse(&["--bogus"]), Launch::Wrong(m) if m.contains("“--bogus”")));
 }

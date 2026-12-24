@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use deepwork_core::model::BlockConfig;
+use deepwork_core::model::{BlockConfig, least_used_color};
 use deepwork_core::protocol::BlockStatus;
 use gtk::{gio, glib};
 
@@ -505,7 +505,16 @@ fn open_with_draft_and_return(
     return_target: Option<EditorReturnTarget>,
     pending_apps: Option<async_channel::Receiver<apps::InstalledSnapshot>>,
 ) {
-    let original = existing.map(|b| b.config.clone()).unwrap_or_default();
+    let original = existing.map_or_else(
+        || BlockConfig {
+            color: ctx.store.status().map_or_else(
+                || BlockConfig::default().color,
+                |s| least_used_color(s.blocks.iter().map(|b| b.config.color.as_str())).into(),
+            ),
+            ..BlockConfig::default()
+        },
+        |b| b.config.clone(),
+    );
     let target = existing
         .map(|b| EditorTarget::Block(b.id.clone()))
         .unwrap_or(EditorTarget::New);

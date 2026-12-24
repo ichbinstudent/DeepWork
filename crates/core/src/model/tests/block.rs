@@ -840,3 +840,16 @@ fn one_off_sessions_combine_window_next_start_and_weakening() {
         .push([start2 + 7200.0, start2 + 9000.0]);
     assert!(weakening_reasons(&old, &extended, false).is_empty());
 }
+
+#[test]
+fn new_blocks_get_the_least_used_color() {
+    assert_eq!(least_used_color([]), COLORS[0]);
+    assert_eq!(least_used_color(["blue"]), "teal");
+    assert_eq!(
+        least_used_color(["teal", "blue", "green", "green"]),
+        "yellow"
+    );
+    let all = COLORS.iter().copied();
+    assert_eq!(least_used_color(all.clone()), COLORS[0]);
+    assert_eq!(least_used_color(all.chain(["blue", "unknown"])), "teal");
+}
